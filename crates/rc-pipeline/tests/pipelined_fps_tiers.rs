@@ -27,16 +27,22 @@ struct PermitStepCapture {
 
 impl CaptureBackend for PermitStepCapture {
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>> {
-        let granted = self
-            .permits
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                if n > 0 {
-                    Some(n - 1)
-                } else {
-                    None
+        let mut granted = false;
+        let mut cur = self.permits.load(Ordering::Acquire);
+        while cur > 0 {
+            match self.permits.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    granted = true;
+                    break;
                 }
-            })
-            .is_ok();
+                Err(next) => cur = next,
+            }
+        }
         if !granted {
             std::thread::sleep(timeout.min(Duration::from_millis(2)));
             return Ok(None);
