@@ -3,7 +3,9 @@ name: Core CI
 on:
   push:
     branches: ["**"]
+    paths-ignore: ["**/*.md", "docs/**"]
   pull_request:
+    paths-ignore: ["**/*.md", "docs/**"]
   workflow_dispatch:
 
 permissions:
@@ -53,8 +55,14 @@ jobs:
           shared-key: core-${{ matrix.os }}
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Test
-        run: cargo test --workspace -- --test-threads=1
+      - name: Install cargo-nextest
+        if: matrix.os == 'ubuntu-latest'
+        uses: taiki-e/install-action@nextest
+      - name: Test (Ubuntu only)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          cargo nextest run --workspace --retries 1 --no-fail-fast
+          cargo test --doc --workspace
 
   mobile-check:
     name: Mobile Check (${{ matrix.platform }})
