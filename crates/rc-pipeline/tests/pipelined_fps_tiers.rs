@@ -4,7 +4,7 @@
 //! - `> 240fps`（如 `380fps`）：`max_in_flight == 4`
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,28 +13,44 @@ use rc_capture::{
 };
 use rc_encode::{BitstreamFormat, EncodedFrame, Encoder, EncoderCaps, EncoderConfig};
 use rc_pipeline::{DiffMode, HostPipeline, PipelineConfig};
-use rc_trace::Outcome;
+use rc_trace::{Mark, Outcome};
 use rc_types::{DisplayId, FrameKind, Resolution, Result, Timestamp};
 
-struct BurstCapture {
+/// 纯确定性步进采集桩：包一层 `FakeBackend` 并由 permit 精确放行每一帧，避免共享 CI VM 墙钟抖动。
+struct PermitStepCapture {
     inner: Box<dyn CaptureBackend>,
-    pending: usize,
+    permits: Arc<AtomicUsize>,
     frame_idx: u32,
     interval_us: u32,
+    use_frame_clock: Option<Arc<AtomicU32>>,
 }
 
-impl CaptureBackend for BurstCapture {
+impl CaptureBackend for PermitStepCapture {
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>> {
-        if self.pending == 0 {
+        let granted = self
+            .permits
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                if n > 0 {
+                    Some(n - 1)
+                } else {
+                    None
+                }
+            })
+            .is_ok();
+        if !granted {
             std::thread::sleep(timeout.min(Duration::from_millis(2)));
             return Ok(None);
         }
         match self.inner.next_frame(timeout)? {
             Some(mut frame) => {
-                self.pending -= 1;
                 let idx = self.frame_idx;
                 self.frame_idx = self.frame_idx.saturating_add(1);
-                frame.timestamp = Timestamp(idx.saturating_mul(self.interval_us));
+                let ts_us = self
+                    .use_frame_clock
+                    .as_ref()
+                    .map(|c| c.load(Ordering::Acquire))
+                    .unwrap_or_else(|| idx.saturating_mul(self.interval_us));
+                frame.timestamp = Timestamp(ts_us);
                 Ok(Some(frame))
             }
             None => Ok(None),
@@ -56,10 +72,12 @@ impl CaptureBackend for BurstCapture {
 
 struct GatedPipelinedEncoder {
     cfg: EncoderConfig,
-    queue: VecDeque<(u64, Timestamp, bool, Instant)>,
+    queue: VecDeque<(u64, Timestamp, bool, u32)>,
     release_gate: Arc<AtomicBool>,
-    encode_delay: Duration,
+    virtual_clock_us: Arc<AtomicU32>,
+    encode_delay_us: u32,
     max_in_flight: Arc<AtomicUsize>,
+    in_flight_now: Arc<AtomicUsize>,
     submitted_count: Arc<AtomicUsize>,
 }
 
@@ -104,24 +122,23 @@ impl Encoder for GatedPipelinedEncoder {
         force_idr: bool,
         _deadline_ts: Timestamp,
     ) -> Result<()> {
-        self.queue.push_back((
-            token,
-            frame.timestamp,
-            force_idr,
-            Instant::now() + self.encode_delay,
-        ));
+        let ready_at = frame.timestamp.0.saturating_add(self.encode_delay_us);
+        self.queue
+            .push_back((token, frame.timestamp, force_idr, ready_at));
         self.submitted_count.fetch_add(1, Ordering::SeqCst);
+        self.in_flight_now.store(self.queue.len(), Ordering::SeqCst);
         self.max_in_flight
             .fetch_max(self.queue.len(), Ordering::SeqCst);
         Ok(())
     }
 
     fn recv_encoded(&mut self, timeout: Duration) -> Result<Option<(u64, EncodedFrame)>> {
+        let now_us = self.virtual_clock_us.load(Ordering::Acquire);
         let ready = self.release_gate.load(Ordering::Acquire)
             && self
                 .queue
                 .front()
-                .is_some_and(|(_, _, _, ready_at)| Instant::now() >= *ready_at);
+                .is_some_and(|(_, _, _, ready_at)| now_us >= *ready_at);
         if !ready {
             if !timeout.is_zero() {
                 std::thread::sleep(timeout.min(Duration::from_millis(1)));
@@ -131,6 +148,7 @@ impl Encoder for GatedPipelinedEncoder {
         let Some((token, ts, is_keyframe, _)) = self.queue.pop_front() else {
             return Ok(None);
         };
+        self.in_flight_now.store(self.queue.len(), Ordering::SeqCst);
         let nal = if is_keyframe { 0x65 } else { 0x41 };
         Ok(Some((
             token,
@@ -142,7 +160,7 @@ impl Encoder for GatedPipelinedEncoder {
                     FrameKind::P
                 },
                 is_keyframe,
-                encode_done_ts: Timestamp(ts.0.saturating_add(1_000)),
+                encode_done_ts: Timestamp(ts.0.saturating_add(self.encode_delay_us.max(1_000))),
             },
         )))
     }
@@ -155,8 +173,10 @@ impl Encoder for GatedPipelinedEncoder {
 fn measure_tier_in_flight(fps: u32, burst_frames: usize) -> usize {
     let res = Resolution::new(64, 64);
     let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let in_flight_now = Arc::new(AtomicUsize::new(0));
     let submitted_count = Arc::new(AtomicUsize::new(0));
     let release_gate = Arc::new(AtomicBool::new(false));
+    let virtual_clock_us = Arc::new(AtomicU32::new(u32::MAX / 2));
     let inner = FakeBackend::new(FakeBackendConfig {
         display: DisplayInfo {
             id: DisplayId(0),
@@ -169,11 +189,12 @@ fn measure_tier_in_flight(fps: u32, burst_frames: usize) -> usize {
         ..FakeBackendConfig::default()
     })
     .expect("fake capture");
-    let cap = BurstCapture {
+    let cap = PermitStepCapture {
         inner: Box::new(inner),
-        pending: burst_frames,
+        permits: Arc::new(AtomicUsize::new(burst_frames)),
         frame_idx: 0,
         interval_us: 1_000_000 / fps.max(1),
+        use_frame_clock: None,
     };
     let enc = GatedPipelinedEncoder {
         cfg: EncoderConfig {
@@ -183,8 +204,10 @@ fn measure_tier_in_flight(fps: u32, burst_frames: usize) -> usize {
         },
         queue: VecDeque::new(),
         release_gate: Arc::clone(&release_gate),
-        encode_delay: Duration::ZERO,
+        virtual_clock_us,
+        encode_delay_us: 0,
         max_in_flight: Arc::clone(&max_in_flight),
+        in_flight_now,
         submitted_count: Arc::clone(&submitted_count),
     };
     let mut pipe = HostPipeline::with_backends_paced(
@@ -202,8 +225,7 @@ fn measure_tier_in_flight(fps: u32, burst_frames: usize) -> usize {
     )
     .expect("pipeline");
 
-    // 编码输出暂不放行，驱动足够多 tick 让流水线把在途槽位填满，观察真实上限。
-    let deadline = Instant::now() + Duration::from_millis(500);
+    let deadline = Instant::now() + Duration::from_millis(1000);
     let mut now_us = 0u32;
     while Instant::now() < deadline {
         let _ = pipe.tick(now_us).expect("tick");
@@ -213,13 +235,12 @@ fn measure_tier_in_flight(fps: u32, burst_frames: usize) -> usize {
         pipe.wait_event(Duration::from_millis(5));
         now_us = now_us.saturating_add(1_000);
     }
-    // 再给编码线程一点时间从 req_rx 吸纳到 max_in_flight 上限。
     std::thread::sleep(Duration::from_millis(20));
     let _ = pipe.tick(now_us).expect("tick");
 
     release_gate.store(true, Ordering::Release);
     pipe.stop_capture();
-    for _ in 0..50 {
+    for _ in 0..80 {
         let _ = pipe.tick(now_us).expect("drain");
         if !pipe.has_pending_encodes() && !pipe.has_pending_work() {
             break;
@@ -246,14 +267,18 @@ fn host_pipeline_max_in_flight_scales_with_fps_tiers() {
 
 #[test]
 fn host_pipeline_120fps_slow_encoder_avoids_budget_drops_with_3_in_flight() {
-    // 模拟 2774x1802@120 HEVC（8.33ms 帧间隔、~18ms 编码耗时）：
-    // L=2 时只能跑到 2/0.018 ≈ 111fps 并触发 DroppedBudget；L=3 时 3/0.018 ≈ 166fps > 120fps，零丢帧。
+    // 使用注入式虚拟时钟精确模拟 2774x1802@120 HEVC（8.333ms 帧间隔、18ms 编码耗时）：
+    // L=2 时第 3 帧在 t=16.666ms 到达时两槽均占满必触发 DroppedBudget；
+    // L=3 时第 3 帧进入第 3 槽，t=18.000ms 时第 1 帧完成，全程 0 丢帧且与 CI 宿主负载完全解耦。
     let res = Resolution::new(64, 64);
     let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let in_flight_now = Arc::new(AtomicUsize::new(0));
     let submitted_count = Arc::new(AtomicUsize::new(0));
     let release_gate = Arc::new(AtomicBool::new(true));
+    let virtual_clock_us = Arc::new(AtomicU32::new(0));
+    let permits = Arc::new(AtomicUsize::new(0));
 
-    let cap = FakeBackend::new(FakeBackendConfig {
+    let inner = FakeBackend::new(FakeBackendConfig {
         display: DisplayInfo {
             id: DisplayId(0),
             resolution: res,
@@ -266,6 +291,14 @@ fn host_pipeline_120fps_slow_encoder_avoids_budget_drops_with_3_in_flight() {
     })
     .expect("fake capture");
 
+    let cap = PermitStepCapture {
+        inner: Box::new(inner),
+        permits: Arc::clone(&permits),
+        frame_idx: 0,
+        interval_us: 8_333,
+        use_frame_clock: Some(Arc::clone(&virtual_clock_us)),
+    };
+
     let enc = GatedPipelinedEncoder {
         cfg: EncoderConfig {
             resolution: res,
@@ -274,8 +307,10 @@ fn host_pipeline_120fps_slow_encoder_avoids_budget_drops_with_3_in_flight() {
         },
         queue: VecDeque::new(),
         release_gate,
-        encode_delay: Duration::from_millis(18),
+        virtual_clock_us: Arc::clone(&virtual_clock_us),
+        encode_delay_us: 18_000,
         max_in_flight: Arc::clone(&max_in_flight),
+        in_flight_now: Arc::clone(&in_flight_now),
         submitted_count: Arc::clone(&submitted_count),
     };
 
@@ -294,24 +329,59 @@ fn host_pipeline_120fps_slow_encoder_avoids_budget_drops_with_3_in_flight() {
     )
     .expect("pipeline");
 
-    let start = Instant::now();
     let mut produced_frames = 0usize;
-    while start.elapsed() < Duration::from_millis(450)
-        && submitted_count.load(Ordering::SeqCst) < 15
-    {
-        let now_us = u32::try_from(start.elapsed().as_micros()).unwrap_or(u32::MAX);
-        if let Some(dgs) = pipe.tick(now_us).expect("tick") {
-            if !dgs.is_empty() {
-                produced_frames += 1;
-            }
+    let mut expected_ready_times: VecDeque<u32> = VecDeque::new();
+    let total_frames = 15u32;
+
+    for step in 0..total_frames {
+        let now_us = step * 8_333;
+        virtual_clock_us.store(now_us, Ordering::Release);
+        while expected_ready_times
+            .front()
+            .is_some_and(|&ready_at| ready_at <= now_us)
+        {
+            expected_ready_times.pop_front();
         }
-        pipe.wait_event(Duration::from_millis(4));
+        // 先排空当前虚拟时刻前已完成编码的帧，确保编码线程与 HostPipeline 状态严格同步。
+        let drain_deadline = Instant::now() + Duration::from_secs(2);
+        while in_flight_now.load(Ordering::Acquire) > expected_ready_times.len()
+            || pipe.in_flight_len() > expected_ready_times.len()
+        {
+            assert!(
+                Instant::now() < drain_deadline,
+                "virtual clock drain timed out at step {step}"
+            );
+            if let Some(dgs) = pipe.tick(now_us).expect("drain tick") {
+                if !dgs.is_empty() {
+                    produced_frames += 1;
+                }
+            }
+            pipe.wait_event(Duration::from_millis(2));
+        }
+
+        permits.fetch_add(1, Ordering::AcqRel);
+        let submit_deadline = Instant::now() + Duration::from_secs(2);
+        while submitted_count.load(Ordering::Acquire) < (step as usize) + 1 {
+            assert!(
+                Instant::now() < submit_deadline,
+                "capture/submit timed out at step {step}"
+            );
+            if let Some(dgs) = pipe.tick(now_us).expect("submit tick") {
+                if !dgs.is_empty() {
+                    produced_frames += 1;
+                }
+            }
+            pipe.wait_event(Duration::from_millis(2));
+        }
+        expected_ready_times.push_back(now_us + 18_000);
     }
 
+    let final_clock = total_frames * 8_333 + 30_000;
+    virtual_clock_us.store(final_clock, Ordering::Release);
     pipe.stop_capture();
-    for _ in 0..80 {
-        let now_us = u32::try_from(start.elapsed().as_micros()).unwrap_or(u32::MAX);
-        if let Some(dgs) = pipe.tick(now_us).expect("drain") {
+    let flush_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < flush_deadline {
+        if let Some(dgs) = pipe.tick(final_clock).expect("drain") {
             if !dgs.is_empty() {
                 produced_frames += 1;
             }
@@ -319,11 +389,10 @@ fn host_pipeline_120fps_slow_encoder_avoids_budget_drops_with_3_in_flight() {
         if !pipe.has_pending_encodes() && !pipe.has_pending_work() {
             break;
         }
-        pipe.wait_event(Duration::from_millis(5));
+        pipe.wait_event(Duration::from_millis(2));
     }
     pipe.shutdown();
-    let now_us = u32::try_from(start.elapsed().as_micros()).unwrap_or(u32::MAX);
-    if let Some(dgs) = pipe.tick(now_us).expect("final drain") {
+    if let Some(dgs) = pipe.tick(final_clock).expect("final drain") {
         if !dgs.is_empty() {
             produced_frames += 1;
         }
@@ -334,7 +403,31 @@ fn host_pipeline_120fps_slow_encoder_avoids_budget_drops_with_3_in_flight() {
         3,
         "120fps 慢编码下应实际达到 3 帧在途"
     );
-    assert!(produced_frames >= 10, "应持续产出完整帧: {produced_frames}");
+    let stats = pipe.sched_stats();
+    assert_eq!(stats.captured, u64::from(total_frames), "应采集全部 15 帧");
+    assert_eq!(
+        stats.encoded,
+        u64::from(total_frames),
+        "应提交编码全部 15 帧"
+    );
+    assert_eq!(
+        stats.dropped_budget, 0,
+        "120fps + L=3 不应触发 DroppedBudget"
+    );
+    let sent_frames = pipe
+        .trace()
+        .frames()
+        .iter()
+        .filter(|f| f.at(Mark::Sent).is_some())
+        .count();
+    assert_eq!(
+        sent_frames, total_frames as usize,
+        "虚拟时钟下 15 帧应全部完成编码并进入发送"
+    );
+    assert!(
+        produced_frames > 0,
+        "应持续产出完整帧数据报: {produced_frames}"
+    );
     let budget_drops = pipe
         .trace()
         .frames()
