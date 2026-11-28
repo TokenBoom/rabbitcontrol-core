@@ -130,6 +130,9 @@ impl SessionLoopState<'_> {
             }
         }
         if matches!(outcome, ReconnectOutcome::Rebuilt) {
+            self.hud_display_width = 0;
+            self.hud_display_height = 0;
+            self.hud_display_hidpi = false;
             self.still_receiver.on_stream_reset(
                 self.still_receiver.current_epoch().saturating_add(1),
                 self.hud_width,

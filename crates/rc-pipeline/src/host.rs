@@ -512,14 +512,14 @@ impl HostPipeline {
         cfg.validate()?;
         let max_in_flight = if cfg.fps > 240 {
             4usize
-        } else if cfg.fps > 120 {
+        } else if cfg.fps >= 120 {
             3usize
         } else {
             2usize
         };
         let sched_cfg = SchedulerConfig {
-            // 铁律 1（Q3）：<=120fps 严格维持在途上限 2；>120 / >240fps 适度放宽到 3 / 4，
-            // 避免 240/380fps 下利特尔法则被单/双槽阻塞，同时总排队仍严格有界。
+            // 铁律 1（Q3）：<120fps（含 60/90fps）严格维持在途上限 2；120..=240fps / >240fps 适度放宽到 3 / 4，
+            // 避免 120/240/380fps 高分高刷下利特尔法则被双槽阻塞，同时总排队仍严格有界。
             max_in_flight,
             target_latency_us: cfg.target_latency_us,
             ..SchedulerConfig::default()

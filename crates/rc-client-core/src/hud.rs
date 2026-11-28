@@ -43,8 +43,38 @@ pub struct HudSnapshot {
     pub frame_ms: Option<f64>,
     /// 丢包百分比（`0.0..=100.0`）。
     pub loss_pct: f64,
-    /// 分辨率标签，如 `"1920x1080"`。
+    /// 实际编码流分辨率标签，如 `"1920x1080"` 或 `"2774x1802"`。
     pub resolution: String,
+    /// 当前生效显示器逻辑宽度（pt/px，如 `1512`；`0` 表示未知或未区分）。
+    pub display_width: u32,
+    /// 当前生效显示器逻辑高度（pt/px，如 `982`；`0` 表示未知或未区分）。
+    pub display_height: u32,
+    /// 当前显示模式是否启用 HiDPI 缩放。
+    pub display_hidpi: bool,
+    /// 面向 UI 展示的分辨率文案（HiDPI 缩放流如 `"1512×982 HiDPI (2774x1802)"`，其余为 `"1920x1080"`）。
+    pub resolution_label: String,
+}
+
+/// 将编码流分辨率与可选逻辑显示模式格式化为 HUD 分辨率文案：
+/// - 当 `display_hidpi == true`、逻辑宽高均非零且与流分辨率不同时，同时展示逻辑模式与流像素，
+///   例如 `"1512×982 HiDPI (2774x1802)"`；
+/// - 非 HiDPI、逻辑宽高为 `0` 或与流分辨率一致时仅返回 `"{width}x{height}"`，避免重复。
+pub fn format_hud_resolution_label(
+    width: u32,
+    height: u32,
+    display_width: u32,
+    display_height: u32,
+    display_hidpi: bool,
+) -> String {
+    if display_hidpi
+        && display_width > 0
+        && display_height > 0
+        && (display_width != width || display_height != height)
+    {
+        format!("{display_width}×{display_height} HiDPI ({width}x{height})")
+    } else {
+        format!("{width}x{height}")
+    }
 }
 
 impl HudSnapshot {
@@ -90,6 +120,7 @@ impl HudSnapshot {
             0.0
         };
 
+        let resolution = format!("{}x{}", cur.width, cur.height);
         Self {
             elapsed: format_elapsed_hms(cur.at_us),
             transport,
@@ -98,8 +129,40 @@ impl HudSnapshot {
             rtt_ms,
             frame_ms,
             loss_pct,
-            resolution: format!("{}x{}", cur.width, cur.height),
+            resolution_label: resolution.clone(),
+            resolution,
+            display_width: 0,
+            display_height: 0,
+            display_hidpi: false,
         }
+    }
+
+    /// 附加被控端逻辑显示模式，生成与顶部显示菜单一致的 `resolution_label`。
+    pub fn with_display_mode(
+        mut self,
+        stream_width: u32,
+        stream_height: u32,
+        display_width: u32,
+        display_height: u32,
+        display_hidpi: bool,
+    ) -> Self {
+        if display_width > 0 && display_height > 0 {
+            self.display_width = display_width;
+            self.display_height = display_height;
+            self.display_hidpi = display_hidpi;
+        } else {
+            self.display_width = 0;
+            self.display_height = 0;
+            self.display_hidpi = false;
+        }
+        self.resolution_label = format_hud_resolution_label(
+            stream_width,
+            stream_height,
+            self.display_width,
+            self.display_height,
+            self.display_hidpi,
+        );
+        self
     }
 }
 
@@ -228,5 +291,36 @@ mod tests {
         assert!((snap.fps - 60.0).abs() < 1e-9);
         assert!((snap.bitrate_kbps - 1000.0).abs() < 1e-9);
         assert_eq!(snap.rtt_ms, Some(4.5));
+    }
+
+    #[test]
+    fn hud_resolution_label_formats_hidpi_dual_res_and_concise_fallbacks() {
+        let mut s = base_sample();
+        s.width = 2774;
+        s.height = 1802;
+
+        // 1) HiDPI 且逻辑尺寸与流分辨率不同：同时展示逻辑模式与物理流像素，保留 resolution 原值
+        let hidpi = HudSnapshot::derive(None, &s).with_display_mode(2774, 1802, 1512, 982, true);
+        assert_eq!(hidpi.resolution, "2774x1802");
+        assert_eq!(hidpi.display_width, 1512);
+        assert_eq!(hidpi.display_height, 982);
+        assert!(hidpi.display_hidpi);
+        assert_eq!(hidpi.resolution_label, "1512×982 HiDPI (2774x1802)");
+
+        // 2) 非 HiDPI 或逻辑/流尺寸一致：保持简洁单分辨率，不重复拼接
+        let non_hidpi =
+            HudSnapshot::derive(None, &s).with_display_mode(1920, 1200, 1920, 1200, false);
+        assert_eq!(non_hidpi.resolution_label, "1920x1200");
+
+        let same_hidpi =
+            HudSnapshot::derive(None, &s).with_display_mode(1512, 982, 1512, 982, true);
+        assert_eq!(same_hidpi.resolution_label, "1512x982");
+
+        // 3) 旧端未上报 display_width/display_height（0 值回退）：不带 HiDPI 标记
+        let legacy = HudSnapshot::derive(None, &s).with_display_mode(2774, 1802, 0, 0, true);
+        assert_eq!(legacy.display_width, 0);
+        assert_eq!(legacy.display_height, 0);
+        assert!(!legacy.display_hidpi);
+        assert_eq!(legacy.resolution_label, "2774x1802");
     }
 }

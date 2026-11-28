@@ -401,9 +401,15 @@ impl SessionLoopState<'_> {
             fps,
             ref codec,
             ref supported_codecs,
+            display_width,
+            display_height,
+            display_hidpi,
             ..
         } = upd
         {
+            self.hud_display_width = display_width;
+            self.hud_display_height = display_height;
+            self.hud_display_hidpi = display_hidpi;
             if fps > 0 {
                 self.current_fps = fps;
             }
@@ -728,6 +734,13 @@ impl SessionLoopState<'_> {
                 Some(&self.prev_hud),
                 &cur,
                 self.transport_label,
+            )
+            .with_display_mode(
+                cur.width,
+                cur.height,
+                self.hud_display_width,
+                self.hud_display_height,
+                self.hud_display_hidpi,
             );
             self.update_tx.push(SessionUpdate::Hud(snap));
             self.prev_hud = cur;
