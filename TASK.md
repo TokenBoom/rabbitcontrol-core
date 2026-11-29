@@ -13,7 +13,7 @@
 | 语言 | **Rust**（已定，不再讨论） |
 | 被控端优先级 | **macOS 为 P0**，Windows 为 P1，Linux 为 P2 |
 | 核心命题 | 打赢 RustDesk 的**实际**帧率与延迟 |
-| 当前状态 | 已拆分为 `TokenBoom` 独立仓库（`spec v1.0.1` / `core v0.2.13` 全仓模块化拆分 18 crate, `1,094 passed` / `apple-media v0.2.11` / `macos v0.2.12` 全仓模块化拆分 10 crate, `376 passed` / `android-media v0.2.13` / `server v0.1.12` / `android bc598b8`）；2026-11-29 已完成 UDP P2P 修复、全仓 `>1,200L` 大文件拆分与测试外置、基线复核优化（保留 Opt Group A）、多维度对抗评审 2 P0 + 9 P1 + P2 全量修复与发版流程，详参 §12–§13 |
+| 当前状态 | 已拆分为 `TokenBoom` 独立仓库（`spec v1.0.1` / `core v0.2.14` 全仓模块化拆分 18 crate, `1,094 passed` / `apple-media v0.2.11` / `macos v0.2.12` 全仓模块化拆分 10 crate, `376 passed` / `android-media v0.2.14` / `server v0.1.12` / `android bc598b8`）；2026-11-29 已完成 UDP P2P 修复、全仓 `>1,200L` 大文件拆分与测试外置、基线复核优化（保留 Opt Group A）、多维度对抗评审 2 P0 + 9 P1 + P2 全量修复与发版流程，详参 §12–§13 |
 | 你的第一个动作 | 读完 §1–§5，然后接 §8 的第一张任务卡 |
 
 ---
@@ -477,7 +477,7 @@ VideoToolbox `RealTime=true` + `EnableLowLatencyRateControl=true` 单段编码�
 | 指标 / 场景（所属仓库与配置） | 实测结果 | 门槛 / 结论 |
 |---|---|---|
 | **编译与三仓全量门禁**（`core` / `macos` / `server`，2026-11-29） | `core` **1,094 passed** (61 suites, 2 ignored，含新增 2 条回归)；`macos`（临时 `[patch]` 联合校验 + 去补丁独立 `cargo check`）**376 passed** (32 suites, 24 ignored，含 `window-bench` clippy 与 JS DOM 门禁)；`server` **130 passed**；`fmt`/`clippy -D warnings`/JS 门禁全绿 | 0 failed / 0 警告 ✅ |
-| **已发版与当前基线版本**（`TokenBoom` 多仓） | `spec v1.0.1`、`server v0.1.12`、`core v0.2.13`（UDP P2P 修复 + 全拆分 + Opt A + 评审收口）、`apple-media v0.2.11`、`macos v0.2.12`、`android-media v0.2.13`、`android bc598b8` | 详见 §13 发布记录 |
+| **已发版与当前基线版本**（`TokenBoom` 多仓） | `spec v1.0.1`、`server v0.1.12`、`core v0.2.14`（UDP P2P 修复 + 全拆分 + Opt A + 评审收口）、`apple-media v0.2.11`、`macos v0.2.12`、`android-media v0.2.14`、`android bc598b8` | 详见 §13 发布记录 |
 | **SCK 60fps 真机采集**（`macos` `rc-capture-macos`，`macos-dev-run.sh`） | `FrameMailbox` 替换后 2s 采集 **149 帧 (74.5fps)**，`dt` p50=16.67ms；`sck_stream_rebuilds_after_stop` 通过 | ≥116 帧/2s ✅ |
 | **VideoToolbox 1080p 硬件编解码**（`macos` `rc-encode-vt`/`rc-decode-vt` release） | 编码（300f, `LLRC=on`）：P50 **9.16ms** / P95 **10.79ms**，PSNR 56.18dB；解码：P50 **0.93ms** / P95 **1.74ms** | 编/解达标 ✅ |
 | **Metal 真实窗口呈现**（`macos` `rc-render-macos` `window_present` 60s soak） | 3,600 帧 P50 **0.210–0.369ms** / P99 **1.128–1.812ms**，`late=0`、`unfinished=0` | ≤2ms ✅ |
@@ -552,7 +552,7 @@ VideoToolbox `RealTime=true` + `EnableLowLatencyRateControl=true` 单段编码�
   - **非热路径全部拆分（Wave 4）**：`core` 拆分 `upnp/`、`updater/`、`switchable_transport/`、`file_transfer/`、`terminal/`、`portmap/`、`proto/`、`auth/`、`still_refine/`、`proxy/`、`app_prefs/`、`display_ctrl/`、`codec_selector/` 并抽离 `rc-loopback/src/lib.rs`、`lan_discovery/`、`cert_manager/`、`ui_error/`、`report/` 测试；`macos` 拆分 `rc-ui`（`main.rs` 606L + `main_app/` + `main_tests.rs`、`state/`、`bin/rc-host-agent/`、`updater_macos/`、`service_manager/`、`service_ipc/`、`window/`）、`rc-cli/{bench/runner,cmd/host}`、`rc-platform-macos`、`rc-input-macos/capture/`、`rc-capture-macos/sck/`、`rc-audio-macos/macos_capture/`，以及 3 个静态 JS 模块（`terminal-*.js` + `terminal.js` 共 6 文件零 `.innerHTML`、`transfer-*.js` 3 文件、`overlay-lock-update.js` + `overlay.js` 并同步 HTML 与 `remote_update_ui.rs`）。全仓审计确认 **双仓非生成生产文件 `> 1,200L` 均为 0 个**（最大：`core` `nat.rs` 1,183L，`macos` `metal_attach.rs` 1,162L）。
   - **终验门禁**：`core` `fmt`/`clippy -D warnings`/`1,092 passed`、`macos`（`[patch]`）`fmt`/JS 安全门禁/`bash -n`/`clippy -D warnings`/`376 passed`；Final 3-run 基准 `codec` `194.3fps (5.16/5.35ms)`、`inproc` `119.6fps (6.61/12.95ms)`、`quic` `119.5fps (7.41/13.54ms)`；随后移除临时 `.cargo/config.toml` 并还原 `Cargo.lock`，独立 `cargo check --workspace --all-targets` 通过。
 
-- **2026-11-29 — 对抗评审 2 P0 + 9 P1 + P2 全量修复与回归闭环（`core v0.2.13` + `macos v0.2.12` 已提交发布）**：
+- **2026-11-29 — 对抗评审 2 P0 + 9 P1 + P2 全量修复与回归闭环（`core v0.2.14` + `macos v0.2.12` 已提交发布）**：
   - **跨平台 P0 与条件编译 P1**：收敛 `core` `rc-tools/{file_transfer,terminal}/mod.rs` Unix 专用 `#[cfg(test)] use`（改为 `#[cfg(all(test, unix))]`），收敛 `macos` `rc-ui` `updater_macos/{mod,dmg_and_mount,install_and_verify}.rs` 与 `main_app/{mod,window_lifecycle}.rs` 非 macOS `unused_imports`/`dead_code`（`#[cfg(target_os = "macos")]` / `#[cfg(any(target_os = "macos", test))]`）。
   - **状态机与唤醒 P1 修复（含回归单测）**：① `HostSession` 新增 `negotiated_bitrate_cap` 保存初始握手码率上限，防止拥塞低谷 `reconfigure_stream` 锁死远端 `Probe` 上限（新增单测 `host_reconfigure_during_probe_dip_preserves_negotiated_bitrate_ceiling`）；② `HostPipeline` 移除 `frame.is_keyframe` 对 `pending_idr` 的无条件清零，防止旧 IDR 完成时吞掉 `CapMsg::Rebuilt` 置位的新关键帧请求（新增单测 `rebuilt_pending_idr_survives_prior_in_flight_idr_completion`）；③ `QuicTransport::poll` 记录 `last_ext_wake_seq` 消除进入慢路径前调用 `wake_handle()` 的漏唤醒，并将 `deadline = Instant::now()` 移入慢路径；④ `session_loop/reconnect.rs` 在 `ReconnectOutcome::Rebuilt` 后重新同步 `set_manual_bitrate_cap`。
   - **§13 测试抽离与 P2 收口**：外置 `upnp/mod.rs` 的 `map_udp_port_internal` 与 `rc-net/src/lib.rs` 内联测试、清理 `host_session/mod.rs` 测试专用 import、移除 `rc-ui` `state/{mod,session_sync}.rs` 与 `rc-encode-vt/src/ffi/mod.rs` 超限 `#[cfg(test)]` 辅助代码、补齐 `HostSession::tick` `if report.datagrams_sent > 0 { ... }` 发送门控、修正 20+ 处注释/文档链接与 `terminal-sessions.js` 变量名及 `commands/session.rs` `.trim()`。

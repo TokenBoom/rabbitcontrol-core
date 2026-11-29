@@ -3,10 +3,10 @@
 
 Reads authoritative version and protocol metadata directly from `rabbitcontrol-core`:
 - Root `Cargo.toml` (`[workspace.package].version`)
-- `CORE_ABI_VERSION` (`crates/rc-client-core/src/version.rs`)
-- `PROTOCOL_VERSION` (`crates/rc-session/src/proto.rs`)
+- `CORE_ABI_VERSION` (`crates/rc-client-core/src/version/mod.rs` or legacy `version.rs`)
+- `PROTOCOL_VERSION` (`crates/rc-session/src/proto/types.rs` or `proto/mod.rs` or legacy `proto.rs`)
 - `PUNCH_VERSION` (`crates/rc-client-core/src/p2p/types.rs` or legacy `p2p.rs`)
-- `BEACON_VERSION` (`crates/rc-client-core/src/lan_discovery.rs`)
+- `BEACON_VERSION` (`crates/rc-client-core/src/lan_discovery/mod.rs` or legacy `lan_discovery.rs`)
 
 Supports:
 - Strict tag vs `Cargo.toml` version verification (`--verify-tag`)
@@ -111,30 +111,45 @@ def read_spec_version(repo_root: pathlib.Path) -> str | None:
     return val.strip() if isinstance(val, str) and val.strip() else None
 
 
+def first_existing_path(candidates: tuple[pathlib.Path, ...]) -> pathlib.Path:
+    return next((p for p in candidates if p.is_file()), candidates[0])
+
+
 def read_core_metadata(repo_root: pathlib.Path) -> dict[str, Any]:
     core_version = read_workspace_version(repo_root)
-    abi_version = read_rust_const_int(
-        repo_root / "crates" / "rc-client-core" / "src" / "version.rs",
-        "CORE_ABI_VERSION",
+    abi_path = first_existing_path(
+        (
+            repo_root / "crates" / "rc-client-core" / "src" / "version" / "mod.rs",
+            repo_root / "crates" / "rc-client-core" / "src" / "version.rs",
+        )
     )
-    session_proto = read_rust_const_int(
-        repo_root / "crates" / "rc-session" / "src" / "proto.rs",
-        "PROTOCOL_VERSION",
+    abi_version = read_rust_const_int(abi_path, "CORE_ABI_VERSION")
+
+    proto_path = first_existing_path(
+        (
+            repo_root / "crates" / "rc-session" / "src" / "proto" / "types.rs",
+            repo_root / "crates" / "rc-session" / "src" / "proto" / "mod.rs",
+            repo_root / "crates" / "rc-session" / "src" / "proto.rs",
+        )
     )
-    p2p_candidates = (
-        repo_root / "crates" / "rc-client-core" / "src" / "p2p" / "types.rs",
-        repo_root / "crates" / "rc-client-core" / "src" / "p2p" / "mod.rs",
-        repo_root / "crates" / "rc-client-core" / "src" / "p2p.rs",
+    session_proto = read_rust_const_int(proto_path, "PROTOCOL_VERSION")
+
+    p2p_path = first_existing_path(
+        (
+            repo_root / "crates" / "rc-client-core" / "src" / "p2p" / "types.rs",
+            repo_root / "crates" / "rc-client-core" / "src" / "p2p" / "mod.rs",
+            repo_root / "crates" / "rc-client-core" / "src" / "p2p.rs",
+        )
     )
-    p2p_path = next((p for p in p2p_candidates if p.is_file()), p2p_candidates[0])
-    punch_proto = read_rust_const_int(
-        p2p_path,
-        "PUNCH_VERSION",
+    punch_proto = read_rust_const_int(p2p_path, "PUNCH_VERSION")
+
+    beacon_path = first_existing_path(
+        (
+            repo_root / "crates" / "rc-client-core" / "src" / "lan_discovery" / "mod.rs",
+            repo_root / "crates" / "rc-client-core" / "src" / "lan_discovery.rs",
+        )
     )
-    beacon_proto = read_rust_const_int(
-        repo_root / "crates" / "rc-client-core" / "src" / "lan_discovery.rs",
-        "BEACON_VERSION",
-    )
+    beacon_proto = read_rust_const_int(beacon_path, "BEACON_VERSION")
     meta: dict[str, Any] = {
         "coreVersion": core_version,
         "abiVersion": abi_version,
