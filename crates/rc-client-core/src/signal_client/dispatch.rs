@@ -1,0 +1,718 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::Instant;
+
+use crate::nat::{NatType, PortRangeHint};
+use crate::server_config::{format_device_id, parse_device_id_input};
+
+use super::addr::{resolve_advertised_addr, sanitize_lan_addrs};
+use super::shared_state::SharedState;
+use super::types::{
+    ActiveControllerSummary, ConnectGrant, CoordPayload, DeviceStatusEvent,
+    DeviceWolCapabilityEvent, ForceDisconnectEvent, IncomingAction, IncomingSignalMsg,
+    OutgoingSignalMsg, RelayIncoming, WolAckResult, ASSIST_FALSE, ASSIST_TRUE,
+    MAX_ACTIVE_CONTROLLERS_REPORT, MAX_CONCURRENT_WOL_RELAYS, REMOTE_CTRL_FALSE, REMOTE_CTRL_TRUE,
+    WOL_RELAY_RATE_MAX, WOL_RELAY_RATE_WINDOW,
+};
+
+/// 将服务端下发的踢线/拒绝原因枚举映射为 `(是否终止重连, 本地化中文说明)`。
+pub fn classify_kicked_reason(reason: &str) -> (bool, String) {
+    let trimmed = reason.trim();
+    if trimmed.eq_ignore_ascii_case("replaced_by_new_connection") {
+        (
+            true,
+            "当前设备已在其他位置登录，信令连接已被替换，已停止自动重连".to_string(),
+        )
+    } else if trimmed.eq_ignore_ascii_case("disabled_by_admin") {
+        (true, "当前设备已被管理员禁用，已停止自动重连".to_string())
+    } else if trimmed.eq_ignore_ascii_case("account_disabled") {
+        (true, "当前账号已被禁用，已停止自动重连".to_string())
+    } else if trimmed.eq_ignore_ascii_case("account_deleted")
+        || trimmed.eq_ignore_ascii_case("user_deleted")
+    {
+        (true, "当前账号已被删除，已停止自动重连".to_string())
+    } else if trimmed.eq_ignore_ascii_case("password_changed")
+        || trimmed.eq_ignore_ascii_case("account_updated")
+        || trimmed.eq_ignore_ascii_case("token_revoked")
+    {
+        (true, "账号凭证或安全状态已变更，请重新登录".to_string())
+    } else if trimmed.eq_ignore_ascii_case("device_unbound") {
+        (true, "当前设备已被解绑，请重新登录绑定".to_string())
+    } else if trimmed.eq_ignore_ascii_case("cert_revoked") {
+        (true, "当前设备证书已被吊销，请重新登录".to_string())
+    } else if trimmed.eq_ignore_ascii_case("user_logout") {
+        (true, "当前会话已退出登录，已停止自动重连".to_string())
+    } else if trimmed.is_empty() {
+        (false, "连接已被服务器断开".to_string())
+    } else {
+        (false, format!("被服务器断开：{trimmed}"))
+    }
+}
+
+/// 若信令踢线/拒绝原因为账号失效或凭证吊销（需强制退登重登），返回对应的中文提示。
+///
+/// 排除 `server_shutdown`（服务器维护关闭）与 `replaced_by_new_connection`（同设备连接替换）。
+pub fn classify_auth_revocation_kick(reason: &str) -> Option<String> {
+    let trimmed = reason.trim();
+    if trimmed.eq_ignore_ascii_case("server_shutdown")
+        || trimmed.eq_ignore_ascii_case("replaced_by_new_connection")
+    {
+        return None;
+    }
+    let (is_terminal, msg) = classify_kicked_reason(trimmed);
+    if is_terminal {
+        Some(msg)
+    } else {
+        None
+    }
+}
+
+pub(super) fn handle_incoming_message(
+    shared: &Arc<SharedState>,
+    local_device_id: &str,
+    msg: IncomingSignalMsg,
+    server_host: &str,
+    relay_port: u16,
+    registered_relay_addr: &str,
+    default_relay_addr: &str,
+) -> IncomingAction {
+    match msg {
+        IncomingSignalMsg::Registered { .. } => IncomingAction::Continue,
+        IncomingSignalMsg::HeartbeatAck {} => {
+            if let Some(sent_at) = shared
+                .last_heartbeat_sent_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                shared.record_rtt_sample(sent_at.elapsed().as_millis().min(10_000) as u32);
+            }
+            IncomingAction::Continue
+        }
+        IncomingSignalMsg::DeviceStatusChanged {
+            device_id,
+            online,
+            hostname,
+            alias,
+            os,
+            app_version,
+            arch,
+            cpu_model,
+            mac_address,
+            total_memory_mb,
+            os_version,
+            gpu_model,
+            allow_remote_assist,
+            allow_remote_control,
+            wol_capable,
+        } => {
+            let allow_remote_control = allow_remote_control
+                .unwrap_or_else(|| crate::default_allow_remote_control_for_os(&os));
+            let same_local_device = match (
+                parse_device_id_input(&device_id),
+                parse_device_id_input(local_device_id),
+            ) {
+                (Some(a), Some(b)) => a == b,
+                _ => !local_device_id.is_empty() && device_id.trim() == local_device_id.trim(),
+            };
+            if same_local_device {
+                shared.allow_remote_assist.store(
+                    if allow_remote_assist {
+                        ASSIST_TRUE
+                    } else {
+                        ASSIST_FALSE
+                    },
+                    Ordering::Release,
+                );
+                shared.allow_remote_control.store(
+                    if allow_remote_control {
+                        REMOTE_CTRL_TRUE
+                    } else {
+                        REMOTE_CTRL_FALSE
+                    },
+                    Ordering::Release,
+                );
+            }
+            shared.push_device_wol_event(DeviceWolCapabilityEvent {
+                device_id: device_id.clone(),
+                online,
+                wol_capable,
+            });
+            shared.push_device_status(DeviceStatusEvent {
+                device_id,
+                online,
+                hostname,
+                alias,
+                os,
+                app_version,
+                arch,
+                cpu_model,
+                mac_address,
+                total_memory_mb,
+                os_version,
+                gpu_model,
+                allow_remote_assist,
+                allow_remote_control,
+            });
+            IncomingAction::Continue
+        }
+        IncomingSignalMsg::DeviceControlStateChanged {
+            device_id,
+            active_controllers,
+        } => {
+            let norm_id =
+                parse_device_id_input(&device_id).unwrap_or_else(|| device_id.trim().to_string());
+            shared.push_control_state_event(norm_id, active_controllers);
+            IncomingAction::Continue
+        }
+        IncomingSignalMsg::ForceDisconnect {
+            requester_device_id,
+            controller_device_id,
+            session_id,
+        } => {
+            shared.push_force_disconnect_request(ForceDisconnectEvent {
+                requester_device_id: requester_device_id.trim().to_string(),
+                controller_device_id: normalize_optional_addr(controller_device_id),
+                session_id: normalize_optional_addr(session_id),
+            });
+            IncomingAction::Continue
+        }
+        IncomingSignalMsg::PunchCoord {
+            session_id,
+            role,
+            peer_id,
+            peer_name,
+            peer_hostname,
+            peer_os,
+            peer_public_udp_addr,
+            peer_public_udp_addrs,
+            self_public_udp_addr,
+            peer_nat_type,
+            peer_nat_port_delta,
+            self_nat_port_range,
+            peer_nat_port_range,
+            peer_lan_addrs,
+            punch_secret,
+            start_after_ms,
+            relay_fallback_after_ms,
+            relay_token,
+            relay_addr,
+            owner_grant,
+            is_owner_connection,
+            takeover,
+        } => {
+            shared.trigger_lightweight_probe_refresh();
+            let eff_relay = pick_relay_addr(
+                &relay_addr,
+                registered_relay_addr,
+                server_host,
+                relay_port,
+                default_relay_addr,
+            );
+            dispatch_coord(
+                shared,
+                CoordPayload {
+                    session_id,
+                    role,
+                    peer_id,
+                    peer_name,
+                    peer_hostname,
+                    peer_os,
+                    relay_addr: eff_relay,
+                    relay_token,
+                    peer_public_addr: peer_public_udp_addr,
+                    peer_public_addrs: peer_public_udp_addrs,
+                    self_public_addr: self_public_udp_addr,
+                    peer_nat_type,
+                    peer_nat_port_delta,
+                    self_nat_port_range,
+                    peer_nat_port_range,
+                    peer_lan_addrs,
+                    punch_secret,
+                    start_after_ms,
+                    relay_fallback_after_ms,
+                    owner_grant,
+                    is_owner_connection,
+                    takeover,
+                    is_relay_alloc: false,
+                },
+            );
+            IncomingAction::Continue
+        }
+        IncomingSignalMsg::RelayReady {
+            session_id,
+            role,
+            peer_id,
+            peer_name,
+            peer_hostname,
+            peer_os,
+            relay_token,
+            relay_addr,
+            owner_grant,
+            is_owner_connection,
+            takeover,
+        } => {
+            let eff_relay = pick_relay_addr(
+                &relay_addr,
+                registered_relay_addr,
+                server_host,
+                relay_port,
+                default_relay_addr,
+            );
+            dispatch_coord(
+                shared,
+                CoordPayload {
+                    session_id,
+                    role,
+                    peer_id,
+                    peer_name,
+                    peer_hostname,
+                    peer_os,
+                    relay_addr: eff_relay,
+                    relay_token,
+                    peer_public_addr: None,
+                    peer_public_addrs: Vec::new(),
+                    self_public_addr: None,
+                    peer_nat_type: None,
+                    peer_nat_port_delta: None,
+                    self_nat_port_range: None,
+                    peer_nat_port_range: None,
+                    peer_lan_addrs: Vec::new(),
+                    punch_secret: None,
+                    start_after_ms: None,
+                    relay_fallback_after_ms: None,
+                    owner_grant,
+                    is_owner_connection,
+                    takeover,
+                    is_relay_alloc: true,
+                },
+            );
+            IncomingAction::Continue
+        }
+        IncomingSignalMsg::PeerOffline {
+            target_id,
+            session_id,
+        } => {
+            let err_msg = format!("目标设备 {} 当前不在线", format_device_id(&target_id));
+            let mut pending = shared
+                .pending_connects
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !session_id.is_empty() {
+                if let Some(waiter) = pending.remove(&session_id) {
+                    let _ = waiter.tx.try_send(Err(err_msg));
+                }
+            } else if let Some(key) = pending
+                .iter()
+                .find(|(_, v)| v.target_id == target_id)
+                .map(|(k, _)| k.clone())
+            {
+                if let Some(waiter) = pending.remove(&key) {
+                    let _ = waiter.tx.try_send(Err(err_msg));
+                }
+            }
+            IncomingAction::Continue
+        }
+        IncomingSignalMsg::WolAck {
+            request_id,
+            target_device_id,
+            ok,
+            method,
+            code,
+            message,
+        } => {
+            let norm_code = code.map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
+            let ui_error = if ok {
+                None
+            } else {
+                Some(map_wol_ack_error(norm_code.as_deref(), &message))
+            };
+            let result = WolAckResult {
+                target_device_id,
+                ok,
+                method,
+                code: norm_code,
+                message,
+                ui_error,
+            };
+            let mut pending = shared
+                .pending_wols
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(req_id) = request_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(tx) = pending.remove(req_id) {
+                    let _ = tx.try_send(Ok(result));
+                }
+            }
+            IncomingAction::Continue
+        }
+        IncomingSignalMsg::WolRelay {
+            mac_addr,
+            target_lan_addrs,
+            ..
+        } => {
+            handle_incoming_wol_relay(shared, &mac_addr, target_lan_addrs);
+            IncomingAction::Continue
+        }
+        IncomingSignalMsg::Error { code, message } => {
+            let detail = format_signal_error(&code, &message);
+            shared.fail_all_pending(&detail);
+            IncomingAction::Continue
+        }
+        IncomingSignalMsg::Kicked { reason } => {
+            shared.push_kicked_reason(reason.clone());
+            let (is_terminal, msg) = classify_kicked_reason(&reason);
+            if is_terminal {
+                IncomingAction::Terminal(msg)
+            } else {
+                IncomingAction::Disconnect {
+                    reason: msg,
+                    kicked: true,
+                }
+            }
+        }
+    }
+}
+
+fn format_signal_error(code: &str, message: &str) -> String {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        match code {
+            "remote_control_disabled" => {
+                "服务器拒绝请求 (remote_control_disabled)：对方未开启允许远程控制".to_string()
+            }
+            "assist_disabled" => {
+                "服务器拒绝请求 (assist_disabled)：对方未开启允许他人远程协助".to_string()
+            }
+            "target_in_session" => {
+                "服务器拒绝请求 (target_in_session)：目标设备正在被控制中，需要确认接管".to_string()
+            }
+            _ => format!("服务器返回错误 ({code})"),
+        }
+    } else {
+        format!("服务器拒绝请求 ({code})：{trimmed}")
+    }
+}
+
+fn clamp_utf8_bytes_clean(raw: &str, max_bytes: usize) -> String {
+    let filtered: String = raw.trim().chars().filter(|c| !c.is_control()).collect();
+    if filtered.len() <= max_bytes {
+        return filtered;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !filtered.is_char_boundary(end) {
+        end -= 1;
+    }
+    filtered[..end].to_string()
+}
+
+pub(super) fn sanitize_active_controllers_for_report(
+    controllers: Vec<ActiveControllerSummary>,
+) -> Vec<ActiveControllerSummary> {
+    controllers
+        .into_iter()
+        .take(MAX_ACTIVE_CONTROLLERS_REPORT)
+        .filter_map(|c| {
+            let sid: String = c
+                .session_id
+                .trim()
+                .chars()
+                .filter(|ch| ch.is_ascii_graphic())
+                .collect();
+            let sid = clamp_utf8_bytes_clean(&sid, 64);
+            if sid.is_empty() {
+                return None;
+            }
+            Some(ActiveControllerSummary {
+                session_id: sid,
+                controller_device_id: clamp_utf8_bytes_clean(&c.controller_device_id, 64),
+                controller_device_name: clamp_utf8_bytes_clean(&c.controller_device_name, 128),
+                controller_os: clamp_utf8_bytes_clean(&c.controller_os, 128),
+                is_owner: c.is_owner,
+                mode: clamp_utf8_bytes_clean(&c.mode, 32),
+                connected_at_ms: c.connected_at_ms,
+            })
+        })
+        .collect()
+}
+
+fn normalize_optional_addr(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn normalize_addr_list(raw: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+pub(super) fn dispatch_coord(shared: &SharedState, coord: CoordPayload) {
+    let CoordPayload {
+        session_id,
+        role,
+        peer_id,
+        peer_name,
+        peer_hostname,
+        peer_os,
+        relay_addr,
+        relay_token,
+        peer_public_addr,
+        peer_public_addrs,
+        self_public_addr,
+        peer_nat_type,
+        peer_nat_port_delta,
+        self_nat_port_range,
+        peer_nat_port_range,
+        peer_lan_addrs,
+        punch_secret,
+        start_after_ms,
+        relay_fallback_after_ms,
+        owner_grant,
+        is_owner_connection,
+        takeover,
+        is_relay_alloc,
+    } = coord;
+    let peer_name = normalize_optional_addr(peer_name);
+    let peer_hostname = normalize_optional_addr(peer_hostname);
+    let peer_os = normalize_optional_addr(peer_os);
+    let peer_public_addr = normalize_optional_addr(peer_public_addr);
+    let peer_public_addrs = normalize_addr_list(peer_public_addrs);
+    let self_public_addr = normalize_optional_addr(self_public_addr)
+        .or_else(|| shared.observed_public_addr_matching(peer_public_addr.as_deref()));
+    let nat_profile = shared.current_nat_profile();
+    let peer_nat_type = peer_nat_type
+        .as_deref()
+        .map(NatType::parse_lossy)
+        .unwrap_or(NatType::Unknown);
+    let self_nat_port_range = self_nat_port_range
+        .and_then(PortRangeHint::from_wire_pair)
+        .or(nat_profile.port_range);
+    let peer_nat_port_range = peer_nat_port_range.and_then(PortRangeHint::from_wire_pair);
+    let punch_secret = punch_secret
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let local_port = shared.local_udp_port.load(Ordering::Acquire);
+    let local_udp_port = (local_port != 0).then_some(local_port);
+
+    let is_host_role = role.eq_ignore_ascii_case("host");
+    if is_host_role {
+        shared.push_incoming(RelayIncoming {
+            session_id,
+            relay_addr,
+            relay_token,
+            peer_id,
+            peer_name,
+            peer_hostname,
+            peer_os,
+            peer_public_addr,
+            peer_public_addrs,
+            self_public_addr,
+            self_nat_type: nat_profile.nat_type,
+            self_nat_port_delta: nat_profile.port_delta,
+            self_nat_port_range,
+            peer_nat_type,
+            peer_nat_port_delta,
+            peer_nat_port_range,
+            peer_lan_addrs,
+            local_udp_port,
+            punch_secret,
+            start_after_ms,
+            relay_fallback_after_ms,
+            owner_grant,
+            is_owner_connection,
+            takeover,
+            is_relay_alloc,
+        });
+        return;
+    }
+
+    if !role.is_empty() && !role.eq_ignore_ascii_case("client") {
+        // 未知角色直接丢弃，绝不误入 incoming 队列或污染出站连接。
+        return;
+    }
+
+    let mut pending = shared
+        .pending_connects
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let matched = if !session_id.is_empty() {
+        pending.remove(&session_id)
+    } else if role.eq_ignore_ascii_case("client") {
+        let key = pending
+            .iter()
+            .find(|(_, v)| v.target_id == peer_id)
+            .map(|(k, _)| k.clone());
+        key.and_then(|k| pending.remove(&k))
+    } else {
+        None
+    };
+    if let Some(waiter) = matched {
+        let _ = waiter.tx.try_send(Ok(ConnectGrant {
+            session_id,
+            relay_addr,
+            relay_token,
+            target_id: peer_id,
+            peer_public_addr,
+            peer_public_addrs,
+            self_public_addr,
+            self_nat_type: nat_profile.nat_type,
+            self_nat_port_delta: nat_profile.port_delta,
+            self_nat_port_range,
+            peer_nat_type,
+            peer_nat_port_delta,
+            peer_nat_port_range,
+            peer_lan_addrs,
+            local_udp_port,
+            punch_secret,
+            start_after_ms,
+            relay_fallback_after_ms,
+            owner_grant,
+            is_owner_connection,
+        }));
+    }
+    // 未匹配的 client / 空角色协调消息干净丢弃，绝不推入 incoming。
+}
+
+fn pick_relay_addr(
+    msg_relay_addr: &str,
+    registered_relay_addr: &str,
+    server_host: &str,
+    relay_port: u16,
+    default_relay_addr: &str,
+) -> String {
+    if !msg_relay_addr.trim().is_empty() {
+        return resolve_advertised_addr(msg_relay_addr, server_host, relay_port);
+    }
+    if !registered_relay_addr.trim().is_empty() {
+        return registered_relay_addr.to_string();
+    }
+    default_relay_addr.to_string()
+}
+
+pub(super) fn send_heartbeat_frame(
+    shared: &SharedState,
+    lan_addrs: Vec<String>,
+) -> Result<(), String> {
+    let (nat_type, nat_port_delta, nat_port_range) = shared.current_nat_wire_fields();
+    let rtt_ms = shared.current_rtt_ms();
+    *shared
+        .last_heartbeat_sent_at
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    let hb = OutgoingSignalMsg::Heartbeat {
+        lan_addrs,
+        mac_addr: shared.current_mac_addr_opt(),
+        wol_enabled: shared.current_wol_enabled_opt(),
+        nat_type,
+        nat_port_delta,
+        nat_port_range,
+        rtt_ms,
+    };
+    shared.send_msg(&hb)
+}
+
+fn map_wol_ack_error(code: Option<&str>, message: &str) -> crate::ui_error::UiError {
+    let platform = crate::ui_error::current_platform();
+    let detail = if message.trim().is_empty() {
+        code.map(|c| c.to_string())
+    } else {
+        Some(message.trim().to_string())
+    };
+    let canonical = match code.map(|c| c.trim().to_ascii_lowercase()).as_deref() {
+        Some("wol_disabled") => crate::ui_error::codes::WOL_DISABLED,
+        Some("wol_no_relay_peer") => crate::ui_error::codes::WOL_NO_RELAY_PEER,
+        Some("wol_send_failed") => crate::ui_error::codes::WOL_SEND_FAILED,
+        Some("rate_limited") => crate::ui_error::codes::NETWORK_RATE_LIMITED,
+        Some("unauthorized") => crate::ui_error::codes::AUTH_UNAUTHORIZED,
+        Some("forbidden") => crate::ui_error::codes::AUTH_FORBIDDEN,
+        Some("device_not_found") => crate::ui_error::codes::SIGNAL_PEER_NOT_FOUND,
+        Some("device_disabled") => crate::ui_error::codes::DEVICE_DISABLED,
+        Some("invalid_input") => crate::ui_error::codes::VALIDATION_INVALID_INPUT,
+        Some(other) => crate::ui_error::resolve_wire_alias(other)
+            .unwrap_or(crate::ui_error::codes::WOL_SEND_FAILED),
+        None => crate::ui_error::codes::WOL_SEND_FAILED,
+    };
+    crate::ui_error::resolve_ui_error(canonical, platform, &[], None, detail)
+}
+
+struct WolRelayInflightGuard(Arc<AtomicUsize>);
+
+impl Drop for WolRelayInflightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn handle_incoming_wol_relay(shared: &SharedState, mac_addr: &str, target_lan_addrs: Vec<String>) {
+    let Some(norm_mac) = crate::wol::normalize_mac_addr(mac_addr) else {
+        return;
+    };
+    let clean_addrs = sanitize_lan_addrs(&target_lan_addrs);
+
+    // 滑动时间窗频率限制（每 10 秒最多 10 次）防恶意或异常刷包。
+    {
+        let now = Instant::now();
+        let mut hist = shared
+            .wol_relay_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        while let Some(&front) = hist.front() {
+            if now.saturating_duration_since(front) >= WOL_RELAY_RATE_WINDOW {
+                hist.pop_front();
+            } else {
+                break;
+            }
+        }
+        if hist.len() >= WOL_RELAY_RATE_MAX {
+            return;
+        }
+        hist.push_back(now);
+    }
+
+    // 并发线程数上限控制（最多 4 个在途代发线程），CAS 原子占位。
+    let inflight = Arc::clone(&shared.wol_relay_inflight);
+    loop {
+        let cur = inflight.load(Ordering::Acquire);
+        if cur >= MAX_CONCURRENT_WOL_RELAYS {
+            return;
+        }
+        if inflight
+            .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            break;
+        }
+    }
+
+    #[cfg(test)]
+    let test_sink = shared
+        .wol_relay_test_sink
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+
+    let spawn_res = thread::Builder::new()
+        .name("rc-wol-relay".to_string())
+        .spawn(move || {
+            let _guard = WolRelayInflightGuard(inflight);
+            #[cfg(test)]
+            if let Some(sink) = test_sink {
+                let _ = sink.send((norm_mac, clean_addrs));
+                return;
+            }
+            let _ = crate::wol::send_magic_packet(&norm_mac, &clean_addrs);
+        });
+    if spawn_res.is_err() {
+        shared.wol_relay_inflight.fetch_sub(1, Ordering::AcqRel);
+    }
+}

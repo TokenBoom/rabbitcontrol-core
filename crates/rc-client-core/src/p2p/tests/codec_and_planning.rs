@@ -1,0 +1,636 @@
+use super::*;
+
+#[test]
+fn punch_packet_encode_decode_and_reject_invalid() {
+    let hash = derive_session_hash("sess-p2p-001");
+    let pkt = PunchPacket {
+        version: PUNCH_VERSION,
+        role: P2pRole::Host,
+        ack: true,
+        session_hash: hash,
+        nonce: [1, 2, 3, 4, 5, 6],
+    };
+    let wire = encode_punch_packet(&pkt);
+    assert_eq!(wire.len(), PUNCH_PACKET_LEN);
+    assert_eq!(&wire[0..4], PUNCH_MAGIC);
+    assert_eq!(decode_punch_packet(&wire), Some(pkt));
+
+    // 截断或超长拒绝
+    assert!(decode_punch_packet(&wire[..PUNCH_PACKET_LEN - 1]).is_none());
+    let mut oversized = wire.to_vec();
+    oversized.push(0);
+    assert!(decode_punch_packet(&oversized).is_none());
+
+    // 错误魔数拒绝
+    let mut bad_magic = wire;
+    bad_magic[0] = b'X';
+    assert!(decode_punch_packet(&bad_magic).is_none());
+
+    // 错误版本拒绝
+    let mut bad_ver = wire;
+    bad_ver[4] = 2;
+    assert!(decode_punch_packet(&bad_ver).is_none());
+
+    // 非法角色字节拒绝
+    let mut bad_role = wire;
+    bad_role[5] = 9;
+    assert!(decode_punch_packet(&bad_role).is_none());
+
+    // 非法 ack 字节拒绝
+    let mut bad_ack = wire;
+    bad_ack[6] = 2;
+    assert!(decode_punch_packet(&bad_ack).is_none());
+
+    // session_hash 确定性且区分不同 session_id
+    assert_eq!(derive_session_hash("sess-p2p-001"), hash);
+    assert_ne!(derive_session_hash("sess-p2p-002"), hash);
+}
+
+#[test]
+fn parse_candidate_addrs_prefers_lan_dedups_and_filters_invalid() {
+    let candidates = P2pCandidates {
+        session_id: "s1".to_string(),
+        peer_public_addr: Some("198.51.100.22:60123".to_string()),
+        peer_lan_addrs: vec![
+            "  ".to_string(),
+            "not-an-addr".to_string(),
+            "0.0.0.0:9901".to_string(),
+            "192.168.1.20:0".to_string(),
+            "[::]:9901".to_string(),
+            "192.168.1.20:50000".to_string(),
+            "192.168.1.20:50000".to_string(),          // 重复
+            "[::ffff:192.168.1.20]:50000".to_string(), // IPv4-mapped 同地址去重
+            "10.0.0.8:50001".to_string(),
+        ],
+        local_udp_port: None,
+        ..Default::default()
+    };
+    let parsed = parse_candidate_addrs(&candidates);
+    assert_eq!(
+        parsed,
+        vec![
+            "192.168.1.20:50000".parse::<SocketAddr>().unwrap(),
+            "10.0.0.8:50001".parse::<SocketAddr>().unwrap(),
+            "198.51.100.22:60123".parse::<SocketAddr>().unwrap(),
+        ]
+    );
+
+    // 若 public 与某个 LAN 重复，仍只保留首次（LAN 优先位）
+    let dup_pub = P2pCandidates {
+        session_id: "s2".to_string(),
+        peer_public_addr: Some("192.168.1.20:50000".to_string()),
+        peer_lan_addrs: vec!["192.168.1.20:50000".to_string()],
+        local_udp_port: None,
+        ..Default::default()
+    };
+    assert_eq!(
+        parse_candidate_addrs(&dup_pub),
+        vec!["192.168.1.20:50000".parse::<SocketAddr>().unwrap()]
+    );
+}
+
+#[test]
+fn parse_candidate_addrs_merges_peer_public_addrs_with_priority_v6_lan_v4() {
+    assert_eq!(DEFAULT_PUNCH_TIMEOUT, Duration::from_millis(2_400));
+
+    let candidates = P2pCandidates {
+        session_id: "merge-priority".to_string(),
+        peer_public_addr: Some("203.0.113.5:60000".to_string()),
+        peer_public_addrs: vec![
+            "198.51.100.22:60123".to_string(),
+            "[2001:db8::1]:60123".to_string(),
+            "[::ffff:198.51.100.22]:60123".to_string(), // 与 IPv4 去重
+            "[fe80::1]:60123".to_string(),              // 非全球单播 IPv6 归入 LAN 档
+        ],
+        peer_lan_addrs: vec![
+            "192.168.1.20:50000".to_string(),
+            "10.0.0.8:50001".to_string(),
+            "203.0.113.5:60000".to_string(), // 去重
+        ],
+        local_udp_port: None,
+        ..Default::default()
+    };
+
+    let parsed = parse_candidate_addrs(&candidates);
+    assert_eq!(
+        parsed,
+        vec![
+            "[2001:db8::1]:60123".parse::<SocketAddr>().unwrap(),
+            "[fe80::1]:60123".parse::<SocketAddr>().unwrap(),
+            "192.168.1.20:50000".parse::<SocketAddr>().unwrap(),
+            "10.0.0.8:50001".parse::<SocketAddr>().unwrap(),
+            "198.51.100.22:60123".parse::<SocketAddr>().unwrap(),
+            "203.0.113.5:60000".parse::<SocketAddr>().unwrap(),
+        ]
+    );
+}
+
+#[test]
+fn should_use_aux_sockets_only_on_symmetric_to_cone_or_unknown() {
+    assert!(!should_use_aux_sockets(
+        NatType::ConeVerified,
+        NatType::ApdmRandom
+    ));
+    assert!(!should_use_aux_sockets(
+        NatType::ConeUnverified,
+        NatType::ApdmSeq
+    ));
+    assert!(!should_use_aux_sockets(
+        NatType::ConeVerified,
+        NatType::ConeVerified
+    ));
+    assert!(!should_use_aux_sockets(
+        NatType::ConeUnverified,
+        NatType::Unknown
+    ));
+    assert!(!should_use_aux_sockets(
+        NatType::Unknown,
+        NatType::ConeVerified
+    ));
+    assert!(!should_use_aux_sockets(
+        NatType::ApdmRandom,
+        NatType::ApdmRandom
+    ));
+    assert!(!should_use_aux_sockets(NatType::AdmSeq, NatType::ApdmSeq));
+
+    assert!(should_use_aux_sockets(
+        NatType::ApdmRandom,
+        NatType::ConeVerified
+    ));
+    assert!(should_use_aux_sockets(NatType::AdmRandom, NatType::Unknown));
+    assert!(should_use_aux_sockets(
+        NatType::ApdmSeq,
+        NatType::ConeUnverified
+    ));
+    assert!(should_use_aux_sockets(NatType::AdmSeq, NatType::Unknown));
+}
+
+#[test]
+fn has_global_v6_or_explicit_lan_rejects_link_local_and_ula_v6() {
+    let empty = P2pCandidates::default();
+    assert!(!has_global_v6_or_explicit_lan(
+        &empty,
+        &[
+            "[fe80::1]:50000".parse().unwrap(),
+            "[fc00::1]:50000".parse().unwrap(),
+            "[fd12:3456::1]:50000".parse().unwrap(),
+            "198.51.100.10:50000".parse().unwrap(),
+        ]
+    ));
+    assert!(has_global_v6_or_explicit_lan(
+        &empty,
+        &["[2001:db8::1]:50000".parse().unwrap()]
+    ));
+    let with_lan = P2pCandidates {
+        peer_lan_addrs: vec!["192.168.1.20:50000".to_string()],
+        ..Default::default()
+    };
+    assert!(has_global_v6_or_explicit_lan(&with_lan, &[]));
+}
+
+#[test]
+fn filter_cross_site_lan_addrs_filters_private_on_diff_public_ip_and_preserves_otherwise() {
+    let lan = vec![
+        "192.168.1.20:50000".to_string(),
+        "10.0.0.8:50001".to_string(),
+        "172.16.1.9:50002".to_string(),
+        "100.64.1.2:50003".to_string(),
+        "169.254.1.2:50004".to_string(),
+        "127.0.0.1:50005".to_string(),
+        "[fe80::1]:50006".to_string(),
+        "[fd00::1]:50007".to_string(),
+        "192.168.1.20:50000".to_string(),     // 重复私网应去重
+        "0.0.0.0:50008".to_string(),          // 未指定 IP 拒绝
+        "192.168.1.21:0".to_string(),         // 0 端口拒绝
+        "224.0.0.1:50009".to_string(),        // 组播拒绝
+        "[ff02::1]:50010".to_string(),        // IPv6 组播拒绝
+        "203.0.113.45:51234".to_string(),     // UPnP 公网 IPv4
+        "[240e:3b0:1::10]:51235".to_string(), // 全球单播 IPv6
+    ];
+
+    // 公网 IPv4 不同 -> 先保留全部可路由公网 IPv4 / 全球 IPv6，再作为低优先级兜底追加最多 4 条合法私网/CGNAT 地址；
+    // 剔除 169.254/fe80 链路本地、127.0.0.1 回环、0 端口、未指定、组播与重复项。
+    let filtered =
+        filter_cross_site_lan_addrs(&lan, &["198.51.100.22:60000"], &["203.0.113.9:60001"]);
+    assert_eq!(
+        filtered,
+        vec![
+            "203.0.113.45:51234".to_string(),
+            "[240e:3b0:1::10]:51235".to_string(),
+            "192.168.1.20:50000".to_string(),
+            "10.0.0.8:50001".to_string(),
+            "172.16.1.9:50002".to_string(),
+            "100.64.1.2:50003".to_string(),
+        ]
+    );
+
+    // 同公网 IP -> 原样保留 RFC 1918
+    assert_eq!(
+        filter_cross_site_lan_addrs(&lan, &["198.51.100.22:60000"], &["198.51.100.22:60001"],),
+        lan
+    );
+
+    // 跨族 (v6, v4) -> 原样保留 RFC 1918
+    assert_eq!(
+        filter_cross_site_lan_addrs(&lan, &["[240e:3b0:1::20]:60000"], &["203.0.113.9:60001"],),
+        lan
+    );
+}
+
+#[test]
+fn rcp2_v2_packet_encode_decode_hmac_verify_and_tamper_rejection() {
+    let secret_hex = "0123456789abcdef0123456789abcdef";
+    let secret = parse_punch_secret(Some(secret_hex)).expect("valid secret hex");
+    assert_eq!(
+        parse_punch_secret(Some("  0123456789ABCDEF0123456789ABCDEF  ")),
+        Some(secret)
+    );
+    assert!(parse_punch_secret(None).is_none());
+    assert!(parse_punch_secret(Some("")).is_none());
+    assert!(parse_punch_secret(Some("012345")).is_none());
+    assert!(parse_punch_secret(Some("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")).is_none());
+
+    let sh = derive_session_hash_v2("sess-rcp2-v2");
+    assert_eq!(sh, derive_session_hash_v2("sess-rcp2-v2"));
+    assert_ne!(sh, derive_session_hash_v2("sess-rcp2-v2-other"));
+
+    let sender_nonce = [1, 2, 3, 4, 5, 6, 7, 8];
+    let echo_nonce = [9, 10, 11, 12, 13, 14, 15, 16];
+    let wire = encode_punch_packet_v2(P2pRole::Client, true, sh, sender_nonce, echo_nonce, &secret);
+    assert_eq!(wire.len(), PUNCH_V2_PACKET_LEN);
+    assert_eq!(&wire[0..4], PUNCH_MAGIC);
+    assert_eq!(wire[4], PUNCH_VERSION_V2);
+    assert_eq!(wire[5], P2pRole::Client as u8);
+    assert_eq!(wire[6], PUNCH_V2_FLAG_ACK);
+    assert_eq!(wire[7], 0);
+    assert_eq!(&wire[8..16], &sh);
+    assert_eq!(&wire[16..24], &sender_nonce);
+    assert_eq!(&wire[24..32], &echo_nonce);
+
+    let decoded = decode_and_verify_punch_packet_v2(&wire, &secret).expect("valid v2");
+    assert_eq!(decoded.version, PUNCH_VERSION_V2);
+    assert_eq!(decoded.role, P2pRole::Client);
+    assert_eq!(decoded.flags, PUNCH_V2_FLAG_ACK);
+    assert_eq!(decoded.reserved, 0);
+    assert_eq!(decoded.session_hash, sh);
+    assert_eq!(decoded.sender_nonce, sender_nonce);
+    assert_eq!(decoded.echo_nonce, echo_nonce);
+
+    // 错误密钥 / 篡改载荷 / 篡改 MAC / 非法字段均拒绝
+    let wrong_secret = [0xAAu8; 16];
+    assert!(decode_and_verify_punch_packet_v2(&wire, &wrong_secret).is_none());
+
+    let mut tampered_body = wire;
+    tampered_body[16] ^= 0x01;
+    assert!(decode_and_verify_punch_packet_v2(&tampered_body, &secret).is_none());
+
+    let mut tampered_mac = wire;
+    tampered_mac[47] ^= 0x80;
+    assert!(decode_and_verify_punch_packet_v2(&tampered_mac, &secret).is_none());
+
+    let mut bad_reserved = wire;
+    bad_reserved[7] = 1;
+    assert!(decode_and_verify_punch_packet_v2(&bad_reserved, &secret).is_none());
+
+    let mut bad_flags = wire;
+    bad_flags[6] = 0x02;
+    assert!(decode_and_verify_punch_packet_v2(&bad_flags, &secret).is_none());
+
+    assert!(decode_and_verify_punch_packet_v2(&wire[..47], &secret).is_none());
+}
+
+#[test]
+fn build_predicted_targets_prioritizes_peer_nat_port_range() {
+    let candidates = P2pCandidates {
+        session_id: "range-hint-pred".to_string(),
+        peer_public_addr: Some("198.51.100.20:50005".to_string()),
+        peer_nat_type: NatType::ApdmRandom,
+        peer_nat_port_range: Some(PortRangeHint::Custom {
+            min: 50000,
+            max: 50031,
+        }),
+        ..Default::default()
+    };
+    let predicted = build_predicted_targets(&candidates, &[], false);
+    assert_eq!(predicted.len(), 512);
+    assert!(predicted[..31]
+        .iter()
+        .all(|a| (50000..=50031).contains(&a.port())));
+}
+
+#[test]
+fn start_after_delay_clamps_to_500ms_and_aborts_immediately_on_cancel() {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_bg = Arc::clone(&cancel);
+    let jh = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(20));
+        cancel_bg.store(true, Ordering::Release);
+    });
+    let started = Instant::now();
+    let res = wait_start_after_delay(
+        Some(10_000),
+        started + Duration::from_secs(5),
+        cancel.as_ref(),
+    );
+    jh.join().unwrap();
+    assert!(res.is_err());
+    assert!(
+        started.elapsed() < Duration::from_millis(400),
+        "cancel must interrupt start_after_ms quickly, took {:?}",
+        started.elapsed()
+    );
+
+    let cancel_ok = AtomicBool::new(false);
+    let t0 = Instant::now();
+    wait_start_after_delay(Some(5_000), t0 + Duration::from_secs(5), &cancel_ok).unwrap();
+    let waited = t0.elapsed();
+    assert!(
+        waited >= Duration::from_millis(450) && waited < Duration::from_millis(750),
+        "start_after_ms=5000 must clamp to 500ms, waited {waited:?}"
+    );
+}
+
+#[test]
+fn select_punch_strategy_matrix_matches_item3_design() {
+    let base_target: SocketAddr = "198.51.100.10:40000".parse().unwrap();
+    let targets = vec![base_target];
+
+    // 1. ConeVerified <-> ConeVerified => DirectOnly
+    let c1 = P2pCandidates {
+        peer_public_addr: Some(base_target.to_string()),
+        self_nat_type: NatType::ConeVerified,
+        peer_nat_type: NatType::ConeVerified,
+        ..Default::default()
+    };
+    assert!(matches!(
+        select_punch_strategy(P2pRole::Host, &c1, &targets, false),
+        PunchStrategy::DirectOnly
+    ));
+
+    // 2. AdmSeq <-> AdmSeq => MainScanImmediate (0 aux)
+    let c2 = P2pCandidates {
+        peer_public_addr: Some(base_target.to_string()),
+        self_nat_type: NatType::AdmSeq,
+        peer_nat_type: NatType::AdmSeq,
+        peer_nat_port_delta: Some(2),
+        ..Default::default()
+    };
+    match select_punch_strategy(P2pRole::Host, &c2, &targets, false) {
+        PunchStrategy::MainScanImmediate { scan_targets } => {
+            assert!(!scan_targets.is_empty());
+        }
+        other => panic!("expected MainScanImmediate, got {other:?}"),
+    }
+
+    // 3. Cone* <-> ApdmSeq => Cone scans at t=0; Sym spawns 8 aux
+    let c3_cone = P2pCandidates {
+        peer_public_addr: Some(base_target.to_string()),
+        self_nat_type: NatType::ConeVerified,
+        peer_nat_type: NatType::ApdmSeq,
+        peer_nat_port_delta: Some(3),
+        ..Default::default()
+    };
+    assert!(matches!(
+        select_punch_strategy(P2pRole::Host, &c3_cone, &targets, false),
+        PunchStrategy::MainScanImmediate { .. }
+    ));
+    let c3_sym = P2pCandidates {
+        peer_public_addr: Some(base_target.to_string()),
+        self_nat_type: NatType::ApdmSeq,
+        peer_nat_type: NatType::ConeUnverified,
+        ..Default::default()
+    };
+    match select_punch_strategy(P2pRole::Client, &c3_sym, &targets, false) {
+        PunchStrategy::AuxPersistent {
+            aux_count,
+            scan_targets,
+            ..
+        } => {
+            assert_eq!(aux_count, AUX_SEQ_TO_CONE_COUNT);
+            assert!(scan_targets.is_empty());
+        }
+        other => panic!("expected AuxPersistent(8), got {other:?}"),
+    }
+
+    // 4. ApdmSeq <-> ApdmSeq => DirectedRendezvous (delta=1 -> 48 aux, delta=3 -> 24 aux x 3 targets)
+    let c4_d1 = P2pCandidates {
+        peer_public_addr: Some(base_target.to_string()),
+        self_nat_type: NatType::ApdmSeq,
+        peer_nat_type: NatType::ApdmSeq,
+        peer_nat_port_delta: Some(1),
+        ..Default::default()
+    };
+    match select_punch_strategy(P2pRole::Host, &c4_d1, &targets, false) {
+        PunchStrategy::DirectedRendezvous {
+            aux_count,
+            aux_targets,
+        } => {
+            assert_eq!(aux_count, AUX_APDM_SEQ_DELTA1_COUNT);
+            assert_eq!(aux_targets.len(), 1);
+            assert_eq!(aux_targets[0].port(), 40024);
+        }
+        other => panic!("expected DirectedRendezvous(48), got {other:?}"),
+    }
+    let c4_d3 = P2pCandidates {
+        peer_public_addr: Some(base_target.to_string()),
+        self_nat_type: NatType::ApdmSeq,
+        peer_nat_type: NatType::ApdmSeq,
+        peer_nat_port_delta: Some(3),
+        ..Default::default()
+    };
+    match select_punch_strategy(P2pRole::Host, &c4_d3, &targets, false) {
+        PunchStrategy::DirectedRendezvous {
+            aux_count,
+            aux_targets,
+        } => {
+            assert_eq!(aux_count, AUX_APDM_SEQ_DELTA2_4_COUNT);
+            assert_eq!(aux_targets.len(), 3);
+            assert_eq!(
+                aux_targets.iter().map(SocketAddr::port).collect::<Vec<_>>(),
+                vec![40072, 40073, 40074]
+            );
+        }
+        other => panic!("expected DirectedRendezvous(24, 3 targets), got {other:?}"),
+    }
+
+    // 5. Cone* <-> ApdmRandom => TwoWaveConeScan / TwoWaveBirthdayAux
+    let c5_cone = P2pCandidates {
+        peer_public_addr: Some(base_target.to_string()),
+        self_nat_type: NatType::ConeVerified,
+        peer_nat_type: NatType::ApdmRandom,
+        peer_nat_port_range: Some(PortRangeHint::LinuxEphemeral),
+        ..Default::default()
+    };
+    match select_punch_strategy(P2pRole::Host, &c5_cone, &targets, false) {
+        PunchStrategy::TwoWaveConeScan {
+            wave1_targets,
+            wave2_targets,
+        } => {
+            assert_eq!(wave1_targets.len(), CONE_SCAN_BUDGET_PER_WAVE);
+            assert_eq!(wave2_targets.len(), CONE_SCAN_BUDGET_PER_WAVE);
+        }
+        other => panic!("expected TwoWaveConeScan, got {other:?}"),
+    }
+    let c5_sym = P2pCandidates {
+        peer_public_addr: Some(base_target.to_string()),
+        self_nat_type: NatType::ApdmRandom,
+        peer_nat_type: NatType::ConeVerified,
+        ..Default::default()
+    };
+    match select_punch_strategy(P2pRole::Client, &c5_sym, &targets, false) {
+        PunchStrategy::TwoWaveBirthdayAux { aux_count } => {
+            assert_eq!(aux_count, MAX_AUX_SOCKETS_HARD_CAP);
+        }
+        other => panic!("expected TwoWaveBirthdayAux(96), got {other:?}"),
+    }
+
+    // 6. ConeUnverified <-> ConeUnverified => ConeUnverifiedProgressive
+    let c6 = P2pCandidates {
+        peer_public_addr: Some(base_target.to_string()),
+        self_nat_type: NatType::ConeUnverified,
+        peer_nat_type: NatType::ConeUnverified,
+        ..Default::default()
+    };
+    match select_punch_strategy(P2pRole::Host, &c6, &targets, false) {
+        PunchStrategy::ConeUnverifiedProgressive {
+            narrow_targets,
+            wide_targets,
+            ..
+        } => {
+            assert_eq!(narrow_targets.len(), 64);
+            assert_eq!(wide_targets.len(), CONE_SCAN_BUDGET_PER_WAVE);
+        }
+        other => panic!("expected ConeUnverifiedProgressive, got {other:?}"),
+    }
+
+    // 7. 即使携带 Global IPv6 或 peer_lan_addrs，非 Public/双 ConeVerified 组合绝不能退化为 DirectOnly
+    let v6_target: SocketAddr = "[2001:db8::10]:40000".parse().unwrap();
+    let mixed_targets = vec![v6_target, normalize_addr_for_socket(base_target, true)];
+
+    let c7_apdm_cone = P2pCandidates {
+        peer_public_addr: Some(base_target.to_string()),
+        peer_lan_addrs: vec!["192.168.1.50:40000".to_string(), v6_target.to_string()],
+        self_nat_type: NatType::ApdmSeq,
+        peer_nat_type: NatType::ConeVerified,
+        ..Default::default()
+    };
+    assert!(matches!(
+        select_punch_strategy(P2pRole::Client, &c7_apdm_cone, &mixed_targets, true),
+        PunchStrategy::AuxPersistent { .. }
+    ));
+
+    let c7_cone_apdm = P2pCandidates {
+        peer_public_addr: Some(base_target.to_string()),
+        peer_lan_addrs: vec!["192.168.1.50:40000".to_string(), v6_target.to_string()],
+        self_nat_type: NatType::ConeVerified,
+        peer_nat_type: NatType::ApdmSeq,
+        peer_nat_port_delta: Some(2),
+        ..Default::default()
+    };
+    assert!(matches!(
+        select_punch_strategy(P2pRole::Host, &c7_cone_apdm, &mixed_targets, true),
+        PunchStrategy::MainScanImmediate { .. }
+    ));
+
+    let c7_unverified = P2pCandidates {
+        peer_public_addr: Some(base_target.to_string()),
+        peer_lan_addrs: vec!["192.168.1.50:40000".to_string(), v6_target.to_string()],
+        self_nat_type: NatType::ConeUnverified,
+        peer_nat_type: NatType::ConeUnverified,
+        ..Default::default()
+    };
+    assert!(matches!(
+        select_punch_strategy(P2pRole::Host, &c7_unverified, &mixed_targets, true),
+        PunchStrategy::ConeUnverifiedProgressive { .. }
+    ));
+}
+
+#[test]
+fn wave2_and_phase2b_swap_timestamps_align_for_client_8s_and_host_14s() {
+    let start = Instant::now();
+
+    // Client (8s) 与 Host (14s) 在 >= 4s 时必须精确同步在 +2500ms 切入 Wave 2
+    let w2_client = compute_wave2_at(start, P2P_ONLY_PUNCH_TIMEOUT).unwrap();
+    let w2_host = compute_wave2_at(start, Duration::from_secs(14)).unwrap();
+    assert_eq!(w2_client.duration_since(start), WAVE2_FIXED_SWITCH_ELAPSED);
+    assert_eq!(w2_host.duration_since(start), WAVE2_FIXED_SWITCH_ELAPSED);
+
+    // 短超时 (1000ms..4000ms) 保留 remaining / 2，避免破坏短超时单测
+    let w2_short = compute_wave2_at(start, Duration::from_millis(1_400)).unwrap();
+    assert_eq!(w2_short.duration_since(start), Duration::from_millis(700));
+    assert!(compute_wave2_at(start, Duration::from_millis(900)).is_none());
+
+    // Phase 2b 角色互换在 Client (8s) 与 Host (14s) 均精确落在 punch_start + 3.2s
+    let swap_client = compute_p2b_swap_at(
+        start,
+        P2P_ONLY_PUNCH_TIMEOUT,
+        start + P2P_ONLY_PUNCH_TIMEOUT,
+    )
+    .unwrap();
+    let swap_host = compute_p2b_swap_at(
+        start,
+        Duration::from_secs(14),
+        start + Duration::from_secs(14),
+    )
+    .unwrap();
+    let expected_swap = PHASE2A_END + PHASE2B_ROLE_SWAP_AFTER;
+    assert_eq!(expected_swap, Duration::from_millis(3_200));
+    assert_eq!(swap_client.duration_since(start), expected_swap);
+    assert_eq!(swap_host.duration_since(start), expected_swap);
+
+    // 低于 PHASE2B_MIN_TOTAL_TIMEOUT (5s) 时不触发互换
+    assert!(compute_p2b_swap_at(
+        start,
+        Duration::from_secs(4),
+        start + Duration::from_secs(4)
+    )
+    .is_none());
+}
+
+#[test]
+fn punch_timeout_error_includes_diagnostic_details_and_p2p_only_constant() {
+    assert_eq!(P2P_ONLY_PUNCH_TIMEOUT, Duration::from_secs(8));
+
+    let blackhole_port = reserve_ephemeral_udp_port();
+    let wanted_port = reserve_ephemeral_udp_port();
+    let cand = P2pCandidates {
+        session_id: "diag-timeout".to_string(),
+        peer_public_addr: Some(format!("127.0.0.1:{blackhole_port}")),
+        local_udp_port: Some(wanted_port),
+        self_nat_type: NatType::ConeVerified,
+        peer_nat_type: NatType::ConeVerified,
+        punch_secret: Some("00112233445566778899aabbccddeeff".to_string()),
+        ..Default::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let err = punch_udp_pair(P2pRole::Client, &cand, Duration::from_millis(80), &cancel)
+        .expect_err("unreachable peer must fail with timeout diagnostic");
+    assert!(
+        err.starts_with("P2P UDP 打洞超时"),
+        "unexpected timeout prefix: {err}"
+    );
+    let expected_local = format!("local={wanted_port}(want={wanted_port}) rx=0");
+    for needle in [
+        "self_nat=ConeVerified",
+        "peer_nat=ConeVerified",
+        "strategy=DirectOnly",
+        "auth=v2",
+        "targets=1(",
+        expected_local.as_str(),
+    ] {
+        assert!(
+            err.contains(needle),
+            "timeout error `{err}` missing `{needle}`"
+        );
+    }
+
+    // AckRateLimiter 按 SocketAddr 维度限频：同 IP 不同端口互不挤占 20ms 配额
+    let mut limiter = AckRateLimiter::default();
+    let now = Instant::now();
+    let ep1: SocketAddr = "198.51.100.44:50001".parse().unwrap();
+    let ep2: SocketAddr = "198.51.100.44:50002".parse().unwrap();
+    let ep1_v6_mapped: SocketAddr = "[::ffff:198.51.100.44]:50001".parse().unwrap();
+    assert!(limiter.allow_reply(ep1, now));
+    assert!(!limiter.allow_reply(ep1_v6_mapped, now));
+    assert!(limiter.allow_reply(ep2, now));
+}

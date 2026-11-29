@@ -1,0 +1,126 @@
+#![allow(unused_imports)]
+
+mod addr_and_port_hold;
+mod connect_and_dispatch;
+mod nat_classification;
+mod policy_and_wol;
+mod reconnect_and_tls;
+mod timeout_upnp_and_proxy;
+
+pub(super) use std::collections::{HashMap, VecDeque};
+pub(super) use std::io::{self, ErrorKind, Read, Write};
+pub(super) use std::net::{
+    IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket,
+};
+pub(super) use std::sync::atomic::{
+    AtomicBool, AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+};
+pub(super) use std::sync::{mpsc, Arc, Condvar, Mutex};
+pub(super) use std::thread;
+pub(super) use std::time::{Duration, Instant};
+
+pub(super) use crate::nat::{canonicalize_socket_addr, NatProfile, NatType, PortRangeHint};
+pub(super) use crate::server_config::{ServerConfig, ServerConnectionState, ServerStatusSnapshot};
+pub(super) use crate::upnp::{UpnpMappingLease, UpnpProtocol, UpnpStatus};
+
+pub(super) use super::addr::{
+    effective_lan_addrs, resolve_advertised_addr, resolve_dual_stack_udp_target,
+    resolve_udp_probe_target, sanitize_hostname, sanitize_lan_addrs, split_public_and_lan_addrs,
+};
+pub(super) use super::dispatch::{
+    classify_auth_revocation_kick, classify_kicked_reason, dispatch_coord, handle_incoming_message,
+    sanitize_active_controllers_for_report,
+};
+pub(super) use super::handle::SignalClientHandle;
+pub(super) use super::port_hold::{
+    acquire_local_udp_port_for_p2p, active_udp_probe_slots, set_external_udp_port_hold_hook,
+    ExternalUdpPortHoldHook, LocalUdpPortHoldGuard, P2pHeldTransport,
+};
+pub(super) use super::shared_state::SharedState;
+pub(super) use super::transport::{
+    dial_tcp, is_connect_in_progress, probe_server_connectivity,
+    probe_server_connectivity_with_proxy, should_reset_backoff, DialError, SignalWriter,
+};
+pub(super) use super::types::{
+    ActiveControllerSummary, ConnectGrant, CoordPayload, DeviceStatusEvent,
+    DeviceWolCapabilityEvent, ForceDisconnectEvent, IncomingAction, IncomingSignalMsg,
+    OutgoingSignalMsg, PendingConnect, RelayIncoming, SignalClientOptions, SignalTiming,
+    TokenProvider, TokenRefresher, WolAckResult, ASSIST_FALSE, ASSIST_TRUE, ASSIST_UNSET,
+    FAST_RECONNECT_DELAY, HEARTBEAT_INTERVAL, MAX_ACTIVE_CONTROLLERS_REPORT, MAX_HOSTNAME_BYTES,
+    MAX_LAN_ADDRS, MAX_LAN_ADDR_BYTES, MAX_SIGNAL_FRAME_LEN, RECONNECT_BACKOFFS, REMOTE_CTRL_FALSE,
+    REMOTE_CTRL_TRUE, REMOTE_CTRL_UNSET, SERVER_ACTIVITY_TIMEOUT, STABLE_CONNECTION_THRESHOLD,
+    TIMEOUT_RECONNECT_ACTIVITY_GRACE, TIMEOUT_RECONNECT_COOLDOWN, WOL_FALSE, WOL_TRUE, WOL_UNSET,
+};
+pub(super) use super::udp_probe::{
+    build_udp_probe_packet, build_udp_probe_packet_v2, parse_udp_answer_packet,
+    ExternalMappingCheck, PersistentUdpProbe, RECENT_LIGHTWEIGHT_NONCE_CAP, SELF_CHECK_RETRY_WAITS,
+    UDP_ANSWER_MAGIC, UDP_ANSWER_VERSION, UDP_PROBE_LEN, UDP_PROBE_MAGIC, UDP_PROBE_RETRY_WAITS,
+    UDP_PROBE_V2_LEN, UDP_PROTO_VERSION, UDP_PROTO_VERSION_V2,
+};
+pub(super) use super::upnp::{
+    apply_upnp_map_result, UPNP_LEASE_SECS, UPNP_MAP_TIMEOUT, UPNP_RENEW_INTERVAL,
+};
+
+pub(super) fn read_test_frame(stream: &mut TcpStream) -> serde_json::Value {
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf).unwrap();
+    let len = u32::from_be_bytes(len_buf) as usize;
+    let mut body = vec![0u8; len];
+    stream.read_exact(&mut body).unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+pub(super) fn try_read_test_frame(stream: &mut TcpStream) -> Option<serde_json::Value> {
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf).ok()?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    let mut body = vec![0u8; len];
+    stream.read_exact(&mut body).ok()?;
+    serde_json::from_slice(&body).ok()
+}
+
+pub(super) fn write_test_frame(stream: &mut TcpStream, val: &serde_json::Value) {
+    let body = serde_json::to_vec(val).unwrap();
+    let mut frame = Vec::with_capacity(4 + body.len());
+    frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&body);
+    stream.write_all(&frame).unwrap();
+    stream.flush().unwrap();
+}
+
+pub(super) fn wait_until_connected(
+    handle: &SignalClientHandle,
+    timeout: Duration,
+) -> ServerStatusSnapshot {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        let snap = handle.status();
+        if snap.state == ServerConnectionState::Connected {
+            return snap;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    panic!(
+        "timed out waiting for Connected; last={:?}",
+        handle.status()
+    );
+}
+
+pub(super) fn build_test_rcsa(addr: SocketAddr, nonce: [u8; 8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(32);
+    out.extend_from_slice(UDP_ANSWER_MAGIC);
+    out.push(UDP_ANSWER_VERSION);
+    match addr.ip() {
+        IpAddr::V4(v4) => {
+            out.push(4);
+            out.extend_from_slice(&v4.octets());
+        }
+        IpAddr::V6(v6) => {
+            out.push(16);
+            out.extend_from_slice(&v6.octets());
+        }
+    }
+    out.extend_from_slice(&addr.port().to_be_bytes());
+    out.extend_from_slice(&nonce);
+    out
+}

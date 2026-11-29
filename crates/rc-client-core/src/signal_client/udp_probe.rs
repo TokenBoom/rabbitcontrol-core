@@ -1,0 +1,796 @@
+use std::collections::VecDeque;
+use std::io::ErrorKind;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rand::rngs::OsRng;
+use rand::RngCore;
+
+use crate::nat::{
+    canonicalize_socket_addr, classify_nat_samples, NatProbeSamples, NatProfile, NatType,
+};
+
+use super::addr::canonicalize_ip;
+use super::port_hold::{active_udp_probe_slots, UdpProbeSlot, UdpProbeSlotState};
+
+/// UDP `RCSP` 探测包魔数。
+pub(super) const UDP_PROBE_MAGIC: &[u8; 4] = b"RCSP";
+/// UDP `RCSP` v1 探测协议版本。
+pub(super) const UDP_PROTO_VERSION: u8 = 1;
+/// UDP `RCSP` v2 探测协议版本（携带 16 字节认证 token，支持多出口 NAT 与双栈探测）。
+pub(super) const UDP_PROTO_VERSION_V2: u8 = 2;
+/// UDP `RCSA` 响应包魔数。
+pub(super) const UDP_ANSWER_MAGIC: &[u8; 4] = b"RCSA";
+/// UDP `RCSA` 响应包版本号。
+pub(super) const UDP_ANSWER_VERSION: u8 = 1;
+/// UDP `RCSP` v1 探测包定长字节数。
+pub const UDP_PROBE_LEN: usize = 22;
+/// UDP `RCSP` v2 探测包定长字节数（4B magic + 1B ver + 9B device_id + 8B nonce + 16B token）。
+pub const UDP_PROBE_V2_LEN: usize = 38;
+
+/// 探测发送后的超时与重试退避（初始等待 250ms，最多重试 2 次分别为 450ms 与 700ms）。
+pub(super) const UDP_PROBE_RETRY_WAITS: [Duration; 3] = [
+    Duration::from_millis(250),
+    Duration::from_millis(450),
+    Duration::from_millis(700),
+];
+
+/// 单次 `RCSA` 读取轮询粒度。
+const UDP_PROBE_POLL_STEP: Duration = Duration::from_millis(5);
+
+/// 轻量 `RCSP` 刷新保留的最近已发送 nonce 环形缓冲上限，避免连续刷新覆盖导致在途 `RCSA` 被误丢。
+pub(super) const RECENT_LIGHTWEIGHT_NONCE_CAP: usize = 4;
+
+pub(super) const SELF_CHECK_RETRY_WAITS: [Duration; 2] =
+    [Duration::from_millis(250), Duration::from_millis(450)];
+
+fn validate_udp_probe_device_id(device_id: &str) -> Result<&[u8], String> {
+    let id_bytes = device_id.as_bytes();
+    let valid = id_bytes.len() == 9
+        && id_bytes.iter().all(u8::is_ascii_digit)
+        && (id_bytes == b"000000000" || matches!(id_bytes[0], b'1'..=b'9'));
+    if !valid {
+        return Err("UDP 探测包要求 9 位数字设备码".to_string());
+    }
+    Ok(id_bytes)
+}
+
+/// 构造 22 字节 UDP `RCSP` v1 公网端点探测包：
+/// `[b"RCSP"][0x01][device_id 9B ASCII][nonce 8B]`。
+///
+/// 接受匿名探测码 `"000000000"` 或首位为 `'1'..='9'` 的 9 位永久设备码（对齐 `server/docs/02-protocol-and-api.md` §3.1）。
+pub fn build_udp_probe_packet(
+    device_id: &str,
+    nonce: [u8; 8],
+) -> Result<[u8; UDP_PROBE_LEN], String> {
+    let id_bytes = validate_udp_probe_device_id(device_id)?;
+    let mut pkt = [0u8; UDP_PROBE_LEN];
+    pkt[0..4].copy_from_slice(UDP_PROBE_MAGIC);
+    pkt[4] = UDP_PROTO_VERSION;
+    pkt[5..14].copy_from_slice(id_bytes);
+    pkt[14..22].copy_from_slice(&nonce);
+    Ok(pkt)
+}
+
+/// 构造 38 字节 UDP `RCSP` v2 令牌认证公网端点探测包：
+/// `[b"RCSP"(4B)][0x02(1B)][device_id(9B)][nonce(8B)][token(16B)]`。
+///
+/// 用于跨 IP 族双栈探测及多出口 NAT 场景，服务端校验 16 字节随机令牌后免除 TCP/UDP 同 IP 限制。
+pub fn build_udp_probe_packet_v2(
+    device_id: &str,
+    nonce: [u8; 8],
+    token: [u8; 16],
+) -> Result<[u8; UDP_PROBE_V2_LEN], String> {
+    let id_bytes = validate_udp_probe_device_id(device_id)?;
+    let mut pkt = [0u8; UDP_PROBE_V2_LEN];
+    pkt[0..4].copy_from_slice(UDP_PROBE_MAGIC);
+    pkt[4] = UDP_PROTO_VERSION_V2;
+    pkt[5..14].copy_from_slice(id_bytes);
+    pkt[14..22].copy_from_slice(&nonce);
+    pkt[22..38].copy_from_slice(&token);
+    Ok(pkt)
+}
+
+/// 解析 20 字节（IPv4）或 32 字节（IPv6）UDP `RCSA` 响应包，校验魔数、版本与 `ip_len` 并返回 `(观测公网 SocketAddr, 回显 nonce)`。
+pub fn parse_udp_answer_packet(buf: &[u8]) -> Option<(SocketAddr, [u8; 8])> {
+    if buf.len() < 20 || &buf[0..4] != UDP_ANSWER_MAGIC || buf[4] != UDP_ANSWER_VERSION {
+        return None;
+    }
+    let ip_len = usize::from(buf[5]);
+    if ip_len != 4 && ip_len != 16 {
+        return None;
+    }
+    let expected_len = 6 + ip_len + 2 + 8;
+    if buf.len() != expected_len {
+        return None;
+    }
+    let ip = if ip_len == 4 {
+        IpAddr::V4(Ipv4Addr::new(buf[6], buf[7], buf[8], buf[9]))
+    } else {
+        let octets: [u8; 16] = buf[6..22].try_into().ok()?;
+        canonicalize_ip(IpAddr::V6(Ipv6Addr::from(octets)))
+    };
+    let port_offset = 6 + ip_len;
+    let port = u16::from_be_bytes([buf[port_offset], buf[port_offset + 1]]);
+    let nonce: [u8; 8] = buf[port_offset + 2..port_offset + 10].try_into().ok()?;
+    Some((SocketAddr::new(ip, port), nonce))
+}
+
+pub(super) fn parse_udp_probe_token(raw: Option<&str>) -> Option<[u8; 16]> {
+    let hex = raw?.trim();
+    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (idx, chunk) in hex.as_bytes().chunks_exact(2).enumerate() {
+        let s = std::str::from_utf8(chunk).ok()?;
+        out[idx] = u8::from_str_radix(s, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn normalize_probe_addr_for_socket(addr: SocketAddr, socket_is_ipv6: bool) -> SocketAddr {
+    if socket_is_ipv6 {
+        match addr {
+            SocketAddr::V6(v6) => SocketAddr::V6(v6),
+            SocketAddr::V4(v4) => {
+                SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
+            }
+        }
+    } else {
+        canonicalize_socket_addr(addr)
+    }
+}
+
+pub(super) fn record_rtt_sample_into(rtt_ms: &Mutex<Option<u32>>, sample_ms: u32) {
+    let clamped = sample_ms.min(10_000);
+    let mut guard = rtt_ms.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(match *guard {
+        Some(prev) => (prev.saturating_mul(3).saturating_add(clamped)) / 4,
+        None => clamped,
+    });
+}
+
+fn build_probe_bytes_for_mode(
+    device_id: &str,
+    nonce: [u8; 8],
+    token: Option<[u8; 16]>,
+) -> Option<Vec<u8>> {
+    match token {
+        Some(tok) => build_udp_probe_packet_v2(device_id, nonce, tok)
+            .ok()
+            .map(|p| p.to_vec()),
+        None => build_udp_probe_packet(device_id, nonce)
+            .ok()
+            .map(|p| p.to_vec()),
+    }
+}
+
+fn update_nat_profile_observed(nat_profile: &Mutex<NatProfile>, observed: SocketAddr) -> bool {
+    let canon = canonicalize_socket_addr(observed);
+    if canon.port() == 0 || canon.ip().is_unspecified() {
+        return false;
+    }
+    let mut guard = nat_profile.lock().unwrap_or_else(|e| e.into_inner());
+    if canon.is_ipv6() {
+        guard.public_v6 = Some(canon);
+    } else {
+        guard.public_v4 = Some(canon);
+    }
+    if guard.nat_type == NatType::UdpBlocked {
+        // 收到有效 RCSA 响应即清除过期的 UdpBlocked 锁死（如休眠唤醒/开机丢包后恢复），降级为 ConeUnverified。
+        guard.nat_type = NatType::ConeUnverified;
+        true
+    } else {
+        false
+    }
+}
+
+fn probe_once_unconnected_to_target(
+    sock: &UdpSocket,
+    socket_is_ipv6: bool,
+    target: SocketAddr,
+    device_id: &str,
+    token: Option<[u8; 16]>,
+    stop_flag: &AtomicBool,
+) -> Option<(SocketAddr, u32)> {
+    if !socket_is_ipv6 && target.is_ipv6() {
+        return None;
+    }
+    let mut sent_nonces = [[0u8; 8]; 3];
+    let mut sent_times = [Instant::now(); 3];
+    let mut buf = [0u8; 128];
+    let expected_peer = canonicalize_socket_addr(target);
+    let send_target = normalize_probe_addr_for_socket(expected_peer, socket_is_ipv6);
+    for (attempt, &wait_budget) in UDP_PROBE_RETRY_WAITS.iter().enumerate() {
+        if stop_flag.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut nonce = [0u8; 8];
+        OsRng.fill_bytes(&mut nonce);
+        sent_nonces[attempt] = nonce;
+        sent_times[attempt] = Instant::now();
+        let pkt = build_probe_bytes_for_mode(device_id, nonce, token)?;
+        let _ = sock.send_to(&pkt, send_target);
+
+        let deadline = Instant::now() + wait_budget;
+        loop {
+            if stop_flag.load(Ordering::Acquire) {
+                return None;
+            }
+            match sock.recv_from(&mut buf) {
+                Ok((n, from)) if canonicalize_socket_addr(from) == expected_peer => {
+                    if let Some((observed, ans_nonce)) = parse_udp_answer_packet(&buf[..n]) {
+                        if let Some(idx) =
+                            sent_nonces[..=attempt].iter().position(|n| *n == ans_nonce)
+                        {
+                            let canon = canonicalize_socket_addr(observed);
+                            if canon.port() != 0 && !canon.ip().is_unspecified() {
+                                let rtt = sent_times[idx].elapsed().as_millis().min(10_000) as u32;
+                                return Some((canon, rtt));
+                            }
+                        }
+                    }
+                }
+                Ok(_) => continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    thread::sleep(UDP_PROBE_POLL_STEP.min(deadline - now));
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    if attempt >= 1 {
+                        return None;
+                    }
+                    break;
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+    None
+}
+
+/// 当 `m1 != m2` 时使用 1 个临时未连接 UDP socket 在 `< 5ms` 内连续发送主/副端口探测包，
+/// 采集 `(m3, m4)` 以验证对称 NAT 步长恒定性。
+fn probe_aux_pair_burst(
+    primary_target: SocketAddr,
+    alt_target: SocketAddr,
+    device_id: &str,
+    token: Option<[u8; 16]>,
+    stop_flag: &AtomicBool,
+) -> (Option<SocketAddr>, Option<SocketAddr>) {
+    let Some((temp_sock, temp_is_ipv6)) =
+        UdpProbeSlot::bind_unconnected_probe_socket(0, primary_target)
+    else {
+        return (None, None);
+    };
+    if !temp_is_ipv6 && alt_target.is_ipv6() {
+        return (None, None);
+    }
+
+    let primary_canon = canonicalize_socket_addr(primary_target);
+    let alt_canon = canonicalize_socket_addr(alt_target);
+    let mut nonce3 = [0u8; 8];
+    let mut nonce4 = [0u8; 8];
+    OsRng.fill_bytes(&mut nonce3);
+    OsRng.fill_bytes(&mut nonce4);
+    while nonce4 == nonce3 {
+        OsRng.fill_bytes(&mut nonce4);
+    }
+
+    let Some(pkt3) = build_probe_bytes_for_mode(device_id, nonce3, token) else {
+        return (None, None);
+    };
+    let Some(pkt4) = build_probe_bytes_for_mode(device_id, nonce4, token) else {
+        return (None, None);
+    };
+
+    let send_p = normalize_probe_addr_for_socket(primary_canon, temp_is_ipv6);
+    let send_a = normalize_probe_addr_for_socket(alt_canon, temp_is_ipv6);
+    let _ = temp_sock.send_to(&pkt3, send_p);
+    let _ = temp_sock.send_to(&pkt4, send_a);
+
+    let mut m3 = None;
+    let mut m4 = None;
+    let mut buf = [0u8; 128];
+    let deadline = Instant::now() + Duration::from_millis(500);
+
+    while m3.is_none() || m4.is_none() {
+        if stop_flag.load(Ordering::Acquire) {
+            break;
+        }
+        match temp_sock.recv_from(&mut buf) {
+            Ok((n, raw_from)) => {
+                let from = canonicalize_socket_addr(raw_from);
+                if let Some((observed, ans_nonce)) = parse_udp_answer_packet(&buf[..n]) {
+                    let canon = canonicalize_socket_addr(observed);
+                    if canon.port() != 0 && !canon.ip().is_unspecified() {
+                        if from == primary_canon && ans_nonce == nonce3 && m3.is_none() {
+                            m3 = Some(canon);
+                        } else if from == alt_canon && ans_nonce == nonce4 && m4.is_none() {
+                            m4 = Some(canon);
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                thread::sleep(UDP_PROBE_POLL_STEP.min(deadline - now));
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::Interrupted
+                        | ErrorKind::ConnectionRefused
+                        | ErrorKind::ConnectionReset
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => break,
+        }
+    }
+    (m3, m4)
+}
+
+/// 持久化 UDP `RCSP` 探测套接字：使用单一未连接（unconnected）双栈 UDP 套接字
+/// （零 `SO_REUSEPORT` 冲突），使信令服务器学习到的公网 NAT `(ip, port)` 与 P2P 打洞共享同一本地端口；
+/// 收包时严格校验来源 `IP:port` 属于允许目标集合且 `RCSA` nonce 合法，P2P 建连期间通过
+/// [`super::port_hold::acquire_local_udp_port_for_p2p`] 独占释放并在结束后恢复。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ExternalMappingCheck {
+    Reachable,
+    Unreachable(String),
+    Skipped,
+}
+
+pub(super) struct PersistentUdpProbe {
+    pub(super) slot: Arc<UdpProbeSlot>,
+    device_id: String,
+    token: Option<[u8; 16]>,
+    alt_target: Option<SocketAddr>,
+    alt_ip_target: Option<SocketAddr>,
+    dual_stack_target: Option<SocketAddr>,
+    local_public_ips: Vec<IpAddr>,
+    recent_nonces: Mutex<VecDeque<[u8; 8]>>,
+    dual_stack_nonces: Mutex<VecDeque<[u8; 8]>>,
+    probe_rx_lock: Mutex<()>,
+    pub(super) reprobe_inflight: AtomicBool,
+}
+
+impl PersistentUdpProbe {
+    #[cfg(test)]
+    pub(super) fn bind(target: SocketAddr) -> Option<Self> {
+        Self::bind_with_options(
+            target,
+            "000000000".to_string(),
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+        )
+    }
+
+    pub(super) fn bind_with_options(
+        target: SocketAddr,
+        device_id: String,
+        token: Option<[u8; 16]>,
+        alt_target: Option<SocketAddr>,
+        alt_ip_target: Option<SocketAddr>,
+        dual_stack_target: Option<SocketAddr>,
+        local_public_ips: Vec<IpAddr>,
+    ) -> Option<Self> {
+        if target.port() == 0 || target.ip().is_unspecified() {
+            return None;
+        }
+        let primary_canon = canonicalize_socket_addr(target);
+        let primary_is_ipv6 = primary_canon.is_ipv6();
+        let (sock, socket_is_ipv6) = UdpProbeSlot::bind_unconnected_probe_socket(0, primary_canon)?;
+        let port = sock.local_addr().ok()?.port();
+        if port == 0 {
+            return None;
+        }
+        let slot = Arc::new(UdpProbeSlot {
+            port,
+            primary_is_ipv6,
+            socket_is_ipv6,
+            target: primary_canon,
+            state: Mutex::new(UdpProbeSlotState {
+                sock: Some(sock),
+                pause_count: 0,
+                closed: false,
+            }),
+        });
+        active_udp_probe_slots()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(port, Arc::clone(&slot));
+        Some(Self {
+            slot,
+            device_id,
+            token,
+            alt_target: alt_target.map(canonicalize_socket_addr),
+            alt_ip_target: alt_ip_target.map(canonicalize_socket_addr),
+            dual_stack_target: dual_stack_target.map(canonicalize_socket_addr),
+            local_public_ips,
+            recent_nonces: Mutex::new(VecDeque::with_capacity(RECENT_LIGHTWEIGHT_NONCE_CAP)),
+            dual_stack_nonces: Mutex::new(VecDeque::with_capacity(RECENT_LIGHTWEIGHT_NONCE_CAP)),
+            probe_rx_lock: Mutex::new(()),
+            reprobe_inflight: AtomicBool::new(false),
+        })
+    }
+
+    pub(super) fn local_port(&self) -> u16 {
+        self.slot.port
+    }
+
+    pub(super) fn is_ipv6(&self) -> bool {
+        self.slot.primary_is_ipv6
+    }
+
+    fn is_allowed_source(&self, canon_from: SocketAddr) -> bool {
+        canon_from == self.slot.target
+            || self.alt_target.is_some_and(|a| canon_from == a)
+            || self.alt_ip_target.is_some_and(|a| canon_from == a)
+            || self.dual_stack_target.is_some_and(|a| canon_from == a)
+    }
+
+    #[cfg(test)]
+    pub(super) fn send_probe(&self, device_id: &str) {
+        let mut nonce = [0u8; 8];
+        OsRng.fill_bytes(&mut nonce);
+        let Some(pkt) = build_probe_bytes_for_mode(device_id, nonce, self.token) else {
+            return;
+        };
+        let guard = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.pause_count > 0 || guard.closed {
+            return;
+        }
+        if let Some(ref sock) = guard.sock {
+            let dest = normalize_probe_addr_for_socket(self.slot.target, self.slot.socket_is_ipv6);
+            let _ = sock.send_to(&pkt, dest);
+        }
+    }
+
+    /// 执行一次非阻塞 `RCSA` 排空并发送轻量保活探测包；若本次收到的合法 `RCSA` 将状态从
+    /// `NatType::UdpBlocked` 恢复为 `NatType::ConeUnverified`，返回 `true` 以便上层按需触发异步重探。
+    pub(super) fn send_lightweight_refresh(&self, nat_profile: &Mutex<NatProfile>) -> bool {
+        let Ok(_rx_guard) = self.probe_rx_lock.try_lock() else {
+            return false;
+        };
+        let mut buf = [0u8; 128];
+        let guard = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.pause_count > 0 || guard.closed {
+            return false;
+        }
+        let Some(ref sock) = guard.sock else {
+            return false;
+        };
+
+        let mut recovered_from_udp_blocked = false;
+        // 先非阻塞排空滞留的 `RCSA` 响应：严格校验来源 IP:port 在允许目标集合内且 nonce 命中。
+        while let Ok((n, raw_from)) = sock.recv_from(&mut buf) {
+            let from = canonicalize_socket_addr(raw_from);
+            if !self.is_allowed_source(from) {
+                continue;
+            }
+            if let Some((observed, ans_nonce)) = parse_udp_answer_packet(&buf[..n]) {
+                let matched_primary = self
+                    .recent_nonces
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&ans_nonce);
+                let matched_ds = self
+                    .dual_stack_nonces
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&ans_nonce);
+                if (matched_primary || matched_ds)
+                    && update_nat_profile_observed(nat_profile, observed)
+                {
+                    recovered_from_udp_blocked = true;
+                }
+            }
+        }
+
+        let mut nonce = [0u8; 8];
+        OsRng.fill_bytes(&mut nonce);
+        if let Some(pkt) = build_probe_bytes_for_mode(&self.device_id, nonce, self.token) {
+            {
+                let mut ring = self.recent_nonces.lock().unwrap_or_else(|e| e.into_inner());
+                while ring.len() >= RECENT_LIGHTWEIGHT_NONCE_CAP {
+                    ring.pop_front();
+                }
+                ring.push_back(nonce);
+            }
+            let dest = normalize_probe_addr_for_socket(self.slot.target, self.slot.socket_is_ipv6);
+            let _ = sock.send_to(&pkt, dest);
+        }
+
+        if let (Some(tok), Some(ds_target)) = (self.token, self.dual_stack_target) {
+            if self.slot.socket_is_ipv6 || ds_target.is_ipv4() {
+                let mut ds_nonce = [0u8; 8];
+                OsRng.fill_bytes(&mut ds_nonce);
+                if let Ok(pkt) = build_udp_probe_packet_v2(&self.device_id, ds_nonce, tok) {
+                    {
+                        let mut ring = self
+                            .dual_stack_nonces
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        while ring.len() >= RECENT_LIGHTWEIGHT_NONCE_CAP {
+                            ring.pop_front();
+                        }
+                        ring.push_back(ds_nonce);
+                    }
+                    let dest = normalize_probe_addr_for_socket(ds_target, self.slot.socket_is_ipv6);
+                    let _ = sock.send_to(&pkt, dest);
+                }
+            }
+        }
+        recovered_from_udp_blocked
+    }
+
+    /// 轻量异步外部可达自检：复用自有 `rc-server` 私有 `RCSP` 探测口验证网关映射公网 IP 的真实可达性与一致性
+    /// （绝不启用第三方公有 STUN）；不可达或遭遇双层 NAT 假公网时返回 `Unreachable`，避免误报假公网候选。
+    pub(super) fn verify_external_mapping_reachability(
+        &self,
+        mapped_addr: SocketAddr,
+        nat_profile: &Mutex<NatProfile>,
+        stop_flag: &AtomicBool,
+    ) -> ExternalMappingCheck {
+        let want_v6 = mapped_addr.is_ipv6();
+        let target = if self.slot.target.is_ipv6() == want_v6 {
+            self.slot.target
+        } else if let Some(ds) = self.dual_stack_target.filter(|a| a.is_ipv6() == want_v6) {
+            ds
+        } else {
+            return ExternalMappingCheck::Skipped;
+        };
+        if !self.slot.socket_is_ipv6 && target.is_ipv6() {
+            return ExternalMappingCheck::Skipped;
+        }
+
+        let _rx_guard = self.probe_rx_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let probe_sock = {
+            let guard = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.pause_count > 0 || guard.closed {
+                None
+            } else {
+                guard.sock.as_ref().and_then(|s| s.try_clone().ok())
+            }
+        };
+        let Some(ref sock) = probe_sock else {
+            return ExternalMappingCheck::Skipped;
+        };
+
+        let expected_peer = canonicalize_socket_addr(target);
+        let send_target = normalize_probe_addr_for_socket(expected_peer, self.slot.socket_is_ipv6);
+        let mut sent_nonces = [[0u8; 8]; 2];
+        let mut buf = [0u8; 128];
+
+        for (attempt, &wait_budget) in SELF_CHECK_RETRY_WAITS.iter().enumerate() {
+            if stop_flag.load(Ordering::Acquire) {
+                return ExternalMappingCheck::Skipped;
+            }
+            let mut nonce = [0u8; 8];
+            OsRng.fill_bytes(&mut nonce);
+            sent_nonces[attempt] = nonce;
+            let Some(pkt) = build_probe_bytes_for_mode(&self.device_id, nonce, self.token) else {
+                return ExternalMappingCheck::Skipped;
+            };
+            if sock.send_to(&pkt, send_target).is_err() {
+                continue;
+            }
+
+            let deadline = Instant::now() + wait_budget;
+            loop {
+                if stop_flag.load(Ordering::Acquire) {
+                    return ExternalMappingCheck::Skipped;
+                }
+                match sock.recv_from(&mut buf) {
+                    Ok((n, raw_from)) => {
+                        let from = canonicalize_socket_addr(raw_from);
+                        if !self.is_allowed_source(from) {
+                            continue;
+                        }
+                        if let Some((observed, ans_nonce)) = parse_udp_answer_packet(&buf[..n]) {
+                            let matched_self = sent_nonces[..=attempt].contains(&ans_nonce);
+                            if matched_self && from == expected_peer {
+                                let canon_obs = canonicalize_socket_addr(observed);
+                                update_nat_profile_observed(nat_profile, canon_obs);
+                                let obs_ip = canonicalize_ip(canon_obs.ip());
+                                let mapped_ip = canonicalize_ip(mapped_addr.ip());
+                                if obs_ip == mapped_ip {
+                                    return ExternalMappingCheck::Reachable;
+                                }
+                                return ExternalMappingCheck::Unreachable(format!(
+                                    "映射公网 IP ({mapped_ip}) 与自有 RCSP 观测公网 IP ({obs_ip}) 不一致（疑似双层 NAT / 假公网）"
+                                ));
+                            }
+                            let matched_recent = self
+                                .recent_nonces
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .contains(&ans_nonce)
+                                || self
+                                    .dual_stack_nonces
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .contains(&ans_nonce);
+                            if matched_recent {
+                                update_nat_profile_observed(nat_profile, observed);
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        thread::sleep(UDP_PROBE_POLL_STEP.min(deadline - now));
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+
+        ExternalMappingCheck::Unreachable(
+            "UPnP/PCP/NAT-PMP 映射外部可达自检超时（自有 rc-server RCSP 未收到响应，避开假公网映射）"
+                .to_string(),
+        )
+    }
+
+    pub(super) fn run_initial_probe_round(
+        &self,
+        nat_profile: &Mutex<NatProfile>,
+        rtt_ms: &Mutex<Option<u32>>,
+        stop_flag: &AtomicBool,
+    ) {
+        let _rx_guard = self.probe_rx_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let probe_sock = {
+            let guard = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.pause_count > 0 || guard.closed {
+                None
+            } else {
+                guard.sock.as_ref().and_then(|s| s.try_clone().ok())
+            }
+        };
+        let Some(ref sock) = probe_sock else {
+            return;
+        };
+
+        let m1 = probe_once_unconnected_to_target(
+            sock,
+            self.slot.socket_is_ipv6,
+            self.slot.target,
+            &self.device_id,
+            self.token,
+            stop_flag,
+        )
+        .map(|(obs, sample_rtt)| {
+            record_rtt_sample_into(rtt_ms, sample_rtt);
+            update_nat_profile_observed(nat_profile, obs);
+            obs
+        });
+
+        let mut m2 = None;
+        let mut m3 = None;
+        let mut m4 = None;
+        let mut m_alt_ip = None;
+
+        if let (Some(o1), Some(alt_target)) = (m1, self.alt_target) {
+            if alt_target != self.slot.target && o1.is_ipv6() == alt_target.is_ipv6() {
+                m2 = probe_once_unconnected_to_target(
+                    sock,
+                    self.slot.socket_is_ipv6,
+                    alt_target,
+                    &self.device_id,
+                    self.token,
+                    stop_flag,
+                )
+                .map(|(obs, _)| obs);
+
+                if let Some(o2) = m2 {
+                    if o1 == o2 {
+                        if let Some(alt_ip_target) = self.alt_ip_target {
+                            if alt_ip_target != self.slot.target
+                                && alt_ip_target != alt_target
+                                && o1.is_ipv6() == alt_ip_target.is_ipv6()
+                            {
+                                m_alt_ip = probe_once_unconnected_to_target(
+                                    sock,
+                                    self.slot.socket_is_ipv6,
+                                    alt_ip_target,
+                                    &self.device_id,
+                                    self.token,
+                                    stop_flag,
+                                )
+                                .map(|(obs, _)| obs);
+                            }
+                        }
+                    } else {
+                        let (aux_p, aux_s) = probe_aux_pair_burst(
+                            self.slot.target,
+                            alt_target,
+                            &self.device_id,
+                            self.token,
+                            stop_flag,
+                        );
+                        m3 = aux_p;
+                        m4 = aux_s;
+                    }
+                }
+            }
+        }
+
+        if stop_flag.load(Ordering::Acquire) {
+            return;
+        }
+
+        let samples = NatProbeSamples {
+            primary: m1,
+            secondary: m2,
+            aux_primary: m3,
+            aux_secondary: m4,
+            alt_ip: m_alt_ip,
+            local_public_ips: self.local_public_ips.clone(),
+        };
+        let (nat_type, port_delta, port_range) = classify_nat_samples(&samples);
+        {
+            let mut guard = nat_profile.lock().unwrap_or_else(|e| e.into_inner());
+            guard.nat_type = nat_type;
+            guard.port_delta = port_delta;
+            guard.port_range = port_range;
+        }
+
+        if self.token.is_some() {
+            if let Some(ds_target) = self.dual_stack_target {
+                if let Some((ds_obs, _)) = probe_once_unconnected_to_target(
+                    sock,
+                    self.slot.socket_is_ipv6,
+                    ds_target,
+                    &self.device_id,
+                    self.token,
+                    stop_flag,
+                ) {
+                    update_nat_profile_observed(nat_profile, ds_obs);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for PersistentUdpProbe {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.closed = true;
+            drop(guard.sock.take());
+        }
+        let mut slots = active_udp_probe_slots()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = slots.get(&self.slot.port) {
+            if Arc::ptr_eq(existing, &self.slot) {
+                slots.remove(&self.slot.port);
+            }
+        }
+    }
+}

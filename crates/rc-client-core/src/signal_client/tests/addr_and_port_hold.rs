@@ -1,0 +1,766 @@
+use super::*;
+
+#[test]
+fn probe_server_connectivity_checks_both_ports_and_honors_inline_port() {
+    let sig_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let rel_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let sig_port = sig_listener.local_addr().unwrap().port();
+    let rel_port = rel_listener.local_addr().unwrap().port();
+
+    let msg = probe_server_connectivity("127.0.0.1", sig_port, rel_port, Duration::from_secs(2))
+        .expect("both listening ports must probe ok");
+    assert!(msg.contains("ms"), "expected latency in probe msg: {msg}");
+
+    // L1: host 中携带显式端口时应优先使用解析出的端口（即使传入的 signal_port 不同）
+    let inline_host = format!("127.0.0.1:{sig_port}");
+    let msg_inline = probe_server_connectivity(&inline_host, 1, rel_port, Duration::from_secs(2))
+        .expect("inline signal port in host must be honored");
+    assert!(msg_inline.contains(&format!("127.0.0.1:{sig_port}")));
+
+    // 关闭中继监听后应报错
+    drop(rel_listener);
+    let err = probe_server_connectivity("127.0.0.1", sig_port, rel_port, Duration::from_secs(1))
+        .unwrap_err();
+    assert!(err.contains("中继端口"), "unexpected error: {err}");
+    drop(sig_listener);
+}
+
+#[test]
+fn build_udp_probe_packet_layout_and_device_id_validation() {
+    let nonce = [1, 2, 3, 4, 5, 6, 7, 8];
+    let pkt = build_udp_probe_packet("604928235", nonce).unwrap();
+    assert_eq!(&pkt[0..4], b"RCSP");
+    assert_eq!(pkt[4], 1);
+    assert_eq!(&pkt[5..14], b"604928235");
+    assert_eq!(&pkt[14..22], &nonce);
+
+    // 协议允许匿名探测码 "000000000"
+    let anon = build_udp_probe_packet("000000000", nonce).unwrap();
+    assert_eq!(&anon[5..14], b"000000000");
+
+    // 拒绝其余以 '0' 开头的非法 9 位码与格式错误输入
+    assert!(build_udp_probe_packet("012345678", nonce).is_err());
+    assert!(build_udp_probe_packet("000000001", nonce).is_err());
+    assert!(build_udp_probe_packet("short", nonce).is_err());
+    assert!(build_udp_probe_packet("60492823a", nonce).is_err());
+}
+
+#[test]
+fn resolve_advertised_addr_handles_loopback_unspecified_ipv4_mapped_and_bare_hosts() {
+    assert_eq!(
+        resolve_advertised_addr("127.0.0.1:21117", "172.16.1.2", 21117),
+        "172.16.1.2:21117"
+    );
+    assert_eq!(
+        resolve_advertised_addr("127.0.0.1:31117", "172.16.1.2", 21117),
+        "172.16.1.2:31117"
+    );
+    assert_eq!(
+        resolve_advertised_addr("[::1]:21116", "172.16.1.2", 21116),
+        "172.16.1.2:21116"
+    );
+    assert_eq!(
+        resolve_advertised_addr("localhost:21117", "172.16.1.2", 21117),
+        "172.16.1.2:21117"
+    );
+    assert_eq!(
+        resolve_advertised_addr("0.0.0.0:21117", "172.16.1.2", 21117),
+        "172.16.1.2:21117"
+    );
+    assert_eq!(
+        resolve_advertised_addr("127.0.0.1:21117", "2001:db8::1", 21117),
+        "[2001:db8::1]:21117"
+    );
+    // When fallback itself is loopback, keep advertised loopback addr as-is.
+    assert_eq!(
+        resolve_advertised_addr("127.0.0.1:54321", "127.0.0.1", 21117),
+        "127.0.0.1:54321"
+    );
+    assert_eq!(
+        resolve_advertised_addr("127.0.0.1:54321", "localhost", 21117),
+        "127.0.0.1:54321"
+    );
+    // Explicit public IP from server is preserved.
+    assert_eq!(
+        resolve_advertised_addr("198.51.100.5:21117", "172.16.1.2", 21117),
+        "198.51.100.5:21117"
+    );
+
+    // M3: IPv4-mapped IPv6 规范化后识别回环与未指定地址
+    assert_eq!(
+        resolve_advertised_addr("[::ffff:127.0.0.1]:21117", "172.16.1.2", 21117),
+        "172.16.1.2:21117"
+    );
+    assert_eq!(
+        resolve_advertised_addr("[::ffff:0.0.0.0]:31117", "172.16.1.2", 21117),
+        "172.16.1.2:31117"
+    );
+    assert_eq!(
+        resolve_advertised_addr("[::ffff:198.51.100.5]:21117", "172.16.1.2", 21117),
+        "198.51.100.5:21117"
+    );
+
+    // M3: port == 0 在所有路径（含非回环与回环对回环）下均替换为 fallback_port
+    assert_eq!(
+        resolve_advertised_addr("198.51.100.5:0", "172.16.1.2", 21117),
+        "198.51.100.5:21117"
+    );
+    assert_eq!(
+        resolve_advertised_addr("127.0.0.1:0", "127.0.0.1", 21117),
+        "127.0.0.1:21117"
+    );
+    assert_eq!(
+        resolve_advertised_addr("relay.example.com:0", "172.16.1.2", 21117),
+        "relay.example.com:21117"
+    );
+
+    // M3: 裸主机名 / 裸 IP 补全端口并执行回环/未指定重写
+    assert_eq!(
+        resolve_advertised_addr("localhost", "172.16.1.2", 21117),
+        "172.16.1.2:21117"
+    );
+    assert_eq!(
+        resolve_advertised_addr("0.0.0.0", "172.16.1.2", 21117),
+        "172.16.1.2:21117"
+    );
+    assert_eq!(
+        resolve_advertised_addr("::1", "172.16.1.2", 21117),
+        "172.16.1.2:21117"
+    );
+    assert_eq!(
+        resolve_advertised_addr("relay.example.com", "172.16.1.2", 21117),
+        "relay.example.com:21117"
+    );
+}
+
+#[test]
+fn sanitize_hostname_and_lan_addrs_enforce_bounds_and_strip_control_chars() {
+    assert_eq!(sanitize_hostname("  my\nhost\0\x1bname  "), "myhostname");
+
+    // 多字节 UTF-8 截断不得切在字符中间，且字节数 <= 128
+    let long_cjk = "中文主机名".repeat(20); // 100 字符 = 300 字节
+    let truncated = sanitize_hostname(&long_cjk);
+    assert!(truncated.len() <= MAX_HOSTNAME_BYTES);
+    assert!(truncated.len() >= MAX_HOSTNAME_BYTES - 3);
+    assert!(std::str::from_utf8(truncated.as_bytes()).is_ok());
+
+    // lan_addrs 过滤空串、超 64B、含空白/控制/非 ASCII 字符，最多保留 16 条
+    let mut raw = vec![
+        "".to_string(),
+        "192.168.1.1:9901\n".to_string(),
+        "192.168.1.1 9901".to_string(),
+        "a".repeat(65),
+        "中文:9901".to_string(),
+    ];
+    for i in 1..=20 {
+        raw.push(format!("192.168.1.{i}:9901"));
+    }
+    let cleaned = sanitize_lan_addrs(&raw);
+    assert_eq!(cleaned.len(), MAX_LAN_ADDRS);
+    assert_eq!(cleaned[0], "192.168.1.1:9901");
+    assert_eq!(cleaned[15], "192.168.1.16:9901");
+}
+
+#[test]
+fn resolve_udp_probe_target_prefers_matching_ip_family() {
+    let v4_peer: SocketAddr = "127.0.0.1:21116".parse().unwrap();
+    let target = resolve_udp_probe_target("127.0.0.1:21116", Some(v4_peer)).unwrap();
+    assert!(target.is_ipv4());
+    assert_eq!(target, v4_peer);
+}
+
+#[test]
+fn persistent_udp_probe_keeps_stable_port_and_releases_exclusively_for_p2p() {
+    let sig_udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sig_addr = sig_udp.local_addr().unwrap();
+    sig_udp
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+
+    let probe = PersistentUdpProbe::bind(sig_addr).expect("bind persistent probe");
+    let port = probe.local_port();
+    assert_ne!(port, 0);
+
+    // 连续两次探测均从同一本地端口发出
+    let mut buf = [0u8; 64];
+    probe.send_probe("604928235");
+    let (n1, from1) = sig_udp.recv_from(&mut buf).unwrap();
+    assert_eq!(n1, UDP_PROBE_LEN);
+    assert_eq!(from1.port(), port);
+
+    probe.send_probe("604928235");
+    let (n2, from2) = sig_udp.recv_from(&mut buf).unwrap();
+    assert_eq!(n2, UDP_PROBE_LEN);
+    assert_eq!(from2.port(), port);
+
+    // 通过 acquire_local_udp_port_for_p2p 统一在全平台独占释放探测端口，
+    // P2P 无需 SO_REUSEPORT 即可独占绑定同一端口；释放守卫后自动恢复探测端口。
+    let hold = acquire_local_udp_port_for_p2p(Some(port));
+    let p2p_sock = UdpSocket::bind(SocketAddr::from(([0u8; 4], port)))
+        .expect("P2P socket must exclusively bind local_udp_port while hold is active");
+    p2p_sock
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    for i in 0u8..5 {
+        let payload = [b'P', b'2', b'P', i];
+        peer.send_to(&payload, SocketAddr::from(([127, 0, 0, 1], port)))
+            .unwrap();
+        let (rn, rfrom) = p2p_sock
+            .recv_from(&mut buf)
+            .expect("p2p must recv peer pkt");
+        assert_eq!(&buf[..rn], &payload);
+        assert_eq!(rfrom, peer.local_addr().unwrap());
+    }
+
+    drop(p2p_sock);
+    drop(hold);
+    probe.send_probe("604928235");
+    let (n3, from3) = sig_udp.recv_from(&mut buf).unwrap();
+    assert_eq!(n3, UDP_PROBE_LEN);
+    assert_eq!(from3.port(), port);
+}
+
+#[test]
+fn effective_lan_addrs_rewrites_ports_to_local_udp_port() {
+    let raw = vec![
+        "192.168.1.10:9901".to_string(),
+        "[::ffff:192.168.1.10]:9901".to_string(), // IPv4-mapped 去重
+        "10.0.0.5".to_string(),                   // 裸 IPv4 补全端口
+        "[fd00::1]:9901".to_string(),             // IPv6 改写端口
+    ];
+    // H4: local_udp_port == 0 时必须返回空列表，绝不泄漏 :9901 作为打洞候选
+    assert!(
+        effective_lan_addrs(&raw, 0, false, false).is_empty(),
+        "local_udp_port == 0 must return empty lan_addrs (IPv4)"
+    );
+    assert!(
+        effective_lan_addrs(&raw, 0, true, false).is_empty(),
+        "local_udp_port == 0 must return empty lan_addrs (IPv6)"
+    );
+    // H3: IPv4 探测套接字仅改写并上报 IPv4 LAN 地址（自动去重 ::ffff: 并跳过 IPv6）
+    assert_eq!(
+        effective_lan_addrs(&raw, 54321, false, false),
+        vec![
+            "192.168.1.10:54321".to_string(),
+            "10.0.0.5:54321".to_string(),
+        ]
+    );
+    // H3: IPv6 探测套接字仅改写并上报 IPv6 LAN 地址（跳过 IPv4）
+    assert_eq!(
+        effective_lan_addrs(&raw, 54321, true, false),
+        vec!["[fd00::1]:54321".to_string()]
+    );
+}
+
+#[test]
+fn effective_lan_addrs_filters_unusable_and_gates_loopback() {
+    let raw_v4 = vec![
+        "0.0.0.0:9901".to_string(),
+        "127.0.0.1:9901".to_string(),
+        "[::ffff:127.0.0.1]:9901".to_string(),
+        "169.254.10.20:9901".to_string(),
+        "224.0.0.1:9901".to_string(),
+        "255.255.255.255:9901".to_string(),
+        "192.168.1.10:9901".to_string(),
+    ];
+    assert_eq!(
+        effective_lan_addrs(&raw_v4, 41000, false, false),
+        vec!["192.168.1.10:41000".to_string()]
+    );
+    assert_eq!(
+        effective_lan_addrs(&raw_v4, 41000, false, true),
+        vec![
+            "127.0.0.1:41000".to_string(),
+            "192.168.1.10:41000".to_string(),
+        ]
+    );
+
+    let raw_v6 = vec![
+        "[::]:9901".to_string(),
+        "[::1]:9901".to_string(),
+        "[fe80::1]:9901".to_string(),
+        "[ff02::1]:9901".to_string(),
+        "[fd00::2]:9901".to_string(),
+    ];
+    assert_eq!(
+        effective_lan_addrs(&raw_v6, 41000, true, false),
+        vec!["[fd00::2]:41000".to_string()]
+    );
+    assert_eq!(
+        effective_lan_addrs(&raw_v6, 41000, true, true),
+        vec!["[::1]:41000".to_string(), "[fd00::2]:41000".to_string(),]
+    );
+}
+
+#[test]
+fn shared_state_current_effective_lan_addrs_and_clear_active_writer() {
+    let opts = SignalClientOptions::default();
+    assert!(!opts.dynamic_lan_discovery);
+    assert!(format!("{opts:?}").contains("dynamic_lan_discovery: false"));
+
+    let cfg = ServerConfig::default();
+    let make_shared = |dynamic_lan_discovery: bool| SharedState {
+        status: Mutex::new(cfg.disabled_snapshot()),
+        status_updates: Mutex::new(VecDeque::new()),
+        incoming: Mutex::new(VecDeque::new()),
+        device_status_events: Mutex::new(VecDeque::new()),
+        control_state_events: Mutex::new(VecDeque::new()),
+        force_disconnect_requests: Mutex::new(VecDeque::new()),
+        latest_control_state: Mutex::new(Vec::new()),
+        kicked_reasons: Mutex::new(VecDeque::new()),
+        pending_connects: Mutex::new(HashMap::new()),
+        active_writer: Mutex::new(None),
+        shutdown_stream: Mutex::new(None),
+        stop_flag: AtomicBool::new(false),
+        stop_lock: Mutex::new(false),
+        stop_cv: Condvar::new(),
+        fast_reconnect: AtomicBool::new(false),
+        reset_backoff_on_reconnect: AtomicBool::new(false),
+        reconnect_epoch: AtomicU64::new(0),
+        reconnect_reason: Mutex::new(None),
+        last_server_activity: Mutex::new(None),
+        last_timeout_reconnect: Mutex::new(None),
+        local_udp_port: AtomicU16::new(50000),
+        local_udp_is_ipv6: AtomicBool::new(false),
+        nat_profile: Mutex::new(NatProfile::default()),
+        rtt_ms: Mutex::new(None),
+        last_heartbeat_sent_at: Mutex::new(None),
+        active_probe: Mutex::new(None),
+        dynamic_lan_discovery,
+        connected_probe_targets: Mutex::new(vec!["192.0.2.10:21116".parse().unwrap()]),
+        server_is_loopback: AtomicBool::new(true),
+        upnp_enabled: AtomicBool::new(false),
+        upnp_status: Mutex::new(UpnpStatus::Disabled),
+        upnp_external_addr: Mutex::new(None),
+        upnp_lease: Mutex::new(None),
+        upnp_gen: AtomicU64::new(0),
+        upnp_heartbeat_needed: AtomicBool::new(false),
+        lan_addrs: Vec::new(),
+        enabled: true,
+        token_provider: None,
+        token_refresher: None,
+        device_pubkey: None,
+        allow_remote_assist: AtomicU8::new(ASSIST_UNSET),
+        allow_remote_control: AtomicU8::new(REMOTE_CTRL_UNSET),
+        wol_enabled: AtomicU8::new(WOL_UNSET),
+        mac_addr: Mutex::new(None),
+        device_wol_events: Mutex::new(VecDeque::new()),
+        device_wol_capable: Mutex::new(HashMap::new()),
+        pending_wols: Mutex::new(HashMap::new()),
+        wol_relay_inflight: Arc::new(AtomicUsize::new(0)),
+        wol_relay_history: Mutex::new(VecDeque::new()),
+        proxy_override: Mutex::new(None),
+        proxy_active: AtomicBool::new(false),
+        wol_relay_test_sink: Mutex::new(None),
+    };
+
+    let static_addrs = vec![
+        "127.0.0.1:9901".to_string(),
+        "203.0.113.50:9901".to_string(),
+        "[fd00::5]:9901".to_string(),
+    ];
+
+    // dynamic_lan_discovery == false 时仅返回静态筛选结果；server_is_loopback == true 时放行 127.0.0.1
+    let static_only = make_shared(false);
+    assert!(static_only
+        .current_effective_lan_addrs(&static_addrs, 0, false)
+        .is_empty());
+    assert_eq!(
+        static_only.current_effective_lan_addrs(&static_addrs, 50000, false),
+        vec![
+            "127.0.0.1:50000".to_string(),
+            "203.0.113.50:50000".to_string(),
+        ]
+    );
+
+    // clear_active_writer 必须重置 local_udp_port / local_udp_is_ipv6 / server_is_loopback 与 connected_probe_targets
+    static_only.clear_active_writer();
+    assert_eq!(static_only.local_udp_port.load(Ordering::Acquire), 0);
+    assert!(!static_only.local_udp_is_ipv6.load(Ordering::Acquire));
+    assert!(!static_only.server_is_loopback.load(Ordering::Acquire));
+    assert!(static_only
+        .connected_probe_targets
+        .lock()
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        static_only.current_effective_lan_addrs(&static_addrs, 50000, false),
+        vec!["203.0.113.50:50000".to_string()]
+    );
+
+    // dynamic_lan_discovery == true 时，IPv4 会将动态探测 IP 前置于静态地址（若有可用路由），IPv6 则不前置 IPv4
+    let dynamic = make_shared(true);
+    let probe_targets = dynamic.connected_probe_targets.lock().unwrap().clone();
+    let discovered: Vec<String> = crate::lan_discovery::discover_local_lan_ipv4s(&probe_targets)
+        .into_iter()
+        .map(|ip| format!("{ip}:50000"))
+        .collect();
+    let got_v4 = dynamic.current_effective_lan_addrs(&static_addrs, 50000, false);
+    assert!(got_v4.ends_with(&["203.0.113.50:50000".to_string()]));
+    let loopback_pos = got_v4
+        .iter()
+        .position(|a| a == "127.0.0.1:50000")
+        .expect("loopback static entry must remain when server_is_loopback == true");
+    for (idx, d) in discovered.iter().enumerate() {
+        assert_eq!(got_v4.get(idx), Some(d));
+        assert!(idx < loopback_pos);
+    }
+    let got_v6 = dynamic.current_effective_lan_addrs(&static_addrs, 50000, true);
+    assert!(got_v6.contains(&"[fd00::5]:50000".to_string()));
+    assert!(got_v6
+        .iter()
+        .all(|s| s.parse::<SocketAddr>().is_ok_and(|a| a.is_ipv6())));
+
+    // 代理激活时 current_effective_lan_addrs 必须严格返回空列表，绝不泄漏内网/VPN/全球 IPv6/UPnP 候选
+    dynamic.proxy_active.store(true, Ordering::Release);
+    *dynamic.upnp_external_addr.lock().unwrap() = Some("203.0.113.88:50000".to_string());
+    assert!(dynamic
+        .current_effective_lan_addrs(&static_addrs, 50000, false)
+        .is_empty());
+}
+
+#[test]
+fn persistent_udp_probe_invalid_target_returns_none_and_clears_local_udp_port() {
+    let failed = PersistentUdpProbe::bind("0.0.0.0:21116".parse().unwrap());
+    assert!(
+        failed.is_none(),
+        "unspecified target must return None and never keep a probe socket"
+    );
+    // 端口为 0 或未指定地址也直接返回 None
+    assert!(PersistentUdpProbe::bind("0.0.0.0:0".parse().unwrap()).is_none());
+    assert!(PersistentUdpProbe::bind("127.0.0.1:0".parse().unwrap()).is_none());
+
+    // 验证当探测绑定失败时，SharedState::local_udp_port 被置为 0，下发的凭据为 None
+    let cfg = ServerConfig::default();
+    let shared = SharedState {
+        status: Mutex::new(cfg.disabled_snapshot()),
+        status_updates: Mutex::new(VecDeque::new()),
+        incoming: Mutex::new(VecDeque::new()),
+        device_status_events: Mutex::new(VecDeque::new()),
+        control_state_events: Mutex::new(VecDeque::new()),
+        force_disconnect_requests: Mutex::new(VecDeque::new()),
+        latest_control_state: Mutex::new(Vec::new()),
+        kicked_reasons: Mutex::new(VecDeque::new()),
+        pending_connects: Mutex::new(HashMap::new()),
+        active_writer: Mutex::new(None),
+        shutdown_stream: Mutex::new(None),
+        stop_flag: AtomicBool::new(false),
+        stop_lock: Mutex::new(false),
+        stop_cv: Condvar::new(),
+        fast_reconnect: AtomicBool::new(false),
+        reset_backoff_on_reconnect: AtomicBool::new(false),
+        reconnect_epoch: AtomicU64::new(0),
+        reconnect_reason: Mutex::new(None),
+        last_server_activity: Mutex::new(None),
+        last_timeout_reconnect: Mutex::new(None),
+        local_udp_port: AtomicU16::new(45678),
+        local_udp_is_ipv6: AtomicBool::new(false),
+        nat_profile: Mutex::new(NatProfile::default()),
+        rtt_ms: Mutex::new(None),
+        last_heartbeat_sent_at: Mutex::new(None),
+        active_probe: Mutex::new(None),
+        dynamic_lan_discovery: false,
+        connected_probe_targets: Mutex::new(Vec::new()),
+        server_is_loopback: AtomicBool::new(false),
+        upnp_enabled: AtomicBool::new(false),
+        upnp_status: Mutex::new(UpnpStatus::Disabled),
+        upnp_external_addr: Mutex::new(None),
+        upnp_lease: Mutex::new(None),
+        upnp_gen: AtomicU64::new(0),
+        upnp_heartbeat_needed: AtomicBool::new(false),
+        lan_addrs: Vec::new(),
+        enabled: true,
+        token_provider: None,
+        token_refresher: None,
+        device_pubkey: None,
+        allow_remote_assist: AtomicU8::new(ASSIST_UNSET),
+        allow_remote_control: AtomicU8::new(REMOTE_CTRL_UNSET),
+        wol_enabled: AtomicU8::new(WOL_UNSET),
+        mac_addr: Mutex::new(None),
+        device_wol_events: Mutex::new(VecDeque::new()),
+        device_wol_capable: Mutex::new(HashMap::new()),
+        pending_wols: Mutex::new(HashMap::new()),
+        wol_relay_inflight: Arc::new(AtomicUsize::new(0)),
+        wol_relay_history: Mutex::new(VecDeque::new()),
+        proxy_override: Mutex::new(None),
+        proxy_active: AtomicBool::new(false),
+        wol_relay_test_sink: Mutex::new(None),
+    };
+    shared.local_udp_port.store(
+        failed.as_ref().map_or(0, PersistentUdpProbe::local_port),
+        Ordering::Release,
+    );
+    assert_eq!(shared.local_udp_port.load(Ordering::Acquire), 0);
+
+    dispatch_coord(
+        &shared,
+        CoordPayload {
+            session_id: "sess-no-probe".to_string(),
+            role: "host".to_string(),
+            peer_id: "111222333".to_string(),
+            relay_addr: "127.0.0.1:21117".to_string(),
+            relay_token: "tok".to_string(),
+            ..CoordPayload::default()
+        },
+    );
+    let inc = shared.incoming.lock().unwrap().pop_front().unwrap();
+    assert_eq!(inc.local_udp_port, None);
+}
+
+#[test]
+fn is_connect_in_progress_recognizes_platform_errno_and_rejects_fatal_errors() {
+    assert!(is_connect_in_progress(&io::Error::from(
+        ErrorKind::WouldBlock
+    )));
+    assert!(is_connect_in_progress(&io::Error::from(
+        ErrorKind::Interrupted
+    )));
+    assert!(!is_connect_in_progress(&io::Error::from(
+        ErrorKind::ConnectionRefused
+    )));
+
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        assert!(is_connect_in_progress(&io::Error::from_raw_os_error(36)));
+        assert!(is_connect_in_progress(&io::Error::from_raw_os_error(37)));
+        assert!(!is_connect_in_progress(&io::Error::from_raw_os_error(61)));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        assert!(is_connect_in_progress(&io::Error::from_raw_os_error(115)));
+        assert!(is_connect_in_progress(&io::Error::from_raw_os_error(114)));
+        assert!(!is_connect_in_progress(&io::Error::from_raw_os_error(111)));
+    }
+
+    #[cfg(windows)]
+    {
+        assert!(is_connect_in_progress(&io::Error::from_raw_os_error(10035)));
+        assert!(is_connect_in_progress(&io::Error::from_raw_os_error(10036)));
+        assert!(is_connect_in_progress(&io::Error::from_raw_os_error(10037)));
+        assert!(!is_connect_in_progress(&io::Error::from_raw_os_error(
+            10061
+        )));
+    }
+}
+
+#[test]
+fn build_udp_probe_packet_v2_and_parse_udp_answer_packet_roundtrip() {
+    let nonce = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    let token = [0xAAu8; 16];
+    let pkt = build_udp_probe_packet_v2("604928235", nonce, token).unwrap();
+    assert_eq!(pkt.len(), UDP_PROBE_V2_LEN);
+    assert_eq!(&pkt[0..4], b"RCSP");
+    assert_eq!(pkt[4], 2);
+    assert_eq!(&pkt[5..14], b"604928235");
+    assert_eq!(&pkt[14..22], &nonce);
+    assert_eq!(&pkt[22..38], &token);
+
+    let anon = build_udp_probe_packet_v2("000000000", nonce, token).unwrap();
+    assert_eq!(&anon[5..14], b"000000000");
+    assert!(build_udp_probe_packet_v2("012345678", nonce, token).is_err());
+    assert!(build_udp_probe_packet_v2("bad", nonce, token).is_err());
+
+    // 20B IPv4 RCSA 往返
+    let v4_addr: SocketAddr = "198.51.100.42:54321".parse().unwrap();
+    let rcsa_v4 = build_test_rcsa(v4_addr, nonce);
+    assert_eq!(rcsa_v4.len(), 20);
+    assert_eq!(parse_udp_answer_packet(&rcsa_v4), Some((v4_addr, nonce)));
+
+    // 32B IPv6 RCSA 往返与 ::ffff: 解包
+    let v6_addr: SocketAddr = "[2001:db8::9]:61234".parse().unwrap();
+    let rcsa_v6 = build_test_rcsa(v6_addr, nonce);
+    assert_eq!(rcsa_v6.len(), 32);
+    assert_eq!(parse_udp_answer_packet(&rcsa_v6), Some((v6_addr, nonce)));
+
+    let mapped_v6: SocketAddr = "[::ffff:198.51.100.42]:54321".parse().unwrap();
+    let rcsa_mapped = build_test_rcsa(mapped_v6, nonce);
+    assert_eq!(
+        parse_udp_answer_packet(&rcsa_mapped),
+        Some((v4_addr, nonce))
+    );
+
+    // 非法 magic / ver / ip_len / 长度一律拒绝
+    let mut bad_magic = rcsa_v4.clone();
+    bad_magic[0] = b'X';
+    assert!(parse_udp_answer_packet(&bad_magic).is_none());
+
+    let mut bad_ver = rcsa_v4.clone();
+    bad_ver[4] = 2;
+    assert!(parse_udp_answer_packet(&bad_ver).is_none());
+
+    let mut bad_iplen = rcsa_v4.clone();
+    bad_iplen[5] = 8;
+    assert!(parse_udp_answer_packet(&bad_iplen).is_none());
+
+    assert!(parse_udp_answer_packet(&rcsa_v4[..19]).is_none());
+    let mut oversized = rcsa_v4;
+    oversized.push(0);
+    assert!(parse_udp_answer_packet(&oversized).is_none());
+}
+
+#[test]
+fn effective_lan_addrs_retains_global_unicast_ipv6_under_ipv4_probe() {
+    let raw = vec![
+        "192.168.1.10:9901".to_string(),
+        "[2001:db8::10]:9901".to_string(), // 全球单播 IPv6（2000::/3）
+        "[240e:3b0:1::5]:9901".to_string(),
+        "[fe80::1]:9901".to_string(), // 链路本地必须过滤
+        "[fd00::1]:9901".to_string(), // ULA 在 IPv4 探测下按原规则跳过
+        "[ff02::1]:9901".to_string(), // 多播必须过滤
+        "[::1]:9901".to_string(),     // 回环在 allow_loopback=false 时过滤
+    ];
+    assert_eq!(
+        effective_lan_addrs(&raw, 54321, false, false),
+        vec![
+            "192.168.1.10:54321".to_string(),
+            "[2001:db8::10]:54321".to_string(),
+            "[240e:3b0:1::5]:54321".to_string(),
+        ]
+    );
+    // allow_loopback=true 时，IPv4 探测下 ::1 仍不放行（仅全球 IPv6 跨族保留）
+    assert_eq!(
+        effective_lan_addrs(&raw, 54321, false, true),
+        vec![
+            "192.168.1.10:54321".to_string(),
+            "[2001:db8::10]:54321".to_string(),
+            "[240e:3b0:1::5]:54321".to_string(),
+        ]
+    );
+    // IPv6 探测下同时保留 ULA 与全球单播 IPv6
+    assert_eq!(
+        effective_lan_addrs(&raw, 54321, true, false),
+        vec![
+            "[2001:db8::10]:54321".to_string(),
+            "[240e:3b0:1::5]:54321".to_string(),
+            "[fd00::1]:54321".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn udp_probe_slot_pause_and_resume_allows_exclusive_rebind() {
+    let sig_udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sig_addr = sig_udp.local_addr().unwrap();
+    sig_udp
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+
+    let probe = PersistentUdpProbe::bind(sig_addr).expect("bind persistent probe");
+    let port = probe.local_port();
+    assert_ne!(port, 0);
+
+    probe.send_probe("604928235");
+    let mut buf = [0u8; 64];
+    let (n1, from1) = sig_udp.recv_from(&mut buf).unwrap();
+    assert_eq!(n1, UDP_PROBE_LEN);
+    assert_eq!(from1.port(), port);
+
+    // 暂停探测端口后，原探测 socket 已释放，无 SO_REUSEPORT 的独占绑定必须能占用同一端口。
+    let hold = probe.slot.acquire_port_hold();
+    probe.send_probe("604928235"); // 暂停期间安全跳过，不重绑也不 panic
+    let exclusive = UdpSocket::bind(SocketAddr::from(([0u8; 4], port)))
+        .expect("exclusive bind on same port must succeed while probe is paused");
+    assert_eq!(exclusive.local_addr().unwrap().port(), port);
+    drop(exclusive);
+
+    // 释放暂停租约后自动恢复绑定同一本地端口并继续收发探测包。
+    drop(hold);
+    probe.send_probe("604928235");
+    let (n2, from2) = sig_udp.recv_from(&mut buf).unwrap();
+    assert_eq!(n2, UDP_PROBE_LEN);
+    assert_eq!(from2.port(), port);
+}
+
+#[test]
+fn external_udp_port_hold_hook_respects_local_slot_priority_and_drops_guard() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    fn assert_send<T: Send>() {}
+    assert_send_sync::<LocalUdpPortHoldGuard>();
+    assert_send::<P2pHeldTransport>();
+
+    struct ResetHookGuard;
+    impl Drop for ResetHookGuard {
+        fn drop(&mut self) {
+            set_external_udp_port_hold_hook(None);
+        }
+    }
+    struct ExternalGuard {
+        dropped: Arc<AtomicUsize>,
+    }
+    impl Drop for ExternalGuard {
+        fn drop(&mut self) {
+            self.dropped.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    let _reset_hook = ResetHookGuard;
+    let hook_calls = Arc::new(AtomicUsize::new(0));
+    let hook_last_port = Arc::new(AtomicU16::new(0));
+    let dropped_count = Arc::new(AtomicUsize::new(0));
+    let return_guard = Arc::new(AtomicBool::new(true));
+
+    let calls_c = Arc::clone(&hook_calls);
+    let last_port_c = Arc::clone(&hook_last_port);
+    let dropped_c = Arc::clone(&dropped_count);
+    let return_c = Arc::clone(&return_guard);
+    set_external_udp_port_hold_hook(Some(Arc::new(move |port| {
+        calls_c.fetch_add(1, Ordering::AcqRel);
+        last_port_c.store(port, Ordering::Release);
+        if return_c.load(Ordering::Acquire) {
+            Some(Box::new(ExternalGuard {
+                dropped: Arc::clone(&dropped_c),
+            }))
+        } else {
+            None
+        }
+    })));
+
+    // 0) None / Some(0) 直接返回空守卫，不触发外部 hook
+    let g_none = acquire_local_udp_port_for_p2p(None);
+    assert!(!g_none.is_holding_local_slot());
+    assert!(!g_none.is_holding());
+    let g_zero = acquire_local_udp_port_for_p2p(Some(0));
+    assert!(!g_zero.is_holding_local_slot());
+    assert!(!g_zero.is_holding());
+    assert_eq!(hook_calls.load(Ordering::Acquire), 0);
+
+    // 1) 本进程存在 UdpProbeSlot 时优先命中本进程且绝不触发外部 hook
+    let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let probe = PersistentUdpProbe::bind(srv.local_addr().unwrap()).expect("bind probe");
+    let local_port = probe.local_port();
+    let local_guard = acquire_local_udp_port_for_p2p(Some(local_port));
+    assert!(local_guard.is_holding_local_slot());
+    assert!(local_guard.is_holding());
+    assert_eq!(hook_calls.load(Ordering::Acquire), 0);
+    drop(local_guard);
+    drop(probe);
+
+    // 2) 本进程未命中时（模拟跨进程端口由 rc-host-agent 持有），触发外部 hook 并在 Drop 时清理
+    let other_port = local_port.saturating_add(1).max(1025);
+    let ext_guard = acquire_local_udp_port_for_p2p(Some(other_port));
+    assert_eq!(hook_calls.load(Ordering::Acquire), 1);
+    assert_eq!(hook_last_port.load(Ordering::Acquire), other_port);
+    assert!(!ext_guard.is_holding_local_slot());
+    assert!(ext_guard.is_holding());
+    assert_eq!(dropped_count.load(Ordering::Acquire), 0);
+
+    // 验证持锁期间再次读写或重置 hook 不会发生死锁
+    drop(ext_guard);
+    assert_eq!(dropped_count.load(Ordering::Acquire), 1);
+
+    // 3) 外部 hook 返回 None 时 is_holding() 应为 false
+    return_guard.store(false, Ordering::Release);
+    let miss_guard = acquire_local_udp_port_for_p2p(Some(other_port));
+    assert_eq!(hook_calls.load(Ordering::Acquire), 2);
+    assert!(!miss_guard.is_holding_local_slot());
+    assert!(!miss_guard.is_holding());
+}

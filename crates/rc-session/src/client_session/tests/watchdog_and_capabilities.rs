@@ -1,0 +1,840 @@
+use super::*;
+
+#[test]
+fn client_peer_idle_watchdog_disconnects_after_6s_and_three_pings() {
+    let (clock, now) = mutable_clock();
+    let mut mock = MockTransport::new();
+    mock.deliver_reliable(&welcome_msg(7, req(), proto::AuthStatus::Ok));
+    let handle = mock.clone();
+    let mut client = ClientSession::with_parts(
+        cfg(vec![]),
+        Box::new(mock),
+        fake_decoder(0),
+        fake_renderer(),
+        clock,
+    )
+    .expect("with_parts");
+    client.handshake().expect("handshake");
+    assert_eq!(client.peer_idle_timeout_us(), CLIENT_PEER_IDLE_TIMEOUT_US);
+    assert_eq!(client.state(), SessionState::Streaming);
+
+    // 锚定探测泵：t=0 不发 ping
+    client.pump_probes(0).expect("anchor");
+    assert_eq!(client.state(), SessionState::Streaming);
+
+    // 仅跳过时间到 6s 但未发满 3 个 ping（仅发出 1 个）：不触发误断
+    *now.lock().unwrap() = 6_000_000;
+    client.pump_probes(6_000_000).expect("1st ping at 6s");
+    assert_eq!(client.state(), SessionState::Streaming);
+
+    // 再发第 2 个 ping（t=7s）：仍 < 3 个，不触发
+    *now.lock().unwrap() = 7_000_000;
+    client.pump_probes(7_000_000).expect("2nd ping at 7s");
+    assert_eq!(client.state(), SessionState::Streaming);
+
+    // 第 3 个 ping（t=8s）且失活 >= 6s：主动转 Reconnecting
+    *now.lock().unwrap() = 8_000_000;
+    client.pump_probes(8_000_000).expect("3rd ping at 8s");
+    assert_eq!(client.state(), SessionState::Reconnecting);
+    assert_eq!(client.reconnect_stats().disconnects, 1);
+
+    // 验证至少发出 3 条 ProbePing
+    let pings = handle
+        .reliable_decoded()
+        .into_iter()
+        .filter(|m| matches!(m, ControlMessage::ProbePing { .. }))
+        .count();
+    assert_eq!(pings, 3);
+    client.close(ByeReason::Normal).expect("close");
+}
+
+#[test]
+fn client_static_screen_survives_with_1s_probe_pong() {
+    let (clock, now) = mutable_clock();
+    let mut mock = MockTransport::new();
+    mock.deliver_reliable(&welcome_msg(7, req(), proto::AuthStatus::Ok));
+    let mut handle = mock.clone();
+    let mut client = ClientSession::with_parts(
+        cfg(vec![]),
+        Box::new(mock),
+        fake_decoder(0),
+        fake_renderer(),
+        clock,
+    )
+    .expect("with_parts");
+    client.handshake().expect("handshake");
+
+    // 静屏（零视频 datagram），每 1s 发 ProbePing 且收到 ProbePong，持续 15s 不误杀
+    client.pump_probes(0).expect("anchor");
+    for sec in 1..=15u64 {
+        let t = sec * 1_000_000;
+        *now.lock().unwrap() = t as u32;
+        client.pump_probes(t).expect("pump ping");
+        assert_eq!(client.state(), SessionState::Streaming);
+
+        let pong_t = t + 10_000;
+        *now.lock().unwrap() = pong_t as u32;
+        handle.deliver_reliable(&ControlMessage::ProbePong {
+            probe_id: sec as u32,
+            echoed_clock_us: t,
+            responder_clock_us: t + 5_000,
+        });
+        client
+            .tick(Duration::ZERO, Instant::now())
+            .expect("tick recv pong");
+        assert_eq!(client.state(), SessionState::Streaming);
+        assert_eq!(client.idle_since_last_peer_rx_us(pong_t), 0);
+    }
+
+    // 随后彻底断网：1s..5s 期间（idle < 6s）保持 Streaming；满 6s 且 >=3 ping 立即转 Reconnecting
+    let last_rx = 15_010_000u64;
+    for step in 1..=5u64 {
+        let t = last_rx + step * 1_000_000;
+        *now.lock().unwrap() = t as u32;
+        client.pump_probes(t).expect("pump during outage");
+        assert_eq!(client.state(), SessionState::Streaming);
+    }
+    let before_6s = last_rx + CLIENT_PEER_IDLE_TIMEOUT_US - 1;
+    *now.lock().unwrap() = before_6s as u32;
+    client.pump_probes(before_6s).expect("just before 6s");
+    assert_eq!(client.state(), SessionState::Streaming);
+
+    let at_6s = last_rx + CLIENT_PEER_IDLE_TIMEOUT_US;
+    *now.lock().unwrap() = at_6s as u32;
+    client.pump_probes(at_6s).expect("at 6s");
+    assert_eq!(client.state(), SessionState::Reconnecting);
+    client.close(ByeReason::Normal).expect("close");
+}
+
+#[test]
+fn client_fast_probe_disconnects_at_2s_and_clears_on_peer_packet() {
+    // 场景 A：切网触发快检后 2s 内无任何对端包 → 立即转 Reconnecting
+    let (clock, now) = mutable_clock();
+    let mut mock = MockTransport::new();
+    mock.deliver_reliable(&welcome_msg(7, req(), proto::AuthStatus::Ok));
+    let handle = mock.clone();
+    let mut client = ClientSession::with_parts(
+        cfg(vec![]),
+        Box::new(mock),
+        fake_decoder(0),
+        fake_renderer(),
+        clock,
+    )
+    .expect("with_parts");
+    client.handshake().expect("handshake");
+
+    *now.lock().unwrap() = 1_000_000;
+    client
+        .trigger_fast_probe(1_000_000)
+        .expect("trigger_fast_probe");
+    assert!(
+        handle
+            .reliable_decoded()
+            .iter()
+            .any(|m| matches!(m, ControlMessage::ProbePing { .. })),
+        "trigger_fast_probe 必须立刻发送一条 ProbePing"
+    );
+
+    // 2s - 1µs 仍保持 Streaming
+    let just_before = 1_000_000 + CLIENT_FAST_PROBE_TIMEOUT_US - 1;
+    *now.lock().unwrap() = just_before as u32;
+    client.pump_probes(just_before).expect("before 2s");
+    assert_eq!(client.state(), SessionState::Streaming);
+
+    // 恰好 2s 转入 Reconnecting
+    let at_2s = 1_000_000 + CLIENT_FAST_PROBE_TIMEOUT_US;
+    *now.lock().unwrap() = at_2s as u32;
+    client.pump_probes(at_2s).expect("at 2s");
+    assert_eq!(client.state(), SessionState::Reconnecting);
+    client.close(ByeReason::Normal).expect("close");
+
+    // 场景 B：触发快检后在 2s 内收到对端包 → 清除快检状态，2s 后不断链
+    let (clock2, now2) = mutable_clock();
+    let mut mock2 = MockTransport::new();
+    mock2.deliver_reliable(&welcome_msg(7, req(), proto::AuthStatus::Ok));
+    let mut handle2 = mock2.clone();
+    let mut client2 = ClientSession::with_parts(
+        cfg(vec![]),
+        Box::new(mock2),
+        fake_decoder(0),
+        fake_renderer(),
+        clock2,
+    )
+    .expect("with_parts");
+    client2.handshake().expect("handshake");
+
+    *now2.lock().unwrap() = 2_000_000;
+    client2
+        .trigger_fast_probe(2_000_000)
+        .expect("trigger_fast_probe 2");
+    *now2.lock().unwrap() = 2_500_000;
+    handle2.deliver_reliable(&ControlMessage::ProbePong {
+        probe_id: FAST_PROBE_ID_BASE,
+        echoed_clock_us: 2_000_000,
+        responder_clock_us: 2_250_000,
+    });
+    client2
+        .tick(Duration::ZERO, Instant::now())
+        .expect("tick clears fast probe");
+
+    let after_2s = 2_000_000 + CLIENT_FAST_PROBE_TIMEOUT_US + 500_000;
+    *now2.lock().unwrap() = after_2s as u32;
+    client2.pump_probes(after_2s).expect("after 2s still alive");
+    assert_eq!(client2.state(), SessionState::Streaming);
+    client2.close(ByeReason::Normal).expect("close");
+}
+
+#[test]
+fn client_media_paused_drops_video_and_skips_watchdog_then_replace_pipeline_resumes() {
+    let (clock, now) = mutable_clock();
+    let mut mock = MockTransport::new();
+    mock.deliver_reliable(&welcome_msg(7, req(), proto::AuthStatus::Ok));
+    let mut handle = mock.clone();
+    let mut client = ClientSession::with_parts(
+        cfg(vec![]),
+        Box::new(mock),
+        fake_decoder(0),
+        fake_renderer(),
+        clock,
+    )
+    .expect("with_parts");
+    client.handshake().expect("handshake");
+    let gen0 = client.pipeline_generation();
+    assert!(!client.is_media_paused());
+
+    // 开启纯工具态暂停
+    client.set_media_paused(true);
+    assert!(client.is_media_paused());
+
+    // 推送损坏/旧版被控端的视频媒体数据报（首字节 0x52）且推进超过 StallWatchdog 500ms 阈值：
+    // 必须静默丢弃（不报错、不送入管线解码）、不触发 StallWatchdog IDR，同时刷新 last_peer_rx_us。
+    *now.lock().unwrap() = 1_500_000;
+    handle.deliver(NetEvent::Datagram(vec![
+        MEDIA_DATAGRAM_FIRST_BYTE,
+        0x00,
+        0x01,
+    ]));
+    let r = client
+        .tick(Duration::ZERO, Instant::now())
+        .expect("media_paused must silently drop media datagram");
+    assert_eq!(r.datagrams_pushed, 0);
+    assert_eq!(r.idr_requests_sent, 0);
+    assert_eq!(client.idr_requests_sent(), 0);
+    assert_eq!(client.watchdog_fires(), 0);
+    assert_eq!(client.pipeline().displayed(), 0);
+    assert_eq!(client.idle_since_last_peer_rx_us(1_500_000), 0);
+
+    // 原地热升级管线并解除暂停、显式请求一次 IDR
+    let upgraded = ControllerPipeline::with_backends(pcfg(), fake_decoder(0), fake_renderer())
+        .expect("upgraded pipeline");
+    client.replace_pipeline(upgraded).expect("replace_pipeline");
+    assert_eq!(client.pipeline_generation(), gen0 + 1);
+    assert_eq!(client.state(), SessionState::Streaming);
+
+    client.set_media_paused(false);
+    assert!(!client.is_media_paused());
+    client.request_idr_now().expect("request_idr_now");
+    assert_eq!(client.idr_requests_sent(), 1);
+    assert!(
+        handle.reliable_decoded().iter().any(|m| matches!(
+            m,
+            ControlMessage::IdrRequest {
+                reason: IdrReason::ReconnectRecovery
+            }
+        )),
+        "request_idr_now 必须发出 IdrRequest(ReconnectRecovery)"
+    );
+
+    // 恢复后送入合法 IDR 帧应正常解码上屏
+    *now.lock().unwrap() = 1_550_000;
+    let payload = vec![0xAB; 64];
+    let dgs = split_frame(
+        FrameSeq(10),
+        FrameKind::Idr,
+        Timestamp(1_540_000),
+        Timestamp(1_545_000),
+        0,
+        &payload,
+        MAX_PAYLOAD,
+    );
+    for d in dgs {
+        handle.deliver(NetEvent::Datagram(d));
+    }
+    let r2 = client
+        .tick(Duration::ZERO, Instant::now())
+        .expect("tick after upgrade");
+    assert!(r2.datagrams_pushed > 0);
+    assert_eq!(r2.frames_displayed_delta, 1);
+    assert_eq!(client.pipeline().displayed(), 1);
+    client.close(ByeReason::Normal).expect("close");
+}
+
+#[test]
+fn client_reset_activity_clock_restores_6s_watchdog_after_clock_zeroing() {
+    let (clock, now) = mutable_clock();
+    let mut mock = MockTransport::new();
+    mock.deliver_reliable(&welcome_msg(7, req(), proto::AuthStatus::Ok));
+    let mut client = ClientSession::with_parts(
+        cfg(vec![]),
+        Box::new(mock),
+        fake_decoder(0),
+        fake_renderer(),
+        clock,
+    )
+    .expect("with_parts");
+    client.handshake().expect("handshake");
+
+    // 模拟会话运行至旧纪元高时间戳（约 70 分钟），随后收到 Bye(Refresh) 并在旧纪元时间戳下完成 Rebuilt。
+    let old_epoch_us = 4_200_000_000u64;
+    *now.lock().unwrap() = old_epoch_us as u32;
+    client.on_bye_refresh(old_epoch_us).expect("on_bye_refresh");
+
+    let mut mock2 = MockTransport::new();
+    mock2.deliver_reliable(&ControlMessage::Welcome(proto::Welcome {
+        session_id: 8,
+        granted: req(),
+        auth_status: proto::AuthStatus::Ok,
+        host_flags: HostFlags(HostFlags::CLOCK_EPOCH_RESET),
+    }));
+    let mut slot = Some(mock2);
+    client.set_connect_factory(Box::new(move || {
+        Ok(Box::new(slot.take().expect("rebuild transport")))
+    }));
+    client.set_pipeline_factory(Box::new(|| {
+        ControllerPipeline::with_backends(pcfg(), fake_decoder(0), fake_renderer())
+    }));
+    assert_eq!(
+        client.tick_reconnect(old_epoch_us).expect("connect"),
+        ReconnectOutcome::Connecting
+    );
+    assert_eq!(
+        client.tick_reconnect(old_epoch_us).expect("rebuilt"),
+        ReconnectOutcome::Rebuilt
+    );
+    assert_eq!(client.state(), SessionState::Streaming);
+
+    // 驱动器随即将时钟重锚归零并调用 reset_activity_clock(0)。
+    *now.lock().unwrap() = 0;
+    client.reset_activity_clock(0);
+    assert_eq!(client.idle_since_last_peer_rx_us(0), 0);
+
+    // 新纪元下静默断链：0..5s 保持 Streaming，满 6s 且发出 >=3 个 ProbePing 立即转 Reconnecting。
+    client.pump_probes(0).expect("anchor new epoch");
+    for sec in 1..=5u64 {
+        let t = sec * 1_000_000;
+        *now.lock().unwrap() = t as u32;
+        client.pump_probes(t).expect("pump before 6s");
+        assert_eq!(client.state(), SessionState::Streaming);
+    }
+    *now.lock().unwrap() = CLIENT_PEER_IDLE_TIMEOUT_US as u32;
+    client
+        .pump_probes(CLIENT_PEER_IDLE_TIMEOUT_US)
+        .expect("pump at 6s");
+    assert_eq!(
+        client.state(),
+        SessionState::Reconnecting,
+        "reset_activity_clock 归零后 6s 看门狗必须在 6s 准确触发"
+    );
+    client.close(ByeReason::Normal).expect("close");
+}
+
+#[test]
+fn client_fast_probe_near_u32_max_boundary_still_fires_at_2s() {
+    // 场景 A：32 位回绕钟在 u32::MAX - 500ms 武装快检，跨过 u32::MAX 回绕后满 2s 必须触发断链。
+    let (clock, now) = mutable_clock();
+    let mut mock = MockTransport::new();
+    mock.deliver_reliable(&welcome_msg(7, req(), proto::AuthStatus::Ok));
+    let mut client = ClientSession::with_parts(
+        cfg(vec![]),
+        Box::new(mock),
+        fake_decoder(0),
+        fake_renderer(),
+        clock,
+    )
+    .expect("with_parts");
+    client.handshake().expect("handshake");
+
+    let armed = u64::from(u32::MAX) - 500_000;
+    *now.lock().unwrap() = armed as u32;
+    client
+        .trigger_fast_probe(armed)
+        .expect("trigger_fast_probe near u32::MAX");
+
+    // u32::MAX 处仅过去 500ms：不应误断
+    *now.lock().unwrap() = u32::MAX;
+    client
+        .pump_probes(u64::from(u32::MAX))
+        .expect("at u32::MAX (500ms)");
+    assert_eq!(client.state(), SessionState::Streaming);
+
+    // 回绕到 1_499_998（elapsed = 1_999_999µs）：仍保持 Streaming
+    let just_before_wrap = (armed as u32).wrapping_add(CLIENT_FAST_PROBE_TIMEOUT_US as u32 - 1);
+    *now.lock().unwrap() = just_before_wrap;
+    client
+        .pump_probes(u64::from(just_before_wrap))
+        .expect("just before 2s across wrap");
+    assert_eq!(client.state(), SessionState::Streaming);
+
+    // 回绕到 1_499_999（elapsed = 2_000_000µs）：立即转 Reconnecting
+    let at_2s_wrap = (armed as u32).wrapping_add(CLIENT_FAST_PROBE_TIMEOUT_US as u32);
+    *now.lock().unwrap() = at_2s_wrap;
+    client
+        .pump_probes(u64::from(at_2s_wrap))
+        .expect("at 2s across wrap");
+    assert_eq!(
+        client.state(),
+        SessionState::Reconnecting,
+        "回绕边界 2s 快检必须触发 Reconnecting"
+    );
+    client.close(ByeReason::Normal).expect("close");
+
+    // 场景 B：饱和 32 位钟卡死在 u32::MAX 时，单调墙钟兜底同样保证 2s 快检 100% 生效。
+    let (clock2, now2) = mutable_clock();
+    let mut mock2 = MockTransport::new();
+    mock2.deliver_reliable(&welcome_msg(7, req(), proto::AuthStatus::Ok));
+    let mut client2 = ClientSession::with_parts(
+        cfg(vec![]),
+        Box::new(mock2),
+        fake_decoder(0),
+        fake_renderer(),
+        clock2,
+    )
+    .expect("with_parts");
+    client2.handshake().expect("handshake");
+
+    *now2.lock().unwrap() = armed as u32;
+    client2
+        .trigger_fast_probe(armed)
+        .expect("trigger_fast_probe saturated");
+    // 回拨单调墙钟武装点 2s，模拟饱和在 u32::MAX 后经过 2s。
+    client2.fast_probe_armed_at_instant =
+        Instant::now().checked_sub(Duration::from_micros(CLIENT_FAST_PROBE_TIMEOUT_US));
+    *now2.lock().unwrap() = u32::MAX;
+    client2
+        .pump_probes(u64::from(u32::MAX))
+        .expect("saturated u32::MAX 2s expiry");
+    assert_eq!(
+        client2.state(),
+        SessionState::Reconnecting,
+        "32 位会话钟饱和在 u32::MAX 时 2s 快检不得失明"
+    );
+    client2.close(ByeReason::Normal).expect("close");
+}
+
+#[test]
+fn client_feeds_live_probe_rtt_to_idr_controller_and_falls_back_to_transport_stats() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    assert_eq!(effective_idr_rtt_us(None, 12_000, false), 12_000);
+    assert_eq!(effective_idr_rtt_us(Some(0), 12_000, false), 12_000);
+    assert_eq!(effective_idr_rtt_us(Some(180_000), 12_000, false), 180_000);
+    assert_eq!(effective_idr_rtt_us(Some(20_000), 180_000, false), 180_000);
+    assert_eq!(
+        effective_idr_rtt_us(Some(u64::MAX), 12_000, false),
+        u32::MAX
+    );
+    // Live transport RTT (QUIC) must prefer fresh transport_rtt_us over stale probe RTT.
+    assert_eq!(effective_idr_rtt_us(Some(180_000), 15_000, true), 15_000);
+    assert_eq!(effective_idr_rtt_us(Some(180_000), 0, true), 180_000);
+
+    struct RttMockTransport {
+        inner: MockTransport,
+        rtt_us: Arc<AtomicU32>,
+    }
+
+    impl Transport for RttMockTransport {
+        fn send_datagram(&mut self, data: &[u8]) -> Result<()> {
+            self.inner.send_datagram(data)
+        }
+        fn send_reliable(&mut self, data: &[u8]) -> Result<()> {
+            self.inner.send_reliable(data)
+        }
+        fn send_reliable_urgent(&mut self, data: &[u8]) -> Result<()> {
+            self.inner.send_reliable_urgent(data)
+        }
+        fn poll(&mut self, timeout: Duration) -> Result<Vec<NetEvent>> {
+            self.inner.poll(timeout)
+        }
+        fn stats(&self) -> rc_net::NetStats {
+            rc_net::NetStats {
+                rtt_us: self.rtt_us.load(Ordering::Acquire),
+                ..rc_net::NetStats::default()
+            }
+        }
+    }
+
+    // Case A: no ProbePong yet -> uses transport.stats().rtt_us (10ms -> ack_timeout=60ms,
+    // so retry fires at min_retry_interval_us=100ms).
+    let (clock_a, now_a) = mutable_clock();
+    let mut mock_a = MockTransport::new();
+    mock_a.deliver_reliable(&welcome_msg(7, req(), proto::AuthStatus::Ok));
+    let handle_a = mock_a.clone();
+    let mut client_a = ClientSession::with_parts(
+        cfg(Vec::new()),
+        Box::new(RttMockTransport {
+            inner: mock_a,
+            rtt_us: Arc::new(AtomicU32::new(10_000)),
+        }),
+        fake_decoder(0),
+        fake_renderer(),
+        clock_a,
+    )
+    .expect("with_parts a");
+    client_a.handshake().expect("handshake a");
+    assert_eq!(client_a.probe_snapshot().rtt_us_median, None);
+
+    // Initial tick triggers DecoderNeedKeyframe at t=0.
+    client_a.tick(Duration::ZERO, Instant::now()).expect("a t0");
+    assert_eq!(client_a.idr_requests_sent(), 1);
+    *now_a.lock().unwrap() = 100_001;
+    client_a
+        .tick(Duration::ZERO, Instant::now())
+        .expect("a t100ms");
+    assert_eq!(
+        client_a.idr_requests_sent(),
+        2,
+        "without live probe RTT, fallback transport.stats().rtt_us=10ms triggers retry at 100ms"
+    );
+    client_a.close(ByeReason::Normal).expect("close a");
+    drop(handle_a);
+
+    // Case B: live ProbePong yields rtt_us_median=200ms while transport.stats().rtt_us stays
+    // stale at 10ms -> ack_timeout=250ms, suppressing premature retry at 150ms/250ms and retrying at 250_001us.
+    let (clock_b, now_b) = mutable_clock();
+    let mut mock_b = MockTransport::new();
+    mock_b.deliver_reliable(&welcome_msg(7, req(), proto::AuthStatus::Ok));
+    let mut handle_b = mock_b.clone();
+    let mut client_b = ClientSession::with_parts(
+        cfg(Vec::new()),
+        Box::new(RttMockTransport {
+            inner: mock_b,
+            rtt_us: Arc::new(AtomicU32::new(10_000)),
+        }),
+        fake_decoder(0),
+        fake_renderer(),
+        clock_b,
+    )
+    .expect("with_parts b");
+    client_b.handshake().expect("handshake b");
+
+    // Anchor probe clock at t=0, emit ProbePing(id=1) at t=1_000_000,
+    // and deliver ProbePong at t=1_200_000us -> median RTT = 200_000us.
+    client_b.pump_probes(0).expect("pump_probes anchor");
+    *now_b.lock().unwrap() = 1_000_000;
+    client_b.pump_probes(1_000_000).expect("pump_probes send");
+    *now_b.lock().unwrap() = 1_200_000;
+    handle_b.deliver_reliable(&ControlMessage::ProbePong {
+        probe_id: 1,
+        echoed_clock_us: 1_000_000,
+        responder_clock_us: 1_100_000,
+    });
+    client_b
+        .tick(Duration::ZERO, Instant::now())
+        .expect("b t1200ms");
+    assert_eq!(client_b.probe_snapshot().rtt_us_median, Some(200_000));
+    let sent_at_1200ms = client_b.idr_requests_sent();
+    assert_eq!(sent_at_1200ms, 1);
+
+    // At +150ms (t=1_350ms) and +250ms (t=1_450ms): elapsed <= 250ms, must NOT retry yet.
+    *now_b.lock().unwrap() = 1_350_000;
+    client_b
+        .tick(Duration::ZERO, Instant::now())
+        .expect("b t1350ms");
+    assert_eq!(client_b.idr_requests_sent(), sent_at_1200ms);
+    *now_b.lock().unwrap() = 1_450_000;
+    client_b
+        .tick(Duration::ZERO, Instant::now())
+        .expect("b t1450ms");
+    assert_eq!(client_b.idr_requests_sent(), sent_at_1200ms);
+
+    // At +250_001us (t=1_450_001us): elapsed > 200ms + 50ms -> retries once.
+    *now_b.lock().unwrap() = 1_450_001;
+    client_b
+        .tick(Duration::ZERO, Instant::now())
+        .expect("b t1450_001");
+    assert_eq!(client_b.idr_requests_sent(), sent_at_1200ms + 1);
+    client_b.close(ByeReason::Normal).expect("close b");
+}
+
+/// `ClientSession::peer_supports_pixel_scroll` 严格按 `Welcome.host_flags` bit2 判定：
+/// 旧被控端（`HostFlags(0)`）为 `false`，新被控端（`SUPPORTS_PIXEL_SCROLL`）为 `true`。
+#[test]
+fn client_tracks_peer_supports_pixel_scroll_from_welcome() {
+    let mut mock_legacy = MockTransport::new();
+    mock_legacy.deliver_reliable(&welcome_msg(7, req(), proto::AuthStatus::Ok)); // HostFlags(0)
+    let mut client_legacy = ClientSession::with_parts(
+        cfg(Vec::new()),
+        Box::new(mock_legacy),
+        fake_decoder(0),
+        fake_renderer(),
+        zero_clock(),
+    )
+    .expect("with_parts legacy");
+    assert!(!client_legacy.peer_supports_pixel_scroll());
+    client_legacy.handshake().expect("handshake legacy");
+    assert!(
+        !client_legacy.peer_supports_pixel_scroll(),
+        "旧端 Welcome 未置 bit2 时必须为 false"
+    );
+    client_legacy.close(ByeReason::Normal).expect("close");
+
+    let mut mock_pixel = MockTransport::new();
+    mock_pixel.deliver_reliable(&ControlMessage::Welcome(proto::Welcome {
+        session_id: 7,
+        granted: req(),
+        auth_status: proto::AuthStatus::Ok,
+        host_flags: HostFlags(HostFlags::SUPPORTS_PIXEL_SCROLL),
+    }));
+    let mut client_pixel = ClientSession::with_parts(
+        cfg(Vec::new()),
+        Box::new(mock_pixel),
+        fake_decoder(0),
+        fake_renderer(),
+        zero_clock(),
+    )
+    .expect("with_parts pixel");
+    client_pixel.handshake().expect("handshake pixel");
+    assert!(
+        client_pixel.peer_supports_pixel_scroll(),
+        "新端 Welcome 置 SUPPORTS_PIXEL_SCROLL 时必须为 true"
+    );
+    client_pixel.close(ByeReason::Normal).expect("close");
+}
+
+/// 兼容纪律：仅当 `Welcome.host_flags.supports_controller_meta()` 为 `true` 时，
+/// `ClientSession` 才发送 `ControllerMeta`；连接不支持该标志的旧被控端时绝不发送。
+#[test]
+fn client_sends_controller_meta_only_when_host_supports_it() {
+    let meta = proto::ControllerMeta {
+        device_id: "987654321".to_string(),
+        device_name: "Controller Mini".to_string(),
+        os: "macos".to_string(),
+        mode: proto::CONTROLLER_MODE_WATCH_ONLY,
+    };
+
+    // 1) 旧被控端（仅 SUPPORTS_PIXEL_SCROLL，未置 SUPPORTS_CONTROLLER_META）：绝不发送 ControllerMeta。
+    let mut mock_legacy = MockTransport::new();
+    mock_legacy.deliver_reliable(&ControlMessage::Welcome(proto::Welcome {
+        session_id: 7,
+        granted: req(),
+        auth_status: proto::AuthStatus::Ok,
+        host_flags: HostFlags(HostFlags::SUPPORTS_PIXEL_SCROLL),
+    }));
+    let handle_legacy = mock_legacy.clone();
+    let mut client_legacy = ClientSession::with_parts(
+        cfg(Vec::new()),
+        Box::new(mock_legacy),
+        fake_decoder(0),
+        fake_renderer(),
+        zero_clock(),
+    )
+    .expect("with_parts legacy");
+    client_legacy.set_controller_meta(Some(meta.clone()));
+    client_legacy.handshake().expect("handshake legacy");
+    assert!(!client_legacy.peer_supports_controller_meta());
+    client_legacy
+        .send_controller_meta(meta.clone())
+        .expect("send_controller_meta on legacy must be no-op");
+    assert!(
+        handle_legacy
+            .reliable_decoded()
+            .iter()
+            .all(|m| !matches!(m, ControlMessage::ControllerMeta(_))),
+        "旧端未宣告 SUPPORTS_CONTROLLER_META 时不得发送 ControllerMeta"
+    );
+    client_legacy.close(ByeReason::Normal).expect("close");
+
+    // 2) 新被控端（置 SUPPORTS_CONTROLLER_META）：握手后自动发送，且 mid-session 更新也会发送。
+    let mut mock_new = MockTransport::new();
+    mock_new.deliver_reliable(&ControlMessage::Welcome(proto::Welcome {
+        session_id: 7,
+        granted: req(),
+        auth_status: proto::AuthStatus::Ok,
+        host_flags: HostFlags(
+            HostFlags::SUPPORTS_PIXEL_SCROLL | HostFlags::SUPPORTS_CONTROLLER_META,
+        ),
+    }));
+    let handle_new = mock_new.clone();
+    let mut client_new = ClientSession::with_parts(
+        cfg(Vec::new()),
+        Box::new(mock_new),
+        fake_decoder(0),
+        fake_renderer(),
+        zero_clock(),
+    )
+    .expect("with_parts new");
+    client_new.set_controller_meta(Some(meta.clone()));
+    client_new.handshake().expect("handshake new");
+    assert!(client_new.peer_supports_controller_meta());
+
+    let updated_meta = proto::ControllerMeta {
+        mode: proto::CONTROLLER_MODE_REMOTE_CONTROL,
+        ..meta.clone()
+    };
+    client_new
+        .send_controller_meta(updated_meta.clone())
+        .expect("send updated ControllerMeta");
+
+    let sent_metas: Vec<proto::ControllerMeta> = handle_new
+        .reliable_decoded()
+        .into_iter()
+        .filter_map(|m| match m {
+            ControlMessage::ControllerMeta(cm) => Some(cm),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent_metas, vec![meta, updated_meta]);
+    client_new.close(ByeReason::Normal).expect("close");
+}
+
+#[test]
+fn bye_preempted_stops_immediately_without_entering_reconnecting() {
+    let mut mock = MockTransport::new();
+    mock.deliver_reliable(&ControlMessage::Welcome(proto::Welcome {
+        session_id: 7,
+        granted: req(),
+        auth_status: proto::AuthStatus::Ok,
+        host_flags: HostFlags(0),
+    }));
+    let mut handle = mock.clone();
+    let mut client = ClientSession::with_parts(
+        cfg(Vec::new()),
+        Box::new(mock),
+        fake_decoder(0),
+        fake_renderer(),
+        zero_clock(),
+    )
+    .expect("with_parts");
+    client.handshake().expect("handshake");
+    assert_eq!(client.state(), SessionState::Streaming);
+
+    // 同批下发 Bye(Preempted) 与 Disconnected，必须直接进入 Closed 且绝不进入 Reconnecting。
+    handle.deliver_reliable(&ControlMessage::Bye {
+        reason: ByeReason::Preempted,
+    });
+    handle.deliver(NetEvent::Disconnected {
+        reason: "peer closed after preempt".into(),
+    });
+
+    let report = client.tick(Duration::ZERO, Instant::now()).expect("tick");
+    assert_eq!(
+        report.closed,
+        Some(StopReason::ByeReceived(ByeReason::Preempted))
+    );
+    assert_eq!(client.state(), SessionState::Closed);
+    assert_eq!(
+        client.closed_reason(),
+        Some(&StopReason::ByeReceived(ByeReason::Preempted))
+    );
+}
+
+#[test]
+fn welcome_busy_controlled_sets_flag_and_rejects_handshake() {
+    let mut mock = MockTransport::new();
+    mock.deliver_reliable(&ControlMessage::Welcome(proto::Welcome {
+        session_id: 7,
+        granted: req(),
+        auth_status: proto::AuthStatus::Rejected,
+        host_flags: HostFlags(HostFlags::BUSY_CONTROLLED),
+    }));
+    let mut client = ClientSession::with_parts(
+        cfg(Vec::new()),
+        Box::new(mock),
+        fake_decoder(0),
+        fake_renderer(),
+        zero_clock(),
+    )
+    .expect("with_parts");
+    let err = client
+        .handshake()
+        .expect_err("HostBusyControlled Welcome must fail handshake");
+    assert!(
+        err.to_string().contains("HostBusyControlled"),
+        "err should expose HostBusyControlled: {err}"
+    );
+    assert!(client.handshake_busy_controlled());
+    assert_eq!(client.state(), SessionState::Closed);
+    assert!(matches!(
+        client.closed_reason(),
+        Some(StopReason::Disconnected(s)) if s.contains("HostBusyControlled")
+    ));
+}
+
+#[test]
+fn reconnect_welcome_busy_controlled_sets_flag_and_stops_immediately() {
+    let mut mock = MockTransport::new();
+    mock.deliver_reliable(&ControlMessage::Welcome(proto::Welcome {
+        session_id: 7,
+        granted: req(),
+        auth_status: proto::AuthStatus::Ok,
+        host_flags: HostFlags(0),
+    }));
+    let mut handle = mock.clone();
+    let mut client = ClientSession::with_parts(
+        cfg(Vec::new()),
+        Box::new(mock),
+        fake_decoder(0),
+        fake_renderer(),
+        zero_clock(),
+    )
+    .expect("with_parts");
+    client.handshake().expect("handshake");
+
+    // 安装重连传输工厂：新连接收到 ReconnectRequest 后直接回 Welcome{Rejected, BUSY_CONTROLLED}。
+    let mut reconn_mock = MockTransport::new();
+    reconn_mock.deliver_reliable(&ControlMessage::Welcome(proto::Welcome {
+        session_id: 7,
+        granted: req(),
+        auth_status: proto::AuthStatus::Rejected,
+        host_flags: HostFlags(HostFlags::BUSY_CONTROLLED),
+    }));
+    let reconn_handle = reconn_mock.clone();
+    let slot = Arc::new(std::sync::Mutex::new(Some(
+        Box::new(reconn_mock) as Box<dyn Transport>
+    )));
+    client.set_connect_factory(Box::new(move || {
+        slot.lock()
+            .unwrap()
+            .take()
+            .ok_or_else(|| Error::Network("no second reconnect transport".into()))
+    }));
+    client.set_pipeline_factory(Box::new(|| {
+        rc_pipeline::ControllerPipeline::with_backends(
+            PipelineConfig::default(),
+            fake_decoder(0),
+            fake_renderer(),
+        )
+    }));
+
+    handle.deliver(NetEvent::Disconnected {
+        reason: "transient drop".into(),
+    });
+    let tick_rep = client.tick(Duration::ZERO, Instant::now()).expect("tick");
+    assert!(tick_rep.closed.is_none());
+    assert_eq!(client.state(), SessionState::Reconnecting);
+
+    // 第 1 拍重连：发送 ReconnectRequest；第 2 拍收到 Welcome{Rejected, BUSY_CONTROLLED} 即刻停机。
+    let out1 = client.tick_reconnect(500_000).expect("connect attempt");
+    assert_eq!(out1, ReconnectOutcome::Connecting);
+    assert!(matches!(
+        reconn_handle.reliable_decoded().as_slice(),
+        [ControlMessage::ReconnectRequest {
+            session_id: 7,
+            resume: true
+        }]
+    ));
+    let err = client
+        .tick_reconnect(500_000)
+        .expect_err("HostBusyControlled during reconnect must fail immediately");
+    assert!(
+        err.to_string().contains("HostBusyControlled"),
+        "err should expose HostBusyControlled: {err}"
+    );
+    assert!(client.handshake_busy_controlled());
+    assert_eq!(client.state(), SessionState::Closed);
+    assert!(matches!(
+        client.closed_reason(),
+        Some(StopReason::Disconnected(s)) if s.contains("HostBusyControlled")
+    ));
+    assert_eq!(client.reconnect_stats().reconnect_attempts, 1);
+}
