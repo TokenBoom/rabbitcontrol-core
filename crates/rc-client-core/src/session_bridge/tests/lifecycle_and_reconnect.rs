@@ -834,3 +834,552 @@ fn session_handle_lan_busy_controlled_and_preempted_emit_structured_disconnected
         );
     }
 }
+
+#[test]
+fn session_loop_auth_phase_isolation_bitrate_cache_rebuilt_replay_path_switch_and_set_codec_cleanup(
+) {
+    use crate::app_prefs::ConnectionMode;
+    use crate::display_ctrl::{DisplayControlMsg, StreamCodec};
+    use crate::session_bridge::connect::{reanchorable_clock, EstablishedSession};
+    use crate::session_bridge::handle::ScrollDispatchState;
+    use crate::session_bridge::queues::{BoundedInputQueue, BoundedQueue, BoundedUpdateQueue};
+    use crate::session_bridge::session_loop::{SessionLoopState, SessionThreadArgs};
+    use crate::session_bridge::tools::{FileClientWorker, ToolClientHub};
+    use crate::session_bridge::{SessionCommand, SessionUpdate, UiSessionConfig};
+    use crate::switchable_transport::{SwitchHandle, SwitchPathEvent, TransportPathKind};
+    use rc_decode::{FakeDecoder, FakeDecoderConfig};
+    use rc_input::{InputCapture, InputEvent};
+    use rc_net::{NetEvent, NetStats, Transport};
+    use rc_render::{FakeRenderer, FakeRendererConfig};
+    use rc_session::proto::{
+        AuthStatus, BitrateReason, ControlMessage, ControllerMeta, HostFlags, SessionParams,
+        Welcome,
+    };
+    use rc_session::{
+        ClientSession, ClientSessionConfig, ReconnectOutcome, SessionState, ToolPermissions,
+    };
+    use std::collections::VecDeque;
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct LoopTestTransport {
+        events: Arc<Mutex<VecDeque<NetEvent>>>,
+    }
+
+    impl Transport for LoopTestTransport {
+        fn send_datagram(&mut self, _data: &[u8]) -> rc_types::Result<()> {
+            Ok(())
+        }
+        fn send_reliable(&mut self, _data: &[u8]) -> rc_types::Result<()> {
+            Ok(())
+        }
+        fn send_reliable_urgent(&mut self, _data: &[u8]) -> rc_types::Result<()> {
+            Ok(())
+        }
+        fn poll(&mut self, _timeout: Duration) -> rc_types::Result<Vec<NetEvent>> {
+            Ok(self
+                .events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain(..)
+                .collect())
+        }
+        fn stats(&self) -> NetStats {
+            NetStats::default()
+        }
+    }
+
+    struct NoopCapture;
+    impl InputCapture for NoopCapture {
+        fn next_events(&mut self, _timeout: Duration) -> rc_types::Result<Vec<InputEvent>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let events = Arc::new(Mutex::new(VecDeque::new()));
+    let negotiated = SessionParams {
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        bitrate_bps: 8_000_000,
+    };
+    let mut welcome_bytes = Vec::new();
+    ControlMessage::Welcome(Welcome {
+        session_id: 1,
+        granted: negotiated,
+        auth_status: AuthStatus::Ok,
+        host_flags: HostFlags(0),
+    })
+    .encode(&mut welcome_bytes);
+    events
+        .lock()
+        .unwrap()
+        .push_back(NetEvent::Reliable(welcome_bytes));
+
+    let t0 = Instant::now();
+    let (clock_reader, clock_anchor) = reanchorable_clock(t0);
+    let mut client = ClientSession::with_parts(
+        ClientSessionConfig::new(
+            SocketAddr::from(([127, 0, 0, 1], 9901)),
+            negotiated,
+            1,
+            Box::new(NoopCapture),
+        ),
+        Box::new(LoopTestTransport {
+            events: Arc::clone(&events),
+        }),
+        Box::new(FakeDecoder::new(FakeDecoderConfig::default()).unwrap()),
+        Box::new(FakeRenderer::new(FakeRendererConfig::default()).unwrap()),
+        clock_reader.clone(),
+    )
+    .unwrap();
+    client.handshake().unwrap();
+    assert_eq!(client.state(), SessionState::Streaming);
+
+    let cmd_rx = Arc::new(BoundedQueue::new(32));
+    let display_ctrl_rx = Arc::new(BoundedQueue::new(32));
+    let input_rx = Arc::new(BoundedInputQueue::new(32));
+    let update_tx = Arc::new(BoundedUpdateQueue::new(64));
+    let (file_worker, _file_handle) = FileClientWorker::spawn(Arc::new(BoundedQueue::new(16)));
+    let streaming_started = Arc::new(AtomicBool::new(true));
+    let pending_control = Arc::new(Mutex::new(VecDeque::from(vec![b"stale_ctrl".to_vec()])));
+    let switch_handle = SwitchHandle::new_for_test(TransportPathKind::Relay, true);
+
+    let cfg = UiSessionConfig {
+        prefer_hardware: false,
+        prefer_hardware_decode: false,
+        ..UiSessionConfig::default()
+    };
+
+    let args = SessionThreadArgs {
+        cfg,
+        render_surface: Arc::new(Mutex::new(None)),
+        cmd_rx: Arc::clone(&cmd_rx),
+        display_ctrl_rx: Arc::clone(&display_ctrl_rx),
+        input_rx: Arc::clone(&input_rx),
+        update_tx: Arc::clone(&update_tx),
+        layer_lease: Arc::new(Mutex::new(None)),
+        disconnect_flag: Arc::new(AtomicBool::new(false)),
+        lock_on_disconnect: Arc::new(AtomicBool::new(false)),
+        relay_interrupt: Arc::new(Mutex::new(None)),
+        tools_hub: Arc::new(Mutex::new(ToolClientHub::new())),
+        file_worker: &file_worker,
+        terminal_events: Arc::new(BoundedQueue::new(16)),
+        portmap_latest: Arc::new(Mutex::new(None)),
+        watch_only: Arc::new(AtomicBool::new(false)),
+        tool_permissions: Arc::new(Mutex::new(ToolPermissions::default())),
+        still_refine_metrics: Arc::new(Mutex::new(
+            crate::still_refine::StillRefineMetrics::default(),
+        )),
+        scroll_state: Arc::new(ScrollDispatchState::new()),
+    };
+
+    let est = EstablishedSession {
+        client,
+        negotiated,
+        transport_label: "TCP Relay",
+        active_backend_suffix: Some("(中继)"),
+        mtls_active: true,
+        peer_cert_fingerprint: Some("fp-test".to_string()),
+        switch_handle: Some(switch_handle.clone()),
+        bg_p2p_upgrade_rx: None,
+        bg_p2p_cancel_slot: None,
+        grant_obtained_at: t0,
+        initial_relay_token_consumed: false,
+        proxy_active_runtime: false,
+        runtime_mode: ConnectionMode::Auto,
+    };
+
+    let mut state = SessionLoopState::from_established(
+        args,
+        est,
+        t0,
+        clock_anchor,
+        clock_reader,
+        ControllerMeta {
+            device_id: "dev-1".to_string(),
+            device_name: "Mac".to_string(),
+            os: "macos".to_string(),
+            mode: 0,
+        },
+        0,
+        Arc::new(AtomicBool::new(false)),
+        Arc::clone(&pending_control),
+        Arc::new(Mutex::new("Fake".to_string())),
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(Arc::new(AtomicU64::new(0)))),
+        false,
+        Arc::clone(&streaming_started),
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    let caps_h264_only = DisplayControlMsg::Capabilities {
+        current_width: 2560,
+        current_height: 1440,
+        current_fps: 120,
+        native_width: 2560,
+        native_height: 1440,
+        max_width: 2560,
+        max_height: 1440,
+        max_fps: 120,
+        presets: Vec::new(),
+        current_codec: Some("h264".to_string()),
+        supported_codecs: vec!["h264".to_string()],
+        encode_caps: Vec::new(),
+        decode_caps: Vec::new(),
+        refinement_caps: None,
+        supports_ext_codec_flags: false,
+        codec_generation: 1,
+        still_stream_epoch: 1,
+        supports_pixel_scroll: false,
+        supports_controller_meta: false,
+        display_width: 2560,
+        display_height: 1440,
+        display_hidpi: false,
+    };
+
+    // 1) Set custom stream params + bitrate while Streaming, then trigger path switch and check Negotiated.
+    cmd_rx.push_drop_oldest(SessionCommand::SetStreamParams {
+        width: 2560,
+        height: 1440,
+        fps: 120,
+    });
+    cmd_rx.push_drop_oldest(SessionCommand::SetCodec {
+        codec: StreamCodec::Hevc,
+    });
+    state.process_ui_commands();
+    pending_control.lock().unwrap().clear();
+    state.pending_display_tx.clear();
+
+    let mut tools_busy = false;
+    state.handle_incoming_display_ctrl(
+        &serde_json::to_vec(&caps_h264_only).unwrap(),
+        &mut tools_busy,
+    );
+
+    switch_handle.push_test_path_event(SwitchPathEvent {
+        kind: TransportPathKind::P2p,
+        label: "UDP P2P",
+        backend_suffix: Some("(P2P 直连)"),
+        mtls_active: true,
+        peer_cert_fingerprint: Some("fp-p2p".to_string()),
+        rtt_us: 9_000,
+    });
+    state.drain_switch_path_events(&switch_handle);
+
+    let updates: Vec<SessionUpdate> = std::iter::from_fn(|| update_tx.try_pop()).collect();
+    assert!(
+        updates.iter().any(|u| matches!(
+            u,
+            SessionUpdate::Negotiated {
+                fps: 120,
+                transport,
+                ..
+            } if transport == "UDP P2P"
+        )),
+        "path_switch must emit Negotiated with live current_fps=120, got {updates:?}"
+    );
+
+    // 2) Enter Reconnecting: pending_control must be cleared and streaming_started set to false.
+    pending_control
+        .lock()
+        .unwrap()
+        .push_back(b"pre_disconnect_stale".to_vec());
+    events.lock().unwrap().push_back(NetEvent::Disconnected {
+        reason: "drop".to_string(),
+    });
+    let _ = state.client.tick(Duration::from_millis(16), Instant::now());
+    assert_eq!(state.client.state(), SessionState::Reconnecting);
+
+    let _ = state.tick_reconnecting();
+    assert!(
+        !streaming_started.load(Ordering::Acquire),
+        "entering Reconnecting must clear streaming_started"
+    );
+    assert!(
+        pending_control.lock().unwrap().is_empty(),
+        "entering Reconnecting must clear stale pending_control"
+    );
+
+    // 3) SetBitrate while Reconnecting must be cached instead of silently dropped.
+    cmd_rx.push_drop_oldest(SessionCommand::SetBitrate { bps: 6_500_000 });
+    state.process_ui_commands();
+    assert!(
+        pending_control.lock().unwrap().is_empty(),
+        "SetBitrate during Reconnecting must NOT queue into pending_control before streaming_started"
+    );
+
+    // 4) On ReconnectOutcome::Rebuilt, streaming_started=true and cached bitrate + desired stream params replay.
+    state.handle_reconnect_restored(ReconnectOutcome::Rebuilt);
+    assert!(
+        streaming_started.load(Ordering::Acquire),
+        "handle_reconnect_restored must restore streaming_started=true"
+    );
+
+    let replayed: Vec<Vec<u8>> = pending_control.lock().unwrap().drain(..).collect();
+    let replayed_display: Vec<Vec<u8>> = state.pending_display_tx.drain(..).collect();
+    let has_manual_bitrate = replayed.iter().any(|raw| {
+        matches!(
+            ControlMessage::decode(raw),
+            Ok(ControlMessage::SetBitrate {
+                bps: 6_500_000,
+                reason: BitrateReason::Manual
+            })
+        )
+    });
+    let has_desired_stream = replayed_display.iter().any(|raw| {
+        matches!(
+            serde_json::from_slice::<DisplayControlMsg>(raw),
+            Ok(DisplayControlMsg::SetStream {
+                width: 2560,
+                height: 1440,
+                fps: 120,
+                ..
+            })
+        )
+    });
+    assert!(
+        has_manual_bitrate,
+        "Rebuilt reconnect must replay cached manual SetBitrate(6_500_000)"
+    );
+    assert!(
+        has_desired_stream,
+        "Rebuilt reconnect must replay desired SetStream(2560x1440@120)"
+    );
+
+    // 5) Trying SetCodec(Hevc) when host_supports_hevc=false must not emit SetStream(hevc).
+    state.handle_incoming_display_ctrl(
+        &serde_json::to_vec(&caps_h264_only).unwrap(),
+        &mut tools_busy,
+    );
+    pending_control.lock().unwrap().clear();
+    state.pending_display_tx.clear();
+    cmd_rx.push_drop_oldest(SessionCommand::SetCodec {
+        codec: StreamCodec::Hevc,
+    });
+    state.process_ui_commands();
+    let hevc_rejected = state.pending_display_tx.iter().all(|raw| {
+        !matches!(
+            serde_json::from_slice::<DisplayControlMsg>(raw),
+            Ok(DisplayControlMsg::SetStream {
+                codec: Some(ref c),
+                ..
+            }) if c == "hevc"
+        )
+    });
+    assert!(
+        hevc_rejected,
+        "SetCodec(hevc) must not emit SetStream(hevc) when host_supports_hevc is false"
+    );
+}
+
+#[test]
+fn session_command_request_idr_sends_idr_when_streaming_and_ignores_otherwise() {
+    use crate::app_prefs::ConnectionMode;
+    use crate::session_bridge::connect::{reanchorable_clock, EstablishedSession};
+    use crate::session_bridge::handle::ScrollDispatchState;
+    use crate::session_bridge::queues::{BoundedInputQueue, BoundedQueue, BoundedUpdateQueue};
+    use crate::session_bridge::session_loop::{SessionLoopState, SessionThreadArgs};
+    use crate::session_bridge::tools::{FileClientWorker, ToolClientHub};
+    use crate::session_bridge::{SessionCommand, UiSessionConfig};
+    use rc_decode::{FakeDecoder, FakeDecoderConfig};
+    use rc_input::{InputCapture, InputEvent};
+    use rc_net::{NetEvent, NetStats, Transport};
+    use rc_render::{FakeRenderer, FakeRendererConfig};
+    use rc_session::proto::{
+        AuthStatus, ControlMessage, ControllerMeta, HostFlags, SessionParams, Welcome,
+    };
+    use rc_session::{ClientSession, ClientSessionConfig, SessionState, ToolPermissions};
+    use std::collections::VecDeque;
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct IdrTestTransport {
+        events: Arc<Mutex<VecDeque<NetEvent>>>,
+        sent_reliable: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl Transport for IdrTestTransport {
+        fn send_datagram(&mut self, _data: &[u8]) -> rc_types::Result<()> {
+            Ok(())
+        }
+        fn send_reliable(&mut self, data: &[u8]) -> rc_types::Result<()> {
+            self.sent_reliable.lock().unwrap().push(data.to_vec());
+            Ok(())
+        }
+        fn send_reliable_urgent(&mut self, _data: &[u8]) -> rc_types::Result<()> {
+            Ok(())
+        }
+        fn poll(&mut self, _timeout: Duration) -> rc_types::Result<Vec<NetEvent>> {
+            Ok(self.events.lock().unwrap().drain(..).collect())
+        }
+        fn stats(&self) -> NetStats {
+            NetStats::default()
+        }
+    }
+
+    struct NoopCapture;
+    impl InputCapture for NoopCapture {
+        fn next_events(&mut self, _timeout: Duration) -> rc_types::Result<Vec<InputEvent>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let events = Arc::new(Mutex::new(VecDeque::new()));
+    let sent_reliable = Arc::new(Mutex::new(Vec::new()));
+    let negotiated = SessionParams {
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        bitrate_bps: 8_000_000,
+    };
+    let mut welcome_bytes = Vec::new();
+    ControlMessage::Welcome(Welcome {
+        session_id: 1,
+        granted: negotiated,
+        auth_status: AuthStatus::Ok,
+        host_flags: HostFlags(0),
+    })
+    .encode(&mut welcome_bytes);
+    events
+        .lock()
+        .unwrap()
+        .push_back(NetEvent::Reliable(welcome_bytes));
+
+    let t0 = Instant::now();
+    let (clock_reader, clock_anchor) = reanchorable_clock(t0);
+    let mut client = ClientSession::with_parts(
+        ClientSessionConfig::new(
+            SocketAddr::from(([127, 0, 0, 1], 9901)),
+            negotiated,
+            1,
+            Box::new(NoopCapture),
+        ),
+        Box::new(IdrTestTransport {
+            events: Arc::clone(&events),
+            sent_reliable: Arc::clone(&sent_reliable),
+        }),
+        Box::new(FakeDecoder::new(FakeDecoderConfig::default()).unwrap()),
+        Box::new(FakeRenderer::new(FakeRendererConfig::default()).unwrap()),
+        clock_reader.clone(),
+    )
+    .unwrap();
+    client.handshake().unwrap();
+    assert_eq!(client.state(), SessionState::Streaming);
+    sent_reliable.lock().unwrap().clear();
+
+    let cmd_rx = Arc::new(BoundedQueue::new(16));
+    let display_ctrl_rx = Arc::new(BoundedQueue::new(16));
+    let input_rx = Arc::new(BoundedInputQueue::new(16));
+    let update_tx = Arc::new(BoundedUpdateQueue::new(32));
+    let (file_worker, _file_handle) = FileClientWorker::spawn(Arc::new(BoundedQueue::new(16)));
+
+    let args = SessionThreadArgs {
+        cfg: UiSessionConfig {
+            prefer_hardware: false,
+            prefer_hardware_decode: false,
+            ..UiSessionConfig::default()
+        },
+        render_surface: Arc::new(Mutex::new(None)),
+        cmd_rx: Arc::clone(&cmd_rx),
+        display_ctrl_rx: Arc::clone(&display_ctrl_rx),
+        input_rx: Arc::clone(&input_rx),
+        update_tx: Arc::clone(&update_tx),
+        layer_lease: Arc::new(Mutex::new(None)),
+        disconnect_flag: Arc::new(AtomicBool::new(false)),
+        lock_on_disconnect: Arc::new(AtomicBool::new(false)),
+        relay_interrupt: Arc::new(Mutex::new(None)),
+        tools_hub: Arc::new(Mutex::new(ToolClientHub::new())),
+        file_worker: &file_worker,
+        terminal_events: Arc::new(BoundedQueue::new(16)),
+        portmap_latest: Arc::new(Mutex::new(None)),
+        watch_only: Arc::new(AtomicBool::new(false)),
+        tool_permissions: Arc::new(Mutex::new(ToolPermissions::default())),
+        still_refine_metrics: Arc::new(Mutex::new(
+            crate::still_refine::StillRefineMetrics::default(),
+        )),
+        scroll_state: Arc::new(ScrollDispatchState::new()),
+    };
+
+    let est = EstablishedSession {
+        client,
+        negotiated,
+        transport_label: "UDP LAN",
+        active_backend_suffix: None,
+        mtls_active: false,
+        peer_cert_fingerprint: None,
+        switch_handle: None,
+        bg_p2p_upgrade_rx: None,
+        bg_p2p_cancel_slot: None,
+        grant_obtained_at: t0,
+        initial_relay_token_consumed: false,
+        proxy_active_runtime: false,
+        runtime_mode: ConnectionMode::Auto,
+    };
+
+    let mut state = SessionLoopState::from_established(
+        args,
+        est,
+        t0,
+        clock_anchor,
+        clock_reader,
+        ControllerMeta {
+            device_id: "dev-1".to_string(),
+            device_name: "Android".to_string(),
+            os: "android".to_string(),
+            mode: 0,
+        },
+        0,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(Mutex::new(VecDeque::new())),
+        Arc::new(Mutex::new("Fake".to_string())),
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(Arc::new(AtomicU64::new(0)))),
+        false,
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    cmd_rx.push_drop_oldest(SessionCommand::RequestIdr);
+    state.process_ui_commands();
+    let idr_count = sent_reliable
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|raw| {
+            matches!(
+                ControlMessage::decode(raw),
+                Ok(ControlMessage::IdrRequest { .. })
+            )
+        })
+        .count();
+    assert_eq!(
+        idr_count, 1,
+        "RequestIdr in Streaming must call request_idr_now"
+    );
+
+    // Transition to Reconnecting (disconnected): RequestIdr must be ignored cleanly.
+    events.lock().unwrap().push_back(NetEvent::Disconnected {
+        reason: "drop".to_string(),
+    });
+    let _ = state.client.tick(Duration::from_millis(16), Instant::now());
+    assert_eq!(state.client.state(), SessionState::Reconnecting);
+    sent_reliable.lock().unwrap().clear();
+
+    cmd_rx.push_drop_oldest(SessionCommand::RequestIdr);
+    state.process_ui_commands();
+    assert!(
+        sent_reliable.lock().unwrap().is_empty(),
+        "RequestIdr outside Streaming must be ignored cleanly"
+    );
+}

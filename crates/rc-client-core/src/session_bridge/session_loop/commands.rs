@@ -40,8 +40,9 @@ impl SessionLoopState<'_> {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let prefer_hw = self.cfg.prefer_hardware;
+        let prefer_hw_decode = self.cfg.prefer_hardware_decode;
         let t0 = self.t0;
-        try_resume_or_upgrade_desktop(
+        let upgraded = try_resume_or_upgrade_desktop(
             DesktopUpgradeCtx {
                 client: &mut self.client,
                 real_pipeline_built: &self.real_pipeline_built,
@@ -60,6 +61,7 @@ impl SessionLoopState<'_> {
                 user_pinned_codec: self.user_pinned_codec,
                 still_refinement_enabled: self.still_refinement_enabled,
                 prefer_hardware: prefer_hw,
+                prefer_hardware_decode: prefer_hw_decode,
                 hud_width: self.hud_width,
                 hud_height: self.hud_height,
                 current_fps: self.current_fps,
@@ -71,12 +73,66 @@ impl SessionLoopState<'_> {
                 pending_display_tx: &mut self.pending_display_tx,
                 update_tx: &self.update_tx,
             },
-            |upgrade_pcfg| build_controller_pipeline(upgrade_pcfg, prefer_hw, t0, surface.as_ref()),
-        )
+            |upgrade_pcfg| {
+                build_controller_pipeline(
+                    upgrade_pcfg,
+                    prefer_hw,
+                    prefer_hw_decode,
+                    t0,
+                    surface.as_ref(),
+                )
+            },
+        );
+        if upgraded && (self.desired_stream_size.is_some() || self.desired_stream_fps.is_some()) {
+            self.replay_desired_stream_params();
+        }
+        upgraded
+    }
+
+    pub(super) fn enqueue_stream_params(&mut self, width: u32, height: u32, fps: u32) {
+        let (eff_w, eff_h) = if width > 0 && height > 0 {
+            (width, height)
+        } else {
+            (self.hud_width, self.hud_height)
+        };
+        let eff_fps = if fps > 0 { fps } else { self.current_fps };
+        // 当用户未手动锁定 H.264、切入超出 H.264 高刷甜点的分辨率/帧率组合且双端均支持 HEVC 时，
+        // 通过 SetStream 附带 codec="hevc" 原子升级，避免两次硬件管线重建与中间态 Capabilities 抖动。
+        let auto_hevc = self.active_codec == StreamCodec::H264
+            && self.user_pinned_codec != Some(StreamCodec::H264)
+            && self.host_supports_hevc
+            && self.client_supports_hevc
+            && !display_ctrl::is_within_high_refresh_sweet_spot(
+                eff_w,
+                eff_h,
+                eff_fps,
+                StreamCodec::H264,
+            );
+        if let Some(payload) = display_ctrl::encode_display_ctrl(&DisplayControlMsg::SetStream {
+            width,
+            height,
+            fps,
+            codec: auto_hevc.then(|| StreamCodec::Hevc.as_str().to_string()),
+        }) {
+            self.pending_display_tx.push_back(payload);
+            if auto_hevc {
+                self.active_codec = StreamCodec::Hevc;
+            }
+        }
+    }
+
+    pub(super) fn replay_desired_stream_params(&mut self) {
+        if self.desired_stream_size.is_none() && self.desired_stream_fps.is_none() {
+            return;
+        }
+        let (w, h) = self.desired_stream_size.unwrap_or((0, 0));
+        let fps = self.desired_stream_fps.unwrap_or(0);
+        self.enqueue_stream_params(w, h, fps);
+        self.pending_stream_params_sync = false;
     }
 
     /// 排空并执行来自 UI 的控制命令。
-    pub(super) fn process_ui_commands(&mut self) {
+    pub(in crate::session_bridge) fn process_ui_commands(&mut self) {
         // 若上一拍因异步解码线程持锁争用未能清空静止无损叠加层，每拍开头非阻塞重试直至实际清除完成。
         if self.pending_still_clear {
             try_clear_still_overlay(
@@ -86,6 +142,10 @@ impl SessionLoopState<'_> {
             );
         }
 
+        if let Some((shape, compositing, visible)) = self.pending_cursor_apply.take() {
+            self.apply_renderer_cursor(shape.as_ref(), compositing, visible);
+        }
+
         // 1) 处理来自 UI 的控制命令。
         for cmd in self.cmd_rx.drain_all() {
             match cmd {
@@ -93,26 +153,38 @@ impl SessionLoopState<'_> {
                     self.disconnect_requested = true;
                 }
                 SessionCommand::SetBitrate { bps } => {
-                    if bps > 0 && self.client.state() == SessionState::Streaming {
-                        self.last_manual_bitrate_bps = Some(bps);
-                        self.client.set_manual_bitrate_cap(bps);
-                        let now = Instant::now();
-                        if let Some(ref mut ctrl) = self.relay_rtt_ctrl {
-                            ctrl.on_manual_bitrate(bps, now);
+                    if bps > 0 {
+                        match self.client.state() {
+                            SessionState::Streaming => {
+                                self.last_manual_bitrate_bps = Some(bps);
+                                self.pending_manual_bitrate_sync = false;
+                                self.client.set_manual_bitrate_cap(bps);
+                                let now = Instant::now();
+                                if let Some(ref mut ctrl) = self.relay_rtt_ctrl {
+                                    ctrl.on_manual_bitrate(bps, now);
+                                }
+                                if let Some(ref mut ctrl) = self.direct_bwe_ctrl {
+                                    ctrl.on_manual_bitrate(bps, now);
+                                }
+                                let mut buf = Vec::new();
+                                ControlMessage::SetBitrate {
+                                    bps,
+                                    reason: BitrateReason::Manual,
+                                }
+                                .encode(&mut buf);
+                                self.pending_control
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push_back(buf);
+                            }
+                            SessionState::Reconnecting => {
+                                // M5：重连窗口期内缓存用户最新手动码率并在恢复后补发，不静默丢失。
+                                self.last_manual_bitrate_bps = Some(bps);
+                                self.pending_manual_bitrate_sync = true;
+                                self.client.set_manual_bitrate_cap(bps);
+                            }
+                            _ => {}
                         }
-                        if let Some(ref mut ctrl) = self.direct_bwe_ctrl {
-                            ctrl.on_manual_bitrate(bps, now);
-                        }
-                        let mut buf = Vec::new();
-                        ControlMessage::SetBitrate {
-                            bps,
-                            reason: BitrateReason::Manual,
-                        }
-                        .encode(&mut buf);
-                        self.pending_control
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push_back(buf);
                     }
                 }
                 SessionCommand::StageRect { width, height } => {
@@ -141,40 +213,25 @@ impl SessionLoopState<'_> {
                     self.pending_audio_ctrl = Some(encode_audio_ctrl_muted(muted));
                 }
                 SessionCommand::SetStreamParams { width, height, fps } => {
-                    let (eff_w, eff_h) = if width > 0 && height > 0 {
-                        (width, height)
-                    } else {
-                        (self.hud_width, self.hud_height)
-                    };
-                    let eff_fps = if fps > 0 { fps } else { self.current_fps };
-                    // 当用户未手动锁定 H.264、切入超出 H.264 高刷甜点的分辨率/帧率组合且双端均支持 HEVC 时，
-                    // 通过 SetStream 附带 codec="hevc" 原子升级，避免两次硬件管线重建与中间态 Capabilities 抖动。
-                    let auto_hevc = self.active_codec == StreamCodec::H264
-                        && self.user_pinned_codec != Some(StreamCodec::H264)
-                        && self.host_supports_hevc
-                        && self.client_supports_hevc
-                        && !display_ctrl::is_within_high_refresh_sweet_spot(
-                            eff_w,
-                            eff_h,
-                            eff_fps,
-                            StreamCodec::H264,
-                        );
-                    if let Some(payload) =
-                        display_ctrl::encode_display_ctrl(&DisplayControlMsg::SetStream {
-                            width,
-                            height,
-                            fps,
-                            codec: auto_hevc.then(|| StreamCodec::Hevc.as_str().to_string()),
-                        })
+                    if width > 0 && height > 0 {
+                        self.desired_stream_size = Some((width, height));
+                    }
+                    if fps > 0 {
+                        self.desired_stream_fps = Some(fps);
+                    }
+                    if self.client.state() == SessionState::Streaming
+                        && !self.client.is_media_paused()
                     {
-                        self.pending_display_tx.push_back(payload);
-                        if auto_hevc {
-                            self.active_codec = StreamCodec::Hevc;
-                        }
+                        self.enqueue_stream_params(width, height, fps);
+                        self.pending_stream_params_sync = false;
+                    } else {
+                        self.pending_stream_params_sync = true;
                     }
                 }
                 SessionCommand::SetCodec { codec } => {
-                    if codec == StreamCodec::Hevc && !self.client_supports_hevc {
+                    if codec == StreamCodec::Hevc
+                        && (!self.client_supports_hevc || !self.host_supports_hevc)
+                    {
                         continue;
                     }
                     if codec == StreamCodec::Av1
@@ -260,6 +317,11 @@ impl SessionLoopState<'_> {
                         })
                     {
                         self.pending_display_tx.push_back(payload);
+                    }
+                }
+                SessionCommand::RequestIdr => {
+                    if self.client.state() == SessionState::Streaming {
+                        let _ = self.client.request_idr_now();
                     }
                 }
             }

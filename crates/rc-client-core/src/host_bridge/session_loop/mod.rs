@@ -3,7 +3,7 @@ mod display_ctrl_features;
 mod display_ctrl_media;
 mod io_pump;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -50,6 +50,31 @@ pub(super) enum LoopControl {
     Break,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HostMouseMode {
+    Smart,
+    Remote,
+    Local,
+}
+
+impl HostMouseMode {
+    pub(super) fn parse(raw: &str) -> Self {
+        match raw {
+            "remote" => Self::Remote,
+            "local" => Self::Local,
+            _ => Self::Smart,
+        }
+    }
+
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Smart => "smart",
+            Self::Remote => "remote",
+            Self::Local => "local",
+        }
+    }
+}
+
 pub(super) struct SessionLoopCtx<'a> {
     pub(super) host: &'a mut HostSession,
     pub(super) clock: &'a SessionClock,
@@ -84,6 +109,12 @@ pub(super) struct SessionLoopCtx<'a> {
     pub(super) active_display_id: Option<u32>,
     pub(super) virtual_display_hidpi: HashMap<u32, bool>,
     pub(super) shows_cursor: bool,
+    pub(super) mouse_mode: HostMouseMode,
+    pub(super) last_cursor_poll_at: Instant,
+    pub(super) last_cursor_visible: Option<bool>,
+    pub(super) last_cursor_shape_id: Option<u64>,
+    pub(super) sent_cursor_shape_ids: HashSet<u64>,
+    pub(super) sent_cursor_shape_order: VecDeque<u64>,
 
     pub(super) detached_reason: Option<String>,
     pub(super) drive_err: Option<String>,
@@ -205,6 +236,14 @@ impl<'a> SessionLoopCtx<'a> {
             return tp.backing_resolution();
         }
         host_hardware_display_backing(true)
+    }
+
+    pub(super) fn poll_session_cursor_shape(&self) -> Option<crate::platform::HostCursorSnapshot> {
+        #[cfg(test)]
+        if let Some(ref tp) = self.test_platform {
+            return tp.poll_cursor_shape();
+        }
+        crate::platform::poll_host_cursor_shape()
     }
 
     pub(super) fn push_session_display_caps(&mut self) {
@@ -448,6 +487,12 @@ impl<'a> SessionLoopCtx<'a> {
             active_display_id: None,
             virtual_display_hidpi: HashMap::new(),
             shows_cursor: false,
+            mouse_mode: HostMouseMode::Smart,
+            last_cursor_poll_at: Instant::now() - Duration::from_millis(50),
+            last_cursor_visible: None,
+            last_cursor_shape_id: None,
+            sent_cursor_shape_ids: HashSet::new(),
+            sent_cursor_shape_order: VecDeque::new(),
             detached_reason: None,
             drive_err: None,
             pending_lock_on_exit: false,
@@ -617,8 +662,9 @@ impl<'a> SessionLoopCtx<'a> {
         // 2) 工具复用通道入站分发与终端核验/更新/文件入站泵。
         let mut tools_busy = self.dispatch_incoming_tools();
 
-        // 2.5) 接收后台唤醒结果并节流巡检被控端锁屏与采集挂起态（250ms）。
+        // 2.5) 接收后台唤醒结果并节流巡检被控端锁屏与采集挂起态（250ms），以及智能鼠标光标形状轮询（40ms）。
         self.poll_screen_state_and_wake();
+        self.poll_cursor_shape();
 
         // 3) & 4) 工具复用通道出站节流泵、静止补帧与系统音频泵。
         let audio_busy = self.flush_outgoing_tools_and_media(&mut tools_busy);

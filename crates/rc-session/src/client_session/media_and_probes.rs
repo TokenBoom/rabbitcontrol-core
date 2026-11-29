@@ -483,7 +483,8 @@ impl ClientSession {
 
     /// 带宽粗测结算（即时最高块或超时两路共用）：记录估速并按 B6 下发
     /// SetBitrate——退化/失败/未结算（None）不发、保持协商值；
-    /// 若此前控制端已显式下发 `manual_bitrate_cap`，则上限以该值为准，且估计不低于它时不发 Probe 覆盖。
+    /// 若此前控制端已显式下发 `manual_bitrate_cap`，则上限以该值为准，仍记录
+    /// `bw_estimate_bps` 与 `initial_bitrate_bps`，但不发送 `SetBitrate(Probe)` 覆盖控制端设定。
     fn settle_bw(&mut self, outcome: crate::probe::BwOutcome) -> Result<()> {
         self.bw_estimate_bps = outcome.estimate_bps;
         let negotiated_cap = self
@@ -494,7 +495,7 @@ impl ClientSession {
         match crate::probe::initial_bitrate_from(outcome.estimate_bps, cap) {
             Some(bps) if bps > 0 => {
                 self.initial_bitrate_bps = Some(bps);
-                if !self.manual_bitrate_cap.is_some_and(|m| bps >= m) {
+                if self.manual_bitrate_cap.is_none() {
                     let mut buf = Vec::new();
                     ControlMessage::SetBitrate {
                         bps,

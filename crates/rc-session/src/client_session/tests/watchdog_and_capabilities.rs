@@ -895,3 +895,141 @@ fn settle_bw_respects_manual_bitrate_cap_and_does_not_overwrite() {
 
     client.close(ByeReason::Normal).expect("close");
 }
+
+#[test]
+fn settle_bw_with_manual_bitrate_cap_and_lower_estimate_records_metrics_without_probe() {
+    let (clock, now) = mutable_clock();
+    let mut mock = MockTransport::new();
+    let high_negotiated = SessionParams {
+        bitrate_bps: 80_000_000,
+        ..req()
+    };
+    mock.deliver_reliable(&welcome_msg(7, high_negotiated, proto::AuthStatus::Ok));
+    let handle = mock.clone();
+    let mut client = ClientSession::with_parts(
+        ClientSessionConfig {
+            requested: high_negotiated,
+            ..cfg(vec![])
+        },
+        Box::new(mock),
+        fake_decoder(0),
+        fake_renderer(),
+        clock,
+    )
+    .expect("with_parts");
+    client.handshake().expect("handshake");
+
+    // 控制端设置 manual_bitrate_cap=16M，但 BwProbe 测得较低带宽（~3.3 Mbps < 16M）。
+    client.set_manual_bitrate_cap(16_000_000);
+    client.start_bw_probe(0).expect("start_bw_probe");
+
+    let chunks = crate::probe::bw_probe_chunks(1, crate::probe::BW_PROBE_MAX_TOTAL_BYTES).unwrap();
+    for (idx, c) in chunks.iter().enumerate() {
+        *now.lock().unwrap() = u32::try_from(idx as u64 * 2500).unwrap();
+        let t_us = *now.lock().unwrap();
+        client.on_bw_datagram(c, u64::from(t_us)).expect("bw chunk");
+    }
+
+    let snap = client.probe_snapshot();
+    let est = snap.bw_estimate_bps.expect("仍应记录 bw_estimate_bps");
+    let init = snap
+        .initial_bitrate_bps
+        .expect("仍应记录 initial_bitrate_bps");
+    assert_eq!(
+        Some(init),
+        crate::probe::initial_bitrate_from(Some(est), 16_000_000)
+    );
+    assert!(init < 16_000_000, "低估速应低于手动上限 ({init})");
+
+    let sent_probe = handle.reliable_decoded().into_iter().any(|m| {
+        matches!(
+            m,
+            ControlMessage::SetBitrate {
+                reason: proto::BitrateReason::Probe,
+                ..
+            }
+        )
+    });
+    assert!(
+        !sent_probe,
+        "manual_bitrate_cap 已设置时即便估速更低也绝不得绕过控制端下发 SetBitrate(Probe)"
+    );
+
+    client.close(ByeReason::Normal).expect("close");
+}
+
+#[test]
+fn resumed_session_preserves_manual_bitrate_cap_across_bw_probe() {
+    let (clock, now) = mutable_clock();
+    let mut initial = MockTransport::new();
+    let high_negotiated = SessionParams {
+        bitrate_bps: 80_000_000,
+        ..req()
+    };
+    initial.deliver_reliable(&welcome_msg(7, high_negotiated, proto::AuthStatus::Ok));
+    let mut client = ClientSession::with_parts(
+        ClientSessionConfig {
+            requested: high_negotiated,
+            ..cfg(vec![])
+        },
+        Box::new(initial),
+        fake_decoder(0),
+        fake_renderer(),
+        clock,
+    )
+    .expect("with_parts");
+    client.handshake().expect("handshake");
+    client.set_manual_bitrate_cap(16_000_000);
+
+    // 断线后经 Resume 重连恢复会话。
+    let (factory, handles, _calls) = scripted_connect_factory(
+        0,
+        vec![ControlMessage::Welcome(proto::Welcome {
+            session_id: 7,
+            granted: high_negotiated,
+            auth_status: proto::AuthStatus::Ok,
+            host_flags: HostFlags(HostFlags::RESUME_ACCEPTED),
+        })],
+    );
+    client.set_connect_factory(factory);
+
+    client.on_disconnected(100);
+    assert!(matches!(
+        client.tick_reconnect(600_000).expect("dial"),
+        ReconnectOutcome::Connecting
+    ));
+    assert!(matches!(
+        client.tick_reconnect(600_100).expect("resume"),
+        ReconnectOutcome::Resumed
+    ));
+    let resumed_handle = handles.lock().unwrap()[0].clone();
+
+    // Resume 重置了 bw_probe_started，再次发起 BwProbe 且估速低于 16M 时仍不得发出 SetBitrate(Probe)。
+    client
+        .start_bw_probe(700_000)
+        .expect("start_bw_probe after resume");
+    let chunks = crate::probe::bw_probe_chunks(1, crate::probe::BW_PROBE_MAX_TOTAL_BYTES).unwrap();
+    for (idx, c) in chunks.iter().enumerate() {
+        *now.lock().unwrap() = u32::try_from(700_000 + idx as u64 * 2500).unwrap();
+        let t_us = *now.lock().unwrap();
+        client.on_bw_datagram(c, u64::from(t_us)).expect("bw chunk");
+    }
+
+    assert!(client.probe_snapshot().bw_estimate_bps.is_some());
+    assert!(client.probe_snapshot().initial_bitrate_bps.is_some());
+    let sent_probe = resumed_handle.reliable_decoded().into_iter().any(|m| {
+        matches!(
+            m,
+            ControlMessage::SetBitrate {
+                reason: proto::BitrateReason::Probe,
+                ..
+            }
+        )
+    });
+    assert!(
+        !sent_probe,
+        "Resume 恢复保留 manual_bitrate_cap，重新探测结算时仍不得发出 SetBitrate(Probe)"
+    );
+
+    client.close(ByeReason::Normal).expect("close");
+}

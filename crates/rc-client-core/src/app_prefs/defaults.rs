@@ -150,7 +150,7 @@ pub struct AppPrefs {
     /// 自定义访问验证码（`None` = 临时验证码模式；`Some("")` = 无密码；`Some(pw)` = 自定义密码）。
     #[serde(default)]
     pub custom_host_password: Option<String>,
-    /// 当前选择的码率档位（`"auto"` / `"150m"` / `"100m"` / `"60m"` / `"30m"` / `"14m"` / `"8m"`，默认 `"auto"`）。
+    /// 当前选择的码率档位（`"auto"` / `"150m"` / `"100m"` / `"60m"` / `"30m"` / `"14m"` / `"8m"` / `"4m"`，默认 `"auto"`）。
     #[serde(default = "default_bitrate_preset")]
     pub bitrate_preset: String,
     /// 当前目标码率（bps，默认 `14_000_000`）。
@@ -252,6 +252,12 @@ pub struct AppPrefs {
     /// 是否允许本机作为被控设备接受同账号 Wake-on-LAN 远程开机（默认 `false`）。
     #[serde(default)]
     pub allow_wol: bool,
+    /// 开机是否自启动应用与后台服务（默认 `false`）。
+    #[serde(default)]
+    pub autostart: bool,
+    /// 被控端空闲保持唤醒模式（`"never"` | `"10m"` | `"30m"` | `"1h"`，默认 `"never"`）。
+    #[serde(default = "default_keep_awake_mode")]
+    pub keep_awake_mode: String,
 }
 
 fn default_upnp_enabled() -> bool {
@@ -284,6 +290,10 @@ fn default_send_system_shortcuts() -> bool {
 
 pub(super) fn default_mouse_mode() -> String {
     "smart".to_string()
+}
+
+pub(super) fn default_keep_awake_mode() -> String {
+    "never".to_string()
 }
 
 pub(super) fn default_bitrate_preset() -> String {
@@ -358,6 +368,8 @@ impl Default for AppPrefs {
             still_refinement_enabled: default_still_refinement_enabled(),
             proxy: crate::proxy::ProxyConfig::default(),
             allow_wol: false,
+            autostart: false,
+            keep_awake_mode: default_keep_awake_mode(),
         }
     }
 }

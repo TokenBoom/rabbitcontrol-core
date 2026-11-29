@@ -34,7 +34,7 @@ impl SessionLoopState<'_> {
         self.evaluate_path_hysteresis(&sw_h);
     }
 
-    fn drain_switch_path_events(&mut self, sw_h: &SwitchHandle) {
+    pub(in crate::session_bridge) fn drain_switch_path_events(&mut self, sw_h: &SwitchHandle) {
         for ev in sw_h.drain_path_events() {
             self.transport_label = ev.label;
             self.active_backend_suffix = ev.backend_suffix;
@@ -44,8 +44,12 @@ impl SessionLoopState<'_> {
             let mut cur_neg = self.client.negotiated().unwrap_or(self.negotiated);
             cur_neg.width = self.hud_width;
             cur_neg.height = self.hud_height;
+            if self.current_fps > 0 {
+                cur_neg.fps = self.current_fps;
+            }
             let now = Instant::now();
             let target_bps = self.last_manual_bitrate_bps.unwrap_or(cur_neg.bitrate_bps);
+            cur_neg.bitrate_bps = target_bps;
             let snap = self.client.probe_snapshot();
             let pongs = snap.pongs_received;
             let initial_probe_settled = snap.initial_bitrate_bps.is_some();
@@ -69,7 +73,7 @@ impl SessionLoopState<'_> {
                 width: cur_neg.width,
                 height: cur_neg.height,
                 fps: cur_neg.fps,
-                bitrate_bps: cur_neg.bitrate_bps,
+                bitrate_bps: target_bps,
                 backend: self.backend.clone(),
                 watch_only: self.live_watch_only.load(Ordering::Acquire),
                 transport: self.transport_label.to_string(),

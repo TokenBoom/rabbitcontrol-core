@@ -216,9 +216,9 @@ impl HostSession {
                             }) => {
                                 self.pending_auth = None;
                                 return match self.finalize_session(session_id, granted) {
-                                    Ok(()) => {
+                                    Ok(actual_granted) => {
                                         self.authenticated_owner = authenticated_owner;
-                                        Ok(granted)
+                                        Ok(actual_granted)
                                     }
                                     Err(e) => Err(self.handshake_fail(e)),
                                 };
@@ -275,9 +275,9 @@ impl HostSession {
                     }) => {
                         self.pending_auth = None;
                         return match self.finalize_session(session_id, granted) {
-                            Ok(()) => {
+                            Ok(actual_granted) => {
                                 self.authenticated_owner = authenticated_owner;
-                                Ok(granted)
+                                Ok(actual_granted)
                             }
                             Err(e) => Err(self.handshake_fail(e)),
                         };
@@ -589,8 +589,8 @@ impl HostSession {
     pub(super) fn finalize_session(
         &mut self,
         session_id: u64,
-        granted: SessionParams,
-    ) -> Result<()> {
+        mut granted: SessionParams,
+    ) -> Result<SessionParams> {
         self.session_id = Some(session_id);
 
         // 裁定管线配置（模板 + 裁定值覆盖），先建管线再回 Welcome——
@@ -637,6 +637,10 @@ impl HostSession {
             }
         };
         pipeline.set_clock(Arc::clone(&self.clock));
+        let effective_fps = pipeline.effective_fps();
+        if effective_fps > 0 {
+            granted.fps = effective_fps;
+        }
 
         // T17（R6）/发现 6：饱和刷新后的新会话置 bit1（时钟纪元已重置）；
         // 普通全新连接为 0。**发出 Welcome 不即刻消费**——Welcome 可能随
@@ -706,7 +710,7 @@ impl HostSession {
         self.controller_meta = None;
         self.media_paused = false;
         self.last_client_rx_us = Some(u64::from((self.clock)()));
-        Ok(())
+        Ok(granted)
     }
 
     /// 握手失败的收尾：撤销在途审批、关闭连接并返回原错误（auth 拒绝路径已自关）。

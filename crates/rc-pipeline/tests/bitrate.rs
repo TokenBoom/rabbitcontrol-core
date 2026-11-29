@@ -44,11 +44,14 @@ fn capture(content: FakeContent) -> Box<dyn CaptureBackend> {
     )
 }
 
-/// 记录型编码器：包装 FakeEncoder，`set_bitrate` 成功后把下发值写入
-/// 共享记录（m1.rs 包装编码器先例，69-91 行）。
+type BitrateLog = Arc<Mutex<Vec<u32>>>;
+
+/// 记录型编码器：包装 FakeEncoder，`set_bitrate` / `set_bitrate_manual` 成功后
+/// 分别写入共享记录（m1.rs 包装编码器先例，69-91 行）。
 struct RecordingEncoder {
     inner: Box<dyn Encoder>,
-    bitrates: Arc<Mutex<Vec<u32>>>,
+    bitrates: BitrateLog,
+    manual_bitrates: BitrateLog,
 }
 
 impl Encoder for RecordingEncoder {
@@ -68,6 +71,11 @@ impl Encoder for RecordingEncoder {
         self.bitrates.lock().expect("record lock").push(bps);
         Ok(())
     }
+    fn set_bitrate_manual(&mut self, bps: u32) -> Result<()> {
+        self.inner.set_bitrate_manual(bps)?;
+        self.manual_bitrates.lock().expect("record lock").push(bps);
+        Ok(())
+    }
     fn request_idr(&mut self) {
         self.inner.request_idr()
     }
@@ -76,8 +84,14 @@ impl Encoder for RecordingEncoder {
     }
 }
 
-fn recording_encoder() -> (Box<dyn Encoder>, Arc<Mutex<Vec<u32>>>) {
+fn recording_encoder() -> (Box<dyn Encoder>, BitrateLog) {
+    let (enc, bitrates, _) = recording_encoder_split();
+    (enc, bitrates)
+}
+
+fn recording_encoder_split() -> (Box<dyn Encoder>, BitrateLog, BitrateLog) {
     let bitrates = Arc::new(Mutex::new(Vec::new()));
+    let manual_bitrates = Arc::new(Mutex::new(Vec::new()));
     let inner: Box<dyn Encoder> = Box::new(
         FakeEncoder::new(EncoderConfig {
             resolution: rc_types::Resolution::new(64, 64),
@@ -91,8 +105,10 @@ fn recording_encoder() -> (Box<dyn Encoder>, Arc<Mutex<Vec<u32>>>) {
         Box::new(RecordingEncoder {
             inner,
             bitrates: Arc::clone(&bitrates),
+            manual_bitrates: Arc::clone(&manual_bitrates),
         }),
         bitrates,
+        manual_bitrates,
     )
 }
 
@@ -202,4 +218,44 @@ fn set_bitrate_after_shutdown_errors_cleanly() {
     let res = host.set_bitrate(1_000_000);
     let err = res.expect_err("停机后 set_bitrate 必须报错");
     assert!(matches!(err, Error::InvalidConfig(_)), "{err}");
+}
+
+/// `set_bitrate_manual` 经命令通道转发至编码线程的 `Encoder::set_bitrate_manual`，
+/// 不误走普通 `set_bitrate`；`effective_fps()` 返回当前管线生效帧率。
+#[test]
+fn set_bitrate_manual_reaches_encoder_manual_method_and_effective_fps_matches() {
+    let (enc, bitrates, manual_bitrates) = recording_encoder_split();
+    let mut host =
+        HostPipeline::with_backends_paced(cfg(), capture(FakeContent::Dynamic), enc, true)
+            .expect("pipeline");
+    assert_eq!(host.effective_fps(), cfg().fps);
+
+    host.set_bitrate_manual(12_000_000)
+        .expect("set_bitrate_manual 入队成功");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if manual_bitrates
+            .lock()
+            .expect("record lock")
+            .contains(&12_000_000)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "编码线程 2s 内未应用 set_bitrate_manual（记录：{:?}）",
+            manual_bitrates.lock().expect("record lock")
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        bitrates.lock().expect("record lock").is_empty(),
+        "set_bitrate_manual 不应误调普通 set_bitrate"
+    );
+    assert!(matches!(
+        host.set_bitrate_manual(0),
+        Err(Error::InvalidConfig(_))
+    ));
+    host.shutdown();
 }

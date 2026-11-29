@@ -161,6 +161,8 @@ pub(in crate::session_bridge) struct SharedRenderer {
     inner: RendererHandle,
     pending_resize: Arc<AtomicU64>,
     pub(in crate::session_bridge) pending_cursor: Arc<Mutex<Option<(i32, i32, bool)>>>,
+    pub(in crate::session_bridge) pending_cursor_shape: Arc<Mutex<Option<rc_render::CursorShape>>>,
+    pub(in crate::session_bridge) pending_cursor_compositing: Arc<Mutex<Option<bool>>>,
 }
 
 impl SharedRenderer {
@@ -172,6 +174,8 @@ impl SharedRenderer {
             inner,
             pending_resize,
             pending_cursor: Arc::new(Mutex::new(None)),
+            pending_cursor_shape: Arc::new(Mutex::new(None)),
+            pending_cursor_compositing: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -185,6 +189,22 @@ impl Renderer for SharedRenderer {
             if w > 0 && h > 0 {
                 let _ = guard.resize((w, h));
             }
+        }
+        if let Some(on) = self
+            .pending_cursor_compositing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            guard.set_cursor_compositing(on);
+        }
+        if let Some(shape) = self
+            .pending_cursor_shape
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = guard.set_cursor_shape(&shape);
         }
         if let Some((x, y, visible)) = self
             .pending_cursor
@@ -233,6 +253,58 @@ impl Renderer for SharedRenderer {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = None;
                 poisoned.into_inner().set_cursor(pos, visible);
+            }
+        }
+    }
+
+    fn set_cursor_shape(&mut self, shape: &rc_render::CursorShape) -> rc_types::Result<()> {
+        shape.validate()?;
+        match self.inner.try_lock() {
+            Ok(mut guard) => {
+                *self
+                    .pending_cursor_shape
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                guard.set_cursor_shape(shape)
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                *self
+                    .pending_cursor_shape
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(shape.clone());
+                Ok(())
+            }
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                *self
+                    .pending_cursor_shape
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                poisoned.into_inner().set_cursor_shape(shape)
+            }
+        }
+    }
+
+    fn set_cursor_compositing(&mut self, on: bool) {
+        match self.inner.try_lock() {
+            Ok(mut guard) => {
+                *self
+                    .pending_cursor_compositing
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                guard.set_cursor_compositing(on);
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                *self
+                    .pending_cursor_compositing
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(on);
+            }
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                *self
+                    .pending_cursor_compositing
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                poisoned.into_inner().set_cursor_compositing(on);
             }
         }
     }
@@ -329,6 +401,9 @@ pub(in crate::session_bridge) struct BridgeTransport {
 
 impl BridgeTransport {
     fn flush_pending_control(&mut self) {
+        if !self.streaming_started.load(Ordering::Acquire) {
+            return;
+        }
         let msgs: Vec<Vec<u8>> = {
             let mut q = self
                 .pending_control
@@ -544,11 +619,17 @@ impl Drop for RelayInterruptSlotGuard<'_> {
 pub(in crate::session_bridge) fn build_controller_pipeline(
     pcfg: &PipelineConfig,
     prefer_hardware: bool,
+    prefer_hardware_decode: bool,
     session_start: Instant,
     preallocated_surface: Option<&PreallocatedRenderSurface>,
 ) -> rc_types::Result<BuiltPipeline> {
     if prefer_hardware {
-        match try_hardware_controller_stack(pcfg, session_start, preallocated_surface) {
+        match try_hardware_controller_stack(
+            pcfg,
+            prefer_hardware_decode,
+            session_start,
+            preallocated_surface,
+        ) {
             Ok(hw) => return Ok(hw),
             Err(e) => {
                 eprintln!(
@@ -566,7 +647,7 @@ pub(in crate::session_bridge) fn build_controller_pipeline(
             is_hardware: false,
         });
     }
-    let _ = session_start;
+    let _ = (session_start, prefer_hardware_decode);
     let (pipeline, renderer, pending_resize) = fake_controller_stack(pcfg)?;
     Ok(BuiltPipeline {
         pipeline,
@@ -578,9 +659,10 @@ pub(in crate::session_bridge) fn build_controller_pipeline(
     })
 }
 
-/// 平台硬件解码 + 硬件渲染栈。
+/// 平台真实解码 + 硬件渲染栈（`prefer_hardware_decode == false` 时保留真实平台后端但以软件解码语义建链）。
 fn try_hardware_controller_stack(
     pcfg: &PipelineConfig,
+    prefer_hardware_decode: bool,
     session_start: Instant,
     preallocated_surface: Option<&PreallocatedRenderSurface>,
 ) -> rc_types::Result<BuiltPipeline> {
@@ -609,7 +691,7 @@ fn try_hardware_controller_stack(
         renderer: shared,
         pending_resize,
         layer_addr: hw_rend.layer_addr,
-        is_hardware: true,
+        is_hardware: prefer_hardware_decode,
     })
 }
 

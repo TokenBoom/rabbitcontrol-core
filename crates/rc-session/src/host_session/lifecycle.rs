@@ -596,7 +596,7 @@ impl HostSession {
                 }
                 let prev_sid = self.session_id;
                 match self.finalize_session(session_id, granted) {
-                    Ok(()) => {
+                    Ok(_) => {
                         self.authenticated_owner = authenticated_owner;
                         self.rstats.rebuilds += 1;
                         DetachOutcome::Replaced

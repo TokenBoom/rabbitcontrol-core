@@ -90,6 +90,7 @@ pub(in crate::session_bridge) struct DesktopUpgradeCtx<'a> {
     pub(in crate::session_bridge) user_pinned_codec: Option<StreamCodec>,
     pub(in crate::session_bridge) still_refinement_enabled: bool,
     pub(in crate::session_bridge) prefer_hardware: bool,
+    pub(in crate::session_bridge) prefer_hardware_decode: bool,
     pub(in crate::session_bridge) hud_width: u32,
     pub(in crate::session_bridge) hud_height: u32,
     pub(in crate::session_bridge) current_fps: u32,
@@ -180,18 +181,16 @@ where
         *ctx.decode_error_logged = false;
         ctx.real_pipeline_built.store(true, Ordering::Release);
         ctx.want_real_pipeline.store(true, Ordering::Release);
-        *ctx.client_decode_caps = codec_selector::cached_or_platform_decode_caps(
-            ctx.prefer_hardware && *ctx.is_hardware_decoder,
-        );
-        *ctx.client_supports_hevc = ctx.prefer_hardware
-            && *ctx.is_hardware_decoder
+        let use_hw_decode =
+            ctx.prefer_hardware && ctx.prefer_hardware_decode && *ctx.is_hardware_decoder;
+        *ctx.client_decode_caps = codec_selector::cached_or_platform_decode_caps(use_hw_decode);
+        *ctx.client_supports_hevc = use_hw_decode
             && (rc_pipeline::platform_supports_hevc()
                 || ctx
                     .client_decode_caps
                     .iter()
                     .any(|c| c.codec == rc_encode::Codec::Hevc && c.hardware));
-        *ctx.client_supports_av1 = ctx.prefer_hardware
-            && *ctx.is_hardware_decoder
+        *ctx.client_supports_av1 = use_hw_decode
             && ctx
                 .client_decode_caps
                 .iter()
@@ -202,7 +201,7 @@ where
             .unwrap_or(CodecSelectionPref::Auto);
         if let Some(payload) = display_ctrl::encode_display_ctrl(&build_client_media_caps_msg(
             ctx.client_decode_caps,
-            ctx.prefer_hardware && *ctx.is_hardware_decoder,
+            use_hw_decode,
             pref,
         )) {
             ctx.pending_display_tx.push_back(payload);
@@ -599,6 +598,7 @@ pub(in crate::session_bridge) fn handle_display_ctrl_msg(
         | DisplayControlMsg::SetMediaPaused { .. }
         | DisplayControlMsg::TerminalUnlockRequest { .. }
         | DisplayControlMsg::StillTileRefine { .. }
-        | DisplayControlMsg::StillRefineConfig { .. } => None,
+        | DisplayControlMsg::StillRefineConfig { .. }
+        | DisplayControlMsg::CursorShapeUpdate { .. } => None,
     }
 }

@@ -148,6 +148,12 @@ impl HostSession {
         };
         pipeline.set_clock(Arc::clone(&self.clock));
         pipeline.request_idr();
+        let effective_fps = pipeline.effective_fps();
+        if effective_fps > 0 {
+            if let Some(neg) = self.negotiated.as_mut() {
+                neg.fps = effective_fps;
+            }
+        }
         self.active_codec = actual_codec;
         self.live_display_id = pcfg.display_id;
         self.live_shows_cursor = pcfg.shows_cursor;
@@ -364,6 +370,12 @@ impl HostSession {
                 ) {
                     restored.set_clock(Arc::clone(&session.clock));
                     restored.request_idr();
+                    let restored_fps = restored.effective_fps();
+                    if restored_fps > 0 {
+                        if let Some(neg) = session.negotiated.as_mut() {
+                            neg.fps = restored_fps;
+                        }
+                    }
                     session.pipeline = Some(restored);
                     session.pipeline_alive = true;
                     session.active_codec = prev_codec;
@@ -420,6 +432,12 @@ impl HostSession {
         };
         pipeline.set_clock(Arc::clone(&self.clock));
         pipeline.request_idr();
+        let effective_fps = pipeline.effective_fps();
+        let actual_fps = if effective_fps > 0 {
+            effective_fps
+        } else {
+            target_fps
+        };
         self.active_codec = actual_codec;
         self.live_display_id = pcfg.display_id;
         self.live_shows_cursor = pcfg.shows_cursor;
@@ -445,7 +463,7 @@ impl HostSession {
         let new_params = SessionParams {
             width: target_w,
             height: target_h,
-            fps: target_fps,
+            fps: actual_fps,
             bitrate_bps: target_bitrate,
         };
         self.pipeline = Some(pipeline);
@@ -457,15 +475,20 @@ impl HostSession {
         Ok(new_params)
     }
 
-    /// 控制分发臂（0x07，T15）：SetBitrate → [`HostPipeline::set_bitrate`]
-    /// 转发（编码线程 ≤5ms 内应用）。
+    /// 控制分发臂（0x07，T15）：SetBitrate → [`HostPipeline::set_bitrate`] /
+    /// [`HostPipeline::set_bitrate_manual`] 转发（编码线程 ≤5ms 内应用）。
     ///
-    /// `bps == 0` 由管线侧拒绝（Err InvalidConfig，不发命令）；reason 仅
-    /// 记 stderr 摘要与统计，不影响行为。成功时会话侧记账
-    /// （[`HostSession::current_bitrate_bps`]）。
+    /// `bps == 0` 由管线侧拒绝（Err InvalidConfig，不发命令）；
+    /// `reason == Manual` 时走 `set_bitrate_manual`，其余走 `set_bitrate`。
+    /// 成功时会话侧记账（[`HostSession::current_bitrate_bps`]）。
     pub fn on_set_bitrate(&mut self, bps: u32, reason: u8) -> Result<()> {
+        let is_manual = reason == crate::proto::BitrateReason::Manual as u8;
         if let Some(pipeline) = self.pipeline.as_mut() {
-            pipeline.set_bitrate(bps)?;
+            if is_manual {
+                pipeline.set_bitrate_manual(bps)?;
+            } else {
+                pipeline.set_bitrate(bps)?;
+            }
         } else if self.media_paused {
             if bps == 0 {
                 return Err(Error::InvalidConfig("bitrate must be > 0".into()));
@@ -476,7 +499,7 @@ impl HostSession {
             ));
         }
         self.current_bitrate = Some(bps);
-        if reason == crate::proto::BitrateReason::Manual as u8 {
+        if is_manual {
             self.last_manual_bitrate = Some(bps);
             self.last_manual_bitrate_gen = self.last_manual_bitrate_gen.wrapping_add(1);
             self.last_remote_probe_bitrate = None;

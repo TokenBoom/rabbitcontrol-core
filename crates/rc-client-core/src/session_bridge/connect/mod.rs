@@ -201,6 +201,7 @@ impl ConnectEnv<'_> {
         let built_real = Arc::clone(&self.real_pipeline_built);
         let hw_slot = Arc::clone(&self.is_hw_decoder_slot);
         let prefer_hw = self.cfg.prefer_hardware;
+        let prefer_hw_decode = self.cfg.prefer_hardware_decode;
         let surface_slot = Arc::clone(&self.render_surface);
         let t0 = self.t0;
         Box::new(move |pcfg: &PipelineConfig| {
@@ -232,7 +233,13 @@ impl ConnectEnv<'_> {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            let built = build_controller_pipeline(pcfg, prefer_hw, t0, pre_surface.as_ref())?;
+            let built = build_controller_pipeline(
+                pcfg,
+                prefer_hw,
+                prefer_hw_decode,
+                t0,
+                pre_surface.as_ref(),
+            )?;
             let final_label = match backend_suffix {
                 Some(suffix) => format!("{} {suffix}", built.backend_label),
                 None => built.backend_label,

@@ -79,6 +79,17 @@ pub trait Renderer: Send {
     /// 可见性，在呈现层本地叠加。
     fn set_cursor(&mut self, pos: (i32, i32), visible: bool);
 
+    /// 设置/更新本地叠加光标形状（D7 形状缓存，默认空操作，平台渲染器按需覆写）。
+    fn set_cursor_shape(&mut self, shape: &CursorShape) -> Result<()> {
+        let _ = shape;
+        Ok(())
+    }
+
+    /// 开关渲染器本地光标合成叠加（`false` = 只画视频帧，不绘制本地叠加光标；默认空操作）。
+    fn set_cursor_compositing(&mut self, on: bool) {
+        let _ = on;
+    }
+
     /// 叠加一片静止无损 Tile 补丁到当前画面（默认空操作，平台渲染器按需覆写）。
     fn apply_still_tile(&mut self, patch: &StillTilePatch) -> Result<()> {
         let _ = patch;

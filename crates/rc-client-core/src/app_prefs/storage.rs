@@ -8,14 +8,14 @@ use rand::RngCore;
 use crate::display_ctrl::base64_encode;
 
 use super::defaults::{
-    default_bitrate_preset, default_mouse_mode, default_privacy_mode, default_privacy_preset,
-    default_terminal_font_source,
+    default_bitrate_preset, default_keep_awake_mode, default_mouse_mode, default_privacy_mode,
+    default_privacy_preset, default_terminal_font_source,
 };
 use super::{
-    is_valid_bitrate_preset, is_valid_terminal_font_source, sanitize_font_label, AppPrefs,
-    DEFAULT_BITRATE_BPS, DEFAULT_FPS, DEFAULT_TERMINAL_FONT_SIZE, MAX_BITRATE_BPS, MAX_FPS,
-    MAX_PRIVACY_IMAGE_BYTES, MAX_TERMINAL_FONT_SIZE, MAX_WALLPAPER_BYTES, MIN_BITRATE_BPS, MIN_FPS,
-    MIN_RESOLUTION_HEIGHT, MIN_RESOLUTION_WIDTH, MIN_TERMINAL_FONT_SIZE,
+    is_valid_bitrate_preset, is_valid_keep_awake_mode, is_valid_terminal_font_source,
+    sanitize_font_label, AppPrefs, DEFAULT_BITRATE_BPS, DEFAULT_FPS, DEFAULT_TERMINAL_FONT_SIZE,
+    MAX_BITRATE_BPS, MAX_FPS, MAX_PRIVACY_IMAGE_BYTES, MAX_TERMINAL_FONT_SIZE, MAX_WALLPAPER_BYTES,
+    MIN_BITRATE_BPS, MIN_FPS, MIN_RESOLUTION_HEIGHT, MIN_RESOLUTION_WIDTH, MIN_TERMINAL_FONT_SIZE,
 };
 
 /// 返回自定义隐私屏保图片保存目录（`<config_dir>/privacy`）。
@@ -327,6 +327,9 @@ fn sanitize_prefs(prefs: &mut AppPrefs) {
     }
     if !matches!(prefs.mouse_mode.as_str(), "smart" | "remote" | "local") {
         prefs.mouse_mode = default_mouse_mode();
+    }
+    if !is_valid_keep_awake_mode(&prefs.keep_awake_mode) {
+        prefs.keep_awake_mode = default_keep_awake_mode();
     }
     prefs.update_mirror_url =
         crate::updater::sanitize_update_mirror_url(&prefs.update_mirror_url).unwrap_or_default();

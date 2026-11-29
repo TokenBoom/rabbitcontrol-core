@@ -21,7 +21,7 @@ use super::super::tools_worker::{
     FileHostWorker, TerminalLockGate, TerminalVerifyDriver,
 };
 use super::super::types::{ActiveControllerPeerHints, HostTransportKind};
-use super::{LoopControl, SessionLoopCtx};
+use super::{HostMouseMode, LoopControl, SessionLoopCtx};
 
 impl SessionLoopCtx<'_> {
     pub(super) fn step_detached(
@@ -113,6 +113,11 @@ impl SessionLoopCtx<'_> {
         self.last_busy = true;
         self.pending_display_tx.clear();
         self.still_refine.on_input_event();
+        self.last_cursor_visible = None;
+        self.last_cursor_shape_id = None;
+        self.sent_cursor_shape_ids.clear();
+        self.sent_cursor_shape_order.clear();
+        self.last_cursor_poll_at = Instant::now() - std::time::Duration::from_millis(50);
         self.push_session_display_caps();
         if self.hw_display_ops_active {
             if let Some(dp) = self.encode_displays_state(self.active_display_id) {
@@ -187,6 +192,12 @@ impl SessionLoopCtx<'_> {
         self.active_display_id = None;
         self.virtual_display_hidpi.clear();
         self.shows_cursor = false;
+        self.mouse_mode = HostMouseMode::Smart;
+        self.last_cursor_visible = None;
+        self.last_cursor_shape_id = None;
+        self.sent_cursor_shape_ids.clear();
+        self.sent_cursor_shape_order.clear();
+        self.last_cursor_poll_at = Instant::now() - std::time::Duration::from_millis(50);
         self.host.set_capture_options(None, false);
         self.display_mode_session.restore();
         let main_origin = if self.hw_display_ops_active {
@@ -328,15 +339,35 @@ impl SessionLoopCtx<'_> {
             crate::platform::is_screen_locked(),
             self.host.is_capture_suspended(),
         );
-        if replaced_screen_state.0 || replaced_screen_state.1 {
-            if let Some(payload) =
-                display_ctrl::encode_display_ctrl(&DisplayControlMsg::HostScreenState {
-                    locked: replaced_screen_state.0,
-                    capture_suspended: replaced_screen_state.1,
-                })
-            {
-                self.pending_display_tx.set_screen_state(payload);
-            }
+        if let Some(payload) =
+            display_ctrl::encode_display_ctrl(&DisplayControlMsg::HostScreenState {
+                locked: replaced_screen_state.0,
+                capture_suspended: replaced_screen_state.1,
+            })
+        {
+            self.pending_display_tx.set_screen_state(payload);
+        }
+        if let Some(payload) = display_ctrl::encode_display_ctrl(&DisplayControlMsg::PrivacyState {
+            mode: "off".to_string(),
+            preset: "preset-1".to_string(),
+            supported: true,
+        }) {
+            self.pending_display_tx.push_transient(payload);
+        }
+        if let Some(payload) =
+            display_ctrl::encode_display_ctrl(&DisplayControlMsg::HostMuteState {
+                muted: false,
+                supported: true,
+            })
+        {
+            self.pending_display_tx.push_transient(payload);
+        }
+        if let Some(payload) =
+            display_ctrl::encode_display_ctrl(&DisplayControlMsg::MouseModeState {
+                mode: self.mouse_mode.as_str().to_string(),
+            })
+        {
+            self.pending_display_tx.push_transient(payload);
         }
         self.last_reported_screen_state = Some(replaced_screen_state);
         self.last_screen_state_check = Instant::now();

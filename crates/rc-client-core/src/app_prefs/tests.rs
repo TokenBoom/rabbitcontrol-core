@@ -628,3 +628,51 @@ fn still_refinement_enabled_defaults_true_and_legacy_compat() {
     assert!(!reloaded.still_refinement_enabled);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn autostart_keep_awake_mode_and_4m_preset_work_and_sanitize() {
+    let mut prefs = AppPrefs::default();
+    assert!(!prefs.autostart);
+    assert_eq!(prefs.keep_awake_mode, "never");
+    assert_eq!(bitrate_preset_bps("4m"), Some(4_000_000));
+    assert_eq!(bitrate_preset_bps("auto"), None);
+
+    // 1) "4m" 码率档位可通过 apply_stream_patch 并与 4_000_000 bps 配合持久化。
+    prefs
+        .apply_stream_patch(StreamPrefsPatch {
+            bitrate_preset: Some("4m".to_string()),
+            bitrate_bps: Some(4_000_000),
+            ..Default::default()
+        })
+        .expect("4m preset should be valid");
+    assert_eq!(prefs.bitrate_preset, "4m");
+    assert_eq!(prefs.bitrate_bps, 4_000_000);
+
+    // 2) keep_awake_mode 仅允许 never | 10m | 30m | 1h。
+    for valid in ["10m", "30m", "1h", "never"] {
+        prefs
+            .apply_keep_awake_mode(valid)
+            .expect("valid keep_awake_mode");
+        assert_eq!(prefs.keep_awake_mode, valid);
+    }
+    assert!(prefs.apply_keep_awake_mode("2h").is_err());
+    assert_eq!(prefs.keep_awake_mode, "never");
+
+    prefs.autostart = true;
+    prefs.keep_awake_mode = "30m".to_string();
+    let dir = temp_test_dir("autostart-keepawake-4m");
+    let path = dir.join("prefs.json");
+    save_to_path(&path, &prefs).expect("save prefs");
+    let reloaded = load_from_path(&path);
+    assert!(reloaded.autostart);
+    assert_eq!(reloaded.keep_awake_mode, "30m");
+    assert_eq!(reloaded.bitrate_preset, "4m");
+    assert_eq!(reloaded.bitrate_bps, 4_000_000);
+
+    // 磁盘上非法 keepAwakeMode 读取时自动清洗回 "never"。
+    fs::write(&path, br#"{"autostart":true,"keepAwakeMode":"forever"}"#).unwrap();
+    let sanitized = load_from_path(&path);
+    assert!(sanitized.autostart);
+    assert_eq!(sanitized.keep_awake_mode, "never");
+    let _ = fs::remove_dir_all(&dir);
+}

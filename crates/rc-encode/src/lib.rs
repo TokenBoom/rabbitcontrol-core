@@ -57,6 +57,11 @@ pub trait Encoder: Send {
     /// `bps` 为 0 或超出实现范围时返回 [`Error::InvalidConfig`]。
     fn set_bitrate(&mut self, bps: u32) -> Result<()>;
 
+    /// 手动档位切换码率（UI 显式切换；允许平台编码器立即重置轻载自适应衰减并刷新输出）。
+    fn set_bitrate_manual(&mut self, bps: u32) -> Result<()> {
+        self.set_bitrate(bps)
+    }
+
     /// 请求下一帧输出为关键帧（与 [`Encoder::encode`] 的 `force_idr`
     /// 等效，供不持帧引用的调用路径使用）。
     fn request_idr(&mut self);
@@ -401,5 +406,50 @@ mod tests {
             .submit_encode(1, &frame, false, Timestamp(50_000))
             .expect_err("不支持流水线的编码器调用 submit_encode 应返回 Err");
         assert!(matches!(err, Error::InvalidConfig(_)));
+    }
+
+    /// `Encoder::set_bitrate_manual` 默认实现应向 `set_bitrate` 转发并沿用合法性校验。
+    #[test]
+    fn set_bitrate_manual_defaults_to_set_bitrate() {
+        struct ForwardingProbe {
+            inner: FakeEncoder,
+            seen_set_bitrate: Vec<u32>,
+        }
+        impl Encoder for ForwardingProbe {
+            fn encode(
+                &mut self,
+                frame: &CapturedFrame,
+                force_idr: bool,
+                deadline_ts: Timestamp,
+            ) -> Result<EncodedFrame> {
+                self.inner.encode(frame, force_idr, deadline_ts)
+            }
+            fn capabilities(&self) -> EncoderCaps {
+                self.inner.capabilities()
+            }
+            fn set_bitrate(&mut self, bps: u32) -> Result<()> {
+                self.inner.set_bitrate(bps)?;
+                self.seen_set_bitrate.push(bps);
+                Ok(())
+            }
+            fn request_idr(&mut self) {
+                self.inner.request_idr()
+            }
+            fn flush(&mut self) -> Result<Vec<EncodedFrame>> {
+                self.inner.flush()
+            }
+        }
+
+        let mut enc = ForwardingProbe {
+            inner: FakeEncoder::new(EncoderConfig::default()).expect("假编码器配置合法"),
+            seen_set_bitrate: Vec::new(),
+        };
+        assert!(matches!(
+            enc.set_bitrate_manual(0),
+            Err(Error::InvalidConfig(_))
+        ));
+        enc.set_bitrate_manual(12_000_000)
+            .expect("合法手动码率应被默认转发接受");
+        assert_eq!(enc.seen_set_bitrate, vec![12_000_000]);
     }
 }

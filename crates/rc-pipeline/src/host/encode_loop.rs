@@ -43,8 +43,8 @@ pub(super) enum EncodeDone {
 /// 调用方线程 → 编码线程的异步命令（M2-10 / T15：[`HostPipeline::set_bitrate`]
 /// 的转发通道；后续动态控制面复用此通道，不另开）。
 pub(super) enum EncCmd {
-    /// 调整编码目标码率。
-    SetBitrate(u32),
+    /// 调整编码目标码率（`manual == true` 时调用 `Encoder::set_bitrate_manual`）。
+    SetBitrate { bps: u32, manual: bool },
 }
 
 /// 编码线程内应用一条命令：编码器侧拒绝只进 stderr——对齐本文件
@@ -52,9 +52,19 @@ pub(super) enum EncCmd {
 /// 码率调整阻塞等待，见 [`HostPipeline::set_bitrate`] 文档）。
 pub(super) fn apply_enc_cmd(encoder: &mut dyn rc_encode::Encoder, cmd: EncCmd) {
     match cmd {
-        EncCmd::SetBitrate(bps) => {
-            if let Err(e) = encoder.set_bitrate(bps) {
-                eprintln!("rc-pipeline: set_bitrate({bps}) rejected by encoder: {e}");
+        EncCmd::SetBitrate { bps, manual } => {
+            let res = if manual {
+                encoder.set_bitrate_manual(bps)
+            } else {
+                encoder.set_bitrate(bps)
+            };
+            if let Err(e) = res {
+                let op = if manual {
+                    "set_bitrate_manual"
+                } else {
+                    "set_bitrate"
+                };
+                eprintln!("rc-pipeline: {op}({bps}) rejected by encoder: {e}");
             }
         }
     }

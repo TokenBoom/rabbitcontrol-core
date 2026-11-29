@@ -207,6 +207,11 @@ impl SessionLoopCtx<'_> {
             }
         }
         let actual_codec = self.host.active_codec();
+        if let Some(req_c) = requested_codec {
+            if actual_codec == req_c {
+                self.codec_negotiator.set_manual_pref(req_c);
+            }
+        }
         if attempted_codec != rc_encode::Codec::H264 && actual_codec != attempted_codec {
             let fail_target = StreamTarget {
                 width: cur.width,

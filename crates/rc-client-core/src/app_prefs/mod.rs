@@ -72,7 +72,7 @@ pub struct SecurityPrefsPatch {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct StreamPrefsPatch {
-    /// 可选码率档位（`"auto"` / `"150m"` / `"100m"` / `"60m"` / `"30m"` / `"14m"` / `"8m"`）。
+    /// 可选码率档位（`"auto"` / `"150m"` / `"100m"` / `"60m"` / `"30m"` / `"14m"` / `"8m"` / `"4m"`）。
     pub bitrate_preset: Option<String>,
     /// 可选目标码率（bps，范围 `1_000_000..=150_000_000`）。
     pub bitrate_bps: Option<u32>,
@@ -163,8 +163,27 @@ pub fn mask_account_display(raw: &str) -> String {
 pub(super) fn is_valid_bitrate_preset(preset: &str) -> bool {
     matches!(
         preset,
-        "auto" | "150m" | "100m" | "60m" | "30m" | "14m" | "8m"
+        "auto" | "150m" | "100m" | "60m" | "30m" | "14m" | "8m" | "4m"
     )
+}
+
+/// 将静态码率档位名称映射为对应的目标码率（bps）；`"auto"` 或未知档位返回 `None`。
+pub fn bitrate_preset_bps(preset: &str) -> Option<u32> {
+    match preset {
+        "150m" => Some(150_000_000),
+        "100m" => Some(100_000_000),
+        "60m" => Some(60_000_000),
+        "30m" => Some(30_000_000),
+        "14m" => Some(14_000_000),
+        "8m" => Some(8_000_000),
+        "4m" => Some(4_000_000),
+        _ => None,
+    }
+}
+
+/// 校验空闲保持唤醒模式字符串是否合法（`"never"` | `"10m"` | `"30m"` | `"1h"`）。
+pub fn is_valid_keep_awake_mode(mode: &str) -> bool {
+    matches!(mode, "never" | "10m" | "30m" | "1h")
 }
 
 pub(super) fn is_valid_terminal_font_source(src: &str) -> bool {
@@ -201,7 +220,7 @@ impl AppPrefs {
         if let Some(ref preset) = patch.bitrate_preset {
             if !is_valid_bitrate_preset(preset) {
                 return Err(format!(
-                    "无效码率档位：{preset:?}（允许 auto / 30m / 14m / 8m）"
+                    "无效码率档位：{preset:?}（允许 auto / 150m / 100m / 60m / 30m / 14m / 8m / 4m）"
                 ));
             }
         }
@@ -484,6 +503,17 @@ impl AppPrefs {
         if let Some(mode) = patch.mouse_mode {
             self.mouse_mode = mode;
         }
+        Ok(())
+    }
+
+    /// 校验并更新被控端空闲保持唤醒模式（`"never"` | `"10m"` | `"30m"` | `"1h"`）。
+    pub fn apply_keep_awake_mode(&mut self, mode: &str) -> Result<(), String> {
+        if !is_valid_keep_awake_mode(mode) {
+            return Err(format!(
+                "无效保持唤醒模式：{mode:?}（允许 never / 10m / 30m / 1h）"
+            ));
+        }
+        self.keep_awake_mode = mode.to_string();
         Ok(())
     }
 

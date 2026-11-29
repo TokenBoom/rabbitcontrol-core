@@ -16,6 +16,8 @@ pub(in crate::host_bridge) struct TestHostPlatformMock {
     pub(in crate::host_bridge) current_backing: Arc<Mutex<Option<Resolution>>>,
     pub(in crate::host_bridge) initial_backing: Option<Resolution>,
     pub(in crate::host_bridge) privacy_curtain_ok: bool,
+    pub(in crate::host_bridge) cursor_snapshot:
+        Arc<Mutex<Option<crate::platform::HostCursorSnapshot>>>,
 }
 
 impl TestHostPlatformMock {
@@ -43,6 +45,7 @@ impl TestHostPlatformMock {
             current_backing: Arc::new(Mutex::new(Some(main_backing))),
             initial_backing: Some(main_backing),
             privacy_curtain_ok: true,
+            cursor_snapshot: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -142,6 +145,15 @@ impl TestHostPlatformMock {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|d| !d.is_virtual);
+    }
+
+    pub(in crate::host_bridge) fn poll_cursor_shape(
+        &self,
+    ) -> Option<crate::platform::HostCursorSnapshot> {
+        self.cursor_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 

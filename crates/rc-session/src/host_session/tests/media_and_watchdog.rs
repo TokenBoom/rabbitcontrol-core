@@ -852,3 +852,108 @@ fn host_tick_runs_pipeline_before_blocking_on_idle_transport_poll_budget() {
 
     host.close(ByeReason::Normal).expect("close");
 }
+
+/// M6 回归：`pipeline_factory_for` 在握手、热切、强制重建与恢复媒体时若选择回退帧率，
+/// `HostSession` 必须回读 `pipeline.effective_fps()` 同步到 `Welcome`、`negotiated().fps` 与返回值。
+#[test]
+fn host_reads_back_pipeline_effective_fps_on_build_reconfig_and_resume() {
+    use rc_capture::{FakeBackend, FakeBackendConfig};
+    use rc_encode::{EncoderConfig, FakeEncoder};
+    use rc_pipeline::HostPipeline;
+    use rc_types::{DisplayId, Resolution};
+    use std::sync::Mutex;
+
+    let (inj, _events) = RecordingInjector::new();
+    let cfg = HostSessionConfig {
+        caps: SessionParams {
+            width: 1920,
+            height: 1080,
+            fps: 120,
+            bitrate_bps: 20_000_000,
+        },
+        ..host_cfg(Box::new(inj))
+    };
+    let mut transport = MockTransport::new();
+    transport.deliver_reliable(&hello_msg(
+        SessionParams {
+            width: 1920,
+            height: 1080,
+            fps: 120,
+            bitrate_bps: 20_000_000,
+        },
+        proto::AuthMethod::None,
+    ));
+    let handle = transport.clone();
+
+    let mut host = HostSession::with_parts(
+        cfg,
+        Box::new(transport),
+        fake_capture(FakeContent::Dynamic),
+        fake_encoder(),
+        zero_clock(),
+    )
+    .expect("with_parts");
+
+    let fallback_fps_queue = Arc::new(Mutex::new(std::collections::VecDeque::from(vec![
+        60u32, // finalize_session
+        30u32, // reconfigure_stream
+        45u32, // force_reconfigure_stream
+        24u32, // resume_media
+    ])));
+    let queue_cb = Arc::clone(&fallback_fps_queue);
+    host.set_pipeline_factory_for(Box::new(move |pcfg| {
+        let mut actual_cfg = pcfg.clone();
+        if let Some(fb) = queue_cb.lock().unwrap().pop_front() {
+            actual_cfg.fps = fb;
+        }
+        let cap = FakeBackend::new(FakeBackendConfig {
+            display: DisplayInfo {
+                id: DisplayId(0),
+                resolution: actual_cfg.resolution,
+                scale: 1.0,
+                hdr: false,
+            },
+            fps: actual_cfg.fps,
+            content: FakeContent::Dynamic,
+            dirty_rect: None,
+        })?;
+        let enc = FakeEncoder::new(EncoderConfig {
+            resolution: actual_cfg.resolution,
+            fps: actual_cfg.fps,
+            bitrate_bps: actual_cfg.bitrate_bps,
+            ..EncoderConfig::default()
+        })?;
+        HostPipeline::with_backends_paced(actual_cfg, Box::new(cap), Box::new(enc), true)
+    }));
+
+    // 1) finalize_session 回读 60fps 并写入 Welcome
+    let granted = host.handshake().expect("handshake");
+    assert_eq!(granted.fps, 60);
+    assert_eq!(host.negotiated().map(|n| n.fps), Some(60));
+    let welcome_fps = handle.reliable_decoded().into_iter().find_map(|m| match m {
+        ControlMessage::Welcome(w) => Some(w.granted.fps),
+        _ => None,
+    });
+    assert_eq!(welcome_fps, Some(60));
+
+    // 2) reconfigure_stream 回读 30fps
+    let reconfig = host
+        .reconfigure_stream(1280, 720, Some(120), Some(Resolution::new(1920, 1080)))
+        .expect("reconfigure_stream");
+    assert_eq!(reconfig.fps, 30);
+    assert_eq!(host.negotiated().map(|n| n.fps), Some(30));
+
+    // 3) force_reconfigure_stream 回读 45fps
+    let forced = host
+        .force_reconfigure_stream(1280, 720, Some(30), None, None)
+        .expect("force_reconfigure_stream");
+    assert_eq!(forced.fps, 45);
+    assert_eq!(host.negotiated().map(|n| n.fps), Some(45));
+
+    // 4) pause_media + resume_media 回读 24fps
+    host.pause_media();
+    host.resume_media().expect("resume_media");
+    assert_eq!(host.negotiated().map(|n| n.fps), Some(24));
+
+    host.close(ByeReason::Normal).expect("close");
+}

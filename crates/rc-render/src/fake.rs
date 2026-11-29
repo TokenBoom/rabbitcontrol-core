@@ -88,6 +88,8 @@ pub struct FakeRenderer {
     vsync: bool,
     /// 光标状态缓存（D7）。
     cursor: CursorState,
+    /// 本地光标合成开关（D7）：`false` = 只呈现视频，不绘制叠加光标。
+    cursor_compositing: bool,
     /// 形状缓存（D7）：当前形状 id；`None` = 从未设置过形状。
     cursor_shape_id: Option<u64>,
     /// 形状缓存（D7）：模拟的「上传」次数（同 id 不重传）。
@@ -119,6 +121,7 @@ impl FakeRenderer {
             clock_us,
             vsync,
             cursor: CursorState::default(),
+            cursor_compositing: true,
             cursor_shape_id: None,
             cursor_shape_uploads: 0,
             presents: 0,
@@ -167,6 +170,16 @@ impl FakeRenderer {
         }
         self.cursor_shape_id = Some(shape.id());
         self.cursor_shape_uploads += 1;
+    }
+
+    /// 本地光标合成开关状态（D7）。
+    pub fn cursor_compositing_enabled(&self) -> bool {
+        self.cursor_compositing
+    }
+
+    /// 开 / 关本地光标合成（D7）。
+    pub fn set_cursor_compositing(&mut self, on: bool) {
+        self.cursor_compositing = on;
     }
 
     /// 成功呈现次数。
@@ -239,6 +252,16 @@ impl Renderer for FakeRenderer {
     fn set_cursor(&mut self, pos: (i32, i32), visible: bool) {
         // D7 状态部分：只缓存，不进视频管线。
         self.cursor = CursorState { pos, visible };
+    }
+
+    fn set_cursor_shape(&mut self, shape: &CursorShape) -> Result<()> {
+        shape.validate()?;
+        FakeRenderer::set_cursor_shape(self, shape);
+        Ok(())
+    }
+
+    fn set_cursor_compositing(&mut self, on: bool) {
+        self.cursor_compositing = on;
     }
 
     fn apply_still_tile(&mut self, patch: &StillTilePatch) -> Result<()> {
@@ -368,6 +391,18 @@ mod tests {
         // 换回旧 id：对缓存而言仍是新一次上传（单槽缓存，不保留历史）。
         r.set_cursor_shape(&arrow);
         assert_eq!(r.cursor_shape_uploads(), 3);
+
+        // 通过 Renderer trait 调用 set_cursor_shape 与 set_cursor_compositing。
+        fn set_via_trait<R: Renderer>(r: &mut R, shape: &CursorShape, on: bool) -> Result<()> {
+            r.set_cursor_shape(shape)?;
+            r.set_cursor_compositing(on);
+            Ok(())
+        }
+        assert!(r.cursor_compositing_enabled());
+        set_via_trait(&mut r, &beam, false).expect("trait set_cursor_shape 必须成功");
+        assert_eq!(r.cursor_shape_id(), Some(8));
+        assert_eq!(r.cursor_shape_uploads(), 4);
+        assert!(!r.cursor_compositing_enabled());
     }
 
     /// 任务卡 T05：resize 生效；非法尺寸被拒绝且不改变当前状态。

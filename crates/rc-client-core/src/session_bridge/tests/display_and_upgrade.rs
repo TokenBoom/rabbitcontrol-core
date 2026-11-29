@@ -627,6 +627,7 @@ fn desktop_upgrade_failure_keeps_media_paused_and_skips_media_resumed() {
             user_pinned_codec: None,
             still_refinement_enabled: true,
             prefer_hardware: false,
+            prefer_hardware_decode: true,
             hud_width: params.width,
             hud_height: params.height,
             current_fps: params.fps,
@@ -682,6 +683,7 @@ fn desktop_upgrade_failure_keeps_media_paused_and_skips_media_resumed() {
             user_pinned_codec: None,
             still_refinement_enabled: true,
             prefer_hardware: false,
+            prefer_hardware_decode: true,
             hud_width: params.width,
             hud_height: params.height,
             current_fps: params.fps,
@@ -693,7 +695,7 @@ fn desktop_upgrade_failure_keeps_media_paused_and_skips_media_resumed() {
             pending_display_tx: &mut pending_display_tx,
             update_tx: &update_tx,
         },
-        |pcfg| build_controller_pipeline(pcfg, false, Instant::now(), None),
+        |pcfg| build_controller_pipeline(pcfg, false, true, Instant::now(), None),
     );
     assert!(!ok2, "replace_pipeline 失败时升级必须返回 false");
     assert!(
@@ -753,6 +755,7 @@ fn desktop_upgrade_replays_cached_stage_rect_on_new_renderer() {
             user_pinned_codec: None,
             still_refinement_enabled: true,
             prefer_hardware: false,
+            prefer_hardware_decode: true,
             hud_width: params.width,
             hud_height: params.height,
             current_fps: params.fps,
@@ -922,6 +925,7 @@ fn desktop_upgrade_emits_still_refine_disabled_config_when_off() {
             user_pinned_codec: None,
             still_refinement_enabled: false,
             prefer_hardware: false,
+            prefer_hardware_decode: true,
             hud_width: params.width,
             hud_height: params.height,
             current_fps: params.fps,
@@ -933,7 +937,7 @@ fn desktop_upgrade_emits_still_refine_disabled_config_when_off() {
             pending_display_tx: &mut pending_display_tx,
             update_tx: &update_tx,
         },
-        |pcfg| build_controller_pipeline(pcfg, false, Instant::now(), None),
+        |pcfg| build_controller_pipeline(pcfg, false, true, Instant::now(), None),
     );
     assert!(ok);
     let msgs: Vec<DisplayControlMsg> = pending_display_tx
@@ -1018,4 +1022,518 @@ fn handle_display_ctrl_msg_advisory_uses_client_decode_caps_not_host_decode_caps
         }
         other => panic!("expected DisplayConfig, got {other:?}"),
     }
+}
+
+#[test]
+fn session_loop_cursor_shape_update_caches_and_respects_mouse_modes() {
+    use crate::app_prefs::ConnectionMode;
+    use crate::display_ctrl::{base64_encode, DisplayControlMsg};
+    use crate::session_bridge::connect::{reanchorable_clock, EstablishedSession};
+    use crate::session_bridge::handle::ScrollDispatchState;
+    use crate::session_bridge::queues::{BoundedInputQueue, BoundedQueue, BoundedUpdateQueue};
+    use crate::session_bridge::session_loop::{SessionLoopState, SessionThreadArgs};
+    use crate::session_bridge::tools::{FileClientWorker, ToolClientHub};
+    use crate::session_bridge::{SessionUpdate, UiSessionConfig};
+    use rc_decode::{DecodedFrame, FakeDecoder, FakeDecoderConfig};
+    use rc_input::{InputCapture, InputEvent};
+    use rc_net::{NetEvent, NetStats, Transport};
+    use rc_render::{CursorShape, FakeRenderer, FakeRendererConfig, Renderer};
+    use rc_session::proto::{AuthStatus, ControllerMeta, HostFlags, SessionParams, Welcome};
+    use rc_session::{ClientSession, ClientSessionConfig, ToolPermissions};
+    use rc_types::Timestamp;
+    use std::collections::VecDeque;
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct CursorLoopTransport {
+        events: Arc<Mutex<VecDeque<NetEvent>>>,
+    }
+    impl Transport for CursorLoopTransport {
+        fn send_datagram(&mut self, _data: &[u8]) -> rc_types::Result<()> {
+            Ok(())
+        }
+        fn send_reliable(&mut self, _data: &[u8]) -> rc_types::Result<()> {
+            Ok(())
+        }
+        fn send_reliable_urgent(&mut self, _data: &[u8]) -> rc_types::Result<()> {
+            Ok(())
+        }
+        fn poll(&mut self, _timeout: Duration) -> rc_types::Result<Vec<NetEvent>> {
+            Ok(self.events.lock().unwrap().drain(..).collect())
+        }
+        fn stats(&self) -> NetStats {
+            NetStats::default()
+        }
+    }
+
+    struct NoopCapture;
+    impl InputCapture for NoopCapture {
+        fn next_events(&mut self, _timeout: Duration) -> rc_types::Result<Vec<InputEvent>> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct InspectableRenderer {
+        inner: Arc<Mutex<FakeRenderer>>,
+        shape_uploads: Arc<AtomicU64>,
+    }
+
+    impl Renderer for InspectableRenderer {
+        fn present(&mut self, frame: DecodedFrame) -> rc_types::Result<Timestamp> {
+            self.inner.lock().unwrap().present(frame)
+        }
+        fn resize(&mut self, size: (u32, u32)) -> rc_types::Result<()> {
+            self.inner.lock().unwrap().resize(size)
+        }
+        fn set_vsync(&mut self, on: bool) {
+            self.inner.lock().unwrap().set_vsync(on);
+        }
+        fn set_cursor(&mut self, pos: (i32, i32), visible: bool) {
+            self.inner.lock().unwrap().set_cursor(pos, visible);
+        }
+        fn set_cursor_shape(&mut self, shape: &CursorShape) -> rc_types::Result<()> {
+            self.shape_uploads.fetch_add(1, Ordering::AcqRel);
+            Renderer::set_cursor_shape(&mut *self.inner.lock().unwrap(), shape)
+        }
+        fn set_cursor_compositing(&mut self, on: bool) {
+            Renderer::set_cursor_compositing(&mut *self.inner.lock().unwrap(), on);
+        }
+    }
+
+    let fake_renderer = Arc::new(Mutex::new(
+        FakeRenderer::new(FakeRendererConfig::default()).unwrap(),
+    ));
+    let shape_uploads = Arc::new(AtomicU64::new(0));
+    let renderer_handle: crate::session_bridge::adapters::RendererHandle =
+        Arc::new(Mutex::new(Box::new(InspectableRenderer {
+            inner: Arc::clone(&fake_renderer),
+            shape_uploads: Arc::clone(&shape_uploads),
+        })));
+
+    let negotiated = SessionParams {
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        bitrate_bps: 8_000_000,
+    };
+    let mut welcome_bytes = Vec::new();
+    rc_session::proto::ControlMessage::Welcome(Welcome {
+        session_id: 1,
+        granted: negotiated,
+        auth_status: AuthStatus::Ok,
+        host_flags: HostFlags(0),
+    })
+    .encode(&mut welcome_bytes);
+    let events = Arc::new(Mutex::new(VecDeque::from(vec![NetEvent::Reliable(
+        welcome_bytes,
+    )])));
+    let t0 = Instant::now();
+    let (clock_reader, clock_anchor) = reanchorable_clock(t0);
+    let mut client = ClientSession::with_parts(
+        ClientSessionConfig::new(
+            SocketAddr::from(([127, 0, 0, 1], 9901)),
+            negotiated,
+            1,
+            Box::new(NoopCapture),
+        ),
+        Box::new(CursorLoopTransport {
+            events: Arc::clone(&events),
+        }),
+        Box::new(FakeDecoder::new(FakeDecoderConfig::default()).unwrap()),
+        Box::new(FakeRenderer::new(FakeRendererConfig::default()).unwrap()),
+        clock_reader.clone(),
+    )
+    .unwrap();
+    client.handshake().unwrap();
+
+    let cmd_rx = Arc::new(BoundedQueue::new(16));
+    let display_ctrl_rx = Arc::new(BoundedQueue::new(32));
+    let input_rx = Arc::new(BoundedInputQueue::new(16));
+    let update_tx = Arc::new(BoundedUpdateQueue::new(64));
+    let (file_worker, _file_handle) = FileClientWorker::spawn(Arc::new(BoundedQueue::new(16)));
+
+    let args = SessionThreadArgs {
+        cfg: UiSessionConfig {
+            prefer_hardware: false,
+            prefer_hardware_decode: false,
+            ..UiSessionConfig::default()
+        },
+        render_surface: Arc::new(Mutex::new(None)),
+        cmd_rx: Arc::clone(&cmd_rx),
+        display_ctrl_rx: Arc::clone(&display_ctrl_rx),
+        input_rx: Arc::clone(&input_rx),
+        update_tx: Arc::clone(&update_tx),
+        layer_lease: Arc::new(Mutex::new(None)),
+        disconnect_flag: Arc::new(AtomicBool::new(false)),
+        lock_on_disconnect: Arc::new(AtomicBool::new(false)),
+        relay_interrupt: Arc::new(Mutex::new(None)),
+        tools_hub: Arc::new(Mutex::new(ToolClientHub::new())),
+        file_worker: &file_worker,
+        terminal_events: Arc::new(BoundedQueue::new(16)),
+        portmap_latest: Arc::new(Mutex::new(None)),
+        watch_only: Arc::new(AtomicBool::new(false)),
+        tool_permissions: Arc::new(Mutex::new(ToolPermissions::default())),
+        still_refine_metrics: Arc::new(Mutex::new(
+            crate::still_refine::StillRefineMetrics::default(),
+        )),
+        scroll_state: Arc::new(ScrollDispatchState::new()),
+    };
+
+    let est = EstablishedSession {
+        client,
+        negotiated,
+        transport_label: "UDP LAN",
+        active_backend_suffix: None,
+        mtls_active: false,
+        peer_cert_fingerprint: None,
+        switch_handle: None,
+        bg_p2p_upgrade_rx: None,
+        bg_p2p_cancel_slot: None,
+        grant_obtained_at: t0,
+        initial_relay_token_consumed: false,
+        proxy_active_runtime: false,
+        runtime_mode: ConnectionMode::Auto,
+    };
+
+    let mut state = SessionLoopState::from_established(
+        args,
+        est,
+        t0,
+        clock_anchor,
+        clock_reader,
+        ControllerMeta {
+            device_id: "dev-1".to_string(),
+            device_name: "Mac".to_string(),
+            os: "macos".to_string(),
+            mode: 0,
+        },
+        0,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(Mutex::new(VecDeque::new())),
+        Arc::new(Mutex::new("Fake".to_string())),
+        Arc::new(Mutex::new(Some(renderer_handle))),
+        Arc::new(Mutex::new(Arc::new(AtomicU64::new(0)))),
+        false,
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    let bgra: Vec<u8> = [0x11u8, 0x22, 0x33, 0xFF].repeat(4);
+    let expected_rgba: Vec<u8> = [0x33u8, 0x22, 0x11, 0xFF].repeat(4);
+    let expected_rgba_b64 = base64_encode(&expected_rgba);
+    let bgra2: Vec<u8> = [0x44u8, 0x55, 0x66, 0x80].repeat(4);
+    let expected_rgba2_b64 = base64_encode(&[0x66u8, 0x55, 0x44, 0x80].repeat(4));
+    let mut tools_busy = false;
+    while update_tx.try_pop().is_some() {}
+
+    // First CursorShapeUpdate in "smart" mode disables Metal compositing and emits RGBA8 CursorShapeState.
+    let msg1 = DisplayControlMsg::CursorShapeUpdate {
+        visible: true,
+        shape_id: 101,
+        width: 2,
+        height: 2,
+        hotspot_x: 1,
+        hotspot_y: 1,
+        bgra_b64: Some(base64_encode(&bgra)),
+    };
+    state.handle_incoming_display_ctrl(&serde_json::to_vec(&msg1).unwrap(), &mut tools_busy);
+    assert_eq!(shape_uploads.load(Ordering::Acquire), 0);
+    assert!(!fake_renderer.lock().unwrap().cursor_compositing_enabled());
+
+    // Switch to shape 102, then back to 101 WITHOUT bgra_b64 -> uses session_loop cache and omits rgba_b64 for already-sent 101.
+    let msg2 = DisplayControlMsg::CursorShapeUpdate {
+        visible: true,
+        shape_id: 102,
+        width: 2,
+        height: 2,
+        hotspot_x: 0,
+        hotspot_y: 0,
+        bgra_b64: Some(base64_encode(&bgra2)),
+    };
+    let msg3 = DisplayControlMsg::CursorShapeUpdate {
+        visible: true,
+        shape_id: 101,
+        width: 2,
+        height: 2,
+        hotspot_x: 1,
+        hotspot_y: 1,
+        bgra_b64: None,
+    };
+    state.handle_incoming_display_ctrl(&serde_json::to_vec(&msg2).unwrap(), &mut tools_busy);
+    state.handle_incoming_display_ctrl(&serde_json::to_vec(&msg3).unwrap(), &mut tools_busy);
+    assert_eq!(shape_uploads.load(Ordering::Acquire), 0);
+    assert!(!fake_renderer.lock().unwrap().cursor_compositing_enabled());
+
+    let updates: Vec<SessionUpdate> = std::iter::from_fn(|| update_tx.try_pop()).collect();
+    assert_eq!(
+        updates,
+        vec![
+            SessionUpdate::CursorShapeState {
+                visible: true,
+                has_custom_shape: true,
+                shape_id: 101,
+                width: 2,
+                height: 2,
+                hotspot_x: 1,
+                hotspot_y: 1,
+                rgba_b64: Some(expected_rgba_b64.clone()),
+            },
+            SessionUpdate::CursorShapeState {
+                visible: true,
+                has_custom_shape: true,
+                shape_id: 102,
+                width: 2,
+                height: 2,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                rgba_b64: Some(expected_rgba2_b64),
+            },
+            SessionUpdate::CursorShapeState {
+                visible: true,
+                has_custom_shape: true,
+                shape_id: 101,
+                width: 2,
+                height: 2,
+                hotspot_x: 1,
+                hotspot_y: 1,
+                rgba_b64: None,
+            },
+        ]
+    );
+
+    // Switching MouseModeState keeps renderer compositing off and emits mode-appropriate CursorShapeState.
+    let mode_local = DisplayControlMsg::MouseModeState {
+        mode: "local".to_string(),
+    };
+    state.handle_incoming_display_ctrl(&serde_json::to_vec(&mode_local).unwrap(), &mut tools_busy);
+    assert!(!fake_renderer.lock().unwrap().cursor_compositing_enabled());
+
+    let mode_remote = DisplayControlMsg::MouseModeState {
+        mode: "remote".to_string(),
+    };
+    state.handle_incoming_display_ctrl(&serde_json::to_vec(&mode_remote).unwrap(), &mut tools_busy);
+    assert!(!fake_renderer.lock().unwrap().cursor_compositing_enabled());
+
+    let mode_smart = DisplayControlMsg::MouseModeState {
+        mode: "smart".to_string(),
+    };
+    state.handle_incoming_display_ctrl(&serde_json::to_vec(&mode_smart).unwrap(), &mut tools_busy);
+    assert!(!fake_renderer.lock().unwrap().cursor_compositing_enabled());
+
+    let mode_updates: Vec<SessionUpdate> = std::iter::from_fn(|| update_tx.try_pop()).collect();
+    assert_eq!(
+        mode_updates,
+        vec![
+            SessionUpdate::CursorShapeState {
+                visible: true,
+                has_custom_shape: false,
+                shape_id: 0,
+                width: 0,
+                height: 0,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                rgba_b64: None,
+            },
+            SessionUpdate::MouseModeState {
+                mode: "local".to_string(),
+            },
+            SessionUpdate::CursorShapeState {
+                visible: false,
+                has_custom_shape: false,
+                shape_id: 0,
+                width: 0,
+                height: 0,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                rgba_b64: None,
+            },
+            SessionUpdate::MouseModeState {
+                mode: "remote".to_string(),
+            },
+            SessionUpdate::CursorShapeState {
+                visible: true,
+                has_custom_shape: true,
+                shape_id: 101,
+                width: 2,
+                height: 2,
+                hotspot_x: 1,
+                hotspot_y: 1,
+                rgba_b64: Some(expected_rgba_b64),
+            },
+            SessionUpdate::MouseModeState {
+                mode: "smart".to_string(),
+            },
+        ]
+    );
+}
+
+#[test]
+fn desktop_upgrade_with_sw_decode_keeps_real_backends_and_reports_sw_caps() {
+    use crate::session_bridge::adapters::fake_controller_stack;
+    use crate::session_bridge::connect::reanchorable_clock;
+    use crate::session_bridge::queues::BoundedUpdateQueue;
+    use rc_decode::{FakeDecoder, FakeDecoderConfig};
+    use rc_input::{InputCapture, InputEvent};
+    use rc_net::{NetEvent, NetStats, Transport};
+    use rc_render::{FakeRenderer, FakeRendererConfig};
+    use rc_session::proto::{AuthStatus, ControlMessage, HostFlags, SessionParams, Welcome};
+    use rc_session::{ClientSession, ClientSessionConfig};
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct SwUpgradeTransport {
+        events: Arc<Mutex<VecDeque<NetEvent>>>,
+    }
+    impl Transport for SwUpgradeTransport {
+        fn send_datagram(&mut self, _data: &[u8]) -> rc_types::Result<()> {
+            Ok(())
+        }
+        fn send_reliable(&mut self, _data: &[u8]) -> rc_types::Result<()> {
+            Ok(())
+        }
+        fn send_reliable_urgent(&mut self, _data: &[u8]) -> rc_types::Result<()> {
+            Ok(())
+        }
+        fn poll(&mut self, _timeout: Duration) -> rc_types::Result<Vec<NetEvent>> {
+            Ok(self.events.lock().unwrap().drain(..).collect())
+        }
+        fn stats(&self) -> NetStats {
+            NetStats::default()
+        }
+    }
+
+    struct NoopCapture;
+    impl InputCapture for NoopCapture {
+        fn next_events(&mut self, _timeout: Duration) -> rc_types::Result<Vec<InputEvent>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let negotiated_init = SessionParams {
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        bitrate_bps: 8_000_000,
+    };
+    let mut welcome_bytes = Vec::new();
+    ControlMessage::Welcome(Welcome {
+        session_id: 1,
+        granted: negotiated_init,
+        auth_status: AuthStatus::Ok,
+        host_flags: HostFlags(0),
+    })
+    .encode(&mut welcome_bytes);
+    let events = Arc::new(Mutex::new(VecDeque::from(vec![NetEvent::Reliable(
+        welcome_bytes,
+    )])));
+    let t0 = Instant::now();
+    let (clock_reader, _clock_anchor) = reanchorable_clock(t0);
+    let mut client = ClientSession::with_parts(
+        ClientSessionConfig::new(
+            SocketAddr::from(([127, 0, 0, 1], 9901)),
+            negotiated_init,
+            1,
+            Box::new(NoopCapture),
+        ),
+        Box::new(SwUpgradeTransport {
+            events: Arc::clone(&events),
+        }),
+        Box::new(FakeDecoder::new(FakeDecoderConfig::default()).unwrap()),
+        Box::new(FakeRenderer::new(FakeRendererConfig::default()).unwrap()),
+        clock_reader,
+    )
+    .unwrap();
+    client.handshake().unwrap();
+
+    let mut backend = "init".to_string();
+    let backend_label = Mutex::new("init".to_string());
+    let renderer_handle = Mutex::new(None);
+    let renderer_pending_resize = Mutex::new(Arc::new(AtomicU64::new(0)));
+    let layer_lease = Mutex::new(None);
+    let is_hw_decoder_slot = AtomicBool::new(true);
+    let want_real_pipeline = AtomicBool::new(true);
+    let real_pipeline_built = AtomicBool::new(false);
+    let update_tx = BoundedUpdateQueue::new(32);
+
+    let mut is_hardware_decoder = true;
+    let mut client_supports_hevc = true;
+    let mut client_supports_av1 = false;
+    let mut client_decode_caps = Vec::new();
+    let mut stream_started_at = t0;
+    let mut first_frame_logged = false;
+    let mut decode_error_logged = false;
+    let mut pending_display_tx: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut seen_pipeline_prefer_hardware = None;
+
+    let ctx = DesktopUpgradeCtx {
+        client: &mut client,
+        real_pipeline_built: &real_pipeline_built,
+        want_real_pipeline: &want_real_pipeline,
+        is_hw_decoder_slot: &is_hw_decoder_slot,
+        backend: &mut backend,
+        backend_label: &backend_label,
+        renderer_handle: &renderer_handle,
+        renderer_pending_resize: &renderer_pending_resize,
+        layer_lease: &layer_lease,
+        active_backend_suffix: None,
+        is_hardware_decoder: &mut is_hardware_decoder,
+        client_supports_hevc: &mut client_supports_hevc,
+        client_supports_av1: &mut client_supports_av1,
+        client_decode_caps: &mut client_decode_caps,
+        user_pinned_codec: None,
+        still_refinement_enabled: false,
+        prefer_hardware: true,
+        prefer_hardware_decode: false,
+        hud_width: 1920,
+        hud_height: 1080,
+        current_fps: 60,
+        negotiated: negotiated_init,
+        last_stage_rect: None,
+        stream_started_at: &mut stream_started_at,
+        first_frame_logged: &mut first_frame_logged,
+        decode_error_logged: &mut decode_error_logged,
+        pending_display_tx: &mut pending_display_tx,
+        update_tx: &update_tx,
+    };
+
+    let upgraded = try_resume_or_upgrade_desktop(ctx, |pcfg| {
+        seen_pipeline_prefer_hardware = Some(pcfg.prefer_hardware);
+        let (pipeline, renderer, pending_resize) = fake_controller_stack(pcfg)?;
+        Ok(BuiltPipeline {
+            pipeline,
+            backend_label: "Metal+OpenH264".to_string(),
+            renderer,
+            pending_resize,
+            layer_addr: 0,
+            is_hardware: false,
+        })
+    });
+
+    assert!(upgraded);
+    assert_eq!(seen_pipeline_prefer_hardware, Some(true));
+    assert!(real_pipeline_built.load(Ordering::Acquire));
+    assert!(!is_hardware_decoder);
+    assert!(!is_hw_decoder_slot.load(Ordering::Acquire));
+    assert!(!client_supports_hevc);
+
+    let sent_caps = pending_display_tx.iter().any(|raw| {
+        matches!(
+            serde_json::from_slice::<display_ctrl::DisplayControlMsg>(raw),
+            Ok(display_ctrl::DisplayControlMsg::ClientMediaCaps {
+                decode_caps,
+                ..
+            }) if decode_caps.iter().all(|c| !c.hardware)
+        )
+    });
+    assert!(
+        sent_caps,
+        "desktop upgrade with prefer_hardware=true & prefer_hardware_decode=false must emit SW ClientMediaCaps"
+    );
 }

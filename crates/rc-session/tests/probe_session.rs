@@ -326,6 +326,11 @@ impl Encoder for RecordingEncoder {
         self.bitrates.lock().expect("record lock").push(bps);
         Ok(())
     }
+    fn set_bitrate_manual(&mut self, bps: u32) -> Result<()> {
+        self.inner.set_bitrate_manual(bps)?;
+        self.bitrates.lock().expect("record lock").push(bps);
+        Ok(())
+    }
     fn request_idr(&mut self) {
         self.inner.request_idr()
     }

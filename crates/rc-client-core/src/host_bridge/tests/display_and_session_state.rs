@@ -624,8 +624,19 @@ fn detach_outcome_replaced_resets_display_and_auto_hidpi_state() {
 
     let mut saw_reset_caps = false;
     let mut saw_main_display_active = false;
+    let mut saw_privacy_off = false;
+    let mut saw_host_unmuted = false;
+    let mut saw_mouse_smart = false;
+    let mut saw_screen_state = false;
     let deadline2 = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline2 && !(saw_reset_caps && saw_main_display_active) {
+    while Instant::now() < deadline2
+        && !(saw_reset_caps
+            && saw_main_display_active
+            && saw_privacy_off
+            && saw_host_unmuted
+            && saw_mouse_smart
+            && saw_screen_state)
+    {
         let _ = client2.tick(Duration::from_millis(10), Instant::now());
         for (ch, payload) in client2.drain_tool_messages() {
             if ch == TOOL_CHANNEL_DISPLAY_CTRL {
@@ -640,14 +651,32 @@ fn detach_outcome_replaced_resets_display_and_auto_hidpi_state() {
                         active_display_id: 1,
                         ..
                     }) => saw_main_display_active = true,
+                    Some(DisplayControlMsg::PrivacyState {
+                        mode,
+                        supported: true,
+                        ..
+                    }) if mode == "off" => saw_privacy_off = true,
+                    Some(DisplayControlMsg::HostMuteState {
+                        muted: false,
+                        supported: true,
+                    }) => saw_host_unmuted = true,
+                    Some(DisplayControlMsg::MouseModeState { mode }) if mode == "smart" => {
+                        saw_mouse_smart = true;
+                    }
+                    Some(DisplayControlMsg::HostScreenState { .. }) => saw_screen_state = true,
                     _ => {}
                 }
             }
         }
     }
     assert!(
-        saw_reset_caps && saw_main_display_active,
-        "Replaced must reset to main HiDPI display (caps={saw_reset_caps}, displays={saw_main_display_active})"
+        saw_reset_caps
+            && saw_main_display_active
+            && saw_privacy_off
+            && saw_host_unmuted
+            && saw_mouse_smart
+            && saw_screen_state,
+        "Replaced must reset display & emit PrivacyState/HostMuteState/MouseModeState/HostScreenState (caps={saw_reset_caps}, displays={saw_main_display_active}, privacy={saw_privacy_off}, mute={saw_host_unmuted}, mouse={saw_mouse_smart}, screen={saw_screen_state})"
     );
 
     client2
@@ -1014,4 +1043,411 @@ fn host_display_ctrl_outbox_preserves_sticky_slots_under_burst_and_backpressure(
     assert_eq!(flushed[0], b"screen-latest");
     assert_eq!(flushed[1], b"caps-latest");
     assert_eq!(flushed[2], b"transient-36");
+}
+
+#[test]
+fn set_privacy_mode_and_set_mouse_mode_roll_back_on_reconfigure_error() {
+    use rc_session::proto::{AuthMethod, ControlMessage, Hello, PROTOCOL_VERSION};
+
+    let clock: SessionClock = Arc::new(|| 10_000);
+    let requested = SessionParams {
+        width: 1280,
+        height: 720,
+        fps: 60,
+        bitrate_bps: 10_000_000,
+    };
+    let hello_msg = ControlMessage::Hello(Hello {
+        version: PROTOCOL_VERSION,
+        session_id: 188,
+        requested,
+        auth_method: AuthMethod::None,
+        auth_payload: Vec::new(),
+    });
+    let mut hello_bytes = Vec::new();
+    hello_msg.encode(&mut hello_bytes);
+
+    let (in_tx, in_rx) = mpsc::channel::<NetEvent>();
+    let (out_reliable_tx, out_rx) = mpsc::channel::<Vec<u8>>();
+    in_tx.send(NetEvent::Reliable(hello_bytes)).unwrap();
+
+    let transport = ChannelTestTransport {
+        in_rx,
+        out_reliable_tx,
+        out_datagram_count: Arc::new(AtomicU64::new(0)),
+    };
+    let capture = rc_capture::FakeBackend::new(rc_capture::FakeBackendConfig {
+        display: rc_capture::DisplayInfo {
+            id: rc_types::DisplayId(0),
+            resolution: Resolution::new(1280, 720),
+            scale: 1.0,
+            hdr: false,
+        },
+        fps: 60,
+        content: rc_capture::FakeContent::Dynamic,
+        dirty_rect: None,
+    })
+    .unwrap();
+    let encoder = rc_encode::FakeEncoder::new(rc_encode::EncoderConfig {
+        resolution: Resolution::new(1280, 720),
+        fps: 60,
+        bitrate_bps: 10_000_000,
+        ..rc_encode::EncoderConfig::default()
+    })
+    .unwrap();
+    let cfg = HostSessionConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        mtu: rc_session::DEFAULT_SESSION_MTU,
+        caps: requested,
+        pipeline: PipelineConfig {
+            resolution: Resolution::new(1280, 720),
+            fps: 60,
+            bitrate_bps: 10_000_000,
+            prefer_hardware: false,
+            target_latency_us: 22_000,
+            trace_capacity: 64,
+            diff: DiffMode::TrustPlatform,
+            clock_origin_us: None,
+            max_packet_payload: rc_pipeline::MAX_PAYLOAD,
+            ..PipelineConfig::default()
+        },
+        handshake_timeout: Duration::from_secs(5),
+        injector: Box::new(RecordingInjector::new()),
+        pace_capture: false,
+        auth: HostAuthConfig::default(),
+        approver: Box::new(AutoApprover),
+        tool_permissions: rc_session::ToolPermissions::all_allowed(),
+    };
+    let fail_once = Arc::new(AtomicBool::new(false));
+    let fail_flag = Arc::clone(&fail_once);
+    let mut host = HostSession::with_parts(
+        cfg,
+        Box::new(transport),
+        Box::new(capture),
+        Box::new(encoder),
+        Arc::clone(&clock),
+    )
+    .unwrap();
+    host.set_pipeline_factory_for(Box::new(move |pcfg| {
+        if fail_flag.swap(false, Ordering::AcqRel) {
+            return Err(rc_types::Error::Capture {
+                recoverable: true,
+                msg: "simulated reconfigure failure".to_string(),
+            });
+        }
+        let (p, _) = fake_stack_anchored(pcfg, None)?;
+        Ok(p)
+    }));
+    host.handshake().unwrap();
+
+    let platform_mock = TestHostPlatformMock::new(
+        Resolution::new(1280, 720),
+        Resolution::new(1280, 720),
+        Vec::new(),
+    );
+    let (stop_flag, driver) = spawn_hidpi_channel_driver(
+        host,
+        clock,
+        TestHostMediaOverride {
+            native_res: Resolution::new(1280, 720),
+            max_res: Resolution::new(1280, 720),
+            auto_hidpi: false,
+            hevc_available: false,
+            encode_caps: rc_pipeline::default_codec_capabilities(false),
+            platform: Some(platform_mock),
+        },
+    );
+
+    let _init = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
+        matches!(m, DisplayControlMsg::Capabilities { .. })
+    });
+
+    // 1) 切至 "local" 模式（不重建流）。
+    send_display_ctrl_event(
+        &in_tx,
+        &DisplayControlMsg::SetMouseMode {
+            mode: "local".to_string(),
+        },
+    );
+    let local_msgs = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
+        matches!(m, DisplayControlMsg::MouseModeState { .. })
+    });
+    assert!(local_msgs.iter().any(|m| matches!(
+        m,
+        DisplayControlMsg::MouseModeState { mode } if mode == "local"
+    )));
+
+    // 2) 开启单次强制重建失败，尝试切至 "remote" 必须回滚为实际旧模式 "local"（而非 "smart"）。
+    fail_once.store(true, Ordering::Release);
+    send_display_ctrl_event(
+        &in_tx,
+        &DisplayControlMsg::SetMouseMode {
+            mode: "remote".to_string(),
+        },
+    );
+    let rollback_mouse = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
+        matches!(m, DisplayControlMsg::MouseModeState { .. })
+    });
+    assert!(
+        rollback_mouse.iter().any(|m| matches!(
+            m,
+            DisplayControlMsg::MouseModeState { mode } if mode == "local"
+        )),
+        "failed SetMouseMode(remote) from local must roll back to local: {rollback_mouse:?}"
+    );
+
+    // 3) 开启防窥隐私幕布遇到 force_reconfigure_stream 失败时必须回滚为 ("off", supported=false)。
+    fail_once.store(true, Ordering::Release);
+    send_display_ctrl_event(
+        &in_tx,
+        &DisplayControlMsg::SetPrivacyMode {
+            mode: "privacy".to_string(),
+            preset: "preset-2".to_string(),
+            custom_image_base64: None,
+        },
+    );
+    let rollback_privacy = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
+        matches!(m, DisplayControlMsg::PrivacyState { .. })
+    });
+    assert!(
+        rollback_privacy.iter().any(|m| matches!(
+            m,
+            DisplayControlMsg::PrivacyState {
+                mode,
+                supported: false,
+                ..
+            } if mode == "off"
+        )),
+        "failed SetPrivacyMode must roll back to off/supported=false: {rollback_privacy:?}"
+    );
+
+    stop_flag.store(true, Ordering::Release);
+    let _ = driver.join();
+}
+
+#[test]
+fn host_bridge_smart_cursor_polling_caches_shape_id_and_gates_by_mouse_mode() {
+    let clock: SessionClock = Arc::new(|| 10_000);
+    let fail_hevc = Arc::new(AtomicBool::new(false));
+    let (host, in_tx, out_rx) =
+        build_hidpi_channel_host(Arc::clone(&clock), 1280, 720, 60, 60, fail_hevc);
+    let platform_mock = TestHostPlatformMock::new(
+        Resolution::new(1280, 720),
+        Resolution::new(1280, 720),
+        Vec::new(),
+    );
+    let cursor_slot = Arc::clone(&platform_mock.cursor_snapshot);
+    *cursor_slot.lock().unwrap() = Some(crate::platform::HostCursorSnapshot {
+        visible: true,
+        shape_id: 101,
+        width: 2,
+        height: 2,
+        hotspot_x: 0,
+        hotspot_y: 1,
+        bgra: vec![0xAAu8; 2 * 2 * 4],
+    });
+
+    let (stop_flag, driver) = spawn_hidpi_channel_driver(
+        host,
+        clock,
+        TestHostMediaOverride {
+            native_res: Resolution::new(1280, 720),
+            max_res: Resolution::new(1280, 720),
+            auto_hidpi: false,
+            hevc_available: false,
+            encode_caps: rc_pipeline::default_codec_capabilities(false),
+            platform: Some(platform_mock),
+        },
+    );
+
+    // 1) 首次在 smart 模式下应发送带 bgra_b64 的 CursorShapeUpdate(shape_id=101)。
+    let first_msgs = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
+        matches!(
+            m,
+            DisplayControlMsg::CursorShapeUpdate { shape_id: 101, .. }
+        )
+    });
+    assert!(first_msgs.iter().any(|m| matches!(
+        m,
+        DisplayControlMsg::CursorShapeUpdate {
+            visible: true,
+            shape_id: 101,
+            width: 2,
+            height: 2,
+            hotspot_x: 0,
+            hotspot_y: 1,
+            bgra_b64: Some(_),
+        }
+    )));
+
+    // 2) 切换到新 shape_id=102 后再切回 101：102 携带 bgra_b64，切回已发送过的 101 时省略 bgra_b64。
+    *cursor_slot.lock().unwrap() = Some(crate::platform::HostCursorSnapshot {
+        visible: true,
+        shape_id: 102,
+        width: 2,
+        height: 2,
+        hotspot_x: 1,
+        hotspot_y: 1,
+        bgra: vec![0xBBu8; 2 * 2 * 4],
+    });
+    let second_msgs = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
+        matches!(
+            m,
+            DisplayControlMsg::CursorShapeUpdate { shape_id: 102, .. }
+        )
+    });
+    assert!(second_msgs.iter().any(|m| matches!(
+        m,
+        DisplayControlMsg::CursorShapeUpdate {
+            shape_id: 102,
+            bgra_b64: Some(_),
+            ..
+        }
+    )));
+
+    *cursor_slot.lock().unwrap() = Some(crate::platform::HostCursorSnapshot {
+        visible: true,
+        shape_id: 101,
+        width: 2,
+        height: 2,
+        hotspot_x: 0,
+        hotspot_y: 1,
+        bgra: vec![0xAAu8; 2 * 2 * 4],
+    });
+    let cached_msgs = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
+        matches!(
+            m,
+            DisplayControlMsg::CursorShapeUpdate { shape_id: 101, .. }
+        )
+    });
+    assert!(cached_msgs.iter().any(|m| matches!(
+        m,
+        DisplayControlMsg::CursorShapeUpdate {
+            shape_id: 101,
+            bgra_b64: None,
+            ..
+        }
+    )));
+
+    // 3) 切至 local 模式后更改光标形状，不得再发送 CursorShapeUpdate。
+    send_display_ctrl_event(
+        &in_tx,
+        &DisplayControlMsg::SetMouseMode {
+            mode: "local".to_string(),
+        },
+    );
+    let _local_ack = recv_display_ctrl_until(
+        &out_rx,
+        Duration::from_secs(2),
+        |m| matches!(m, DisplayControlMsg::MouseModeState { mode } if mode == "local"),
+    );
+    *cursor_slot.lock().unwrap() = Some(crate::platform::HostCursorSnapshot {
+        visible: true,
+        shape_id: 103,
+        width: 2,
+        height: 2,
+        hotspot_x: 0,
+        hotspot_y: 0,
+        bgra: vec![0xCCu8; 2 * 2 * 4],
+    });
+    let suppressed = recv_display_ctrl_until(&out_rx, Duration::from_millis(120), |m| {
+        matches!(
+            m,
+            DisplayControlMsg::CursorShapeUpdate { shape_id: 103, .. }
+        )
+    });
+    assert!(
+        !suppressed.iter().any(|m| matches!(
+            m,
+            DisplayControlMsg::CursorShapeUpdate { shape_id: 103, .. }
+        )),
+        "local mouse mode must not emit CursorShapeUpdate: {suppressed:?}"
+    );
+
+    stop_flag.store(true, Ordering::Release);
+    let _ = driver.join();
+}
+
+#[test]
+fn set_stream_hevc_upgrade_syncs_codec_negotiator_manual_pref() {
+    let clock: SessionClock = Arc::new(|| 10_000);
+    let fail_hevc = Arc::new(AtomicBool::new(false));
+    let (host, in_tx, out_rx) =
+        build_hidpi_channel_host(Arc::clone(&clock), 1512, 982, 60, 144, fail_hevc);
+    let (stop_flag, driver) = spawn_hidpi_channel_driver(
+        host,
+        clock,
+        TestHostMediaOverride {
+            native_res: Resolution::new(1512, 982),
+            max_res: Resolution::new(3024, 1964),
+            auto_hidpi: true,
+            hevc_available: true,
+            encode_caps: rc_pipeline::default_codec_capabilities(true),
+            platform: None,
+        },
+    );
+
+    let _init = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
+        matches!(m, DisplayControlMsg::Capabilities { .. })
+    });
+
+    // 通过 SetStream 附带 codec="hevc" 升级（如高刷甜点自动切 HEVC）。
+    send_display_ctrl_event(
+        &in_tx,
+        &DisplayControlMsg::SetStream {
+            width: 0,
+            height: 0,
+            fps: 120,
+            codec: Some("hevc".to_string()),
+        },
+    );
+    let upgraded = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
+        matches!(
+            m,
+            DisplayControlMsg::Capabilities {
+                current_fps: 120,
+                current_codec: Some(c),
+                ..
+            } if c == "hevc"
+        )
+    });
+    assert!(upgraded.iter().any(|m| matches!(
+        m,
+        DisplayControlMsg::Capabilities {
+            current_codec: Some(c),
+            ..
+        } if c == "hevc"
+    )));
+
+    // 随后收到 ClientMediaCaps(Auto) 时，因 manual_pref 已同步为 HEVC，不得退回 H.264。
+    send_display_ctrl_event(
+        &in_tx,
+        &DisplayControlMsg::ClientMediaCaps {
+            decode_caps: rc_pipeline::default_codec_capabilities(true),
+            refinement_caps: None,
+            pref: crate::codec_selector::CodecSelectionPref::Auto,
+            supports_ext_codec_flags: true,
+        },
+    );
+    let after_caps = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
+        matches!(
+            m,
+            DisplayControlMsg::Capabilities {
+                current_fps: 120,
+                ..
+            }
+        )
+    });
+    assert!(
+        after_caps.iter().any(|m| matches!(
+            m,
+            DisplayControlMsg::Capabilities {
+                current_codec: Some(c),
+                ..
+            } if c == "hevc"
+        )),
+        "ClientMediaCaps(Auto) after SetStream(hevc) must preserve HEVC: {after_caps:?}"
+    );
+
+    stop_flag.store(true, Ordering::Release);
+    let _ = driver.join();
 }

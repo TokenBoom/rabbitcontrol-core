@@ -727,3 +727,138 @@ fn session_input_handle_and_wake_hook_notify_on_empty_to_nonempty_and_skip_wheel
     assert_eq!(wake_hits.load(Ordering::Relaxed), 2);
     drop(fw);
 }
+
+#[test]
+fn bridge_transport_gates_pending_control_until_streaming_started() {
+    use super::super::adapters::BridgeTransport;
+    use rc_net::{NetEvent, NetStats, Transport};
+
+    struct CaptureTransport {
+        sent_reliable: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+    impl Transport for CaptureTransport {
+        fn send_datagram(&mut self, _data: &[u8]) -> rc_types::Result<()> {
+            Ok(())
+        }
+        fn send_reliable(&mut self, data: &[u8]) -> rc_types::Result<()> {
+            self.sent_reliable.lock().unwrap().push(data.to_vec());
+            Ok(())
+        }
+        fn poll(&mut self, _timeout: Duration) -> rc_types::Result<Vec<NetEvent>> {
+            Ok(Vec::new())
+        }
+        fn stats(&self) -> NetStats {
+            NetStats::default()
+        }
+    }
+
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let pending = Arc::new(Mutex::new(VecDeque::from([b"set_bitrate_1".to_vec()])));
+    let streaming_started = Arc::new(AtomicBool::new(false));
+    let mut bt = BridgeTransport {
+        inner: Box::new(CaptureTransport {
+            sent_reliable: Arc::clone(&sent),
+        }),
+        pending_control: Arc::clone(&pending),
+        disconnect_flag: Arc::new(AtomicBool::new(false)),
+        relay_shutdown: None,
+        streaming_started: Arc::clone(&streaming_started),
+    };
+
+    // 鉴权/重连未入流期：poll() 不得刷出 pending_control，且队列保留。
+    bt.poll(Duration::ZERO).unwrap();
+    assert!(sent.lock().unwrap().is_empty());
+    assert_eq!(pending.lock().unwrap().len(), 1);
+
+    // 入流置位后：poll() 立即刷出 pending_control。
+    streaming_started.store(true, Ordering::Release);
+    bt.poll(Duration::ZERO).unwrap();
+    assert_eq!(*sent.lock().unwrap(), vec![b"set_bitrate_1".to_vec()]);
+    assert!(pending.lock().unwrap().is_empty());
+}
+
+#[test]
+fn shared_renderer_cursor_shape_and_compositing_defer_nonblocking_under_contention() {
+    let fake = rc_render::FakeRenderer::new(rc_render::FakeRendererConfig::default()).unwrap();
+    let inner: RendererHandle = Arc::new(Mutex::new(Box::new(fake)));
+    let pending_resize = Arc::new(AtomicU64::new(0));
+    let mut shared = SharedRenderer::new(Arc::clone(&inner), Arc::clone(&pending_resize));
+
+    let shape = rc_render::CursorShape::new(9, 4, 4, (1, 1), vec![0xFFu8; 4 * 4 * 4]).unwrap();
+
+    // 持锁争用期间必须无阻塞入队 pending 槽。
+    let guard = inner.lock().unwrap();
+    shared.set_cursor_shape(&shape).unwrap();
+    shared.set_cursor_compositing(false);
+    assert_eq!(
+        shared
+            .pending_cursor_shape
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.id()),
+        Some(9)
+    );
+    assert_eq!(
+        *shared.pending_cursor_compositing.lock().unwrap(),
+        Some(false)
+    );
+    drop(guard);
+
+    // present() 在持锁区间补刷挂起的 shape 与 compositing。
+    let dummy_frame = rc_decode::DecodedFrame {
+        decode_done_ts: rc_types::Timestamp(1),
+        width: 64,
+        height: 64,
+        texture: rc_capture::FrameTexture::Cpu(rc_types::CpuFrame {
+            width: 64,
+            height: 64,
+            format: rc_types::PixelFormat::Bgra8,
+            stride: 64 * 4,
+            data: vec![0u8; 64 * 64 * 4],
+        }),
+    };
+    shared.present(dummy_frame).unwrap();
+    assert!(shared.pending_cursor_shape.lock().unwrap().is_none());
+    assert!(shared.pending_cursor_compositing.lock().unwrap().is_none());
+
+    // 无锁竞争时立即透传。
+    let shape2 = rc_render::CursorShape::new(10, 4, 4, (0, 0), vec![0xAAu8; 4 * 4 * 4]).unwrap();
+    shared.set_cursor_shape(&shape2).unwrap();
+    shared.set_cursor_compositing(true);
+    assert!(shared.pending_cursor_shape.lock().unwrap().is_none());
+    assert!(shared.pending_cursor_compositing.lock().unwrap().is_none());
+}
+
+#[test]
+fn ui_session_config_decouples_platform_backends_from_hardware_decode() {
+    let def = UiSessionConfig::default();
+    assert!(!def.prefer_hardware);
+    assert!(def.prefer_hardware_decode);
+
+    // 兼容旧版 JSON（缺少 prefer_hardware_decode 时默认 true）。
+    let parsed: UiSessionConfig = serde_json::from_str(
+        r#"{
+            "connect_addr":"127.0.0.1:9901",
+            "watch_only":false,
+            "width":1920,
+            "height":1080,
+            "fps":60,
+            "bitrate_bps":14000000,
+            "prefer_hardware":true
+        }"#,
+    )
+    .expect("deserialize UiSessionConfig without prefer_hardware_decode");
+    assert!(parsed.prefer_hardware);
+    assert!(parsed.prefer_hardware_decode);
+
+    // 显式关闭硬件解码但开启真实平台后端时，PipelineConfig 仍保留 prefer_hardware=true 以便调用平台媒体提供者。
+    let sw_dec_cfg = UiSessionConfig {
+        prefer_hardware: true,
+        prefer_hardware_decode: false,
+        ..UiSessionConfig::default()
+    };
+    let pcfg = super::super::connect::build_initial_pipeline_config(&sw_dec_cfg);
+    assert!(pcfg.prefer_hardware);
+    assert!(pcfg.async_decode);
+}

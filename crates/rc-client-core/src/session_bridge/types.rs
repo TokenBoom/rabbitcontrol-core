@@ -105,8 +105,12 @@ pub struct UiSessionConfig {
     pub fps: u32,
     /// 请求码率（bps；实际以 Welcome 裁定为准）。
     pub bitrate_bps: u32,
-    /// 优先硬件后端（VT 解码 + Metal 呈现），失败降级假后端并如实上报标签。
+    /// 优先使用本机真实平台后端（音频/剪贴板/硬件渲染器/媒体提供者），`false` 时强制使用 CI 假后端桩。
     pub prefer_hardware: bool,
+    /// 在启用真实平台后端（`prefer_hardware == true`）时是否优先使用硬件视频解码器（默认 `true`；
+    /// `false` 时保留真实平台渲染/音频/剪贴板后端，但切为软件解码语义与能力声明）。
+    #[serde(default = "default_true")]
+    pub prefer_hardware_decode: bool,
     /// 是否启用双向剪贴板同步（默认 `true`；仅 `prefer_hardware == true` 时挂接本机真实系统剪贴板）。
     #[serde(default = "default_true")]
     pub clipboard_enabled: bool,
@@ -169,6 +173,7 @@ impl Default for UiSessionConfig {
             fps: 60,
             bitrate_bps: 14_000_000,
             prefer_hardware: false,
+            prefer_hardware_decode: true,
             clipboard_enabled: true,
             audio_enabled: true,
             relay_grant: None,
@@ -209,6 +214,7 @@ impl fmt::Debug for UiSessionConfig {
             .field("fps", &self.fps)
             .field("bitrate_bps", &self.bitrate_bps)
             .field("prefer_hardware", &self.prefer_hardware)
+            .field("prefer_hardware_decode", &self.prefer_hardware_decode)
             .field("clipboard_enabled", &self.clipboard_enabled)
             .field("audio_enabled", &self.audio_enabled)
             .field("has_relay_grant", &self.relay_grant.is_some())
@@ -285,6 +291,8 @@ pub enum SessionCommand {
         /// `true` = 开启静止无损增强；`false` = 关闭并立即清空本地叠加层与远端待发队列。
         enabled: bool,
     },
+    /// 请求被控端立即编出并发送关键帧（IDR）。
+    RequestIdr,
 }
 
 /// 连接进度（对齐 T18 计时口径：起点 = Endpoint 创建之前）。
@@ -398,6 +406,25 @@ pub enum SessionUpdate {
     MouseModeState {
         /// 当前生效鼠标模式（`"smart"` | `"remote"` | `"local"`）。
         mode: String,
+    },
+    /// 智能鼠标模式下被控端推送的光标可见性与自定义形状状态（供前端 CSS/DOM 硬件光标平面渲染与显隐）。
+    CursorShapeState {
+        /// 远端光标当前是否可见。
+        visible: bool,
+        /// 是否持有有效自定义光标形状（`smart` 模式下为 `true` 时前端可渲染自定义形状）。
+        has_custom_shape: bool,
+        /// 光标形状稳定哈希 ID（`0` 表示默认/无自定义形状）。
+        shape_id: u64,
+        /// 光标图像宽度（像素；无自定义形状时为 `0`）。
+        width: u32,
+        /// 光标图像高度（像素；无自定义形状时为 `0`）。
+        height: u32,
+        /// 光标热点 X 坐标（像素，相对左上角）。
+        hotspot_x: i32,
+        /// 光标热点 Y 坐标（像素，相对左上角）。
+        hotspot_y: i32,
+        /// 新/重放自定义光标的 RGBA8 Base64 像素数据（同 `shape_id` 未变更时为 `None`，由前端缓存复用）。
+        rgba_b64: Option<String>,
     },
     /// 被控端回传全部可用显示器列表及当前活动显示器 ID。
     DisplaysState {

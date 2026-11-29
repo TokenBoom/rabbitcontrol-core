@@ -455,3 +455,119 @@ fn host_reconfigure_during_probe_dip_preserves_negotiated_bitrate_ceiling() {
 
     host.close(ByeReason::Normal).expect("close");
 }
+
+#[test]
+fn host_on_set_bitrate_dispatches_manual_vs_probe_to_encoder() {
+    use std::sync::Mutex;
+    struct SplitRecordingEncoder {
+        inner: Box<dyn Encoder>,
+        probe_calls: Arc<Mutex<Vec<u32>>>,
+        manual_calls: Arc<Mutex<Vec<u32>>>,
+    }
+    impl Encoder for SplitRecordingEncoder {
+        fn encode(
+            &mut self,
+            frame: &rc_capture::CapturedFrame,
+            force_idr: bool,
+            deadline_ts: rc_types::Timestamp,
+        ) -> Result<rc_encode::EncodedFrame> {
+            self.inner.encode(frame, force_idr, deadline_ts)
+        }
+        fn capabilities(&self) -> rc_encode::EncoderCaps {
+            self.inner.capabilities()
+        }
+        fn set_bitrate(&mut self, bps: u32) -> Result<()> {
+            self.inner.set_bitrate(bps)?;
+            self.probe_calls.lock().unwrap().push(bps);
+            Ok(())
+        }
+        fn set_bitrate_manual(&mut self, bps: u32) -> Result<()> {
+            self.inner.set_bitrate_manual(bps)?;
+            self.manual_calls.lock().unwrap().push(bps);
+            Ok(())
+        }
+        fn request_idr(&mut self) {
+            self.inner.request_idr()
+        }
+        fn flush(&mut self) -> Result<Vec<rc_encode::EncodedFrame>> {
+            self.inner.flush()
+        }
+    }
+
+    let probe_calls = Arc::new(Mutex::new(Vec::new()));
+    let manual_calls = Arc::new(Mutex::new(Vec::new()));
+    let enc = Box::new(SplitRecordingEncoder {
+        inner: fake_encoder(),
+        probe_calls: Arc::clone(&probe_calls),
+        manual_calls: Arc::clone(&manual_calls),
+    });
+
+    let (inj, _events) = RecordingInjector::new();
+    let (ta, mut tb) = crate::pair();
+    let mut host = HostSession::with_parts(
+        HostSessionConfig {
+            caps: SessionParams {
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                bitrate_bps: 80_000_000,
+            },
+            ..host_cfg(Box::new(inj))
+        },
+        Box::new(ta),
+        fake_capture(FakeContent::Dynamic),
+        enc,
+        zero_clock(),
+    )
+    .expect("with_parts");
+
+    let mut hello_bytes = Vec::new();
+    hello_msg(
+        SessionParams {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_bps: 40_000_000,
+        },
+        proto::AuthMethod::None,
+    )
+    .encode(&mut hello_bytes);
+    tb.send_reliable(&hello_bytes).expect("send Hello");
+    host.handshake().expect("handshake");
+
+    let mut probe_msg = Vec::new();
+    ControlMessage::SetBitrate {
+        bps: 10_000_000,
+        reason: proto::BitrateReason::Probe,
+    }
+    .encode(&mut probe_msg);
+    tb.send_reliable(&probe_msg).expect("send probe");
+    host.tick(Duration::ZERO).expect("tick probe");
+
+    let mut manual_msg = Vec::new();
+    ControlMessage::SetBitrate {
+        bps: 16_000_000,
+        reason: proto::BitrateReason::Manual,
+    }
+    .encode(&mut manual_msg);
+    tb.send_reliable(&manual_msg).expect("send manual");
+    host.tick(Duration::ZERO).expect("tick manual");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if !probe_calls.lock().unwrap().is_empty() && !manual_calls.lock().unwrap().is_empty() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "编码线程超时未应用 Probe/Manual 码率（probe={:?}, manual={:?}）",
+            *probe_calls.lock().unwrap(),
+            *manual_calls.lock().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(*probe_calls.lock().unwrap(), vec![10_000_000]);
+    assert_eq!(*manual_calls.lock().unwrap(), vec![16_000_000]);
+
+    host.close(ByeReason::Normal).expect("close");
+}

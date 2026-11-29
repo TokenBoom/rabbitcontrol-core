@@ -346,6 +346,11 @@ impl SessionHandle {
         self.cmd_tx.push_drop_oldest(cmd);
     }
 
+    /// 请求被控端立即发送关键帧（IDR）；会话已结束时静默忽略。
+    pub fn request_idr(&self) {
+        self.send(SessionCommand::RequestIdr);
+    }
+
     /// 将纯工具态会话原地热升级为桌面控屏模式（可选传入平台主线程预分配的渲染表面）。
     ///
     /// 将预分配表面写入共享槽（若传入 `Some` 则更新共享槽供升级与后续重建复用）并投递

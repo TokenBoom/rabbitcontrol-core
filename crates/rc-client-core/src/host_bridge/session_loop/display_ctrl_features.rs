@@ -11,7 +11,7 @@ use super::super::media_aux::{
 };
 use super::super::tools_worker::handle_terminal_unlock_request;
 use super::super::types::MAX_VIRTUAL_DISPLAYS_PER_SESSION;
-use super::SessionLoopCtx;
+use super::{HostMouseMode, SessionLoopCtx};
 
 impl SessionLoopCtx<'_> {
     pub(super) fn dispatch_display_ctrl_msg(&mut self, mut payload: Vec<u8>) {
@@ -143,14 +143,15 @@ impl SessionLoopCtx<'_> {
                 self.hw_cleanup.privacy_active = false;
                 if let Some(cur) = self.host.negotiated() {
                     let prev_codec = self.host.active_codec();
-                    let _ = self.host.force_reconfigure_stream(
+                    if let Err(err) = self.host.force_reconfigure_stream(
                         cur.width,
                         cur.height,
                         Some(cur.fps),
                         Some(self.session_max_res),
                         None,
-                    );
-                    if handle_codec_fallback_hidpi(
+                    ) {
+                        eprintln!("[rc-ui-host] 关闭防窥隐私幕布后重建流失败: {err}");
+                    } else if handle_codec_fallback_hidpi(
                         self.host,
                         prev_codec,
                         self.auto_hidpi_active,
@@ -198,16 +199,19 @@ impl SessionLoopCtx<'_> {
                 Ok(()) => {
                     self.hw_cleanup.privacy_active = true;
                     // 重建 SCK 流使 SCContentFilter 立即排除新创建的幕布窗口。
+                    let mut reconfig_ok = true;
                     if let Some(cur) = self.host.negotiated() {
                         let prev_codec = self.host.active_codec();
-                        let _ = self.host.force_reconfigure_stream(
+                        if let Err(err) = self.host.force_reconfigure_stream(
                             cur.width,
                             cur.height,
                             Some(cur.fps),
                             Some(self.session_max_res),
                             None,
-                        );
-                        if handle_codec_fallback_hidpi(
+                        ) {
+                            eprintln!("[rc-ui-host] 开启防窥隐私幕布后重建流失败（回滚）: {err}");
+                            reconfig_ok = false;
+                        } else if handle_codec_fallback_hidpi(
                             self.host,
                             prev_codec,
                             self.auto_hidpi_active,
@@ -219,7 +223,19 @@ impl SessionLoopCtx<'_> {
                             hevc_fell_back = true;
                         }
                     }
-                    (norm_mode, eff_preset, true)
+                    if reconfig_ok {
+                        (norm_mode, eff_preset, true)
+                    } else {
+                        #[cfg(test)]
+                        let cleared_by_test = self.test_platform.is_some();
+                        #[cfg(not(test))]
+                        let cleared_by_test = false;
+                        if !cleared_by_test {
+                            crate::platform::clear_privacy_curtain();
+                        }
+                        self.hw_cleanup.privacy_active = false;
+                        ("off", eff_preset, false)
+                    }
                 }
                 Err(err) => {
                     eprintln!("[rc-ui-host] 设置防窥隐私幕布失败: {err}");
@@ -277,13 +293,11 @@ impl SessionLoopCtx<'_> {
     }
 
     fn handle_set_mouse_mode(&mut self, mode: String) {
-        let norm = match mode.as_str() {
-            "remote" => "remote",
-            "local" => "local",
-            _ => "smart",
-        };
-        let want_cursor = norm == "remote";
+        let next_mode = HostMouseMode::parse(&mode);
+        let prev_mode = self.mouse_mode;
+        let want_cursor = next_mode == HostMouseMode::Remote;
         let mut hevc_fell_back = false;
+        self.mouse_mode = next_mode;
         if want_cursor != self.shows_cursor {
             let prev_cursor = self.shows_cursor;
             self.shows_cursor = want_cursor;
@@ -300,10 +314,10 @@ impl SessionLoopCtx<'_> {
                 ) {
                     eprintln!("[rc-ui-host] 切换鼠标光标采集失败（回滚）: {err}");
                     self.shows_cursor = prev_cursor;
+                    self.mouse_mode = prev_mode;
                     self.host
                         .set_capture_options(self.active_display_id, self.shows_cursor);
-                }
-                if handle_codec_fallback_hidpi(
+                } else if handle_codec_fallback_hidpi(
                     self.host,
                     prev_codec,
                     self.auto_hidpi_active,
@@ -316,13 +330,12 @@ impl SessionLoopCtx<'_> {
                 }
             }
         }
-        let reported_mode = if self.shows_cursor {
-            "remote"
-        } else if norm == "local" {
-            "local"
-        } else {
-            "smart"
-        };
+        if self.mouse_mode == HostMouseMode::Smart && prev_mode != HostMouseMode::Smart {
+            self.last_cursor_visible = None;
+            self.last_cursor_shape_id = None;
+            self.last_cursor_poll_at = Instant::now() - Duration::from_millis(50);
+        }
+        let reported_mode = self.mouse_mode.as_str();
         if let Some(p) = display_ctrl::encode_display_ctrl(&DisplayControlMsg::MouseModeState {
             mode: reported_mode.to_string(),
         }) {

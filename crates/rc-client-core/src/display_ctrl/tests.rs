@@ -736,3 +736,51 @@ fn terminal_lock_and_unlock_messages_roundtrip_and_redact_secret() {
     let moved = RedactedSecret("TransientPass!99".to_string()).into_zeroizing();
     assert_eq!(moved.as_str(), "TransientPass!99");
 }
+
+#[test]
+fn cursor_shape_update_roundtrips_and_tolerates_minimal_fields() {
+    let pixels = vec![0xAAu8; 4 * 4 * 4];
+    let msg = DisplayControlMsg::CursorShapeUpdate {
+        visible: true,
+        shape_id: 42,
+        width: 4,
+        height: 4,
+        hotspot_x: 1,
+        hotspot_y: 2,
+        bgra_b64: Some(base64_encode(&pixels)),
+    };
+    let encoded = encode_display_ctrl(&msg).expect("encode cursor_shape_update");
+    let val: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(val["kind"], "cursor_shape_update");
+    assert_eq!(val["shape_id"], 42);
+    assert_eq!(decode_display_ctrl(&encoded), Some(msg));
+
+    // 缓存命中复用时不带 bgra_b64，JSON 中应省略该字段。
+    let cached_msg = DisplayControlMsg::CursorShapeUpdate {
+        visible: true,
+        shape_id: 42,
+        width: 4,
+        height: 4,
+        hotspot_x: 1,
+        hotspot_y: 2,
+        bgra_b64: None,
+    };
+    let enc_cached = encode_display_ctrl(&cached_msg).expect("encode cached cursor_shape_update");
+    let cached_val: serde_json::Value = serde_json::from_slice(&enc_cached).unwrap();
+    assert!(cached_val.get("bgra_b64").is_none());
+    assert_eq!(decode_display_ctrl(&enc_cached), Some(cached_msg));
+
+    // 缺省最小字段兼容解码。
+    assert_eq!(
+        decode_display_ctrl(br#"{"kind":"cursor_shape_update"}"#),
+        Some(DisplayControlMsg::CursorShapeUpdate {
+            visible: false,
+            shape_id: 0,
+            width: 0,
+            height: 0,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            bgra_b64: None,
+        })
+    );
+}

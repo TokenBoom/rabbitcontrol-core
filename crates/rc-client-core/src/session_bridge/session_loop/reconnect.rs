@@ -2,6 +2,7 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rc_session::proto::{BitrateReason, ControlMessage};
 use rc_session::{ReconnectOutcome, ToolPermissions};
 
 use crate::codec_selector::{self, CodecSelectionPref};
@@ -20,7 +21,7 @@ use super::{LoopStep, SessionLoopState};
 
 impl SessionLoopState<'_> {
     /// 驱动 `SessionState::Reconnecting` 单拍状态（纯 IP 自动重连或信令会话可恢复退出）。
-    pub(super) fn tick_reconnecting(&mut self) -> LoopStep {
+    pub(in crate::session_bridge) fn tick_reconnecting(&mut self) -> LoopStep {
         if self.is_signaling_session {
             self.end_state = signaling_disconnect_end(self.transport_label);
             return LoopStep::Break;
@@ -28,6 +29,11 @@ impl SessionLoopState<'_> {
         let max_attempts = self.client.reconnect_config().backoff_max_attempts.max(1);
         if !self.in_reconnecting {
             self.in_reconnecting = true;
+            self.streaming_started.store(false, Ordering::Release);
+            self.pending_control
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             self.reconnect_base_attempts = self.client.reconnect_stats().reconnect_attempts;
             self.last_emitted_reconnect_attempt = 1;
             self.update_tx.push(SessionUpdate::Reconnecting {
@@ -82,9 +88,13 @@ impl SessionLoopState<'_> {
         LoopStep::Continue
     }
 
-    fn handle_reconnect_restored(&mut self, outcome: ReconnectOutcome) {
+    pub(in crate::session_bridge) fn handle_reconnect_restored(
+        &mut self,
+        outcome: ReconnectOutcome,
+    ) {
         self.in_reconnecting = false;
         self.last_emitted_reconnect_attempt = 0;
+        self.streaming_started.store(true, Ordering::Release);
         refresh_after_reconnect_outcome(&mut self.client, &self.input_rx, &self.scroll_state);
         if matches!(outcome, ReconnectOutcome::Rebuilt) {
             self.backend = self
@@ -93,27 +103,34 @@ impl SessionLoopState<'_> {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             self.is_hardware_decoder = self.is_hw_decoder_slot.load(Ordering::Acquire);
-            self.client_decode_caps = codec_selector::cached_or_platform_decode_caps(
-                self.cfg.prefer_hardware && self.is_hardware_decoder,
-            );
-            self.client_supports_hevc = self.cfg.prefer_hardware
-                && self.is_hardware_decoder
+            let use_hw_decode = self.cfg.prefer_hardware
+                && self.cfg.prefer_hardware_decode
+                && self.is_hardware_decoder;
+            self.client_decode_caps = codec_selector::cached_or_platform_decode_caps(use_hw_decode);
+            self.client_supports_hevc = use_hw_decode
                 && (rc_pipeline::platform_supports_hevc()
                     || self
                         .client_decode_caps
                         .iter()
                         .any(|c| c.codec == rc_encode::Codec::Hevc && c.hardware));
-            self.client_supports_av1 = self.cfg.prefer_hardware
-                && self.is_hardware_decoder
+            self.client_supports_av1 = use_hw_decode
                 && self
                     .client_decode_caps
                     .iter()
                     .any(|c| c.codec == rc_encode::Codec::Av1 && c.hardware);
             self.active_codec = StreamCodec::H264;
+            self.host_supports_hevc = false;
             self.host_supports_ext_codec_flags = false;
             self.host_codec_generation = 1;
             self.pending_unrecovered_decode_failure = None;
             self.legacy_hevc_requested = false;
+            self.mouse_mode = "smart".to_string();
+            self.cursor_shape_cache.clear();
+            self.cursor_shape_order.clear();
+            self.ui_sent_cursor_shape_ids.clear();
+            self.last_cursor_shape_id = None;
+            self.last_cursor_visible = true;
+            self.pending_cursor_apply = None;
             if let Some((w, h)) = self.last_stage_rect {
                 apply_stage_rect_to_slot(
                     &self.renderer_handle,
@@ -130,7 +147,8 @@ impl SessionLoopState<'_> {
                 self.current_fps = n.fps;
             }
         }
-        if matches!(outcome, ReconnectOutcome::Rebuilt) {
+        let is_rebuilt = matches!(outcome, ReconnectOutcome::Rebuilt);
+        if is_rebuilt {
             let now = Instant::now();
             if self.hud_width > 0 && self.hud_height > 0 {
                 self.client
@@ -138,7 +156,18 @@ impl SessionLoopState<'_> {
             }
             if let Some(manual_bps) = self.last_manual_bitrate_bps {
                 self.client.set_manual_bitrate_cap(manual_bps);
+                let mut buf = Vec::new();
+                ControlMessage::SetBitrate {
+                    bps: manual_bps,
+                    reason: BitrateReason::Manual,
+                }
+                .encode(&mut buf);
+                self.pending_control
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_back(buf);
             }
+            self.pending_manual_bitrate_sync = false;
             let target_bps = self.last_manual_bitrate_bps.unwrap_or_else(|| {
                 self.client
                     .negotiated()
@@ -161,6 +190,28 @@ impl SessionLoopState<'_> {
                 &mut self.still_receiver,
                 &mut self.pending_still_clear,
             );
+        } else if self.pending_manual_bitrate_sync {
+            self.pending_manual_bitrate_sync = false;
+            if let Some(manual_bps) = self.last_manual_bitrate_bps {
+                self.client.set_manual_bitrate_cap(manual_bps);
+                let now = Instant::now();
+                if let Some(ref mut ctrl) = self.relay_rtt_ctrl {
+                    ctrl.on_manual_bitrate(manual_bps, now);
+                }
+                if let Some(ref mut ctrl) = self.direct_bwe_ctrl {
+                    ctrl.on_manual_bitrate(manual_bps, now);
+                }
+                let mut buf = Vec::new();
+                ControlMessage::SetBitrate {
+                    bps: manual_bps,
+                    reason: BitrateReason::Manual,
+                }
+                .encode(&mut buf);
+                self.pending_control
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_back(buf);
+            }
         }
         // M9：重连恢复或重建后若本地处于静音态，重新向主机同步静音控制消息。
         if self.audio_muted {
@@ -223,9 +274,12 @@ impl SessionLoopState<'_> {
                 .user_pinned_codec
                 .map(|c| CodecSelectionPref::Manual(c.into()))
                 .unwrap_or(CodecSelectionPref::Auto);
+            let use_hw_decode = self.cfg.prefer_hardware
+                && self.cfg.prefer_hardware_decode
+                && self.is_hardware_decoder;
             if let Some(payload) = display_ctrl::encode_display_ctrl(&build_client_media_caps_msg(
                 &self.client_decode_caps,
-                self.cfg.prefer_hardware && self.is_hardware_decoder,
+                use_hw_decode,
                 pref,
             )) {
                 self.pending_display_tx.push_back(payload);
@@ -239,6 +293,9 @@ impl SessionLoopState<'_> {
                     self.pending_display_tx.push_back(payload);
                 }
             }
+            self.replay_desired_stream_params();
+        } else if self.pending_stream_params_sync && !self.client.is_media_paused() {
+            self.replay_desired_stream_params();
         }
     }
 }

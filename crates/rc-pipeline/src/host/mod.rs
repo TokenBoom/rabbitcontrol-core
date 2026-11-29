@@ -675,22 +675,39 @@ impl HostPipeline {
     /// - 命令通道（sync_channel(8)，有界）满：Err——调用方失控重发的信号；
     /// - 编码线程已退出（停机后）：Err——调用方按会话错误策略记错。
     pub fn set_bitrate(&mut self, bps: u32) -> Result<()> {
+        self.send_bitrate_cmd(bps, false)
+    }
+
+    /// 手动档位切换编码目标码率（经命令通道透传至 [`rc_encode::Encoder::set_bitrate_manual`]）。
+    pub fn set_bitrate_manual(&mut self, bps: u32) -> Result<()> {
+        self.send_bitrate_cmd(bps, true)
+    }
+
+    fn send_bitrate_cmd(&mut self, bps: u32, manual: bool) -> Result<()> {
+        let op = if manual {
+            "set_bitrate_manual"
+        } else {
+            "set_bitrate"
+        };
         if bps == 0 {
-            return Err(Error::InvalidConfig(
-                "set_bitrate: bps must be > 0".to_string(),
-            ));
+            return Err(Error::InvalidConfig(format!("{op}: bps must be > 0")));
         }
         self.enc_cmd
-            .try_send(EncCmd::SetBitrate(bps))
+            .try_send(EncCmd::SetBitrate { bps, manual })
             .map_err(|e| match e {
                 TrySendError::Full(_) => Error::InvalidConfig(format!(
-                    "encode cmd channel full (capacity 8): set_bitrate({bps}) dropped \
+                    "encode cmd channel full (capacity 8): {op}({bps}) dropped \
                      (caller is re-sending uncontrollably)"
                 )),
                 TrySendError::Disconnected(_) => Error::InvalidConfig(format!(
-                    "encode thread exited (pipeline shut down): set_bitrate({bps}) dropped"
+                    "encode thread exited (pipeline shut down): {op}({bps}) dropped"
                 )),
             })
+    }
+
+    /// 当前管线配置生效的目标帧率（供会话层在管线工厂回退帧率时准确同步）。
+    pub fn effective_fps(&self) -> u32 {
+        self.cfg.fps
     }
 
     /// 帧时间线（本端半场：Captured→Sent + 调度丢弃结局）。

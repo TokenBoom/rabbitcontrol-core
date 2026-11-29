@@ -41,6 +41,13 @@ impl SessionLoopState<'_> {
             ));
         }
         if self.client.state() != SessionState::Streaming {
+            if self.client.state() == SessionState::Reconnecting {
+                self.streaming_started.store(false, Ordering::Release);
+                self.pending_control
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+            }
             return LoopStep::NextIter;
         }
         if should_run_initial_bw_probe(self.active_path_kind) {
@@ -79,8 +86,21 @@ impl SessionLoopState<'_> {
             }
         };
         if let Some(stop) = tick_report.closed {
+            self.streaming_started.store(false, Ordering::Release);
+            self.pending_control
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             self.end_state = classify_stop_reason_end(&stop);
             return LoopStep::Break;
+        }
+        if self.client.state() != SessionState::Streaming {
+            self.streaming_started.store(false, Ordering::Release);
+            self.pending_control
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            return LoopStep::NextIter;
         }
         if tick_report.frames_displayed_delta > 0 {
             let latest_seq = self
@@ -208,7 +228,11 @@ impl SessionLoopState<'_> {
         (tools_busy, decode_failure_busy)
     }
 
-    fn handle_incoming_display_ctrl(&mut self, payload: &[u8], tools_busy: &mut bool) {
+    pub(in crate::session_bridge) fn handle_incoming_display_ctrl(
+        &mut self,
+        payload: &[u8],
+        tools_busy: &mut bool,
+    ) {
         let Some(msg) = display_ctrl::decode_display_ctrl(payload) else {
             return;
         };
@@ -396,6 +420,77 @@ impl SessionLoopState<'_> {
                         .unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
                 }
             }
+            DisplayControlMsg::MouseModeState { mode } => {
+                let norm = match mode.as_str() {
+                    "remote" => "remote",
+                    "local" => "local",
+                    _ => "smart",
+                };
+                self.mouse_mode = norm.to_string();
+                // 禁用渲染器本地叠加绘制，避免静态屏下 Metal `(0,0)` 光标冻结；smart 模式交由前端 CSS/DOM 硬件光标平面渲染。
+                self.apply_renderer_cursor(None, false, false);
+                match norm {
+                    "smart" => {
+                        let cached = self
+                            .last_cursor_shape_id
+                            .and_then(|id| self.cursor_shape_cache.get(&id).cloned());
+                        self.emit_cursor_shape_state(
+                            self.last_cursor_visible,
+                            cached.as_ref(),
+                            true,
+                        );
+                    }
+                    "local" => {
+                        self.emit_cursor_shape_state(true, None, false);
+                    }
+                    _ => {
+                        self.emit_cursor_shape_state(false, None, false);
+                    }
+                }
+            }
+            DisplayControlMsg::CursorShapeUpdate {
+                visible,
+                shape_id,
+                width,
+                height,
+                hotspot_x,
+                hotspot_y,
+                bgra_b64,
+            } => {
+                suppress_update_emit = true;
+                self.last_cursor_visible = *visible;
+                if let Some(ref b64) = bgra_b64 {
+                    if *width > 0 && *height > 0 && *width <= 512 && *height <= 512 {
+                        if let Some(bgra) = display_ctrl::base64_decode(b64) {
+                            let hx = u32::try_from((*hotspot_x).max(0))
+                                .unwrap_or(0)
+                                .min(width.saturating_sub(1));
+                            let hy = u32::try_from((*hotspot_y).max(0))
+                                .unwrap_or(0)
+                                .min(height.saturating_sub(1));
+                            if let Ok(shape) = rc_render::CursorShape::new(
+                                *shape_id,
+                                *width,
+                                *height,
+                                (hx, hy),
+                                bgra,
+                            ) {
+                                self.cache_cursor_shape(shape);
+                            }
+                        }
+                    }
+                }
+                let cached = self.cursor_shape_cache.get(shape_id).cloned();
+                if cached.is_some() {
+                    self.last_cursor_shape_id = Some(*shape_id);
+                } else if *shape_id == 0 {
+                    self.last_cursor_shape_id = None;
+                }
+                self.apply_renderer_cursor(None, false, false);
+                if self.mouse_mode == "smart" {
+                    self.emit_cursor_shape_state(*visible, cached.as_ref(), false);
+                }
+            }
             _ => {}
         }
 
@@ -438,6 +533,19 @@ impl SessionLoopState<'_> {
                 if codec_gen > 0 {
                     self.host_codec_generation = codec_gen;
                 }
+                if let Some(pinned) = self.user_pinned_codec {
+                    let supported_contains_pinned = !supported_codecs.is_empty()
+                        && supported_codecs
+                            .iter()
+                            .any(|c| StreamCodec::parse_lossy(c) == Some(pinned));
+                    let rejected_by_caps = (pinned == StreamCodec::Hevc
+                        && !self.host_supports_hevc)
+                        || (pinned == StreamCodec::Av1 && !ext_flags)
+                        || (!supported_codecs.is_empty() && !supported_contains_pinned);
+                    if rejected_by_caps {
+                        self.user_pinned_codec = None;
+                    }
+                }
                 if let Some(reemit) = reconcile_decode_failure_on_capabilities(
                     &mut self.pending_unrecovered_decode_failure,
                     self.active_codec.into(),
@@ -471,6 +579,115 @@ impl SessionLoopState<'_> {
             }
         }
         self.update_tx.push(upd);
+    }
+
+    fn cache_cursor_shape(&mut self, shape: rc_render::CursorShape) {
+        const MAX_CURSOR_SHAPE_CACHE: usize = 64;
+        let id = shape.id();
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            self.cursor_shape_cache.entry(id)
+        {
+            entry.insert(shape);
+            self.ui_sent_cursor_shape_ids.retain(|&x| x != id);
+            return;
+        }
+        if self.cursor_shape_order.len() >= MAX_CURSOR_SHAPE_CACHE {
+            if let Some(evicted_id) = self.cursor_shape_order.pop_front() {
+                self.cursor_shape_cache.remove(&evicted_id);
+                self.ui_sent_cursor_shape_ids.retain(|&x| x != evicted_id);
+            }
+        }
+        self.cursor_shape_order.push_back(id);
+        self.cursor_shape_cache.insert(id, shape);
+    }
+
+    fn record_ui_sent_cursor_shape(&mut self, shape_id: u64) {
+        const MAX_UI_CURSOR_SHAPE_CACHE: usize = 48;
+        self.ui_sent_cursor_shape_ids.retain(|&x| x != shape_id);
+        if self.ui_sent_cursor_shape_ids.len() >= MAX_UI_CURSOR_SHAPE_CACHE {
+            self.ui_sent_cursor_shape_ids.pop_front();
+        }
+        self.ui_sent_cursor_shape_ids.push_back(shape_id);
+    }
+
+    fn emit_cursor_shape_state(
+        &mut self,
+        visible: bool,
+        shape: Option<&rc_render::CursorShape>,
+        force_include_rgba: bool,
+    ) {
+        let upd = if let Some(s) = shape {
+            let id = s.id();
+            let already_sent = self.ui_sent_cursor_shape_ids.contains(&id);
+            let rgba_b64 = if id != 0 && (force_include_rgba || !already_sent) {
+                self.record_ui_sent_cursor_shape(id);
+                Some(encode_cursor_rgba_b64(s))
+            } else {
+                None
+            };
+            let (hx, hy) = s.hotspot();
+            SessionUpdate::CursorShapeState {
+                visible,
+                has_custom_shape: true,
+                shape_id: id,
+                width: s.width(),
+                height: s.height(),
+                hotspot_x: i32::try_from(hx).unwrap_or(0),
+                hotspot_y: i32::try_from(hy).unwrap_or(0),
+                rgba_b64,
+            }
+        } else {
+            SessionUpdate::CursorShapeState {
+                visible,
+                has_custom_shape: false,
+                shape_id: 0,
+                width: 0,
+                height: 0,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                rgba_b64: None,
+            }
+        };
+        self.update_tx.push(upd);
+    }
+
+    pub(super) fn apply_renderer_cursor(
+        &mut self,
+        shape: Option<&rc_render::CursorShape>,
+        compositing: bool,
+        visible: bool,
+    ) {
+        let rend_opt = self
+            .renderer_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(rend) = rend_opt else {
+            self.pending_cursor_apply = None;
+            return;
+        };
+        match rend.try_lock() {
+            Ok(mut guard) => {
+                self.pending_cursor_apply = None;
+                if let Some(s) = shape {
+                    let _ = guard.set_cursor_shape(s);
+                }
+                guard.set_cursor_compositing(compositing);
+                guard.set_cursor((0, 0), visible);
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.pending_cursor_apply = Some((shape.cloned(), compositing, visible));
+            }
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                self.pending_cursor_apply = None;
+                let mut guard = poisoned.into_inner();
+                if let Some(s) = shape {
+                    let _ = guard.set_cursor_shape(s);
+                }
+                guard.set_cursor_compositing(compositing);
+                guard.set_cursor((0, 0), visible);
+            }
+        };
     }
 
     /// 在 `drain_tool_messages()` 更新 `host_codec_generation` 之后再消费控制端管线热切/解码失败事件，
@@ -794,4 +1011,16 @@ impl SessionLoopState<'_> {
         }
         LoopStep::Continue
     }
+}
+
+fn encode_cursor_rgba_b64(shape: &rc_render::CursorShape) -> String {
+    let bgra = shape.bgra();
+    let mut rgba = Vec::with_capacity(bgra.len());
+    for px in bgra.chunks_exact(4) {
+        rgba.push(px[2]);
+        rgba.push(px[1]);
+        rgba.push(px[0]);
+        rgba.push(px[3]);
+    }
+    display_ctrl::base64_encode(&rgba)
 }

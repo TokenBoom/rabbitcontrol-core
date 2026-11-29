@@ -28,7 +28,7 @@ use super::super::types::{
     HostTransportKind, PreemptDecision, LAN_STALE_SIGNAL_GRACE, MAX_TOOL_FRAMES_PER_TICK,
     PREEMPT_CHECK_INTERVAL, RELAY_INCOMING_TTL, TOOL_PERMISSION_DENIED_THROTTLE,
 };
-use super::SessionLoopCtx;
+use super::{HostMouseMode, SessionLoopCtx};
 
 impl SessionLoopCtx<'_> {
     pub(super) fn sync_runtime_tool_permissions(&mut self) {
@@ -372,6 +372,68 @@ impl SessionLoopCtx<'_> {
         }
     }
 
+    /// 智能鼠标模式下按 ~40ms 间隔轮询宿主光标可见性与形状；仅在可见性或 `shape_id` 变更时下发，
+    /// 且仅在 `shape_id` 首次出现时附带 `bgra_b64` 位图载荷。
+    pub(super) fn poll_cursor_shape(&mut self) {
+        const CURSOR_POLL_INTERVAL: Duration = Duration::from_millis(40);
+        const MAX_SENT_CURSOR_SHAPE_IDS: usize = 64;
+
+        if self.host.is_media_paused()
+            || self.mouse_mode != HostMouseMode::Smart
+            || self.shows_cursor
+        {
+            return;
+        }
+        if self.last_cursor_poll_at.elapsed() < CURSOR_POLL_INTERVAL {
+            return;
+        }
+        self.last_cursor_poll_at = Instant::now();
+        let Some(snap) = self.poll_session_cursor_shape() else {
+            return;
+        };
+        if self.last_cursor_visible == Some(snap.visible)
+            && self.last_cursor_shape_id == Some(snap.shape_id)
+        {
+            return;
+        }
+        let expected_len = (snap.width as usize)
+            .saturating_mul(snap.height as usize)
+            .saturating_mul(4);
+        let has_valid_bitmap = snap.visible
+            && snap.width > 0
+            && snap.height > 0
+            && snap.width <= 512
+            && snap.height <= 512
+            && snap.bgra.len() == expected_len;
+        let bgra_b64 = if has_valid_bitmap && !self.sent_cursor_shape_ids.contains(&snap.shape_id) {
+            if self.sent_cursor_shape_order.len() >= MAX_SENT_CURSOR_SHAPE_IDS {
+                if let Some(evicted) = self.sent_cursor_shape_order.pop_front() {
+                    self.sent_cursor_shape_ids.remove(&evicted);
+                }
+            }
+            self.sent_cursor_shape_ids.insert(snap.shape_id);
+            self.sent_cursor_shape_order.push_back(snap.shape_id);
+            Some(display_ctrl::base64_encode(&snap.bgra))
+        } else {
+            None
+        };
+        if let Some(payload) =
+            display_ctrl::encode_display_ctrl(&DisplayControlMsg::CursorShapeUpdate {
+                visible: snap.visible,
+                shape_id: snap.shape_id,
+                width: snap.width,
+                height: snap.height,
+                hotspot_x: snap.hotspot_x,
+                hotspot_y: snap.hotspot_y,
+                bgra_b64,
+            })
+        {
+            self.pending_display_tx.push_transient(payload);
+            self.last_cursor_visible = Some(snap.visible);
+            self.last_cursor_shape_id = Some(snap.shape_id);
+        }
+    }
+
     pub(super) fn flush_outgoing_tools_and_media(&mut self, tools_busy: &mut bool) -> bool {
         // 3) 工具复用通道出站节流泵（每引擎单拍最多 8 帧 + 背压重试队列，零丢块且不饿死视频/输入）。
         if self.current_tool_perms.allow_file_transfer {
@@ -441,28 +503,8 @@ impl SessionLoopCtx<'_> {
             || !self.pending_portmap_tx.is_empty()
             || !self.pending_update_tx.is_empty()
             || self.host.transport_reliable_tx_queued_len() >= 16;
-        // 3.5) 静止无损 Tile 补帧低优先级限速发送（仅当控制面空闲、无 Stream A 拥塞且媒体发送队列无积压时最多发送 1 片，
-        //      保证控制消息、输入与动态视频流零阻塞，且输入/新帧抢占可瞬间清空未发队列）。
-        if !self.host.is_media_paused()
-            && self.pending_display_tx.is_empty()
-            && !stream_a_congested
-            && self.host.transport_tx_queued_bytes() < 64 * 1024
-            && self.still_refine.is_active()
-        {
-            let now_ms =
-                u64::try_from(self.session_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-            if let Some(tile_msg) = self.still_refine.poll_next_display_ctrl_msg(now_ms) {
-                if let Some(tile_payload) = display_ctrl::encode_display_ctrl(&tile_msg) {
-                    if self
-                        .host
-                        .send_tool_message(TOOL_CHANNEL_DISPLAY_CTRL, tile_payload)
-                        .is_ok()
-                    {
-                        *tools_busy = true;
-                    }
-                }
-            }
-        }
+        // 3.5) 静止无损 Tile 补帧发送循环暂由 Track B 接管；保留 `still_refine` 模块与协议兼容，此处不再在主循环空闲拍轮询发射。
+        let _ = stream_a_congested;
         if self.host.is_media_paused() {
             false
         } else {

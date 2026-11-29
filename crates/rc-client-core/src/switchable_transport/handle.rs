@@ -358,4 +358,21 @@ impl SwitchHandle {
     pub fn candidate_rejected_busy(&self) -> u64 {
         self.shared.candidate_rejected_busy.load(Ordering::Acquire)
     }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(initial_kind: TransportPathKind, require_mtls: bool) -> Self {
+        Self {
+            shared: Arc::new(SwitchSharedState::new(initial_kind)),
+            require_mtls,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_test_path_event(&self, evt: SwitchPathEvent) {
+        self.shared
+            .path_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(evt);
+    }
 }

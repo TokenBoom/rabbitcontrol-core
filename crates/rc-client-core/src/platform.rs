@@ -176,6 +176,25 @@ pub struct HardwareRendererOutput {
     pub label: &'static str,
 }
 
+/// 宿主系统当前光标的可见性与形状快照（供智能鼠标模式低频轮询并下发控制端）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostCursorSnapshot {
+    /// 光标当前是否可见（隐藏时控制端可同步隐藏光标）。
+    pub visible: bool,
+    /// 形状内容标识（相同形状必须复用相同 ID，变化时递增或取稳定哈希）。
+    pub shape_id: u64,
+    /// 形状宽度（像素，不可见时可为 `0`）。
+    pub width: u32,
+    /// 形状高度（像素，不可见时可为 `0`）。
+    pub height: u32,
+    /// 热点 X 偏移（像素）。
+    pub hotspot_x: i32,
+    /// 热点 Y 偏移（像素）。
+    pub hotspot_y: i32,
+    /// 紧密排列的 BGRA8 直通 alpha 像素数据（长度应为 `width * height * 4`；不可见或未变更时可为空）。
+    pub bgra: Vec<u8>,
+}
+
 /// 客户端跨平台内核向原生 OS 层委托的硬件能力接口。
 pub trait ClientPlatformHooks: Send + Sync {
     /// 提升当前工作线程至平台高实时性交互 QoS。
@@ -383,6 +402,11 @@ pub trait ClientPlatformHooks: Send + Sync {
     /// 读取当前宿主设备的静态硬件与系统版本元数据（未实现时返回空结构体，零破坏其他端）。
     fn device_hardware_info(&self) -> DeviceHardwareInfo {
         DeviceHardwareInfo::default()
+    }
+
+    /// 读取当前宿主桌面系统光标可见性与形状快照（供智能鼠标模式使用；未实现时返回 `None`）。
+    fn poll_host_cursor_shape(&self) -> Option<HostCursorSnapshot> {
+        None
     }
 }
 
@@ -769,6 +793,13 @@ pub fn device_hardware_info() -> DeviceHardwareInfo {
         .get()
         .map(|h| h.device_hardware_info().sanitized())
         .unwrap_or_default()
+}
+
+/// 读取当前宿主桌面系统光标可见性与形状快照（未注册钩子或平台未实现时返回 `None`）。
+pub fn poll_host_cursor_shape() -> Option<HostCursorSnapshot> {
+    PLATFORM_HOOKS
+        .get()
+        .and_then(|h| h.poll_host_cursor_shape())
 }
 
 #[cfg(test)]

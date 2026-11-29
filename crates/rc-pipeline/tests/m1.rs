@@ -136,6 +136,9 @@ impl Encoder for FailingEncoder {
     fn set_bitrate(&mut self, bps: u32) -> Result<()> {
         self.inner.set_bitrate(bps)
     }
+    fn set_bitrate_manual(&mut self, bps: u32) -> Result<()> {
+        self.inner.set_bitrate_manual(bps)
+    }
     fn request_idr(&mut self) {
         self.inner.request_idr()
     }
@@ -174,6 +177,9 @@ impl Encoder for OverloadDroppingEncoder {
     }
     fn set_bitrate(&mut self, bps: u32) -> Result<()> {
         self.inner.set_bitrate(bps)
+    }
+    fn set_bitrate_manual(&mut self, bps: u32) -> Result<()> {
+        self.inner.set_bitrate_manual(bps)
     }
     fn request_idr(&mut self) {
         self.inner.request_idr()

@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -76,7 +76,7 @@ pub(super) enum LoopStep {
     ReturnErr(SessionEnd),
 }
 
-pub(super) struct SessionLoopState<'a> {
+pub(in crate::session_bridge) struct SessionLoopState<'a> {
     pub(super) cfg: UiSessionConfig,
     pub(super) t0: Instant,
     pub(super) clock_anchor: Arc<Mutex<Instant>>,
@@ -102,6 +102,7 @@ pub(super) struct SessionLoopState<'a> {
     pub(super) scroll_state: Arc<ScrollDispatchState>,
 
     pub(super) pending_control: Arc<Mutex<VecDeque<Vec<u8>>>>,
+    pub(super) streaming_started: Arc<AtomicBool>,
     pub(super) backend_label: Arc<Mutex<String>>,
     pub(super) renderer_handle: Arc<Mutex<Option<RendererHandle>>>,
     pub(super) renderer_pending_resize: Arc<Mutex<Arc<AtomicU64>>>,
@@ -144,7 +145,7 @@ pub(super) struct SessionLoopState<'a> {
     pub(super) pending_file_tx: VecDeque<Vec<u8>>,
     pub(super) pending_term_tx: VecDeque<Vec<u8>>,
     pub(super) pending_portmap_tx: VecDeque<Vec<u8>>,
-    pub(super) pending_display_tx: ZeroizingByteQueue,
+    pub(in crate::session_bridge) pending_display_tx: ZeroizingByteQueue,
     pub(super) pending_update_tx: VecDeque<(bool, Vec<u8>)>,
 
     pub(super) client_decode_caps: Vec<rc_pipeline::CodecCapability>,
@@ -178,6 +179,17 @@ pub(super) struct SessionLoopState<'a> {
     pub(super) reprobe_answer_tx: Option<mpsc::Sender<SwitchControlMsg>>,
 
     pub(super) last_manual_bitrate_bps: Option<u32>,
+    pub(super) pending_manual_bitrate_sync: bool,
+    pub(super) desired_stream_size: Option<(u32, u32)>,
+    pub(super) desired_stream_fps: Option<u32>,
+    pub(super) pending_stream_params_sync: bool,
+    pub(super) mouse_mode: String,
+    pub(super) cursor_shape_cache: HashMap<u64, rc_render::CursorShape>,
+    pub(super) cursor_shape_order: VecDeque<u64>,
+    pub(super) ui_sent_cursor_shape_ids: VecDeque<u64>,
+    pub(super) last_cursor_shape_id: Option<u64>,
+    pub(super) last_cursor_visible: bool,
+    pub(super) pending_cursor_apply: Option<(Option<rc_render::CursorShape>, bool, bool)>,
     pub(super) relay_rtt_ctrl: Option<RelayRttController>,
     pub(super) direct_bwe_ctrl: Option<DirectBweController>,
     pub(super) last_busy: bool,
@@ -338,7 +350,7 @@ pub(in crate::session_bridge) fn run_session_thread(
 
 impl<'a> SessionLoopState<'a> {
     #[allow(clippy::too_many_arguments)]
-    fn from_established(
+    pub(in crate::session_bridge) fn from_established(
         args: SessionThreadArgs<'a>,
         mut est: EstablishedSession,
         t0: Instant,
@@ -401,17 +413,15 @@ impl<'a> SessionLoopState<'a> {
                 est.transport_label,
             )));
 
-        let client_decode_caps = codec_selector::cached_or_platform_decode_caps(
-            args.cfg.prefer_hardware && is_hardware_decoder,
-        );
-        let client_supports_hevc = args.cfg.prefer_hardware
-            && is_hardware_decoder
+        let use_hw_decode =
+            args.cfg.prefer_hardware && args.cfg.prefer_hardware_decode && is_hardware_decoder;
+        let client_decode_caps = codec_selector::cached_or_platform_decode_caps(use_hw_decode);
+        let client_supports_hevc = use_hw_decode
             && (rc_pipeline::platform_supports_hevc()
                 || client_decode_caps
                     .iter()
                     .any(|c| c.codec == rc_encode::Codec::Hevc && c.hardware));
-        let client_supports_av1 = args.cfg.prefer_hardware
-            && is_hardware_decoder
+        let client_supports_av1 = use_hw_decode
             && client_decode_caps
                 .iter()
                 .any(|c| c.codec == rc_encode::Codec::Av1 && c.hardware);
@@ -429,7 +439,7 @@ impl<'a> SessionLoopState<'a> {
         } else if let Some(payload) =
             display_ctrl::encode_display_ctrl(&build_client_media_caps_msg(
                 &client_decode_caps,
-                args.cfg.prefer_hardware && is_hardware_decoder,
+                use_hw_decode,
                 CodecSelectionPref::Auto,
             ))
         {
@@ -489,6 +499,7 @@ impl<'a> SessionLoopState<'a> {
             still_refine_metrics: args.still_refine_metrics,
             scroll_state: args.scroll_state,
             pending_control,
+            streaming_started,
             backend_label,
             renderer_handle,
             renderer_pending_resize,
@@ -558,6 +569,17 @@ impl<'a> SessionLoopState<'a> {
             reprobe_rx: None,
             reprobe_answer_tx: None,
             last_manual_bitrate_bps: None,
+            pending_manual_bitrate_sync: false,
+            desired_stream_size: None,
+            desired_stream_fps: None,
+            pending_stream_params_sync: false,
+            mouse_mode: "smart".to_string(),
+            cursor_shape_cache: HashMap::new(),
+            cursor_shape_order: VecDeque::new(),
+            ui_sent_cursor_shape_ids: VecDeque::new(),
+            last_cursor_shape_id: None,
+            last_cursor_visible: true,
+            pending_cursor_apply: None,
             relay_rtt_ctrl,
             direct_bwe_ctrl,
             last_busy: true,
