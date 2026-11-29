@@ -5,7 +5,7 @@ Reads authoritative version and protocol metadata directly from `rabbitcontrol-c
 - Root `Cargo.toml` (`[workspace.package].version`)
 - `CORE_ABI_VERSION` (`crates/rc-client-core/src/version.rs`)
 - `PROTOCOL_VERSION` (`crates/rc-session/src/proto.rs`)
-- `PUNCH_VERSION` (`crates/rc-client-core/src/p2p.rs`)
+- `PUNCH_VERSION` (`crates/rc-client-core/src/p2p/types.rs` or legacy `p2p.rs`)
 - `BEACON_VERSION` (`crates/rc-client-core/src/lan_discovery.rs`)
 
 Supports:
@@ -121,8 +121,14 @@ def read_core_metadata(repo_root: pathlib.Path) -> dict[str, Any]:
         repo_root / "crates" / "rc-session" / "src" / "proto.rs",
         "PROTOCOL_VERSION",
     )
-    punch_proto = read_rust_const_int(
+    p2p_candidates = (
+        repo_root / "crates" / "rc-client-core" / "src" / "p2p" / "types.rs",
+        repo_root / "crates" / "rc-client-core" / "src" / "p2p" / "mod.rs",
         repo_root / "crates" / "rc-client-core" / "src" / "p2p.rs",
+    )
+    p2p_path = next((p for p in p2p_candidates if p.is_file()), p2p_candidates[0])
+    punch_proto = read_rust_const_int(
+        p2p_path,
         "PUNCH_VERSION",
     )
     beacon_proto = read_rust_const_int(
