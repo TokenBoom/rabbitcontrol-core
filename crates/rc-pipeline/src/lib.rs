@@ -48,7 +48,8 @@ pub use rc_proto::MAX_PAYLOAD;
 /// 充足（要 panic 需 > 16×65535 ≈ 1MiB 的单帧，现实码率下不会出现）；
 /// 正常预算 1120（QUIC `max_media_payload`）/ 1200（[`MAX_PAYLOAD`]）
 /// 远超下限。
-const MIN_PACKET_PAYLOAD: usize = 16;
+/// 允许设置的最小单包载荷预算（字节），防止分片数溢出 `u16::MAX`。
+pub const MIN_PACKET_PAYLOAD: usize = 16;
 
 /// 重复帧判定策略。
 ///

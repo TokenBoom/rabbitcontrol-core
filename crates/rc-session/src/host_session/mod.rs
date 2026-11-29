@@ -600,8 +600,12 @@ impl HostSession {
         // ② 管线一拍：产出的数据报当拍发完（S7）；纯工具模式暂停期间跳过采集/编码。
         if !poll_outcome.dirty && poll_outcome.bye.is_none() && !poll_outcome.disconnected {
             if !self.media_paused {
+                let effective_payload = self.effective_max_packet_payload();
                 let produced = match self.pipeline.as_mut() {
-                    Some(p) => p.tick((self.clock)())?,
+                    Some(p) => {
+                        p.set_max_packet_payload(effective_payload);
+                        p.tick((self.clock)())?
+                    }
                     None => None,
                 };
                 if let Some(mut datagrams) = produced {
@@ -724,6 +728,22 @@ impl HostSession {
             .unwrap_or(0);
         self.in_flight_peak = self.in_flight_peak.max(cur);
         Ok(report)
+    }
+
+    /// 结合配置 MTU 上限与传输层实时 `max_media_payload_hint()` 计算当前单包最大媒体载荷。
+    pub(super) fn effective_max_packet_payload(&self) -> usize {
+        let base = rc_net::quic::max_media_payload(self.cfg.mtu)
+            .clamp(rc_pipeline::MIN_PACKET_PAYLOAD, rc_pipeline::MAX_PAYLOAD);
+        match self
+            .transport
+            .as_ref()
+            .and_then(|t| t.max_media_payload_hint())
+        {
+            Some(hint) => hint
+                .min(base)
+                .clamp(rc_pipeline::MIN_PACKET_PAYLOAD, rc_pipeline::MAX_PAYLOAD),
+            None => base,
+        }
     }
 
     /// T18：含关键事件的已注入批数（与发出的 InputAck `key_batch_seq`

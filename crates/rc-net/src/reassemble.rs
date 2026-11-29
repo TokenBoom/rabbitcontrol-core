@@ -69,6 +69,8 @@ struct PartialFrame {
 pub struct FrameAssembler {
     /// 同时挂起的帧数上限（N10）
     max_concurrent_frames: usize,
+    /// 是否在本重组器内同步维护 FEC 接收恢复表（未启用 FEC 的会话可关闭以消除每包克隆）。
+    fec_enabled: bool,
     /// 在途帧，key = `frame_seq.0`
     frames: HashMap<u64, PartialFrame>,
     /// FEC 恢复（数据与冗余分片都在 push 里喂给它）
@@ -85,8 +87,14 @@ impl FrameAssembler {
     ///
     /// 传入 >2 的值是可以的（例如离线抓包分析），但**在线传输路径必须用 2**。
     pub fn new(max_concurrent_frames: usize) -> Self {
+        Self::with_fec(max_concurrent_frames, true)
+    }
+
+    /// 按需开关 FEC 恢复表的构造器（未开启 FEC 的会话传 `false` 可避免每包克隆）。
+    pub fn with_fec(max_concurrent_frames: usize, fec_enabled: bool) -> Self {
         Self {
             max_concurrent_frames: max_concurrent_frames.max(1),
+            fec_enabled,
             frames: HashMap::new(),
             fec: FecReceiver::new(),
             last_now_us: 0,
@@ -101,7 +109,9 @@ impl FrameAssembler {
     /// - 在途帧的迟到分片照常接受；已交付帧的重复分片被忽略；
     /// - 并发上限满时**新帧被拒**（其分片全部丢弃，N10）。
     pub fn push(&mut self, header: &MediaHeader, payload: &[u8]) -> Option<AssembledFrame> {
-        self.fec.observe(header, payload);
+        if self.fec_enabled {
+            self.fec.observe(header, payload);
+        }
         if header.flags.is_parity() {
             return None;
         }
@@ -114,6 +124,9 @@ impl FrameAssembler {
     /// 一样填进帧槽位；凑齐则返回 `Some(完整帧)`。缺 ≥2 时（N7）
     /// 永远返回 `None`——不要重试，正确动作是请求 IDR。
     pub fn try_fec_recover(&mut self, group: u16) -> Option<AssembledFrame> {
+        if !self.fec_enabled {
+            return None;
+        }
         let (_idx, wire) = self.fec.try_recover(group)?;
         // 恢复出的是完整数据报（头 + 负载），重新走插入路径。
         // 不再喂 fec.observe：它已经在恢复器里了。
@@ -151,7 +164,9 @@ impl FrameAssembler {
                 self.highest_retired = Some(max);
             }
         }
-        self.fec.gc(now_us);
+        if self.fec_enabled {
+            self.fec.gc(now_us);
+        }
         dropped
     }
 

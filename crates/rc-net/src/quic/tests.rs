@@ -780,3 +780,131 @@ fn quic_pacer_coalesce_horizon_scales_by_rate_and_wake_handle_interrupts_poll() 
     }
     assert_eq!(received, vec![pkt0, pkt1]);
 }
+
+#[test]
+fn realtime_cc_keeps_min_window_and_respects_queue_delay_guard() {
+    use super::cc::RealtimeCcConfig;
+    use quinn::congestion::{Controller as _, ControllerFactory};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let cfg = Arc::new(RealtimeCcConfig::default());
+    let now = Instant::now();
+    let mut cc = cfg.build(now, 1200);
+    let init = cc.initial_window();
+    assert_eq!(cc.window(), init);
+    assert_eq!(cc.metrics().pacing_rate, None);
+
+    // 多次连续丢包也不得跌破 16 * MTU，避免 120fps 视频数据报被彻底卡死。
+    for i in 0..20u64 {
+        let t = now + Duration::from_millis(50 + i * 20);
+        cc.on_congestion_event(t, t, true, 1200);
+    }
+    assert!(cc.window() >= 16 * 1200);
+
+    // 排队延迟超过 QUEUE_DELAY_GUARD (35ms) 且 smoothed > 2 * min 时停止扩窗并温和收缩。
+    let mut cc2 = super::cc::RealtimeCc::new(Arc::new(RealtimeCcConfig::default()), 1200);
+    let before = cc2.window();
+    assert!(!cc2.apply_queue_delay_guard(
+        now,
+        Duration::from_millis(18),
+        Duration::from_millis(10),
+    ));
+    assert_eq!(cc2.window(), before);
+    assert!(cc2.apply_queue_delay_guard(
+        now + Duration::from_millis(25),
+        Duration::from_millis(100),
+        Duration::from_millis(10),
+    ));
+    assert!(cc2.window() < before);
+
+    // initial_window() 返回值应与构造期钳位结果一致。
+    let tiny = Arc::new(RealtimeCcConfig {
+        initial_window: 1024,
+        max_window: 32_768,
+    });
+    let cc_tiny = tiny.build(now, 1200);
+    assert_eq!(cc_tiny.initial_window(), cc_tiny.window());
+    assert!(cc_tiny.initial_window() >= 16 * 1200);
+
+    let inverted = Arc::new(RealtimeCcConfig {
+        initial_window: 256 * 1024,
+        max_window: 64 * 1024,
+    });
+    let cc_inv = inverted.build(now, 1200);
+    assert_eq!(cc_inv.initial_window(), 64 * 1024);
+    assert_eq!(cc_inv.window(), 64 * 1024);
+
+    // max_window < 16 * current_mtu 时，new() 与 initial_window() 必须一致。
+    let small_max = Arc::new(RealtimeCcConfig {
+        initial_window: 128 * 1024,
+        max_window: 8192,
+    });
+    let cc_small = small_max.build(now, 1200);
+    assert_eq!(cc_small.window(), 8192);
+    assert_eq!(cc_small.initial_window(), 8192);
+
+    // 拥塞避免态：完整 ACK 一个窗口 (~window 字节) 仅增长 ~1 * current_mtu，不得出现 current_mtu² 倍爆涨。
+    let mut cc_aimd = super::cc::RealtimeCc::new(Arc::new(RealtimeCcConfig::default()), 1200);
+    let loss_t = now + Duration::from_millis(50);
+    cc_aimd.on_congestion_event(loss_t, loss_t, false, 1200);
+    let post_loss = cc_aimd.window();
+    let packets_in_win = post_loss.div_ceil(1200);
+    for _ in 0..packets_in_win {
+        cc_aimd.apply_ack_growth(1200, false);
+    }
+    let gained = cc_aimd.window() - post_loss;
+    assert!(
+        (900..=2400).contains(&gained),
+        "拥塞避免单 RTT 扩窗应约 1 * MTU (~1200B)，实际 gained={gained}"
+    );
+
+    // app_limited 恢复不得越过 initial_window。
+    let mut cc_app = super::cc::RealtimeCc::new(Arc::new(RealtimeCcConfig::default()), 1200);
+    cc_app.on_congestion_event(loss_t, loss_t, false, 1200);
+    let cap = cc_app.initial_window();
+    for _ in 0..2000 {
+        cc_app.apply_ack_growth(1200, true);
+    }
+    assert_eq!(cc_app.window(), cap);
+}
+
+#[test]
+fn quic_transport_exposes_media_payload_hint_within_proto_cap() {
+    const CERT_PEM: &str = include_str!("../../tests/certs/server-cert.pem");
+    const KEY_PEM: &str = include_str!("../../tests/certs/server-key.pem");
+
+    let ident = Identity::from_pem(CERT_PEM, KEY_PEM).expect("identity");
+    let certs = Identity::certs_from_pem(CERT_PEM).expect("certs");
+
+    let host_ep = QuicEndpoint::new(
+        &NetConfig::new(Role::Host, "127.0.0.1:0".parse().unwrap()),
+        &ident,
+    )
+    .expect("host ep");
+    let host_addr = host_ep.local_addr().expect("host addr");
+    let client_ep = QuicEndpoint::new(
+        &NetConfig::new(Role::Controller, "127.0.0.1:0".parse().unwrap()),
+        &ident,
+    )
+    .expect("client ep");
+
+    let accepter = std::thread::spawn(move || {
+        host_ep.accept_with_handshake_timeout(
+            Duration::from_millis(200),
+            Duration::from_secs(2),
+            None,
+        )
+    });
+    let client = client_ep
+        .connect(host_addr, &certs, "rabbitcontrol", Duration::from_secs(2))
+        .expect("client connect");
+    let host = accepter.join().unwrap().expect("host accept");
+
+    for ep in [&client, &host] {
+        let hint = ep.max_media_payload_hint().expect("quic provides hint");
+        assert!((1024..=rc_proto::MAX_PAYLOAD).contains(&hint));
+    }
+    drop(client);
+    drop(host);
+}

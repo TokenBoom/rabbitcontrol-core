@@ -178,6 +178,10 @@ impl Transport for SwitchableTransport {
             }
         }))
     }
+
+    fn max_media_payload_hint(&self) -> Option<usize> {
+        self.active.max_media_payload_hint()
+    }
 }
 
 #[cfg(test)]

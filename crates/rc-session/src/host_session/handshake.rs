@@ -608,7 +608,7 @@ impl HostSession {
         // 32B 包头要另留预算，见 rc-net 该函数文档）。
         // 此处覆盖对默认工厂与两个注入工厂（闭包收到的就是这份 pcfg）
         // 一体生效。
-        pcfg.max_packet_payload = rc_net::quic::max_media_payload(self.cfg.mtu);
+        pcfg.max_packet_payload = self.effective_max_packet_payload();
         pcfg.validate()?;
 
         // T17：重建工厂优先（饱和刷新 / 全新 Hello 的脚本化路径）；否则与

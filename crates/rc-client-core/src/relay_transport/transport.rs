@@ -102,6 +102,14 @@ impl Transport for E2eeRelayTransport {
         self.inner.send_datagram(data)
     }
 
+    fn send_datagrams_batch(&mut self, datagrams: &[Vec<u8>]) -> Result<usize> {
+        self.inner.send_datagrams_batch(datagrams)
+    }
+
+    fn send_datagrams_owned(&mut self, datagrams: Vec<Vec<u8>>) -> Result<usize> {
+        self.inner.send_datagrams_owned(datagrams)
+    }
+
     fn send_reliable(&mut self, data: &[u8]) -> Result<()> {
         self.inner.send_reliable(data)
     }

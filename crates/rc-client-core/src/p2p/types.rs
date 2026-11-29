@@ -333,4 +333,8 @@ impl Transport for P2pQuicConnection {
     fn wake_handle(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
         self.transport.wake_handle()
     }
+
+    fn max_media_payload_hint(&self) -> Option<usize> {
+        self.transport.max_media_payload_hint()
+    }
 }

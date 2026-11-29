@@ -16,6 +16,7 @@ rc-trace = { path = "../rc-trace" }
 # 这正是同步 Transport trait 嵌入 quinn 的最省事方式（坑 5）。
 # rustls-ring：只用 ring 一个 CryptoProvider，避免多 provider 并存时需要全局安装默认。
 quinn = { version = "0.11", default-features = false, features = ["runtime-smol", "rustls-ring", "log"] }
+quinn-proto = { version = "0.11", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pemfile = "2"
 ring = "0.17"

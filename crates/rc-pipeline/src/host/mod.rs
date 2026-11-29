@@ -652,6 +652,16 @@ impl HostPipeline {
         self.pending_idr = true;
     }
 
+    /// 运行期同步传输层当前允许的单个媒体包最大载荷字节数。
+    ///
+    /// 自动钳位至 `[crate::MIN_PACKET_PAYLOAD, crate::MAX_PAYLOAD]`，仅在变化时更新。
+    pub fn set_max_packet_payload(&mut self, max_payload: usize) {
+        let clamped = max_payload.clamp(crate::MIN_PACKET_PAYLOAD, crate::MAX_PAYLOAD);
+        if self.cfg.max_packet_payload != clamped {
+            self.cfg.max_packet_payload = clamped;
+        }
+    }
+
     /// 动态调整编码目标码率（会话层 SetBitrate 消息的落点，M2-10）。
     ///
     /// 编码器在构造时被 move 进编码线程，本方法经**命令通道**转发：

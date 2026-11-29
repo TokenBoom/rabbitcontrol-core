@@ -45,6 +45,7 @@
 //! 两端的 [`endpoint::transport_config`] 都设置了它。应用层的尺寸纪律由
 //! [`QUIC_OVERHEAD`] 预算强制：单个数据报（含 `rc-proto` 包头）≤ `mtu - 48`。
 
+mod cc;
 mod endpoint;
 mod tracker;
 mod workers;
@@ -762,6 +763,14 @@ impl Transport for QuicTransport {
             shared.external_wake_seq.fetch_add(1, Ordering::SeqCst);
             shared.notify_event_if_waiting();
         }))
+    }
+
+    fn max_media_payload_hint(&self) -> Option<usize> {
+        Some(
+            self.max_datagram()
+                .saturating_sub(HEADER_LEN)
+                .min(rc_proto::MAX_PAYLOAD),
+        )
     }
 }
 

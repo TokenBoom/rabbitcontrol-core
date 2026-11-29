@@ -771,3 +771,22 @@ fn stream_roles_never_swap_under_lossy_handshake() {
     drop(host);
     drop(proxy);
 }
+
+#[test]
+fn frame_assembler_with_fec_disabled_completes_single_packet_frame() {
+    let mut asm = FrameAssembler::with_fec(16, false);
+    let pkts = split_frame(
+        FrameSeq(7),
+        FrameKind::Idr,
+        Timestamp(1_000),
+        Timestamp(2_000),
+        0,
+        &[0x5Au8; 64],
+        256,
+    );
+    assert_eq!(pkts.len(), 1);
+    let (hdr, body) = MediaHeader::parse_datagram(&pkts[0]).expect("valid datagram");
+    let frame = asm.push(&hdr, body).expect("single packet completes frame");
+    assert_eq!(frame.seq, FrameSeq(7));
+    assert_eq!(frame.data, vec![0x5Au8; 64]);
+}

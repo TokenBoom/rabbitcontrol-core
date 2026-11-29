@@ -85,7 +85,7 @@ impl HostSession {
         pcfg.codec = self.active_codec;
         pcfg.display_id = self.target_display_id;
         pcfg.shows_cursor = self.target_shows_cursor;
-        pcfg.max_packet_payload = rc_net::quic::max_media_payload(self.cfg.mtu);
+        pcfg.max_packet_payload = self.effective_max_packet_payload();
         pcfg.validate()?;
 
         let build_pipeline =
@@ -289,7 +289,7 @@ impl HostSession {
         pcfg.codec = target_codec;
         pcfg.display_id = self.target_display_id;
         pcfg.shows_cursor = self.target_shows_cursor;
-        pcfg.max_packet_payload = rc_net::quic::max_media_payload(self.cfg.mtu);
+        pcfg.max_packet_payload = self.effective_max_packet_payload();
         // 先校验目标配置再拆旧管线，避免非法参数把正在运行的流拆空。
         pcfg.validate()?;
 
@@ -319,7 +319,7 @@ impl HostSession {
         prev_pcfg.codec = prev_codec;
         prev_pcfg.display_id = self.live_display_id;
         prev_pcfg.shows_cursor = self.live_shows_cursor;
-        prev_pcfg.max_packet_payload = rc_net::quic::max_media_payload(self.cfg.mtu);
+        prev_pcfg.max_packet_payload = self.effective_max_packet_payload();
 
         // 先按 S6 红线拆除旧管线并释放句柄（确保旧 SCStream / VTEncoder 完全释放），
         // 但保留 tool_rx / audio_ctrl_rx / audio_rx 以免中断并行的工具与音频流。

@@ -685,6 +685,13 @@ pub(super) fn transport_config() -> Arc<quinn::TransportConfig> {
         quinn::IdleTimeout::try_from(IDLE_TIMEOUT).expect("10s fits in VarInt idle timeout"),
     ));
     tc.initial_rtt(Duration::from_millis(30));
-    tc.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    tc.mtu_discovery_config(Some(quinn::MtuDiscoveryConfig::default()));
+    let mut ack_freq = quinn::AckFrequencyConfig::default();
+    ack_freq
+        .ack_eliciting_threshold(quinn::VarInt::from_u32(8))
+        .max_ack_delay(Some(Duration::from_millis(5)))
+        .reordering_threshold(quinn::VarInt::from_u32(2));
+    tc.ack_frequency_config(Some(ack_freq));
+    tc.congestion_controller_factory(Arc::new(super::cc::RealtimeCcConfig::default()));
     Arc::new(tc)
 }

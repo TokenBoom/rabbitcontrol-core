@@ -401,6 +401,10 @@ impl Transport for BridgeTransport {
     fn wake_handle(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
         self.inner.wake_handle()
     }
+
+    fn max_media_payload_hint(&self) -> Option<usize> {
+        self.inner.max_media_payload_hint()
+    }
 }
 
 pub(in crate::session_bridge) struct LanQuicTransport {
@@ -455,6 +459,10 @@ impl Transport for LanQuicTransport {
 
     fn wake_handle(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
         self.transport.wake_handle()
+    }
+
+    fn max_media_payload_hint(&self) -> Option<usize> {
+        self.transport.max_media_payload_hint()
     }
 }
 

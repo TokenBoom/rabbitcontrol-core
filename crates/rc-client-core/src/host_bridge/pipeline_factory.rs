@@ -93,8 +93,9 @@ pub(super) fn bind_mtls_lan_endpoint(
     server_bundle.expected_peer_device_id = None;
     server_bundle.expected_peer_user_id = None;
     let mtls_cfg = server_bundle.to_quic_mtls_config()?;
-    QuicEndpoint::new_mtls(&NetConfig::new(Role::Host, listen_addr), &mtls_cfg)
-        .map_err(|e| format!("mTLS LAN 监听器绑定失败: {e}"))
+    let mut net_cfg = NetConfig::new(Role::Host, listen_addr);
+    net_cfg.mtu = 1280;
+    QuicEndpoint::new_mtls(&net_cfg, &mtls_cfg).map_err(|e| format!("mTLS LAN 监听器绑定失败: {e}"))
 }
 
 /// 查询硬件主显示器逻辑分辨率（`prefer_hardware == true` 且平台钩子已注册时生效）。
@@ -232,7 +233,7 @@ pub(super) fn default_host_session_config(
     };
     let cfg = HostSessionConfig {
         listen_addr,
-        mtu: rc_session::DEFAULT_SESSION_MTU,
+        mtu: 1280, // 启用 DPLPMTUD 上探；HostSession::tick 会先按 transport.max_media_payload_hint() 自动钳位/放宽单包上限
         caps,
         pipeline,
         handshake_timeout: Duration::from_secs(10),
@@ -456,6 +457,10 @@ impl Transport for CancellableHostTransport {
 
     fn wake_handle(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
         self.inner.wake_handle()
+    }
+
+    fn max_media_payload_hint(&self) -> Option<usize> {
+        self.inner.max_media_payload_hint()
     }
 }
 

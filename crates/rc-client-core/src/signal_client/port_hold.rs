@@ -250,4 +250,8 @@ impl Transport for P2pHeldTransport {
     fn wake_handle(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
         self.conn.wake_handle()
     }
+
+    fn max_media_payload_hint(&self) -> Option<usize> {
+        self.conn.max_media_payload_hint()
+    }
 }

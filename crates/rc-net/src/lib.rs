@@ -178,6 +178,14 @@ pub trait Transport: Send {
     fn wake_handle(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
         None
     }
+
+    /// 可选单包媒体负载上限提示（字节，已扣除 QUIC 开销与 32B 媒体头并受 `MAX_PAYLOAD` 封顶）。
+    ///
+    /// 默认 `None` 表示沿用调用方配置的固定 MTU 预算；[`quic::QuicTransport`] 按路径 MTU
+    /// 发现结果与对端协商上限动态返回当前安全值。
+    fn max_media_payload_hint(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// 从传输层收到的事件。

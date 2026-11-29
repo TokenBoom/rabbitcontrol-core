@@ -43,22 +43,16 @@ pub fn attempt_p2p_quic_host_mtls(
     let local_addr = socket
         .local_addr()
         .map_err(|e| format!("获取 P2P Host 本地地址失败：{e}"))?;
+    let mut host_net_cfg = NetConfig::new(Role::Host, local_addr);
+    host_net_cfg.mtu = 1280;
     let endpoint = if let Some(mtls_cfg) = mtls {
-        QuicEndpoint::from_socket_mtls(
-            socket,
-            NetConfig::new(Role::Host, local_addr),
-            Some(mtls_cfg),
-        )
-        .map_err(|e| format!("创建 P2P QUIC Host mTLS 端点失败：{e}"))?
+        QuicEndpoint::from_socket_mtls(socket, host_net_cfg, Some(mtls_cfg))
+            .map_err(|e| format!("创建 P2P QUIC Host mTLS 端点失败：{e}"))?
     } else {
         let identity = rc_session::dev_cert::dev_identity()
             .map_err(|e| format!("加载 P2P Host 开发证书失败：{e}"))?;
-        QuicEndpoint::from_socket(
-            socket,
-            NetConfig::new(Role::Host, local_addr),
-            Some(identity),
-        )
-        .map_err(|e| format!("创建 P2P QUIC Host 端点失败：{e}"))?
+        QuicEndpoint::from_socket(socket, host_net_cfg, Some(identity))
+            .map_err(|e| format!("创建 P2P QUIC Host 端点失败：{e}"))?
     };
 
     let transport = endpoint
@@ -106,13 +100,11 @@ pub fn attempt_p2p_quic_client_mtls(
     let local_addr = socket
         .local_addr()
         .map_err(|e| format!("获取 P2P Client 本地地址失败：{e}"))?;
+    let mut ctrl_net_cfg = NetConfig::new(Role::Controller, local_addr);
+    ctrl_net_cfg.mtu = 1280;
     if let Some(mtls_cfg) = mtls {
-        let endpoint = QuicEndpoint::from_socket_mtls(
-            socket,
-            NetConfig::new(Role::Controller, local_addr),
-            None,
-        )
-        .map_err(|e| format!("创建 P2P QUIC Client mTLS 端点失败：{e}"))?;
+        let endpoint = QuicEndpoint::from_socket_mtls(socket, ctrl_net_cfg, None)
+            .map_err(|e| format!("创建 P2P QUIC Client mTLS 端点失败：{e}"))?;
         let transport = endpoint
             .connect_mtls_cancelable(peer_addr, mtls_cfg, "", quic_timeout, cancel)
             .map_err(|e| format!("P2P QUIC Client 握手失败：{e}"))?;
@@ -123,9 +115,8 @@ pub fn attempt_p2p_quic_client_mtls(
             port_lease,
         ))
     } else {
-        let endpoint =
-            QuicEndpoint::from_socket(socket, NetConfig::new(Role::Controller, local_addr), None)
-                .map_err(|e| format!("创建 P2P QUIC Client 端点失败：{e}"))?;
+        let endpoint = QuicEndpoint::from_socket(socket, ctrl_net_cfg, None)
+            .map_err(|e| format!("创建 P2P QUIC Client 端点失败：{e}"))?;
         let certs = Identity::certs_from_pem(rc_session::dev_cert::dev_server_cert_pem())
             .map_err(|e| format!("解析 P2P 受信任证书失败：{e}"))?;
         let transport = endpoint
