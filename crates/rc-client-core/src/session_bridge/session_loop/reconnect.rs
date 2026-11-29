@@ -132,6 +132,10 @@ impl SessionLoopState<'_> {
         }
         if matches!(outcome, ReconnectOutcome::Rebuilt) {
             let now = Instant::now();
+            if self.hud_width > 0 && self.hud_height > 0 {
+                self.client
+                    .update_stream_resolution(self.hud_width, self.hud_height);
+            }
             if let Some(manual_bps) = self.last_manual_bitrate_bps {
                 self.client.set_manual_bitrate_cap(manual_bps);
             }

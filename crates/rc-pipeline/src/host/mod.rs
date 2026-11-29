@@ -94,6 +94,29 @@ pub struct HostPipeline {
     last_dirty_rects: Vec<rc_types::Rect>,
 }
 
+/// 高分物理像素流（`> 2.6M px`，如 `3024×1964` / `3456×2234` / `3840×2160`）在硬件 3-deep 流水线下
+/// P95/Max 单帧编码耗时约 23–35ms；适度放宽调度 deadline 至 45ms 避免假阳性超时触发 IDR 风暴，
+/// 同时 `<= 2.6M px`（1080p/1200p/逻辑 Retina）严格维持原始 22ms 红线不变。
+pub(crate) const HIGH_RES_HOST_TARGET_LATENCY_US: u32 = 45_000;
+/// 触发高分物理像素流 deadline 放宽的像素阈值（> 2.6M 像素）。
+pub(crate) const HIGH_RES_PIXEL_THRESHOLD: u64 = 2_600_000;
+
+/// 按流分辨率计算被控端调度器的有效单帧 deadline 预算（微秒）。
+pub(crate) const fn effective_host_target_latency_us(
+    resolution: rc_types::Resolution,
+    target_latency_us: u32,
+) -> u32 {
+    let pixels = (resolution.width as u64) * (resolution.height as u64);
+    if pixels > HIGH_RES_PIXEL_THRESHOLD
+        && target_latency_us > 0
+        && target_latency_us < HIGH_RES_HOST_TARGET_LATENCY_US
+    {
+        HIGH_RES_HOST_TARGET_LATENCY_US
+    } else {
+        target_latency_us
+    }
+}
+
 impl HostPipeline {
     /// 用工厂后端创建（auto 模式：真后端失败降级假后端）。
     pub fn new(cfg: PipelineConfig) -> Result<Self> {
@@ -138,7 +161,10 @@ impl HostPipeline {
             // 铁律 1（Q3）：<120fps（含 60/90fps）严格维持在途上限 2；120..=240fps / >240fps 适度放宽到 3 / 4，
             // 避免 120/240/380fps 高分高刷下利特尔法则被双槽阻塞，同时总排队仍严格有界。
             max_in_flight,
-            target_latency_us: cfg.target_latency_us,
+            target_latency_us: effective_host_target_latency_us(
+                cfg.resolution,
+                cfg.target_latency_us,
+            ),
             ..SchedulerConfig::default()
         };
         let sched = Scheduler::new(sched_cfg)

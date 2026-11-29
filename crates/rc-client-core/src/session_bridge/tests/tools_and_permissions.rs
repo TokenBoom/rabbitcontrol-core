@@ -378,6 +378,7 @@ fn tool_permissions_state_pre_send_gate_and_remote_denied_emit_structured_ui_err
         &mut w,
         &mut h,
         false,
+        &[],
     );
     assert_eq!(
         perms_upd,
@@ -401,6 +402,7 @@ fn tool_permissions_state_pre_send_gate_and_remote_denied_emit_structured_ui_err
         &mut w,
         &mut h,
         false,
+        &[],
     );
     match denied_upd {
         Some(SessionUpdate::ToolPermissionDenied { channel, ui_error }) => {

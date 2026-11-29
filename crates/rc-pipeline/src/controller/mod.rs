@@ -16,14 +16,14 @@ use async_worker::{
     ASYNC_DECODE_QUEUE_CAP, ASYNC_DECODE_TOTAL_CAP,
 };
 use codec_swap::{
-    decode_failed_codec_u8, frame_decode_budget_us, maybe_swap_decoder_for_codec, read_clock,
-    SwapStatus,
+    decode_failed_codec_u8, frame_decode_budget_us, maybe_swap_decoder_for_codec, pack_resolution,
+    read_clock, SwapStatus,
 };
 use rc_decode::{DecodeOutput, Decoder};
 use rc_proto::{MediaHeader, HEADER_LEN};
 use rc_render::Renderer;
 use rc_trace::{Mark, Outcome, TraceCollector};
-use rc_types::{Error, FrameKind, FrameSeq, Result, Timestamp};
+use rc_types::{Error, FrameKind, FrameSeq, Resolution, Result, Timestamp};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -85,6 +85,9 @@ enum ControllerExecMode {
 /// 控制端管线。
 pub struct ControllerPipeline {
     cfg: PipelineConfig,
+    /// 与异步解码工作线程共享的最新流物理分辨率（打包 `width << 32 | height`），
+    /// 供 HiDPI 热升级后同步刷新 `frame_decode_budget_us_for_resolution`。
+    stream_resolution: Arc<AtomicU64>,
     mode: ControllerExecMode,
     trace: TraceCollector,
     /// 重组表（按帧序号有序，便于「新帧到达后清理旧残帧」）。
@@ -141,6 +144,7 @@ impl ControllerPipeline {
         let trace = TraceCollector::new(cfg.trace_capacity);
         let clock: ClockSlot = Arc::new(Mutex::new(None));
         let swap_factory: DecoderSwapSlot = Arc::new(Mutex::new(None));
+        let stream_resolution = Arc::new(AtomicU64::new(pack_resolution(cfg.resolution)));
         let active_codec = cfg.codec;
         let mode = if cfg.async_decode {
             let slot = Arc::new((
@@ -158,6 +162,7 @@ impl ControllerPipeline {
 
             let worker = spawn_decode_worker(
                 cfg.clone(),
+                Arc::clone(&stream_resolution),
                 decoder,
                 renderer,
                 active_codec,
@@ -195,6 +200,7 @@ impl ControllerPipeline {
             trace,
             mode,
             cfg,
+            stream_resolution,
             partials: BTreeMap::new(),
             highest_delivered: None,
             highest_evicted: None,
@@ -215,6 +221,16 @@ impl ControllerPipeline {
     /// 注入自定义解码器热切工厂（用于确定性测试或自定义解码后端注入；不触碰全局注册表）。
     pub fn set_decoder_swap_factory(&mut self, factory: DecoderSwapFactory) {
         *self.swap_factory.lock().unwrap_or_else(|e| e.into_inner()) = Some(factory);
+    }
+
+    /// 同步最新接收流物理分辨率（供 HiDPI 热升级后将 P 帧解码 deadline 预算切换至高分档位）。
+    pub fn update_stream_resolution(&mut self, resolution: Resolution) {
+        if resolution.width == 0 || resolution.height == 0 {
+            return;
+        }
+        self.cfg.resolution = resolution;
+        self.stream_resolution
+            .store(pack_resolution(resolution), Ordering::Release);
     }
 
     /// 取出最近一次待上报的编解码切换/解码失败事件（供上层发送 `CodecDecodeFailed` 触发被控端熔断降级）。

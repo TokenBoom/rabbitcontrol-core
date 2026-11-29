@@ -9,7 +9,6 @@ use super::super::media_aux::{
     build_hardware_display_presets, compute_host_display_bounds, encode_host_display_caps,
     handle_codec_fallback_hidpi, is_valid_privacy_image_bytes, trigger_host_lock_screen,
 };
-use super::super::pipeline_factory::compute_hidpi_stream_target;
 use super::super::tools_worker::handle_terminal_unlock_request;
 use super::super::types::MAX_VIRTUAL_DISPLAYS_PER_SESSION;
 use super::SessionLoopCtx;
@@ -431,7 +430,7 @@ impl SessionLoopCtx<'_> {
             let prev_codec = self.host.active_codec();
             let reconfig_ok = if let Some(cur) = self.host.negotiated() {
                 let target_stream_res = if next_auto_hidpi {
-                    compute_hidpi_stream_target(disp_res, Some(next_max), cur.fps, prev_codec)
+                    self.compute_session_hidpi_target(disp_res, Some(next_max), cur.fps, prev_codec)
                 } else {
                     disp_res
                 };
@@ -768,7 +767,7 @@ impl SessionLoopCtx<'_> {
             if let Some(cur) = self.host.negotiated() {
                 let prev_codec = self.host.active_codec();
                 let target_stream_res = if next_auto_hidpi {
-                    compute_hidpi_stream_target(
+                    self.compute_session_hidpi_target(
                         main_native,
                         Some(self.session_max_res),
                         cur.fps,

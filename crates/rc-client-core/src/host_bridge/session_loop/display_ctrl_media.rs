@@ -6,7 +6,6 @@ use crate::codec_selector::{ResolutionTier, StreamTarget};
 use crate::display_ctrl::{self, DisplayControlMsg};
 
 use super::super::media_aux::{clamp_display_max_res, handle_codec_fallback_hidpi};
-use super::super::pipeline_factory::compute_hidpi_stream_target;
 use super::super::queues::{build_active_controller_session, publish_active_controller};
 use super::super::types::HOST_ENCODE_OVERLOAD_TRIP_LIMIT;
 use super::SessionLoopCtx;
@@ -40,7 +39,7 @@ impl SessionLoopCtx<'_> {
             self.hevc_runtime_failed = true;
         }
         let fb_res = if self.auto_hidpi_active {
-            compute_hidpi_stream_target(
+            self.compute_session_hidpi_target(
                 self.session_native_res,
                 Some(self.session_max_res),
                 cur.fps,
@@ -59,7 +58,7 @@ impl SessionLoopCtx<'_> {
         );
         let actual_codec = self.host.active_codec();
         if actual_codec != fb_plan.codec && self.auto_hidpi_active {
-            let actual_res = compute_hidpi_stream_target(
+            let actual_res = self.compute_session_hidpi_target(
                 self.session_native_res,
                 Some(self.session_max_res),
                 cur.fps,
@@ -139,7 +138,7 @@ impl SessionLoopCtx<'_> {
                     && self.session_max_res.height > switched_res.height;
                 self.auto_hidpi_active = true;
                 let eff_fps = target_fps.unwrap_or(cur.fps);
-                let stream_res = compute_hidpi_stream_target(
+                let stream_res = self.compute_session_hidpi_target(
                     switched_res,
                     Some(self.session_max_res),
                     eff_fps,
@@ -185,7 +184,7 @@ impl SessionLoopCtx<'_> {
         } else {
             let eff_fps = target_fps.unwrap_or(cur.fps);
             let target_res = if self.auto_hidpi_active {
-                compute_hidpi_stream_target(
+                self.compute_session_hidpi_target(
                     self.session_native_res,
                     Some(self.session_max_res),
                     eff_fps,
@@ -228,7 +227,7 @@ impl SessionLoopCtx<'_> {
         }
         if actual_codec != attempted_codec && self.auto_hidpi_active {
             let eff_fps = target_fps.unwrap_or(cur.fps);
-            let fb_res = compute_hidpi_stream_target(
+            let fb_res = self.compute_session_hidpi_target(
                 self.session_native_res,
                 Some(self.session_max_res),
                 eff_fps,
@@ -282,7 +281,7 @@ impl SessionLoopCtx<'_> {
                 net_hint,
             );
             let target_res = if self.auto_hidpi_active {
-                compute_hidpi_stream_target(
+                self.compute_session_hidpi_target(
                     self.session_native_res,
                     Some(self.session_max_res),
                     cur.fps,
@@ -318,7 +317,7 @@ impl SessionLoopCtx<'_> {
                         self.hevc_runtime_failed = true;
                     }
                     if self.auto_hidpi_active {
-                        let fb_res = compute_hidpi_stream_target(
+                        let fb_res = self.compute_session_hidpi_target(
                             self.session_native_res,
                             Some(self.session_max_res),
                             cur.fps,
@@ -383,7 +382,7 @@ impl SessionLoopCtx<'_> {
             self.hevc_runtime_failed = true;
         }
         let fb_res = if self.auto_hidpi_active {
-            compute_hidpi_stream_target(
+            self.compute_session_hidpi_target(
                 self.session_native_res,
                 Some(self.session_max_res),
                 cur.fps,
@@ -415,7 +414,7 @@ impl SessionLoopCtx<'_> {
                 self.hevc_runtime_failed = true;
             }
             if self.auto_hidpi_active {
-                let actual_res = compute_hidpi_stream_target(
+                let actual_res = self.compute_session_hidpi_target(
                     self.session_native_res,
                     Some(self.session_max_res),
                     cur.fps,
@@ -465,7 +464,7 @@ impl SessionLoopCtx<'_> {
             let prev_codec = self.host.active_codec();
             let prev_dims = (cur.width, cur.height);
             let target_res = if self.auto_hidpi_active {
-                compute_hidpi_stream_target(
+                self.compute_session_hidpi_target(
                     self.session_native_res,
                     Some(self.session_max_res),
                     cur.fps,
@@ -502,7 +501,7 @@ impl SessionLoopCtx<'_> {
                     self.hevc_runtime_failed = true;
                 }
                 if self.auto_hidpi_active {
-                    let fb_res = compute_hidpi_stream_target(
+                    let fb_res = self.compute_session_hidpi_target(
                         self.session_native_res,
                         Some(self.session_max_res),
                         cur.fps,

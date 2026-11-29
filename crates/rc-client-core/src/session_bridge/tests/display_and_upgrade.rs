@@ -38,7 +38,7 @@ fn handle_display_ctrl_msg_supports_custom_presets_and_wallpaper_validation() {
     let mut hud_h = 720;
 
     // 1) 非空 presets 直接沿用；为空时回退 build_resolution_presets。
-    //    2048×1280@120（314.6M px/s）落在 H.264 280M 之上、HEVC 320M 甜点之内 → SuggestHevc。
+    //    2048×1280@120（314.6M px/s）落在 H.264 280M 之上、HEVC 750M 甜点之内 → SuggestHevc。
     let custom_presets = vec![DisplayPreset {
         width: 2048,
         height: 1280,
@@ -74,6 +74,7 @@ fn handle_display_ctrl_msg_supports_custom_presets_and_wallpaper_validation() {
         &mut hud_w,
         &mut hud_h,
         true,
+        &[],
     )
     .expect("capabilities update");
     assert_eq!((hud_w, hud_h), (2048, 1280));
@@ -131,6 +132,7 @@ fn handle_display_ctrl_msg_supports_custom_presets_and_wallpaper_validation() {
         &mut hud_w,
         &mut hud_h,
         false,
+        &[],
     )
     .expect("fallback capabilities update");
     match fallback_upd {
@@ -163,6 +165,7 @@ fn handle_display_ctrl_msg_supports_custom_presets_and_wallpaper_validation() {
         &mut hud_w,
         &mut hud_h,
         false,
+        &[],
     );
     assert_eq!(
         wp,
@@ -179,6 +182,7 @@ fn handle_display_ctrl_msg_supports_custom_presets_and_wallpaper_validation() {
             &mut hud_w,
             &mut hud_h,
             false,
+            &[],
         ),
         None
     );
@@ -191,6 +195,7 @@ fn handle_display_ctrl_msg_supports_custom_presets_and_wallpaper_validation() {
             &mut hud_w,
             &mut hud_h,
             false,
+            &[],
         ),
         None
     );
@@ -203,6 +208,7 @@ fn handle_display_ctrl_msg_supports_custom_presets_and_wallpaper_validation() {
             &mut hud_w,
             &mut hud_h,
             false,
+            &[],
         ),
         None
     );
@@ -238,6 +244,7 @@ fn handle_display_ctrl_msg_emits_host_screen_state_update() {
         &mut hud_w,
         &mut hud_h,
         true,
+        &[],
     );
     assert_eq!(
         upd,
@@ -254,6 +261,7 @@ fn handle_display_ctrl_msg_emits_host_screen_state_update() {
             &mut hud_w,
             &mut hud_h,
             true,
+            &[],
         ),
         Some(SessionUpdate::MediaState { paused: true })
     );
@@ -263,6 +271,7 @@ fn handle_display_ctrl_msg_emits_host_screen_state_update() {
             &mut hud_w,
             &mut hud_h,
             true,
+            &[],
         ),
         Some(SessionUpdate::MediaState { paused: false })
     );
@@ -944,4 +953,69 @@ fn desktop_upgrade_emits_still_refine_disabled_config_when_off() {
         "StillRefineConfig(false) 必须紧跟在 ClientMediaCaps 之后发送: {msgs:?}"
     );
     let _ = client.close(ByeReason::Normal);
+}
+
+#[test]
+fn handle_display_ctrl_msg_advisory_uses_client_decode_caps_not_host_decode_caps() {
+    let presets = display_ctrl::build_resolution_presets(1512, 982, 3024, 1964);
+    let host_caps = rc_pipeline::default_codec_capabilities(true); // HEVC 750M
+    let mut mobile_client_caps = rc_pipeline::default_codec_capabilities(true);
+    for cap in &mut mobile_client_caps {
+        if cap.codec == rc_encode::Codec::Hevc {
+            cap.max_pixel_rate = 600_000_000;
+        }
+    }
+
+    let mut hud_w = 0u32;
+    let mut hud_h = 0u32;
+    let upd = handle_display_ctrl_msg(
+        DisplayControlMsg::Capabilities {
+            current_width: 3024,
+            current_height: 1964,
+            current_fps: 120,
+            native_width: 1512,
+            native_height: 982,
+            max_width: 3024,
+            max_height: 1964,
+            max_fps: 120,
+            presets,
+            current_codec: Some("hevc".to_string()),
+            supported_codecs: vec!["hevc".to_string(), "h264".to_string()],
+            encode_caps: host_caps.clone(),
+            // 故意填入被控端自己的 750M 解码表：控制端预算不得错误消费 host.decode_caps。
+            decode_caps: host_caps,
+            refinement_caps: None,
+            supports_ext_codec_flags: true,
+            codec_generation: 1,
+            still_stream_epoch: 1,
+            supports_pixel_scroll: true,
+            supports_controller_meta: true,
+            display_width: 1512,
+            display_height: 982,
+            display_hidpi: true,
+        },
+        &mut hud_w,
+        &mut hud_h,
+        true,
+        &mobile_client_caps,
+    )
+    .expect("capabilities update");
+
+    match upd {
+        SessionUpdate::DisplayConfig { advisory, .. } => {
+            assert_eq!(
+                advisory.level,
+                display_ctrl::HighRefreshLevel::AboveSweetSpot
+            );
+            assert_eq!(
+                advisory.reason,
+                display_ctrl::HighRefreshReason::HevcOverBudget
+            );
+            assert_eq!(
+                (advisory.recommended_width, advisory.recommended_height),
+                (Some(2218), Some(1440))
+            );
+        }
+        other => panic!("expected DisplayConfig, got {other:?}"),
+    }
 }

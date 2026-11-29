@@ -368,6 +368,7 @@ pub(in crate::session_bridge) fn handle_display_ctrl_msg(
     hud_width: &mut u32,
     hud_height: &mut u32,
     client_supports_hevc: bool,
+    client_decode_caps: &[rc_pipeline::CodecCapability],
 ) -> Option<SessionUpdate> {
     match msg {
         DisplayControlMsg::Capabilities {
@@ -382,7 +383,7 @@ pub(in crate::session_bridge) fn handle_display_ctrl_msg(
             presets,
             current_codec,
             supported_codecs,
-            encode_caps: _,
+            encode_caps,
             decode_caps: _,
             refinement_caps: _,
             supports_ext_codec_flags: _,
@@ -416,7 +417,12 @@ pub(in crate::session_bridge) fn handle_display_ctrl_msg(
                 .iter()
                 .any(|c| StreamCodec::parse_lossy(c) == Some(StreamCodec::Hevc))
                 || parsed_codec == StreamCodec::Hevc;
-            let advisory = display_ctrl::evaluate_high_refresh_advisory(
+            let negotiated_hevc_cap = crate::codec_selector::negotiate_codec_max_pixel_rate(
+                &encode_caps,
+                client_decode_caps,
+                rc_encode::Codec::Hevc,
+            );
+            let advisory = display_ctrl::evaluate_high_refresh_advisory_with_cap(
                 current_width,
                 current_height,
                 current_fps,
@@ -424,6 +430,7 @@ pub(in crate::session_bridge) fn handle_display_ctrl_msg(
                 host_supports_hevc,
                 client_supports_hevc,
                 &resolved_presets,
+                negotiated_hevc_cap,
             );
             let (eff_display_width, eff_display_height, eff_display_hidpi) =
                 if display_width == 0 || display_height == 0 {

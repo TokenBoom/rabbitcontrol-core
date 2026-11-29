@@ -11,7 +11,7 @@ use crate::codec_selector::{self, HostCodecNegotiator, ResolutionTier};
 use crate::display_ctrl::{self, DisplayControlMsg, DisplayDescriptor, DisplayPreset};
 
 use super::pipeline_factory::{
-    compute_hidpi_stream_target, host_hardware_display_backing, host_hardware_display_caps,
+    compute_hidpi_stream_target_with_cap, host_hardware_display_backing, host_hardware_display_caps,
 };
 #[cfg(test)]
 use super::tests::mock::TestHostPlatformMock;
@@ -359,11 +359,13 @@ pub(super) fn handle_codec_fallback_hidpi(
     }
     if auto_hidpi_active {
         if let Some(cur) = host.negotiated() {
-            let fb_res = compute_hidpi_stream_target(
+            let negotiated_cap = codec_negotiator.negotiated_max_pixel_rate(actual_codec);
+            let fb_res = compute_hidpi_stream_target_with_cap(
                 session_native_res,
                 Some(session_max_res),
                 cur.fps,
                 actual_codec,
+                negotiated_cap,
             );
             if (fb_res.width, fb_res.height) != (cur.width, cur.height) {
                 let _ = host.reconfigure_stream_with_codec(

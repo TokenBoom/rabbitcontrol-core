@@ -123,11 +123,23 @@ pub(super) const DEFAULT_HIDPI_STREAM_MAX_HEIGHT: u32 = 2400;
 /// - 优先 1:1 物理 `backing` 像素直出（当宽高不超过 `3840×2400` 且像素率在当前编码器甜点预算内时零缩放）；
 /// - 超出封顶或高刷像素率预算时，在 `logical` 宽高比下向下偶数缩放；
 /// - 非 HiDPI 或退化输入保持 `logical.to_even()`。
+#[cfg(test)]
 pub(super) fn compute_hidpi_stream_target(
     logical: Resolution,
     backing: Option<Resolution>,
     fps: u32,
     codec: rc_encode::Codec,
+) -> Resolution {
+    compute_hidpi_stream_target_with_cap(logical, backing, fps, codec, None)
+}
+
+/// 带双端协商像素率上限钳制的 [`compute_hidpi_stream_target`]。
+pub(super) fn compute_hidpi_stream_target_with_cap(
+    logical: Resolution,
+    backing: Option<Resolution>,
+    fps: u32,
+    codec: rc_encode::Codec,
+    negotiated_max_pixel_rate: Option<u64>,
 ) -> Resolution {
     let logical_even = logical.to_even();
     let Some(backing_even) = backing.map(|b| b.to_even()) else {
@@ -140,7 +152,11 @@ pub(super) fn compute_hidpi_stream_target(
     {
         return logical_even;
     }
-    let budget_rate = display_ctrl::StreamCodec::from(codec).hidpi_stream_max_pixel_rate(fps);
+    let default_rate = display_ctrl::StreamCodec::from(codec).hidpi_stream_max_pixel_rate(fps);
+    let budget_rate = match negotiated_max_pixel_rate {
+        Some(cap) if cap > 0 => default_rate.min(cap),
+        _ => default_rate,
+    };
     let max_pixels = budget_rate / u64::from(fps.max(1));
     let backing_pixels =
         u64::from(backing_even.width).saturating_mul(u64::from(backing_even.height));

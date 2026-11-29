@@ -526,6 +526,38 @@ fn best_cap_for_codec(caps: &[CodecCapability], codec: Codec) -> Option<&CodecCa
     })
 }
 
+fn best_cap_for_codec_pixel_rate(caps: &[CodecCapability], codec: Codec) -> Option<u64> {
+    caps.iter()
+        .filter(|c| c.codec == codec && c.max_pixel_rate > 0)
+        .max_by_key(|c| {
+            (
+                c.hardware,
+                latency_rank(c.latency_tier),
+                c.max_pixel_rate,
+                u64::from(c.max_width).saturating_mul(u64::from(c.max_height)),
+                c.screen_content_tools,
+            )
+        })
+        .map(|c| c.max_pixel_rate)
+}
+
+/// 按双方最优匹配档计算指定编解码器的协商像素率上限（`min(host_enc, client_dec)`）。
+pub(crate) fn negotiate_codec_max_pixel_rate(
+    host_encode_caps: &[CodecCapability],
+    client_decode_caps: &[CodecCapability],
+    codec: Codec,
+) -> Option<u64> {
+    match (
+        best_cap_for_codec_pixel_rate(host_encode_caps, codec),
+        best_cap_for_codec_pixel_rate(client_decode_caps, codec),
+    ) {
+        (Some(h), Some(c)) => Some(h.min(c)),
+        (Some(h), None) => Some(h),
+        (None, Some(c)) => Some(c),
+        (None, None) => None,
+    }
+}
+
 fn compression_rank(c: &CandidatePair) -> u8 {
     match c.codec {
         Codec::Av1 if c.screen_content_tools => 4,
@@ -812,6 +844,12 @@ impl HostCodecNegotiator {
     /// 返回完整被控端编码能力清单（供 `Capabilities` 上报）。
     pub fn host_encode_caps(&self) -> &[CodecCapability] {
         &self.host_encode_caps
+    }
+
+    /// 计算指定编解码器在双端声明最优匹配能力下的协商像素率上限（`min(host_enc, client_dec)`）。
+    pub fn negotiated_max_pixel_rate(&self, codec: Codec) -> Option<u64> {
+        let client_caps = self.client_decode_caps.as_deref().unwrap_or(&[]);
+        negotiate_codec_max_pixel_rate(&self.host_encode_caps, client_caps, codec)
     }
 
     /// 判断当前分辨率档位下指定编解码器是否可由本端编码（满足能力存在、未熔断、且 AV1 需双端确认扩展标志位）。

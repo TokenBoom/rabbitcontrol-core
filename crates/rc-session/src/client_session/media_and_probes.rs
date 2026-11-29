@@ -192,6 +192,13 @@ impl ClientSession {
         self.media_paused
     }
 
+    /// 同步最新接收流物理分辨率到解码管线，确保 HiDPI 热升级后 P 帧解码预算随之抬升。
+    pub fn update_stream_resolution(&mut self, width: u32, height: u32) {
+        if let Some(ref mut pipe) = self.pipeline {
+            pipe.update_stream_resolution(rc_types::Resolution::new(width, height));
+        }
+    }
+
     /// 在不断开会话的前提下原地替换控制端渲染/解码管线（仅 [`SessionState::Streaming`] 允许）。
     ///
     /// 对旧管线执行 `finish_in_flight()` + `shutdown()` 并累加已上屏帧数后替换为新 `pipeline`

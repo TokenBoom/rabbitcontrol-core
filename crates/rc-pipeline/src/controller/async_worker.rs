@@ -1,5 +1,6 @@
 use super::codec_swap::{
-    frame_decode_budget_us, maybe_swap_async_decoder_for_codec, read_clock, SwapStatus,
+    frame_decode_budget_us_for_resolution, maybe_swap_async_decoder_for_codec, read_clock,
+    unpack_resolution, SwapStatus,
 };
 use super::{ClockSlot, CodecDecodeFailure, DecoderSwapSlot};
 use crate::PipelineConfig;
@@ -333,7 +334,8 @@ pub(super) fn drain_pipelined_in_flight(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_decode_worker(
-    cfg_w: PipelineConfig,
+    mut cfg_w: PipelineConfig,
+    stream_resolution_w: Arc<AtomicU64>,
     mut decoder: Box<dyn Decoder>,
     mut renderer: Box<dyn Renderer>,
     mut active_codec_w: rc_encode::Codec,
@@ -418,6 +420,10 @@ pub(super) fn spawn_decode_worker(
                     };
                     popped_any = true;
                     did_work = true;
+                    let cur_res = unpack_resolution(stream_resolution_w.load(Ordering::Acquire));
+                    if cur_res.width > 0 && cur_res.height > 0 {
+                        cfg_w.resolution = cur_res;
+                    }
 
                     match maybe_swap_async_decoder_for_codec(
                         &cfg_w,
@@ -462,7 +468,8 @@ pub(super) fn spawn_decode_worker(
                     }
 
                     let now_us = read_clock(&clock_w, frame.received_ts.0).0;
-                    let budget = frame_decode_budget_us(&cfg_w, frame.kind);
+                    let budget =
+                        frame_decode_budget_us_for_resolution(cfg_w.resolution, frame.kind);
                     let deadline = Timestamp(now_us.saturating_add(budget));
 
                     if decoder.supports_pipelined_decode() {

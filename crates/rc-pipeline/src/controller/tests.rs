@@ -869,3 +869,39 @@ fn reordered_adjacent_frame_packets_do_not_kill_previous_partial() {
     let sum = ctrl.trace().summary();
     assert_eq!(sum.unfinished, 0);
 }
+
+#[test]
+fn update_stream_resolution_raises_p_frame_decode_budget_across_2_6m_threshold() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let dec = CountingDecoder::new(calls);
+    let ren = FakeRenderer::new(FakeRendererConfig::default()).expect("fake renderer");
+    let cfg = PipelineConfig {
+        resolution: rc_types::Resolution::new(1512, 982),
+        async_decode: true,
+        ..PipelineConfig::default()
+    };
+    let mut ctrl = ControllerPipeline::with_backends(cfg, Box::new(dec), Box::new(ren))
+        .expect("controller init");
+    assert_eq!(
+        super::codec_swap::frame_decode_budget_us(&ctrl.cfg, FrameKind::P),
+        6_000
+    );
+
+    ctrl.update_stream_resolution(rc_types::Resolution::new(0, 1964));
+    assert_eq!(ctrl.cfg.resolution, rc_types::Resolution::new(1512, 982));
+
+    ctrl.update_stream_resolution(rc_types::Resolution::new(3024, 1964));
+    assert_eq!(ctrl.cfg.resolution, rc_types::Resolution::new(3024, 1964));
+    assert_eq!(
+        super::codec_swap::unpack_resolution(
+            ctrl.stream_resolution
+                .load(std::sync::atomic::Ordering::Acquire)
+        ),
+        rc_types::Resolution::new(3024, 1964)
+    );
+    assert_eq!(
+        super::codec_swap::frame_decode_budget_us(&ctrl.cfg, FrameKind::P),
+        10_000
+    );
+    ctrl.shutdown();
+}

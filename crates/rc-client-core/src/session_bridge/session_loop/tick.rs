@@ -245,6 +245,9 @@ impl SessionLoopState<'_> {
                 } else {
                     self.hud_height
                 };
+                if target_w > 0 && target_h > 0 {
+                    self.client.update_stream_resolution(target_w, target_h);
+                }
                 let dims_changed = (target_w, target_h) != self.still_receiver.dimensions();
                 let epoch_changed = *still_stream_epoch > 0
                     && *still_stream_epoch != self.still_receiver.current_epoch();
@@ -404,6 +407,7 @@ impl SessionLoopState<'_> {
             &mut self.hud_width,
             &mut self.hud_height,
             self.client_supports_hevc,
+            &self.client_decode_caps,
         ) else {
             return;
         };

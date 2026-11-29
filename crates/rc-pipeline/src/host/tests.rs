@@ -1229,3 +1229,162 @@ fn rebuilt_pending_idr_survives_prior_in_flight_idr_completion() {
     drop(flags);
     pipe.shutdown();
 }
+
+#[test]
+fn effective_host_target_latency_relaxes_only_above_2_6m_pixels() {
+    assert_eq!(
+        effective_host_target_latency_us(Resolution::new(1920, 1080), 22_000),
+        22_000
+    );
+    assert_eq!(
+        effective_host_target_latency_us(Resolution::new(2000, 1300), 22_000),
+        22_000,
+        "2_600_000 px 精确边界不得触发放宽"
+    );
+    assert_eq!(
+        effective_host_target_latency_us(Resolution::new(2002, 1300), 22_000),
+        45_000,
+        "2_602_600 px > 2.6M 应放宽至 45ms"
+    );
+    assert_eq!(
+        effective_host_target_latency_us(Resolution::new(3024, 1964), 22_000),
+        45_000
+    );
+    assert_eq!(
+        effective_host_target_latency_us(Resolution::new(3024, 1964), 45_000),
+        45_000
+    );
+    assert_eq!(
+        effective_host_target_latency_us(Resolution::new(3024, 1964), 50_000),
+        50_000
+    );
+    assert_eq!(
+        effective_host_target_latency_us(Resolution::new(3024, 1964), 0),
+        0,
+        "0 延迟非法输入不得被静默重写"
+    );
+    let zero_cfg = PipelineConfig {
+        resolution: Resolution::new(3024, 1964),
+        target_latency_us: 0,
+        ..PipelineConfig::default()
+    };
+    assert!(zero_cfg.validate().is_err());
+}
+
+#[test]
+fn host_pipeline_accepts_30ms_old_frame_only_above_2_6m_pixels() {
+    struct AgedOneShotCap {
+        res: Resolution,
+        sent: bool,
+    }
+    impl rc_capture::CaptureBackend for AgedOneShotCap {
+        fn next_frame(&mut self, timeout: Duration) -> Result<Option<rc_capture::CapturedFrame>> {
+            if self.sent {
+                std::thread::sleep(timeout.min(Duration::from_millis(5)));
+                return Ok(None);
+            }
+            self.sent = true;
+            let stride = self.res.width * 4;
+            Ok(Some(rc_capture::CapturedFrame {
+                texture: rc_capture::FrameTexture::Cpu(rc_types::CpuFrame {
+                    width: self.res.width,
+                    height: self.res.height,
+                    stride,
+                    format: rc_types::PixelFormat::Bgra8,
+                    data: vec![0x42u8; (stride as usize) * (self.res.height as usize)],
+                }),
+                timestamp: Timestamp(0),
+                dirty: None,
+                seq: rc_types::CaptureSeq(0),
+                is_repeat: false,
+                resource_guard: None,
+            }))
+        }
+        fn poll_invalidation(&mut self) -> Option<rc_capture::InvalidationReason> {
+            None
+        }
+        fn rebuild(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn display_info(&self) -> rc_capture::DisplayInfo {
+            rc_capture::DisplayInfo {
+                id: rc_types::DisplayId(0),
+                resolution: self.res,
+                scale: 1.0,
+                hdr: false,
+            }
+        }
+    }
+    struct FastDummyEnc;
+    impl rc_encode::Encoder for FastDummyEnc {
+        fn encode(
+            &mut self,
+            frame: &rc_capture::CapturedFrame,
+            force_idr: bool,
+            _deadline_ts: Timestamp,
+        ) -> Result<rc_encode::EncodedFrame> {
+            Ok(rc_encode::EncodedFrame {
+                data: vec![0xAA; 64],
+                kind: if force_idr {
+                    FrameKind::Idr
+                } else {
+                    FrameKind::P
+                },
+                is_keyframe: force_idr,
+                encode_done_ts: Timestamp(frame.timestamp.0 + 1_000),
+            })
+        }
+        fn capabilities(&self) -> rc_encode::EncoderCaps {
+            rc_encode::EncoderCaps {
+                codec: rc_encode::Codec::H264,
+                hardware: false,
+                max_resolution: Resolution::new(3840, 2160),
+                bitstream_format: rc_encode::BitstreamFormat::AnnexB,
+                profiles: &[66],
+            }
+        }
+        fn set_bitrate(&mut self, _bps: u32) -> Result<()> {
+            Ok(())
+        }
+        fn request_idr(&mut self) {}
+        fn flush(&mut self) -> Result<Vec<rc_encode::EncodedFrame>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let run = |res: Resolution| -> (u64, u64) {
+        let mut pipe = HostPipeline::with_backends_paced(
+            PipelineConfig {
+                resolution: res,
+                fps: 60,
+                target_latency_us: 22_000,
+                diff: crate::DiffMode::TrustPlatform,
+                ..PipelineConfig::default()
+            },
+            Box::new(AgedOneShotCap { res, sent: false }),
+            Box::new(FastDummyEnc),
+            false,
+        )
+        .expect("pipeline");
+        let dl = Instant::now() + Duration::from_secs(2);
+        let mut emitted = 0u64;
+        while Instant::now() < dl && emitted == 0 {
+            // 等待采集线程送帧并在 30_000µs 时钟下评估：1080p(22ms) 应判 Stale，3024×1964(45ms) 应放行编码。
+            std::thread::sleep(Duration::from_millis(5));
+            if let Some(dgs) = pipe.tick(30_000).expect("tick") {
+                if !dgs.is_empty() {
+                    emitted += 1;
+                }
+            }
+            if pipe.trace().summary().dropped_stale >= 1 && emitted == 0 {
+                break;
+            }
+        }
+        pipe.shutdown();
+        let sum = pipe.trace().summary();
+        (emitted, sum.dropped_stale)
+    };
+
+    assert_eq!(run(Resolution::new(1920, 1080)), (0, 1));
+    assert_eq!(run(Resolution::new(3024, 1964)), (1, 0));
+}

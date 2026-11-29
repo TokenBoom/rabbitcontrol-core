@@ -79,7 +79,7 @@ pub struct PipelineConfig {
     /// 优先硬件后端：true 时先试真后端，构造失败才降级假后端（P8）；
     /// false 直接用假后端（CI / 回归模式）。
     pub prefer_hardware: bool,
-    /// 端到端延迟预算（微秒），透传给 [`SchedulerConfig`](rc_sched::SchedulerConfig)。
+    /// 端到端延迟预算（微秒），透传给 [`SchedulerConfig`](rc_sched::SchedulerConfig)（`HostPipeline` 对 `> 2.6M px` 高分物理流保底放宽至 `45_000 µs`）。
     pub target_latency_us: u32,
     /// 帧时间线容量。
     pub trace_capacity: usize,
@@ -202,7 +202,7 @@ pub fn default_codec_capabilities(supports_hevc: bool) -> Vec<CodecCapability> {
             hardware: true,
             max_width: 5120,
             max_height: 2880,
-            max_pixel_rate: 600_000_000,
+            max_pixel_rate: 750_000_000,
             screen_content_tools: false,
             chroma: ChromaSubsampling::Yuv420,
             latency_tier: LatencyTier::UltraLow,
@@ -336,6 +336,11 @@ impl PipelineConfig {
         if self.bitrate_bps == 0 {
             return Err(Error::InvalidConfig(
                 "pipeline: bitrate_bps must be > 0".into(),
+            ));
+        }
+        if self.target_latency_us == 0 {
+            return Err(Error::InvalidConfig(
+                "pipeline: target_latency_us must be > 0".into(),
             ));
         }
         // 分片预算的构造期校验（split_frame 内的 assert 在这里给出带字段名

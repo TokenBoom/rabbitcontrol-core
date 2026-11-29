@@ -155,6 +155,22 @@ impl<'a> SessionLoopCtx<'a> {
         !self.hevc_runtime_failed && self.base_hevc_supported
     }
 
+    pub(super) fn compute_session_hidpi_target(
+        &self,
+        logical: Resolution,
+        backing: Option<Resolution>,
+        fps: u32,
+        codec: rc_encode::Codec,
+    ) -> Resolution {
+        super::pipeline_factory::compute_hidpi_stream_target_with_cap(
+            logical,
+            backing,
+            fps,
+            codec,
+            self.codec_negotiator.negotiated_max_pixel_rate(codec),
+        )
+    }
+
     pub(super) fn current_net_hint(&self) -> NetworkHint {
         NetworkHint {
             is_relay: self.transport_kind == HostTransportKind::Relay,

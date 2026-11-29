@@ -375,7 +375,7 @@ fn high_refresh_advisory_matches_m1_pro_sweet_spots() {
         },
     ];
 
-    // 60fps 下 3024×1964 H.264 不打扰；同时验证 HEVC <90fps 保留 600M px/s 标准预算，>=90fps 收紧至 320M px/s
+    // 60fps 下 3024×1964 H.264 不打扰；同时验证 HEVC <90fps 与 >=90fps 统一保持 750M px/s 预算
     assert_eq!(
         StreamCodec::Hevc.hidpi_stream_max_pixel_rate(60),
         HEVC_STANDARD_REFRESH_MAX_PIXEL_RATE
@@ -396,7 +396,7 @@ fn high_refresh_advisory_matches_m1_pro_sweet_spots() {
         assert_eq!(adv.level, HighRefreshLevel::Optimal, "{w}x{h}@120 H.264");
     }
 
-    // 2048×1280@120（314.6M px/s）：超出 H.264 280M 甜点但落入 HEVC 320M 甜点 → H.264 建议切 HEVC，HEVC 直接 Optimal
+    // 2048×1280@120（314.6M px/s）：超出 H.264 280M 甜点但落入 HEVC 750M 甜点 → H.264 建议切 HEVC 且不向上推更高分辨率，HEVC 直接 Optimal
     let mid_h264 =
         evaluate_high_refresh_advisory(2048, 1280, 120, StreamCodec::H264, true, true, &mbp_modes);
     assert_eq!(mid_h264.level, HighRefreshLevel::SuggestHevc);
@@ -411,10 +411,10 @@ fn high_refresh_advisory_matches_m1_pro_sweet_spots() {
         evaluate_high_refresh_advisory(2048, 1280, 120, StreamCodec::Hevc, true, true, &mbp_modes);
     assert_eq!(mid_hevc.level, HighRefreshLevel::Optimal);
 
-    // 3024×1964@120：H.264 且双端支持 HEVC → AboveSweetSpot + can_enable_hevc=true + 推荐 2048×1280
+    // 3024×1964@120（712.7M px/s）：H.264 且双端支持 HEVC → SuggestHevc + can_enable_hevc=true；已是 HEVC 则 Optimal
     let retina_h264_can_hevc =
         evaluate_high_refresh_advisory(3024, 1964, 120, StreamCodec::H264, true, true, &mbp_modes);
-    assert_eq!(retina_h264_can_hevc.level, HighRefreshLevel::AboveSweetSpot);
+    assert_eq!(retina_h264_can_hevc.level, HighRefreshLevel::SuggestHevc);
     assert_eq!(
         retina_h264_can_hevc.reason,
         HighRefreshReason::H264SuggestHevc
@@ -425,8 +425,13 @@ fn high_refresh_advisory_matches_m1_pro_sweet_spots() {
             retina_h264_can_hevc.recommended_width,
             retina_h264_can_hevc.recommended_height
         ),
-        (Some(2048), Some(1280))
+        (Some(3024), Some(1964))
     );
+
+    let retina_hevc =
+        evaluate_high_refresh_advisory(3024, 1964, 120, StreamCodec::Hevc, true, true, &mbp_modes);
+    assert_eq!(retina_hevc.level, HighRefreshLevel::Optimal);
+    assert!(!retina_hevc.can_enable_hevc);
 
     // 3024×1964@120：H.264 且客户端不支持 HEVC → H264NoHevc + 推荐 1920×1200
     let retina_h264_no_hevc =
@@ -442,18 +447,36 @@ fn high_refresh_advisory_matches_m1_pro_sweet_spots() {
         (Some(1920), Some(1200))
     );
 
-    // 3024×1964@120：已是 HEVC → HevcOverBudget + 推荐 2048×1280
-    let retina_hevc =
-        evaluate_high_refresh_advisory(3024, 1964, 120, StreamCodec::Hevc, true, true, &mbp_modes);
-    assert_eq!(retina_hevc.level, HighRefreshLevel::AboveSweetSpot);
-    assert_eq!(retina_hevc.reason, HighRefreshReason::HevcOverBudget);
-    assert!(!retina_hevc.can_enable_hevc);
+    // 3840×2160@120（995.3M > 750M）：已是 HEVC → HevcOverBudget + 推荐 3024×1964
+    let uhd_hevc =
+        evaluate_high_refresh_advisory(3840, 2160, 120, StreamCodec::Hevc, true, true, &mbp_modes);
+    assert_eq!(uhd_hevc.level, HighRefreshLevel::AboveSweetSpot);
+    assert_eq!(uhd_hevc.reason, HighRefreshReason::HevcOverBudget);
+    assert!(!uhd_hevc.can_enable_hevc);
+    assert_eq!(
+        (uhd_hevc.recommended_width, uhd_hevc.recommended_height),
+        (Some(3024), Some(1964))
+    );
+
+    // 跨端协商上限为 600M（如移动端 600M HEVC 解码能力）时，3024×1964@120 (712.7M > 600M) 应标为 AboveSweetSpot
+    let mobile_capped = evaluate_high_refresh_advisory_with_cap(
+        3024,
+        1964,
+        120,
+        StreamCodec::Hevc,
+        true,
+        true,
+        &mbp_modes,
+        Some(600_000_000),
+    );
+    assert_eq!(mobile_capped.level, HighRefreshLevel::AboveSweetSpot);
+    assert_eq!(mobile_capped.reason, HighRefreshReason::HevcOverBudget);
     assert_eq!(
         (
-            retina_hevc.recommended_width,
-            retina_hevc.recommended_height
+            mobile_capped.recommended_width,
+            mobile_capped.recommended_height
         ),
-        (Some(2048), Some(1280))
+        (Some(2560), Some(1600))
     );
 }
 
@@ -529,10 +552,9 @@ fn partition_presets_for_menu_surfaces_native_hidpi_and_sweet_spot() {
         partition_presets_for_menu(&mbp_all, 1512, 982, 120, StreamCodec::Hevc, 5);
     assert_eq!(primary.len(), 5);
     assert_eq!(rest.len(), 4);
-    // 原生 HiDPI 必须置顶，HEVC 高刷甜点 2048×1280（2.62M px ≤ 2.66M px）与超清 3024×1964 均在一级菜单可见
+    // 原生 HiDPI 必须置顶，HEVC 高刷甜点与超清 3024×1964（712.7M px/s ≤ 750M px/s）均在一级菜单可见
     assert!(primary[0].is_native);
     assert_eq!((primary[0].width, primary[0].height), (1512, 982));
-    assert!(primary.iter().any(|p| p.width == 2048 && p.height == 1280));
     assert!(primary.iter().any(|p| p.width == 3024 && p.height == 1964));
 
     // H.264 120fps 下甜点档为 1920×1200（2.30M px ≤ 2.33M px），同样必须进入一级菜单

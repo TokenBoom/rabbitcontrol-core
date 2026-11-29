@@ -5,7 +5,7 @@ use super::{ClockSlot, CodecDecodeFailure, DecoderSwapSlot};
 use crate::PipelineConfig;
 use rc_decode::Decoder;
 use rc_render::Renderer;
-use rc_types::{FrameKind, Timestamp};
+use rc_types::{FrameKind, Resolution, Timestamp};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -14,6 +14,14 @@ use std::sync::Mutex;
 const DECODE_BUDGET_US: u32 = 6_000;
 /// 高分屏（>2.6M 像素）或 IDR 帧解码 deadline 余量（微秒）。
 const HIGH_RES_DECODE_BUDGET_US: u32 = 10_000;
+
+pub(super) const fn pack_resolution(res: Resolution) -> u64 {
+    ((res.width as u64) << 32) | (res.height as u64)
+}
+
+pub(super) const fn unpack_resolution(packed: u64) -> Resolution {
+    Resolution::new((packed >> 32) as u32, packed as u32)
+}
 
 pub(super) const fn encode_failed_codec_u8(codec: Option<rc_encode::Codec>) -> u8 {
     match codec {
@@ -33,13 +41,17 @@ pub(super) const fn decode_failed_codec_u8(code: u8) -> Option<rc_encode::Codec>
     }
 }
 
-pub(super) fn frame_decode_budget_us(cfg: &PipelineConfig, kind: FrameKind) -> u32 {
-    let pixels = u64::from(cfg.resolution.width) * u64::from(cfg.resolution.height);
+pub(super) fn frame_decode_budget_us_for_resolution(res: Resolution, kind: FrameKind) -> u32 {
+    let pixels = u64::from(res.width) * u64::from(res.height);
     if pixels > 2_600_000 || kind == FrameKind::Idr {
         HIGH_RES_DECODE_BUDGET_US
     } else {
         DECODE_BUDGET_US
     }
+}
+
+pub(super) fn frame_decode_budget_us(cfg: &PipelineConfig, kind: FrameKind) -> u32 {
+    frame_decode_budget_us_for_resolution(cfg.resolution, kind)
 }
 
 pub(super) fn read_clock(clock: &ClockSlot, fallback_us: u32) -> Timestamp {

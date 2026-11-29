@@ -34,14 +34,16 @@ pub const HIGH_REFRESH_FPS_THRESHOLD: u32 = 90;
 /// HEVC（H.265）在标准刷新率（`< 90fps`，如 60fps）下的 HiDPI 物理像素流推荐像素率上限（px/s）。
 ///
 /// 支撑 14" MBP `3024×1964@60`（356M px/s）、16" MBP `3456×2234@60`（463M px/s）与
-/// 4K `3840×2160@60`（498M px/s）1:1 Retina 无缩放直出。
-pub const HEVC_STANDARD_REFRESH_MAX_PIXEL_RATE: u64 = 600_000_000;
+/// 4K `3840×2160@60`（498M px/s）1:1 Retina 无缩放直出，并统一对齐 `HEVC_HIGH_REFRESH_MAX_PIXEL_RATE`。
+pub const HEVC_STANDARD_REFRESH_MAX_PIXEL_RATE: u64 = 750_000_000;
 
-/// HEVC（H.265）在高刷（`>= 90fps`）低延迟双槽在途（`max_in_flight = 2`）下的稳态满帧像素率上限（px/s）。
+/// HEVC（H.265）在高刷（`>= 90fps`）低延迟流水线下的稳态满帧像素率上限（px/s）。
 ///
-/// 对齐 Apple Silicon 真实满载稳态测算：`320M px/s` 在 120fps 下对应 `~2.66M px`（14" MBP `2026×1316@120`），
-/// 使硬件 HEVC 单帧编码稳定 `< 7ms`，彻底避免 `2774×1802@120` 触发 3-deep 编码饱和掉至 ~76fps / 110ms 帧延迟。
-pub const HEVC_HIGH_REFRESH_MAX_PIXEL_RATE: u64 = 320_000_000;
+/// 对齐 Apple M1 Pro 真机实证：关闭 `SpatialAdaptiveQPLevel`（-47% 编码延迟）并启用 `MinAllowedFrameQP` 后，
+/// `3024×1964@120`（712.7M px/s）可稳态跑满 **119+ fps / P50≈13ms** 1:1 Retina 无缩放直出，彻底消除
+/// `2026×1316`（0.67×）小数缩放造成的文本糊化（21→43 dB）与子像素相移码率暴涨（15–28.5 → 4–6 Mbps）；
+/// 同时保护 `3456×2234@120`（926M）与 `3840×2160@120`（995M）不致压垮硬件编码器。
+pub const HEVC_HIGH_REFRESH_MAX_PIXEL_RATE: u64 = 750_000_000;
 
 /// H.264 在低延迟双槽在途（`max_in_flight = 2`）下的推荐高刷满帧像素率上限（px/s）。
 ///
@@ -100,9 +102,9 @@ impl StreamCodec {
 
     /// 当前编码器在指定帧率下用于 HiDPI 物理像素流预算的最大像素率上限（px/s）。
     ///
-    /// - `< 90fps`（如 `60fps`）时，HEVC 使用 [`HEVC_STANDARD_REFRESH_MAX_PIXEL_RATE`]（`600M px/s`），
+    /// - `< 90fps`（如 `60fps`）时，HEVC 使用 [`HEVC_STANDARD_REFRESH_MAX_PIXEL_RATE`]（`750M px/s`），
     ///   保障 14" MBP `3024×1964@60`、16" MBP `3456×2234@60` 与 4K `3840×2160@60` 保持 1:1 Retina 锐利直出；
-    /// - `>= 90fps` 时收紧至 [`Self::high_refresh_max_pixel_rate`]（HEVC `320M px/s`），避免高刷编码队列饱和。
+    /// - `>= 90fps` 时使用 [`Self::high_refresh_max_pixel_rate`]（HEVC `750M px/s`），支撑 14" MBP `3024×1964@120` 1:1 Retina 满帧同时保护 16" MBP/4K 高刷不超载。
     pub const fn hidpi_stream_max_pixel_rate(self, fps: u32) -> u64 {
         match self {
             Self::Hevc if fps < HIGH_REFRESH_FPS_THRESHOLD => HEVC_STANDARD_REFRESH_MAX_PIXEL_RATE,
@@ -904,13 +906,27 @@ pub fn is_within_high_refresh_sweet_spot(
     fps: u32,
     codec: StreamCodec,
 ) -> bool {
+    is_within_high_refresh_sweet_spot_with_cap(width, height, fps, codec, None)
+}
+
+fn is_within_high_refresh_sweet_spot_with_cap(
+    width: u32,
+    height: u32,
+    fps: u32,
+    codec: StreamCodec,
+    negotiated_max_pixel_rate: Option<u64>,
+) -> bool {
     if fps < HIGH_REFRESH_FPS_THRESHOLD || width == 0 || height == 0 {
         return true;
     }
     let pixel_rate = u64::from(width)
         .saturating_mul(u64::from(height))
         .saturating_mul(u64::from(fps));
-    pixel_rate <= codec.high_refresh_max_pixel_rate()
+    let budget = match negotiated_max_pixel_rate {
+        Some(cap) if cap > 0 => codec.high_refresh_max_pixel_rate().min(cap),
+        _ => codec.high_refresh_max_pixel_rate(),
+    };
+    pixel_rate <= budget
 }
 
 /// 从预设列表中挑选给定帧率与编码器下的推荐高刷满帧分辨率（甜点内像素最高者，平局偏好原生/HiDPI；无甜点匹配时回退最低像素预设）。
@@ -919,9 +935,26 @@ pub fn select_recommended_preset(
     fps: u32,
     codec: StreamCodec,
 ) -> Option<(u32, u32)> {
+    select_recommended_preset_with_cap(presets, fps, codec, None)
+}
+
+fn select_recommended_preset_with_cap(
+    presets: &[DisplayPreset],
+    fps: u32,
+    codec: StreamCodec,
+    negotiated_max_pixel_rate: Option<u64>,
+) -> Option<(u32, u32)> {
     let best_in_budget = presets
         .iter()
-        .filter(|p| is_within_high_refresh_sweet_spot(p.width, p.height, fps, codec))
+        .filter(|p| {
+            is_within_high_refresh_sweet_spot_with_cap(
+                p.width,
+                p.height,
+                fps,
+                codec,
+                negotiated_max_pixel_rate,
+            )
+        })
         .max_by_key(|p| {
             let pixels = u64::from(p.width).saturating_mul(u64::from(p.height));
             (pixels, p.is_native, p.is_hidpi)
@@ -946,19 +979,52 @@ pub fn evaluate_high_refresh_advisory(
     client_supports_hevc: bool,
     presets: &[DisplayPreset],
 ) -> HighRefreshAdvisory {
+    evaluate_high_refresh_advisory_with_cap(
+        width,
+        height,
+        fps,
+        current_codec,
+        host_supports_hevc,
+        client_supports_hevc,
+        presets,
+        None,
+    )
+}
+
+/// 带双端协商 `max_pixel_rate` 上限（用于 HEVC / 跨端甜点钳制）的 [`evaluate_high_refresh_advisory`]。
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_high_refresh_advisory_with_cap(
+    width: u32,
+    height: u32,
+    fps: u32,
+    current_codec: StreamCodec,
+    host_supports_hevc: bool,
+    client_supports_hevc: bool,
+    presets: &[DisplayPreset],
+    negotiated_hevc_max_pixel_rate: Option<u64>,
+) -> HighRefreshAdvisory {
     if fps < HIGH_REFRESH_FPS_THRESHOLD || width == 0 || height == 0 {
         return HighRefreshAdvisory::default();
     }
     let pixel_rate = u64::from(width)
         .saturating_mul(u64::from(height))
         .saturating_mul(u64::from(fps));
+    let hevc_cap = match negotiated_hevc_max_pixel_rate {
+        Some(cap) if cap > 0 => HEVC_HIGH_REFRESH_MAX_PIXEL_RATE.min(cap),
+        _ => HEVC_HIGH_REFRESH_MAX_PIXEL_RATE,
+    };
 
     match current_codec {
         StreamCodec::Hevc => {
-            if pixel_rate <= HEVC_HIGH_REFRESH_MAX_PIXEL_RATE {
+            if pixel_rate <= hevc_cap {
                 HighRefreshAdvisory::default()
             } else {
-                let rec = select_recommended_preset(presets, fps, StreamCodec::Hevc);
+                let rec = select_recommended_preset_with_cap(
+                    presets,
+                    fps,
+                    StreamCodec::Hevc,
+                    Some(hevc_cap),
+                );
                 HighRefreshAdvisory {
                     level: HighRefreshLevel::AboveSweetSpot,
                     reason: HighRefreshReason::HevcOverBudget,
@@ -986,18 +1052,29 @@ pub fn evaluate_high_refresh_advisory(
             if pixel_rate <= H264_HIGH_REFRESH_MAX_PIXEL_RATE {
                 HighRefreshAdvisory::default()
             } else if host_supports_hevc && client_supports_hevc {
-                let level = if pixel_rate <= HEVC_HIGH_REFRESH_MAX_PIXEL_RATE {
-                    HighRefreshLevel::SuggestHevc
+                if pixel_rate <= hevc_cap {
+                    // 当前分辨率切 HEVC 即可落入高刷甜点，保持推荐当前分辨率避免误提示升分。
+                    HighRefreshAdvisory {
+                        level: HighRefreshLevel::SuggestHevc,
+                        reason: HighRefreshReason::H264SuggestHevc,
+                        can_enable_hevc: true,
+                        recommended_width: Some(width),
+                        recommended_height: Some(height),
+                    }
                 } else {
-                    HighRefreshLevel::AboveSweetSpot
-                };
-                let rec = select_recommended_preset(presets, fps, StreamCodec::Hevc);
-                HighRefreshAdvisory {
-                    level,
-                    reason: HighRefreshReason::H264SuggestHevc,
-                    can_enable_hevc: true,
-                    recommended_width: rec.map(|(w, _)| w),
-                    recommended_height: rec.map(|(_, h)| h),
+                    let rec = select_recommended_preset_with_cap(
+                        presets,
+                        fps,
+                        StreamCodec::Hevc,
+                        Some(hevc_cap),
+                    );
+                    HighRefreshAdvisory {
+                        level: HighRefreshLevel::AboveSweetSpot,
+                        reason: HighRefreshReason::H264SuggestHevc,
+                        can_enable_hevc: true,
+                        recommended_width: rec.map(|(w, _)| w),
+                        recommended_height: rec.map(|(_, h)| h),
+                    }
                 }
             } else {
                 let rec = select_recommended_preset(presets, fps, StreamCodec::H264);

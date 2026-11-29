@@ -668,3 +668,51 @@ fn select_codec_plan_edge_cases_sw_after_hw_trip_8k_area_fallback_and_legacy_no_
     legacy_neg.set_manual_pref(Codec::Hevc);
     assert_eq!(legacy_neg.breaker().tripped_count(), 0);
 }
+
+#[test]
+fn negotiate_codec_max_pixel_rate_prefers_best_hw_entry_over_sw_fallback() {
+    let host_caps = vec![
+        cap(
+            Codec::Hevc,
+            true,
+            3840,
+            2160,
+            750_000_000,
+            true,
+            LatencyTier::Low,
+        ),
+        cap(
+            Codec::Hevc,
+            false,
+            1920,
+            1080,
+            200_000_000,
+            false,
+            LatencyTier::Normal,
+        ),
+    ];
+    let client_caps = vec![
+        cap(
+            Codec::Hevc,
+            true,
+            3840,
+            2160,
+            600_000_000,
+            true,
+            LatencyTier::Low,
+        ),
+        cap(
+            Codec::Hevc,
+            false,
+            1920,
+            1080,
+            150_000_000,
+            false,
+            LatencyTier::Normal,
+        ),
+    ];
+    assert_eq!(
+        negotiate_codec_max_pixel_rate(&host_caps, &client_caps, Codec::Hevc),
+        Some(600_000_000)
+    );
+}
