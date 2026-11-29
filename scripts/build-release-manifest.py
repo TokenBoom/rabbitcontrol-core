@@ -421,7 +421,7 @@ def run_self_test(repo_root: pathlib.Path) -> int:
                 {
                     "platforms": {
                         "android": {
-                            "repo": "TokenBoom/rabbitcontrol-android",
+                            "repo": "TokenBoom/rabbitcontrol-android-media",
                             "artifacts": [
                                 {
                                     "name": f"rabbitcontrol-core-{core_version}-arm64-v8a.aar",

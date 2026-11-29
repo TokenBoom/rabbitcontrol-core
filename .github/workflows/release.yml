@@ -216,7 +216,7 @@ jobs:
           owner: TokenBoom
           repositories: |
             rabbitcontrol-apple-media
-            rabbitcontrol-android
+            rabbitcontrol-android-media
 
       - name: Dispatch downstream platform builds
         env:
@@ -267,7 +267,7 @@ jobs:
           FAILED=0
           for TARGET_REPO in \
             "TokenBoom/rabbitcontrol-apple-media" \
-            "TokenBoom/rabbitcontrol-android"; do
+            "TokenBoom/rabbitcontrol-android-media"; do
             echo "Dispatching rabbitcontrol-core-release to ${TARGET_REPO}..."
             RESP_FILE="$(mktemp)"
             if ! HTTP_CODE="$(curl -sS --connect-timeout 10 --max-time 30 \

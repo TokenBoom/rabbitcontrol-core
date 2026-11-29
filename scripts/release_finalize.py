@@ -1244,7 +1244,7 @@ def run_self_test(repo_root: pathlib.Path) -> int:
                 json.dumps(
                     {
                         "platform": "android",
-                        "repo": "TokenBoom/rabbitcontrol-android",
+                        "repo": "TokenBoom/rabbitcontrol-android-media",
                         "coreTag": tag,
                         "coreCommit": tag_commit.upper(),
                         "artifacts": [
