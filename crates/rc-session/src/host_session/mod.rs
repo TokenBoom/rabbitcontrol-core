@@ -92,9 +92,11 @@ const MAX_PENDING_AUDIO_FRAMES: usize = 32;
 /// QUIC Pacer 最低平滑发送速率（bps）：8 Mbps 足够小 P 帧快速发包，同时避免在慢速 WAN/Wi-Fi P2P 链路上以 200 Mbps 微突发挤爆路由器队列。
 const MIN_PACING_RATE_BPS: u64 = 8_000_000;
 
-/// 按当前目标编码码率推导 Pacer 发送速率（1.5× 突发余量，最低 8 Mbps）。
+/// 按当前目标编码码率推导 Pacer 发送速率（2.0× 突发余量，严格高于编码器 1.5× DataRateLimits，最低 8 Mbps）。
 fn compute_pacing_rate_bps(bitrate_bps: u32) -> u64 {
-    (u64::from(bitrate_bps).saturating_mul(3) / 2).max(MIN_PACING_RATE_BPS)
+    u64::from(bitrate_bps)
+        .saturating_mul(2)
+        .max(MIN_PACING_RATE_BPS)
 }
 
 /// 被控端应用层客户端失活看门狗推荐超时（微秒）：8s 无任何对端可靠控制/输入消息即判为断链。

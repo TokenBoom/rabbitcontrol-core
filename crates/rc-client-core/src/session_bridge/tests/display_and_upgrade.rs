@@ -38,22 +38,23 @@ fn handle_display_ctrl_msg_supports_custom_presets_and_wallpaper_validation() {
     let mut hud_h = 720;
 
     // 1) 非空 presets 直接沿用；为空时回退 build_resolution_presets。
+    //    2048×1280@120（314.6M px/s）落在 H.264 280M 之上、HEVC 320M 甜点之内 → SuggestHevc。
     let custom_presets = vec![DisplayPreset {
-        width: 2560,
-        height: 1600,
-        label: "2560 × 1600 (HiDPI)".to_string(),
+        width: 2048,
+        height: 1280,
+        label: "2048 × 1280 (HiDPI)".to_string(),
         is_native: true,
         is_hidpi: true,
     }];
     let upd = handle_display_ctrl_msg(
         DisplayControlMsg::Capabilities {
-            current_width: 2560,
-            current_height: 1600,
+            current_width: 2048,
+            current_height: 1280,
             current_fps: 120,
-            native_width: 2560,
-            native_height: 1600,
-            max_width: 2560,
-            max_height: 1600,
+            native_width: 2048,
+            native_height: 1280,
+            max_width: 2048,
+            max_height: 1280,
             max_fps: 120,
             presets: custom_presets.clone(),
             current_codec: Some("h264".to_string()),
@@ -75,7 +76,7 @@ fn handle_display_ctrl_msg_supports_custom_presets_and_wallpaper_validation() {
         true,
     )
     .expect("capabilities update");
-    assert_eq!((hud_w, hud_h), (2560, 1600));
+    assert_eq!((hud_w, hud_h), (2048, 1280));
     match upd {
         SessionUpdate::DisplayConfig {
             presets,

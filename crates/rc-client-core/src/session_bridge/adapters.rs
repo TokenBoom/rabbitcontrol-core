@@ -386,6 +386,10 @@ impl Transport for BridgeTransport {
         self.inner.tx_dropped_datagrams()
     }
 
+    fn rx_loss_counters(&self) -> Option<(u64, u64)> {
+        self.inner.rx_loss_counters()
+    }
+
     fn reliable_tx_queued_len(&self) -> usize {
         self.inner.reliable_tx_queued_len()
     }
@@ -435,6 +439,10 @@ impl Transport for LanQuicTransport {
 
     fn tx_dropped_datagrams(&self) -> u64 {
         self.transport.tx_dropped_datagrams()
+    }
+
+    fn rx_loss_counters(&self) -> Option<(u64, u64)> {
+        self.transport.rx_loss_counters()
     }
 
     fn reliable_tx_queued_len(&self) -> usize {

@@ -95,8 +95,12 @@ impl SessionLoopState<'_> {
                 SessionCommand::SetBitrate { bps } => {
                     if bps > 0 && self.client.state() == SessionState::Streaming {
                         self.last_manual_bitrate_bps = Some(bps);
+                        let now = Instant::now();
                         if let Some(ref mut ctrl) = self.relay_rtt_ctrl {
-                            ctrl.on_manual_bitrate(bps, Instant::now());
+                            ctrl.on_manual_bitrate(bps, now);
+                        }
+                        if let Some(ref mut ctrl) = self.direct_bwe_ctrl {
+                            ctrl.on_manual_bitrate(bps, now);
                         }
                         let mut buf = Vec::new();
                         ControlMessage::SetBitrate {

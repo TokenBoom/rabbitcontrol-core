@@ -140,7 +140,7 @@ pub(super) fn compute_hidpi_stream_target(
     {
         return logical_even;
     }
-    let budget_rate = display_ctrl::StreamCodec::from(codec).high_refresh_max_pixel_rate();
+    let budget_rate = display_ctrl::StreamCodec::from(codec).hidpi_stream_max_pixel_rate(fps);
     let max_pixels = budget_rate / u64::from(fps.max(1));
     let backing_pixels =
         u64::from(backing_even.width).saturating_mul(u64::from(backing_even.height));
@@ -420,6 +420,10 @@ impl Transport for CancellableHostTransport {
 
     fn tx_dropped_datagrams(&self) -> u64 {
         self.inner.tx_dropped_datagrams()
+    }
+
+    fn rx_loss_counters(&self) -> Option<(u64, u64)> {
+        self.inner.rx_loss_counters()
     }
 
     fn reliable_tx_queued_len(&self) -> usize {

@@ -314,6 +314,10 @@ impl Transport for P2pQuicConnection {
         self.transport.tx_dropped_datagrams()
     }
 
+    fn rx_loss_counters(&self) -> Option<(u64, u64)> {
+        self.transport.rx_loss_counters()
+    }
+
     fn reliable_tx_queued_len(&self) -> usize {
         self.transport.reliable_tx_queued_len()
     }

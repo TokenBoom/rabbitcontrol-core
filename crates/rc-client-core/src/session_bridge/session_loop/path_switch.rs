@@ -15,7 +15,9 @@ use crate::switchable_transport::{
 };
 
 use super::super::display_ctrl::sample_hud;
-use super::super::routing::{prepare_peer_mtls_bundle, sync_relay_rtt_ctrl_for_path};
+use super::super::routing::{
+    prepare_peer_mtls_bundle, sync_direct_bwe_ctrl_on_path_switch, sync_relay_rtt_ctrl_for_path,
+};
 use super::super::types::SessionUpdate;
 use super::SessionLoopState;
 
@@ -42,10 +44,26 @@ impl SessionLoopState<'_> {
             let mut cur_neg = self.client.negotiated().unwrap_or(self.negotiated);
             cur_neg.width = self.hud_width;
             cur_neg.height = self.hud_height;
-            self.relay_rtt_ctrl = sync_relay_rtt_ctrl_for_path(
+            let now = Instant::now();
+            let target_bps = self.last_manual_bitrate_bps.unwrap_or(cur_neg.bitrate_bps);
+            let snap = self.client.probe_snapshot();
+            let pongs = snap.pongs_received;
+            let initial_probe_settled = snap.initial_bitrate_bps.is_some();
+            let loss_counters = self.client.rx_loss_counters();
+            self.relay_rtt_ctrl =
+                sync_relay_rtt_ctrl_for_path(self.active_path_kind, target_bps, now).map(
+                    |mut ctrl| {
+                        ctrl.seed_last_pongs(pongs);
+                        ctrl
+                    },
+                );
+            self.direct_bwe_ctrl = sync_direct_bwe_ctrl_on_path_switch(
                 self.active_path_kind,
-                self.last_manual_bitrate_bps.unwrap_or(cur_neg.bitrate_bps),
-                Instant::now(),
+                target_bps,
+                now,
+                pongs,
+                loss_counters,
+                initial_probe_settled,
             );
             self.update_tx.push(SessionUpdate::Negotiated {
                 width: cur_neg.width,

@@ -387,7 +387,7 @@ impl RelayBitrateController {
                 && now.saturating_duration_since(self.clean_since) >= RELAY_RAMP_INTERVAL
                 && now.saturating_duration_since(self.last_adjust) >= RELAY_RAMP_INTERVAL
             {
-                let step = (self.local_bps / 4).max(2_000_000);
+                let step = (self.local_bps / 8).max(500_000);
                 let next = self.local_bps.saturating_add(step).min(self.manual_cap_bps);
                 self.last_adjust = now;
                 self.clean_since = now;

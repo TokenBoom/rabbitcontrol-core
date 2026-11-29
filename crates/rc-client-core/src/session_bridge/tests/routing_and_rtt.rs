@@ -19,8 +19,10 @@ use super::super::handle::SessionHandle;
 use super::super::routing::{
     build_client_p2p_candidates, collect_lan_candidate_addrs, dial_lan_addrs_happy_eyeballs,
     effective_connection_mode, path_kind_from_transport_label, punch_timeout_for_mode,
-    race_lan_and_p2p_with, should_run_initial_bw_probe, sync_relay_rtt_ctrl_for_path,
-    DirectTierRaceError, DirectTierWinner, RelayRttController, RELAY_RTT_MIN_BITRATE_BPS,
+    race_lan_and_p2p_with, should_run_initial_bw_probe, sync_direct_bwe_ctrl_for_path,
+    sync_direct_bwe_ctrl_on_path_switch, sync_relay_rtt_ctrl_for_path, DirectBweController,
+    DirectTierRaceError, DirectTierWinner, RelayRttController, DIRECT_BWE_MIN_BITRATE_BPS,
+    RELAY_RTT_MIN_BITRATE_BPS,
 };
 use super::super::types::{SessionUpdate, UiSessionConfig};
 
@@ -175,19 +177,23 @@ fn relay_rtt_controller_backs_off_on_rtt_spike_and_recovers_when_clean() {
         ctrl.on_probe(t0 + Duration::from_secs(4), 3, Some(95_000)),
         Some(10_500_000)
     );
-    // 3) 连续 2 次正常 RTT（24ms <= 22+15ms）且冷却（1s）满足后迅速回升（+1/3 = 14.0M）
+    // 3) 连续正常 RTT（24ms <= 22+15ms）在 3s 阻尼冷却前不急促爬坡，满 3s 后以 +12.5%（+1_312_500）温和回升
     assert_eq!(
         ctrl.on_probe(t0 + Duration::from_secs(5), 4, Some(24_000)),
         None
     );
     assert_eq!(
         ctrl.on_probe(t0 + Duration::from_secs(6), 5, Some(23_000)),
-        Some(14_000_000)
+        None
+    );
+    assert_eq!(
+        ctrl.on_probe(t0 + Duration::from_secs(7), 6, Some(23_000)),
+        Some(11_812_500)
     );
     // 4) 手动设定码率同步覆盖上限
-    ctrl.on_manual_bitrate(8_000_000, t0 + Duration::from_secs(7));
+    ctrl.on_manual_bitrate(8_000_000, t0 + Duration::from_secs(8));
     assert_eq!(
-        ctrl.on_probe(t0 + Duration::from_secs(10), 6, Some(22_000)),
+        ctrl.on_probe(t0 + Duration::from_secs(12), 7, Some(22_000)),
         None
     );
 }
@@ -211,9 +217,9 @@ fn relay_rtt_controller_ages_min_rtt_after_permanent_baseline_shift() {
     }
     assert!(ctrl.current_bps < 14_000_000);
 
-    // 3) 达到 10s 窗口后 min_rtt_us 自动老化刷新为 75ms，后续 75ms 探测可快速爬坡恢复满额
+    // 3) 达到 10s 窗口后 min_rtt_us 自动老化刷新为 75ms，后续 75ms 探测按阻尼节拍平滑恢复满额
     let mut recovered = false;
-    for sec in 11..=30 {
+    for sec in 11..=50 {
         pong += 1;
         if let Some(next) = ctrl.on_probe(t0 + Duration::from_secs(sec), pong, Some(75_000)) {
             if next > RELAY_RTT_MIN_BITRATE_BPS {
@@ -226,6 +232,380 @@ fn relay_rtt_controller_ages_min_rtt_after_permanent_baseline_shift() {
         "min_rtt aging must allow recovery after baseline shift"
     );
     assert_eq!(ctrl.current_bps, 14_000_000);
+}
+
+#[test]
+fn direct_bwe_controller_is_silent_on_clean_links_and_smoothly_adapts_on_congestion() {
+    let t0 = Instant::now();
+    let mut ctrl = DirectBweController::new(14_000_000, t0);
+    let mut arr = 0u64;
+    let mut nacks = 0u64;
+
+    // 1) 干净 UDP 链路（0%–0.8% 区间丢包 + 稳定 11ms RTT）：60 秒全程静默，零码率震荡！
+    let mut pong = 0u64;
+    for sec in 1..=60u64 {
+        pong += 1;
+        let rtt = 11_000 + (sec % 3) * 1_000;
+        if sec % 10 == 0 {
+            arr += 992;
+            nacks += 8; // 0.8% < 1%
+        } else {
+            arr += 1_000;
+        }
+        assert_eq!(
+            ctrl.on_probe(
+                t0 + Duration::from_secs(sec),
+                pong,
+                Some(rtt),
+                Some((arr, nacks))
+            ),
+            None,
+            "clean link must never oscillate bitrate at sec={sec}"
+        );
+    }
+    assert_eq!(ctrl.current_bps, 14_000_000);
+
+    // 2) 单次孤立区间丢包尖刺（>= 2%）或单次 RTT 尖刺、以及静屏微小分母单包丢失均不误降速。
+    pong += 1;
+    arr += 970;
+    nacks += 30; // 3% 单次尖刺
+    assert_eq!(
+        ctrl.on_probe(
+            t0 + Duration::from_secs(61),
+            pong,
+            Some(11_000),
+            Some((arr, nacks))
+        ),
+        None
+    );
+    pong += 1;
+    arr += 1_000; // 恢复 0%
+    assert_eq!(
+        ctrl.on_probe(
+            t0 + Duration::from_secs(62),
+            pong,
+            Some(11_000),
+            Some((arr, nacks))
+        ),
+        None
+    );
+    pong += 1;
+    arr += 5;
+    nacks += 1; // 静屏微小样本单包丢失（d_nacks=1 < 2）不误杀
+    assert_eq!(
+        ctrl.on_probe(
+            t0 + Duration::from_secs(63),
+            pong,
+            Some(11_000),
+            Some((arr, nacks))
+        ),
+        None
+    );
+    pong += 1;
+    arr += 5;
+    nacks += 1;
+    assert_eq!(
+        ctrl.on_probe(
+            t0 + Duration::from_secs(64),
+            pong,
+            Some(11_000),
+            Some((arr, nacks))
+        ),
+        None
+    );
+    pong += 1;
+    arr += 1_000;
+    assert_eq!(
+        ctrl.on_probe(
+            t0 + Duration::from_secs(65),
+            pong,
+            Some(90_000),
+            Some((arr, nacks))
+        ),
+        None
+    );
+    pong += 1;
+    arr += 1_000;
+    assert_eq!(
+        ctrl.on_probe(
+            t0 + Duration::from_secs(66),
+            pong,
+            Some(11_000),
+            Some((arr, nacks))
+        ),
+        None
+    );
+    assert_eq!(ctrl.current_bps, 14_000_000);
+
+    // 3) 持续区间丢包（>= 2% 连续 2 次探测）→ 平滑回退 ×0.80 = 11.2 Mbps。
+    pong += 1;
+    arr += 975;
+    nacks += 25; // 2.5%
+    assert_eq!(
+        ctrl.on_probe(
+            t0 + Duration::from_secs(67),
+            pong,
+            Some(11_000),
+            Some((arr, nacks))
+        ),
+        None
+    );
+    pong += 1;
+    arr += 975;
+    nacks += 25; // 2.5%
+    assert_eq!(
+        ctrl.on_probe(
+            t0 + Duration::from_secs(68),
+            pong,
+            Some(11_000),
+            Some((arr, nacks))
+        ),
+        Some(11_200_000)
+    );
+
+    // 4) 中性区间（1% <= loss < 2%）保持观望，既不继续降速也不抢先爬坡。
+    for sec in 69..=74u64 {
+        pong += 1;
+        arr += 985;
+        nacks += 15; // 1.5%
+        assert_eq!(
+            ctrl.on_probe(
+                t0 + Duration::from_secs(sec),
+                pong,
+                Some(11_000),
+                Some((arr, nacks))
+            ),
+            None
+        );
+    }
+    assert_eq!(ctrl.current_bps, 11_200_000);
+
+    // 5) 连续 4 次干净探测（含静屏 delta_total == 0 视作干净，且距上次调整 >= 4s）后温和回升 +12.5% = 12.6M。
+    for sec in 75..=77u64 {
+        pong += 1;
+        assert_eq!(
+            ctrl.on_probe(
+                t0 + Duration::from_secs(sec),
+                pong,
+                Some(12_000),
+                Some((arr, nacks))
+            ),
+            None
+        );
+    }
+    pong += 1;
+    assert_eq!(
+        ctrl.on_probe(
+            t0 + Duration::from_secs(78),
+            pong,
+            Some(12_000),
+            Some((arr, nacks))
+        ),
+        Some(12_600_000)
+    );
+
+    // 6) 强 RTT 膨胀（> min_rtt + 45ms && > 2*min_rtt 连续 2 次探测）→ ×0.80 = 10.08M；
+    //    连续持续拥塞绝不跌破 2 Mbps 下限。
+    pong += 1;
+    arr += 1_000;
+    assert_eq!(
+        ctrl.on_probe(
+            t0 + Duration::from_secs(79),
+            pong,
+            Some(80_000),
+            Some((arr, nacks))
+        ),
+        None
+    );
+    pong += 1;
+    arr += 1_000;
+    assert_eq!(
+        ctrl.on_probe(
+            t0 + Duration::from_secs(80),
+            pong,
+            Some(80_000),
+            Some((arr, nacks))
+        ),
+        Some(10_080_000)
+    );
+    let mut sec = 80u64;
+    for _ in 0..30 {
+        sec += 1;
+        pong += 1;
+        arr += 950;
+        nacks += 50; // 5%
+        let _ = ctrl.on_probe(
+            t0 + Duration::from_secs(sec),
+            pong,
+            Some(11_000),
+            Some((arr, nacks)),
+        );
+    }
+    assert_eq!(ctrl.current_bps, DIRECT_BWE_MIN_BITRATE_BPS);
+}
+
+#[test]
+fn direct_bwe_interval_loss_avoids_death_spiral_and_detects_late_session_burst() {
+    let t0 = Instant::now();
+
+    // Failure mode A：会话早期 2s Wi-Fi 突发 5% 丢包（100 nacks / 2,000 pkts），随后真实丢包归零，
+    // 轻载桌面每拍仅 +20 arrivals（终身累计丢包仍高达 ~4.5% >> 2%）：
+    // 区间增量丢包必须立即识别为 0% 干净链路，绝不陷入 2 Mbps 死亡螺旋，并温和恢复回 14 Mbps！
+    let mut ctrl_a = DirectBweController::new(14_000_000, t0);
+    assert_eq!(
+        ctrl_a.on_probe(
+            t0 + Duration::from_secs(1),
+            1,
+            Some(12_000),
+            Some((950, 50))
+        ),
+        None
+    );
+    assert_eq!(
+        ctrl_a.on_probe(
+            t0 + Duration::from_secs(2),
+            2,
+            Some(12_000),
+            Some((1_900, 100))
+        ),
+        Some(11_200_000)
+    );
+    let mut arr = 1_900u64;
+    let nacks = 100u64; // 终身累计丢包仍为 ~4.5%，但增量 nacks == 0！
+    for sec in 3..=20u64 {
+        arr += 20;
+        let _ = ctrl_a.on_probe(
+            t0 + Duration::from_secs(sec),
+            sec,
+            Some(12_000),
+            Some((arr, nacks)),
+        );
+        assert!(
+            ctrl_a.current_bps >= 11_200_000,
+            "zero real loss must never death-spiral below 11.2M at sec={sec}, got {}",
+            ctrl_a.current_bps
+        );
+    }
+    assert_eq!(
+        ctrl_a.current_bps, 14_000_000,
+        "clean interval loss must recover to cap_bps even when lifetime loss stays >4%"
+    );
+
+    // Failure mode B：长时间干净串流积累 1,000,000 arrivals 后突发 10% 真实丢包（每拍 +2,700 arr / +300 nacks，
+    // 终身累计丢包仅 0.0006 << 0.02）：区间增量丢包必须立刻识别 10% 丢包并触发平滑回退！
+    let mut ctrl_b = DirectBweController::new(14_000_000, t0);
+    assert_eq!(
+        ctrl_b.on_probe(
+            t0 + Duration::from_secs(1),
+            1,
+            Some(11_000),
+            Some((1_000_000, 0))
+        ),
+        None
+    );
+    assert_eq!(
+        ctrl_b.on_probe(
+            t0 + Duration::from_secs(3),
+            2,
+            Some(11_000),
+            Some((1_002_700, 300))
+        ),
+        None
+    );
+    assert_eq!(
+        ctrl_b.on_probe(
+            t0 + Duration::from_secs(4),
+            3,
+            Some(11_000),
+            Some((1_005_400, 600))
+        ),
+        Some(11_200_000),
+        "10% real burst after 1M clean arrivals must trigger backoff immediately"
+    );
+
+    // 底层计数器复位（例如重连/切径新建 QuicTransport 使 arrivals < prev_arrivals）不得下溢或误降速。
+    assert_eq!(
+        ctrl_b.on_probe(t0 + Duration::from_secs(5), 4, Some(11_000), Some((120, 0))),
+        None
+    );
+    assert_eq!(ctrl_b.current_bps, 11_200_000);
+}
+
+#[test]
+fn direct_bwe_path_switch_ignores_stale_initial_probe_and_syncs_fresh_upgrade_probe() {
+    let t0 = Instant::now();
+
+    // 1) P2p (初始 BwProbe=6M) → Relay → P2p（Host 已恢复 14M）：
+    //    `initial_probe_already_settled == true` 时绝不得把陈旧 6M 回灌到新的 DirectBweController，
+    //    干净链路全程保持 14M 零降速！
+    let mut restored_p2p = sync_direct_bwe_ctrl_on_path_switch(
+        TransportPathKind::P2p,
+        14_000_000,
+        t0,
+        20,
+        Some((5_000, 50)),
+        true,
+    )
+    .expect("P2p path must activate DirectBweController");
+    restored_p2p.sync_initial_probe_bitrate(Some(6_000_000), t0 + Duration::from_secs(1));
+    assert_eq!(restored_p2p.current_bps, 14_000_000);
+    // 旧 pong <= 20 被忽略，之后连续 10 次干净探测保持 14M 不发任何降速/爬坡
+    assert_eq!(
+        restored_p2p.on_probe(
+            t0 + Duration::from_secs(1),
+            20,
+            Some(99_000),
+            Some((5_000, 500))
+        ),
+        None
+    );
+    for step in 1..=10u64 {
+        assert_eq!(
+            restored_p2p.on_probe(
+                t0 + Duration::from_secs(1 + step),
+                20 + step,
+                Some(12_000),
+                Some((5_000 + step * 500, 50)),
+            ),
+            None
+        );
+    }
+    assert_eq!(restored_p2p.current_bps, 14_000_000);
+
+    // 2) 首次 Relay → P2p 升级（此前从未跑过 BwProbe，initial_probe_already_settled == false）：
+    //    新结算的 BwProbe(8M) 正常同步为基线，拥塞从 8M 回退至 6.4M（绝不反跳至 11.2M），手动码率覆盖生效。
+    let mut first_p2p = sync_direct_bwe_ctrl_on_path_switch(
+        TransportPathKind::P2p,
+        14_000_000,
+        t0,
+        10,
+        Some((0, 0)),
+        false,
+    )
+    .expect("first P2p upgrade must activate DirectBweController");
+    first_p2p.sync_initial_probe_bitrate(Some(8_000_000), t0 + Duration::from_secs(1));
+    assert_eq!(first_p2p.current_bps, 8_000_000);
+    assert_eq!(
+        first_p2p.on_probe(
+            t0 + Duration::from_secs(4),
+            11,
+            Some(11_000),
+            Some((970, 30))
+        ),
+        None
+    );
+    assert_eq!(
+        first_p2p.on_probe(
+            t0 + Duration::from_secs(5),
+            12,
+            Some(11_000),
+            Some((1_940, 60))
+        ),
+        Some(6_400_000)
+    );
+    first_p2p.on_manual_bitrate(10_000_000, t0 + Duration::from_secs(6));
+    assert_eq!(first_p2p.cap_bps, 10_000_000);
+    assert_eq!(first_p2p.current_bps, 10_000_000);
 }
 
 #[test]
@@ -256,6 +636,10 @@ fn initial_bw_probe_runs_only_for_p2p_and_relay_rtt_ctrl_syncs_on_path_switch() 
     assert!(sync_relay_rtt_ctrl_for_path(TransportPathKind::Lan, 14_000_000, t0).is_none());
     assert!(sync_relay_rtt_ctrl_for_path(TransportPathKind::MtlsLan, 14_000_000, t0).is_none());
     assert!(sync_relay_rtt_ctrl_for_path(TransportPathKind::P2p, 14_000_000, t0).is_none());
+    assert!(sync_direct_bwe_ctrl_for_path(TransportPathKind::Lan, 14_000_000, t0).is_some());
+    assert!(sync_direct_bwe_ctrl_for_path(TransportPathKind::MtlsLan, 14_000_000, t0).is_some());
+    assert!(sync_direct_bwe_ctrl_for_path(TransportPathKind::P2p, 14_000_000, t0).is_some());
+    assert!(sync_direct_bwe_ctrl_for_path(TransportPathKind::Relay, 14_000_000, t0).is_none());
 
     let mut ctrl = sync_relay_rtt_ctrl_for_path(TransportPathKind::Relay, 12_000_000, t0)
         .expect("Relay path must activate RelayRttController");

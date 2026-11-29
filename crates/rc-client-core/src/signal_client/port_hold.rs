@@ -231,6 +231,10 @@ impl Transport for P2pHeldTransport {
         self.conn.tx_dropped_datagrams()
     }
 
+    fn rx_loss_counters(&self) -> Option<(u64, u64)> {
+        self.conn.rx_loss_counters()
+    }
+
     fn reliable_tx_queued_len(&self) -> usize {
         self.conn.reliable_tx_queued_len()
     }

@@ -1576,6 +1576,11 @@ impl Transport for QuicTransport {
         pacer_dropped.saturating_add(self.shared.datagram_send_errors.load(Ordering::Relaxed))
     }
 
+    fn rx_loss_counters(&self) -> Option<(u64, u64)> {
+        let loss = self.loss.lock().expect("loss");
+        Some((loss.arrivals(), loss.nacks()))
+    }
+
     fn reliable_tx_queued_len(&self) -> usize {
         self.shared.reliable_tx_queued.load(Ordering::Acquire)
     }

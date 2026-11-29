@@ -28,8 +28,21 @@ pub(in crate::session_bridge) const P2P_DIRECT_HANDSHAKE_TIMEOUT: Duration = Dur
 pub(in crate::session_bridge) const RELAY_RTT_MIN_BITRATE_BPS: u32 = 2_000_000;
 const RELAY_RTT_INFLATE_ABS_US: u64 = 45_000;
 const RELAY_RTT_BACKOFF_COOLDOWN: Duration = Duration::from_secs(2);
-const RELAY_RTT_RAMP_COOLDOWN: Duration = Duration::from_secs(1);
+const RELAY_RTT_RAMP_COOLDOWN: Duration = Duration::from_secs(3);
 const RELAY_RTT_MIN_WINDOW: Duration = Duration::from_secs(10);
+
+pub(in crate::session_bridge) const DIRECT_BWE_MIN_BITRATE_BPS: u32 = 2_000_000;
+const DIRECT_BWE_LOSS_TRIGGER: f32 = 0.02;
+const DIRECT_BWE_LOSS_CLEAN: f32 = 0.01;
+const DIRECT_BWE_RTT_INFLATE_ABS_US: u64 = 45_000;
+const DIRECT_BWE_RTT_CLEAN_ABS_US: u64 = 15_000;
+const DIRECT_BWE_BACKOFF_COOLDOWN: Duration = Duration::from_secs(2);
+const DIRECT_BWE_RAMP_COOLDOWN: Duration = Duration::from_secs(4);
+const DIRECT_BWE_MIN_RTT_WINDOW: Duration = Duration::from_secs(10);
+const DIRECT_BWE_CONGESTED_PROBES: u32 = 2;
+const DIRECT_BWE_CLEAN_PROBES: u32 = 4;
+const DIRECT_BWE_MIN_LOSS_SAMPLES: u64 = 16;
+const DIRECT_BWE_MIN_LOSS_NACKS: u64 = 2;
 
 /// 控制端 TCP Relay 基于 `ProbePong` RTT 膨胀的辅助调速器（捕获 Server→Client 段 TCP 队列膨胀）。
 pub(in crate::session_bridge) struct RelayRttController {
@@ -58,6 +71,10 @@ impl RelayRttController {
             last_pongs: 0,
             last_adjust: now,
         }
+    }
+
+    pub(in crate::session_bridge) fn seed_last_pongs(&mut self, pongs: u64) {
+        self.last_pongs = pongs;
     }
 
     pub(in crate::session_bridge) fn on_manual_bitrate(&mut self, bps: u32, now: Instant) {
@@ -134,7 +151,209 @@ impl RelayRttController {
                 && self.current_bps < self.cap_bps
                 && now.saturating_duration_since(self.last_adjust) >= RELAY_RTT_RAMP_COOLDOWN
             {
-                let step = (self.current_bps / 3).max(2_000_000);
+                let step = (self.current_bps / 8).max(500_000);
+                let next = self.current_bps.saturating_add(step).min(self.cap_bps);
+                self.last_adjust = now;
+                self.clean_probes = 0;
+                if next != self.current_bps {
+                    self.current_bps = next;
+                    return Some(next);
+                }
+            }
+        } else {
+            self.clean_probes = 0;
+        }
+
+        None
+    }
+}
+
+/// 控制端 UDP P2P / LAN 温和运行期拥塞控制器：
+/// - 干净链路（探针区间增量丢包 `< 1%` 且 RTT 稳定）下完全静默，零码率震荡；
+/// - 基于底层 `rx_loss_counters()` 计算探针区间增量丢包率（杜绝终身累计 `loss_rate` 导致的早期抖动锁死低码率或长会话失敏）；
+/// - 持续区间丢包（`>= 2%` 连续 2 次探测）或强 RTT 膨胀（`rtt > min_rtt + 45ms && rtt > 2 * min_rtt`
+///   连续 2 次探测）时平滑回退 `×0.80`（下限 2 Mbps）；
+/// - 连续 4 次干净探测且冷却 `>= 4s` 后以 `+12.5%`（最低 +500 kbps）温和回升至 `cap_bps`。
+pub(in crate::session_bridge) struct DirectBweController {
+    min_rtt_us: Option<u64>,
+    min_rtt_updated_at: Option<Instant>,
+    window_min_rtt_us: Option<u64>,
+    pub(in crate::session_bridge) cap_bps: u32,
+    pub(in crate::session_bridge) current_bps: u32,
+    congested_probes: u32,
+    clean_probes: u32,
+    last_pongs: u64,
+    last_loss_counters: Option<(u64, u64)>,
+    last_adjust: Instant,
+    initial_probe_synced: bool,
+}
+
+impl DirectBweController {
+    pub(in crate::session_bridge) fn new(initial_bps: u32, now: Instant) -> Self {
+        let cap = initial_bps.max(1);
+        Self {
+            min_rtt_us: None,
+            min_rtt_updated_at: None,
+            window_min_rtt_us: None,
+            cap_bps: cap,
+            current_bps: cap,
+            congested_probes: 0,
+            clean_probes: 0,
+            last_pongs: 0,
+            last_loss_counters: None,
+            last_adjust: now,
+            initial_probe_synced: false,
+        }
+    }
+
+    pub(in crate::session_bridge) fn seed_last_pongs(&mut self, pongs: u64) {
+        self.last_pongs = pongs;
+    }
+
+    pub(in crate::session_bridge) fn seed_loss_counters(&mut self, counters: Option<(u64, u64)>) {
+        self.last_loss_counters = counters;
+    }
+
+    pub(in crate::session_bridge) fn mark_initial_probe_synced(&mut self) {
+        self.initial_probe_synced = true;
+    }
+
+    pub(in crate::session_bridge) fn on_manual_bitrate(&mut self, bps: u32, now: Instant) {
+        let v = bps.max(1);
+        self.cap_bps = v;
+        self.current_bps = v;
+        self.congested_probes = 0;
+        self.clean_probes = 0;
+        self.last_adjust = now;
+        self.initial_probe_synced = true;
+    }
+
+    pub(in crate::session_bridge) fn sync_initial_probe_bitrate(
+        &mut self,
+        initial_probe_bps: Option<u32>,
+        now: Instant,
+    ) {
+        if self.initial_probe_synced {
+            return;
+        }
+        if let Some(bps) = initial_probe_bps {
+            self.initial_probe_synced = true;
+            let clamped = bps.clamp(1, self.cap_bps);
+            if clamped < self.current_bps {
+                self.current_bps = clamped;
+                self.congested_probes = 0;
+                self.clean_probes = 0;
+                self.last_adjust = now;
+            }
+        }
+    }
+
+    pub(in crate::session_bridge) fn on_probe(
+        &mut self,
+        now: Instant,
+        pongs_received: u64,
+        rtt_us: Option<u64>,
+        rx_loss_counters: Option<(u64, u64)>,
+    ) -> Option<u32> {
+        if pongs_received <= self.last_pongs {
+            return None;
+        }
+        self.last_pongs = pongs_received;
+
+        let (d_total, d_nacks) = match rx_loss_counters {
+            Some((arrivals, nacks)) => {
+                let prev = self.last_loss_counters.replace((arrivals, nacks));
+                let (d_arr, d_nk) = match prev {
+                    Some((prev_arr, prev_nk)) => {
+                        if arrivals < prev_arr || nacks < prev_nk {
+                            // 底层传输重建或切径导致计数器复位：本区间直接按当前增量计。
+                            (arrivals, nacks)
+                        } else {
+                            (arrivals - prev_arr, nacks - prev_nk)
+                        }
+                    }
+                    None => (arrivals, nacks),
+                };
+                (d_arr.saturating_add(d_nk), d_nk)
+            }
+            None => (0, 0),
+        };
+        let interval_loss = if d_total == 0 {
+            0.0
+        } else {
+            d_nacks as f32 / d_total as f32
+        };
+        let high_loss = d_nacks >= DIRECT_BWE_MIN_LOSS_NACKS
+            && interval_loss >= DIRECT_BWE_LOSS_TRIGGER
+            && (d_total >= DIRECT_BWE_MIN_LOSS_SAMPLES || interval_loss >= 0.25);
+        let loss_clean = d_nacks == 0 || interval_loss < DIRECT_BWE_LOSS_CLEAN;
+
+        let rtt_pair = rtt_us.map(|rtt| {
+            let min_rtt = match (self.min_rtt_us, self.min_rtt_updated_at) {
+                (Some(m), Some(updated_at)) => {
+                    if rtt <= m {
+                        self.min_rtt_us = Some(rtt);
+                        self.min_rtt_updated_at = Some(now);
+                        self.window_min_rtt_us = None;
+                        rtt
+                    } else {
+                        let candidate = self.window_min_rtt_us.map_or(rtt, |w| w.min(rtt));
+                        if now.saturating_duration_since(updated_at) >= DIRECT_BWE_MIN_RTT_WINDOW {
+                            self.min_rtt_us = Some(candidate);
+                            self.min_rtt_updated_at = Some(now);
+                            self.window_min_rtt_us = None;
+                            candidate
+                        } else {
+                            self.window_min_rtt_us = Some(candidate);
+                            m
+                        }
+                    }
+                }
+                _ => {
+                    self.min_rtt_us = Some(rtt);
+                    self.min_rtt_updated_at = Some(now);
+                    self.window_min_rtt_us = None;
+                    rtt
+                }
+            };
+            (rtt, min_rtt)
+        });
+
+        let rtt_inflated = rtt_pair.is_some_and(|(rtt, min_rtt)| {
+            rtt > min_rtt.saturating_add(DIRECT_BWE_RTT_INFLATE_ABS_US)
+                && rtt > min_rtt.saturating_mul(2)
+        });
+
+        if high_loss || rtt_inflated {
+            self.clean_probes = 0;
+            self.congested_probes = self.congested_probes.saturating_add(1);
+            if self.congested_probes >= DIRECT_BWE_CONGESTED_PROBES
+                && now.saturating_duration_since(self.last_adjust) >= DIRECT_BWE_BACKOFF_COOLDOWN
+            {
+                let floor = DIRECT_BWE_MIN_BITRATE_BPS.min(self.cap_bps).max(1);
+                let next = ((u64::from(self.current_bps).saturating_mul(4) / 5) as u32)
+                    .clamp(floor, self.cap_bps);
+                self.last_adjust = now;
+                self.congested_probes = 0;
+                if next != self.current_bps {
+                    self.current_bps = next;
+                    return Some(next);
+                }
+            }
+            return None;
+        }
+
+        self.congested_probes = 0;
+        let rtt_clean = rtt_pair.is_some_and(|(rtt, min_rtt)| {
+            rtt <= min_rtt.saturating_add(DIRECT_BWE_RTT_CLEAN_ABS_US)
+        });
+        if loss_clean && rtt_clean {
+            self.clean_probes = self.clean_probes.saturating_add(1);
+            if self.clean_probes >= DIRECT_BWE_CLEAN_PROBES
+                && self.current_bps < self.cap_bps
+                && now.saturating_duration_since(self.last_adjust) >= DIRECT_BWE_RAMP_COOLDOWN
+            {
+                let step = (self.current_bps / 8).max(500_000);
                 let next = self.current_bps.saturating_add(step).min(self.cap_bps);
                 self.last_adjust = now;
                 self.clean_probes = 0;
@@ -170,6 +389,36 @@ pub(in crate::session_bridge) fn sync_relay_rtt_ctrl_for_path(
     now: Instant,
 ) -> Option<RelayRttController> {
     (path_kind == TransportPathKind::Relay).then(|| RelayRttController::new(target_bps.max(1), now))
+}
+
+pub(in crate::session_bridge) fn sync_direct_bwe_ctrl_for_path(
+    path_kind: TransportPathKind,
+    target_bps: u32,
+    now: Instant,
+) -> Option<DirectBweController> {
+    matches!(
+        path_kind,
+        TransportPathKind::P2p | TransportPathKind::Lan | TransportPathKind::MtlsLan
+    )
+    .then(|| DirectBweController::new(target_bps.max(1), now))
+}
+
+pub(in crate::session_bridge) fn sync_direct_bwe_ctrl_on_path_switch(
+    path_kind: TransportPathKind,
+    target_bps: u32,
+    now: Instant,
+    last_pongs: u64,
+    loss_counters: Option<(u64, u64)>,
+    initial_probe_already_settled: bool,
+) -> Option<DirectBweController> {
+    sync_direct_bwe_ctrl_for_path(path_kind, target_bps, now).map(|mut ctrl| {
+        ctrl.seed_last_pongs(last_pongs);
+        ctrl.seed_loss_counters(loss_counters);
+        if initial_probe_already_settled {
+            ctrl.mark_initial_probe_synced();
+        }
+        ctrl
+    })
 }
 
 /// 计算实际生效的连接模式（保留 `force_relay: true` 向后兼容强制映射至 `ConnectionMode::TcpRelay`）。

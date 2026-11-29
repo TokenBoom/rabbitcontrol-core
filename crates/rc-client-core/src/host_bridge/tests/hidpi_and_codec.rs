@@ -6,22 +6,28 @@ fn compute_hidpi_stream_target_covers_retina_4k_5k_and_non_hidpi() {
     // 14" MBP (1512×982 logical / 3024×1964 backing)
     let mbp14_log = Resolution::new(1512, 982);
     let mbp14_back = Some(Resolution::new(3024, 1964));
-    // @60fps & @90fps HEVC -> 1:1 物理像素直出（零缩放）
+    // @60fps HEVC -> 保留 600M px/s 标准刷新率预算，1:1 物理像素直出（零缩放）
     assert_eq!(
         compute_hidpi_stream_target(mbp14_log, mbp14_back, 60, rc_encode::Codec::Hevc),
         Resolution::new(3024, 1964)
     );
-    assert_eq!(
-        compute_hidpi_stream_target(mbp14_log, mbp14_back, 90, rc_encode::Codec::Hevc),
-        Resolution::new(3024, 1964)
+    // @90fps HEVC -> 收窄至 320M px/s 高刷稳态预算内（<= 320_000_000 / 90）且高于逻辑分辨率
+    let mbp14_hevc_90 =
+        compute_hidpi_stream_target(mbp14_log, mbp14_back, 90, rc_encode::Codec::Hevc);
+    assert!(mbp14_hevc_90.width > 1512 && mbp14_hevc_90.height > 982);
+    assert!(mbp14_hevc_90.width < 3024 && mbp14_hevc_90.height < 1964);
+    assert!(
+        u64::from(mbp14_hevc_90.width) * u64::from(mbp14_hevc_90.height)
+            <= display_ctrl::HEVC_HIGH_REFRESH_MAX_PIXEL_RATE / 90
     );
-    // @120fps HEVC -> 收窄至 600M px/s 预算内（<= 5_000_000 px）且高于逻辑分辨率
+    // @120fps HEVC -> 收窄至 320M px/s 高刷稳态预算内（<= ~2.66M px，~2026×1316）且高于逻辑分辨率
     let mbp14_hevc_120 =
         compute_hidpi_stream_target(mbp14_log, mbp14_back, 120, rc_encode::Codec::Hevc);
     assert!(mbp14_hevc_120.width > 1512 && mbp14_hevc_120.height > 982);
     assert!(mbp14_hevc_120.width < 3024 && mbp14_hevc_120.height < 1964);
     assert!(
-        u64::from(mbp14_hevc_120.width) * u64::from(mbp14_hevc_120.height) <= 600_000_000 / 120
+        u64::from(mbp14_hevc_120.width) * u64::from(mbp14_hevc_120.height)
+            <= display_ctrl::HEVC_HIGH_REFRESH_MAX_PIXEL_RATE / 120
     );
     // @60/90/120fps H.264 -> 按 280M px/s 预算适配
     for fps in [60u32, 90, 120] {
@@ -257,7 +263,7 @@ fn client_media_caps_and_fps_change_adapt_hidpi_physical_resolution_within_codec
         "HiDPI 3024×1964 + ClientMediaCaps(HEVC)@60fps 应自动升级为 3024×1964"
     );
 
-    // 2) 切到 120fps 时收窄至 HEVC 600M px/s 预算内 (<= 600_000_000 / 120) 而不改系统逻辑分辨率。
+    // 2) 切到 120fps 时收窄至 HEVC 320M px/s 高刷稳态预算内 (<= 320_000_000 / 120) 而不改系统逻辑分辨率。
     let set_fps = display_ctrl::encode_display_ctrl(&DisplayControlMsg::SetStream {
         width: 0,
         height: 0,
@@ -303,7 +309,7 @@ fn client_media_caps_and_fps_change_adapt_hidpi_physical_resolution_within_codec
                         );
                         assert!(
                             u64::from(current_width) * u64::from(current_height)
-                                <= 600_000_000 / 120
+                                <= display_ctrl::HEVC_HIGH_REFRESH_MAX_PIXEL_RATE / 120
                         );
                         saw_hevc_120 = true;
                     }
@@ -313,7 +319,7 @@ fn client_media_caps_and_fps_change_adapt_hidpi_physical_resolution_within_codec
     }
     assert!(
         saw_hevc_120,
-        "切到 120fps 后应收窄至 HEVC 600M px/s 预算内并保持逻辑分辨率 1512×982"
+        "切到 120fps 后应收窄至 HEVC 320M px/s 高刷稳态预算内并保持逻辑分辨率 1512×982"
     );
 
     // 3) 切到 H.264@120fps 时按 280M px/s 预算适配。
@@ -706,16 +712,23 @@ fn hidpi_codec_decode_failed_rescales_hevc_to_h264_budget() {
             supports_ext_codec_flags: true,
         },
     );
+    let expected_hevc_90 = compute_hidpi_stream_target(
+        Resolution::new(1512, 982),
+        Some(Resolution::new(3024, 1964)),
+        90,
+        rc_encode::Codec::Hevc,
+    );
     let hevc_msgs = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
         matches!(
             m,
             DisplayControlMsg::Capabilities {
-                current_width: 3024,
-                current_height: 1964,
+                current_width,
+                current_height,
                 current_fps: 90,
                 current_codec: Some(c),
                 ..
             } if c == "hevc"
+                && (*current_width, *current_height) == (expected_hevc_90.width, expected_hevc_90.height)
         )
     });
     let hevc_gen = hevc_msgs
@@ -727,7 +740,7 @@ fn hidpi_codec_decode_failed_rescales_hevc_to_h264_budget() {
             } => Some(*codec_generation),
             _ => None,
         })
-        .expect("expected HEVC 3024x1964@90fps Capabilities");
+        .expect("expected HEVC@90fps Capabilities");
 
     let expected_h264_90 = compute_hidpi_stream_target(
         Resolution::new(1512, 982),
@@ -735,7 +748,8 @@ fn hidpi_codec_decode_failed_rescales_hevc_to_h264_budget() {
         90,
         rc_encode::Codec::H264,
     );
-    assert!(expected_h264_90.width < 3024 && expected_h264_90.height < 1964);
+    assert!(expected_h264_90.width < expected_hevc_90.width);
+    assert!(expected_h264_90.height < expected_hevc_90.height);
     assert!(
         u64::from(expected_h264_90.width) * u64::from(expected_h264_90.height) <= 280_000_000 / 90
     );

@@ -120,9 +120,10 @@ fn host_stores_controller_meta_and_allows_legacy_clients_without_it() {
 #[test]
 fn compute_pacing_rate_bps_scales_with_bitrate_without_200mbps_floor() {
     assert_eq!(compute_pacing_rate_bps(2_000_000), 8_000_000);
-    assert_eq!(compute_pacing_rate_bps(14_000_000), 21_000_000);
-    assert_eq!(compute_pacing_rate_bps(40_000_000), 60_000_000);
-    assert_eq!(compute_pacing_rate_bps(150_000_000), 225_000_000);
+    assert_eq!(compute_pacing_rate_bps(4_000_000), 8_000_000);
+    assert_eq!(compute_pacing_rate_bps(14_000_000), 28_000_000);
+    assert_eq!(compute_pacing_rate_bps(40_000_000), 80_000_000);
+    assert_eq!(compute_pacing_rate_bps(150_000_000), 300_000_000);
 }
 
 #[test]

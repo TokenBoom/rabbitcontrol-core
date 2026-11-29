@@ -6,7 +6,7 @@
 //! - **Tile 级局部状态机（修正 #2）**：按 `128×128` 网格独立追踪每个 Tile 的脏区与静止时长，
 //!   终端 500ms 闪烁光标仅失效相交的 1 个 Tile，周围 95% 静止代码区稳定保持无损锐利态；
 //! - **输入优先毫秒级抢占与令牌桶限速（修正 #5）**：单片载荷上限 `<= 24 KiB`（超限自动细分子块或跳过），
-//!   按估算带宽 20%–30%（带硬上限）限速发送，收到任意输入事件或新动态帧立刻清空队列并递增
+//!   按估算带宽 10%–30%（默认 15%，带 384 KiB/s 硬上限）限速发送，收到任意输入事件或新动态帧立刻清空队列并递增
 //!   `cancel_generation`，弱网（丢包 `>= 1%` 或带宽 `< 2 Mbps`）或「极速低延迟」模式自动暂停；
 //! - **接收端时序一致性守卫**：严格校验 `stream_epoch` 与单 Tile `tile_last_dynamic_seq`，
 //!   拦截过期/乱序补丁防止画面倒退，并提供可观测 [`StillRefineMetrics`]。
@@ -29,7 +29,7 @@ use crate::display_ctrl::{base64_decode, base64_encode, DisplayControlMsg};
 pub const DEFAULT_TILE_SIZE: u32 = 128;
 
 /// 触发静止无损细化的默认静止等待时长（毫秒）。
-pub const DEFAULT_STILL_DELAY_MS: u64 = 200;
+pub const DEFAULT_STILL_DELAY_MS: u64 = 500;
 
 /// 单个无损 Tile 压缩载荷的硬上限（24 KiB，保“起手第一帧”与控制面零拥塞）。
 pub const MAX_STILL_TILE_PAYLOAD_BYTES: usize = 24 * 1024;
@@ -46,17 +46,17 @@ pub const STILL_REFINE_MIN_BANDWIDTH_BPS: u32 = 2_000_000;
 /// 弱网门控：丢包率达到或超过该阈值（1%）时自动暂停静止补帧。
 pub const STILL_REFINE_MAX_LOSS_RATE: f32 = 0.01;
 
-/// 令牌桶允许占用估算可用带宽的最小比例（20%）。
-pub const MIN_BANDWIDTH_SHARE_PCT: u8 = 20;
+/// 令牌桶允许占用估算可用带宽的最小比例（10%）。
+pub const MIN_BANDWIDTH_SHARE_PCT: u8 = 10;
 
-/// 令牌桶允许占用估算可用带宽的默认比例（25%）。
-pub const DEFAULT_BANDWIDTH_SHARE_PCT: u8 = 25;
+/// 令牌桶允许占用估算可用带宽的默认比例（15%）。
+pub const DEFAULT_BANDWIDTH_SHARE_PCT: u8 = 15;
 
 /// 令牌桶允许占用估算可用带宽的最大比例（30%）。
 pub const MAX_BANDWIDTH_SHARE_PCT: u8 = 30;
 
-/// 令牌桶绝对发送速率硬上限（2 MiB/s，防止高带宽局域网突发挤占媒体流）。
-pub const HARD_MAX_PACING_BYTES_PER_SEC: usize = 2 * 1024 * 1024;
+/// 令牌桶绝对发送速率硬上限（384 KiB/s ≈ 3.1 Mbps，防止 Stream A 补帧尖峰挤占媒体流）。
+pub const HARD_MAX_PACING_BYTES_PER_SEC: usize = 384 * 1024;
 
 /// 令牌桶最大突发深度硬上限（48 KiB = 2 片最大 Tile）。
 pub const HARD_MAX_BURST_BYTES: usize = MAX_STILL_TILE_PAYLOAD_BYTES * 2;
@@ -739,17 +739,17 @@ fn encode_tile_subdivide_recursive(
 /// 静止无损补帧策略配置。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StillRefineConfig {
-    /// Tile 保持静止多久后进入无损细化候选（毫秒，默认 `200ms`）。
+    /// Tile 保持静止多久后进入无损细化候选（毫秒，默认 `500ms`）。
     pub still_delay_ms: u64,
     /// 单 Tile 压缩载荷上限（字节，默认 `24 KiB`）。
     pub max_tile_payload_bytes: usize,
-    /// 令牌桶允许占用的估算可用带宽比例（`20..=30`，默认 `25%`）。
+    /// 令牌桶允许占用的估算可用带宽比例（`10..=30`，默认 `15%`）。
     pub bandwidth_share_pct: u8,
     /// 触发弱网暂停的最低带宽阈值（bps，默认 `2_000_000`）。
     pub min_bandwidth_bps: u32,
     /// 触发弱网暂停的最大容忍丢包率（`>= 0.01` 即 `1%` 时暂停）。
     pub max_loss_rate: f32,
-    /// 令牌桶发送速率绝对硬上限（字节/秒，默认 `2 MiB/s`）。
+    /// 令牌桶发送速率绝对硬上限（字节/秒，默认 `384 KiB/s`）。
     pub hard_max_bytes_per_sec: usize,
     /// 令牌桶突发上限（字节，默认 `48 KiB`）。
     pub hard_max_burst_bytes: usize,
@@ -1208,7 +1208,7 @@ impl StillRefinePacer {
         self.pause_reason().is_none()
     }
 
-    /// 计算当前有效令牌填充速率（字节/秒）：估算可用带宽的 20%–30% 且不超过硬上限。
+    /// 计算当前有效令牌填充速率（字节/秒）：估算可用带宽的 10%–30%（默认 15%）且不超过硬上限。
     pub fn effective_rate_bytes_per_sec(&self) -> usize {
         if !self.can_send() {
             return 0;
@@ -2134,10 +2134,10 @@ mod tests {
         // t = 0ms：全屏首帧到达 -> 全部 135 个 Tile 标脏。
         grid.on_dynamic_frame(0, 1, &[]);
         assert_eq!(grid.dirty_tile_count(), 135);
-        assert!(grid.collect_ready_tiles(150, None, &cfg).is_empty());
+        assert!(grid.collect_ready_tiles(450, None, &cfg).is_empty());
 
-        // t = 200ms：全部 135 个 Tile 满足静止阈值，按距光标 (200, 200) 最近优先排序。
-        let ready = grid.collect_ready_tiles(200, Some((200, 200)), &cfg);
+        // t = 500ms：全部 135 个 Tile 满足静止阈值，按距光标 (200, 200) 最近优先排序。
+        let ready = grid.collect_ready_tiles(500, Some((200, 200)), &cfg);
         assert_eq!(ready.len(), 135);
         assert_eq!(
             (ready[0].col, ready[0].row),
@@ -2150,10 +2150,10 @@ mod tests {
         assert_eq!(grid.refined_tile_count(), 135);
         assert_eq!(grid.dirty_tile_count(), 0);
 
-        // 模拟终端 500ms 周期闪烁光标：仅落在 Tile (1, 1) 内部 (140, 140, 8, 18)。
+        // 模拟终端 600ms 周期闪烁光标：仅落在 Tile (1, 1) 内部 (140, 140, 8, 18)。
         let cursor_rect = Rect::new(140, 140, 8, 18);
         for blink in 1..=5u64 {
-            let blink_ms = blink * 500;
+            let blink_ms = blink * 600;
             let seq = 1 + blink;
             grid.on_dynamic_frame(blink_ms, seq, &[cursor_rect]);
 
@@ -2164,8 +2164,11 @@ mod tests {
             assert!(!grid.tile_at(0, 0).unwrap().dirty);
             assert_eq!(grid.tile_at(0, 0).unwrap().refined_base_seq, Some(1));
 
-            // 200ms 后仅收集到这 1 个光标 Tile。
-            let ready_after = grid.collect_ready_tiles(blink_ms + 200, Some((144, 149)), &cfg);
+            // 500ms 后仅收集到这 1 个光标 Tile。
+            assert!(grid
+                .collect_ready_tiles(blink_ms + 499, Some((144, 149)), &cfg)
+                .is_empty());
+            let ready_after = grid.collect_ready_tiles(blink_ms + 500, Some((144, 149)), &cfg);
             assert_eq!(ready_after.len(), 1);
             assert_eq!((ready_after[0].col, ready_after[0].row), (1, 1));
             assert_eq!(ready_after[0].base_frame_seq, seq);
@@ -2189,9 +2192,16 @@ mod tests {
     fn still_refine_pacer_enforces_rate_weak_net_gating_and_input_preemption() {
         let cfg = StillRefineConfig::default();
         let mut pacer = StillRefinePacer::new(cfg.clone());
-        // 8 Mbps -> 1 MB/s，25% 份额 = 250_000 B/s（即 100ms 产生 25_000 B 令牌）。
+        // 8 Mbps -> 1 MB/s，15% 默认份额 = 150_000 B/s（即 100ms 产生 15_000 B 令牌）。
         pacer.update_network(8_000_000, 0.0);
-        assert_eq!(pacer.effective_rate_bytes_per_sec(), 250_000);
+        assert_eq!(pacer.effective_rate_bytes_per_sec(), 150_000);
+        // 高带宽（100 Mbps）仍受 384 KiB/s 硬上限约束，消除 16 Mbps Stream-A 尖峰。
+        pacer.update_network(100_000_000, 0.0);
+        assert_eq!(
+            pacer.effective_rate_bytes_per_sec(),
+            HARD_MAX_PACING_BYTES_PER_SEC
+        );
+        pacer.update_network(8_000_000, 0.0);
 
         let make_tile = |size: usize| EncodedStillTile {
             stream_epoch: 1,
@@ -2212,11 +2222,11 @@ mod tests {
 
         // t=1000ms 锚定初始时钟，令牌为 0，不能突发发射。
         assert!(pacer.poll_send(1000).is_none());
-        // t=1020ms 仅积累 5_000 B < 10_000 B，继续等待。
-        assert!(pacer.poll_send(1020).is_none());
-        // t=1040ms 累计 10_000 B，恰好放出第 1 片，剩余 0 B 不放出第 2 片。
-        assert!(pacer.poll_send(1040).is_some());
+        // t=1040ms 仅积累 6_000 B < 10_000 B，继续等待。
         assert!(pacer.poll_send(1040).is_none());
+        // t=1067ms 累计 10_050 B，恰好放出第 1 片，剩余 50 B 不放出第 2 片。
+        assert!(pacer.poll_send(1067).is_some());
+        assert!(pacer.poll_send(1067).is_none());
         assert_eq!(pacer.pending_len(), 2);
 
         // 收到用户输入事件：毫秒级立即清空待发队列、递增 cancel_generation 并清零令牌。
@@ -2361,13 +2371,17 @@ mod tests {
             data: make_text_edge_pixels(256, 128),
         };
         ctrl.on_dynamic_frame(0, 5, &[]);
-        let enqueued = ctrl.collect_and_enqueue_from_frame(250, Some((10, 10)), &frame);
+        assert_eq!(
+            ctrl.collect_and_enqueue_from_frame(250, Some((10, 10)), &frame),
+            0
+        );
+        let enqueued = ctrl.collect_and_enqueue_from_frame(500, Some((10, 10)), &frame);
         assert_eq!(enqueued, 2);
 
         // 先锚定时间再推进 100ms，按限速放出消息并被 Receiver 无损应用。
-        assert!(ctrl.poll_next_display_ctrl_msg(250).is_none());
+        assert!(ctrl.poll_next_display_ctrl_msg(500).is_none());
         let msg = ctrl
-            .poll_next_display_ctrl_msg(350)
+            .poll_next_display_ctrl_msg(600)
             .expect("should emit first paced StillTileRefine");
         let mut receiver = StillRefineReceiver::new(1, 256, 128);
         receiver.on_dynamic_frame(5, &[]);
@@ -2380,7 +2394,7 @@ mod tests {
         ctrl.on_still_refine_config(false);
         assert!(!ctrl.is_active());
         assert_eq!(ctrl.pacer().pending_len(), 0);
-        assert!(ctrl.poll_next_display_ctrl_msg(500).is_none());
+        assert!(ctrl.poll_next_display_ctrl_msg(800).is_none());
     }
 
     /// 对抗评审 High #3 回归 1：入队后仅发出部分 Tile 即被输入事件抢占，未发出的 Tile 绝不提前标为 refined，
@@ -2407,16 +2421,16 @@ mod tests {
         };
         // 4 个 128×128 Tile 全部标脏。
         ctrl.on_dynamic_frame(0, 1, &[]);
-        let enqueued = ctrl.collect_and_enqueue_from_frame(250, Some((10, 10)), &frame);
+        let enqueued = ctrl.collect_and_enqueue_from_frame(500, Some((10, 10)), &frame);
         assert_eq!(enqueued, 4);
         // 入队但尚未实际出队发送前，grid 中 4 个 Tile 必须仍保持 dirty（不提前标 refined）。
         assert_eq!(ctrl.grid().refined_tile_count(), 0);
         assert_eq!(ctrl.grid().dirty_tile_count(), 4);
 
         // 仅发出第 1 片后立刻发生用户输入抢占！
-        assert!(ctrl.poll_next_display_ctrl_msg(250).is_none());
+        assert!(ctrl.poll_next_display_ctrl_msg(500).is_none());
         let first_msg = ctrl
-            .poll_next_display_ctrl_msg(350)
+            .poll_next_display_ctrl_msg(600)
             .expect("should emit tile 0");
         assert!(matches!(
             first_msg,
@@ -2432,10 +2446,10 @@ mod tests {
         assert_eq!(ctrl.grid().dirty_tile_count(), 3);
 
         // 再次静止收集时自动补齐剩余 3 片。
-        let reenqueued = ctrl.collect_and_enqueue_from_frame(600, Some((10, 10)), &frame);
+        let reenqueued = ctrl.collect_and_enqueue_from_frame(1100, Some((10, 10)), &frame);
         assert_eq!(reenqueued, 3);
         let mut sent = 0usize;
-        let mut t = 600u64;
+        let mut t = 1100u64;
         assert!(ctrl.poll_next_display_ctrl_msg(t).is_none());
         while ctrl.pacer().pending_len() > 0 {
             t += 100;
@@ -2477,14 +2491,14 @@ mod tests {
 
         // 光标位于 (1920, 1080) -> Tile (15, 8) 必须排在队首首位！
         let cursor = (1920 + 64, 1080 + 64);
-        let first_batch = ctrl.collect_and_enqueue_from_frame(250, Some(cursor), &frame);
+        let first_batch = ctrl.collect_and_enqueue_from_frame(500, Some(cursor), &frame);
         assert_eq!(first_batch, MAX_PENDING_STILL_TILES);
         assert_eq!(ctrl.pacer().pending_len(), MAX_PENDING_STILL_TILES);
 
         // 验证队首真正出队的是光标所在的 Tile (15, 8) 而非被 pop_front 顶掉！
-        assert!(ctrl.poll_next_display_ctrl_msg(250).is_none());
+        assert!(ctrl.poll_next_display_ctrl_msg(500).is_none());
         let head = ctrl
-            .poll_next_display_ctrl_msg(350)
+            .poll_next_display_ctrl_msg(600)
             .expect("first tile must be cursor tile");
         assert!(
             matches!(
@@ -2497,7 +2511,7 @@ mod tests {
 
         // 排空首轮全部 256 片。
         let mut total_sent = 1usize;
-        let mut t = 350u64;
+        let mut t = 600u64;
         while ctrl.pacer().pending_len() > 0 {
             t += 100;
             while ctrl.poll_next_display_ctrl_msg(t).is_some() {

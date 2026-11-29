@@ -26,13 +26,17 @@ fn relay_bitrate_controller_backs_off_on_queue_or_drops_and_ramps_back_up() {
         Some(7_875_000)
     );
 
-    // 3) 排队清空并维持低水位 >= 1s 后对称逐步爬坡恢复（+1/4）
+    // 3) 排队清空并维持低水位 >= 3s 后平滑爬坡恢复（+12.5%，最低 +500 kbps），杜绝 1s 锯齿震荡
     assert_eq!(
-        ctrl.poll(t0 + Duration::from_millis(2_000), 8 * 1024, 5),
+        ctrl.poll(t0 + Duration::from_millis(2_300), 8 * 1024, 5),
         None
     );
-    let ramped = ctrl.poll(t0 + Duration::from_millis(2_300), 8 * 1024, 5);
-    assert_eq!(ramped, Some(9_875_000));
+    assert_eq!(
+        ctrl.poll(t0 + Duration::from_millis(4_100), 8 * 1024, 5),
+        None
+    );
+    let ramped = ctrl.poll(t0 + Duration::from_millis(4_200), 8 * 1024, 5);
+    assert_eq!(ramped, Some(8_859_375));
 
     // 4) 用户手动下调码率后，上限同步刷新且不再超过新上限
     assert_eq!(
@@ -40,11 +44,11 @@ fn relay_bitrate_controller_backs_off_on_queue_or_drops_and_ramps_back_up() {
             Some((1, 8_000_000)),
             None,
             8_000_000,
-            t0 + Duration::from_millis(2_400),
+            t0 + Duration::from_millis(4_400),
         ),
         None
     );
-    assert_eq!(ctrl.poll(t0 + Duration::from_millis(5_000), 0, 5), None);
+    assert_eq!(ctrl.poll(t0 + Duration::from_millis(8_000), 0, 5), None);
 
     // 5) 控制端 RTT 探针要求降至 4M，且本机排队清空时不得覆盖抬高；
     //    随后即使控制端试图用 Probe 拉高至 7.5M，但宿主自身突发整帧淘汰回退至 6M 时必须立刻钳制回 6M。
@@ -53,22 +57,22 @@ fn relay_bitrate_controller_backs_off_on_queue_or_drops_and_ramps_back_up() {
             Some((1, 8_000_000)),
             Some(4_000_000),
             4_000_000,
-            t0 + Duration::from_millis(5_100),
+            t0 + Duration::from_millis(8_100),
         ),
         None
     );
-    assert_eq!(ctrl.poll(t0 + Duration::from_millis(8_000), 0, 5), None);
+    assert_eq!(ctrl.poll(t0 + Duration::from_millis(12_000), 0, 5), None);
     assert_eq!(
         ctrl.sync_external_caps(
             Some((1, 8_000_000)),
             Some(7_000_000),
             7_000_000,
-            t0 + Duration::from_millis(8_100),
+            t0 + Duration::from_millis(12_100),
         ),
         None
     );
     assert_eq!(
-        ctrl.poll(t0 + Duration::from_millis(8_600), 0, 17),
+        ctrl.poll(t0 + Duration::from_millis(12_600), 0, 17),
         Some(6_000_000)
     );
     assert_eq!(
@@ -76,7 +80,7 @@ fn relay_bitrate_controller_backs_off_on_queue_or_drops_and_ramps_back_up() {
             Some((1, 8_000_000)),
             Some(7_500_000),
             7_500_000,
-            t0 + Duration::from_millis(8_700),
+            t0 + Duration::from_millis(12_700),
         ),
         Some(6_000_000)
     );
@@ -88,7 +92,7 @@ fn relay_bitrate_controller_backs_off_on_queue_or_drops_and_ramps_back_up() {
             Some((2, 8_000_000)),
             None,
             8_000_000,
-            t0 + Duration::from_millis(8_800),
+            t0 + Duration::from_millis(12_800),
         ),
         None
     );

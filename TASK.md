@@ -13,7 +13,7 @@
 | 语言 | **Rust**（已定，不再讨论） |
 | 被控端优先级 | **macOS 为 P0**，Windows 为 P1，Linux 为 P2 |
 | 核心命题 | 打赢 RustDesk 的**实际**帧率与延迟 |
-| 当前状态 | 已拆分为 `TokenBoom` 独立仓库（`spec v1.0.1` / `core v0.2.10+` 18 crate / `apple-media v0.2.9` / `macos v0.2.9+` 10 crate / `server v0.1.12` / `android bc598b8`）；2026-11-29 完成 Stage-A + Batch 1–3 大文件拆解与 macOS 三大 FFI 测试抽离（全工作区 `>=10,000L` Rust 文件清零、独立对抗评审全 `0 issues`），三仓门禁全绿（`core 1,083` / `macos 375` / `server 130` passed）。详参 §12–§13 |
+| 当前状态 | 已拆分为 `TokenBoom` 独立仓库（`spec v1.0.1` / `core v0.2.12` 18 crate / `apple-media v0.2.10` / `macos v0.2.11` 10 crate / `server v0.1.12` / `android bc598b8`）；2026-11-29 完成 VBR 带宽膨胀、Pacer 2.0×/100ms 字节上限、120fps HiDPI 预算（320M px/s）、UDP DirectBWE 与 VT VFR PTS/`1.5× DataRateLimits` 修复及 M1 Pro 真机 A/B 验收（评审 0 issues），详参 §12–§13 |
 | 你的第一个动作 | 读完 §1–§5，然后接 §8 的第一张任务卡 |
 
 ---
@@ -477,7 +477,7 @@ VideoToolbox `RealTime=true` + `EnableLowLatencyRateControl=true` 单段编码�
 | 指标 / 场景（所属仓库与配置） | 实测结果 | 门槛 / 结论 |
 |---|---|---|
 | **编译与三仓全量门禁**（`core` / `macos` / `server`，2026-11-29） | `core` **1,083 passed** (61 suites, 2 ignored)；`macos` **375 passed** (32 suites, 24 ignored)；`server` **130 passed**；`fmt`/`clippy -D warnings`/JS 门禁全绿 | 0 failed / 0 警告 ✅ |
-| **已发版与当前基线版本**（`TokenBoom` 多仓） | `spec v1.0.1`、`server v0.1.12`、`core v0.2.8`–`v0.2.10`（含本地 Batch 1–3 待提交）、`apple-media v0.2.9`、`macos v0.2.9`（本地 `[patch]`）、`android bc598b8` | 详见 §13 Draft 说明 |
+| **已发版与当前基线版本**（`TokenBoom` 多仓） | `spec v1.0.1`、`server v0.1.12`、`core v0.2.12`、`apple-media v0.2.10`、`macos v0.2.11`、`android bc598b8` | 详见 §13 发布记录 |
 | **SCK 60fps 真机采集**（`macos` `rc-capture-macos`，`macos-dev-run.sh`） | `FrameMailbox` 替换后 2s 采集 **149 帧 (74.5fps)**，`dt` p50=16.67ms；`sck_stream_rebuilds_after_stop` 通过 | ≥116 帧/2s ✅ |
 | **VideoToolbox 1080p 硬件编解码**（`macos` `rc-encode-vt`/`rc-decode-vt` release） | 编码（300f, `LLRC=on`）：P50 **9.16ms** / P95 **10.79ms**，PSNR 56.18dB；解码：P50 **0.93ms** / P95 **1.74ms** | 编/解达标 ✅ |
 | **Metal 真实窗口呈现**（`macos` `rc-render-macos` `window_present` 60s soak） | 3,600 帧 P50 **0.210–0.369ms** / P99 **1.128–1.812ms**，`late=0`、`unfinished=0` | ≤2ms ✅ |
@@ -495,6 +495,7 @@ VideoToolbox `RealTime=true` + `EnableLowLatencyRateControl=true` 单段编码�
 | **重构 Batch 2：六大 `4,000L+` 模块拆解**（`server` + `core`，2026-11-29） | `server` `store/`(17)、`api/`(11)、`relay/`(10, `splice.rs` 未动)；`core` `p2p/`(12)、`auth_client/`(9)、`relay_transport/`(11)；最大生产文件 ≤798L / 函数 ≤237L | 6/6 评审 0 issues ✅ |
 | **重构 Batch 3：`rc-session` 测试抽离 + 前端 JS 拆解**（`core` + `macos`，2026-11-29） | `host_session`/`client_session` 生产代码 SHA-256 逐字节一致 + 11 测试文件（109/109 单测）；`session.js`/`app.js` 各拆为 10 个扁平 JS（≤924L / ≤860L，零 `.innerHTML`） | 3/3 评审 0 issues ✅ |
 | **macOS 三大媒体 FFI 测试抽离**（`macos`，2026-11-29） | `rc-capture-macos` / `rc-encode-vt` / `rc-render-macos` 仅抽离 `#[cfg(test)]`（新文件 ≤917L），5/5 生产/feature 段 SHA-256 与 `HEAD` 逐字节一致，84/84 测试清单等价 | 评审 0 issues ✅ |
+| **带宽/延迟/FPS/画质联合修复 A/B**（`core v0.2.12` + `macos v0.2.11`，M1 Pro 真机 QUIC+Pacer，3-run 中位） | `typing30_1080p60_hevc_14M`：**17.09→0.60 Mbps (−96.5%)**，E2E **86.18/119.29→9.32/10.68ms (−89%)**，丢帧 **44→0**；`motion_2040x1324_120_hevc_14M`：1% Low **70.1→79.0 (+13%)**，Enc P95 **20.56→12.34ms (−40%)**，E2E **−39%**；120fps HiDPI 默认（`2774×1802 30M`→`2040×1324 14M`）：**31.1→14.0M (−55%)**，`bench codec` Sync **106.1→185.2fps (+74.5%)**；`light15` Y-PSNR p10/p50 **52.7/55.3 dB**（+4.8 dB P10） | A/B 全面达标 & 评审 0 issues ✅ |
 
 显著变差时先查 `Cargo.toml` 的 profile 与 `.cargo/config.toml` 是否被改。
 
@@ -529,9 +530,14 @@ VideoToolbox `RealTime=true` + `EnableLowLatencyRateControl=true` 单段编码�
   - **Batch 3**：严守 §10.1 热路径红线，`rc-session` `host_session`/`client_session` 仅抽离尾部测试（生产代码 SHA-256 逐字节一致，109/109 单测）；`macos` `session.js`/`app.js` 各拆为 10 个扁平 JS（≤924L / ≤860L，评审顺修 `getActiveSessionInfo` 非活跃态误重置 `toolPermissions` 竞态）。
   - **macOS FFI 测试抽离**：`rc-capture-macos`/`rc-encode-vt`/`rc-render-macos` 仅抽离 `#[cfg(test)]`，5/5 生产/feature 段 SHA-256 与 `HEAD` 逐字节一致，`window-bench` clippy 0 警告。
 
+- **2026-11-29 — VBR 带宽膨胀、Pacer 2.0×/字节上限、120fps HiDPI 预算与 UDP DirectBWE 修复（`core v0.2.12` + `apple-media v0.2.10` + `macos v0.2.11`，对抗评审 0 issues）**：
+  - `core`：Pacer 提至 `2.0×` + `100ms`（`384 KiB..2 MiB`）字节上限驱逐（保护在途 IDR 且原子清理中断 P 帧头片）；高刷 HiDPI 像素率校准为 `HEVC_HIGH_REFRESH_MAX_PIXEL_RATE = 320M px/s`（`>=90fps`）；默认码率回调至 `14 Mbps`、阻尼 Relay BWE（`3s/+12.5%`）、UDP `DirectBweController`（基于 `Transport::rx_loss_counters()` 区间增量丢包）及 `StillRefine` 收紧（`500ms / 384 KiB/s / 15%`）。
+  - `macos`：VT `DataRateLimits` 收紧为 `1.5×`（严格 `<` Pacer `2.0×`），以 `MonotonicVfrPts` 替代合成 CFR PTS（含 `u32` 回绕与 `LLRC=false` Apple AVE DVFS 钳制），`sck.rs` 区分 `dirty_ratio <= 0.0`（`Some(Rect(0,0,0,0))`）与未知/全屏（`None`），移除 `in_flight_count()==0` 饥饿锁并平滑 `ContentAdaptiveRateController`，前端 `session-state.js` / `session-quality.js` 同步 `320M` 与 `14M` 默认档。
+  - **M1 Pro 真机 A/B**：`typing30` 带宽 `−96.5%` / E2E `−89%` / 丢帧 `44→0`；`2040×1324@120` 运动 1% Low `+13%` / Enc P95 `−40%` / E2E `−39%`；120fps HiDPI 默认带宽 `−55%` / Sync `+74.5%`（`106.1→185.2fps`）。
+
 - **已知待闭环项（Open Items）**：
-  - **`rabbitcontrol-android` `v0.2.8` API 漂移**：因 Android 仓尚未适配 `core v0.2.8+` 接口变更，`rabbitcontrol-core` `v0.2.8`~`v0.2.10` GitHub Release 暂维持 **Draft**，待 Android 对齐后再统一转正式 Latest。
-  - **本地待提交队列**：Batch 1–3 与 FFI 测试抽离改动均留在本地工作树待统一审核提交；`rabbitcontrol-macos/.cargo/config.toml` 保留未跟踪 `[patch]`，需在 §11.3 发版前剥离并升 tag。
+  - **`rabbitcontrol-android` / 下游多端同步**：`rabbitcontrol-android`、`rabbitcontrol-win`、`rabbitcontrol-ios` 需按跟踪 Issue 对齐 `core v0.2.12`（`320M` 高刷预算、`14M` 默认码率、Pacer `2.0×` + `rx_loss_counters()` 与编码端 `DataRateLimits 1.5×` / 单调 VFR PTS / `dirty_ratio==0` 语义）。
+  - **历史项已闭环**：Batch 1–3 与 macOS FFI 测试抽离已合入各仓 `main`，临时 `.cargo/` 本地 patch 已清除。
 
 ---
 

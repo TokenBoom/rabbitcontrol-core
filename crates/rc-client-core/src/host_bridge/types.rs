@@ -95,7 +95,7 @@ pub(super) const RELAY_QUEUE_HIGH_BYTES: usize = 256 * 1024;
 pub(super) const RELAY_QUEUE_LOW_BYTES: usize = 48 * 1024;
 pub(super) const RELAY_HIGH_QUEUE_HOLD: Duration = Duration::from_millis(200);
 pub(super) const RELAY_BACKOFF_COOLDOWN: Duration = Duration::from_millis(500);
-pub(super) const RELAY_RAMP_INTERVAL: Duration = Duration::from_secs(1);
+pub(super) const RELAY_RAMP_INTERVAL: Duration = Duration::from_secs(3);
 /// 单拍至少累计淘汰 12 个数据报（整帧级淘汰）或连续 2 拍有淘汰才触发降速，避免孤立单帧溢出误杀码率。
 pub(super) const RELAY_DROP_BURST_THRESHOLD: u64 = 12;
 

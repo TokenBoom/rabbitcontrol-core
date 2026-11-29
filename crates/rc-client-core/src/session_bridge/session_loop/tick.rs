@@ -101,7 +101,7 @@ impl SessionLoopState<'_> {
             }
         }
 
-        self.pump_relay_rtt_controller();
+        self.pump_bwe_controller();
         let audio_busy = self.pump_audio_packets();
         let (tools_busy, decode_failure_busy) = self.pump_tools_and_display_ctrl();
         self.last_busy = tick_report.busy || tools_busy || audio_busy || decode_failure_busy;
@@ -109,27 +109,37 @@ impl SessionLoopState<'_> {
         self.pump_hud_and_decode_health()
     }
 
-    fn pump_relay_rtt_controller(&mut self) {
-        if let Some(ref mut ctrl) = self.relay_rtt_ctrl {
-            if self.client.state() == SessionState::Streaming {
-                let snap = self.client.probe_snapshot();
-                if let Some(next_bps) = ctrl.on_probe(
-                    Instant::now(),
-                    snap.pongs_received,
-                    self.client.latest_probe_rtt_us(),
-                ) {
-                    let mut buf = Vec::new();
-                    ControlMessage::SetBitrate {
-                        bps: next_bps,
-                        reason: BitrateReason::Probe,
-                    }
-                    .encode(&mut buf);
-                    self.pending_control
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push_back(buf);
-                }
+    fn pump_bwe_controller(&mut self) {
+        if self.client.state() != SessionState::Streaming {
+            return;
+        }
+        let now = Instant::now();
+        let snap = self.client.probe_snapshot();
+        let rtt_us = self.client.latest_probe_rtt_us();
+        let next_bps = if let Some(ref mut ctrl) = self.relay_rtt_ctrl {
+            ctrl.on_probe(now, snap.pongs_received, rtt_us)
+        } else if let Some(ref mut ctrl) = self.direct_bwe_ctrl {
+            if self.active_path_kind == crate::switchable_transport::TransportPathKind::P2p
+                && self.last_manual_bitrate_bps.is_none()
+            {
+                ctrl.sync_initial_probe_bitrate(snap.initial_bitrate_bps, now);
             }
+            let loss_counters = self.client.rx_loss_counters();
+            ctrl.on_probe(now, snap.pongs_received, rtt_us, loss_counters)
+        } else {
+            None
+        };
+        if let Some(next_bps) = next_bps {
+            let mut buf = Vec::new();
+            ControlMessage::SetBitrate {
+                bps: next_bps,
+                reason: BitrateReason::Probe,
+            }
+            .encode(&mut buf);
+            self.pending_control
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back(buf);
         }
     }
 

@@ -1750,6 +1750,11 @@ impl ClientSession {
         self.net_stats_cache
     }
 
+    /// 底层传输层接收端累计媒体包 `(arrivals, nacks)` 计数器（供控制端运行期 BWE 计算探针区间增量丢包率）。
+    pub fn rx_loss_counters(&self) -> Option<(u64, u64)> {
+        self.transport.as_ref().and_then(|t| t.rx_loss_counters())
+    }
+
     /// 输入单向延迟样本（微秒；InputAck 换算）。
     pub fn input_one_way_samples_us(&self) -> &[u32] {
         &self.input_one_way_samples

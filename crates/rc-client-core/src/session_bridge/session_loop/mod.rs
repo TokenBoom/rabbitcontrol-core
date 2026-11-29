@@ -34,8 +34,8 @@ use super::display_ctrl::{build_client_media_caps_msg, sample_hud};
 use super::handle::ScrollDispatchState;
 use super::queues::{BoundedInputQueue, BoundedQueue, BoundedUpdateQueue, ZeroizingByteQueue};
 use super::routing::{
-    effective_connection_mode, path_kind_from_transport_label, sync_relay_rtt_ctrl_for_path,
-    RelayRttController,
+    effective_connection_mode, path_kind_from_transport_label, sync_direct_bwe_ctrl_for_path,
+    sync_relay_rtt_ctrl_for_path, DirectBweController, RelayRttController,
 };
 use super::tools::{FileClientWorker, ToolClientHub};
 use super::types::{ConnectPhase, SessionCommand, SessionEnd, SessionUpdate, UiSessionConfig};
@@ -179,6 +179,7 @@ pub(super) struct SessionLoopState<'a> {
 
     pub(super) last_manual_bitrate_bps: Option<u32>,
     pub(super) relay_rtt_ctrl: Option<RelayRttController>,
+    pub(super) direct_bwe_ctrl: Option<DirectBweController>,
     pub(super) last_busy: bool,
     pub(super) epoch_sid: u64,
     pub(super) disconnect_requested: bool,
@@ -452,11 +453,11 @@ impl<'a> SessionLoopState<'a> {
             .switch_handle
             .as_ref()
             .map_or(0, |h| h.switches_aborted());
-        let relay_rtt_ctrl = sync_relay_rtt_ctrl_for_path(
-            active_path_kind,
-            est.negotiated.bitrate_bps,
-            Instant::now(),
-        );
+        let now = Instant::now();
+        let relay_rtt_ctrl =
+            sync_relay_rtt_ctrl_for_path(active_path_kind, est.negotiated.bitrate_bps, now);
+        let direct_bwe_ctrl =
+            sync_direct_bwe_ctrl_for_path(active_path_kind, est.negotiated.bitrate_bps, now);
         let epoch_sid = est.client.session_id();
         let still_receiver = crate::still_refine::StillRefineReceiver::new(
             1,
@@ -558,6 +559,7 @@ impl<'a> SessionLoopState<'a> {
             reprobe_answer_tx: None,
             last_manual_bitrate_bps: None,
             relay_rtt_ctrl,
+            direct_bwe_ctrl,
             last_busy: true,
             epoch_sid,
             disconnect_requested: false,

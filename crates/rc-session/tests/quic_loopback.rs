@@ -419,13 +419,24 @@ fn big_fake_capture() -> Box<dyn CaptureBackend> {
 fn big_frame_pair(received: Arc<Mutex<Vec<u64>>>) -> (HostSession, ClientSession, OriginSlot) {
     let origin: OriginSlot = Arc::new(Mutex::new(None));
     let clock = origin_clock(Arc::clone(&origin));
+    // BigPatternEncoder 每帧固定产出 64 KiB @ 30fps（含包头约 16.2 Mbps）；
+    // 声明 20 Mbps 协商码率（Pacer 40 Mbps，60ms 队列预算 300 KB）使真实码率与 Pacer 速率匹配，
+    // 避免 Pacer 队列字节上限主动淘汰过载帧。
+    let big_params = SessionParams {
+        bitrate_bps: 20_000_000,
+        ..params()
+    };
+    let big_pcfg = PipelineConfig {
+        bitrate_bps: 20_000_000,
+        ..pcfg()
+    };
 
     let mut host = HostSession::new(
         HostSessionConfig {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
             mtu: DEFAULT_MTU,
-            caps: params(),
-            pipeline: pcfg(),
+            caps: big_params,
+            pipeline: big_pcfg.clone(),
             handshake_timeout: Duration::from_secs(5),
             injector: Box::new(RecordingInjector {
                 events: Arc::new(Mutex::new(Vec::new())),
@@ -467,9 +478,9 @@ fn big_frame_pair(received: Arc<Mutex<Vec<u64>>>) -> (HostSession, ClientSession
         ClientSessionConfig {
             peer_addr: host_addr,
             mtu: DEFAULT_MTU,
-            requested: params(),
+            requested: big_params,
             session_id: SESSION_ID,
-            pipeline: pcfg(),
+            pipeline: big_pcfg,
             connect_timeout: CONNECT_TIMEOUT,
             handshake_timeout: Duration::from_secs(5),
             capture: Box::new(IdleCapture),

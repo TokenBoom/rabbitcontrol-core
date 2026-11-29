@@ -1,6 +1,6 @@
 use std::sync::atomic::Ordering;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rc_session::{ReconnectOutcome, ToolPermissions};
 
@@ -14,6 +14,7 @@ use super::super::classify::{
 use super::super::display_ctrl::{
     build_client_media_caps_msg, refresh_after_reconnect_outcome, try_clear_still_overlay,
 };
+use super::super::routing::{sync_direct_bwe_ctrl_for_path, sync_relay_rtt_ctrl_for_path};
 use super::super::types::{SessionUpdate, RUN_RECONNECT_SLEEP};
 use super::{LoopStep, SessionLoopState};
 
@@ -130,6 +131,16 @@ impl SessionLoopState<'_> {
             }
         }
         if matches!(outcome, ReconnectOutcome::Rebuilt) {
+            let now = Instant::now();
+            let target_bps = self.last_manual_bitrate_bps.unwrap_or_else(|| {
+                self.client
+                    .negotiated()
+                    .map_or(self.negotiated.bitrate_bps, |n| n.bitrate_bps)
+            });
+            self.relay_rtt_ctrl =
+                sync_relay_rtt_ctrl_for_path(self.active_path_kind, target_bps, now);
+            self.direct_bwe_ctrl =
+                sync_direct_bwe_ctrl_for_path(self.active_path_kind, target_bps, now);
             self.hud_display_width = 0;
             self.hud_display_height = 0;
             self.hud_display_hidpi = false;

@@ -144,6 +144,11 @@ pub trait Transport: Send {
         0
     }
 
+    /// 接收端累计媒体包 `(arrivals, nacks)` 计数器（供运行期拥塞控制计算区间增量丢包率；不支持时返回 `None`）。
+    fn rx_loss_counters(&self) -> Option<(u64, u64)> {
+        None
+    }
+
     /// 批量发送媒体数据报（默认逐条委托 [`Transport::send_datagram`]；`QuicTransport` 等可合并加锁与唤醒）。
     fn send_datagrams_batch(&mut self, datagrams: &[Vec<u8>]) -> Result<usize> {
         let mut sent = 0usize;
