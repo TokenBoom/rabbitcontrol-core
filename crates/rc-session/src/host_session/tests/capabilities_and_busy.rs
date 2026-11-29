@@ -290,3 +290,168 @@ fn host_close_bye_drains_past_eight_non_disconnected_batches_before_drop() {
     );
     assert_eq!(host.state(), SessionState::Closed);
 }
+
+#[test]
+fn host_clamps_remote_probe_bitrate_to_manual_and_negotiated_ceiling() {
+    let (inj, _events) = RecordingInjector::new();
+    let (ta, mut tb) = crate::pair();
+    let mut host = HostSession::with_parts(
+        HostSessionConfig {
+            caps: SessionParams {
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                bitrate_bps: 80_000_000,
+            },
+            ..host_cfg(Box::new(inj))
+        },
+        Box::new(ta),
+        fake_capture(FakeContent::Dynamic),
+        fake_encoder(),
+        zero_clock(),
+    )
+    .expect("with_parts");
+
+    let mut hello_bytes = Vec::new();
+    hello_msg(
+        SessionParams {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_bps: 24_000_000,
+        },
+        proto::AuthMethod::None,
+    )
+    .encode(&mut hello_bytes);
+    tb.send_reliable(&hello_bytes).expect("send Hello");
+    let granted = host.handshake().expect("handshake");
+    assert_eq!(granted.bitrate_bps, 24_000_000);
+
+    // 1) 未收到 Manual 时，远端 Probe 不得抬高超过协商码率（24M）：35M 被钳制为 24M。
+    let mut probe_hi = Vec::new();
+    ControlMessage::SetBitrate {
+        bps: 35_000_000,
+        reason: proto::BitrateReason::Probe,
+    }
+    .encode(&mut probe_hi);
+    tb.send_reliable(&probe_hi).expect("send probe 35M");
+    host.tick(Duration::ZERO).expect("tick 1");
+    assert_eq!(host.current_bitrate_bps(), 24_000_000);
+    assert_eq!(host.last_remote_probe_bitrate_bps(), Some(24_000_000));
+
+    // 2) 手动设为 16M 后，远端滞后 Probe(30M) 不得反超 16M，必须被钳制在 16M。
+    let mut manual_16m = Vec::new();
+    ControlMessage::SetBitrate {
+        bps: 16_000_000,
+        reason: proto::BitrateReason::Manual,
+    }
+    .encode(&mut manual_16m);
+    tb.send_reliable(&manual_16m).expect("send manual 16M");
+    let mut probe_30m = Vec::new();
+    ControlMessage::SetBitrate {
+        bps: 30_000_000,
+        reason: proto::BitrateReason::Probe,
+    }
+    .encode(&mut probe_30m);
+    tb.send_reliable(&probe_30m).expect("send probe 30M");
+    host.tick(Duration::ZERO).expect("tick 2");
+    assert_eq!(host.last_manual_bitrate_bps(), Some(16_000_000));
+    assert_eq!(host.current_bitrate_bps(), 16_000_000);
+    assert_eq!(host.last_remote_probe_bitrate_bps(), Some(16_000_000));
+
+    // 3) 向下拥塞回退（Probe 8M < 16M）仍正常生效。
+    let mut probe_8m = Vec::new();
+    ControlMessage::SetBitrate {
+        bps: 8_000_000,
+        reason: proto::BitrateReason::Probe,
+    }
+    .encode(&mut probe_8m);
+    tb.send_reliable(&probe_8m).expect("send probe 8M");
+    host.tick(Duration::ZERO).expect("tick 3");
+    assert_eq!(host.current_bitrate_bps(), 8_000_000);
+    assert_eq!(host.last_remote_probe_bitrate_bps(), Some(8_000_000));
+
+    host.close(ByeReason::Normal).expect("close");
+}
+
+#[test]
+fn host_reconfigure_during_probe_dip_preserves_negotiated_bitrate_ceiling() {
+    let (inj, _events) = RecordingInjector::new();
+    let (ta, mut tb) = crate::pair();
+    let mut host = HostSession::with_parts(
+        HostSessionConfig {
+            caps: SessionParams {
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                bitrate_bps: 80_000_000,
+            },
+            ..host_cfg(Box::new(inj))
+        },
+        Box::new(ta),
+        fake_capture(FakeContent::Dynamic),
+        fake_encoder(),
+        zero_clock(),
+    )
+    .expect("with_parts");
+
+    let mut hello_bytes = Vec::new();
+    hello_msg(
+        SessionParams {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_bps: 24_000_000,
+        },
+        proto::AuthMethod::None,
+    )
+    .encode(&mut hello_bytes);
+    tb.send_reliable(&hello_bytes).expect("send Hello");
+    let granted = host.handshake().expect("handshake");
+    assert_eq!(granted.bitrate_bps, 24_000_000);
+
+    // 1) 拥塞探测短暂把当前码率降至 8M（未经过 Manual）。
+    let mut probe_8m = Vec::new();
+    ControlMessage::SetBitrate {
+        bps: 8_000_000,
+        reason: proto::BitrateReason::Probe,
+    }
+    .encode(&mut probe_8m);
+    tb.send_reliable(&probe_8m).expect("send probe 8M");
+    host.tick(Duration::ZERO).expect("tick probe 8M");
+    assert_eq!(host.current_bitrate_bps(), 8_000_000);
+
+    // 2) 在 8M 低谷期切换分辨率/帧率触发 reconfigure_stream；
+    // 随后网络恢复、对端 Probe 请求回到 20M 时，不得被永久锁死在 8M。
+    let updated = host
+        .reconfigure_stream(1280, 720, Some(60), None)
+        .expect("reconfigure_stream");
+    assert_eq!(updated.width, 1280);
+    assert_eq!(updated.height, 720);
+    assert_eq!(updated.bitrate_bps, 8_000_000);
+
+    let mut probe_20m = Vec::new();
+    ControlMessage::SetBitrate {
+        bps: 20_000_000,
+        reason: proto::BitrateReason::Probe,
+    }
+    .encode(&mut probe_20m);
+    tb.send_reliable(&probe_20m).expect("send probe 20M");
+    host.tick(Duration::ZERO).expect("tick probe 20M");
+    assert_eq!(host.current_bitrate_bps(), 20_000_000);
+    assert_eq!(host.last_remote_probe_bitrate_bps(), Some(20_000_000));
+
+    // 3) 但仍不得反超原始握手裁定上限 24M。
+    let mut probe_40m = Vec::new();
+    ControlMessage::SetBitrate {
+        bps: 40_000_000,
+        reason: proto::BitrateReason::Probe,
+    }
+    .encode(&mut probe_40m);
+    tb.send_reliable(&probe_40m).expect("send probe 40M");
+    host.tick(Duration::ZERO).expect("tick probe 40M");
+    assert_eq!(host.current_bitrate_bps(), 24_000_000);
+    assert_eq!(host.last_remote_probe_bitrate_bps(), Some(24_000_000));
+
+    host.close(ByeReason::Normal).expect("close");
+}

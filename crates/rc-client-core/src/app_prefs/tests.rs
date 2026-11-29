@@ -1,0 +1,630 @@
+use super::storage::{trim_trailing_separators, user_home_dir};
+use super::*;
+use std::collections::BTreeMap;
+use std::fs;
+
+fn temp_test_dir(tag: &str) -> PathBuf {
+    let mut suffix = [0u8; 6];
+    OsRng.fill_bytes(&mut suffix);
+    std::env::temp_dir().join(format!("rc-ui-{tag}-{}", encode_hex_lower(&suffix)))
+}
+
+#[test]
+fn default_paths_and_prefs_match_spec() {
+    let base = crate::config_paths::config_dir();
+    let prefs_path = default_prefs_path();
+    assert_eq!(prefs_path, base.join("prefs.json"));
+    let wp_dir = default_wallpapers_dir();
+    assert_eq!(wp_dir, base.join("wallpapers"));
+    assert!(crate::config_paths::user_config_dir().ends_with(".config/rabbitcontrol"));
+
+    let prefs = AppPrefs::default();
+    assert!(!prefs.allow_remote_assist);
+    assert_eq!(prefs.bitrate_preset, "auto");
+    assert_eq!(prefs.bitrate_bps, 14_000_000);
+    assert_eq!(prefs.fps, 60);
+    assert_eq!(prefs.resolution_width, None);
+    assert_eq!(prefs.resolution_height, None);
+    assert!(prefs.show_hud);
+    assert!(prefs.device_snapshots.is_empty());
+
+    let json_val = serde_json::to_value(&prefs).unwrap();
+    assert_eq!(json_val["allowRemoteAssist"], false);
+    assert_eq!(json_val["bitratePreset"], "auto");
+    assert_eq!(json_val["bitrateBps"], 14_000_000);
+    assert_eq!(json_val["fps"], 60);
+    assert!(json_val["resolutionWidth"].is_null());
+    assert!(json_val["resolutionHeight"].is_null());
+    assert_eq!(json_val["showHud"], true);
+    assert_eq!(json_val["deviceSnapshots"], serde_json::json!({}));
+
+    // 空 JSON `{}` 反序列化必须恢复各项非零默认值
+    let parsed_empty: AppPrefs = serde_json::from_str("{}").unwrap();
+    assert_eq!(parsed_empty, AppPrefs::default());
+}
+
+#[test]
+fn apply_stream_patch_validates_all_fields_atomically() {
+    let mut prefs = AppPrefs::default();
+
+    // 合法修改
+    prefs
+        .apply_stream_patch(StreamPrefsPatch {
+            bitrate_preset: Some("30m".to_string()),
+            bitrate_bps: Some(30_000_000),
+            fps: Some(120),
+            resolution_width: Some(1920),
+            resolution_height: Some(1080),
+            clear_resolution: None,
+            show_hud: Some(false),
+            lock_on_exit: Some(true),
+        })
+        .expect("valid patch");
+    assert_eq!(prefs.bitrate_preset, "30m");
+    assert_eq!(prefs.bitrate_bps, 30_000_000);
+    assert_eq!(prefs.fps, 120);
+    assert_eq!(prefs.resolution_width, Some(1920));
+    assert_eq!(prefs.resolution_height, Some(1080));
+    assert!(!prefs.show_hud);
+    assert!(prefs.lock_on_exit);
+
+    // 清除分辨率
+    prefs
+        .apply_stream_patch(StreamPrefsPatch {
+            clear_resolution: Some(true),
+            ..Default::default()
+        })
+        .expect("clear resolution");
+    assert_eq!(prefs.resolution_width, None);
+    assert_eq!(prefs.resolution_height, None);
+
+    // 非法补丁不得部分修改状态
+    let snapshot_before = prefs.clone();
+    for bad in [
+        StreamPrefsPatch {
+            bitrate_preset: Some("999m".to_string()),
+            fps: Some(60),
+            ..Default::default()
+        },
+        StreamPrefsPatch {
+            bitrate_bps: Some(500_000),
+            ..Default::default()
+        },
+        StreamPrefsPatch {
+            bitrate_bps: Some(150_000_001),
+            ..Default::default()
+        },
+        StreamPrefsPatch {
+            fps: Some(14),
+            ..Default::default()
+        },
+        StreamPrefsPatch {
+            fps: Some(381),
+            ..Default::default()
+        },
+        StreamPrefsPatch {
+            resolution_width: Some(318),
+            resolution_height: Some(240),
+            ..Default::default()
+        },
+        StreamPrefsPatch {
+            resolution_width: Some(640),
+            resolution_height: Some(238),
+            ..Default::default()
+        },
+        StreamPrefsPatch {
+            resolution_width: Some(1280),
+            resolution_height: None,
+            ..Default::default()
+        },
+    ] {
+        assert!(
+            prefs.apply_stream_patch(bad).is_err(),
+            "expected validation error"
+        );
+        assert_eq!(prefs, snapshot_before);
+    }
+}
+
+#[test]
+fn load_and_save_prefs_atomic_roundtrip_and_sanitization() {
+    let dir = temp_test_dir("app-prefs");
+    let path = dir.join("nested").join("prefs.json");
+
+    // 缺失文件回退默认值
+    assert_eq!(load_from_path(&path), AppPrefs::default());
+
+    let mut prefs = AppPrefs {
+        allow_remote_assist: true,
+        custom_host_password: Some("MYCODE".to_string()),
+        bitrate_preset: "8m".to_string(),
+        bitrate_bps: 8_000_000,
+        fps: 60,
+        resolution_width: Some(1512),
+        resolution_height: Some(982),
+        show_hud: false,
+        lock_on_exit: true,
+        default_encrypt_connection: false,
+        show_lan_devices: true,
+        close_to_tray: false,
+        device_snapshots: BTreeMap::new(),
+        saved_portmaps: BTreeMap::new(),
+        ..AppPrefs::default()
+    };
+    prefs.device_snapshots.insert(
+        "604928235".to_string(),
+        DeviceSnapshotRecord {
+            name: "Studio Mac".to_string(),
+            last_connected_ts: 1_732_000_000,
+            wallpaper_file: Some("604928235.jpg".to_string()),
+        },
+    );
+
+    save_to_path(&path, &prefs).expect("save prefs");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    assert_eq!(load_from_path(&path), prefs);
+
+    // 越界字段与非法壁纸文件名在读取时被清洗
+    let tainted = serde_json::json!({
+        "allowRemoteAssist": true,
+        "bitratePreset": "invalid",
+        "bitrateBps": 123,
+        "fps": 999,
+        "resolutionWidth": 100,
+        "resolutionHeight": 100,
+        "showHud": false,
+        "deviceSnapshots": {
+            "evil": {
+                "name": "Evil",
+                "lastConnectedTs": 42,
+                "wallpaperFile": "../secret.jpg"
+            }
+        }
+    });
+    fs::write(&path, serde_json::to_vec(&tainted).unwrap()).unwrap();
+    let cleaned = load_from_path(&path);
+    assert!(cleaned.allow_remote_assist);
+    assert_eq!(cleaned.bitrate_preset, DEFAULT_BITRATE_PRESET);
+    assert_eq!(cleaned.bitrate_bps, DEFAULT_BITRATE_BPS);
+    assert_eq!(cleaned.fps, DEFAULT_FPS);
+    assert_eq!(cleaned.resolution_width, None);
+    assert_eq!(cleaned.resolution_height, None);
+    assert!(!cleaned.show_hud);
+    assert!(!cleaned.lock_on_exit);
+    assert_eq!(cleaned.device_snapshots["evil"].wallpaper_file, None);
+
+    // 损坏 JSON 安全回退默认
+    fs::write(&path, b"{corrupt").unwrap();
+    assert_eq!(load_from_path(&path), AppPrefs::default());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn device_wallpaper_save_load_sanitizes_and_enforces_limits() {
+    let dir = temp_test_dir("wallpapers");
+    let wp_dir = dir.join("wallpapers");
+    let jpeg = vec![0xFFu8, 0xD8, 0xFF, 0xE0, 0x01, 0x02, 0x03];
+
+    // 拒绝空与超大载荷
+    assert!(save_device_wallpaper(&wp_dir, "dev1", &[]).is_err());
+    let oversized = vec![0xABu8; MAX_WALLPAPER_BYTES + 1];
+    assert!(save_device_wallpaper(&wp_dir, "dev1", &oversized).is_err());
+
+    // 清洗危险设备键为安全文件名
+    let file1 = save_device_wallpaper(&wp_dir, "../../192.168.1.10:9901", &jpeg)
+        .expect("save sanitized wallpaper");
+    assert!(!file1.contains('/'));
+    assert!(!file1.contains('\\'));
+    assert!(!file1.contains(".."));
+    assert!(file1.ends_with(".jpg"));
+
+    let data_url = load_device_wallpaper_data_url(&wp_dir, &file1).expect("load data url");
+    assert_eq!(
+        data_url,
+        format!("data:image/jpeg;base64,{}", base64_encode(&jpeg))
+    );
+
+    // 路径穿越文件名全部拒绝
+    for bad_name in [
+        "",
+        "../a.jpg",
+        "sub/a.jpg",
+        "sub\\a.jpg",
+        "a..b.jpg",
+        "missing.jpg",
+    ] {
+        assert_eq!(
+            load_device_wallpaper_data_url(&wp_dir, bad_name),
+            None,
+            "expected None for {bad_name:?}"
+        );
+    }
+
+    // DeviceSnapshotView 序列化字段名校验
+    let mut prefs = AppPrefs::default();
+    prefs.device_snapshots.insert(
+        "192.168.1.10:9901".to_string(),
+        DeviceSnapshotRecord {
+            name: "MacBook Pro".to_string(),
+            last_connected_ts: 123456,
+            wallpaper_file: Some(file1),
+        },
+    );
+    let views = prefs.snapshot_views(&wp_dir);
+    assert_eq!(views.len(), 1);
+    let v = serde_json::to_value(&views[0]).unwrap();
+    assert_eq!(v["key"], "192.168.1.10:9901");
+    assert_eq!(v["name"], "MacBook Pro");
+    assert_eq!(v["lastConnectedTs"], 123456);
+    assert_eq!(v["wallpaperDataUrl"], data_url);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn security_prefs_defaults_and_patch_validation() {
+    let mut prefs = AppPrefs::default();
+    assert_eq!(prefs.default_encrypt_connection, DEFAULT_ENCRYPT_CONNECTION);
+    assert!(prefs.default_encrypt_connection);
+    assert!(!prefs.show_lan_devices);
+
+    let json_val = serde_json::to_value(&prefs).unwrap();
+    assert_eq!(json_val["defaultEncryptConnection"], true);
+    assert_eq!(json_val["showLanDevices"], false);
+
+    // 旧版配置含 allowOwnerSelfControl: false 也能兼容加载且不影响当前配置
+    let legacy: AppPrefs = serde_json::from_value(serde_json::json!({
+        "allowOwnerSelfControl": false,
+        "allowRemoteAssist": false
+    }))
+    .expect("legacy prefs with allowOwnerSelfControl should deserialize");
+    assert!(!legacy.allow_remote_assist);
+    assert!(legacy.default_encrypt_connection);
+
+    // 合法更新
+    prefs
+        .apply_security_patch(SecurityPrefsPatch {
+            allow_remote_assist: Some(true),
+            default_encrypt_connection: Some(false),
+            show_lan_devices: Some(true),
+            custom_host_password: Some("PIN99".to_string()),
+            clear_custom_host_password: None,
+        })
+        .expect("valid security patch");
+    assert!(prefs.allow_remote_assist);
+    assert!(!prefs.default_encrypt_connection);
+    assert!(prefs.show_lan_devices);
+    assert_eq!(prefs.custom_host_password.as_deref(), Some("PIN99"));
+
+    // 清除密码
+    prefs
+        .apply_security_patch(SecurityPrefsPatch {
+            clear_custom_host_password: Some(true),
+            ..Default::default()
+        })
+        .expect("clear custom password");
+    assert_eq!(prefs.custom_host_password, None);
+
+    // 非法密码不得部分修改其他字段
+    let snapshot_before = prefs.clone();
+    for bad_pw in ["a".repeat(65), "bad\npw".to_string(), "bad\0pw".to_string()] {
+        assert!(prefs
+            .apply_security_patch(SecurityPrefsPatch {
+                show_lan_devices: Some(false),
+                custom_host_password: Some(bad_pw),
+                ..Default::default()
+            })
+            .is_err());
+        assert_eq!(prefs, snapshot_before);
+    }
+}
+
+#[test]
+fn saved_portmaps_roundtrip_and_limits() {
+    let dir = temp_test_dir("portmaps");
+    let path = dir.join("prefs.json");
+    let mut prefs = AppPrefs::default();
+    prefs.set_device_portmaps(
+        "dev-1",
+        vec![
+            SavedPortMapRule {
+                name: "SSH".to_string(),
+                local_port: 2222,
+                target_addr: "127.0.0.1".to_string(),
+                target_port: 22,
+                enabled: true,
+            },
+            SavedPortMapRule {
+                name: String::new(),
+                local_port: 0,
+                target_addr: "127.0.0.1".to_string(),
+                target_port: 80,
+                enabled: true,
+            },
+        ],
+    );
+    save_to_path(&path, &prefs).unwrap();
+    let loaded = load_from_path(&path);
+    let list = loaded.saved_portmaps.get("dev-1").unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].name, "SSH");
+    assert_eq!(list[0].local_port, 2222);
+
+    let mut cleared = loaded;
+    cleared.set_device_portmaps("dev-1", Vec::new());
+    assert!(!cleared.saved_portmaps.contains_key("dev-1"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn close_to_tray_defaults_true_and_roundtrips() {
+    let dir = temp_test_dir("close-tray");
+    let path = dir.join("prefs.json");
+    let def = AppPrefs::default();
+    assert!(def.close_to_tray);
+
+    // 旧版 JSON 不含 closeToTray 字段时应兼容反序列化为 true。
+    let legacy: AppPrefs = serde_json::from_str(r#"{"showHud":true}"#).unwrap();
+    assert!(legacy.close_to_tray);
+
+    let mut custom = def;
+    custom.close_to_tray = false;
+    save_to_path(&path, &custom).unwrap();
+    let reloaded = load_from_path(&path);
+    assert!(!reloaded.close_to_tray);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn file_transfer_dir_sanitization_defaults_and_persistence() {
+    let dir = temp_test_dir("ft-dir-prefs");
+    let path = dir.join("prefs.json");
+
+    // 1) Default path & methods
+    let default_dir = default_file_transfer_dir();
+    #[cfg(target_os = "macos")]
+    assert!(default_dir.ends_with("Library/Application Support/RabbitControl/Download"));
+    #[cfg(not(target_os = "macos"))]
+    assert!(default_dir.ends_with("Downloads/RabbitControl") || default_dir.ends_with("Download"));
+
+    let mut prefs = AppPrefs::default();
+    assert_eq!(prefs.file_transfer_dir, None);
+    assert!(prefs.is_default_file_transfer_dir());
+    assert_eq!(prefs.resolved_file_transfer_dir(), default_dir);
+
+    // 2) Sanitization: empty -> None, trailing slash normalized, root preserved, ~ expanded
+    assert_eq!(sanitize_file_transfer_dir("   ").unwrap(), None);
+    let custom_dir = dir.join("custom_downloads");
+    let with_trailing = format!("{}/", custom_dir.to_string_lossy());
+    assert_eq!(
+        sanitize_file_transfer_dir(&with_trailing).unwrap(),
+        Some(custom_dir.to_string_lossy().into_owned())
+    );
+
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            sanitize_file_transfer_dir("/").unwrap(),
+            Some("/".to_string())
+        );
+        assert_eq!(
+            sanitize_file_transfer_dir("///").unwrap(),
+            Some("/".to_string())
+        );
+    }
+
+    if user_home_dir().is_some() {
+        let expanded_tilde = sanitize_file_transfer_dir("~/Downloads/").unwrap().unwrap();
+        assert!(Path::new(&expanded_tilde).is_absolute());
+        assert!(!expanded_tilde.ends_with('/'));
+        let expanded_home = sanitize_file_transfer_dir("~").unwrap().unwrap();
+        assert!(Path::new(&expanded_home).is_absolute());
+    }
+
+    // Reject relative paths, NUL, ASCII/Unicode control chars, `..` traversal, and `~//abs` escape
+    assert!(sanitize_file_transfer_dir("relative/path").is_err());
+    assert!(sanitize_file_transfer_dir("./local").is_err());
+    assert!(sanitize_file_transfer_dir("~//etc").is_err());
+    assert!(sanitize_file_transfer_dir("~/\\etc").is_err());
+    assert!(sanitize_file_transfer_dir("~/../../etc").is_err());
+    let traversal = format!("{}/../../etc", custom_dir.to_string_lossy());
+    assert!(sanitize_file_transfer_dir(&traversal).is_err());
+    let bad_nul = format!("{}\0evil", custom_dir.to_string_lossy());
+    assert!(sanitize_file_transfer_dir(&bad_nul).is_err());
+    let bad_ctrl = format!("{}\nline", custom_dir.to_string_lossy());
+    assert!(sanitize_file_transfer_dir(&bad_ctrl).is_err());
+    let bad_del = format!("{}\x7fdel", custom_dir.to_string_lossy());
+    assert!(sanitize_file_transfer_dir(&bad_del).is_err());
+    let bad_c1 = format!("{}\u{0085}nel", custom_dir.to_string_lossy());
+    assert!(sanitize_file_transfer_dir(&bad_c1).is_err());
+
+    // Windows root preservation helper checks (drive root, verbatim root, UNC share root)
+    let mut win_drive = String::from("C:\\");
+    trim_trailing_separators(&mut win_drive, true);
+    assert_eq!(win_drive, "C:\\");
+    let mut win_verbatim = String::from("\\\\?\\C:\\");
+    trim_trailing_separators(&mut win_verbatim, true);
+    assert_eq!(win_verbatim, "\\\\?\\C:\\");
+    let mut win_verbatim_sub = String::from("\\\\?\\C:\\Downloads\\\\");
+    trim_trailing_separators(&mut win_verbatim_sub, true);
+    assert_eq!(win_verbatim_sub, "\\\\?\\C:\\Downloads");
+    let mut win_unc_root = String::from("\\\\server\\share\\");
+    trim_trailing_separators(&mut win_unc_root, true);
+    assert_eq!(win_unc_root, "\\\\server\\share\\");
+    let mut win_unc_sub = String::from("\\\\server\\share\\folder\\\\");
+    trim_trailing_separators(&mut win_unc_sub, true);
+    assert_eq!(win_unc_sub, "\\\\server\\share\\folder");
+
+    // 3) apply_file_transfer_dir + persistence roundtrip
+    let applied = prefs
+        .apply_file_transfer_dir(Some(with_trailing))
+        .expect("apply custom dir");
+    assert_eq!(applied, custom_dir);
+    assert!(!prefs.is_default_file_transfer_dir());
+    assert_eq!(prefs.resolved_file_transfer_dir(), custom_dir);
+
+    save_to_path(&path, &prefs).expect("save prefs with file_transfer_dir");
+    let reloaded = load_from_path(&path);
+    assert_eq!(reloaded.file_transfer_dir, prefs.file_transfer_dir);
+    assert_eq!(reloaded.resolved_file_transfer_dir(), custom_dir);
+
+    // Reset back to default via empty string
+    let reset = prefs
+        .apply_file_transfer_dir(Some(String::new()))
+        .expect("reset default");
+    assert_eq!(reset, default_dir);
+    assert_eq!(prefs.file_transfer_dir, None);
+    assert!(prefs.is_default_file_transfer_dir());
+
+    // 4) Invalid disk value silently resets to None in sanitize_prefs
+    let tainted = serde_json::json!({
+        "fileTransferDir": "relative/not-allowed"
+    });
+    fs::write(&path, serde_json::to_vec(&tainted).unwrap()).unwrap();
+    let cleaned = load_from_path(&path);
+    assert_eq!(cleaned.file_transfer_dir, None);
+    assert!(cleaned.is_default_file_transfer_dir());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn connection_mode_and_upnp_enabled_defaults_and_legacy_compat() {
+    assert_eq!(ConnectionMode::default(), ConnectionMode::Auto);
+    assert_eq!(ConnectionMode::Auto.as_str(), "auto");
+    assert_eq!(ConnectionMode::P2pOnly.as_str(), "p2p_only");
+    assert_eq!(ConnectionMode::TcpRelay.as_str(), "tcp_relay");
+
+    assert_eq!(
+        ConnectionMode::parse_lossy("auto"),
+        Some(ConnectionMode::Auto)
+    );
+    assert_eq!(
+        ConnectionMode::parse_lossy(" AUTO "),
+        Some(ConnectionMode::Auto)
+    );
+    assert_eq!(
+        ConnectionMode::parse_lossy("p2p_only"),
+        Some(ConnectionMode::P2pOnly)
+    );
+    assert_eq!(
+        ConnectionMode::parse_lossy("P2P-ONLY"),
+        Some(ConnectionMode::P2pOnly)
+    );
+    assert_eq!(
+        ConnectionMode::parse_lossy("p2p"),
+        Some(ConnectionMode::P2pOnly)
+    );
+    assert_eq!(
+        ConnectionMode::parse_lossy("tcp_relay"),
+        Some(ConnectionMode::TcpRelay)
+    );
+    assert_eq!(
+        ConnectionMode::parse_lossy("TCP-Relay"),
+        Some(ConnectionMode::TcpRelay)
+    );
+    assert_eq!(
+        ConnectionMode::parse_lossy("relay"),
+        Some(ConnectionMode::TcpRelay)
+    );
+    assert_eq!(ConnectionMode::parse_lossy(""), None);
+    assert_eq!(ConnectionMode::parse_lossy("direct_magic"), None);
+
+    let def = AppPrefs::default();
+    assert_eq!(def.connection_mode, ConnectionMode::Auto);
+    assert!(def.upnp_enabled);
+    let json_val = serde_json::to_value(&def).unwrap();
+    assert_eq!(json_val["connectionMode"], "auto");
+    assert_eq!(json_val["upnpEnabled"], true);
+
+    // 旧版 prefs.json 缺少 connectionMode 与 upnpEnabled 字段时应回退安全默认值。
+    let legacy: AppPrefs = serde_json::from_str(
+        r#"{"allowRemoteAssist":true,"bitratePreset":"30m","bitrateBps":30000000,"fps":120}"#,
+    )
+    .expect("legacy prefs without connectionMode/upnpEnabled");
+    assert_eq!(legacy.connection_mode, ConnectionMode::Auto);
+    assert!(legacy.upnp_enabled);
+
+    let dir = temp_test_dir("conn-mode-upnp");
+    let path = dir.join("prefs.json");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(&path, br#"{"showHud":false}"#).unwrap();
+    let loaded_legacy = load_from_path(&path);
+    assert_eq!(loaded_legacy.connection_mode, ConnectionMode::Auto);
+    assert!(loaded_legacy.upnp_enabled);
+    assert!(!loaded_legacy.show_hud);
+
+    for mode in [ConnectionMode::P2pOnly, ConnectionMode::TcpRelay] {
+        let custom = AppPrefs {
+            connection_mode: mode,
+            upnp_enabled: false,
+            ..AppPrefs::default()
+        };
+        save_to_path(&path, &custom).unwrap();
+        let reloaded = load_from_path(&path);
+        assert_eq!(reloaded.connection_mode, mode);
+        assert!(!reloaded.upnp_enabled);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn allow_assist_file_transfer_defaults_true_and_roundtrips() {
+    let def = AppPrefs::default();
+    assert!(def.allow_assist_file_transfer);
+    let json_val = serde_json::to_value(&def).unwrap();
+    assert_eq!(json_val["allowAssistFileTransfer"], true);
+
+    // 旧版 prefs.json 缺少 allowAssistFileTransfer 时默认兼容为 true。
+    let legacy: AppPrefs = serde_json::from_str(r#"{"allowRemoteAssist":true}"#)
+        .expect("legacy prefs without allowAssistFileTransfer");
+    assert!(legacy.allow_assist_file_transfer);
+
+    let dir = temp_test_dir("assist-file-transfer");
+    let path = dir.join("prefs.json");
+    fs::create_dir_all(&dir).unwrap();
+    let custom = AppPrefs {
+        allow_assist_file_transfer: false,
+        ..AppPrefs::default()
+    };
+    save_to_path(&path, &custom).unwrap();
+    let reloaded = load_from_path(&path);
+    assert!(!reloaded.allow_assist_file_transfer);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn still_refinement_enabled_defaults_true_and_legacy_compat() {
+    let def = AppPrefs::default();
+    assert!(def.still_refinement_enabled);
+    let json_val = serde_json::to_value(&def).unwrap();
+    assert_eq!(json_val["stillRefinementEnabled"], true);
+
+    // 旧版配置缺失 stillRefinementEnabled 时默认兼容为 true。
+    let legacy: AppPrefs = serde_json::from_str(r#"{"showHud":false}"#)
+        .expect("legacy prefs without stillRefinementEnabled");
+    assert!(legacy.still_refinement_enabled);
+    assert!(!legacy.show_hud);
+
+    let dir = temp_test_dir("still-refinement");
+    let path = dir.join("prefs.json");
+    fs::create_dir_all(&dir).unwrap();
+    let custom = AppPrefs {
+        still_refinement_enabled: false,
+        ..AppPrefs::default()
+    };
+    save_to_path(&path, &custom).unwrap();
+    let reloaded = load_from_path(&path);
+    assert!(!reloaded.still_refinement_enabled);
+    let _ = fs::remove_dir_all(&dir);
+}

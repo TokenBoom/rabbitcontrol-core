@@ -1,0 +1,447 @@
+use super::*;
+
+#[test]
+fn beacon_roundtrip_and_truncation() {
+    let normal = Beacon {
+        instance_id: 0x0123_4567_89AB_CDEF,
+        listen_port: 9901,
+        requires_password: true,
+        name: "Studio Mac".to_string(),
+        device_id: None,
+    };
+    let encoded = encode_beacon(&normal);
+    assert_eq!(&encoded[0..4], b"RCBC");
+    assert_eq!(encoded[4], 1);
+    assert_eq!(decode_beacon(&encoded), Some(normal));
+
+    // 带合法 9 位设备码的编码/解码往返
+    let with_id = Beacon {
+        instance_id: 0x1122_3344_5566_7788,
+        listen_port: 9901,
+        requires_password: false,
+        name: "Studio Mac".to_string(),
+        device_id: Some("604928235".to_string()),
+    };
+    let encoded_with_id = encode_beacon(&with_id);
+    assert_eq!(encoded_with_id.len(), encoded.len() + 10);
+    assert_eq!(decode_beacon(&encoded_with_id), Some(with_id));
+
+    // 旧版 v1 载荷（无尾部段）仍可解码且 device_id == None
+    assert_eq!(decode_beacon(&encoded).and_then(|b| b.device_id), None);
+
+    // 非法 device_id 在编码时被忽略（不附带尾部段，与 v1 字节数完全一致）
+    for bad_id in ["12345678", "1234567890", "604 928 235", "60492823a", ""] {
+        let invalid = Beacon {
+            instance_id: 42,
+            listen_port: 9901,
+            requires_password: false,
+            name: "BadId".to_string(),
+            device_id: Some(bad_id.to_string()),
+        };
+        let pkt = encode_beacon(&invalid);
+        assert_eq!(pkt.len(), BEACON_HEADER_LEN + "BadId".len());
+        assert_eq!(decode_beacon(&pkt).and_then(|b| b.device_id), None);
+    }
+
+    // 畸形尾部设备码段必须拒绝
+    let mut bad_tail_len = encoded_with_id.clone();
+    bad_tail_len[encoded.len()] = 8;
+    assert_eq!(decode_beacon(&bad_tail_len), None);
+
+    let mut bad_tail_digit = encoded_with_id;
+    let tail_last = bad_tail_digit.len() - 1;
+    bad_tail_digit[tail_last] = b'x';
+    assert_eq!(decode_beacon(&bad_tail_digit), None);
+
+    // 多字节 UTF-8 超长名称（每个中文字符 3 字节，25 个 = 75 字节 > 64）须按字符边界截断至 63 字节。
+    let long_name = "兔".repeat(25);
+    assert_eq!(long_name.len(), 75);
+    let long_beacon = Beacon {
+        instance_id: 42,
+        listen_port: 19901,
+        requires_password: false,
+        name: long_name,
+        device_id: Some("100200300".to_string()),
+    };
+    let encoded_long = encode_beacon(&long_beacon);
+    let decoded_long = decode_beacon(&encoded_long).expect("truncated beacon should decode");
+    assert!(decoded_long.name.len() <= MAX_BEACON_NAME_LEN);
+    assert_eq!(decoded_long.name.len(), 63);
+    assert_eq!(decoded_long.name, "兔".repeat(21));
+    assert!(!decoded_long.requires_password);
+    assert_eq!(decoded_long.device_id.as_deref(), Some("100200300"));
+
+    // 非法魔数、错误版本、尾部截断、额外尾字节、非法 UTF-8 均应拒绝。
+    let mut bad_magic = encoded.clone();
+    bad_magic[0] = b'X';
+    assert_eq!(decode_beacon(&bad_magic), None);
+
+    let mut bad_ver = encoded.clone();
+    bad_ver[4] = 2;
+    assert_eq!(decode_beacon(&bad_ver), None);
+
+    assert_eq!(decode_beacon(&encoded[..encoded.len() - 1]), None);
+
+    let mut extra_tail = encoded.clone();
+    extra_tail.push(0);
+    assert_eq!(decode_beacon(&extra_tail), None);
+
+    let mut bad_utf8 = encoded;
+    let last = bad_utf8.len() - 1;
+    bad_utf8[last] = 0xFF;
+    assert_eq!(decode_beacon(&bad_utf8), None);
+}
+
+#[test]
+fn peer_table_ignores_self_and_expires_by_injected_clock() {
+    let mut table = PeerTable::new(100);
+    let ip_a = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
+    let ip_b = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20));
+
+    // 自身回环信标必须忽略。
+    table.upsert(
+        ip_a,
+        Beacon {
+            instance_id: 100,
+            listen_port: 9901,
+            requires_password: true,
+            name: "Self".to_string(),
+            device_id: Some("111222333".to_string()),
+        },
+        1_000,
+    );
+    assert!(table.snapshot().is_empty());
+
+    // 端口 0 的无效信标必须忽略。
+    table.upsert(
+        ip_a,
+        Beacon {
+            instance_id: 200,
+            listen_port: 0,
+            requires_password: false,
+            name: "ZeroPort".to_string(),
+            device_id: None,
+        },
+        1_000,
+    );
+    assert!(table.snapshot().is_empty());
+
+    // 正常插入两个远端节点。
+    table.upsert(
+        ip_b,
+        Beacon {
+            instance_id: 202,
+            listen_port: 9902,
+            requires_password: false,
+            name: "Beta Mac".to_string(),
+            device_id: None,
+        },
+        1_000,
+    );
+    table.upsert(
+        ip_a,
+        Beacon {
+            instance_id: 201,
+            listen_port: 9901,
+            requires_password: true,
+            name: "Alpha Mac".to_string(),
+            device_id: Some("604928235".to_string()),
+        },
+        2_500,
+    );
+
+    let snap = table.snapshot();
+    assert_eq!(snap.len(), 2);
+    assert_eq!(snap[0].name, "Alpha Mac");
+    assert_eq!(snap[0].addr, "192.168.1.10:9901");
+    assert!(snap[0].requires_password);
+    assert_eq!(snap[0].device_id.as_deref(), Some("604928235"));
+    assert_eq!(snap[1].name, "Beta Mac");
+    assert_eq!(snap[1].addr, "192.168.1.20:9902");
+    assert!(!snap[1].requires_password);
+    assert_eq!(snap[1].device_id, None);
+
+    // 注入时钟推进到 7_000ms（TTL=6_000ms）：Beta(1_000) 刚好到期被清除，Alpha(2_500) 保留。
+    table.prune(7_000, DEFAULT_PEER_TTL_MS);
+    let snap2 = table.snapshot();
+    assert_eq!(snap2.len(), 1);
+    assert_eq!(snap2[0].instance_id, 201);
+
+    // 注入时钟推进到 8_500ms：Alpha(2_500) 也到期清空。
+    table.prune(8_500, DEFAULT_PEER_TTL_MS);
+    assert!(table.snapshot().is_empty());
+}
+
+/// 回归测试（U-M3）：开启 `SO_REUSEADDR`/`SO_REUSEPORT` 与多播回环后，
+/// 同一主机上两个发现实例可同时绑定端口 19999 并启用回环接收。
+#[test]
+fn discovery_socket_supports_multi_instance_reuse_and_loopback() {
+    let a = DiscoverySocket::bind().expect("first discovery socket");
+    let b = DiscoverySocket::bind().expect("second discovery socket");
+    assert!(a.can_recv, "首个实例应成功绑定多播端口");
+    #[cfg(unix)]
+    assert!(
+        b.can_recv,
+        "Unix 下开启 SO_REUSEPORT 后第二实例也应绑定成功"
+    );
+    assert!(a.sock.multicast_loop_v4().unwrap_or(false));
+    assert!(b.sock.multicast_loop_v4().unwrap_or(false));
+}
+
+#[test]
+fn peer_table_lookup_addr_normalizes_and_picks_freshest() {
+    let mut table = PeerTable::new(100);
+    table.upsert(
+        IpAddr::V4(Ipv4Addr::new(192, 168, 10, 5)),
+        Beacon {
+            instance_id: 1,
+            listen_port: 9901,
+            requires_password: false,
+            name: "Old".to_string(),
+            device_id: Some("604928235".to_string()),
+        },
+        1_000,
+    );
+    table.upsert(
+        IpAddr::V4(Ipv4Addr::new(192, 168, 10, 6)),
+        Beacon {
+            instance_id: 2,
+            listen_port: 9902,
+            requires_password: true,
+            name: "New".to_string(),
+            device_id: Some("604928235".to_string()),
+        },
+        2_000,
+    );
+
+    assert_eq!(
+        table.lookup_addr("604 928-235"),
+        Some("192.168.10.6:9902".parse().unwrap())
+    );
+    assert_eq!(table.lookup_addr("999999999"), None);
+    assert_eq!(table.lookup_addr("bad"), None);
+}
+
+#[test]
+fn is_usable_lan_ipv4_filters_non_routable_ranges() {
+    assert!(!is_usable_lan_ipv4(Ipv4Addr::UNSPECIFIED));
+    assert!(!is_usable_lan_ipv4(Ipv4Addr::LOCALHOST));
+    assert!(!is_usable_lan_ipv4(Ipv4Addr::new(127, 1, 2, 3)));
+    assert!(!is_usable_lan_ipv4(Ipv4Addr::new(224, 0, 0, 1)));
+    assert!(!is_usable_lan_ipv4(MULTICAST_ADDR));
+    assert!(!is_usable_lan_ipv4(Ipv4Addr::new(169, 254, 1, 1)));
+    assert!(!is_usable_lan_ipv4(Ipv4Addr::BROADCAST));
+
+    assert!(is_usable_lan_ipv4(Ipv4Addr::new(192, 168, 1, 10)));
+    assert!(is_usable_lan_ipv4(Ipv4Addr::new(10, 0, 0, 2)));
+    assert!(is_usable_lan_ipv4(Ipv4Addr::new(172, 16, 0, 5)));
+    assert!(is_usable_lan_ipv4(Ipv4Addr::new(198, 51, 100, 10)));
+}
+
+#[test]
+fn discover_local_lan_ipv4s_filters_targets_and_deduplicates_usable_ips() {
+    let skipped_targets: Vec<SocketAddr> = vec![
+        "0.0.0.0:9".parse().unwrap(),
+        "127.0.0.1:21116".parse().unwrap(),
+        "[::ffff:127.0.0.1]:21116".parse().unwrap(),
+        "224.0.0.1:9".parse().unwrap(),
+        "[::1]:21116".parse().unwrap(),
+        "[2001:db8::1]:443".parse().unwrap(),
+    ];
+    let baseline = discover_local_lan_ipv4s(&[]);
+    let with_skipped = discover_local_lan_ipv4s(&skipped_targets);
+    assert_eq!(with_skipped, baseline);
+
+    for ip in &with_skipped {
+        assert!(is_usable_lan_ipv4(*ip));
+    }
+    let mut unique = with_skipped.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), with_skipped.len());
+
+    let mapped_targets: Vec<SocketAddr> = vec![
+        "[::ffff:192.0.2.10]:21116".parse().unwrap(),
+        "192.0.2.10:21116".parse().unwrap(),
+    ];
+    let mapped_res = discover_local_lan_ipv4s(&mapped_targets);
+    for ip in &mapped_res {
+        assert!(is_usable_lan_ipv4(*ip));
+    }
+    let mut mapped_unique = mapped_res.clone();
+    mapped_unique.sort_unstable();
+    mapped_unique.dedup();
+    assert_eq!(mapped_unique.len(), mapped_res.len());
+
+    assert_eq!(
+        detect_local_lan_ipv4(),
+        detect_local_lan_ipv4_for_targets(&[])
+    );
+    assert_eq!(detect_local_lan_ipv4(), baseline.into_iter().next());
+}
+
+#[test]
+fn clear_and_refresh_immediately_clears_peers_and_advances_generation() {
+    let mut handle = LanDiscoveryHandle::spawn(100, "Test Host".to_string());
+
+    // 预置旧网段缓存节点。
+    handle
+        .shared
+        .peers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .upsert(
+            IpAddr::V4(Ipv4Addr::new(192, 168, 88, 42)),
+            Beacon {
+                instance_id: 201,
+                listen_port: 9901,
+                requires_password: true,
+                name: "Old LAN Peer".to_string(),
+                device_id: Some("604928235".to_string()),
+            },
+            1_000,
+        );
+    assert_eq!(handle.peers().len(), 1);
+    assert_eq!(
+        handle.lookup_lan_addr("604928235"),
+        Some("192.168.88.42:9901".parse().unwrap())
+    );
+    assert_eq!(handle.shared.refresh_gen.load(Ordering::Acquire), 0);
+
+    // 调用 clear_and_refresh 必须同步清空缓存并递增刷新代次。
+    handle.clear_and_refresh();
+    assert!(handle.peers().is_empty());
+    assert_eq!(handle.lookup_lan_addr("604928235"), None);
+    assert_eq!(handle.shared.refresh_gen.load(Ordering::Acquire), 1);
+
+    // 等待后台线程在下一个短周期内消化刷新代次（远小于 5s 周期复检）。
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while handle.shared.refresh_applied_gen.load(Ordering::Acquire) < 1 && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        handle.shared.refresh_applied_gen.load(Ordering::Acquire),
+        1,
+        "后台发现线程应在切网刷新后迅速消费 refresh_gen"
+    );
+
+    // 连续二次刷新应继续单调推进代次并再次被消费。
+    handle.clear_and_refresh();
+    assert_eq!(handle.shared.refresh_gen.load(Ordering::Acquire), 2);
+    let deadline2 = Instant::now() + Duration::from_secs(2);
+    while handle.shared.refresh_applied_gen.load(Ordering::Acquire) < 2
+        && Instant::now() < deadline2
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(handle.shared.refresh_applied_gen.load(Ordering::Acquire), 2);
+
+    handle.stop();
+}
+
+#[test]
+fn os_interface_parsers_collect_multi_nic_vpn_v4_and_only_global_v6() {
+    let mac_sample = "\
+lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384
+\tinet 127.0.0.1 netmask 0xff000000
+\tinet6 ::1 prefixlen 128
+\tinet6 fe80::1%lo0 prefixlen 64 scopeid 0x1
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet6 fe80::a1b2:c3ff:fe01:203%en0 prefixlen 64 secured scopeid 0x6
+\tinet6 fd12:3456:789a::10 prefixlen 64
+\tinet6 2408:8207:1901:1111::1 prefixlen 64 deprecated
+\tinet6 2408:8207:1901:1111::42 prefixlen 64 autoconf temporary
+\tinet 192.168.50.10 netmask 0xffffff00 broadcast 192.168.50.255
+\tstatus: active
+en5: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 10.20.30.40 netmask 0xffffff00 broadcast 10.20.30.255
+\tstatus: inactive
+utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1420
+\tinet 100.64.12.34 --> 100.64.12.34 netmask 0xffffffff
+\tinet 172.24.8.9 --> 172.24.8.1 netmask 0xffff0000
+";
+    let mac_ips = parse_macos_ifconfig_output(mac_sample);
+    assert_eq!(
+        mac_ips.ipv4s,
+        vec![
+            Ipv4Addr::new(192, 168, 50, 10),
+            Ipv4Addr::new(100, 64, 12, 34),
+            Ipv4Addr::new(172, 24, 8, 9),
+        ]
+    );
+    assert_eq!(
+        mac_ips.global_ipv6s,
+        vec!["2408:8207:1901:1111::42".parse::<Ipv6Addr>().unwrap()]
+    );
+
+    let linux_ip_sample = "\
+1: lo    inet 127.0.0.1/8 scope host lo
+1: lo    inet6 ::1/128 scope host
+2: eth0    inet 192.168.10.25/24 brd 192.168.10.255 scope global eth0
+2: eth0    inet6 2409:8a00:1:2::99/64 scope global dynamic
+2: eth0    inet6 fe80::1234/64 scope link
+3: wg0    inet 10.88.0.2/24 scope global wg0
+3: wg0    inet6 fd00:10::2/64 scope global
+";
+    let linux_ips = parse_linux_ip_addr_show(linux_ip_sample);
+    assert_eq!(
+        linux_ips.ipv4s,
+        vec![Ipv4Addr::new(192, 168, 10, 25), Ipv4Addr::new(10, 88, 0, 2)]
+    );
+    assert_eq!(
+        linux_ips.global_ipv6s,
+        vec!["2409:8a00:1:2::99".parse::<Ipv6Addr>().unwrap()]
+    );
+
+    let proc_v6 = "\
+00000000000000000000000000000001 01 80 10 80       lo
+fe800000000000000000000000000001 02 40 20 80     eth0
+fd000000000000000000000000000002 02 40 00 80     eth0
+20010db8000000000000000000000001 02 40 00 20     eth0
+24088207000100020000000000000088 02 40 00 00     eth0
+";
+    assert_eq!(
+        parse_proc_if_inet6(proc_v6),
+        vec!["2408:8207:1:2::88".parse::<Ipv6Addr>().unwrap()]
+    );
+
+    let win_sample = "\
+Ethernet adapter Ethernet:
+   IPv6 Address. . . . . . . . . . . : 240e:3b0:1234::77(Preferred)
+   Link-local IPv6 Address . . . . . : fe80::1234:5678%12(Preferred)
+   IPv4 Address. . . . . . . . . . . : 192.168.1.55(Preferred)
+   Autoconfiguration IPv4 Address. . : 169.254.11.22(Preferred)
+
+Unknown adapter Tailscale:
+   IPv6 Address. . . . . . . . . . . : fd7a:115c:a1e0::1(Preferred)
+   IPv4 Address. . . . . . . . . . . : 100.64.5.9(Preferred)
+
+Loopback Pseudo-Interface 1:
+   IPv4 Address. . . . . . . . . . . : 127.0.0.1
+   IPv6 Address. . . . . . . . . . . : ::1
+";
+    let win_ips = parse_windows_ipconfig_output(win_sample);
+    assert_eq!(
+        win_ips.ipv4s,
+        vec![Ipv4Addr::new(192, 168, 1, 55), Ipv4Addr::new(100, 64, 5, 9)]
+    );
+    assert_eq!(
+        win_ips.global_ipv6s,
+        vec!["240e:3b0:1234::77".parse::<Ipv6Addr>().unwrap()]
+    );
+}
+
+#[test]
+fn detect_local_interface_ips_filters_invalid_and_matches_primary() {
+    let ips = detect_local_interface_ips();
+    for ip in &ips.ipv4s {
+        assert!(is_usable_lan_ipv4(*ip));
+    }
+    for v6 in &ips.global_ipv6s {
+        assert!(crate::nat::is_global_unicast_ipv6(*v6));
+    }
+    if let Some(primary) = detect_local_lan_ipv4() {
+        assert_eq!(ips.ipv4s.first().copied(), Some(primary));
+    }
+}

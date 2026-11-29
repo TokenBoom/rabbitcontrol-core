@@ -1,0 +1,344 @@
+//! 平滑发送（pacing）。
+//!
+//! # 为什么必须有 pacing（N3）
+//! 编码器输出一帧后立刻 for 循环把几十个包全部塞进 socket，会让：
+//! - 本地与运营商队列瞬间堆积（bufferbloat），延迟出现秒级尖峰；
+//! - 丢包集中在突发尾部，FEC 组内一次丢多个包、恢复失败。
+//!
+//! pacing 把「一次发完」摊成「按速率逐个放行」。它不限制吞吐，只限制
+//! 瞬时突发——队列永远只有一两个包在途。
+//!
+//! # 时间注入（R7）
+//! [`Pacer::poll`] 的时刻由调用方传入（`now: Instant`），因此所有测试
+//! 精确、无 sleep、无 flaky。生产路径由 `quic` 的发送线程传入真实时钟。
+//!
+//! # 放行模型
+//! 队列从空闲转忙时，**第一个包立即放行**（交互延迟优先，不引入人为启动延迟）；
+//! 之后第 k 个包的放行时刻 = 前一个包的放行时刻 + 该包的串行化时间
+//! `ceil(len * 8 * 1e6 / rate)` 微秒。速率含义与线路上的一致：按**整包字节**
+//! （含 `rc-proto` 包头）计。
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use rc_proto::MediaHeader;
+use rc_types::FrameSeq;
+
+/// 已预解析媒体头的待发送包，避免 `purge_frame`、溢出淘汰与 `pacer_worker` 重复扫描 `MediaHeader::parse`。
+#[derive(Debug)]
+pub(crate) struct QueuedPacket {
+    pub(crate) data: Vec<u8>,
+    pub(crate) frame_seq: Option<FrameSeq>,
+    pub(crate) is_idr: bool,
+    pub(crate) is_last_non_parity: bool,
+}
+
+impl QueuedPacket {
+    fn new(data: Vec<u8>) -> Self {
+        let parsed = MediaHeader::parse(&data).ok();
+        let frame_seq = parsed.map(|h| h.frame_seq);
+        let is_idr = parsed.is_some_and(|h| h.flags.is_idr());
+        let is_last_non_parity = parsed.is_some_and(|h| h.is_last() && !h.flags.is_parity());
+        Self {
+            data,
+            frame_seq,
+            is_idr,
+            is_last_non_parity,
+        }
+    }
+}
+
+/// 平滑发送队列。
+///
+/// # 并发
+/// 本类型不内部加锁。`quic` 把它放进 `Mutex` 由发送线程独占驱动；
+/// 这里保持纯粹的可测逻辑。
+#[derive(Debug)]
+pub struct Pacer {
+    /// 当前速率（bps）。0 表示不限速（测试/诊断用，生产路径不会设 0）。
+    rate_bps: u64,
+    /// 待发送队列（FIFO，保证同一帧内分片按序上线）
+    queue: VecDeque<QueuedPacket>,
+    /// 队列总字节数（增量维护，O(1) 查询）
+    queued_bytes: usize,
+    /// 下一个包的最早放行时刻。`None` 表示队列空闲过，下一个包可立即发。
+    next_release: Option<Instant>,
+    /// 单调递增入队序号（用于 `pacer_worker` 检测持锁外发送期间的并发入队，防止丢失唤醒）。
+    enqueue_seq: u64,
+    /// 因队列满而淘汰/丢弃的包计数（供 `Transport::tx_dropped_datagrams` 上报）。
+    dropped_packets: u64,
+    /// 最近在溢出淘汰中被整帧放弃的 `frame_seq`，用于拒收同一残帧的后续尾片。
+    abandoned_frame_seq: Option<FrameSeq>,
+}
+
+/// pacer 排队包数上限，避免带宽骤降时排队延迟无界膨胀（按 MTU≈1200B 约 ≤2.4 MiB）。
+pub const MAX_PACER_QUEUE_PACKETS: usize = 2048;
+
+/// pacer 按速率推导队列字节上限的目标排队时长（毫秒）。
+const PACER_MAX_QUEUE_MS: u128 = 100;
+/// pacer 队列字节上限下限（384 KiB，确保单帧 200–300 KiB 清晰文字 IDR 及紧随其后的首帧 P 帧完整入队）。
+const MIN_PACER_QUEUE_BYTES: usize = 384 * 1024;
+/// pacer 队列字节上限封顶（2 MiB，防止高带宽下无界堆积）。
+const MAX_PACER_QUEUE_BYTES: usize = 2 * 1024 * 1024;
+
+/// 两个媒体包是否属于同一 `frame_seq`（非媒体包 `None` 互不视作同帧）。
+fn is_same_media_frame(pkt_seq: Option<FrameSeq>, incoming_seq: Option<FrameSeq>) -> bool {
+    matches!((pkt_seq, incoming_seq), (Some(a), Some(b)) if a == b)
+}
+
+impl Pacer {
+    /// 以初始速率构造。
+    pub fn new(initial_rate_bps: u64) -> Self {
+        Self {
+            rate_bps: initial_rate_bps,
+            queue: VecDeque::new(),
+            queued_bytes: 0,
+            next_release: None,
+            enqueue_seq: 0,
+            dropped_packets: 0,
+            abandoned_frame_seq: None,
+        }
+    }
+
+    /// 按当前发送速率推导队列最大积压字节上限（`rate_bps == 0` 时返回 `None`，仅受 [`MAX_PACER_QUEUE_PACKETS`] 约束）。
+    pub fn max_queued_bytes(&self) -> Option<usize> {
+        if self.rate_bps == 0 {
+            return None;
+        }
+        let target_bytes = u128::from(self.rate_bps).saturating_mul(PACER_MAX_QUEUE_MS) / 8_000;
+        let clamped =
+            target_bytes.clamp(MIN_PACER_QUEUE_BYTES as u128, MAX_PACER_QUEUE_BYTES as u128);
+        Some(clamped as usize)
+    }
+
+    /// 从队列中原子清除指定 `frame_seq` 的全部已入队分片并同步账目。
+    fn purge_frame(&mut self, seq: FrameSeq) {
+        let mut removed_bytes = 0usize;
+        let mut removed_pkts = 0u64;
+        self.queue.retain(|pkt| {
+            if pkt.frame_seq == Some(seq) {
+                removed_bytes = removed_bytes.saturating_add(pkt.data.len());
+                removed_pkts += 1;
+                false
+            } else {
+                true
+            }
+        });
+        self.queued_bytes = self.queued_bytes.saturating_sub(removed_bytes);
+        self.dropped_packets = self.dropped_packets.saturating_add(removed_pkts);
+    }
+
+    /// 入队一个待发送的包。
+    ///
+    /// 入队不判速率——速率只影响 [`Self::poll`] 的放行节奏，同时按 [`Self::max_queued_bytes`]
+    /// 约束多帧排队字节以防低码率场景下 2,048 包积压出数百毫秒 bufferbloat。
+    /// 当队列达到 [`MAX_PACER_QUEUE_PACKETS`] 或速率字节上限时，优先按 `frame_seq` 整帧原子淘汰最旧非 IDR 帧，
+    /// 保护在途 IDR 并避免只弹出单包留下必废残帧尾片；仅触发字节上限（未触及包数硬上限）时绝不自毁
+    /// 队列中唯一的当前入队帧（如超大高清晰度 IDR）。
+    pub fn enqueue(&mut self, data: Vec<u8>) {
+        let pkt = QueuedPacket::new(data);
+        let incoming_seq = pkt.frame_seq;
+        let incoming_is_idr = pkt.is_idr;
+        let incoming_len = pkt.data.len();
+
+        if incoming_seq.is_some() && self.abandoned_frame_seq == incoming_seq {
+            self.dropped_packets = self.dropped_packets.saturating_add(1);
+            return;
+        }
+        if incoming_seq.is_some() && self.abandoned_frame_seq != incoming_seq {
+            self.abandoned_frame_seq = None;
+        }
+
+        let max_bytes = self.max_queued_bytes();
+        while !self.queue.is_empty() {
+            let hard_cap_hit = self.queue.len() >= MAX_PACER_QUEUE_PACKETS
+                || (max_bytes.is_some()
+                    && self.queued_bytes.saturating_add(incoming_len) > MAX_PACER_QUEUE_BYTES);
+            let byte_cap_hit =
+                max_bytes.is_some_and(|cap| self.queued_bytes.saturating_add(incoming_len) > cap);
+            if !hard_cap_hit && !byte_cap_hit {
+                break;
+            }
+
+            let idx = if hard_cap_hit {
+                let evict_idx = self.queue.iter().position(|queued| !queued.is_idr);
+                match evict_idx {
+                    Some(i) => i,
+                    None if !incoming_is_idr => {
+                        // 队列中仅剩 IDR 分片时，直接放弃入站非 IDR 包（若为媒体帧则拒收后续尾片），保护在途 IDR。
+                        if incoming_seq.is_some() {
+                            self.abandoned_frame_seq = incoming_seq;
+                        }
+                        self.dropped_packets = self.dropped_packets.saturating_add(1);
+                        return;
+                    }
+                    None => 0,
+                }
+            } else {
+                // 仅触及字节上限：只淘汰其他（更旧）帧，绝不自毁正在入队的唯一单帧（避免超大 IDR 自淘汰黑屏）。
+                let other_non_idr = self.queue.iter().position(|queued| {
+                    !queued.is_idr && !is_same_media_frame(queued.frame_seq, incoming_seq)
+                });
+                if let Some(i) = other_non_idr {
+                    i
+                } else {
+                    let other_frame = self
+                        .queue
+                        .iter()
+                        .position(|queued| !is_same_media_frame(queued.frame_seq, incoming_seq));
+                    match other_frame {
+                        Some(i) if incoming_is_idr => i,
+                        Some(_) => {
+                            // 队列中存在更旧的在途 IDR 分片：整帧原子清除当前 P 帧已入队的头片并拒收后续尾片，
+                            // 保护在途 IDR 且绝不残留无法解码的残帧头片。
+                            if let Some(seq) = incoming_seq {
+                                self.purge_frame(seq);
+                                self.abandoned_frame_seq = Some(seq);
+                            }
+                            self.dropped_packets = self.dropped_packets.saturating_add(1);
+                            return;
+                        }
+                        // 队列中所有分片均属于正在入队的同一帧：允许该单帧完成入队（仍受 MAX_PACER_QUEUE_PACKETS 硬约束）。
+                        None => break,
+                    }
+                }
+            };
+            let Some(victim) = self.queue.remove(idx) else {
+                break;
+            };
+            self.queued_bytes = self.queued_bytes.saturating_sub(victim.data.len());
+            self.dropped_packets = self.dropped_packets.saturating_add(1);
+            if let Some(victim_seq) = victim.frame_seq {
+                self.purge_frame(victim_seq);
+                if Some(victim_seq) == incoming_seq {
+                    self.abandoned_frame_seq = Some(victim_seq);
+                    self.dropped_packets = self.dropped_packets.saturating_add(1);
+                    return;
+                }
+            }
+        }
+        self.queued_bytes += incoming_len;
+        self.queue.push_back(pkt);
+        self.enqueue_seq = self.enqueue_seq.wrapping_add(1);
+    }
+
+    fn poll_into(&mut self, now: Instant, out: &mut Vec<QueuedPacket>) {
+        while let Some(front) = self.queue.front() {
+            let release = match self.next_release {
+                Some(t) => t,
+                // 队列刚由空闲转忙：首包立即放行，不叠加人为启动延迟。
+                None => now,
+            };
+            if release > now {
+                break;
+            }
+            let interval = send_interval(self.rate_bps, front.data.len());
+            // checked_add 防 Instant 溢出；溢出时退化为「立即放行」，
+            // 比 panic 更符合传输层「尽力而为」的定位。
+            self.next_release = release.checked_add(interval).or(Some(now));
+            let pkt = self.queue.pop_front().expect("front checked above");
+            self.queued_bytes -= pkt.data.len();
+            out.push(pkt);
+        }
+        if self.queue.is_empty() {
+            // 空闲复位：下一次突发仍从「首包立即放行」开始，
+            // 否则短暂的发送间隙会把后续帧整体推迟。
+            self.next_release = None;
+        }
+    }
+
+    /// 取出当前时刻允许发送的包（可能 0 个或多个）。
+    ///
+    /// `now` 由调用方注入：测试用受控时刻，生产用 `Instant::now()`。
+    pub fn poll(&mut self, now: Instant) -> Vec<Vec<u8>> {
+        let mut pkts = Vec::new();
+        self.poll_into(now, &mut pkts);
+        pkts.into_iter().map(|p| p.data).collect()
+    }
+
+    /// 取出当前时刻及前瞻合并窗口 `[now, now + coalesce_horizon]` 内允许发送的包，复用调用方缓冲 `out`。
+    ///
+    /// 队列从空闲转忙时首包仍按 `now` 锚定（避免引入额外启动偏移），随后在
+    /// `now + coalesce_horizon` 内的后续包同批放行，消除每包一次的线程唤醒与定时器合并抖动，
+    /// 同时保持速率与包序完全精确。
+    pub(crate) fn poll_coalesced_into(
+        &mut self,
+        now: Instant,
+        coalesce_horizon: Duration,
+        out: &mut Vec<QueuedPacket>,
+    ) {
+        if self.next_release.is_none() && !self.queue.is_empty() {
+            self.poll_into(now, out);
+            if !coalesce_horizon.is_zero() {
+                if let Some(horizon) = now.checked_add(coalesce_horizon) {
+                    self.poll_into(horizon, out);
+                }
+            }
+        } else {
+            let horizon = now.checked_add(coalesce_horizon).unwrap_or(now);
+            self.poll_into(horizon, out);
+        }
+    }
+
+    /// 取出当前时刻及前瞻合并窗口 `[now, now + coalesce_horizon]` 内允许发送的包。
+    #[cfg(test)]
+    pub(crate) fn poll_coalesced(
+        &mut self,
+        now: Instant,
+        coalesce_horizon: Duration,
+    ) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        self.poll_coalesced_into(now, coalesce_horizon, &mut out);
+        out.into_iter().map(|p| p.data).collect()
+    }
+
+    /// 更新速率（由拥塞控制驱动；M3 之前保持初始值）。
+    pub fn set_rate(&mut self, bps: u64) {
+        self.rate_bps = bps;
+    }
+
+    /// 队列积压字节数。
+    pub fn queued_bytes(&self) -> usize {
+        self.queued_bytes
+    }
+
+    /// 队列是否为空。
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    /// 累计因溢出被淘汰/丢弃的包数。
+    pub fn dropped_packets(&self) -> u64 {
+        self.dropped_packets
+    }
+
+    /// 单调入队序号。
+    pub(crate) fn enqueue_seq(&self) -> u64 {
+        self.enqueue_seq
+    }
+
+    /// 当前速率（bps）。
+    pub fn rate_bps(&self) -> u64 {
+        self.rate_bps
+    }
+
+    /// 下一个包的放行时刻（无积压时 `None`）。发送线程据此决定睡多久。
+    pub(crate) fn next_release_at(&self) -> Option<Instant> {
+        self.next_release
+    }
+}
+
+/// 一个 `len` 字节的包在 `rate_bps` 速率下占用链路多久。
+///
+/// `ceil` 取整保证任何包至少占 1µs（速率为 0 视为不限速，返回 0）。
+fn send_interval(rate_bps: u64, len: usize) -> Duration {
+    if rate_bps == 0 {
+        return Duration::ZERO;
+    }
+    let bits = (len as u64).saturating_mul(8).saturating_mul(1_000_000);
+    let us = bits.div_ceil(rate_bps).max(1);
+    Duration::from_micros(us)
+}
+
+#[cfg(test)]
+mod tests;

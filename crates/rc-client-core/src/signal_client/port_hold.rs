@@ -203,6 +203,10 @@ impl Transport for P2pHeldTransport {
         self.conn.send_datagrams_batch(datagrams)
     }
 
+    fn send_datagrams_owned(&mut self, datagrams: Vec<Vec<u8>>) -> rc_types::Result<usize> {
+        self.conn.send_datagrams_owned(datagrams)
+    }
+
     fn send_reliable(&mut self, data: &[u8]) -> rc_types::Result<()> {
         self.conn.send_reliable(data)
     }

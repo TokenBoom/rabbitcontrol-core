@@ -159,6 +159,11 @@ pub trait Transport: Send {
         Ok(sent)
     }
 
+    /// 零拷贝批量发送媒体数据报：消费已分配的 `Vec<Vec<u8>>` 并直接移交底层 pacer（默认委托 [`Transport::send_datagrams_batch`]）。
+    fn send_datagrams_owned(&mut self, datagrams: Vec<Vec<u8>>) -> Result<usize> {
+        self.send_datagrams_batch(&datagrams)
+    }
+
     /// 当前发送端可靠控制流（Stream A）排队待发送消息数（用于提前感知流控背压，默认 0）。
     fn reliable_tx_queued_len(&self) -> usize {
         0
@@ -216,21 +221,4 @@ pub struct NetStats {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static QOS_HOOK_CALLS: AtomicUsize = AtomicUsize::new(0);
-
-    fn test_qos_hook() {
-        QOS_HOOK_CALLS.fetch_add(1, Ordering::Relaxed);
-    }
-
-    #[test]
-    fn register_thread_qos_hook_invokes_registered_fn() {
-        let before = QOS_HOOK_CALLS.load(Ordering::Relaxed);
-        register_thread_qos_hook(test_qos_hook);
-        promote_current_thread_qos();
-        assert_eq!(QOS_HOOK_CALLS.load(Ordering::Relaxed), before + 1);
-    }
-}
+mod tests;

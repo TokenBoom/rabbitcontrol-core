@@ -1,0 +1,555 @@
+//! 被控端媒体流热切换、媒体暂停/恢复、编解码器回退与码率/Pacing 调控。
+
+use std::sync::Arc;
+
+use rc_pipeline::{HostPipeline, PipelineConfig};
+use rc_types::{Error, Result};
+
+use crate::proto::SessionParams;
+use crate::SessionState;
+
+use super::{HostSession, PipelineFactoryFor};
+
+/// QUIC Pacer 最低平滑发送速率（bps）：8 Mbps 足够小 P 帧快速发包，同时避免在慢速 WAN/Wi-Fi P2P 链路上以 200 Mbps 微突发挤爆路由器队列。
+const MIN_PACING_RATE_BPS: u64 = 8_000_000;
+
+/// 按当前目标编码码率推导 Pacer 发送速率（2.0× 突发余量，严格高于编码器 1.5× DataRateLimits，最低 8 Mbps）。
+pub(super) fn compute_pacing_rate_bps(bitrate_bps: u32) -> u64 {
+    u64::from(bitrate_bps)
+        .saturating_mul(2)
+        .max(MIN_PACING_RATE_BPS)
+}
+
+/// 给定目标编解码器构造失败时的会话层安全回退梯队（如 `AV1 → HEVC → H.264`，`HEVC → H.264`）。
+const fn encoder_fallback_ladder(target: rc_encode::Codec) -> &'static [rc_encode::Codec] {
+    match target {
+        rc_encode::Codec::Av1 => &[rc_encode::Codec::Hevc, rc_encode::Codec::H264],
+        rc_encode::Codec::Hevc => &[rc_encode::Codec::H264],
+        rc_encode::Codec::H264 => &[],
+    }
+}
+
+impl HostSession {
+    /// 当前媒体管线是否处于按需暂停状态（纯工具模式）。
+    pub fn is_media_paused(&self) -> bool {
+        self.media_paused
+    }
+
+    /// 按需暂停媒体管线（纯工具模式）：在 [`SessionState::Streaming`] 下幂等置位
+    /// `media_paused = true`，按 S6 停机红线排空并释放采集/编码管线，同时保持
+    /// `SessionState::Streaming` 与 `transport` 存活（`tick()` 仍正常处理可靠控制、
+    /// 工具通道与 `ProbePing`）。非 `Streaming` 态为空操作。
+    pub fn pause_media(&mut self) {
+        if self.state != SessionState::Streaming {
+            return;
+        }
+        self.media_paused = true;
+        if self.pipeline.is_some() {
+            self.teardown_pipeline_only();
+            if let Some(mut p) = self.pipeline.take() {
+                p.shutdown();
+            }
+            self.frame_seq_offset = self
+                .last_sent_frame_seq
+                .map_or(self.frame_seq_offset, |last| last.saturating_add(1));
+        }
+    }
+
+    /// 恢复媒体管线：在 [`SessionState::Streaming`] 下按当前协商参数热重建
+    /// `HostPipeline` 并触发首帧 IDR（若已有存活管线也触发一次 `request_idr()`），
+    /// 成功后置 `media_paused = false`。
+    pub fn resume_media(&mut self) -> Result<()> {
+        match self.state {
+            SessionState::Streaming => {}
+            other => {
+                return Err(Error::InvalidConfig(format!(
+                    "resume_media requires Streaming state, got {other:?}"
+                )))
+            }
+        }
+        if self.pipeline_alive {
+            if let Some(p) = self.pipeline.as_mut() {
+                self.media_paused = false;
+                p.request_idr();
+                return Ok(());
+            }
+        }
+        let cur = self.negotiated.ok_or_else(|| {
+            Error::InvalidConfig("resume_media requires negotiated session params".into())
+        })?;
+        let target_bitrate = self.current_bitrate.unwrap_or(cur.bitrate_bps);
+        let mut pcfg = self.cfg.pipeline.clone();
+        pcfg.resolution = rc_types::Resolution::new(cur.width, cur.height);
+        pcfg.fps = cur.fps;
+        pcfg.bitrate_bps = target_bitrate;
+        pcfg.codec = self.active_codec;
+        pcfg.display_id = self.target_display_id;
+        pcfg.shows_cursor = self.target_shows_cursor;
+        pcfg.max_packet_payload = rc_net::quic::max_media_payload(self.cfg.mtu);
+        pcfg.validate()?;
+
+        let build_pipeline =
+            |cfg: &PipelineConfig,
+             factory_for: &mut Option<PipelineFactoryFor>,
+             factory: &mut Option<Box<dyn FnMut() -> Result<HostPipeline> + Send>>,
+             pace_capture: bool|
+             -> Result<HostPipeline> {
+                if let Some(f) = factory_for.as_mut() {
+                    f(cfg)
+                } else if let Some(f) = factory.as_mut() {
+                    f()
+                } else {
+                    let capture = rc_pipeline::select_capture(cfg)?;
+                    let encoder = rc_pipeline::select_encoder(cfg)?;
+                    HostPipeline::with_backends_paced(cfg.clone(), capture, encoder, pace_capture)
+                }
+            };
+
+        let target_codec = self.active_codec;
+        let mut actual_codec = target_codec;
+        let mut pipeline = match build_pipeline(
+            &pcfg,
+            &mut self.pipeline_factory_for,
+            &mut self.pipeline_factory,
+            self.cfg.pace_capture,
+        ) {
+            Ok(p) => p,
+            Err(primary_err) => {
+                let mut recovered = None;
+                let mut last_err = primary_err;
+                for &fallback_codec in encoder_fallback_ladder(target_codec) {
+                    let mut fb_cfg = pcfg.clone();
+                    fb_cfg.codec = fallback_codec;
+                    match build_pipeline(
+                        &fb_cfg,
+                        &mut self.pipeline_factory_for,
+                        &mut self.pipeline_factory,
+                        self.cfg.pace_capture,
+                    ) {
+                        Ok(p) => {
+                            actual_codec = fallback_codec;
+                            recovered = Some(p);
+                            break;
+                        }
+                        Err(err) => {
+                            last_err = Error::Encoder(format!(
+                                "{} 恢复失败 ({last_err})；回退 {} 亦失败 ({err})",
+                                target_codec.as_str(),
+                                fallback_codec.as_str()
+                            ));
+                        }
+                    }
+                }
+                match recovered {
+                    Some(p) => p,
+                    None => return Err(last_err),
+                }
+            }
+        };
+        pipeline.set_clock(Arc::clone(&self.clock));
+        pipeline.request_idr();
+        self.active_codec = actual_codec;
+        self.live_display_id = pcfg.display_id;
+        self.live_shows_cursor = pcfg.shows_cursor;
+        let pacing_bps = compute_pacing_rate_bps(target_bitrate);
+        if let Some(t) = self.transport.as_mut() {
+            t.set_pacing_rate(pacing_bps);
+        }
+        let now = (self.clock)();
+        if let Some(base) = self.refresh_base_us {
+            // 仅在真正回跳重置（模差超过刷新阈值，非正常 u32 回绕）时重锚，保留合法回绕语义。
+            if now < base && u64::from(now.wrapping_sub(base)) >= self.reconnect.refresh_guard_us {
+                self.refresh_base_us = Some(now);
+            }
+        }
+        let now_u64 = u64::from(now);
+        if let Some(last) = self.last_client_rx_us {
+            if now_u64 < last {
+                self.last_client_rx_us = Some(now_u64);
+            }
+        }
+        self.pipeline = Some(pipeline);
+        self.pipeline_alive = true;
+        self.pipeline_generation += 1;
+        self.media_paused = false;
+        self.last_frame_sent_at = None;
+        self.last_frame_sent_tx_dropped = 0;
+        Ok(())
+    }
+
+    /// 在不断开会话的前提下热切换采集/编码流的分辨率与帧率。
+    ///
+    /// 仅 [`SessionState::Streaming`] 允许调用：
+    /// - 目标 `(width, height)` 夹紧至 `[320..=max_w, 240..=max_h]` 并向下取偶，
+    ///   其中 `max_w/max_h` 取 `max_resolution`（默认 `self.cfg.caps`），封顶 `5120×2880`；
+    /// - 目标 `fps` 夹紧至 `1..=self.cfg.caps.fps`（`None` 或 `Some(0)` 保持当前帧率）；
+    /// - 若与当前 `negotiated` 完全一致，直接返回 `Ok(cur)`（幂等空操作，不重建管线）；
+    /// - 否则按 S6 停机红线（`stop_capture` → 排空 → `shutdown`）拆除旧管线、推进线上
+    ///   `frame_seq` 偏移以保持跨代单调递增，再用 `pipeline_factory_for`（回退
+    ///   `pipeline_factory` / auto 选择）按新参数与当前码率构建全新管线、注入会话钟并
+    ///   请求首帧 IDR，递增 `pipeline_generation` 后返回最新 [`SessionParams`]。
+    pub fn reconfigure_stream(
+        &mut self,
+        width: u32,
+        height: u32,
+        fps: Option<u32>,
+        max_resolution: Option<rc_types::Resolution>,
+    ) -> Result<SessionParams> {
+        self.reconfigure_stream_with_codec(width, height, fps, max_resolution, None)
+    }
+
+    /// 实时热切换被控端视频流分辨率、帧率及可选编解码器（仅 `Streaming` 态可用），
+    /// 保持控制连接/工具流与输入通道不断线，按 S6 顺序重建采集/编码管线后发送首帧 IDR。
+    pub fn reconfigure_stream_with_codec(
+        &mut self,
+        width: u32,
+        height: u32,
+        fps: Option<u32>,
+        max_resolution: Option<rc_types::Resolution>,
+        codec: Option<rc_encode::Codec>,
+    ) -> Result<SessionParams> {
+        self.reconfigure_stream_inner(width, height, fps, max_resolution, codec, false)
+    }
+
+    /// 强制重建被控端采集与编码管线（即便分辨率/帧率/编解码器未变化，用于切换目标显示器、
+    /// `shows_cursor` 光标捕获开关或隐私幕布窗口过滤列表生效）。
+    pub fn force_reconfigure_stream(
+        &mut self,
+        width: u32,
+        height: u32,
+        fps: Option<u32>,
+        max_resolution: Option<rc_types::Resolution>,
+        codec: Option<rc_encode::Codec>,
+    ) -> Result<SessionParams> {
+        self.reconfigure_stream_inner(width, height, fps, max_resolution, codec, true)
+    }
+
+    /// 更新下一次管线热重建使用的目标显示器 ID 与系统光标采集开关（不修改 `cfg.pipeline` 基线模板，确保全新顶替会话始终回到主屏默认态）。
+    pub fn set_capture_options(&mut self, display_id: Option<u32>, shows_cursor: bool) {
+        self.target_display_id = display_id;
+        self.target_shows_cursor = shows_cursor;
+    }
+
+    fn reconfigure_stream_inner(
+        &mut self,
+        width: u32,
+        height: u32,
+        fps: Option<u32>,
+        max_resolution: Option<rc_types::Resolution>,
+        codec: Option<rc_encode::Codec>,
+        force: bool,
+    ) -> Result<SessionParams> {
+        match self.state {
+            SessionState::Streaming => {}
+            other => {
+                return Err(Error::InvalidConfig(format!(
+                    "reconfigure_stream requires Streaming state, got {other:?}"
+                )))
+            }
+        }
+        let cur = self.negotiated.ok_or_else(|| {
+            Error::InvalidConfig("reconfigure_stream requires negotiated session params".into())
+        })?;
+
+        let max_res = max_resolution.unwrap_or_else(|| {
+            rc_types::Resolution::new(self.cfg.caps.width, self.cfg.caps.height)
+        });
+        let max_w = max_res.width.clamp(2, 5120) & !1;
+        let max_h = max_res.height.clamp(2, 2880) & !1;
+        let min_w = 320u32.min(max_w);
+        let min_h = 240u32.min(max_h);
+
+        let clamped =
+            rc_types::Resolution::new(width.clamp(min_w, max_w), height.clamp(min_h, max_h))
+                .to_even();
+        let target_w = clamped.width.max(min_w);
+        let target_h = clamped.height.max(min_h);
+
+        let max_fps = self.cfg.caps.fps.max(1);
+        let target_fps = match fps {
+            Some(f) if f > 0 => f.clamp(1, max_fps),
+            _ => cur.fps.clamp(1, max_fps),
+        };
+        let target_codec = codec.unwrap_or(self.active_codec);
+
+        if !force
+            && target_w == cur.width
+            && target_h == cur.height
+            && target_fps == cur.fps
+            && target_codec == self.active_codec
+        {
+            return Ok(cur);
+        }
+
+        let target_bitrate = self.current_bitrate.unwrap_or(cur.bitrate_bps);
+        let mut pcfg = self.cfg.pipeline.clone();
+        pcfg.resolution = rc_types::Resolution::new(target_w, target_h);
+        pcfg.fps = target_fps;
+        pcfg.bitrate_bps = target_bitrate;
+        pcfg.codec = target_codec;
+        pcfg.display_id = self.target_display_id;
+        pcfg.shows_cursor = self.target_shows_cursor;
+        pcfg.max_packet_payload = rc_net::quic::max_media_payload(self.cfg.mtu);
+        // 先校验目标配置再拆旧管线，避免非法参数把正在运行的流拆空。
+        pcfg.validate()?;
+
+        // 若当前处于纯工具模式暂停态且无活动管线，仅更新协商参数与编码器目标，
+        // 保持零采集/编码直至控制端显式调用 `resume_media()`。
+        if self.media_paused && self.pipeline.is_none() {
+            let new_params = SessionParams {
+                width: target_w,
+                height: target_h,
+                fps: target_fps,
+                bitrate_bps: target_bitrate,
+            };
+            self.active_codec = target_codec;
+            self.live_display_id = pcfg.display_id;
+            self.live_shows_cursor = pcfg.shows_cursor;
+            self.negotiated = Some(new_params);
+            self.last_frame_sent_at = None;
+            self.last_frame_sent_tx_dropped = 0;
+            return Ok(new_params);
+        }
+
+        let prev_codec = self.active_codec;
+        let mut prev_pcfg = self.cfg.pipeline.clone();
+        prev_pcfg.resolution = rc_types::Resolution::new(cur.width, cur.height);
+        prev_pcfg.fps = cur.fps;
+        prev_pcfg.bitrate_bps = target_bitrate;
+        prev_pcfg.codec = prev_codec;
+        prev_pcfg.display_id = self.live_display_id;
+        prev_pcfg.shows_cursor = self.live_shows_cursor;
+        prev_pcfg.max_packet_payload = rc_net::quic::max_media_payload(self.cfg.mtu);
+
+        // 先按 S6 红线拆除旧管线并释放句柄（确保旧 SCStream / VTEncoder 完全释放），
+        // 但保留 tool_rx / audio_ctrl_rx / audio_rx 以免中断并行的工具与音频流。
+        self.teardown_pipeline_only();
+        self.pipeline = None;
+        self.frame_seq_offset = self
+            .last_sent_frame_seq
+            .map_or(self.frame_seq_offset, |last| last.saturating_add(1));
+
+        let mut actual_codec = target_codec;
+        let build_pipeline =
+            |cfg: &PipelineConfig,
+             factory_for: &mut Option<PipelineFactoryFor>,
+             factory: &mut Option<Box<dyn FnMut() -> Result<HostPipeline> + Send>>,
+             pace_capture: bool|
+             -> Result<HostPipeline> {
+                if let Some(f) = factory_for.as_mut() {
+                    f(cfg)
+                } else if let Some(f) = factory.as_mut() {
+                    f()
+                } else {
+                    let capture = rc_pipeline::select_capture(cfg)?;
+                    let encoder = rc_pipeline::select_encoder(cfg)?;
+                    HostPipeline::with_backends_paced(cfg.clone(), capture, encoder, pace_capture)
+                }
+            };
+        let try_restore_prev =
+            |session: &mut Self, already_tried_codec: Option<rc_encode::Codec>| {
+                let same_as_failed_target = prev_pcfg.resolution == pcfg.resolution
+                    && prev_pcfg.fps == pcfg.fps
+                    && prev_pcfg.display_id == pcfg.display_id
+                    && prev_pcfg.shows_cursor == pcfg.shows_cursor
+                    && already_tried_codec == Some(prev_codec);
+                if same_as_failed_target {
+                    return;
+                }
+                if let Ok(mut restored) = build_pipeline(
+                    &prev_pcfg,
+                    &mut session.pipeline_factory_for,
+                    &mut session.pipeline_factory,
+                    session.cfg.pace_capture,
+                ) {
+                    restored.set_clock(Arc::clone(&session.clock));
+                    restored.request_idr();
+                    session.pipeline = Some(restored);
+                    session.pipeline_alive = true;
+                    session.active_codec = prev_codec;
+                    session.target_display_id = prev_pcfg.display_id;
+                    session.target_shows_cursor = prev_pcfg.shows_cursor;
+                    session.live_display_id = prev_pcfg.display_id;
+                    session.live_shows_cursor = prev_pcfg.shows_cursor;
+                }
+            };
+        let mut pipeline = match build_pipeline(
+            &pcfg,
+            &mut self.pipeline_factory_for,
+            &mut self.pipeline_factory,
+            self.cfg.pace_capture,
+        ) {
+            Ok(p) => p,
+            Err(primary_err) => {
+                // 目标编解码器初始化失败时按回退梯队（AV1 → HEVC → H.264）顺延，保证 active_codec、HeaderFlags 与真实码流一致。
+                let mut recovered = None;
+                let mut last_err = primary_err;
+                let mut last_tried = target_codec;
+                for &fallback_codec in encoder_fallback_ladder(target_codec) {
+                    let mut fb_cfg = pcfg.clone();
+                    fb_cfg.codec = fallback_codec;
+                    last_tried = fallback_codec;
+                    match build_pipeline(
+                        &fb_cfg,
+                        &mut self.pipeline_factory_for,
+                        &mut self.pipeline_factory,
+                        self.cfg.pace_capture,
+                    ) {
+                        Ok(p) => {
+                            actual_codec = fallback_codec;
+                            recovered = Some(p);
+                            break;
+                        }
+                        Err(err) => {
+                            last_err = Error::Encoder(format!(
+                                "{} 重建失败 ({last_err})；回退 {} 亦失败 ({err})",
+                                target_codec.as_str(),
+                                fallback_codec.as_str()
+                            ));
+                        }
+                    }
+                }
+                match recovered {
+                    Some(p) => p,
+                    None => {
+                        try_restore_prev(self, Some(last_tried));
+                        return Err(last_err);
+                    }
+                }
+            }
+        };
+        pipeline.set_clock(Arc::clone(&self.clock));
+        pipeline.request_idr();
+        self.active_codec = actual_codec;
+        self.live_display_id = pcfg.display_id;
+        self.live_shows_cursor = pcfg.shows_cursor;
+        let pacing_bps = compute_pacing_rate_bps(target_bitrate);
+        if let Some(t) = self.transport.as_mut() {
+            t.set_pacing_rate(pacing_bps);
+        }
+
+        // 防御性守卫：仅在自定义工厂真正重置时钟零点（模差越过刷新守卫线，而非正常 u32 回绕）时重锚。
+        let now = (self.clock)();
+        if let Some(base) = self.refresh_base_us {
+            if now < base && u64::from(now.wrapping_sub(base)) >= self.reconnect.refresh_guard_us {
+                self.refresh_base_us = Some(now);
+            }
+        }
+        let now_u64 = u64::from(now);
+        if let Some(last) = self.last_client_rx_us {
+            if now_u64 < last {
+                self.last_client_rx_us = Some(now_u64);
+            }
+        }
+
+        let new_params = SessionParams {
+            width: target_w,
+            height: target_h,
+            fps: target_fps,
+            bitrate_bps: target_bitrate,
+        };
+        self.pipeline = Some(pipeline);
+        self.pipeline_alive = true;
+        self.pipeline_generation += 1;
+        self.negotiated = Some(new_params);
+        self.last_frame_sent_at = None;
+        self.last_frame_sent_tx_dropped = 0;
+        Ok(new_params)
+    }
+
+    /// 控制分发臂（0x07，T15）：SetBitrate → [`HostPipeline::set_bitrate`]
+    /// 转发（编码线程 ≤5ms 内应用）。
+    ///
+    /// `bps == 0` 由管线侧拒绝（Err InvalidConfig，不发命令）；reason 仅
+    /// 记 stderr 摘要与统计，不影响行为。成功时会话侧记账
+    /// （[`HostSession::current_bitrate_bps`]）。
+    pub fn on_set_bitrate(&mut self, bps: u32, reason: u8) -> Result<()> {
+        if let Some(pipeline) = self.pipeline.as_mut() {
+            pipeline.set_bitrate(bps)?;
+        } else if self.media_paused {
+            if bps == 0 {
+                return Err(Error::InvalidConfig("bitrate must be > 0".into()));
+            }
+        } else {
+            return Err(Error::InvalidConfig(
+                "on_set_bitrate requires an established pipeline".into(),
+            ));
+        }
+        self.current_bitrate = Some(bps);
+        if reason == crate::proto::BitrateReason::Manual as u8 {
+            self.last_manual_bitrate = Some(bps);
+            self.last_manual_bitrate_gen = self.last_manual_bitrate_gen.wrapping_add(1);
+            self.last_remote_probe_bitrate = None;
+        }
+        self.bw_probe_pacing_boost = false;
+        let pacing_bps = compute_pacing_rate_bps(bps);
+        if let Some(t) = self.transport.as_mut() {
+            t.set_pacing_rate(pacing_bps);
+        }
+        eprintln!("rc-session host: SetBitrate {bps}bps (reason={reason}) 已下发编码线程");
+        Ok(())
+    }
+
+    /// 当前生效视频编码器（默认 `Codec::H264`，热切换后同步更新）。
+    pub fn active_codec(&self) -> rc_encode::Codec {
+        self.active_codec
+    }
+
+    /// 当前在线管线的连续编码过载/失败计数（无活动管线时返回 `0`）。
+    pub fn consecutive_encode_overloads(&self) -> u32 {
+        self.pipeline
+            .as_ref()
+            .filter(|_| self.pipeline_alive)
+            .map_or(0, HostPipeline::consecutive_encode_overloads)
+    }
+
+    /// 当前生效目标码率（协商值或最近一次 SetBitrate；诊断与测试断言用。
+    /// 会话侧自行记账，不查编码线程——编码器在管线线程内）。
+    pub fn current_bitrate_bps(&self) -> u32 {
+        self.current_bitrate
+            .or_else(|| self.negotiated.map(|n| n.bitrate_bps))
+            .unwrap_or(0)
+    }
+
+    /// 最近一次收到的手动码率（`BitrateReason::Manual`），尚未收到手动调整时返回 `None`。
+    pub fn last_manual_bitrate_bps(&self) -> Option<u32> {
+        self.last_manual_bitrate
+    }
+
+    /// 最近一次手动码率的单调递增代次（尚未收到手动调整或新会话重置后为 `0`）。
+    pub fn last_manual_bitrate_gen(&self) -> u64 {
+        self.last_manual_bitrate_gen
+    }
+
+    /// 最近一次收到对端探针请求的码率（`ControlMessage::SetBitrate { reason: Probe }`），
+    /// 尚未收到或已被手动调整覆盖时返回 `None`。
+    pub fn last_remote_probe_bitrate_bps(&self) -> Option<u32> {
+        self.last_remote_probe_bitrate
+    }
+
+    /// 清除记录的对端探针请求码率（路径切换时调用，防止旧路径的探针限速残留至新路径）。
+    pub fn clear_remote_probe_bitrate(&mut self) {
+        self.last_remote_probe_bitrate = None;
+    }
+}
+
+/// 将热切换后的 `frame_seq_offset` 叠加到线上媒体数据报的 `frame_seq` 字段（偏移 4..12 LE），
+/// 并刷新本会话已发出的最高线上 `frame_seq`，确保 `ControllerPipeline` 在热切换后不丢帧。
+pub(super) fn stamp_and_track_datagrams(
+    datagrams: &mut [Vec<u8>],
+    frame_seq_offset: u64,
+    last_sent_frame_seq: &mut Option<u64>,
+) {
+    for d in datagrams {
+        if d.len() < 12 {
+            continue;
+        }
+        let raw_seq = u64::from_le_bytes([d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11]]);
+        let wire_seq = raw_seq.saturating_add(frame_seq_offset);
+        if frame_seq_offset > 0 {
+            d[4..12].copy_from_slice(&wire_seq.to_le_bytes());
+        }
+        *last_sent_frame_seq =
+            Some(last_sent_frame_seq.map_or(wire_seq, |prev| prev.max(wire_seq)));
+    }
+}

@@ -4,8 +4,12 @@ mod handshake_and_streaming;
 mod media_and_watchdog;
 mod reconnect_and_resume;
 
+pub(super) use super::handshake::clamp_params_with_aspect;
 pub(super) use super::*;
-pub(super) use crate::proto::{self, Hello, PROTOCOL_VERSION};
+pub(super) use crate::proto::{
+    self, AuthStatus, ByeReason, Hello, HostFlags, Welcome, PROTOCOL_VERSION,
+};
+pub(super) use crate::reconnect::ReconnectRequest;
 pub(super) use crate::testkit::MockTransport;
 pub(super) use rc_capture::{DisplayInfo, FakeBackend, FakeBackendConfig, FakeContent};
 pub(super) use rc_encode::{EncoderConfig, FakeEncoder};

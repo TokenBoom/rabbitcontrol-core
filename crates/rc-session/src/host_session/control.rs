@@ -1,0 +1,555 @@
+//! 被控端控制面事件轮询、输入注入、剪贴板同步、工具复用与音频分发。
+
+use std::time::Duration;
+
+use rc_net::NetEvent;
+use rc_types::{Error, Result};
+
+use crate::clipboard::{
+    ClipboardAction, ClipboardBackend, ClipboardChannel, ClipboardConfig, ClipboardStats,
+};
+use crate::proto::{AudioFramePacket, ByeReason, ControlMessage, ToolPermissions};
+use crate::SessionState;
+
+use super::stream_reconfig::compute_pacing_rate_bps;
+use super::{HostSession, HostTickReport};
+
+/// 工具复用接收队列有界容量上限（可靠通道绝不静默丢帧，满时返回协议错误）。
+const MAX_PENDING_TOOL_MESSAGES: usize = 2048;
+/// 被权限硬门控拦截的工具通道通知记录上限（有界丢最旧，防刷爆内存）。
+const MAX_REJECTED_TOOL_CHANNELS: usize = 64;
+/// 音频帧接收队列有界容量上限（低延迟优先，满时丢弃最旧帧）。
+const MAX_PENDING_AUDIO_FRAMES: usize = 32;
+
+/// 单次 `HostSession::tick` 内部控制面事件轮询结果。
+#[derive(Default)]
+pub(super) struct HostTransportPollOutcome {
+    pub(super) bye: Option<ByeReason>,
+    pub(super) disconnected: bool,
+    pub(super) first_err: Option<Error>,
+    pub(super) dirty: bool,
+}
+
+/// 控制分发结果。
+enum ControlFlow {
+    /// 已处理（含 S8 的忽略路径）。
+    Handled,
+    /// 对端 Bye（reason 透传）。
+    Bye(ByeReason),
+}
+
+impl HostSession {
+    pub(super) fn poll_and_dispatch_transport(
+        &mut self,
+        budget: Duration,
+        report: &mut HostTickReport,
+        outcome: &mut HostTransportPollOutcome,
+    ) -> Result<()> {
+        let events = self
+            .transport
+            .as_mut()
+            .expect("Streaming implies transport")
+            .poll(budget)?;
+        let rx_now_us = u64::from((self.clock)());
+
+        for ev in events {
+            match ev {
+                // transport 层事件，会话状态由握手/停机推进（S4）。
+                NetEvent::Connected => {}
+                // T17（R5）：路径迁移不算断线——不迁移状态、不断流，
+                // 只计数（rebind 已保证连接存活，N9）。
+                NetEvent::PathChanged => {
+                    self.rstats.path_changes += 1;
+                }
+                // host 不收媒体数据报（方向错误）：忽略计数，不缓存（S4/S7）。
+                NetEvent::Datagram(_) => {
+                    self.early_events_dropped += 1;
+                }
+                NetEvent::ReliableUrgent(msg) => {
+                    self.last_client_rx_us = Some(rx_now_us);
+                    // 发现 6：该连接首条输入消息 = 对端已收到 Welcome 的
+                    // 后续证据，消费饱和刷新 bit1 的待决态（消费点语义见
+                    // `pending_epoch_reset` 字段文档）。
+                    self.maybe_consume_epoch_reset();
+                    // T18：改为 decode + inject 内联（语义与
+                    // rc_input::channel::inject_message 等价），以便对**关键批**
+                    // （testkit::batch_is_key 共享口径）回发 InputAck——
+                    // client 据此换算输入单向延迟。ack 尽力而为：连接将死时
+                    // 的发送失败由 poll 的断线信号接管（与 pong 同纪律）。
+                    match rc_input::decode_events(&msg).and_then(|events| {
+                        self.cfg.injector.inject(&events)?;
+                        Ok(events)
+                    }) {
+                        Ok(events) => {
+                            report.events_injected += events.len();
+                            report.busy = true;
+                            if crate::testkit::batch_is_key(&events) {
+                                self.key_batches_total += 1;
+                                let ack = ControlMessage::InputAck {
+                                    key_batch_seq: self.key_batches_total,
+                                    inject_done_us: u64::from((self.clock)()),
+                                };
+                                let mut buf = Vec::new();
+                                ack.encode(&mut buf);
+                                if let Some(t) = self.transport.as_mut() {
+                                    let _ = t.send_reliable(&buf);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            outcome.first_err.get_or_insert(e);
+                        }
+                    }
+                }
+                NetEvent::Reliable(msg) => {
+                    self.last_client_rx_us = Some(rx_now_us);
+                    // 发现 6：同上——该连接首条控制消息即对端后续证据
+                    //（消费先于分发：脏消息同样证明连接已被对端使用过）。
+                    self.maybe_consume_epoch_reset();
+                    match self.dispatch_control(&msg) {
+                        Ok(ControlFlow::Handled) => {
+                            report.control_msgs_handled += 1;
+                            report.busy = true;
+                        }
+                        Ok(ControlFlow::Bye(reason)) => {
+                            outcome.bye = Some(reason);
+                            report.busy = true;
+                        }
+                        Err(e) => {
+                            // 脏控制消息：立即停止分发（S8），批内后续事件不猜。
+                            outcome.dirty = true;
+                            outcome.first_err.get_or_insert(e);
+                            break;
+                        }
+                    }
+                }
+                NetEvent::Disconnected { .. } => {
+                    outcome.disconnected = true;
+                    report.busy = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ─────────────────────────────────────────────────────────────
+    // T20：剪贴板 UTF-8 纯文本双向同步（与 ClientSession 完全对称）
+    // ─────────────────────────────────────────────────────────────
+
+    /// 启用剪贴板同步（默认禁用，CB1：敏感面须显式开启）。
+    ///
+    /// 替换式：重复调用替换后端并重建 [`ClipboardChannel`]（重置基线与回声状态，
+    /// T17 重连恢复后应重新调用，避免复用断线前纪元的 `last_written` / 变更计数基线）。
+    pub fn enable_clipboard(&mut self, backend: Box<dyn ClipboardBackend>) {
+        self.clipboard = Some((ClipboardChannel::new(ClipboardConfig::default()), backend));
+    }
+
+    /// 重置剪贴板通道的会话纪元态（保留后端与累计统计，H6）。
+    ///
+    /// 在新会话落成、重连恢复或驱动器时钟归零时调用，清除旧纪元的变更计数基线、
+    /// 回声基准、挂起槽与节流时间戳。未启用剪贴板时为空操作。
+    pub fn reset_clipboard_epoch(&mut self) {
+        if let Some((channel, _)) = self.clipboard.as_mut() {
+            channel.reset_epoch();
+        }
+    }
+
+    /// 是否已启用剪贴板同步（供报告 JSON `session.clipboard.enabled` 使用）。
+    pub fn clipboard_enabled(&self) -> bool {
+        self.clipboard.is_some()
+    }
+
+    /// 剪贴板本机侧泵（`now_us` = 本端单调会话钟微秒）：
+    ///
+    /// 未启用或非 [`SessionState::Streaming`] 时为空操作（零开销）。
+    /// 产出 [`ClipboardAction::SendToPeer`] 时经 reliable 控制流（Stream A，CB2）
+    /// 发送 `ClipboardNotify`。后端错误记 stderr 继续，不拆会话。
+    pub fn pump_clipboard(&mut self, now_us: u64) -> Result<()> {
+        if self.state != SessionState::Streaming {
+            return Ok(());
+        }
+        let action = {
+            let Some((channel, backend)) = self.clipboard.as_mut() else {
+                return Ok(());
+            };
+            match channel.pump_local(backend.as_mut(), now_us) {
+                Ok(act) => act,
+                Err(e) => {
+                    eprintln!("rc-session host: 剪贴板后端轮询失败（不拆会话）: {e}");
+                    return Ok(());
+                }
+            }
+        };
+        if let ClipboardAction::SendToPeer(text) = action {
+            match ControlMessage::clipboard_notify(text) {
+                Ok(msg) => {
+                    let mut buf = Vec::new();
+                    msg.encode(&mut buf);
+                    if let Some(t) = self.transport.as_mut() {
+                        if let Err(e) = t.send_reliable(&buf) {
+                            eprintln!(
+                                "rc-session host: 发送 ClipboardNotify 失败（不拆会话）: {e}"
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("rc-session host: 构造 ClipboardNotify 失败（不拆会话）: {e}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 控制分发臂（0x0F，T20）：处理对端发来的 `ClipboardNotify`。
+    ///
+    /// 未启用时只递增 `received_while_disabled`、不写本机剪贴板、不拆会话（CB1）；
+    /// 启用时交由 [`ClipboardChannel::on_peer_text`] 写入并记录回声基准（后端错误
+    /// 仅记 stderr，不拆会话）。
+    pub fn on_clipboard_notify(&mut self, text: &str) -> Result<()> {
+        let Some((channel, backend)) = self.clipboard.as_mut() else {
+            self.clipboard_received_while_disabled += 1;
+            return Ok(());
+        };
+        if let Err(e) = channel.on_peer_text(backend.as_mut(), text) {
+            eprintln!("rc-session host: 剪贴板后端写入失败（不拆会话）: {e}");
+        }
+        Ok(())
+    }
+
+    /// 剪贴板同步统计快照（含未启用期间收到的 `received_while_disabled`）。
+    pub fn clipboard_stats(&self) -> ClipboardStats {
+        let mut stats = match &self.clipboard {
+            Some((ch, _)) => ch.stats(),
+            None => ClipboardStats::default(),
+        };
+        stats.received_while_disabled = stats
+            .received_while_disabled
+            .saturating_add(self.clipboard_received_while_disabled);
+        stats
+    }
+
+    // ─────────────────────────────────────────────────────────────
+    // 工具复用通道（0x10）与音频帧通道（0x11）非阻塞收发接口
+    // ─────────────────────────────────────────────────────────────
+
+    /// 发送一条工具复用消息（0x10，经 Stream A reliable 控制流写出）。
+    ///
+    /// 仅 [`SessionState::Streaming`] 允许调用；校验 `channel` 在 `1..=5` 且
+    /// `payload.len() <= MAX_TOOL_PAYLOAD_BYTES`。
+    pub fn send_tool_message(&mut self, channel: u8, payload: Vec<u8>) -> Result<()> {
+        match self.state {
+            SessionState::Streaming => {}
+            other => {
+                return Err(Error::InvalidConfig(format!(
+                    "send_tool_message requires Streaming state, got {other:?}"
+                )))
+            }
+        }
+        let msg = ControlMessage::tool_channel(channel, payload)?;
+        let mut buf = Vec::new();
+        msg.encode(&mut buf);
+        self.transport
+            .as_mut()
+            .ok_or_else(|| {
+                Error::InvalidConfig("send_tool_message requires a live transport".into())
+            })?
+            .send_reliable(&buf)
+    }
+
+    /// 排空本端已收到的全部工具复用消息 `(channel, payload)`（可靠子通道按到达顺序，
+    /// 独立隔离的 `TOOL_CHANNEL_AUDIO_CTRL` 最新控制指令一并附尾排空）。
+    pub fn drain_tool_messages(&mut self) -> Vec<(u8, Vec<u8>)> {
+        let mut out: Vec<(u8, Vec<u8>)> = self.tool_rx.drain(..).collect();
+        if let Some(ctrl) = self.audio_ctrl_rx.take() {
+            out.push((crate::proto::TOOL_CHANNEL_AUDIO_CTRL, ctrl));
+        }
+        out
+    }
+
+    /// 工具复用接收队列溢出计数（可靠子通道满触发 `Error::Protocol` 的次数）。
+    pub fn tool_rx_overflow_dropped(&self) -> u64 {
+        self.tool_rx_overflow_dropped
+    }
+
+    /// 查询当前会话生效的工具通道权限集合。
+    pub fn tool_permissions(&self) -> ToolPermissions {
+        self.tool_permissions
+    }
+
+    /// 运行期热更新当前会话的工具通道权限集合（不中断会话）。
+    ///
+    /// 若某工具子通道权限被撤销，同步清理接收队列中尚未排空的对应通道残留帧，
+    /// 防止已入队但未消费的帧在权限关闭后继续漏入上层引擎。
+    pub fn set_tool_permissions(&mut self, perms: ToolPermissions) {
+        self.tool_permissions = perms;
+        self.tool_rx.retain(|(ch, _)| perms.allows_channel(*ch));
+    }
+
+    /// 排空自上次调用以来被会话层权限硬门控拦截的工具子通道号列表。
+    pub fn drain_rejected_tool_channels(&mut self) -> Vec<u8> {
+        self.rejected_tool_channels.drain(..).collect()
+    }
+
+    /// 发送一帧音频数据包（0x11，经 Stream A reliable 控制流写出）。
+    ///
+    /// 仅 [`SessionState::Streaming`] 允许调用；校验采样率、声道数、编解码与大小上限。
+    pub fn send_audio_frame(&mut self, packet: AudioFramePacket) -> Result<()> {
+        match self.state {
+            SessionState::Streaming => {}
+            other => {
+                return Err(Error::InvalidConfig(format!(
+                    "send_audio_frame requires Streaming state, got {other:?}"
+                )))
+            }
+        }
+        let msg = ControlMessage::audio_frame(packet)?;
+        let mut buf = Vec::new();
+        msg.encode(&mut buf);
+        self.transport
+            .as_mut()
+            .ok_or_else(|| {
+                Error::InvalidConfig("send_audio_frame requires a live transport".into())
+            })?
+            .send_reliable(&buf)
+    }
+
+    /// 排空本端已收到的全部音频帧（按到达顺序；接收队列满时自动丢弃最旧帧）。
+    pub fn drain_audio_frames(&mut self) -> Vec<AudioFramePacket> {
+        self.audio_rx.drain(..).collect()
+    }
+
+    /// reliable 控制消息的单点分发（S4/S8）。
+    ///
+    /// 返回 [`ControlFlow::Bye`] 表示对端请求关闭（调用方走停机序列）；
+    /// Err = 脏消息 / 协议违规（含 A11：Streaming 期收到鉴权消息一律致命断开）。
+    fn dispatch_control(&mut self, msg: &[u8]) -> Result<ControlFlow> {
+        let decoded = ControlMessage::decode(msg)?;
+        match decoded {
+            // A11：鉴权消息（AuthChallenge/AuthResponse/OwnerAuthResponse/Welcome）仅握手期有效，
+            // Streaming 期到达一律致命 Error::Protocol 断开。
+            other @ (ControlMessage::AuthChallenge(_)
+            | ControlMessage::AuthResponse(_)
+            | ControlMessage::OwnerAuthResponse { .. }
+            | ControlMessage::Welcome(_)) => Err(Error::Protocol {
+                offset: 0,
+                msg: format!(
+                    "auth/handshake message {other:?} is forbidden in Streaming state (A11)"
+                ),
+            }),
+            ControlMessage::IdrRequest { reason } => {
+                const STATIC_WATCHDOG_SUPPRESS_US: u32 = 450_000;
+                self.idr_requests_received_total += 1;
+                let current_tx_dropped = self
+                    .transport
+                    .as_ref()
+                    .map_or(0, |t| t.tx_dropped_datagrams());
+                let suppress_static_watchdog = reason == crate::proto::IdrReason::WatchdogStall
+                    && self.last_frame_sent_at.is_some_and(|last_sent| {
+                        (self.clock)().wrapping_sub(last_sent) >= STATIC_WATCHDOG_SUPPRESS_US
+                            && current_tx_dropped == self.last_frame_sent_tx_dropped
+                    });
+                if !suppress_static_watchdog {
+                    if let Some(p) = self.pipeline.as_mut() {
+                        p.request_idr();
+                    }
+                }
+                Ok(ControlFlow::Handled)
+            }
+            // T15（0x05）：ProbePing → 无状态应答 ProbePong（reliable 流）。
+            msg @ ControlMessage::ProbePing { .. } => {
+                // 应答钟 = 本端会话钟 u32 零扩展（B9：与 client 探测钟同源
+                // 同纪元）；pong_for 的 echoed 原样回显 t0、responder 打 t1。
+                // T17：应答尽力而为——连接将死时的发送失败由 poll 的断线
+                // 信号接管（Detached），不值得为一条 pong 拆会话。
+                let responder_now_us = u64::from((self.clock)());
+                let pong = crate::probe::pong_for(&msg, responder_now_us)
+                    .expect("ProbePing 臂的输入必为 ProbePing 变体");
+                let mut buf = Vec::new();
+                pong.encode(&mut buf);
+                if let Some(t) = self.transport.as_mut() {
+                    let _ = t.send_reliable(&buf);
+                }
+                Ok(ControlFlow::Handled)
+            }
+            // T15（0x07）：SetBitrate → HostPipeline::set_bitrate 转发。
+            // 远端 Probe 请求严禁超过当前手动码率上限或协商码率上限（仅允许下调拥塞回退与区间内恢复）；
+            // 应用失败只记 stderr 不拆会话（一次码率调整不值得杀连接）。
+            ControlMessage::SetBitrate { bps, reason } => {
+                let is_remote_probe = reason == crate::proto::BitrateReason::Probe;
+                let effective_bps = if is_remote_probe && bps > 0 {
+                    let probe_cap = self
+                        .last_manual_bitrate
+                        .or(self.negotiated_bitrate_cap)
+                        .or_else(|| self.negotiated.map(|n| n.bitrate_bps));
+                    probe_cap.map_or(bps, |c| bps.min(c.max(1)))
+                } else {
+                    bps
+                };
+                match self.on_set_bitrate(effective_bps, reason as u8) {
+                    Ok(()) => {
+                        if is_remote_probe {
+                            self.last_remote_probe_bitrate = Some(effective_bps);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "rc-session host: SetBitrate({effective_bps}, reason={}) 应用失败（不拆会话）: {e}",
+                            reason as u8
+                        );
+                    }
+                }
+                Ok(ControlFlow::Handled)
+            }
+            // T15（0x08）：BwProbeRequest → 逐块 send_datagram（datagram
+            // 通道，不占控制流——设计师定义）。失败只记 stderr 不拆会话。
+            msg @ ControlMessage::BwProbeRequest { .. } => {
+                if let Err(e) = self.on_bw_probe_request(&msg) {
+                    eprintln!("rc-session host: BwProbeRequest 处理失败（不拆会话）: {e}");
+                }
+                Ok(ControlFlow::Handled)
+            }
+            // T20（0x0F）：ClipboardNotify → 剪贴板文本同步（双向；未启用只计数不写本机不拆会话，CB1）。
+            ControlMessage::ClipboardNotify { text } => {
+                if let Err(e) = self.on_clipboard_notify(&text) {
+                    eprintln!("rc-session host: ClipboardNotify 处理失败（不拆会话）: {e}");
+                }
+                Ok(ControlFlow::Handled)
+            }
+            // 0x10 ToolChannel → 先执行被控端会话层权限硬门控（拦截不入队列且有界记录）；
+            // 放行后 `TOOL_CHANNEL_AUDIO_CTRL` 独立最新值隔离；其余可靠子通道入
+            // 有界接收队列（上限 MAX_PENDING_TOOL_MESSAGES），满时绝不静默丢帧，返回协议错误。
+            ControlMessage::ToolChannel { channel, payload } => {
+                if !self.tool_permissions.allows_channel(channel) {
+                    if self.rejected_tool_channels.len() >= MAX_REJECTED_TOOL_CHANNELS {
+                        self.rejected_tool_channels.pop_front();
+                    }
+                    self.rejected_tool_channels.push_back(channel);
+                    return Ok(ControlFlow::Handled);
+                }
+                if channel == crate::proto::TOOL_CHANNEL_AUDIO_CTRL {
+                    self.audio_ctrl_rx = Some(payload);
+                    Ok(ControlFlow::Handled)
+                } else if self.tool_rx.len() < MAX_PENDING_TOOL_MESSAGES {
+                    self.tool_rx.push_back((channel, payload));
+                    Ok(ControlFlow::Handled)
+                } else {
+                    self.tool_rx_overflow_dropped += 1;
+                    Err(Error::Protocol {
+                        offset: 0,
+                        msg: "tool channel queue overflow".into(),
+                    })
+                }
+            }
+            // 0x11 AudioFrame → 入有界音频接收队列（上限 32，满时丢弃最旧帧保低延迟）。
+            ControlMessage::AudioFrame {
+                seq,
+                timestamp_us,
+                sample_rate,
+                channels,
+                codec,
+                data,
+            } => {
+                while self.audio_rx.len() >= MAX_PENDING_AUDIO_FRAMES {
+                    self.audio_rx.pop_front();
+                }
+                self.audio_rx.push_back(AudioFramePacket {
+                    seq,
+                    timestamp_us,
+                    sample_rate,
+                    channels,
+                    codec,
+                    data,
+                });
+                Ok(ControlFlow::Handled)
+            }
+            ControlMessage::ControllerMeta(meta) => {
+                self.controller_meta = Some(meta);
+                self.controller_meta_gen = self.controller_meta_gen.wrapping_add(1);
+                Ok(ControlFlow::Handled)
+            }
+            ControlMessage::Bye { reason } => Ok(ControlFlow::Bye(reason)),
+            other => {
+                self.log_ignore_once(ignore_tag_host(&other));
+                Ok(ControlFlow::Handled)
+            }
+        }
+    }
+
+    /// 控制分发臂（0x08，T15）：BwProbeRequest → [`crate::probe::bw_probe_chunks`]
+    /// 生成块序列 → 逐块 `transport.send_datagram`（走 datagram 通道，
+    /// 不占控制流——设计师定义）。total_bytes 超限/为零 → Err（管线侧
+    /// 拒绝），不发任何块。
+    pub fn on_bw_probe_request(&mut self, req: &ControlMessage) -> Result<()> {
+        let ControlMessage::BwProbeRequest {
+            probe_id,
+            total_bytes,
+        } = req
+        else {
+            return Err(Error::InvalidConfig(
+                "on_bw_probe_request expects a BwProbeRequest message".into(),
+            ));
+        };
+        let chunks = crate::probe::bw_probe_chunks(*probe_id, *total_bytes)?;
+        let cur_pacing = compute_pacing_rate_bps(self.current_bitrate_bps());
+        let transport = self
+            .transport
+            .as_mut()
+            .ok_or_else(|| Error::InvalidConfig("bw probe requires a live transport".into()))?;
+        if cur_pacing < rc_net::quic::DEFAULT_INITIAL_PACING_BPS {
+            transport.set_pacing_rate(rc_net::quic::DEFAULT_INITIAL_PACING_BPS);
+            self.bw_probe_pacing_boost = true;
+        }
+        for chunk in &chunks {
+            transport.send_datagram(chunk)?;
+            // 发现 10：探测块单独计数——datagrams_sent 的文档语义只计
+            // 媒体数据报，混入 BwProbe 块会让摘要的媒体口径失真。
+            self.probe_datagrams_sent_total += 1;
+        }
+        Ok(())
+    }
+
+    /// stderr 记一次忽略日志（按标签限流，不刷屏）。
+    pub(super) fn log_ignore_once(&mut self, tag: &'static str) {
+        if !self.logged_ignore.contains(&tag) {
+            self.logged_ignore.push(tag);
+            eprintln!("rc-session host: 忽略消息 {tag}（后续卡接入，S8）");
+        }
+    }
+
+    /// 发现 6：消费饱和刷新 bit1 的待决态（`pending_epoch_reset`）。
+    /// 消费点 = 对端后续证据：Streaming 中该连接首条 Reliable/Urgent
+    /// 消息到达（对端显然收到了 Welcome 并继续使用会话），或 resume
+    /// 命中（`handle_reconnect`）。此前对同一 client 的重试 Hello 持续
+    /// 带 bit1——Welcome 丢失不得让对端死锁在强拒上。
+    fn maybe_consume_epoch_reset(&mut self) {
+        if self.pending_epoch_reset {
+            self.pending_epoch_reset = false;
+        }
+    }
+}
+
+/// 忽略标签（S8 限流日志用；host 视角）。ProbePing/SetBitrate/
+/// BwProbeRequest（T15）已接入分发臂；IdrAck 由 T16 在发送侧产出，
+/// 到达即方向错误。
+pub(super) fn ignore_tag_host(m: &ControlMessage) -> &'static str {
+    match m {
+        ControlMessage::Hello { .. } => "Hello(streaming 中重复到达)",
+        ControlMessage::Welcome { .. } => "Welcome(方向错误)",
+        ControlMessage::IdrAck { .. } => "IdrAck(方向错误)",
+        ControlMessage::ProbePong { .. } => "ProbePong(T17+ host 主动发起)",
+        ControlMessage::BwProbeData { .. } => "BwProbeData(方向错误)",
+        // host 是 InputAck（T18）的发送侧；到达即方向错误。
+        ControlMessage::InputAck { .. } => "InputAck(方向错误：host 是发送侧)",
+        ControlMessage::ReconnectRequest { .. } => {
+            "ReconnectRequest(Streaming 中到达；裁定只在 Detached)"
+        }
+        ControlMessage::AuthChallenge(_) => "AuthChallenge(仅握手期有效)",
+        ControlMessage::AuthResponse(_) => "AuthResponse(仅握手期有效)",
+        ControlMessage::ClipboardNotify { .. } => "ClipboardNotify(非 Streaming 态到达，忽略)",
+        ControlMessage::ToolChannel { .. } => "ToolChannel(非 Streaming 态到达，忽略)",
+        ControlMessage::AudioFrame { .. } => "AudioFrame(非 Streaming 态到达，忽略)",
+        ControlMessage::ControllerMeta(_) => "ControllerMeta(非 Streaming 态到达，忽略)",
+        _ => "未知方向消息",
+    }
+}

@@ -1,0 +1,203 @@
+use std::io::ErrorKind;
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::SyncSender;
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
+
+use super::tunnel::{send_cancellable, SendWindow, LISTENER_POLL_INTERVAL};
+use super::wire::PortMapRuleSnapshot;
+
+pub(super) enum ClientListenerEvent {
+    Accepted { rule_id: u64, stream: TcpStream },
+}
+
+pub(super) enum ClientConnEvent {
+    Data { conn_id: u64, data: Vec<u8> },
+    HalfClose { conn_id: u64 },
+    Window { conn_id: u64, delta_bytes: u32 },
+    Closed { conn_id: u64 },
+}
+
+pub(super) struct ReapedClientWorker {
+    abort: Arc<AtomicBool>,
+    send_window: Arc<SendWindow>,
+    shutdown_stream: Option<TcpStream>,
+    pub(super) handle: JoinHandle<()>,
+}
+
+impl ReapedClientWorker {
+    pub(super) fn force_abort_and_join(self) {
+        if !self.handle.is_finished() {
+            self.abort.store(true, Ordering::Release);
+            self.send_window.notify_all();
+            if let Some(stream) = self.shutdown_stream {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        }
+        let _ = self.handle.join();
+    }
+}
+
+pub(super) struct ListenerHandle {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ListenerHandle {
+    pub(super) fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+pub(super) struct ClientRule {
+    pub(super) snapshot: PortMapRuleSnapshot,
+    pub(super) listener: Option<ListenerHandle>,
+}
+
+pub(super) enum ClientConnState {
+    Pending {
+        stream: TcpStream,
+        created_at: Instant,
+    },
+    Active {
+        abort: Arc<AtomicBool>,
+        send_window: Arc<SendWindow>,
+        shutdown_stream: TcpStream,
+        write_tx: Option<SyncSender<Vec<u8>>>,
+        reader_thread: Option<JoinHandle<()>>,
+        writer_thread: Option<JoinHandle<()>>,
+        local_eof: bool,
+        remote_eof: bool,
+    },
+}
+
+pub(super) struct ClientConn {
+    pub(super) rule_id: u64,
+    pub(super) state: ClientConnState,
+}
+
+impl ClientConn {
+    pub(super) fn abort_and_reap(&mut self, reaper: &mut Vec<ReapedClientWorker>) {
+        match &mut self.state {
+            ClientConnState::Pending { stream, .. } => {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+            ClientConnState::Active {
+                abort,
+                send_window,
+                shutdown_stream,
+                write_tx,
+                reader_thread,
+                writer_thread,
+                ..
+            } => {
+                abort.store(true, Ordering::Release);
+                send_window.notify_all();
+                write_tx.take();
+                let _ = shutdown_stream.shutdown(Shutdown::Both);
+                if let Some(handle) = reader_thread.take() {
+                    reaper.push(ReapedClientWorker {
+                        abort: Arc::clone(abort),
+                        send_window: Arc::clone(send_window),
+                        shutdown_stream: shutdown_stream.try_clone().ok(),
+                        handle,
+                    });
+                }
+                if let Some(handle) = writer_thread.take() {
+                    reaper.push(ReapedClientWorker {
+                        abort: Arc::clone(abort),
+                        send_window: Arc::clone(send_window),
+                        shutdown_stream: shutdown_stream.try_clone().ok(),
+                        handle,
+                    });
+                }
+            }
+        }
+    }
+
+    pub(super) fn finish_graceful_and_reap(&mut self, reaper: &mut Vec<ReapedClientWorker>) {
+        match &mut self.state {
+            ClientConnState::Pending { stream, .. } => {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+            ClientConnState::Active {
+                abort,
+                send_window,
+                shutdown_stream,
+                write_tx,
+                reader_thread,
+                writer_thread,
+                ..
+            } => {
+                // 不设 abort、不调 Shutdown::Both，允许写线程刷完 write_rx 中所有尾部字节后发送 FIN。
+                write_tx.take();
+                if let Some(handle) = reader_thread.take() {
+                    reaper.push(ReapedClientWorker {
+                        abort: Arc::clone(abort),
+                        send_window: Arc::clone(send_window),
+                        shutdown_stream: shutdown_stream.try_clone().ok(),
+                        handle,
+                    });
+                }
+                if let Some(handle) = writer_thread.take() {
+                    reaper.push(ReapedClientWorker {
+                        abort: Arc::clone(abort),
+                        send_window: Arc::clone(send_window),
+                        shutdown_stream: shutdown_stream.try_clone().ok(),
+                        handle,
+                    });
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn spawn_listener(
+    tx: SyncSender<ClientListenerEvent>,
+    rule_id: u64,
+    local_port: u16,
+) -> Result<ListenerHandle, String> {
+    let listener = TcpListener::bind(("127.0.0.1", local_port))
+        .map_err(|e| format!("bind 127.0.0.1:{local_port} failed: {e}"))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("set_nonblocking on 127.0.0.1:{local_port} failed: {e}"))?;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let l_stop = Arc::clone(&stop);
+
+    let thread = thread::Builder::new()
+        .name(format!("rc-pm-listen-{rule_id}"))
+        .spawn(move || {
+            while !l_stop.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _peer)) => {
+                        let _ = stream.set_nodelay(true);
+                        if !send_cancellable(
+                            &tx,
+                            ClientListenerEvent::Accepted { rule_id, stream },
+                            &l_stop,
+                        ) {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(LISTENER_POLL_INTERVAL);
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        })
+        .map_err(|e| format!("spawn listener thread failed: {e}"))?;
+
+    Ok(ListenerHandle {
+        stop,
+        thread: Some(thread),
+    })
+}

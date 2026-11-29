@@ -132,6 +132,9 @@ impl SessionLoopState<'_> {
         }
         if matches!(outcome, ReconnectOutcome::Rebuilt) {
             let now = Instant::now();
+            if let Some(manual_bps) = self.last_manual_bitrate_bps {
+                self.client.set_manual_bitrate_cap(manual_bps);
+            }
             let target_bps = self.last_manual_bitrate_bps.unwrap_or_else(|| {
                 self.client
                     .negotiated()

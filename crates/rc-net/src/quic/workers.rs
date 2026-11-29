@@ -1,0 +1,430 @@
+// ─────────────────────────────────────────────────────────────────
+// 共享状态、后台工作线程与同步桥（无 unsafe 的 block_on）
+// ─────────────────────────────────────────────────────────────────
+
+use std::future::Future;
+use std::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
+use std::sync::{Arc, Condvar, Mutex};
+use std::task::{Context, Poll, Waker};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use rc_trace::{Mark, TraceCollector};
+use rc_types::{Error, Result, Timestamp};
+
+use crate::pacer::Pacer;
+use crate::NetEvent;
+
+use super::endpoint::format_write_error;
+use super::{MAX_RELIABLE_MSG, URGENT_QUEUE_CAPACITY, WORKER_IDLE_WAIT};
+
+/// 发送线程与 [`super::QuicTransport`] 共享的状态。
+pub(super) struct Shared {
+    pub(super) stop: AtomicBool,
+    pub(super) conn: quinn::Connection,
+    /// pacing 队列（N3）。锁只被发送路径短持有。
+    pub(super) pacer: Mutex<Pacer>,
+    pub(super) pacer_cv: Condvar,
+    /// 双接收通道（`events_rx` + 有界 `reliable_rx`）的统一唤醒信号，
+    /// 让 [`crate::Transport::poll`] 在任意通道到达事件或关闭时 < 1ms 唤醒。
+    pub(super) event_wake_seq: Mutex<u64>,
+    pub(super) event_wake_cv: Condvar,
+    /// 指示 [`crate::Transport::poll`] 当前是否处于排空→休眠窗口，避免活跃流每 datagram 争抢 `event_wake_seq` 锁。
+    pub(super) poll_waiting: AtomicBool,
+    /// 外部调用 [`crate::Transport::wake_handle`] 时的单调打断序号，使 `poll()` 立即返回空切片处理上层新任务（如用户输入）。
+    pub(super) external_wake_seq: AtomicU64,
+    pub(super) trace: Mutex<TraceCollector>,
+    pub(super) session_start: Instant,
+    pub(super) sent_bytes: AtomicU64,
+    pub(super) recv_bytes: AtomicU64,
+    pub(super) datagram_send_errors: AtomicU64,
+    /// Stream A 发送队列深度（含已入队等待 `reliable_writer` 写出的消息数）。
+    pub(super) reliable_tx_queued: AtomicUsize,
+    /// `reliable_writer` 正常排空后通知 `Drop`，确保收尾 `Bye` 在关闭连接前尽量发出。
+    pub(super) reliable_drained: (Mutex<bool>, Condvar),
+}
+
+impl Shared {
+    pub(super) fn notify_event(&self) {
+        let mut seq = self
+            .event_wake_seq
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *seq = seq.wrapping_add(1);
+        self.event_wake_cv.notify_all();
+    }
+
+    pub(super) fn notify_event_if_waiting(&self) {
+        fence(Ordering::SeqCst);
+        if self.poll_waiting.load(Ordering::SeqCst) {
+            self.notify_event();
+        }
+    }
+}
+
+/// 后台读线程退出时自动触发事件唤醒的 RAII 守卫，防止所有发送端退出后 `poll` 空等到超时。
+pub(super) struct WakeOnDrop<'a>(pub(super) &'a Shared);
+
+impl Drop for WakeOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.notify_event();
+    }
+}
+
+pub(super) fn spawn_named(name: &str, f: impl FnOnce() + Send + 'static) -> JoinHandle<()> {
+    std::thread::Builder::new()
+        .name(name.to_string())
+        .spawn(move || {
+            crate::promote_current_thread_qos();
+            f();
+        })
+        .expect("spawn transport thread")
+}
+
+/// datagram 接收线程：独自等待 `read_datagram`，结果入事件队列。
+pub(super) fn datagram_reader(conn: quinn::Connection, tx: Sender<NetEvent>, shared: Arc<Shared>) {
+    let _wake = WakeOnDrop(&shared);
+    loop {
+        match block_on(conn.read_datagram()) {
+            Ok(bytes) => {
+                shared
+                    .recv_bytes
+                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                if tx.send(NetEvent::Datagram(bytes.to_vec())).is_err() {
+                    return; // 接收端已销毁
+                }
+                shared.notify_event_if_waiting();
+            }
+            Err(e) => {
+                // 连接断开（正常关闭 / 超时 / 出错）是最后一个事件。
+                let _ = tx.send(NetEvent::Disconnected {
+                    reason: e.to_string(),
+                });
+                shared.notify_event();
+                return;
+            }
+        }
+    }
+}
+
+/// Stream A（控制流）接收线程：解长度前缀帧并通过有界 `sync_channel` 交付。
+///
+/// 当上层消费速度慢于对端发送速度时，此处阻塞在 `reliable_tx.send(payload)`，
+/// 停止继续从 QUIC `RecvStream` 拉取字节，从而触发 QUIC 原生流控反压对端，
+/// 保证零丢帧且不在内存无界堆积。
+pub(super) fn control_stream_reader(
+    mut stream: quinn::RecvStream,
+    reliable_tx: SyncSender<Vec<u8>>,
+    events_tx: Sender<NetEvent>,
+    shared: Arc<Shared>,
+) {
+    let _wake = WakeOnDrop(&shared);
+    loop {
+        let mut len_buf = [0u8; 4];
+        if block_on(stream.read_exact(&mut len_buf)).is_err() {
+            return; // 对端关闭或连接断开
+        }
+        let len = u32::from_le_bytes(len_buf) as usize;
+        if len > MAX_RELIABLE_MSG {
+            let _ = events_tx.send(NetEvent::Disconnected {
+                reason: format!("oversized reliable message: {len} bytes"),
+            });
+            shared.notify_event();
+            return;
+        }
+        // 长度 0 是连接引导占位（让对端看见这条流），不作为事件交付。
+        if len == 0 {
+            continue;
+        }
+        let mut payload = vec![0u8; len];
+        if block_on(stream.read_exact(&mut payload)).is_err() {
+            return;
+        }
+        shared.recv_bytes.fetch_add(len as u64, Ordering::Relaxed);
+        if reliable_tx.send(payload).is_err() {
+            return;
+        }
+        shared.notify_event();
+    }
+}
+
+/// Stream B（urgent 输入流）接收线程：解长度前缀帧，低延迟交付 [`NetEvent::ReliableUrgent`]。
+pub(super) fn urgent_stream_reader(
+    mut stream: quinn::RecvStream,
+    tx: Sender<NetEvent>,
+    shared: Arc<Shared>,
+) {
+    let _wake = WakeOnDrop(&shared);
+    loop {
+        let mut len_buf = [0u8; 4];
+        if block_on(stream.read_exact(&mut len_buf)).is_err() {
+            return; // 对端关闭或连接断开
+        }
+        let len = u32::from_le_bytes(len_buf) as usize;
+        if len > MAX_RELIABLE_MSG {
+            let _ = tx.send(NetEvent::Disconnected {
+                reason: format!("oversized reliable message: {len} bytes"),
+            });
+            shared.notify_event();
+            return;
+        }
+        // 长度 0 是连接引导占位（让对端看见这条流），不作为事件交付。
+        if len == 0 {
+            continue;
+        }
+        let mut payload = vec![0u8; len];
+        if block_on(stream.read_exact(&mut payload)).is_err() {
+            return;
+        }
+        shared.recv_bytes.fetch_add(len as u64, Ordering::Relaxed);
+        if tx.send(NetEvent::ReliableUrgent(payload)).is_err() {
+            return;
+        }
+        shared.notify_event();
+    }
+}
+
+/// 校验单条 reliable 消息长度（长度前缀是 u32，必须设界防恶意长度）。
+pub(super) fn ensure_reliable_len(data: &[u8]) -> Result<()> {
+    if data.len() > MAX_RELIABLE_MSG {
+        return Err(Error::Network(format!(
+            "reliable message {} bytes exceeds limit {MAX_RELIABLE_MSG}",
+            data.len()
+        )));
+    }
+    Ok(())
+}
+
+/// 把一条消息以 4 字节小端长度前缀成帧写入流（控制 / urgent 共用），
+/// 返回写出的总字节数（含前缀）。
+///
+/// quinn 的流控会让 write_all 反压，[`block_on`] 不会忙等。
+pub(super) fn write_framed(stream: &mut quinn::SendStream, data: &[u8]) -> Result<usize> {
+    ensure_reliable_len(data)?;
+    let mut framed = Vec::with_capacity(4 + data.len());
+    framed.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    framed.extend_from_slice(data);
+    let n = framed.len();
+    block_on(stream.write_all(&framed))
+        .map_err(|e| Error::Network(format!("reliable write: {}", format_write_error(&e))))?;
+    Ok(n)
+}
+
+/// urgent 入队结果 → 错误的映射（纯函数，便于单测满队策略）。
+///
+/// 满队报错而不是丢弃：rc-net 不理解输入消息的语义（移动可丢、按键
+/// 不可丢），丢弃决策留给持有语义的上层；调用方看到错误后应降频 /
+/// 合并移动类事件再重试。
+pub(super) fn urgent_enqueue_error(err: TrySendError<Vec<u8>>) -> Error {
+    match err {
+        TrySendError::Full(_) => Error::Network(format!(
+            "urgent queue full ({URGENT_QUEUE_CAPACITY}): consumer stalled; \
+             coalesce/drop stale move events at the caller"
+        )),
+        TrySendError::Disconnected(_) => Error::Network("urgent writer stopped".into()),
+    }
+}
+
+/// Stream A（控制流）专职写线程：隔离 QUIC 流控反压，避免阻塞视频/输入 tick，并在连接断开或队列排空时退出。
+pub(super) fn reliable_writer(
+    mut stream: quinn::SendStream,
+    rx: Receiver<Vec<u8>>,
+    shared: Arc<Shared>,
+) {
+    struct DrainedGuard<'a>(&'a Shared);
+    impl Drop for DrainedGuard<'_> {
+        fn drop(&mut self) {
+            let (lock, cv) = &self.0.reliable_drained;
+            let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *done = true;
+            cv.notify_all();
+        }
+    }
+    let _drained = DrainedGuard(&shared);
+    loop {
+        match rx.recv() {
+            Ok(msg) => {
+                shared.reliable_tx_queued.fetch_sub(1, Ordering::AcqRel);
+                match write_framed(&mut stream, &msg) {
+                    Ok(n) => {
+                        shared.sent_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                    }
+                    Err(_) => return,
+                }
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+/// urgent（输入）流专职写线程：从入队口取消息写入流。
+///
+/// 它存在的意义是吸收 connection 级流控的等待：控制流把共享窗口占满时，
+/// 这里阻塞的是本线程而不是调用方。等待期间控制流最多领先一个流控
+/// 窗口的授予周期——下一个信用一到，27 字节的输入消息比 64KB 的控制
+/// 消息优先获得发送资格。
+pub(super) fn urgent_writer(
+    mut stream: quinn::SendStream,
+    rx: Receiver<Vec<u8>>,
+    shared: Arc<Shared>,
+) {
+    loop {
+        if shared.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        match rx.recv_timeout(WORKER_IDLE_WAIT) {
+            Ok(msg) => match write_framed(&mut stream, &msg) {
+                Ok(n) => {
+                    shared.sent_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                }
+                // 连接断开：读线程会把它转成 Disconnected 事件。
+                Err(_) => return,
+            },
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+/// `pacer_worker` 前瞻合并窗口：允许将 250µs 内即将到期的包合批发送，消除 per-packet `wait_timeout(20us)` 抖动。
+pub(super) const PACER_COALESCE_HORIZON: Duration = Duration::from_micros(250);
+
+/// 低中速路径（< 60 Mbps）关闭前瞻合并，避免 P2P/WAN 产生多包微突发；高速 LAN 保留 250µs 合并消除定时器抖动。
+pub(super) fn effective_coalesce_horizon(rate_bps: u64) -> Duration {
+    if rate_bps > 0 && rate_bps < 60_000_000 {
+        Duration::ZERO
+    } else {
+        PACER_COALESCE_HORIZON
+    }
+}
+
+/// 发送线程：按 pacing 速率把数据报写进 QUIC（N3）。
+pub(super) fn pacer_worker(shared: Arc<Shared>) {
+    let mut due = Vec::with_capacity(64);
+    loop {
+        if shared.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let now = Instant::now();
+        due.clear();
+        let observed_seq = {
+            let mut p = shared.pacer.lock().expect("pacer");
+            let horizon = effective_coalesce_horizon(p.rate_bps());
+            p.poll_coalesced_into(now, horizon, &mut due);
+            p.enqueue_seq()
+        };
+        for pkt in due.drain(..) {
+            let n = pkt.data.len() as u64;
+            // 帧尾包离栈 = 整帧发出：打 Sent 点（rc-trace 语义）。
+            if pkt.is_last_non_parity {
+                if let Some(frame_seq) = pkt.frame_seq {
+                    let ts = Timestamp::since(shared.session_start, Instant::now());
+                    shared
+                        .trace
+                        .lock()
+                        .expect("trace")
+                        .begin(frame_seq)
+                        .mark(Mark::Sent, ts);
+                }
+            }
+            match shared.conn.send_datagram(Bytes::from(pkt.data)) {
+                Ok(()) => {
+                    shared.sent_bytes.fetch_add(n, Ordering::Relaxed);
+                }
+                Err(e) => {
+                    // 记数不致命：连接级错误由读线程转成 Disconnected 事件。
+                    shared.datagram_send_errors.fetch_add(1, Ordering::Relaxed);
+                    let _ = e;
+                }
+            }
+        }
+
+        // 睡到下一个放行时刻；必须同时检查队列非空与 enqueue_seq 变化，
+        // 避免持锁外发送期间 `poll_coalesced` 刚将 `next_release` 复位为 `None` 时丢失新入队唤醒并误睡 50ms。
+        let p = shared.pacer.lock().expect("pacer");
+        let wait = if !p.is_empty() {
+            match p.next_release_at() {
+                Some(t) => t.saturating_duration_since(Instant::now()),
+                None => Duration::ZERO,
+            }
+        } else if p.enqueue_seq() != observed_seq {
+            Duration::ZERO
+        } else {
+            WORKER_IDLE_WAIT
+        };
+        if !wait.is_zero() {
+            drop(shared.pacer_cv.wait_timeout(p, wait).expect("pacer cv"));
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────
+// 同步桥（无 unsafe 的 block_on）
+// ─────────────────────────────────────────────────────────────────
+
+/// 用线程 parking 实现的极简 `block_on`。
+///
+/// quinn 的连接由 smol 后台线程推进，这里的 future 只是等结果，
+/// 不需要驱动任何 IO，所以标准库的 `Wake` + `park` 就够了。
+pub(super) fn block_on<F: Future>(fut: F) -> F::Output {
+    struct ThreadWaker(std::thread::Thread);
+    impl std::task::Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let mut fut = Box::pin(fut);
+    let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    loop {
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(v) => return v,
+            Poll::Pending => std::thread::park(),
+        }
+    }
+}
+
+/// 带截止时间与可选外部取消信号的 `block_on`。
+///
+/// 当 `cancel` 存在时，以 50ms 粒度唤醒检查取消标志，而不丢弃在途 future；
+/// 置位时立即返回取消错误，超时返回 `Err(on_timeout())`。
+pub(super) fn block_on_deadline_cancelable<F: Future>(
+    fut: F,
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+    on_timeout: impl FnOnce() -> Error,
+) -> Result<F::Output> {
+    struct ThreadWaker(std::thread::Thread);
+    impl std::task::Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    const CANCEL_POLL_STEP: Duration = Duration::from_millis(50);
+    let mut fut = Box::pin(fut);
+    let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(Error::Network("cancelled".into()));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(on_timeout());
+        }
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(v) => return Ok(v),
+            Poll::Pending => {
+                let remaining = deadline - now;
+                let wait = if cancel.is_some() {
+                    remaining.min(CANCEL_POLL_STEP)
+                } else {
+                    remaining
+                };
+                std::thread::park_timeout(wait);
+            }
+        }
+    }
+}

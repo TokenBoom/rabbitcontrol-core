@@ -1,0 +1,871 @@
+use super::async_worker::MAX_PIPELINED_DECODE_IN_FLIGHT;
+use super::*;
+use rc_capture::FrameTexture;
+use rc_decode::{DecodeOutput, DecodeSubmitStatus, DecodedFrame, Decoder};
+use rc_proto::{split_frame_with_flags, HeaderFlags};
+use rc_render::{FakeRenderer, FakeRendererConfig};
+use rc_types::{CpuFrame, PixelFormat};
+use std::sync::atomic::AtomicUsize;
+use std::time::{Duration, Instant};
+
+struct MockPipelinedDecoder {
+    in_flight: VecDeque<(u64, FrameKind)>,
+    max_observed_in_flight: Arc<AtomicUsize>,
+    seen_idr: bool,
+}
+
+impl Decoder for MockPipelinedDecoder {
+    fn decode(
+        &mut self,
+        _data: &[u8],
+        _kind: FrameKind,
+        _deadline_ts: Timestamp,
+    ) -> Result<DecodeOutput> {
+        panic!("pipelined async worker should call submit_decode/recv_decoded");
+    }
+
+    fn needs_keyframe(&self) -> bool {
+        !self.seen_idr
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        self.in_flight.clear();
+        Ok(())
+    }
+
+    fn supports_pipelined_decode(&self) -> bool {
+        true
+    }
+
+    fn submit_decode(
+        &mut self,
+        token: u64,
+        _data: &[u8],
+        kind: FrameKind,
+        _deadline_ts: Timestamp,
+    ) -> Result<DecodeSubmitStatus> {
+        if !self.seen_idr && kind != FrameKind::Idr {
+            return Ok(DecodeSubmitStatus::NeedKeyframe);
+        }
+        if self.in_flight.len() >= MAX_PIPELINED_DECODE_IN_FLIGHT {
+            return Err(Error::Decoder("pipelined decode limit exceeded".into()));
+        }
+        if kind == FrameKind::Idr {
+            self.seen_idr = true;
+        }
+        self.in_flight.push_back((token, kind));
+        let cur = self.in_flight.len();
+        self.max_observed_in_flight.fetch_max(cur, Ordering::SeqCst);
+        Ok(DecodeSubmitStatus::Submitted)
+    }
+
+    fn recv_decoded(&mut self, timeout: Duration) -> Result<Option<(u64, Result<DecodeOutput>)>> {
+        if self.in_flight.is_empty() {
+            return Ok(None);
+        }
+        if timeout.is_zero() && self.in_flight.len() < 2 {
+            // 延迟首次非阻塞回收，便于验证双帧并发提交。
+            return Ok(None);
+        }
+        let Some((token, _)) = self.in_flight.pop_front() else {
+            return Ok(None);
+        };
+        Ok(Some((
+            token,
+            Ok(DecodeOutput::Frame(DecodedFrame {
+                texture: FrameTexture::Cpu(CpuFrame {
+                    width: 4,
+                    height: 4,
+                    format: PixelFormat::Bgra8,
+                    stride: 16,
+                    data: vec![0; 64],
+                }),
+                decode_done_ts: Timestamp(100),
+                width: 4,
+                height: 4,
+            })),
+        )))
+    }
+
+    fn in_flight_count(&self) -> usize {
+        self.in_flight.len()
+    }
+}
+
+/// 可配置行为的假流水线解码器：用于验证致命错误结案、失步回收与卡死停机超时。
+struct FaultyPipelinedDecoder {
+    in_flight: VecDeque<u64>,
+    fail_fatal_on_token: Option<u64>,
+    fail_nonfatal_on_token: Option<u64>,
+    drop_internally_on_submit: bool,
+    stall_forever: bool,
+    /// 在途帧数首次达到该阈值前暂不释放任何输出，确保双帧并发用例与调度无关。
+    min_in_flight_to_release: usize,
+    released: bool,
+    flushed: Arc<AtomicUsize>,
+}
+
+impl FaultyPipelinedDecoder {
+    fn new() -> (Self, Arc<AtomicUsize>) {
+        let flushed = Arc::new(AtomicUsize::new(0));
+        (
+            Self {
+                in_flight: VecDeque::new(),
+                fail_fatal_on_token: None,
+                fail_nonfatal_on_token: None,
+                drop_internally_on_submit: false,
+                stall_forever: false,
+                min_in_flight_to_release: 1,
+                released: false,
+                flushed: Arc::clone(&flushed),
+            },
+            flushed,
+        )
+    }
+}
+
+impl Decoder for FaultyPipelinedDecoder {
+    fn decode(
+        &mut self,
+        _data: &[u8],
+        _kind: FrameKind,
+        _deadline_ts: Timestamp,
+    ) -> Result<DecodeOutput> {
+        unreachable!()
+    }
+
+    fn needs_keyframe(&self) -> bool {
+        false
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        self.in_flight.clear();
+        self.flushed.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn supports_pipelined_decode(&self) -> bool {
+        true
+    }
+
+    fn submit_decode(
+        &mut self,
+        token: u64,
+        _data: &[u8],
+        _kind: FrameKind,
+        _deadline_ts: Timestamp,
+    ) -> Result<DecodeSubmitStatus> {
+        if self.drop_internally_on_submit {
+            // 模拟底层静默丢弃在途帧（制造上层/底层失步：上层以为在途，底层 in_flight_count == 0）
+            self.in_flight.clear();
+            return Ok(DecodeSubmitStatus::Submitted);
+        }
+        self.in_flight.push_back(token);
+        Ok(DecodeSubmitStatus::Submitted)
+    }
+
+    fn recv_decoded(&mut self, timeout: Duration) -> Result<Option<(u64, Result<DecodeOutput>)>> {
+        if self.stall_forever {
+            if !timeout.is_zero() {
+                std::thread::sleep(timeout.min(Duration::from_millis(5)));
+            }
+            return Ok(None);
+        }
+        if self.in_flight.is_empty() {
+            return Ok(None);
+        }
+        if !self.released {
+            if self.in_flight.len() < self.min_in_flight_to_release {
+                if !timeout.is_zero() {
+                    std::thread::sleep(timeout.min(Duration::from_millis(2)));
+                }
+                return Ok(None);
+            }
+            self.released = true;
+        }
+        if timeout.is_zero() && self.in_flight.len() < 2 {
+            return Ok(None);
+        }
+        let Some(token) = self.in_flight.pop_front() else {
+            return Ok(None);
+        };
+        if self.fail_fatal_on_token == Some(token) {
+            return Ok(Some((token, Err(Error::Decoder("fatal unit".into())))));
+        }
+        if self.fail_nonfatal_on_token == Some(token) {
+            return Ok(Some((token, Err(Error::Timeout(Duration::from_millis(5))))));
+        }
+        Ok(Some((
+            token,
+            Ok(DecodeOutput::Frame(DecodedFrame {
+                texture: FrameTexture::Cpu(CpuFrame {
+                    width: 4,
+                    height: 4,
+                    format: PixelFormat::Bgra8,
+                    stride: 16,
+                    data: vec![0; 64],
+                }),
+                decode_done_ts: Timestamp(100),
+                width: 4,
+                height: 4,
+            })),
+        )))
+    }
+
+    fn in_flight_count(&self) -> usize {
+        self.in_flight.len()
+    }
+}
+
+fn push_test_frame(ctrl: &mut ControllerPipeline, seq: u64, kind: FrameKind) {
+    let pkts = split_frame_with_flags(
+        FrameSeq(seq),
+        kind,
+        HeaderFlags::empty(),
+        Timestamp((seq as u32) * 16_000),
+        Timestamp((seq as u32) * 16_000 + 100),
+        seq as u16,
+        &[0, 0, 0, 1, 0x65, seq as u8],
+        1200,
+    );
+    for d in &pkts {
+        let _ = ctrl.push_datagram(d, (seq as u32) * 16_000 + 200);
+    }
+}
+
+#[test]
+fn pipelined_fatal_error_finishes_remaining_in_flight_frames_without_leak() {
+    let (mut dec, _) = FaultyPipelinedDecoder::new();
+    dec.fail_fatal_on_token = Some(1);
+    dec.min_in_flight_to_release = 2;
+    let ren = FakeRenderer::new(FakeRendererConfig::default()).expect("假渲染器");
+    let cfg = PipelineConfig {
+        async_decode: true,
+        ..PipelineConfig::default()
+    };
+    let mut ctrl = ControllerPipeline::with_backends(cfg, Box::new(dec), Box::new(ren))
+        .expect("controller init");
+
+    push_test_frame(&mut ctrl, 1, FrameKind::Idr);
+    push_test_frame(&mut ctrl, 2, FrameKind::P);
+    std::thread::sleep(Duration::from_millis(50));
+    ctrl.shutdown();
+
+    let sum = ctrl.trace().summary();
+    assert_eq!(sum.unfinished, 0, "致命错误后剩余在途帧也必须结案: {sum:?}");
+    assert!(sum.decode_errors >= 2, "两帧均应记录 DecodeError: {sum:?}");
+}
+
+#[test]
+fn pipelined_desync_reaps_orphans_and_requests_keyframe() {
+    let (mut dec, _) = FaultyPipelinedDecoder::new();
+    dec.drop_internally_on_submit = true;
+    let ren = FakeRenderer::new(FakeRendererConfig::default()).expect("假渲染器");
+    let cfg = PipelineConfig {
+        async_decode: true,
+        ..PipelineConfig::default()
+    };
+    let mut ctrl = ControllerPipeline::with_backends(cfg, Box::new(dec), Box::new(ren))
+        .expect("controller init");
+
+    push_test_frame(&mut ctrl, 1, FrameKind::Idr);
+    push_test_frame(&mut ctrl, 2, FrameKind::P);
+
+    let dl = Instant::now() + Duration::from_secs(1);
+    let mut saw_kf = false;
+    while Instant::now() < dl {
+        if ctrl.take_keyframe_request() {
+            saw_kf = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(saw_kf, "底层在途失步后应回收孤儿并请求关键帧");
+    ctrl.shutdown();
+    let sum = ctrl.trace().summary();
+    assert_eq!(sum.unfinished, 0, "失步回收后不得有未完结帧: {sum:?}");
+}
+
+#[test]
+fn pipelined_per_frame_nonfatal_error_preserves_sibling_frame() {
+    let (mut dec, _) = FaultyPipelinedDecoder::new();
+    dec.fail_nonfatal_on_token = Some(1);
+    dec.min_in_flight_to_release = 2;
+    let ren = FakeRenderer::new(FakeRendererConfig::default()).expect("假渲染器");
+    let cfg = PipelineConfig {
+        async_decode: true,
+        ..PipelineConfig::default()
+    };
+    let mut ctrl = ControllerPipeline::with_backends(cfg, Box::new(dec), Box::new(ren))
+        .expect("controller init");
+
+    push_test_frame(&mut ctrl, 1, FrameKind::Idr);
+    push_test_frame(&mut ctrl, 2, FrameKind::P);
+
+    let dl = Instant::now() + Duration::from_secs(1);
+    while ctrl.displayed() < 1 && Instant::now() < dl {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(ctrl.displayed(), 1, "帧 1 非致命失败后帧 2 仍应正常上屏");
+    ctrl.shutdown();
+    let sum = ctrl.trace().summary();
+    assert_eq!(sum.unfinished, 0);
+    assert_eq!(sum.decode_errors, 1);
+}
+
+#[test]
+fn pipelined_stalled_decoder_with_queued_slot_shuts_down_within_budget() {
+    let (mut dec, flushed) = FaultyPipelinedDecoder::new();
+    dec.stall_forever = true;
+    let ren = FakeRenderer::new(FakeRendererConfig::default()).expect("假渲染器");
+    let cfg = PipelineConfig {
+        async_decode: true,
+        ..PipelineConfig::default()
+    };
+    let mut ctrl = ControllerPipeline::with_backends(cfg, Box::new(dec), Box::new(ren))
+        .expect("controller init");
+
+    // 塞满 2 帧在途 + 1 帧排队（总深度受 ASYNC_DECODE_TOTAL_CAP=3 约束）+ 第 4 帧被拒
+    push_test_frame(&mut ctrl, 1, FrameKind::Idr);
+    push_test_frame(&mut ctrl, 2, FrameKind::P);
+    std::thread::sleep(Duration::from_millis(20));
+    push_test_frame(&mut ctrl, 3, FrameKind::P);
+    push_test_frame(&mut ctrl, 4, FrameKind::P);
+
+    let t0 = Instant::now();
+    ctrl.shutdown();
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "卡死解码器停机不应永久阻塞，实际耗时 {elapsed:?}"
+    );
+    assert!(
+        flushed.load(Ordering::SeqCst) >= 1,
+        "超时停机应调用 decoder.flush()"
+    );
+    let sum = ctrl.trace().summary();
+    assert_eq!(sum.unfinished, 0, "停机后全部在途与排队帧均须结案: {sum:?}");
+}
+
+#[test]
+fn async_controller_uses_2deep_pipelined_decode_and_drains_cleanly() {
+    let max_obs = Arc::new(AtomicUsize::new(0));
+    let dec = MockPipelinedDecoder {
+        in_flight: VecDeque::new(),
+        max_observed_in_flight: Arc::clone(&max_obs),
+        seen_idr: false,
+    };
+    let ren = FakeRenderer::new(FakeRendererConfig::default()).expect("假渲染器配置合法");
+    let cfg = PipelineConfig {
+        async_decode: true,
+        ..PipelineConfig::default()
+    };
+    let mut ctrl = ControllerPipeline::with_backends(cfg, Box::new(dec), Box::new(ren))
+        .expect("controller init");
+
+    // 第 0 帧：首帧前 P 帧触发 NeedKeyframe（不占用在途槽）
+    let p0 = split_frame_with_flags(
+        FrameSeq(0),
+        FrameKind::P,
+        HeaderFlags::empty(),
+        Timestamp(100),
+        Timestamp(120),
+        0,
+        &[1, 2, 3, 4],
+        1200,
+    );
+    for d in &p0 {
+        ctrl.push_datagram(d, 200).expect("push p0");
+    }
+    // 投递 IDR 后按 2 帧微突发节奏推送 4 个 P 帧（不超出 ASYNC_DECODE_QUEUE_CAP=2），
+    // 确定性验证 2-deep 并发在途与 shutdown 排空。
+    let push_frame = |ctrl: &mut ControllerPipeline, seq: u64, kind: FrameKind| {
+        let pkts = split_frame_with_flags(
+            FrameSeq(seq),
+            kind,
+            HeaderFlags::empty(),
+            Timestamp((seq as u32) * 16_000),
+            Timestamp((seq as u32) * 16_000 + 100),
+            seq as u16,
+            &[0, 0, 0, 1, 0x65, seq as u8],
+            1200,
+        );
+        for d in &pkts {
+            ctrl.push_datagram(d, (seq as u32) * 16_000 + 200)
+                .expect("push frame");
+        }
+    };
+    push_frame(&mut ctrl, 1, FrameKind::Idr);
+    let wait_displayed = |ctrl: &mut ControllerPipeline, target: u64| {
+        let dl = Instant::now() + Duration::from_secs(2);
+        while ctrl.displayed() < target && Instant::now() < dl {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    wait_displayed(&mut ctrl, 1);
+
+    push_frame(&mut ctrl, 2, FrameKind::P);
+    push_frame(&mut ctrl, 3, FrameKind::P);
+    wait_displayed(&mut ctrl, 3);
+
+    push_frame(&mut ctrl, 4, FrameKind::P);
+    push_frame(&mut ctrl, 5, FrameKind::P);
+    wait_displayed(&mut ctrl, 5);
+
+    ctrl.shutdown();
+
+    let sum = ctrl.trace().summary();
+    assert_eq!(sum.unfinished, 0, "shutdown 后不得有未完结帧");
+    assert_eq!(ctrl.displayed(), 5, "5 帧（1 IDR + 4 P）应全部解码上屏");
+    assert!(
+        max_obs.load(Ordering::SeqCst) <= MAX_PIPELINED_DECODE_IN_FLIGHT,
+        "在途帧数不得超过铁律 1 上限 2"
+    );
+}
+
+struct CountingDecoder {
+    calls: Arc<AtomicUsize>,
+    inner: rc_decode::FakeDecoder,
+}
+
+impl CountingDecoder {
+    fn new(calls: Arc<AtomicUsize>) -> Self {
+        Self {
+            calls,
+            inner: rc_decode::FakeDecoder::new(rc_decode::FakeDecoderConfig {
+                resolution: rc_types::Resolution::new(64, 64),
+                decode_cost_us: 100,
+                ..rc_decode::FakeDecoderConfig::default()
+            })
+            .expect("fake decoder"),
+        }
+    }
+}
+
+impl Decoder for CountingDecoder {
+    fn decode(
+        &mut self,
+        data: &[u8],
+        kind: FrameKind,
+        deadline_ts: Timestamp,
+    ) -> Result<DecodeOutput> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.decode(data, kind, deadline_ts)
+    }
+
+    fn needs_keyframe(&self) -> bool {
+        self.inner.needs_keyframe()
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn push_frame_with_flags(
+    ctrl: &mut ControllerPipeline,
+    seq: u64,
+    kind: FrameKind,
+    flags: HeaderFlags,
+) -> Result<bool> {
+    let pkts = split_frame_with_flags(
+        FrameSeq(seq),
+        kind,
+        flags,
+        Timestamp((seq as u32) * 16_000),
+        Timestamp((seq as u32) * 16_000 + 100),
+        seq as u16,
+        &[0, 0, 0, 1, 0x65, seq as u8],
+        1200,
+    );
+    let mut presented = false;
+    for d in &pkts {
+        if ctrl.push_datagram(d, (seq as u32) * 16_000 + 200)? {
+            presented = true;
+        }
+    }
+    Ok(presented)
+}
+
+#[test]
+fn reserved_codec_flags_11_rejected_without_feeding_decoder() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let dec = CountingDecoder::new(Arc::clone(&calls));
+    let ren = FakeRenderer::new(FakeRendererConfig::default()).expect("fake renderer");
+    let cfg = PipelineConfig {
+        resolution: rc_types::Resolution::new(64, 64),
+        async_decode: false,
+        ..PipelineConfig::default()
+    };
+    let mut ctrl = ControllerPipeline::with_backends(cfg, Box::new(dec), Box::new(ren))
+        .expect("controller init");
+
+    let reserved_flags = HeaderFlags(HeaderFlags::HEVC | HeaderFlags::CODEC_EXT);
+    let err = push_frame_with_flags(&mut ctrl, 1, FrameKind::Idr, reserved_flags)
+        .expect_err("预留 11 codec 标志位必须明确报协议错误");
+    assert!(
+        matches!(err, Error::Protocol { offset: 26, .. }),
+        "应指向 flags 字节偏移 26，实际 {err:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "预留 11 绝不可喂入解码器");
+}
+
+#[test]
+fn sync_codec_swap_failure_blocks_old_decoder_and_reports_failure_until_fallback() {
+    let old_calls = Arc::new(AtomicUsize::new(0));
+    let dec = CountingDecoder::new(Arc::clone(&old_calls));
+    let ren = FakeRenderer::new(FakeRendererConfig::default()).expect("fake renderer");
+    let cfg = PipelineConfig {
+        resolution: rc_types::Resolution::new(64, 64),
+        prefer_hardware: true,
+        async_decode: false,
+        codec: rc_encode::Codec::H264,
+        ..PipelineConfig::default()
+    };
+    let mut ctrl = ControllerPipeline::with_backends(cfg, Box::new(dec), Box::new(ren))
+        .expect("controller init");
+    let swap_attempts = Arc::new(AtomicUsize::new(0));
+    let swap_attempts_c = Arc::clone(&swap_attempts);
+    ctrl.set_decoder_swap_factory(Arc::new(move |next_cfg| {
+        swap_attempts_c.fetch_add(1, Ordering::SeqCst);
+        Err(Error::Decoder(format!(
+            "codec {} unsupported on this GPU",
+            next_cfg.codec.as_str()
+        )))
+    }));
+
+    // 1) 首帧 H.264 正常上屏。
+    let ok = push_frame_with_flags(
+        &mut ctrl,
+        1,
+        FrameKind::Idr,
+        HeaderFlags::empty().with_codec(rc_encode::Codec::H264),
+    )
+    .expect("h264 frame");
+    assert!(ok);
+    assert_eq!(old_calls.load(Ordering::SeqCst), 1);
+
+    // 2) 对端切到 AV1 但本端创建 AV1 解码器失败：拒喂旧 H.264 解码器、不制造 NeedKeyframe 风暴、稳定上报 CodecDecodeFailure。
+    let av1_flags = HeaderFlags::empty().with_codec(rc_encode::Codec::Av1);
+    assert!(!push_frame_with_flags(&mut ctrl, 2, FrameKind::Idr, av1_flags).expect("av1 idr"));
+    assert!(!push_frame_with_flags(&mut ctrl, 3, FrameKind::P, av1_flags).expect("av1 p"));
+    assert_eq!(
+        old_calls.load(Ordering::SeqCst),
+        1,
+        "热切失败后绝不能把 AV1 码流喂给旧 H.264 解码器"
+    );
+    assert_eq!(
+        swap_attempts.load(Ordering::SeqCst),
+        1,
+        "同一失败 codec 不应每帧重复创建解码器"
+    );
+    assert!(
+        !ctrl.take_keyframe_request(),
+        "热切失败熔断期不得触发 NeedKeyframe 风暴"
+    );
+
+    let failure = ctrl
+        .take_decode_failure()
+        .expect("必须向上层产出 CodecDecodeFailure");
+    assert_eq!(failure.codec, rc_encode::Codec::Av1);
+    assert!(failure.reason.contains("av1"));
+    assert!(ctrl.take_decode_failure().is_none(), "单次失败不重复刷屏");
+
+    // 3) 对端降级回 H.264 后无缝恢复解码上屏。
+    assert!(push_frame_with_flags(
+        &mut ctrl,
+        4,
+        FrameKind::Idr,
+        HeaderFlags::empty().with_codec(rc_encode::Codec::H264),
+    )
+    .expect("fallback h264 idr"));
+    assert_eq!(old_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(ctrl.displayed(), 2);
+
+    ctrl.shutdown();
+    let sum = ctrl.trace().summary();
+    assert_eq!(sum.unfinished, 0);
+    assert_eq!(sum.decode_errors, 2);
+}
+
+#[test]
+fn async_codec_swap_failure_blocks_old_decoder_and_reports_failure() {
+    let old_calls = Arc::new(AtomicUsize::new(0));
+    let dec = CountingDecoder::new(Arc::clone(&old_calls));
+    let ren = FakeRenderer::new(FakeRendererConfig::default()).expect("fake renderer");
+    let cfg = PipelineConfig {
+        resolution: rc_types::Resolution::new(64, 64),
+        prefer_hardware: true,
+        async_decode: true,
+        codec: rc_encode::Codec::H264,
+        ..PipelineConfig::default()
+    };
+    let mut ctrl = ControllerPipeline::with_backends(cfg, Box::new(dec), Box::new(ren))
+        .expect("controller init");
+    ctrl.set_decoder_swap_factory(Arc::new(|next_cfg| {
+        Err(Error::Decoder(format!(
+            "async decoder {} unavailable",
+            next_cfg.codec.as_str()
+        )))
+    }));
+
+    push_frame_with_flags(
+        &mut ctrl,
+        1,
+        FrameKind::Idr,
+        HeaderFlags::empty().with_codec(rc_encode::Codec::H264),
+    )
+    .expect("h264 idr");
+    let dl = Instant::now() + Duration::from_secs(1);
+    while ctrl.displayed() < 1 && Instant::now() < dl {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(ctrl.displayed(), 1);
+
+    let av1_flags = HeaderFlags::empty().with_codec(rc_encode::Codec::Av1);
+    push_frame_with_flags(&mut ctrl, 2, FrameKind::Idr, av1_flags).expect("av1 idr");
+    push_frame_with_flags(&mut ctrl, 3, FrameKind::P, av1_flags).expect("av1 p");
+
+    let dl2 = Instant::now() + Duration::from_secs(1);
+    let mut got_failure = None;
+    while Instant::now() < dl2 {
+        if let Some(f) = ctrl.take_decode_failure() {
+            got_failure = Some(f);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let failure = got_failure.expect("异步模式也必须稳定产出 CodecDecodeFailure");
+    assert_eq!(failure.codec, rc_encode::Codec::Av1);
+    assert!(!ctrl.take_keyframe_request());
+    assert_eq!(
+        old_calls.load(Ordering::SeqCst),
+        1,
+        "异步模式热切失败同样严禁将 AV1 码流喂给旧解码器"
+    );
+
+    ctrl.shutdown();
+    let sum = ctrl.trace().summary();
+    assert_eq!(sum.unfinished, 0);
+}
+
+#[test]
+fn async_codec_swap_failure_recovers_after_downgrade_idr_packet_loss() {
+    let old_calls = Arc::new(AtomicUsize::new(0));
+    let dec = CountingDecoder::new(Arc::clone(&old_calls));
+    let ren = FakeRenderer::new(FakeRendererConfig::default()).expect("fake renderer");
+    let cfg = PipelineConfig {
+        resolution: rc_types::Resolution::new(64, 64),
+        prefer_hardware: true,
+        async_decode: true,
+        codec: rc_encode::Codec::H264,
+        ..PipelineConfig::default()
+    };
+    let mut ctrl = ControllerPipeline::with_backends(cfg, Box::new(dec), Box::new(ren))
+        .expect("controller init");
+    ctrl.set_decoder_swap_factory(Arc::new(|next_cfg| {
+        Err(Error::Decoder(format!(
+            "async decoder {} unsupported",
+            next_cfg.codec.as_str()
+        )))
+    }));
+
+    // 1) 首帧 H.264 正常上屏。
+    let h264_flags = HeaderFlags::empty().with_codec(rc_encode::Codec::H264);
+    push_frame_with_flags(&mut ctrl, 1, FrameKind::Idr, h264_flags).expect("h264 idr 1");
+    let dl1 = Instant::now() + Duration::from_secs(1);
+    while ctrl.displayed() < 1 && Instant::now() < dl1 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(ctrl.displayed(), 1);
+
+    // 2) 切入 AV1 失败，置位 failed_codec_code = AV1 并抑制关键帧请求。
+    let av1_flags = HeaderFlags::empty().with_codec(rc_encode::Codec::Av1);
+    push_frame_with_flags(&mut ctrl, 2, FrameKind::Idr, av1_flags).expect("av1 idr");
+    let dl2 = Instant::now() + Duration::from_secs(1);
+    let mut saw_fail = false;
+    while Instant::now() < dl2 {
+        if let Some(f) = ctrl.take_decode_failure() {
+            assert_eq!(f.codec, rc_encode::Codec::Av1);
+            saw_fail = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(saw_fail);
+    assert!(!ctrl.take_keyframe_request());
+
+    // 3) 对端降级回 H.264，但首张降级 IDR（2 片）丢失第 2 片，随后 H.264 P 帧到达淘汰残帧触发断链：
+    //    主线程必须在收到 H.264 P 帧时立即解除 AV1 对 take_keyframe_request 的抑制，避免死锁黑屏！
+    let big_idr_payload = vec![0x65u8; 1500];
+    let lost_idr_pkts = split_frame_with_flags(
+        FrameSeq(3),
+        FrameKind::Idr,
+        h264_flags,
+        Timestamp(3 * 16_000),
+        Timestamp(3 * 16_000 + 100),
+        3,
+        &big_idr_payload,
+        1200,
+    );
+    assert_eq!(lost_idr_pkts.len(), 2);
+    // 仅送达第 0 片，第 1 片模拟 UDP 丢包
+    ctrl.push_datagram(&lost_idr_pkts[0], 3 * 16_000 + 200)
+        .expect("partial lost idr pkt0");
+    // 后续降级 H.264 P 帧抵达，淘汰残帧 seq=3 置 async_chain_broken=true
+    push_frame_with_flags(&mut ctrl, 4, FrameKind::P, h264_flags).expect("downgraded h264 p");
+    assert!(
+        ctrl.take_keyframe_request(),
+        "降级回 H.264 后即便首 IDR 丢包断链，也必须解除抑制并立刻触发关键帧请求"
+    );
+
+    // 4) 对端响应关键帧请求补发新 H.264 IDR -> 成功解码上屏。
+    push_frame_with_flags(&mut ctrl, 5, FrameKind::Idr, h264_flags).expect("recovery h264 idr");
+    let dl3 = Instant::now() + Duration::from_secs(1);
+    while ctrl.displayed() < 2 && Instant::now() < dl3 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(ctrl.displayed(), 2, "补发 H.264 IDR 后必须恢复出画");
+
+    ctrl.shutdown();
+    let sum = ctrl.trace().summary();
+    assert_eq!(sum.unfinished, 0);
+}
+
+#[test]
+fn controller_new_fake_fallback_disables_strict_hw_swap_on_codec_change() {
+    let cfg = PipelineConfig {
+        resolution: rc_types::Resolution::new(64, 64),
+        prefer_hardware: true,
+        async_decode: false,
+        codec: rc_encode::Codec::H264,
+        ..PipelineConfig::default()
+    };
+    let mut ctrl = ControllerPipeline::new(cfg).expect("fake fallback init");
+    assert!(
+        !ctrl.config().prefer_hardware,
+        "降级到 FakeDecoder 时必须关闭 prefer_hardware 防止热切误调硬件工厂"
+    );
+    assert!(push_frame_with_flags(
+        &mut ctrl,
+        1,
+        FrameKind::Idr,
+        HeaderFlags::empty().with_codec(rc_encode::Codec::Av1),
+    )
+    .expect("fake decoder accepts av1 synthetic frame"));
+    assert!(ctrl.take_decode_failure().is_none());
+    ctrl.shutdown();
+}
+
+#[test]
+fn reordered_adjacent_frame_packets_do_not_kill_previous_partial() {
+    let dec =
+        rc_decode::FakeDecoder::new(rc_decode::FakeDecoderConfig::default()).expect("fake dec");
+    let ren = FakeRenderer::new(FakeRendererConfig::default()).expect("fake ren");
+    let cfg = PipelineConfig {
+        resolution: rc_types::Resolution::new(64, 64),
+        prefer_hardware: false,
+        async_decode: true,
+        codec: rc_encode::Codec::H264,
+        ..PipelineConfig::default()
+    };
+    let mut ctrl = ControllerPipeline::with_backends(cfg, Box::new(dec), Box::new(ren))
+        .expect("controller init");
+    let flags = HeaderFlags::empty().with_codec(rc_encode::Codec::H264);
+
+    // 先构造完整的 IDR 帧 #1（2 片），#2（2 片），#3（1 片）。
+    let p1 = split_frame_with_flags(
+        FrameSeq(1),
+        FrameKind::Idr,
+        flags,
+        Timestamp(16_000),
+        Timestamp(16_100),
+        1,
+        &vec![0x65u8; 1500],
+        1200,
+    );
+    let p2 = split_frame_with_flags(
+        FrameSeq(2),
+        FrameKind::P,
+        flags,
+        Timestamp(32_000),
+        Timestamp(32_100),
+        2,
+        &vec![0x41u8; 1500],
+        1200,
+    );
+    assert_eq!(p1.len(), 2);
+    assert_eq!(p2.len(), 2);
+
+    // 跨帧 UDP 乱序：seq=1 片 0 到达后，seq=2 片 0 抢先到达，再到达 seq=1 片 1。
+    ctrl.push_datagram(&p1[0], 16_200).expect("seq1 pkt0");
+    ctrl.push_datagram(&p2[0], 32_200).expect("seq2 pkt0");
+    ctrl.push_datagram(&p1[1], 32_300).expect("seq1 pkt1");
+
+    let dl1 = Instant::now() + Duration::from_secs(1);
+    while ctrl.displayed() < 1 && Instant::now() < dl1 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        ctrl.displayed(),
+        1,
+        "跨帧乱序不得杀死前帧重组：seq=1 必须成功上屏"
+    );
+    assert!(
+        !ctrl.take_keyframe_request(),
+        "相邻两帧乱序交错不得触发虚假关键帧请求"
+    );
+
+    // seq=2 片 1 随后到达 -> seq=2 也必须完整上屏。
+    ctrl.push_datagram(&p2[1], 32_400).expect("seq2 pkt1");
+    let dl2 = Instant::now() + Duration::from_secs(1);
+    while ctrl.displayed() < 2 && Instant::now() < dl2 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(ctrl.displayed(), 2, "seq=2 也必须成功上屏");
+    assert!(!ctrl.take_keyframe_request());
+
+    // 验证第 3 个并发未完成帧仍严格受 MAX_PARTIALS = 2 上限淘汰最旧残帧。
+    let p3 = split_frame_with_flags(
+        FrameSeq(3),
+        FrameKind::P,
+        flags,
+        Timestamp(48_000),
+        Timestamp(48_100),
+        3,
+        &vec![0x41u8; 1500],
+        1200,
+    );
+    let p4 = split_frame_with_flags(
+        FrameSeq(4),
+        FrameKind::P,
+        flags,
+        Timestamp(64_000),
+        Timestamp(64_100),
+        4,
+        &vec![0x41u8; 1500],
+        1200,
+    );
+    let p5 = split_frame_with_flags(
+        FrameSeq(5),
+        FrameKind::P,
+        flags,
+        Timestamp(80_000),
+        Timestamp(80_100),
+        5,
+        &vec![0x41u8; 1500],
+        1200,
+    );
+    ctrl.push_datagram(&p3[0], 48_200).expect("seq3 pkt0");
+    ctrl.push_datagram(&p4[0], 64_200).expect("seq4 pkt0");
+    ctrl.push_datagram(&p5[0], 80_200).expect("seq5 pkt0");
+    assert_eq!(ctrl.partials.len(), 2, "并发残帧上限必须严格保持 <= 2");
+    assert!(
+        ctrl.take_keyframe_request(),
+        "超出 MAX_PARTIALS 淘汰最旧残帧后应请求关键帧"
+    );
+
+    ctrl.shutdown();
+    let sum = ctrl.trace().summary();
+    assert_eq!(sum.unfinished, 0);
+}

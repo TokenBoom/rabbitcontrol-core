@@ -628,12 +628,12 @@ fn drain_aux_sockets_rx(
 
 /// 执行双向 UDP 打洞，成功后返回已打通的非阻塞 `UdpSocket`、实测对端地址及打洞耗时。
 ///
-/// - 若双端均为 [`NatType::SymmetricRandom`] 且候选地址仅含公网 IPv4，立即快速失败以零延迟回退中继；
+/// - 若双端均为 `NatType::SymmetricRandom` 且候选地址仅含公网 IPv4，立即快速失败以零延迟回退中继；
 /// - 优先在进程级端口租约保护下复用 `candidates.local_udp_port`（`SO_REUSEADDR` + `SO_REUSEPORT`），
 ///   若已被同进程其他在途/活跃 P2P 连接占用或绑定失败则自动降级为无 `SO_REUSEPORT` 的临时端口 `0`；
 /// - 存在 IPv6 候选（含 IPv4+IPv6 混合）时自动使用双栈 `AF_INET6` 套接字，保留全部候选地址；
 /// - Phase 1（`0..350ms`）每 `30ms` 向主 `targets` 发送 29 字节 `RCP2` 探测包；Phase 2（`350ms..timeout`）
-///   按 [`predict_symmetric_ports`] 对对端公网 IPv4 邻域限流探测（每 tick 最多 6 个端口），并在本端为对称
+///   按 `predict_symmetric_ports` 对对端公网 IPv4 邻域限流探测（每 tick 最多 6 个端口），并在本端为对称
 ///   NAT 且对端为 Cone/Unknown 时于 Phase 2 按需开启最多 16 个辅助临时套接字（每 tick 限流 4 个）进行有界生日碰撞；
 /// - 使用 `peek_from` 预检入站包以完好保留对端先发出的 QUIC `Initial` 报文；
 /// - 严格要求双向连通确认（收到异侧 `ack = 1` 或已确认对端/目标发来的非 `RCP2` 报文），

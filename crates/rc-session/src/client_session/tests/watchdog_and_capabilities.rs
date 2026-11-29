@@ -838,3 +838,60 @@ fn reconnect_welcome_busy_controlled_sets_flag_and_stops_immediately() {
     ));
     assert_eq!(client.reconnect_stats().reconnect_attempts, 1);
 }
+
+#[test]
+fn settle_bw_respects_manual_bitrate_cap_and_does_not_overwrite() {
+    let (clock, now) = mutable_clock();
+    let mut mock = MockTransport::new();
+    let high_negotiated = SessionParams {
+        bitrate_bps: 80_000_000,
+        ..req()
+    };
+    mock.deliver_reliable(&welcome_msg(7, high_negotiated, proto::AuthStatus::Ok));
+    let handle = mock.clone();
+    let mut client = ClientSession::with_parts(
+        ClientSessionConfig {
+            requested: high_negotiated,
+            ..cfg(vec![])
+        },
+        Box::new(mock),
+        fake_decoder(0),
+        fake_renderer(),
+        clock,
+    )
+    .expect("with_parts");
+    client.handshake().expect("handshake");
+
+    // 控制端随后切入 Manual/auto 目标 16 Mbps，并发起 BwProbe。
+    client.set_manual_bitrate_cap(16_000_000);
+    client.start_bw_probe(0).expect("start_bw_probe");
+
+    // 模拟主机回传高估速（100 Mbps）：256 块（每块 1024B，span ≈ 20ms -> ~100 Mbps）。
+    let chunks = crate::probe::bw_probe_chunks(1, crate::probe::BW_PROBE_MAX_TOTAL_BYTES).unwrap();
+    for (idx, c) in chunks.iter().enumerate() {
+        *now.lock().unwrap() = u32::try_from(idx as u64 * 80).unwrap();
+        let t_us = *now.lock().unwrap();
+        client.on_bw_datagram(c, u64::from(t_us)).expect("bw chunk");
+    }
+
+    // `initial_bitrate_bps` 记录被 16M 钳制，且绝不额外发出高于或等于 16M 的 SetBitrate(Probe)。
+    assert_eq!(
+        client.probe_snapshot().initial_bitrate_bps,
+        Some(16_000_000)
+    );
+    let sent_probe = handle.reliable_decoded().into_iter().any(|m| {
+        matches!(
+            m,
+            ControlMessage::SetBitrate {
+                reason: proto::BitrateReason::Probe,
+                ..
+            }
+        )
+    });
+    assert!(
+        !sent_probe,
+        "manual_bitrate_cap=16M 且估速更高时绝不得发出 SetBitrate(Probe) 覆盖控制端设定"
+    );
+
+    client.close(ByeReason::Normal).expect("close");
+}

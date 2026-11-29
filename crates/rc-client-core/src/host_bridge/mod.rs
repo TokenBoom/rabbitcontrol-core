@@ -9,7 +9,7 @@
 //!   若被占用自动回退到同 IP 临时端口 `0`），使 [`HostHandle::listen_addr`] 立即可用；
 //! - 工作线程单会话串行循环 accept：每轮 accept 分片前重锚 `ClockOrigin::Pending`，
 //!   管线工厂按裁定参数构建硬件/假后端并重锚会话钟；
-//! - [`UiApprover`] 实现 [`ConnectionApprover`]：代次单调递增防过期裁决串台，
+//! - [`UiApprover`] 实现 `ConnectionApprover`：代次单调递增防过期裁决串台，
 //!   `submit` / `cancel` 直接推送 [`HostUpdate::ApprovalRequested`] /
 //!   [`HostUpdate::ApprovalCancelled`]；
 //! - [`HostHandle::stop`] 与 `Drop` 自动拒绝在途审批并触发 `HostSession::run` 优雅停机，

@@ -1,0 +1,381 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+/// 默认码率预设名称（`"auto"` 表示按分辨率/帧率自适应码率）。
+pub const DEFAULT_BITRATE_PRESET: &str = "auto";
+
+/// 默认码率（bps：14 Mbps 上限；配合硬件感知 VBR 轻载桌面自然 0.5–3 Mbps、复杂动态最高 14 Mbps）。
+pub const DEFAULT_BITRATE_BPS: u32 = 14_000_000;
+
+/// 默认目标帧率（fps；与苹果端 VideoToolbox 低延迟码控甜点及常见 60Hz 显示器对齐）。
+pub const DEFAULT_FPS: u32 = 60;
+
+/// 允许的码率下限（1 Mbps）。
+pub const MIN_BITRATE_BPS: u32 = 1_000_000;
+
+/// 允许的码率上限（150 Mbps，支撑 4K@120 / 2K@240 / 1K@380 高帧率流）。
+pub const MAX_BITRATE_BPS: u32 = 150_000_000;
+
+/// 允许的帧率下限（15 fps）。
+pub const MIN_FPS: u32 = 15;
+
+/// 允许的帧率上限（380 fps，覆盖 1K@380 / 2K@240 / 4K@120 目标矩阵）。
+pub const MAX_FPS: u32 = 380;
+
+/// 远程终端默认字体大小（px）。
+pub const DEFAULT_TERMINAL_FONT_SIZE: u16 = 13;
+/// 远程终端允许的最小字体大小（px）。
+pub const MIN_TERMINAL_FONT_SIZE: u16 = 10;
+/// 远程终端允许的最大字体大小（px）。
+pub const MAX_TERMINAL_FONT_SIZE: u16 = 28;
+
+/// 客户端安全锁密码最小长度（字符）。
+pub const MIN_CLIENT_LOCK_PASSWORD_LEN: usize = 8;
+/// 客户端安全锁密码最大长度（字符）。
+pub const MAX_CLIENT_LOCK_PASSWORD_LEN: usize = 16;
+/// 客户端安全锁密码 PBKDF2-HMAC-SHA256 迭代次数。
+pub(super) const CLIENT_LOCK_PBKDF2_ITERS: u32 = 100_000;
+/// 自定义隐私屏保图片最大字节数（4 MiB）。
+pub const MAX_PRIVACY_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// 允许的最小自定义分辨率宽度（像素）。
+pub const MIN_RESOLUTION_WIDTH: u32 = 320;
+
+/// 允许的最小自定义分辨率高度（像素）。
+pub const MIN_RESOLUTION_HEIGHT: u32 = 240;
+
+/// 单张设备桌面壁纸缩略图的最大字节数（96 KiB）。
+pub const MAX_WALLPAPER_BYTES: usize = 96 * 1024;
+
+/// 默认是否开启端到端加密（mTLS）连接（待 Wave 4 实测 mTLS 延迟损耗确认 ≤ 3ms 后最终定稿）。
+pub const DEFAULT_ENCRYPT_CONNECTION: bool = true;
+
+/// 远控连接路由策略模式。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionMode {
+    /// 自动路由（按 LAN → P2P UDP → mTLS 中继优先级自动择优）。
+    #[default]
+    Auto,
+    /// 仅直连 / P2P 模式（拒绝回退至服务端中继）。
+    P2pOnly,
+    /// 强制经服务端 TCP mTLS 中继连接。
+    TcpRelay,
+}
+
+impl ConnectionMode {
+    /// 返回协议与持久化配置的标准小写下划线标识（`"auto"` / `"p2p_only"` / `"tcp_relay"`）。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::P2pOnly => "p2p_only",
+            Self::TcpRelay => "tcp_relay",
+        }
+    }
+
+    /// 大小写不敏感解析连接模式字符串（兼容常见横杠与缩写别名）。
+    pub fn parse_lossy(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("auto") {
+            Some(Self::Auto)
+        } else if trimmed.eq_ignore_ascii_case("p2p_only")
+            || trimmed.eq_ignore_ascii_case("p2p-only")
+            || trimmed.eq_ignore_ascii_case("p2p")
+        {
+            Some(Self::P2pOnly)
+        } else if trimmed.eq_ignore_ascii_case("tcp_relay")
+            || trimmed.eq_ignore_ascii_case("tcp-relay")
+            || trimmed.eq_ignore_ascii_case("relay")
+        {
+            Some(Self::TcpRelay)
+        } else {
+            None
+        }
+    }
+}
+
+/// 持久化于本地的单个远端设备快照记录。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DeviceSnapshotRecord {
+    /// 设备可读名称。
+    pub name: String,
+    /// 最近一次连接或刷新时间戳（Unix 秒或毫秒，由调用方统一注入）。
+    pub last_connected_ts: u64,
+    /// 保存在壁纸目录中的安全文件名（不含路径分隔符）。
+    pub wallpaper_file: Option<String>,
+}
+
+/// 面向前端 IPC 展示的设备快照视图（含内联 `data:image/jpeg;base64,...` 壁纸 URL）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceSnapshotView {
+    /// 设备索引键（如地址、设备码或规范化标识）。
+    pub key: String,
+    /// 设备可读名称。
+    pub name: String,
+    /// 最近一次连接时间戳。
+    pub last_connected_ts: u64,
+    /// 内联 Data URL（壁纸缺失或校验失败时为 `None`）。
+    pub wallpaper_data_url: Option<String>,
+}
+
+/// 持久化于本地的单个远端设备 TCP 端口映射规则配置。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SavedPortMapRule {
+    /// 规则显示名称。
+    pub name: String,
+    /// 本机监听端口（`1..=65535`）。
+    pub local_port: u16,
+    /// 远端目标地址（IP 或主机名）。
+    pub target_addr: String,
+    /// 远端目标端口（`1..=65535`）。
+    pub target_port: u16,
+    /// 是否处于启用状态。
+    pub enabled: bool,
+}
+
+/// 持久化于本地磁盘的应用偏好设置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AppPrefs {
+    /// 是否开启「允许其他设备远控本机」（默认 `false`）。
+    #[serde(default)]
+    pub allow_remote_assist: bool,
+    /// 他人远程协助本机时是否允许文件互传（默认 `true` 兼容存量用户；同账号本人自控始终豁免）。
+    #[serde(default = "default_allow_assist_file_transfer")]
+    pub allow_assist_file_transfer: bool,
+    /// 自定义访问验证码（`None` = 临时验证码模式；`Some("")` = 无密码；`Some(pw)` = 自定义密码）。
+    #[serde(default)]
+    pub custom_host_password: Option<String>,
+    /// 当前选择的码率档位（`"auto"` / `"150m"` / `"100m"` / `"60m"` / `"30m"` / `"14m"` / `"8m"`，默认 `"auto"`）。
+    #[serde(default = "default_bitrate_preset")]
+    pub bitrate_preset: String,
+    /// 当前目标码率（bps，默认 `14_000_000`）。
+    #[serde(default = "default_bitrate_bps")]
+    pub bitrate_bps: u32,
+    /// 当前目标帧率（fps，默认 `60`）。
+    #[serde(default = "default_fps")]
+    pub fps: u32,
+    /// 记住的远控流分辨率宽度（`None` 表示跟随自动协商）。
+    #[serde(default)]
+    pub resolution_width: Option<u32>,
+    /// 记住的远控流分辨率高度（`None` 表示跟随自动协商）。
+    #[serde(default)]
+    pub resolution_height: Option<u32>,
+    /// S1 会话窗口是否显示网络状态 HUD（默认 `true`）。
+    #[serde(default = "default_show_hud")]
+    pub show_hud: bool,
+    /// 退出远控时是否自动锁定被控端屏幕（默认 `false`）。
+    #[serde(default)]
+    pub lock_on_exit: bool,
+    /// 是否默认开启端到端加密（mTLS）连接（默认 `true`）。
+    #[serde(default = "default_encrypt_connection")]
+    pub default_encrypt_connection: bool,
+    /// 是否在设备列表展示局域网发现设备（默认 `false`）。
+    #[serde(default)]
+    pub show_lan_devices: bool,
+    /// 关闭主窗口时是否隐藏到系统菜单栏而非直接退出程序（默认 `true`）。
+    #[serde(default = "default_close_to_tray")]
+    pub close_to_tray: bool,
+    /// W3 远程终端字体来源（`"default"` | `"local"` | `"remote"`）。
+    #[serde(default = "default_terminal_font_source")]
+    pub terminal_font_source: String,
+    /// W3 远程终端选中的字体家族名称（`None` 表示使用内置默认等宽字体）。
+    #[serde(default)]
+    pub terminal_font_family: Option<String>,
+    /// W3 远程终端选中的字体不透明 ID（用于从远程主机按 ID 拉取并缓存字体）。
+    #[serde(default)]
+    pub terminal_font_id: Option<String>,
+    /// W3 远程终端字体大小（px，范围 `10..=28`，默认 `13`）。
+    #[serde(default = "default_terminal_font_size")]
+    pub terminal_font_size: u16,
+    /// 按设备标识索引的历史连接与壁纸快照映射。
+    #[serde(default)]
+    pub device_snapshots: BTreeMap<String, DeviceSnapshotRecord>,
+    /// 按设备标识（或连接目标）持久化的 W4 TCP 端口映射规则列表。
+    #[serde(default)]
+    pub saved_portmaps: BTreeMap<String, Vec<SavedPortMapRule>>,
+    /// 客户端主界面当前是否处于「安全锁定」状态（默认 `false`）。
+    #[serde(default)]
+    pub client_lock_enabled: bool,
+    /// 客户端「安全锁定」PBKDF2 盐值（16 字节小写 hex）。
+    #[serde(default)]
+    pub client_lock_salt_hex: Option<String>,
+    /// 客户端「安全锁定」PBKDF2-HMAC-SHA256 摘要（32 字节小写 hex）。
+    #[serde(default)]
+    pub client_lock_hash_hex: Option<String>,
+    /// 被控端防窥模式偏好（`"off"` | `"privacy"` | `"black"`，默认 `"off"`）。
+    #[serde(default = "default_privacy_mode")]
+    pub privacy_mode: String,
+    /// 隐私屏保选中的预设标识（`"default_dark"` | `"guard"` | `"work"` | `"terminal"` | `"focus"` | `"bluescreen"` | `"custom"`）。
+    #[serde(default = "default_privacy_preset")]
+    pub privacy_preset: String,
+    /// 自定义隐私屏保图片文件名（位于 `privacy/` 目录内）。
+    #[serde(default)]
+    pub privacy_custom_image: Option<String>,
+    /// 远控连接时是否自动静音被控端（默认 `false`）。
+    #[serde(default)]
+    pub host_mute_on_connect: bool,
+    /// 远程结束后是否恢复被控端声音设置（默认 `true`）。
+    #[serde(default = "default_host_restore_audio_on_exit")]
+    pub host_restore_audio_on_exit: bool,
+    /// 外设：是否发送系统快捷键到被控端（如 `Cmd+Tab`，默认 `true`）。
+    #[serde(default = "default_send_system_shortcuts")]
+    pub send_system_shortcuts: bool,
+    /// 外设：不透传到被控端的系统快捷键例外列表（例如 `["Cmd+Space"]`）。
+    #[serde(default)]
+    pub shortcut_exceptions: Vec<String>,
+    /// 外设：鼠标模式（`"smart"` | `"remote"` | `"local"`，默认 `"smart"`）。
+    #[serde(default = "default_mouse_mode")]
+    pub mouse_mode: String,
+    /// 可选应用更新镜像加速前缀（空串表示直连 GitHub Releases；非空时必须为 `https://`）。
+    #[serde(default)]
+    pub update_mirror_url: String,
+    /// 可选 W2 文件传输自定义存储路径（`None` 表示使用平台默认接收目录）。
+    #[serde(default)]
+    pub file_transfer_dir: Option<String>,
+    /// 远控连接路由策略（`"auto"` / `"p2p_only"` / `"tcp_relay"`，默认 `Auto`）。
+    #[serde(default)]
+    pub connection_mode: ConnectionMode,
+    /// 是否启用 UPnP IGD / NAT-PMP 自动端口映射以提升 P2P 直连成功率（默认 `true`）。
+    #[serde(default = "default_upnp_enabled")]
+    pub upnp_enabled: bool,
+    /// 是否开启静止画面 Tile 级无损文字锐化补帧（默认 `true`）。
+    #[serde(default = "default_still_refinement_enabled")]
+    pub still_refinement_enabled: bool,
+    /// 出站网络代理配置（支持 `none` / `system` / `manual` 与 HTTP CONNECT / SOCKS5，默认禁用）。
+    #[serde(default)]
+    pub proxy: crate::proxy::ProxyConfig,
+    /// 是否允许本机作为被控设备接受同账号 Wake-on-LAN 远程开机（默认 `false`）。
+    #[serde(default)]
+    pub allow_wol: bool,
+}
+
+fn default_upnp_enabled() -> bool {
+    true
+}
+
+fn default_still_refinement_enabled() -> bool {
+    true
+}
+
+fn default_allow_assist_file_transfer() -> bool {
+    true
+}
+
+pub(super) fn default_privacy_mode() -> String {
+    "off".to_string()
+}
+
+pub(super) fn default_privacy_preset() -> String {
+    "preset-1".to_string()
+}
+
+fn default_host_restore_audio_on_exit() -> bool {
+    true
+}
+
+fn default_send_system_shortcuts() -> bool {
+    true
+}
+
+pub(super) fn default_mouse_mode() -> String {
+    "smart".to_string()
+}
+
+pub(super) fn default_bitrate_preset() -> String {
+    DEFAULT_BITRATE_PRESET.to_string()
+}
+
+fn default_bitrate_bps() -> u32 {
+    DEFAULT_BITRATE_BPS
+}
+
+fn default_fps() -> u32 {
+    DEFAULT_FPS
+}
+
+fn default_show_hud() -> bool {
+    true
+}
+
+fn default_encrypt_connection() -> bool {
+    DEFAULT_ENCRYPT_CONNECTION
+}
+
+fn default_close_to_tray() -> bool {
+    true
+}
+
+pub(super) fn default_terminal_font_source() -> String {
+    "default".to_string()
+}
+
+fn default_terminal_font_size() -> u16 {
+    DEFAULT_TERMINAL_FONT_SIZE
+}
+
+impl Default for AppPrefs {
+    fn default() -> Self {
+        Self {
+            allow_remote_assist: false,
+            allow_assist_file_transfer: default_allow_assist_file_transfer(),
+            custom_host_password: None,
+            bitrate_preset: default_bitrate_preset(),
+            bitrate_bps: DEFAULT_BITRATE_BPS,
+            fps: DEFAULT_FPS,
+            resolution_width: None,
+            resolution_height: None,
+            show_hud: true,
+            lock_on_exit: false,
+            default_encrypt_connection: DEFAULT_ENCRYPT_CONNECTION,
+            show_lan_devices: false,
+            close_to_tray: true,
+            terminal_font_source: default_terminal_font_source(),
+            terminal_font_family: None,
+            terminal_font_id: None,
+            terminal_font_size: DEFAULT_TERMINAL_FONT_SIZE,
+            device_snapshots: BTreeMap::new(),
+            saved_portmaps: BTreeMap::new(),
+            client_lock_enabled: false,
+            client_lock_salt_hex: None,
+            client_lock_hash_hex: None,
+            privacy_mode: default_privacy_mode(),
+            privacy_preset: default_privacy_preset(),
+            privacy_custom_image: None,
+            host_mute_on_connect: false,
+            host_restore_audio_on_exit: default_host_restore_audio_on_exit(),
+            send_system_shortcuts: default_send_system_shortcuts(),
+            shortcut_exceptions: Vec::new(),
+            mouse_mode: default_mouse_mode(),
+            update_mirror_url: String::new(),
+            file_transfer_dir: None,
+            connection_mode: ConnectionMode::Auto,
+            upnp_enabled: default_upnp_enabled(),
+            still_refinement_enabled: default_still_refinement_enabled(),
+            proxy: crate::proxy::ProxyConfig::default(),
+            allow_wol: false,
+        }
+    }
+}
+
+/// 按目标分辨率与帧率计算 `"auto"` 档位的推荐目标码率（bps），对齐桌面 HEVC 低带宽高清晰度档位。
+pub fn recommended_auto_bitrate_bps(width: u32, height: u32, fps: u32) -> u32 {
+    let pixel_rate =
+        u64::from(width.max(640)) * u64::from(height.max(360)) * u64::from(fps.max(15));
+    let bps = if pixel_rate >= 700_000_000 {
+        36_000_000
+    } else if pixel_rate >= 450_000_000 {
+        24_000_000
+    } else if pixel_rate >= 300_000_000 {
+        16_000_000
+    } else if pixel_rate >= 150_000_000 {
+        14_000_000
+    } else {
+        10_000_000
+    };
+    bps.clamp(MIN_BITRATE_BPS, MAX_BITRATE_BPS)
+}

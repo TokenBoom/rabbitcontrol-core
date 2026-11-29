@@ -1,0 +1,186 @@
+use super::async_worker::{
+    drain_pipelined_in_flight, AsyncSharedState, InFlightDecodeMeta, PIPELINED_DRAIN_TIMEOUT,
+};
+use super::{ClockSlot, CodecDecodeFailure, DecoderSwapSlot};
+use crate::PipelineConfig;
+use rc_decode::Decoder;
+use rc_render::Renderer;
+use rc_types::{FrameKind, Timestamp};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+/// 常规单帧解码 deadline 余量（微秒；6ms 兼顾 Retina/1080p 硬解瞬态波动与 120fps 节拍）。
+const DECODE_BUDGET_US: u32 = 6_000;
+/// 高分屏（>2.6M 像素）或 IDR 帧解码 deadline 余量（微秒）。
+const HIGH_RES_DECODE_BUDGET_US: u32 = 10_000;
+
+pub(super) const fn encode_failed_codec_u8(codec: Option<rc_encode::Codec>) -> u8 {
+    match codec {
+        None => 0,
+        Some(rc_encode::Codec::H264) => 1,
+        Some(rc_encode::Codec::Hevc) => 2,
+        Some(rc_encode::Codec::Av1) => 3,
+    }
+}
+
+pub(super) const fn decode_failed_codec_u8(code: u8) -> Option<rc_encode::Codec> {
+    match code {
+        1 => Some(rc_encode::Codec::H264),
+        2 => Some(rc_encode::Codec::Hevc),
+        3 => Some(rc_encode::Codec::Av1),
+        _ => None,
+    }
+}
+
+pub(super) fn frame_decode_budget_us(cfg: &PipelineConfig, kind: FrameKind) -> u32 {
+    let pixels = u64::from(cfg.resolution.width) * u64::from(cfg.resolution.height);
+    if pixels > 2_600_000 || kind == FrameKind::Idr {
+        HIGH_RES_DECODE_BUDGET_US
+    } else {
+        DECODE_BUDGET_US
+    }
+}
+
+pub(super) fn read_clock(clock: &ClockSlot, fallback_us: u32) -> Timestamp {
+    let guard = clock.lock().unwrap_or_else(|e| e.into_inner());
+    Timestamp(guard.as_ref().map_or(fallback_us, |c| c()))
+}
+
+pub(super) enum SwapStatus {
+    /// 目标编解码器与当前解码器一致或已完成热切，可安全送入本帧。
+    Ready,
+    /// 首次热切至目标编解码器失败：必须拒喂旧解码器并立即向上层上报失败事件。
+    FailedNow(CodecDecodeFailure),
+    /// 目标编解码器已处于失败熔断等待态：继续拒喂旧解码器（防止 `NeedKeyframe` 风暴）。
+    Blocked,
+    /// 异步排空旧解码器在途帧期间遇到致命错误（仅异步路径返回）。
+    Fatal,
+}
+
+pub(super) fn create_swap_decoder(
+    cfg: &PipelineConfig,
+    target: rc_encode::Codec,
+    swap_factory: &DecoderSwapSlot,
+) -> Option<rc_types::Result<Box<dyn Decoder>>> {
+    let mut next_cfg = cfg.clone();
+    next_cfg.codec = target;
+    let custom = swap_factory
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(factory) = custom {
+        return Some(factory(&next_cfg));
+    }
+    if cfg.prefer_hardware {
+        return Some(crate::select_hardware_decoder_labeled(&next_cfg).map(|(d, _)| d));
+    }
+    None
+}
+
+pub(super) fn maybe_swap_decoder_for_codec(
+    cfg: &PipelineConfig,
+    active_codec: &mut rc_encode::Codec,
+    failed_codec: &mut Option<rc_encode::Codec>,
+    decoder: &mut Box<dyn Decoder>,
+    swap_factory: &DecoderSwapSlot,
+    target: rc_encode::Codec,
+) -> SwapStatus {
+    if target == *active_codec {
+        *failed_codec = None;
+        return SwapStatus::Ready;
+    }
+    if *failed_codec == Some(target) {
+        return SwapStatus::Blocked;
+    }
+    match create_swap_decoder(cfg, target, swap_factory) {
+        None => {
+            *active_codec = target;
+            *failed_codec = None;
+            SwapStatus::Ready
+        }
+        Some(Ok(new_dec)) => {
+            let _ = decoder.flush();
+            *decoder = new_dec;
+            *active_codec = target;
+            *failed_codec = None;
+            SwapStatus::Ready
+        }
+        Some(Err(err)) => {
+            *failed_codec = Some(target);
+            SwapStatus::FailedNow(CodecDecodeFailure {
+                codec: target,
+                reason: err.to_string(),
+            })
+        }
+    }
+}
+
+/// 异步模式编解码切换：仅当确实需要切换且新解码器成功创建时才排空旧解码器在途帧；
+/// 创建失败时严禁把新码流喂给旧解码器，而是标记 `failed_codec` 并立即产出 [`CodecDecodeFailure`]。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn maybe_swap_async_decoder_for_codec(
+    cfg: &PipelineConfig,
+    active_codec: &mut rc_encode::Codec,
+    failed_codec: &mut Option<rc_encode::Codec>,
+    failed_codec_code_w: &AtomicU8,
+    decoder: &mut Box<dyn Decoder>,
+    renderer: &mut dyn Renderer,
+    swap_factory: &DecoderSwapSlot,
+    in_flight: &mut VecDeque<InFlightDecodeMeta>,
+    in_flight_len_w: &AtomicUsize,
+    clock_w: &ClockSlot,
+    shared_w: &Mutex<AsyncSharedState>,
+    need_kf_w: &AtomicBool,
+    disp_w: &AtomicU64,
+    target: rc_encode::Codec,
+) -> SwapStatus {
+    if target == *active_codec {
+        *failed_codec = None;
+        failed_codec_code_w.store(0, Ordering::Release);
+        return SwapStatus::Ready;
+    }
+    if *failed_codec == Some(target) {
+        return SwapStatus::Blocked;
+    }
+    let new_dec = match create_swap_decoder(cfg, target, swap_factory) {
+        None => {
+            *active_codec = target;
+            *failed_codec = None;
+            failed_codec_code_w.store(0, Ordering::Release);
+            return SwapStatus::Ready;
+        }
+        Some(Ok(d)) => d,
+        Some(Err(err)) => {
+            *failed_codec = Some(target);
+            failed_codec_code_w.store(encode_failed_codec_u8(Some(target)), Ordering::Release);
+            need_kf_w.store(false, Ordering::Release);
+            return SwapStatus::FailedNow(CodecDecodeFailure {
+                codec: target,
+                reason: err.to_string(),
+            });
+        }
+    };
+    if !in_flight.is_empty()
+        && drain_pipelined_in_flight(
+            PIPELINED_DRAIN_TIMEOUT,
+            decoder.as_mut(),
+            renderer,
+            in_flight,
+            in_flight_len_w,
+            1,
+            clock_w,
+            shared_w,
+            need_kf_w,
+            disp_w,
+        )
+    {
+        return SwapStatus::Fatal;
+    }
+    let _ = decoder.flush();
+    *decoder = new_dec;
+    *active_codec = target;
+    *failed_codec = None;
+    failed_codec_code_w.store(0, Ordering::Release);
+    SwapStatus::Ready
+}

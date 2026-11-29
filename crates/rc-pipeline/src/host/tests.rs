@@ -1,0 +1,1231 @@
+use super::*;
+use rc_capture::{FakeBackend, FakeBackendConfig, FakeContent};
+use rc_encode::{BitstreamFormat, EncodedFrame, Encoder, EncoderCaps, EncoderConfig};
+use rc_types::{Resolution, Timestamp};
+use std::collections::VecDeque;
+use std::sync::atomic::AtomicUsize;
+
+/// 支持 2-deep 流水线编码的可编程假编码器：记录最大在途深度，支持按 token 触发过载丢帧。
+struct MockPipelinedEncoder {
+    cfg: EncoderConfig,
+    queue: VecDeque<(u64, Timestamp, bool)>,
+    max_in_flight: Arc<AtomicUsize>,
+    drop_token: Option<u64>,
+    submitted_count: Arc<AtomicUsize>,
+}
+
+impl Encoder for MockPipelinedEncoder {
+    fn encode(
+        &mut self,
+        _frame: &CapturedFrame,
+        _force_idr: bool,
+        _deadline_ts: Timestamp,
+    ) -> Result<EncodedFrame> {
+        unreachable!("pipelined encoder path should call submit_encode/recv_encoded")
+    }
+
+    fn capabilities(&self) -> EncoderCaps {
+        EncoderCaps {
+            codec: self.cfg.codec,
+            hardware: true,
+            max_resolution: Resolution::new(4096, 4096),
+            bitstream_format: BitstreamFormat::AnnexB,
+            profiles: &[66],
+        }
+    }
+
+    fn set_bitrate(&mut self, _bps: u32) -> Result<()> {
+        Ok(())
+    }
+
+    fn request_idr(&mut self) {}
+
+    fn flush(&mut self) -> Result<Vec<EncodedFrame>> {
+        Ok(Vec::new())
+    }
+
+    fn supports_pipelined_encode(&self) -> bool {
+        true
+    }
+
+    fn submit_encode(
+        &mut self,
+        token: u64,
+        frame: &CapturedFrame,
+        force_idr: bool,
+        _deadline_ts: Timestamp,
+    ) -> Result<()> {
+        assert!(
+            self.queue.len() < 2,
+            "HostPipeline 必须严格遵守 in_vt <= 2（当前 {}）",
+            self.queue.len()
+        );
+        self.queue.push_back((token, frame.timestamp, force_idr));
+        self.submitted_count.fetch_add(1, Ordering::SeqCst);
+        let len = self.queue.len();
+        self.max_in_flight.fetch_max(len, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn recv_encoded(&mut self, timeout: Duration) -> Result<Option<(u64, EncodedFrame)>> {
+        let Some((token, ts, is_keyframe)) = self.queue.pop_front() else {
+            if !timeout.is_zero() {
+                std::thread::sleep(timeout.min(Duration::from_millis(1)));
+            }
+            return Ok(None);
+        };
+        if self.drop_token == Some(token) {
+            return Err(Error::EncoderDroppedFrame {
+                msg: "simulated overload drop".into(),
+            });
+        }
+        let nal = if is_keyframe { 0x65 } else { 0x41 };
+        Ok(Some((
+            token,
+            EncodedFrame {
+                data: vec![0, 0, 0, 1, nal, 0xaa],
+                kind: if is_keyframe {
+                    FrameKind::Idr
+                } else {
+                    FrameKind::P
+                },
+                is_keyframe,
+                encode_done_ts: Timestamp(ts.0.saturating_add(1_000)),
+            },
+        )))
+    }
+
+    fn in_flight_count(&self) -> usize {
+        self.queue.len()
+    }
+}
+
+#[test]
+fn has_pending_work_reflects_wake_generation_changes() {
+    let cap = FakeBackend::new(FakeBackendConfig {
+        fps: 60,
+        content: FakeContent::Static,
+        ..FakeBackendConfig::default()
+    })
+    .expect("fake capture");
+    let enc = rc_encode::FakeEncoder::new(EncoderConfig {
+        resolution: Resolution::new(1920, 1080),
+        fps: 60,
+        ..EncoderConfig::default()
+    })
+    .expect("fake encoder");
+    let mut pipe = HostPipeline::with_backends_paced(
+        PipelineConfig {
+            resolution: Resolution::new(1920, 1080),
+            fps: 60,
+            ..PipelineConfig::default()
+        },
+        Box::new(cap),
+        Box::new(enc),
+        true,
+    )
+    .expect("pipeline");
+
+    assert!(!pipe.has_pending_work());
+    signal_wake(&pipe.wake);
+    assert!(pipe.has_pending_work());
+    let _ = pipe.tick(1_000).expect("tick");
+    assert!(!pipe.has_pending_work());
+    pipe.shutdown();
+}
+
+#[test]
+fn pipelined_encoder_runs_2deep_handles_drops_and_drains_on_shutdown() {
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let submitted_count = Arc::new(AtomicUsize::new(0));
+    let cap = FakeBackend::new(FakeBackendConfig {
+        fps: 60,
+        content: FakeContent::Dynamic,
+        ..FakeBackendConfig::default()
+    })
+    .expect("fake capture");
+    let enc = MockPipelinedEncoder {
+        cfg: EncoderConfig {
+            resolution: Resolution::new(1920, 1080),
+            fps: 60,
+            ..EncoderConfig::default()
+        },
+        queue: VecDeque::new(),
+        max_in_flight: Arc::clone(&max_in_flight),
+        drop_token: Some(2),
+        submitted_count: Arc::clone(&submitted_count),
+    };
+    let mut pipe = HostPipeline::with_backends_paced(
+        PipelineConfig {
+            resolution: Resolution::new(1920, 1080),
+            fps: 60,
+            ..PipelineConfig::default()
+        },
+        Box::new(cap),
+        Box::new(enc),
+        true,
+    )
+    .expect("pipeline");
+
+    let mut produced_datagrams = 0usize;
+    let mut now_us = 0u32;
+    for _ in 0..80 {
+        if let Some(dgs) = pipe.tick(now_us).expect("tick") {
+            produced_datagrams += dgs.len();
+        }
+        if submitted_count.load(Ordering::SeqCst) >= 5 && produced_datagrams >= 3 {
+            break;
+        }
+        pipe.wait_event(Duration::from_millis(5));
+        now_us = now_us.saturating_add(16_667);
+    }
+    assert!(
+        produced_datagrams > 0,
+        "流水线编码路径必须成功产出媒体数据报"
+    );
+
+    // 严格 S6 停机：先 stop_capture，再排空到静默，再 shutdown + 末轮收尾。
+    pipe.stop_capture();
+    for _ in 0..50 {
+        let _ = pipe.tick(now_us).expect("drain tick");
+        if !pipe.has_pending_encodes() && !pipe.has_pending_work() {
+            break;
+        }
+        pipe.wait_event(Duration::from_millis(5));
+        now_us = now_us.saturating_add(16_667);
+    }
+    pipe.shutdown();
+    let _ = pipe.tick(now_us).expect("final drain tick");
+
+    let frames = pipe.trace().frames();
+    let finished_or_sent = frames
+        .iter()
+        .filter(|f| f.outcome().is_some() || f.at(Mark::Sent).is_some())
+        .count();
+    assert_eq!(
+        finished_or_sent,
+        frames.len(),
+        "停机排空后所有已提交帧必须有结局或 Sent 打点"
+    );
+    assert!(
+        max_in_flight.load(Ordering::SeqCst) <= 2,
+        "VT 在途数不得超过 2"
+    );
+}
+
+#[derive(Clone, Copy)]
+enum MockCapMode {
+    Healthy,
+    NoneInvalidated(rc_capture::InvalidationReason),
+    ErrInvalidated(rc_capture::InvalidationReason),
+}
+
+struct MockCapState {
+    mode: MockCapMode,
+    polled_reason: Option<rc_capture::InvalidationReason>,
+    rebuild_recoverable_failures: usize,
+    rebuild_fatal: bool,
+    rebuild_calls: usize,
+    next_frame_calls: usize,
+    frame_seq: u64,
+    clock_start: Instant,
+}
+
+struct MockInvalidatingCapture {
+    state: Arc<Mutex<MockCapState>>,
+}
+
+impl CaptureBackend for MockInvalidatingCapture {
+    fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>> {
+        let mut st = self.state.lock().unwrap();
+        st.next_frame_calls += 1;
+        match st.mode {
+            MockCapMode::NoneInvalidated(reason) => {
+                st.polled_reason = Some(reason);
+                drop(st);
+                std::thread::sleep(timeout.min(Duration::from_millis(2)));
+                Ok(None)
+            }
+            MockCapMode::ErrInvalidated(reason) => {
+                st.polled_reason = Some(reason);
+                Err(reason.to_capture_error("simulated capture err"))
+            }
+            MockCapMode::Healthy => {
+                st.frame_seq += 1;
+                let seq = st.frame_seq;
+                let clock_start = st.clock_start;
+                let mut pixels = vec![0u8; 64 * 64 * 4];
+                pixels[0] = (seq & 0xff) as u8;
+                pixels[1] = ((seq >> 8) & 0xff) as u8;
+                drop(st);
+                std::thread::sleep(Duration::from_millis(2));
+                let ts = u32::try_from(clock_start.elapsed().as_micros()).unwrap_or(u32::MAX);
+                Ok(Some(CapturedFrame {
+                    texture: FrameTexture::Cpu(rc_types::CpuFrame {
+                        width: 64,
+                        height: 64,
+                        stride: 64 * 4,
+                        format: rc_types::PixelFormat::Bgra8,
+                        data: pixels,
+                    }),
+                    timestamp: Timestamp(ts),
+                    dirty: None,
+                    seq: rc_types::CaptureSeq(seq),
+                    is_repeat: false,
+                    resource_guard: None,
+                }))
+            }
+        }
+    }
+
+    fn poll_invalidation(&mut self) -> Option<rc_capture::InvalidationReason> {
+        self.state.lock().unwrap().polled_reason
+    }
+
+    fn rebuild(&mut self) -> Result<()> {
+        let mut st = self.state.lock().unwrap();
+        st.rebuild_calls += 1;
+        if st.rebuild_fatal {
+            return Err(Error::Capture {
+                recoverable: false,
+                msg: "fatal mock rebuild".into(),
+            });
+        }
+        if st.rebuild_recoverable_failures > 0 {
+            st.rebuild_recoverable_failures -= 1;
+            let reason = st
+                .polled_reason
+                .unwrap_or(rc_capture::InvalidationReason::SessionLocked);
+            return Err(reason.to_capture_error("still suspended"));
+        }
+        st.polled_reason = None;
+        st.mode = MockCapMode::Healthy;
+        Ok(())
+    }
+
+    fn display_info(&self) -> rc_capture::DisplayInfo {
+        rc_capture::DisplayInfo {
+            id: rc_types::DisplayId(0),
+            resolution: Resolution::new(64, 64),
+            scale: 1.0,
+            hdr: false,
+        }
+    }
+}
+
+#[test]
+fn ok_none_invalidation_retries_rebuild_with_backoff_and_recovers_with_idr() {
+    let clock_start = Instant::now();
+    let now_us = || u32::try_from(clock_start.elapsed().as_micros()).unwrap_or(u32::MAX);
+    let state = Arc::new(Mutex::new(MockCapState {
+        mode: MockCapMode::NoneInvalidated(rc_capture::InvalidationReason::SessionLocked),
+        polled_reason: Some(rc_capture::InvalidationReason::SessionLocked),
+        rebuild_recoverable_failures: 1,
+        rebuild_fatal: false,
+        rebuild_calls: 0,
+        next_frame_calls: 0,
+        frame_seq: 0,
+        clock_start,
+    }));
+    let cap = MockInvalidatingCapture {
+        state: Arc::clone(&state),
+    };
+    let enc = rc_encode::FakeEncoder::new(EncoderConfig {
+        resolution: Resolution::new(64, 64),
+        fps: 60,
+        ..EncoderConfig::default()
+    })
+    .expect("fake encoder");
+    let mut pipe = HostPipeline::with_backends(
+        PipelineConfig {
+            resolution: Resolution::new(64, 64),
+            fps: 60,
+            target_latency_us: 2_000_000,
+            ..PipelineConfig::default()
+        },
+        Box::new(cap),
+        Box::new(enc),
+    )
+    .expect("pipeline");
+
+    // 1) Observe initial invalidation + first recoverable rebuild failure (must NOT kill pipeline)
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let _ = pipe
+            .tick(now_us())
+            .expect("recoverable invalidation/rebuild failure must not kill pipeline");
+        if pipe.capture_invalidation() == Some(rc_capture::InvalidationReason::SessionLocked)
+            && state.lock().unwrap().rebuild_calls >= 1
+            && pipe.rebuild_retry_at.is_some()
+        {
+            break;
+        }
+        pipe.wait_event(Duration::from_millis(5));
+    }
+    assert_eq!(
+        pipe.capture_invalidation(),
+        Some(rc_capture::InvalidationReason::SessionLocked)
+    );
+    assert!(pipe.is_capture_suspended());
+    let calls_after_first_fail = state.lock().unwrap().rebuild_calls;
+    assert_eq!(
+        calls_after_first_fail, 1,
+        "first rebuild should have run once and entered backoff"
+    );
+    let next_calls_before_wait = state.lock().unwrap().next_frame_calls;
+    // Brief window within 500ms backoff: capture thread must stay parked (no next_frame spin, no immediate retry)
+    std::thread::sleep(Duration::from_millis(60));
+    let _ = pipe.tick(now_us()).expect("tick during backoff");
+    assert_eq!(
+        state.lock().unwrap().rebuild_calls,
+        1,
+        "rebuild must not fire before 500ms backoff elapses"
+    );
+    assert_eq!(
+        state.lock().unwrap().next_frame_calls,
+        next_calls_before_wait,
+        "capture thread must wait for CapCmd::Rebuild instead of spinning next_frame"
+    );
+
+    // 2) After 500ms backoff elapses, second rebuild succeeds -> clears invalidation and emits IDR frame
+    let recover_deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_idr_after_recovery = false;
+    while Instant::now() < recover_deadline {
+        if let Some(dgs) = pipe.tick(now_us()).expect("tick during recovery") {
+            if !pipe.is_capture_suspended() {
+                for dg in dgs {
+                    let hdr = datagram_header(&dg).expect("parse header");
+                    if hdr.flags.is_idr() {
+                        saw_idr_after_recovery = true;
+                    }
+                }
+            }
+        }
+        if !pipe.is_capture_suspended() && saw_idr_after_recovery {
+            break;
+        }
+        pipe.wait_event(Duration::from_millis(10));
+    }
+
+    assert_eq!(pipe.capture_invalidation(), None);
+    assert!(!pipe.is_capture_suspended());
+    assert_eq!(state.lock().unwrap().rebuild_calls, 2);
+    assert!(
+        saw_idr_after_recovery,
+        "recovery must force an IDR frame for the controller"
+    );
+    pipe.shutdown();
+}
+
+#[test]
+fn err_invalidation_preserves_polled_reason_and_fatal_rebuild_fails_pipeline() {
+    // Part 1: Err(recoverable) preserves poll_invalidation() reason (DisplayChanged) and recovers with IDR
+    let clock_start = Instant::now();
+    let now_us = || u32::try_from(clock_start.elapsed().as_micros()).unwrap_or(u32::MAX);
+    let state = Arc::new(Mutex::new(MockCapState {
+        mode: MockCapMode::Healthy,
+        polled_reason: None,
+        rebuild_recoverable_failures: 0,
+        rebuild_fatal: false,
+        rebuild_calls: 0,
+        next_frame_calls: 0,
+        frame_seq: 0,
+        clock_start,
+    }));
+    let cap = MockInvalidatingCapture {
+        state: Arc::clone(&state),
+    };
+    let enc = rc_encode::FakeEncoder::new(EncoderConfig {
+        resolution: Resolution::new(64, 64),
+        fps: 60,
+        ..EncoderConfig::default()
+    })
+    .expect("fake encoder");
+    let mut pipe = HostPipeline::with_backends(
+        PipelineConfig {
+            resolution: Resolution::new(64, 64),
+            fps: 60,
+            target_latency_us: 2_000_000,
+            ..PipelineConfig::default()
+        },
+        Box::new(cap),
+        Box::new(enc),
+    )
+    .expect("pipeline");
+
+    // Produce initial IDR so no_idr_yet becomes false
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && pipe.no_idr_yet {
+        let _ = pipe.tick(now_us()).expect("initial tick");
+        pipe.wait_event(Duration::from_millis(5));
+    }
+    assert!(!pipe.no_idr_yet, "initial IDR should have been produced");
+
+    // Inject DisplayChanged error + 1 recoverable rebuild failure so we can observe the exact reason
+    {
+        let mut st = state.lock().unwrap();
+        st.rebuild_recoverable_failures = 1;
+        st.mode = MockCapMode::ErrInvalidated(rc_capture::InvalidationReason::DisplayChanged);
+    }
+    let obs_deadline = Instant::now() + Duration::from_secs(5);
+    let mut observed_display_changed = false;
+    while Instant::now() < obs_deadline {
+        let _ = pipe.tick(now_us()).expect("recoverable tick");
+        if pipe.capture_invalidation() == Some(rc_capture::InvalidationReason::DisplayChanged) {
+            observed_display_changed = true;
+            break;
+        }
+        pipe.wait_event(Duration::from_millis(5));
+    }
+    assert!(
+        observed_display_changed,
+        "Err(recoverable) must preserve poll_invalidation() DisplayChanged reason"
+    );
+
+    // Wait for recovery after backoff and verify an IDR frame is emitted even though no_idr_yet is false
+    let rec_deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_idr_after_err_recovery = false;
+    while Instant::now() < rec_deadline {
+        if let Some(dgs) = pipe.tick(now_us()).expect("recovery tick") {
+            if !pipe.is_capture_suspended() {
+                for dg in dgs {
+                    let hdr = datagram_header(&dg).expect("parse header");
+                    if hdr.flags.is_idr() {
+                        saw_idr_after_err_recovery = true;
+                    }
+                }
+            }
+        }
+        if !pipe.is_capture_suspended() && saw_idr_after_err_recovery {
+            break;
+        }
+        pipe.wait_event(Duration::from_millis(10));
+    }
+    assert_eq!(pipe.capture_invalidation(), None);
+    assert!(
+        saw_idr_after_err_recovery,
+        "Rebuilt must set pending_idr=true and emit an IDR frame even after initial IDR"
+    );
+    pipe.shutdown();
+
+    // Part 2: Fatal rebuild error fails HostPipeline::tick
+    let fatal_state = Arc::new(Mutex::new(MockCapState {
+        mode: MockCapMode::NoneInvalidated(rc_capture::InvalidationReason::SessionLocked),
+        polled_reason: Some(rc_capture::InvalidationReason::SessionLocked),
+        rebuild_recoverable_failures: 0,
+        rebuild_fatal: true,
+        rebuild_calls: 0,
+        next_frame_calls: 0,
+        frame_seq: 0,
+        clock_start,
+    }));
+    let fatal_cap = MockInvalidatingCapture {
+        state: Arc::clone(&fatal_state),
+    };
+    let fatal_enc = rc_encode::FakeEncoder::new(EncoderConfig {
+        resolution: Resolution::new(64, 64),
+        fps: 60,
+        ..EncoderConfig::default()
+    })
+    .expect("fake encoder");
+    let mut fatal_pipe = HostPipeline::with_backends(
+        PipelineConfig {
+            resolution: Resolution::new(64, 64),
+            fps: 60,
+            ..PipelineConfig::default()
+        },
+        Box::new(fatal_cap),
+        Box::new(fatal_enc),
+    )
+    .expect("pipeline");
+
+    let fatal_deadline = Instant::now() + Duration::from_secs(2);
+    let mut got_fatal_err = false;
+    while Instant::now() < fatal_deadline {
+        match fatal_pipe.tick(now_us()) {
+            Ok(_) => {
+                fatal_pipe.wait_event(Duration::from_millis(5));
+            }
+            Err(err) => {
+                assert!(err.is_fatal(), "expected fatal error, got {err:?}");
+                got_fatal_err = true;
+                break;
+            }
+        }
+    }
+    assert!(got_fatal_err, "fatal rebuild failure must fail pipeline");
+    fatal_pipe.shutdown();
+}
+
+#[test]
+fn rebuilt_resets_tile_diff_so_identical_recovery_frame_emits_idr() {
+    struct StaticIdenticalRecoveryCapture {
+        state: Arc<Mutex<MockCapState>>,
+    }
+    impl CaptureBackend for StaticIdenticalRecoveryCapture {
+        fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>> {
+            let mut st = self.state.lock().unwrap();
+            st.next_frame_calls += 1;
+            match st.mode {
+                MockCapMode::NoneInvalidated(reason) => {
+                    st.polled_reason = Some(reason);
+                    drop(st);
+                    std::thread::sleep(timeout.min(Duration::from_millis(2)));
+                    Ok(None)
+                }
+                MockCapMode::ErrInvalidated(reason) => {
+                    st.polled_reason = Some(reason);
+                    Err(reason.to_capture_error("simulated err"))
+                }
+                MockCapMode::Healthy => {
+                    st.frame_seq += 1;
+                    let seq = st.frame_seq;
+                    let clock_start = st.clock_start;
+                    drop(st);
+                    std::thread::sleep(Duration::from_millis(2));
+                    let ts = u32::try_from(clock_start.elapsed().as_micros()).unwrap_or(u32::MAX);
+                    // Pixel-identical BGRA frame before and after rebuild!
+                    Ok(Some(CapturedFrame {
+                        texture: FrameTexture::Cpu(rc_types::CpuFrame {
+                            width: 64,
+                            height: 64,
+                            stride: 64 * 4,
+                            format: rc_types::PixelFormat::Bgra8,
+                            data: vec![0x42u8; 64 * 64 * 4],
+                        }),
+                        timestamp: Timestamp(ts),
+                        dirty: None,
+                        seq: rc_types::CaptureSeq(seq),
+                        is_repeat: false,
+                        resource_guard: None,
+                    }))
+                }
+            }
+        }
+        fn poll_invalidation(&mut self) -> Option<rc_capture::InvalidationReason> {
+            self.state.lock().unwrap().polled_reason
+        }
+        fn rebuild(&mut self) -> Result<()> {
+            let mut st = self.state.lock().unwrap();
+            st.rebuild_calls += 1;
+            st.polled_reason = None;
+            st.mode = MockCapMode::Healthy;
+            Ok(())
+        }
+        fn display_info(&self) -> rc_capture::DisplayInfo {
+            rc_capture::DisplayInfo {
+                id: rc_types::DisplayId(0),
+                resolution: Resolution::new(64, 64),
+                scale: 1.0,
+                hdr: false,
+            }
+        }
+    }
+
+    let clock_start = Instant::now();
+    let now_us = || u32::try_from(clock_start.elapsed().as_micros()).unwrap_or(u32::MAX);
+    let state = Arc::new(Mutex::new(MockCapState {
+        mode: MockCapMode::Healthy,
+        polled_reason: None,
+        rebuild_recoverable_failures: 0,
+        rebuild_fatal: false,
+        rebuild_calls: 0,
+        next_frame_calls: 0,
+        frame_seq: 0,
+        clock_start,
+    }));
+    let cap = StaticIdenticalRecoveryCapture {
+        state: Arc::clone(&state),
+    };
+    let enc = rc_encode::FakeEncoder::new(EncoderConfig {
+        resolution: Resolution::new(64, 64),
+        fps: 60,
+        ..EncoderConfig::default()
+    })
+    .expect("fake encoder");
+    let mut pipe = HostPipeline::with_backends(
+        PipelineConfig {
+            resolution: Resolution::new(64, 64),
+            fps: 60,
+            diff: DiffMode::TileDiff,
+            // 防止共享 CI runner CPU 抢占 >22ms 导致恢复首帧写入 TileDiff 缓存后被判 Stale 丢弃。
+            target_latency_us: 2_000_000,
+            ..PipelineConfig::default()
+        },
+        Box::new(cap),
+        Box::new(enc),
+    )
+    .expect("pipeline");
+
+    // Emit first IDR so TileDiff caches the 0x42 frame hash and no_idr_yet becomes false.
+    let init_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < init_deadline && pipe.no_idr_yet {
+        let _ = pipe.tick(now_us()).expect("initial tick");
+        pipe.wait_event(Duration::from_millis(5));
+    }
+    assert!(!pipe.no_idr_yet);
+
+    // Trigger SessionLocked -> rebuild -> pixel-identical 0x42 frame must still emit IDR!
+    {
+        let mut st = state.lock().unwrap();
+        st.mode = MockCapMode::NoneInvalidated(rc_capture::InvalidationReason::SessionLocked);
+    }
+    let rec_deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_idr_after_rebuild = false;
+    while Instant::now() < rec_deadline {
+        if let Some(dgs) = pipe.tick(now_us()).expect("tick") {
+            if state.lock().unwrap().rebuild_calls >= 1 {
+                for dg in dgs {
+                    if datagram_header(&dg).expect("hdr").flags.is_idr() {
+                        saw_idr_after_rebuild = true;
+                    }
+                }
+            }
+        }
+        if saw_idr_after_rebuild {
+            break;
+        }
+        pipe.wait_event(Duration::from_millis(5));
+    }
+    assert!(
+        saw_idr_after_rebuild,
+        "TileDiff reset on Rebuilt must allow identical post-recovery frame to emit IDR"
+    );
+    pipe.shutdown();
+}
+
+#[test]
+fn pipelined_idr_request_emits_single_idr_not_burst_and_retries_on_failure() {
+    use std::sync::mpsc::{self, Receiver};
+
+    struct GatedPipelinedEncoder {
+        cfg: EncoderConfig,
+        queue: VecDeque<(u64, Timestamp, bool)>,
+        submitted_flags: Arc<Mutex<Vec<(u64, bool)>>>,
+        release_rx: Receiver<(u64, bool)>, // (seq, succeed)
+        passthru: Arc<AtomicBool>,
+    }
+
+    impl Encoder for GatedPipelinedEncoder {
+        fn encode(
+            &mut self,
+            _frame: &CapturedFrame,
+            _force_idr: bool,
+            _deadline_ts: Timestamp,
+        ) -> Result<EncodedFrame> {
+            unreachable!("pipelined encoder path should call submit_encode/recv_encoded")
+        }
+
+        fn capabilities(&self) -> EncoderCaps {
+            EncoderCaps {
+                codec: self.cfg.codec,
+                hardware: true,
+                max_resolution: Resolution::new(4096, 4096),
+                bitstream_format: BitstreamFormat::AnnexB,
+                profiles: &[66],
+            }
+        }
+
+        fn set_bitrate(&mut self, _bps: u32) -> Result<()> {
+            Ok(())
+        }
+
+        fn request_idr(&mut self) {}
+
+        fn flush(&mut self) -> Result<Vec<EncodedFrame>> {
+            Ok(Vec::new())
+        }
+
+        fn supports_pipelined_encode(&self) -> bool {
+            true
+        }
+
+        fn submit_encode(
+            &mut self,
+            token: u64,
+            frame: &CapturedFrame,
+            force_idr: bool,
+            _deadline_ts: Timestamp,
+        ) -> Result<()> {
+            self.submitted_flags
+                .lock()
+                .unwrap()
+                .push((token, force_idr));
+            self.queue.push_back((token, frame.timestamp, force_idr));
+            Ok(())
+        }
+
+        fn recv_encoded(&mut self, timeout: Duration) -> Result<Option<(u64, EncodedFrame)>> {
+            if self.queue.is_empty() {
+                if !timeout.is_zero() {
+                    std::thread::sleep(timeout.min(Duration::from_millis(1)));
+                }
+                return Ok(None);
+            }
+            if self.passthru.load(Ordering::Acquire) {
+                let (token, ts, is_keyframe) = self.queue.pop_front().expect("non-empty queue");
+                let nal = if is_keyframe { 0x65 } else { 0x41 };
+                return Ok(Some((
+                    token,
+                    EncodedFrame {
+                        data: vec![0, 0, 0, 1, nal, 0xaa],
+                        kind: if is_keyframe {
+                            FrameKind::Idr
+                        } else {
+                            FrameKind::P
+                        },
+                        is_keyframe,
+                        encode_done_ts: Timestamp(ts.0.saturating_add(1_000)),
+                    },
+                )));
+            }
+            match self
+                .release_rx
+                .recv_timeout(timeout.min(Duration::from_millis(1)))
+            {
+                Ok((expect_seq, succeed)) => {
+                    let (token, ts, is_keyframe) = self.queue.pop_front().expect("non-empty queue");
+                    assert_eq!(token, expect_seq);
+                    if !succeed {
+                        return Err(Error::Timeout(Duration::from_millis(5)));
+                    }
+                    let nal = if is_keyframe { 0x65 } else { 0x41 };
+                    Ok(Some((
+                        token,
+                        EncodedFrame {
+                            data: vec![0, 0, 0, 1, nal, 0xaa],
+                            kind: if is_keyframe {
+                                FrameKind::Idr
+                            } else {
+                                FrameKind::P
+                            },
+                            is_keyframe,
+                            encode_done_ts: Timestamp(ts.0.saturating_add(1_000)),
+                        },
+                    )))
+                }
+                Err(_) => Ok(None),
+            }
+        }
+
+        fn in_flight_count(&self) -> usize {
+            self.queue.len()
+        }
+    }
+
+    let cap = FakeBackend::new(FakeBackendConfig {
+        fps: 120,
+        content: FakeContent::Dynamic,
+        ..FakeBackendConfig::default()
+    })
+    .expect("fake cap");
+    let submitted_flags = Arc::new(Mutex::new(Vec::<(u64, bool)>::new()));
+    let passthru = Arc::new(AtomicBool::new(false));
+    let (release_tx, release_rx) = mpsc::sync_channel::<(u64, bool)>(16);
+    let enc = GatedPipelinedEncoder {
+        cfg: EncoderConfig {
+            resolution: Resolution::new(64, 64),
+            fps: 120,
+            ..EncoderConfig::default()
+        },
+        queue: VecDeque::new(),
+        submitted_flags: Arc::clone(&submitted_flags),
+        release_rx,
+        passthru: Arc::clone(&passthru),
+    };
+    let mut pipe = HostPipeline::with_backends_paced(
+        PipelineConfig {
+            resolution: Resolution::new(64, 64),
+            fps: 120,
+            target_latency_us: 2_000_000,
+            ..PipelineConfig::default()
+        },
+        Box::new(cap),
+        Box::new(enc),
+        true,
+    )
+    .expect("pipeline");
+
+    // 1) 等待首两帧都提交到流水线编码器，此时 seq=1 为 IDR，seq=2 绝不能同时 force_idr！
+    let start = Instant::now();
+    let dl1 = start + Duration::from_secs(3);
+    while submitted_flags.lock().unwrap().len() < 2 && Instant::now() < dl1 {
+        let now_us = u32::try_from(start.elapsed().as_micros()).unwrap_or(u32::MAX);
+        let _ = pipe.tick(now_us).expect("tick");
+        pipe.wait_event(Duration::from_millis(2));
+    }
+    {
+        let flags = submitted_flags.lock().unwrap();
+        assert!(
+            flags.len() >= 2,
+            "expected 2 submitted frames, got {flags:?}"
+        );
+        assert_eq!(flags[0], (0, true), "first frame must force_idr=true");
+        assert_eq!(
+            flags[1],
+            (1, false),
+            "second pipelined frame while IDR is in flight must NOT burst force_idr=true"
+        );
+    }
+
+    // 2) 放行 seq=0（成功）与 seq=1（成功），确认产出恰好 1 张 IDR 和 1 张 P 帧。
+    release_tx.send((0, true)).unwrap();
+    release_tx.send((1, true)).unwrap();
+    let mut released_upto = 2u64;
+    let mut emitted = Vec::new();
+    let dl2 = Instant::now() + Duration::from_secs(3);
+    while emitted.len() < 2 && Instant::now() < dl2 {
+        let now_us = u32::try_from(start.elapsed().as_micros()).unwrap_or(u32::MAX);
+        if let Some(dgs) = pipe.tick(now_us).expect("tick") {
+            for dg in dgs {
+                let h = datagram_header(&dg).unwrap();
+                emitted.push((h.frame_seq.0, h.flags.is_idr()));
+            }
+        }
+        pipe.wait_event(Duration::from_millis(2));
+    }
+    assert!(emitted.contains(&(0, true)) && emitted.contains(&(1, false)));
+
+    // 3) 手动 request_idr()：模拟请求的 IDR 在途失败（Timeout），下一帧必须重新 force_idr=true 重试。
+    pipe.request_idr();
+    let dl3 = Instant::now() + Duration::from_secs(3);
+    let idr_idx = loop {
+        {
+            let flags = submitted_flags.lock().unwrap();
+            while (released_upto as usize) < flags.len() && !flags[released_upto as usize].1 {
+                release_tx
+                    .send((flags[released_upto as usize].0, true))
+                    .unwrap();
+                released_upto += 1;
+            }
+            if let Some(pos) = flags
+                .iter()
+                .enumerate()
+                .skip(released_upto as usize)
+                .find(|&(_, &(_, f))| f)
+                .map(|(i, _)| i)
+            {
+                if flags.len() > pos + 1 {
+                    break pos;
+                }
+            }
+        }
+        assert!(
+            Instant::now() < dl3,
+            "timed out waiting for requested IDR + next frame"
+        );
+        let now_us = u32::try_from(start.elapsed().as_micros()).unwrap_or(u32::MAX);
+        let _ = pipe.tick(now_us).expect("tick");
+        pipe.wait_event(Duration::from_millis(2));
+    };
+    let idr_seq = {
+        let flags = submitted_flags.lock().unwrap();
+        assert!(flags[idr_idx].1, "requested IDR must force_idr=true");
+        assert!(
+            !flags[idr_idx + 1].1,
+            "next pipelined frame after requested IDR must NOT burst force_idr=true"
+        );
+        flags[idr_idx].0
+    };
+    let prev_len = idr_idx;
+    // 让本次请求的 IDR 失败，且把排在后面的下一帧放行完成，腾出槽位；之后新提交的帧必须重试 force_idr=true！
+    release_tx.send((idr_seq, false)).unwrap();
+    release_tx.send((idr_seq + 1, true)).unwrap();
+    let dl4 = Instant::now() + Duration::from_secs(3);
+    while !pipe.pending_idr && Instant::now() < dl4 {
+        let now_us = u32::try_from(start.elapsed().as_micros()).unwrap_or(u32::MAX);
+        let _ = pipe.tick(now_us).expect("tick");
+        if submitted_flags.lock().unwrap()[prev_len + 2..]
+            .iter()
+            .any(|&(_, f)| f)
+        {
+            break;
+        }
+        pipe.wait_event(Duration::from_millis(2));
+    }
+    let dl5 = Instant::now() + Duration::from_secs(3);
+    while !submitted_flags.lock().unwrap()[prev_len + 2..]
+        .iter()
+        .any(|&(_, f)| f)
+        && Instant::now() < dl5
+    {
+        let now_us = u32::try_from(start.elapsed().as_micros()).unwrap_or(u32::MAX);
+        let _ = pipe.tick(now_us).expect("tick");
+        pipe.wait_event(Duration::from_millis(2));
+    }
+    assert!(
+        submitted_flags.lock().unwrap()[prev_len + 2..]
+            .iter()
+            .any(|&(_, f)| f),
+        "if in-flight IDR fails, pending_idr must be restored so the next frame retries force_idr=true"
+    );
+    // 开启直通放行后清理停机。
+    passthru.store(true, Ordering::Release);
+    pipe.shutdown();
+}
+
+#[test]
+fn rebuilt_pending_idr_survives_prior_in_flight_idr_completion() {
+    use std::sync::mpsc::{self, Receiver};
+
+    struct PhaseCapture {
+        submitted_init: Arc<AtomicBool>,
+        sent_err: Arc<AtomicBool>,
+        rebuilt: Arc<AtomicBool>,
+        allow_post_rebuild: Arc<AtomicBool>,
+        seq: u64,
+        clock_start: Instant,
+    }
+
+    impl CaptureBackend for PhaseCapture {
+        fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>> {
+            if self.submitted_init.load(Ordering::Acquire) && !self.sent_err.load(Ordering::Acquire)
+            {
+                self.sent_err.store(true, Ordering::Release);
+                return Err(
+                    rc_capture::InvalidationReason::DisplayChanged.to_capture_error("rebuild now")
+                );
+            }
+            if self.rebuilt.load(Ordering::Acquire)
+                && !self.allow_post_rebuild.load(Ordering::Acquire)
+            {
+                std::thread::sleep(timeout.min(Duration::from_millis(2)));
+                return Ok(None);
+            }
+            self.seq += 1;
+            let mut pixels = vec![0u8; 64 * 64 * 4];
+            pixels[0] = (self.seq & 0xff) as u8;
+            let ts = u32::try_from(self.clock_start.elapsed().as_micros()).unwrap_or(u32::MAX);
+            Ok(Some(CapturedFrame {
+                texture: FrameTexture::Cpu(rc_types::CpuFrame {
+                    width: 64,
+                    height: 64,
+                    stride: 64 * 4,
+                    format: rc_types::PixelFormat::Bgra8,
+                    data: pixels,
+                }),
+                timestamp: Timestamp(ts),
+                dirty: None,
+                seq: rc_types::CaptureSeq(self.seq),
+                is_repeat: false,
+                resource_guard: None,
+            }))
+        }
+
+        fn poll_invalidation(&mut self) -> Option<rc_capture::InvalidationReason> {
+            self.sent_err
+                .load(Ordering::Acquire)
+                .then_some(rc_capture::InvalidationReason::DisplayChanged)
+        }
+
+        fn rebuild(&mut self) -> Result<()> {
+            self.rebuilt.store(true, Ordering::Release);
+            Ok(())
+        }
+
+        fn display_info(&self) -> rc_capture::DisplayInfo {
+            rc_capture::DisplayInfo {
+                id: rc_types::DisplayId(0),
+                resolution: Resolution::new(64, 64),
+                scale: 1.0,
+                hdr: false,
+            }
+        }
+    }
+
+    struct HoldEncoder {
+        queue: VecDeque<(u64, Timestamp, bool)>,
+        submitted_flags: Arc<Mutex<Vec<(u64, bool)>>>,
+        release_rx: Receiver<(u64, bool)>,
+        passthru: Arc<AtomicBool>,
+    }
+
+    impl Encoder for HoldEncoder {
+        fn encode(
+            &mut self,
+            _frame: &CapturedFrame,
+            _force_idr: bool,
+            _deadline_ts: Timestamp,
+        ) -> Result<EncodedFrame> {
+            unreachable!("pipelined encoder path should call submit_encode/recv_encoded")
+        }
+
+        fn capabilities(&self) -> EncoderCaps {
+            EncoderCaps {
+                codec: rc_encode::Codec::H264,
+                hardware: true,
+                max_resolution: Resolution::new(4096, 4096),
+                bitstream_format: BitstreamFormat::AnnexB,
+                profiles: &[66],
+            }
+        }
+
+        fn set_bitrate(&mut self, _bps: u32) -> Result<()> {
+            Ok(())
+        }
+
+        fn request_idr(&mut self) {}
+
+        fn flush(&mut self) -> Result<Vec<EncodedFrame>> {
+            Ok(Vec::new())
+        }
+
+        fn supports_pipelined_encode(&self) -> bool {
+            true
+        }
+
+        fn submit_encode(
+            &mut self,
+            token: u64,
+            frame: &CapturedFrame,
+            force_idr: bool,
+            _deadline_ts: Timestamp,
+        ) -> Result<()> {
+            self.submitted_flags
+                .lock()
+                .unwrap()
+                .push((token, force_idr));
+            self.queue.push_back((token, frame.timestamp, force_idr));
+            Ok(())
+        }
+
+        fn recv_encoded(&mut self, timeout: Duration) -> Result<Option<(u64, EncodedFrame)>> {
+            if self.queue.is_empty() {
+                if !timeout.is_zero() {
+                    std::thread::sleep(timeout.min(Duration::from_millis(1)));
+                }
+                return Ok(None);
+            }
+            let (token, ts, is_keyframe) = if self.passthru.load(Ordering::Acquire) {
+                self.queue.pop_front().expect("non-empty queue")
+            } else {
+                match self
+                    .release_rx
+                    .recv_timeout(timeout.min(Duration::from_millis(1)))
+                {
+                    Ok((expect_seq, _)) => {
+                        let item = self.queue.pop_front().expect("non-empty queue");
+                        assert_eq!(item.0, expect_seq);
+                        item
+                    }
+                    Err(_) => return Ok(None),
+                }
+            };
+            let nal = if is_keyframe { 0x65 } else { 0x41 };
+            Ok(Some((
+                token,
+                EncodedFrame {
+                    data: vec![0, 0, 0, 1, nal, 0xaa],
+                    kind: if is_keyframe {
+                        FrameKind::Idr
+                    } else {
+                        FrameKind::P
+                    },
+                    is_keyframe,
+                    encode_done_ts: Timestamp(ts.0.saturating_add(1_000)),
+                },
+            )))
+        }
+
+        fn in_flight_count(&self) -> usize {
+            self.queue.len()
+        }
+    }
+
+    let submitted_init = Arc::new(AtomicBool::new(false));
+    let sent_err = Arc::new(AtomicBool::new(false));
+    let rebuilt = Arc::new(AtomicBool::new(false));
+    let allow_post_rebuild = Arc::new(AtomicBool::new(false));
+    let submitted_flags = Arc::new(Mutex::new(Vec::<(u64, bool)>::new()));
+    let passthru = Arc::new(AtomicBool::new(false));
+    let (release_tx, release_rx) = mpsc::sync_channel::<(u64, bool)>(8);
+
+    let cap = PhaseCapture {
+        submitted_init: Arc::clone(&submitted_init),
+        sent_err: Arc::clone(&sent_err),
+        rebuilt: Arc::clone(&rebuilt),
+        allow_post_rebuild: Arc::clone(&allow_post_rebuild),
+        seq: 0,
+        clock_start: Instant::now(),
+    };
+    let enc = HoldEncoder {
+        queue: VecDeque::new(),
+        submitted_flags: Arc::clone(&submitted_flags),
+        release_rx,
+        passthru: Arc::clone(&passthru),
+    };
+    let mut pipe = HostPipeline::with_backends_paced(
+        PipelineConfig {
+            resolution: Resolution::new(64, 64),
+            fps: 60,
+            target_latency_us: 2_000_000,
+            ..PipelineConfig::default()
+        },
+        Box::new(cap),
+        Box::new(enc),
+        true,
+    )
+    .expect("pipeline");
+
+    let start = Instant::now();
+    let now_us = || u32::try_from(start.elapsed().as_micros()).unwrap_or(u32::MAX);
+
+    // 1) 让首帧 IDR (seq=0) 进入在途态，不放行完成。
+    let dl1 = start + Duration::from_secs(3);
+    while submitted_flags.lock().unwrap().is_empty() && Instant::now() < dl1 {
+        let _ = pipe.tick(now_us()).expect("tick init");
+        pipe.wait_event(Duration::from_millis(2));
+    }
+    assert_eq!(submitted_flags.lock().unwrap()[0], (0, true));
+    submitted_init.store(true, Ordering::Release);
+
+    // 2) 触发捕获重建并消费 CapMsg::Rebuilt（pending_idr=true），同时保持 seq=0 在途不放行。
+    let dl2 = Instant::now() + Duration::from_secs(3);
+    while (!rebuilt.load(Ordering::Acquire) || !pipe.pending_idr) && Instant::now() < dl2 {
+        let _ = pipe.tick(now_us()).expect("tick rebuild");
+        pipe.wait_event(Duration::from_millis(2));
+    }
+    assert!(rebuilt.load(Ordering::Acquire));
+    assert!(
+        pipe.pending_idr,
+        "CapMsg::Rebuilt must set pending_idr=true"
+    );
+
+    // 3) 放行仍在途的旧 IDR (seq=0) 完成编码；不得清除 Rebuilt 置位的 pending_idr。
+    release_tx.send((0, true)).unwrap();
+    let dl3 = Instant::now() + Duration::from_secs(3);
+    let mut saw_seq0 = false;
+    while !saw_seq0 && Instant::now() < dl3 {
+        if let Some(dgs) = pipe.tick(now_us()).expect("tick complete seq0") {
+            if dgs
+                .iter()
+                .any(|dg| datagram_header(dg).is_ok_and(|h| h.frame_seq.0 == 0))
+            {
+                saw_seq0 = true;
+            }
+        }
+        pipe.wait_event(Duration::from_millis(2));
+    }
+    assert!(saw_seq0);
+    assert!(
+        pipe.pending_idr,
+        "completing prior in-flight IDR must preserve newer pending_idr from CapMsg::Rebuilt"
+    );
+
+    // 4) 放开重建后的首帧提交，确认其携带 force_idr=true。
+    let before_len = submitted_flags.lock().unwrap().len();
+    passthru.store(true, Ordering::Release);
+    allow_post_rebuild.store(true, Ordering::Release);
+    let dl4 = Instant::now() + Duration::from_secs(3);
+    while submitted_flags.lock().unwrap().len() <= before_len && Instant::now() < dl4 {
+        let _ = pipe.tick(now_us()).expect("tick post rebuild");
+        pipe.wait_event(Duration::from_millis(2));
+    }
+    let flags = submitted_flags.lock().unwrap();
+    assert!(
+        flags[before_len].1,
+        "first frame submitted after Rebuilt must force_idr=true even though prior IDR completed cleanly: {flags:?}"
+    );
+    drop(flags);
+    pipe.shutdown();
+}
