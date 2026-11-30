@@ -94,7 +94,7 @@ pub(super) fn bind_mtls_lan_endpoint(
     server_bundle.expected_peer_user_id = None;
     let mtls_cfg = server_bundle.to_quic_mtls_config()?;
     let mut net_cfg = NetConfig::new(Role::Host, listen_addr);
-    net_cfg.mtu = 1280;
+    net_cfg.mtu = rc_net::quic::DEFAULT_MTU;
     QuicEndpoint::new_mtls(&net_cfg, &mtls_cfg).map_err(|e| format!("mTLS LAN 监听器绑定失败: {e}"))
 }
 
@@ -189,7 +189,19 @@ pub(super) fn compute_hidpi_stream_target_with_cap(
         logical_even.width,
         logical_even.height,
     );
-    Resolution::new(w.max(logical_even.width), h.max(logical_even.height)).to_even()
+    // 降采样输出分辨率（非 1:1 物理直出）向下对齐至 16 像素宏块/CTU 边界：
+    // Apple Silicon 实测非 16 对齐分辨率（如 2830×1838）会迫使 VideoToolbox 每帧在串行
+    // `preparationQueue` 执行 `VTPixelTransferSessionTransferImage`（+3.15ms/帧、占墙钟 62.8%）；
+    // 对齐至 16 倍数（如 2816×1824）可彻底绕开该拷贝且严守像素预算与 >= logical_even 下限。
+    let mut out_w = w.max(logical_even.width);
+    let mut out_h = h.max(logical_even.height);
+    let aligned_w = out_w & !15;
+    let aligned_h = out_h & !15;
+    if aligned_w >= logical_even.width && aligned_h >= logical_even.height {
+        out_w = aligned_w;
+        out_h = aligned_h;
+    }
+    Resolution::new(out_w, out_h).to_even()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -233,7 +245,7 @@ pub(super) fn default_host_session_config(
     };
     let cfg = HostSessionConfig {
         listen_addr,
-        mtu: 1280, // 启用 DPLPMTUD 上探；HostSession::tick 会先按 transport.max_media_payload_hint() 自动钳位/放宽单包上限
+        mtu: rc_net::quic::DEFAULT_MTU, // RFC 9000 保证不分片上限（1200B），免疫 quinn 黑洞误判 drop_oversized()
         caps,
         pipeline,
         handshake_timeout: Duration::from_secs(10),

@@ -916,10 +916,18 @@ fn realtime_cc_keeps_min_window_and_respects_queue_delay_guard() {
     let mut cc_app = super::cc::RealtimeCc::new(Arc::new(RealtimeCcConfig::default()), 1200);
     cc_app.on_congestion_event(loss_t, loss_t, false, 1200);
     let cap = cc_app.initial_window();
-    for _ in 0..2000 {
+    for _ in 0..8000 {
         cc_app.apply_ack_growth(1200, true);
     }
     assert_eq!(cc_app.window(), cap);
+
+    // 连续丢包后最小拥塞窗口不得跌破 96 * current_mtu（支撑 120fps 高分高刷吞吐地板）。
+    let mut cc_floor = super::cc::RealtimeCc::new(Arc::new(RealtimeCcConfig::default()), 1200);
+    for i in 0..40u64 {
+        let t = now + Duration::from_millis(200 * (i + 1));
+        cc_floor.on_congestion_event(t, t, false, 1200);
+    }
+    assert_eq!(cc_floor.window(), 96 * 1200);
 }
 
 #[test]

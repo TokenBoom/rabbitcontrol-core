@@ -382,6 +382,11 @@ pub const MAX_STILL_TILES_PER_ROUND: usize = 6;
 /// 单次主循环增量编码的时间片上限（至少完成 1 个 Tile 后生效），保证主控输入与音频泵不被长耗时 QOI 编码卡顿。
 pub const MAX_STILL_ENCODE_BUDGET: Duration = Duration::from_millis(2);
 
+/// 全局画面运动静默保护窗口上限（毫秒）：只要近期仍有任何动态帧产出（如窗口化视频/动画/TestUFO），
+/// 即使只有局部 Tile 为脏，也严禁在高频运动期间同步抓取整屏静帧快照，避免每帧触发昂贵读回拖垮帧率；
+/// 同时 `<= 250ms` 仍允许 `500-600ms` 节拍的终端光标闪烁在间隙期平滑完成静态文字区无损补帧。
+const GLOBAL_MOTION_QUIET_CAP_MS: u64 = 250;
+
 /// 被控端静止无损补帧综合控制器：组合 [`StillTileGrid`] 与 [`StillRefinePacer`]，
 /// 统一处理能力协商、运行期开关、输入/动态帧抢占、流重置与限速出队。
 ///
@@ -399,6 +404,7 @@ pub struct HostStillRefineController {
     cached_snapshot: Option<(u64, CpuFrame)>,
     last_synced_cancel_gen: u64,
     last_input_ms: Option<u64>,
+    last_dynamic_frame_ms: Option<u64>,
 }
 
 impl HostStillRefineController {
@@ -416,6 +422,7 @@ impl HostStillRefineController {
             cached_snapshot: None,
             last_synced_cancel_gen: cancel_gen,
             last_input_ms: None,
+            last_dynamic_frame_ms: None,
         }
     }
 
@@ -503,7 +510,7 @@ impl HostStillRefineController {
         self.on_input_event();
     }
 
-    /// 零运动开销前置门控：仅在激活、待发队列已排空、输入静止冷却已过且存在就绪 Tile 时返回 `true`。
+    /// 零运动开销前置门控：仅在激活、待发队列已排空、输入与全局动态画面静默冷却已过且存在就绪 Tile 时返回 `true`。
     ///
     /// 主循环仅在此方法返回 `true` 时才允许触发 `snapshot_still_frame()`，保证运动期间零额外帧拷贝开销。
     pub fn should_collect_snapshot(&self, now_ms: u64) -> bool {
@@ -517,11 +524,22 @@ impl HostStillRefineController {
         {
             return false;
         }
+        let motion_quiet_ms = delay_ms.min(GLOBAL_MOTION_QUIET_CAP_MS);
+        if self
+            .last_dynamic_frame_ms
+            .is_some_and(|t| now_ms.saturating_sub(t) < motion_quiet_ms)
+        {
+            return false;
+        }
         self.grid.has_ready_tiles(now_ms, delay_ms)
     }
 
     /// 检测到新动态视频帧：立即抢占清空待发补帧并更新网格局部脏区状态。
     pub fn on_dynamic_frame(&mut self, now_ms: u64, frame_seq: u64, dirty_rects: &[Rect]) {
+        self.last_dynamic_frame_ms = Some(
+            self.last_dynamic_frame_ms
+                .map_or(now_ms, |prev| prev.max(now_ms)),
+        );
         self.cached_snapshot = None;
         self.pacer.on_motion_detected();
         self.sync_in_queue_with_pacer();
@@ -531,6 +549,7 @@ impl HostStillRefineController {
     /// 切分辨率、切显示器、切编码器或会话重建时递增 `stream_epoch`、重置网格并清空待发队列。
     pub fn on_stream_reset(&mut self, width: u32, height: u32) -> u64 {
         self.cached_snapshot = None;
+        self.last_dynamic_frame_ms = None;
         let next = self.grid.stream_epoch().saturating_add(1);
         self.grid.on_stream_reset(next, width, height);
         self.pacer.on_motion_detected();
@@ -554,6 +573,13 @@ impl HostStillRefineController {
         if self
             .last_input_ms
             .is_some_and(|t| now_ms.saturating_sub(t) < delay_ms)
+        {
+            return (0, false);
+        }
+        let motion_quiet_ms = delay_ms.min(GLOBAL_MOTION_QUIET_CAP_MS);
+        if self
+            .last_dynamic_frame_ms
+            .is_some_and(|t| now_ms.saturating_sub(t) < motion_quiet_ms)
         {
             return (0, false);
         }

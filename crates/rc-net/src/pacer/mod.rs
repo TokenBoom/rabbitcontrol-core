@@ -267,7 +267,13 @@ impl Pacer {
         self.enqueue_seq = self.enqueue_seq.wrapping_add(1);
     }
 
-    fn poll_into(&mut self, now: Instant, out: &mut Vec<QueuedPacket>) {
+    fn poll_into_limited(
+        &mut self,
+        now: Instant,
+        max_bytes: Option<usize>,
+        out: &mut Vec<QueuedPacket>,
+        emitted_bytes: &mut usize,
+    ) {
         while let Some(front) = self.queue.front() {
             let release = match self.next_release {
                 Some(t) => t,
@@ -277,12 +283,22 @@ impl Pacer {
             if release > now {
                 break;
             }
+            if let Some(cap) = max_bytes {
+                if *emitted_bytes > 0 && emitted_bytes.saturating_add(front.data.len()) > cap {
+                    break;
+                }
+                if cap == 0 {
+                    break;
+                }
+            }
             let interval = send_interval(self.effective_rate_bps(), front.data.len());
             // checked_add 防 Instant 溢出；溢出时退化为「立即放行」，
             // 比 panic 更符合传输层「尽力而为」的定位。
             self.next_release = release.checked_add(interval).or(Some(now));
             let pkt = self.queue.pop_front().expect("front checked above");
-            self.queued_bytes -= pkt.data.len();
+            let pkt_len = pkt.data.len();
+            self.queued_bytes -= pkt_len;
+            *emitted_bytes = emitted_bytes.saturating_add(pkt_len);
             if pkt.frame_seq.is_some() {
                 self.started_frame_seq = pkt.frame_seq;
             }
@@ -293,6 +309,11 @@ impl Pacer {
             // 否则短暂的发送间隙会把后续帧整体推迟；保留 started_frame_seq 防止逐包 send_datagram 期间队列瞬空导致同帧后续包失去保护。
             self.next_release = None;
         }
+    }
+
+    fn poll_into(&mut self, now: Instant, out: &mut Vec<QueuedPacket>) {
+        let mut emitted = 0usize;
+        self.poll_into_limited(now, None, out, &mut emitted);
     }
 
     /// 取出当前时刻允许发送的包（可能 0 个或多个）。
@@ -309,22 +330,46 @@ impl Pacer {
     /// 队列从空闲转忙时首包仍按 `now` 锚定（避免引入额外启动偏移），随后在
     /// `now + coalesce_horizon` 内的后续包同批放行，消除每包一次的线程唤醒与定时器合并抖动，
     /// 同时保持速率与包序完全精确。
+    #[cfg(test)]
     pub(crate) fn poll_coalesced_into(
         &mut self,
         now: Instant,
         coalesce_horizon: Duration,
         out: &mut Vec<QueuedPacket>,
     ) {
+        self.poll_coalesced_into_capped(now, coalesce_horizon, None, out);
+    }
+
+    /// 底层背压恢复后将已落后的 `next_release` 前锚至 `now`，避免积累的"欠债"时间片在解阻瞬间
+    /// 一次性倾泻未平滑的突发包群。
+    pub(crate) fn reanchor_release(&mut self, now: Instant) {
+        if let Some(t) = self.next_release {
+            if t < now {
+                self.next_release = Some(now);
+            }
+        }
+    }
+
+    /// 带单批字节预算上限的 [`Self::poll_coalesced_into`]：防止底层传输发送缓冲接近高水位时
+    /// 一次性灌入过多数据报触发底层静默淘汰队头帧。
+    pub(crate) fn poll_coalesced_into_capped(
+        &mut self,
+        now: Instant,
+        coalesce_horizon: Duration,
+        max_bytes: Option<usize>,
+        out: &mut Vec<QueuedPacket>,
+    ) {
+        let mut emitted = 0usize;
         if self.next_release.is_none() && !self.queue.is_empty() {
-            self.poll_into(now, out);
+            self.poll_into_limited(now, max_bytes, out, &mut emitted);
             if !coalesce_horizon.is_zero() {
                 if let Some(horizon) = now.checked_add(coalesce_horizon) {
-                    self.poll_into(horizon, out);
+                    self.poll_into_limited(horizon, max_bytes, out, &mut emitted);
                 }
             }
         } else {
             let horizon = now.checked_add(coalesce_horizon).unwrap_or(now);
-            self.poll_into(horizon, out);
+            self.poll_into_limited(horizon, max_bytes, out, &mut emitted);
         }
     }
 

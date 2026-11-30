@@ -686,11 +686,18 @@ pub(super) fn transport_config() -> Arc<quinn::TransportConfig> {
     ));
     tc.initial_rtt(Duration::from_millis(30));
     tc.mtu_discovery_config(Some(quinn::MtuDiscoveryConfig::default()));
+    // 高码率实时流（20-60 Mbps ≈ 2,000-5,000 pkt/s，每包间隔 0.2-0.5ms）下，
+    // Wi-Fi / P2P 正常 1.5-3ms 抖动即可造成 10-20 包乱序，且默认 time_threshold=9/8 (1.125)
+    // 在 12ms RTT 下仅有 1.5ms 抖动裕度，会把轻微抖动误判成 15-45% 假丢包，导致误开满载 FEC
+    // 并把拥塞窗口打到地板。放宽 packet_threshold/reordering_threshold=32 与 time_threshold=1.75
+    //（12ms RTT 下留出 9ms 抖动裕度），在零物理丢包高抖动 Wi-Fi 下消除误判，同时真实丢包仍可快速检出。
+    tc.packet_threshold(32);
+    tc.time_threshold(1.75);
     let mut ack_freq = quinn::AckFrequencyConfig::default();
     ack_freq
         .ack_eliciting_threshold(quinn::VarInt::from_u32(8))
         .max_ack_delay(Some(Duration::from_millis(5)))
-        .reordering_threshold(quinn::VarInt::from_u32(2));
+        .reordering_threshold(quinn::VarInt::from_u32(32));
     tc.ack_frequency_config(Some(ack_freq));
     tc.congestion_controller_factory(Arc::new(super::cc::RealtimeCcConfig::default()));
     Arc::new(tc)

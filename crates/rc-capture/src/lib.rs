@@ -96,6 +96,15 @@ pub trait CaptureBackend: Send {
     fn still_snapshot_source(&self) -> Option<Arc<dyn StillSnapshotSource>> {
         None
     }
+
+    /// 是否为实时时钟驱动的硬件采集源（如 ScreenCaptureKit / DXGI）。
+    ///
+    /// 默认返回 `false`（逻辑时钟假后端使用通道背压，避免无节流测试空转）；
+    /// 真实硬件采集后端返回 `true`（`next_frame` 自带显示刷新节拍阻塞），
+    /// 允许管线交接槽采用「最新帧覆盖」策略，消除消费端短时抖动引发的陈旧帧排队与纹理池耗尽。
+    fn is_realtime_source(&self) -> bool {
+        false
+    }
 }
 
 /// 采集到的一帧。

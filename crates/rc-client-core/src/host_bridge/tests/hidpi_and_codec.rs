@@ -1026,9 +1026,26 @@ fn hidpi_120fps_clamps_to_negotiated_mobile_client_hevc_max_pixel_rate() {
         rc_encode::Codec::Hevc,
         Some(600_000_000),
     );
-    assert!(expected_capped.width < 3024 && expected_capped.width > 1512);
+    assert_eq!(
+        expected_capped,
+        Resolution::new(2768, 1792),
+        "14\" MBP HiDPI 600M@120fps 降采样目标必须 16 像素对齐至 2768×1792"
+    );
+    assert_eq!(expected_capped.width % 16, 0);
+    assert_eq!(expected_capped.height % 16, 0);
     assert!(
         u64::from(expected_capped.width) * u64::from(expected_capped.height) <= 600_000_000 / 120
+    );
+    let expected_144 = super::super::pipeline_factory::compute_hidpi_stream_target(
+        Resolution::new(1512, 982),
+        Some(Resolution::new(3024, 1964)),
+        144,
+        rc_encode::Codec::Hevc,
+    );
+    assert_eq!(
+        expected_144,
+        Resolution::new(2816, 1824),
+        "14\" MBP HiDPI 144fps 降采样目标必须 16 像素对齐至 2816×1824（消除 VideoToolbox 串行转码开销）"
     );
 
     let msgs = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {

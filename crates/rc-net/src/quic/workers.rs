@@ -18,7 +18,9 @@ use crate::pacer::Pacer;
 use crate::NetEvent;
 
 use super::endpoint::format_write_error;
-use super::{MAX_RELIABLE_MSG, URGENT_QUEUE_CAPACITY, WORKER_IDLE_WAIT};
+use super::{
+    DATAGRAM_SEND_BUFFER_BYTES, MAX_RELIABLE_MSG, URGENT_QUEUE_CAPACITY, WORKER_IDLE_WAIT,
+};
 
 /// 发送线程与 [`super::QuicTransport`] 共享的状态。
 pub(super) struct Shared {
@@ -300,35 +302,108 @@ pub(super) fn effective_coalesce_horizon(rate_bps: u64) -> Duration {
     }
 }
 
+/// `quinn` 内部 `datagram_send_buffer` 的背压高水位（64 KiB）：
+/// 底层未发数据报超过此水位时暂停从应用层 `Pacer` 出队，确保排队与帧级原子淘汰始终留在
+/// `Pacer` 内完成，数学上杜绝 `quinn::Connection::send_datagram(drop=true)` 的 512 KiB 隐形缓冲膨胀与队头残帧静默吞包。
+const QUINN_DATAGRAM_BACKPRESSURE_HIGH_WATER: usize = 64 * 1024;
+const _: () =
+    assert!(DATAGRAM_SEND_BUFFER_BYTES >= QUINN_DATAGRAM_BACKPRESSURE_HIGH_WATER + 64 * 1024);
+/// 底层 `quinn` 缓冲触发背压高水位时的短等待间隔（500µs，不持 `pacer` 锁以免阻塞入队）。
+const QUINN_BACKPRESSURE_WAIT: Duration = Duration::from_micros(500);
+/// 从 `quinn::Connection::stats()` 刷新拥塞窗口速率上限的最小间隔（10ms，消除每包争抢 `quinn` 全局连接锁）。
+const PACER_STATS_REFRESH_INTERVAL: Duration = Duration::from_millis(10);
+
+fn compute_cwnd_rate_cap(conn: &quinn::Connection) -> Option<u64> {
+    let path = conn.stats().path;
+    if path.rtt >= Duration::from_millis(2) {
+        let rtt_us = u64::try_from(path.rtt.as_micros())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let bdp_bps = path
+            .cwnd
+            .saturating_mul(8_000_000)
+            .saturating_div(rtt_us)
+            .saturating_mul(95)
+            / 100;
+        Some(bdp_bps.max(4_000_000))
+    } else {
+        None
+    }
+}
+
 /// 发送线程：按 pacing 速率把数据报写进 QUIC（N3）。
 pub(super) fn pacer_worker(shared: Arc<Shared>) {
     let mut due = Vec::with_capacity(64);
+    let min_quinn_free_space =
+        DATAGRAM_SEND_BUFFER_BYTES.saturating_sub(QUINN_DATAGRAM_BACKPRESSURE_HIGH_WATER);
+    let mut last_stats_at: Option<Instant> = None;
+    let mut cached_cwnd_cap: Option<u64> = None;
+    let mut was_backpressured = false;
+
     loop {
-        if shared.stop.load(Ordering::Relaxed) {
+        if shared.stop.load(Ordering::Acquire) {
             return;
         }
         let now = Instant::now();
         due.clear();
-        let path = shared.conn.stats().path;
-        let cwnd_cap = if path.rtt >= Duration::from_millis(2) {
-            let rtt_us = u64::try_from(path.rtt.as_micros())
-                .unwrap_or(u64::MAX)
-                .max(1);
-            let bdp_bps = path
-                .cwnd
-                .saturating_mul(8_000_000)
-                .saturating_div(rtt_us)
-                .saturating_mul(9)
-                / 10;
-            Some(bdp_bps.max(4_000_000))
-        } else {
-            None
-        };
+
+        // 若 Pacer 为空直接进入条件变量休眠，避免空闲期触摸 `quinn::Connection` 全局锁。
+        {
+            let p = shared.pacer.lock().expect("pacer");
+            if shared.stop.load(Ordering::Acquire) {
+                return;
+            }
+            if p.is_empty() {
+                drop(
+                    shared
+                        .pacer_cv
+                        .wait_timeout(p, WORKER_IDLE_WAIT)
+                        .expect("pacer cv"),
+                );
+                continue;
+            }
+        }
+
+        // 限频刷新 `conn.stats().path`（≤100 Hz），消除每包唤醒与 `smol-1` 争抢 `quinn` 连接锁；
+        // 背压期同样保持刷新，使 `Pacer::max_queued_bytes()` 及时跟踪最新拥塞窗口速率。
+        let should_refresh_stats = last_stats_at.map_or(true, |prev| {
+            now.saturating_duration_since(prev) >= PACER_STATS_REFRESH_INTERVAL
+        });
+        if should_refresh_stats {
+            cached_cwnd_cap = compute_cwnd_rate_cap(&shared.conn);
+            last_stats_at = Some(now);
+        }
+
+        // 先检查 `quinn` 内部 datagram 发送缓冲剩余空间：超过 64 KiB 高水位时暂缓出队，
+        // 杜绝 `make_space_for()` 静默销毁最旧在途帧头。
+        let free_space = shared.conn.datagram_send_buffer_space();
+        let quinn_budget = free_space.saturating_sub(min_quinn_free_space);
+        if quinn_budget == 0 {
+            if shared.conn.close_reason().is_some() {
+                return;
+            }
+            if should_refresh_stats {
+                let mut p = shared.pacer.lock().expect("pacer");
+                p.set_cwnd_rate_cap(cached_cwnd_cap);
+            }
+            was_backpressured = true;
+            std::thread::sleep(QUINN_BACKPRESSURE_WAIT);
+            continue;
+        }
+
         let observed_seq = {
             let mut p = shared.pacer.lock().expect("pacer");
-            p.set_cwnd_rate_cap(cwnd_cap);
+            if shared.stop.load(Ordering::Acquire) {
+                return;
+            }
+            p.set_cwnd_rate_cap(cached_cwnd_cap);
+            if was_backpressured {
+                // 背压解阻后将落后于墙钟的放行时刻前锚至 now，避免将欠债时间片倾泻为微突发。
+                p.reanchor_release(now);
+                was_backpressured = false;
+            }
             let horizon = effective_coalesce_horizon(p.effective_rate_bps());
-            p.poll_coalesced_into(now, horizon, &mut due);
+            p.poll_coalesced_into_capped(now, horizon, Some(quinn_budget), &mut due);
             p.enqueue_seq()
         };
         for pkt in due.drain(..) {
@@ -357,12 +432,17 @@ pub(super) fn pacer_worker(shared: Arc<Shared>) {
             }
         }
 
-        // 睡到下一个放行时刻；必须同时检查队列非空与 enqueue_seq 变化，
-        // 避免持锁外发送期间 `poll_coalesced` 刚将 `next_release` 复位为 `None` 时丢失新入队唤醒并误睡 50ms。
+        // 睡到下一个放行时刻；必须在持有 `pacer` 锁下复查 stop、队列非空与 enqueue_seq 变化，
+        // 避免 Drop 停机或持锁外发送期间新入队丢失唤醒并误睡。
         let p = shared.pacer.lock().expect("pacer");
+        if shared.stop.load(Ordering::Acquire) {
+            return;
+        }
         let wait = if !p.is_empty() {
             match p.next_release_at() {
-                Some(t) => t.saturating_duration_since(Instant::now()),
+                Some(t) => t
+                    .saturating_duration_since(Instant::now())
+                    .min(WORKER_IDLE_WAIT),
                 None => Duration::ZERO,
             }
         } else if p.enqueue_seq() != observed_seq {

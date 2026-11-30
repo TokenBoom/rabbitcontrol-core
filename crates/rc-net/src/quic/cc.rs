@@ -15,12 +15,12 @@ use std::time::{Duration, Instant};
 use quinn::congestion::{Controller, ControllerFactory, ControllerMetrics};
 use quinn_proto::RttEstimator;
 
-/// 默认初始拥塞窗口（128 KiB，足以顺畅容纳高分 IDR 突发）。
-const DEFAULT_INITIAL_WINDOW_BYTES: u64 = 128 * 1024;
+/// 默认初始拥塞窗口（256 KiB，顺畅容纳 3K/4K HEVC IDR 突发与 12-30ms P2P RTT BDP）。
+const DEFAULT_INITIAL_WINDOW_BYTES: u64 = 256 * 1024;
 /// 拥塞窗口上限（4 MiB）。
 const DEFAULT_MAX_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
-/// 最小拥塞窗口倍数（40 × current_mtu ≈ 48 KiB，防止偶发丢包把视频通道锁死）。
-const MIN_WINDOW_MTU_FACTOR: u64 = 40;
+/// 最小拥塞窗口倍数（96 × current_mtu ≈ 115–139 KiB，保障 15-20ms RTT 下不因偶发丢包跌穿 45+ Mbps 导致 quinn 缓冲积压）。
+const MIN_WINDOW_MTU_FACTOR: u64 = 96;
 /// 触发排队抑胀的最小额外排队延迟阈值（35 ms）。
 const QUEUE_DELAY_GUARD: Duration = Duration::from_millis(35);
 

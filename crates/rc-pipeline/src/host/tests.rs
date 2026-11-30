@@ -1397,3 +1397,97 @@ fn host_pipeline_accepts_30ms_old_frame_only_above_2_6m_pixels() {
     assert_eq!(run(Resolution::new(1920, 1080)), (0, 1));
     assert_eq!(run(Resolution::new(3024, 1964)), (1, 0));
 }
+
+#[test]
+fn realtime_capture_source_overwrites_stale_frames_merges_dirty_and_preserves_ctrl() {
+    let mailbox = CapMailbox::new();
+    let stop = AtomicBool::new(false);
+    let space = (Mutex::new(0u64), Condvar::new());
+    let wake = (Mutex::new(0u64), Condvar::new());
+
+    let mk_frame = |seq: u64, ts: u32, is_repeat: bool| {
+        Box::new(rc_capture::CapturedFrame {
+            texture: rc_capture::FrameTexture::Cpu(rc_types::CpuFrame {
+                width: 64,
+                height: 64,
+                stride: 64 * 4,
+                format: rc_types::PixelFormat::Bgra8,
+                data: vec![0u8; 64 * 64 * 4],
+            }),
+            timestamp: Timestamp(ts),
+            dirty: None,
+            seq: rc_types::CaptureSeq(seq),
+            is_repeat,
+            resource_guard: None,
+        })
+    };
+
+    // 连续投递 3 帧实时帧而不消费：2 个非重复帧合并脏区，后续重复帧保留非重复标记且不冲掉已合并脏区。
+    assert!(mailbox.push_frame(
+        mk_frame(1, 10_000, false),
+        vec![rc_types::Rect::new(0, 0, 16, 16)],
+        true,
+        &stop,
+        &space,
+        &wake,
+    ));
+    assert!(mailbox.push_frame(
+        mk_frame(2, 18_333, false),
+        vec![rc_types::Rect::new(32, 32, 16, 16)],
+        true,
+        &stop,
+        &space,
+        &wake,
+    ));
+    assert!(mailbox.push_frame(
+        mk_frame(3, 26_666, true),
+        Vec::new(),
+        true,
+        &stop,
+        &space,
+        &wake,
+    ));
+    assert_eq!(mailbox.overwritten_frames(), 2);
+
+    let (msg, freed) = mailbox.pop_next();
+    assert!(freed);
+    match msg.expect("expected latest frame") {
+        CapMsg::Frame(f, dirty) => {
+            assert_eq!(f.seq, rc_types::CaptureSeq(3));
+            assert_eq!(f.timestamp, Timestamp(26_666));
+            assert!(
+                !f.is_repeat,
+                "overwriting non-repeat frame with repeat frame must preserve non-repeat"
+            );
+            assert_eq!(dirty.len(), 2);
+        }
+        _ => panic!("expected CapMsg::Frame"),
+    }
+
+    // 存在未消费旧帧时到达 Invalidated 控制消息：控制消息优先送达且旧帧自动作废。
+    assert!(mailbox.push_frame(
+        mk_frame(3, 26_666, false),
+        vec![rc_types::Rect::new(0, 0, 8, 8)],
+        true,
+        &stop,
+        &space,
+        &wake,
+    ));
+    assert!(mailbox.push_ctrl(
+        CapMsg::Invalidated(rc_capture::InvalidationReason::SessionLocked),
+        &stop,
+        &wake,
+    ));
+    let (ctrl_msg, freed_ctrl) = mailbox.pop_next();
+    assert!(!freed_ctrl);
+    assert!(matches!(
+        ctrl_msg,
+        Some(CapMsg::Invalidated(
+            rc_capture::InvalidationReason::SessionLocked
+        ))
+    ));
+    assert!(
+        mailbox.pop_next().0.is_none(),
+        "stale pre-invalidation frame must be cleared on Invalidated"
+    );
+}

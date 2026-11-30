@@ -28,7 +28,7 @@ mod encode_loop;
 use crate::{select_all, DiffMode, PipelineConfig};
 use encode_loop::{
     apply_enc_cmd, run_capture_rebuild, run_pipelined_encode_loop, send_cap_ctrl_msg, signal_wake,
-    CapCmd, CapMsg, EncCmd, EncodeDone, EncodeReq,
+    CapCmd, CapMailbox, CapMsg, EncCmd, EncodeDone, EncodeReq,
 };
 use rc_capture::{CaptureBackend, CapturedFrame, FrameTexture, StillSnapshotSource};
 use rc_diff::{DiffResult, TileDiff};
@@ -52,8 +52,8 @@ pub struct HostPipeline {
     trace: TraceCollector,
     diff: TileDiff,
     sched: Scheduler,
-    /// 采集线程的收件/发件端与停机标志。
-    cap_rx: Receiver<CapMsg>,
+    /// 采集线程的交接邮箱、控制命令发件端与停机标志。
+    cap_mailbox: Arc<CapMailbox>,
     cap_cmd: SyncSender<CapCmd>,
     cap_stop: Arc<AtomicBool>,
     /// 采集交接通道空位 / 停机唤醒信号（替代背压 `sleep(1ms)` 轮询）。
@@ -180,19 +180,23 @@ impl HostPipeline {
             .map_err(|e| Error::InvalidConfig(format!("scheduler config: {e}")))?;
 
         // ── 采集线程 ──────────────────────────────────────────
-        // 通道容量 1 = Q3 的交接队列；满则采集阻塞（背压）。
-        // 交接 1 + 调度在途 2：各队列均 ≤2（Q3 按队列计，见 sched_cfg 注释）。
+        // 单槽交接邮箱（Q3 队列上限 ≤1）：
+        // - 实时硬件源（`is_realtime_source() == true` 或 GPU 纹理帧且 `!pace`）：
+        //   直接覆盖未消费旧帧并立即释放旧纹理句柄，消除 2–3 帧陈旧排队与池耗尽；
+        // - 逻辑时钟假后端（`pace == true` 或非实时 CPU 源）：保持原有单槽背压语义。
         let wake = Arc::new((Mutex::new(0u64), Condvar::new()));
         let cap_wake = Arc::clone(&wake);
         let enc_wake = Arc::clone(&wake);
         let cap_space = Arc::new((Mutex::new(0u64), Condvar::new()));
         let cap_space_tx = Arc::clone(&cap_space);
-        let (cap_tx, cap_rx) = sync_channel::<CapMsg>(1);
+        let cap_mailbox = Arc::new(CapMailbox::new());
+        let cap_mailbox_tx = Arc::clone(&cap_mailbox);
         let (cmd_tx, cmd_rx) = sync_channel::<CapCmd>(1);
         let cap_stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&cap_stop);
         let fps = cfg.fps;
         let pace = pace_capture;
+        let realtime_capture_source = capture.is_realtime_source();
         let cap_handle = std::thread::Builder::new()
             .name("rc-host-capture".into())
             .spawn(move || {
@@ -208,9 +212,8 @@ impl HostPipeline {
                                 if !run_capture_rebuild(
                                     capture.as_mut(),
                                     &mut invalidated,
-                                    &cap_tx,
+                                    &cap_mailbox_tx,
                                     &stop_flag,
-                                    &cap_space_tx,
                                     &cap_wake,
                                 ) {
                                     return;
@@ -226,9 +229,8 @@ impl HostPipeline {
                         if !run_capture_rebuild(
                             capture.as_mut(),
                             &mut invalidated,
-                            &cap_tx,
+                            &cap_mailbox_tx,
                             &stop_flag,
-                            &cap_space_tx,
                             &cap_wake,
                         ) {
                             return;
@@ -238,35 +240,18 @@ impl HostPipeline {
                     match capture.next_frame(timeout) {
                         Ok(Some(frame)) => {
                             let dirty_rects = capture.last_dirty_rects().to_vec();
-                            // 背压发送：快路径无锁 try_send；满时通过 Condvar 等待调用方
-                            // 消费通知（微秒级唤醒，5ms 兜底查停机），消除 sleep(1ms) 在
-                            // macOS 定时器合并下实睡 2-4ms 抬高 diff 延迟。
-                            match cap_tx.try_send(CapMsg::Frame(Box::new(frame), dirty_rects)) {
-                                Ok(()) => signal_wake(&cap_wake),
-                                Err(TrySendError::Full(mut back)) => loop {
-                                    if stop_flag.load(Ordering::Acquire) {
-                                        return; // 停机：丢弃在制帧
-                                    }
-                                    // 先读代次再复试 try_send，杜绝 try_send→wait 间丢唤醒。
-                                    let seen_gen = cap_space_tx.0.lock().map(|g| *g).unwrap_or(0);
-                                    match cap_tx.try_send(back) {
-                                        Ok(()) => {
-                                            signal_wake(&cap_wake);
-                                            break;
-                                        }
-                                        Err(TrySendError::Full(b)) => back = b,
-                                        Err(TrySendError::Disconnected(_)) => return,
-                                    }
-                                    let (lock, cv) = &*cap_space_tx;
-                                    if let Ok(guard) = lock.lock() {
-                                        if *guard == seen_gen && !stop_flag.load(Ordering::Acquire)
-                                        {
-                                            let _ =
-                                                cv.wait_timeout(guard, Duration::from_millis(5));
-                                        }
-                                    }
-                                },
-                                Err(TrySendError::Disconnected(_)) => return,
+                            let overwrite_stale = !pace
+                                && (realtime_capture_source
+                                    || !matches!(frame.texture, FrameTexture::Cpu(_)));
+                            if !cap_mailbox_tx.push_frame(
+                                Box::new(frame),
+                                dirty_rects,
+                                overwrite_stale,
+                                &stop_flag,
+                                &cap_space_tx,
+                                &cap_wake,
+                            ) {
+                                return;
                             }
                             if pace {
                                 next_emit += interval;
@@ -299,9 +284,8 @@ impl HostPipeline {
                                 invalidated = true;
                                 if !send_cap_ctrl_msg(
                                     CapMsg::Invalidated(reason),
-                                    &cap_tx,
+                                    &cap_mailbox_tx,
                                     &stop_flag,
-                                    &cap_space_tx,
                                     &cap_wake,
                                 ) {
                                     return;
@@ -328,9 +312,8 @@ impl HostPipeline {
                             invalidated = true;
                             if !send_cap_ctrl_msg(
                                 CapMsg::Invalidated(effective_reason),
-                                &cap_tx,
+                                &cap_mailbox_tx,
                                 &stop_flag,
-                                &cap_space_tx,
                                 &cap_wake,
                             ) {
                                 return;
@@ -432,7 +415,7 @@ impl HostPipeline {
             trace: TraceCollector::new(cfg.trace_capacity),
             sched,
             cfg,
-            cap_rx,
+            cap_mailbox,
             cap_cmd: cmd_tx,
             cap_stop,
             cap_space,
@@ -601,9 +584,11 @@ impl HostPipeline {
         // 用最新 `now_us` 先收 `enc_done` 再收下一帧，既保持微秒级交接又防止无节流
         // 假采集在 `Condvar` 瞬时唤醒下把单次 `tick` 锁死在循环内。
         let mut saw_frame = false;
-        while let Ok(msg) = self.cap_rx.try_recv() {
-            // 通道已腾出空位，立即唤醒背压等待中的采集线程。
-            signal_wake(&self.cap_space);
+        while let (Some(msg), freed_frame_slot) = self.cap_mailbox.pop_next() {
+            if freed_frame_slot {
+                // 交接槽已腾出空位，立即唤醒背压等待中的采集线程。
+                signal_wake(&self.cap_space);
+            }
             match msg {
                 CapMsg::Invalidated(reason) => {
                     self.capture_invalidation = Some(reason);

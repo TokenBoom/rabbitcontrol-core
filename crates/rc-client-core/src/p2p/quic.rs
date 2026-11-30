@@ -44,7 +44,9 @@ pub fn attempt_p2p_quic_host_mtls(
         .local_addr()
         .map_err(|e| format!("获取 P2P Host 本地地址失败：{e}"))?;
     let mut host_net_cfg = NetConfig::new(Role::Host, local_addr);
-    host_net_cfg.mtu = 1280;
+    // RFC 9000 保证不分片的最小 UDP 载荷上限（1200B）：兼顾 IPv6/PPPoE/WireGuard 零分片，
+    // 且媒体 UDP 包 <= min_mtu(1200) 彻底免疫 quinn MtuDiscovery 黑洞误触发导致的 drop_oversized() 丢包。
+    host_net_cfg.mtu = rc_net::quic::DEFAULT_MTU;
     let endpoint = if let Some(mtls_cfg) = mtls {
         QuicEndpoint::from_socket_mtls(socket, host_net_cfg, Some(mtls_cfg))
             .map_err(|e| format!("创建 P2P QUIC Host mTLS 端点失败：{e}"))?
@@ -101,7 +103,7 @@ pub fn attempt_p2p_quic_client_mtls(
         .local_addr()
         .map_err(|e| format!("获取 P2P Client 本地地址失败：{e}"))?;
     let mut ctrl_net_cfg = NetConfig::new(Role::Controller, local_addr);
-    ctrl_net_cfg.mtu = 1280;
+    ctrl_net_cfg.mtu = rc_net::quic::DEFAULT_MTU;
     if let Some(mtls_cfg) = mtls {
         let endpoint = QuicEndpoint::from_socket_mtls(socket, ctrl_net_cfg, None)
             .map_err(|e| format!("创建 P2P QUIC Client mTLS 端点失败：{e}"))?;

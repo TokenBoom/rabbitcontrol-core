@@ -870,3 +870,65 @@ fn host_still_refine_incremental_slice_reuses_snapshot_and_invalidates_on_preemp
     ctrl.on_stream_reset(1024, 512);
     assert!(!ctrl.has_cached_snapshot());
 }
+
+#[test]
+fn host_still_refine_global_motion_quiet_gate_blocks_high_fps_partial_dirty_while_allowing_cursor_blink(
+) {
+    use std::time::Duration;
+
+    let mut ctrl = HostStillRefineController::new(1, 512, 512, true);
+    ctrl.on_client_media_caps(
+        Some(&RefinementCapability {
+            supported: true,
+            true_rgb_capture: true,
+            formats: vec!["qoi".to_string()],
+        }),
+        CodecSelectionPref::OfficeClear,
+    );
+    ctrl.update_network(100_000_000, 0.0);
+    ctrl.on_still_refine_config(true);
+    let frame = CpuFrame {
+        width: 512,
+        height: 512,
+        format: PixelFormat::Bgra8,
+        stride: 512 * 4,
+        data: make_solid_pixels(512, 512, [40, 80, 120, 255]),
+    };
+
+    // 1) 首帧全屏入站，随后模拟 120fps 局部动画（例如窗口化 TestUFO 仅刷中间条带 128..256）：
+    //    持续 2 秒（240 帧，每帧间隔 8ms）期间，即使外围 Tile 早已超过 500ms 静止阈值，
+    //    全局动态帧静默保护窗（250ms）必须确保零快照抓取，杜绝同步读回把 120fps 拖垮至 60fps。
+    ctrl.on_dynamic_frame(0, 1, &[]);
+    let ufo_strip = [Rect::new(0, 128, 512, 128)];
+    let mut fetch_calls = 0usize;
+    for i in 1..=240u64 {
+        let t = i * 8;
+        ctrl.on_dynamic_frame(t, i + 1, &ufo_strip);
+        assert!(
+            !ctrl.should_collect_snapshot(t),
+            "120fps partial-motion frame at t={t}ms must not trigger still snapshot"
+        );
+        let res = ctrl.enqueue_next_slice_with(t, None, 6, Duration::from_millis(5), || {
+            fetch_calls += 1;
+            Some(frame.clone())
+        });
+        assert_eq!(res, None);
+    }
+    assert_eq!(
+        fetch_calls, 0,
+        "high-fps partial motion must incur zero snapshot_still_frame calls"
+    );
+
+    // 2) 动画停止后进入慢速终端光标闪烁场景（600ms 闪烁一次 16×32 局部脏区）：
+    //    在距最近动态帧 >= 250ms 的间隙窗口内，周围已满 500ms 静止的静态 Tile 仍可平滑补帧。
+    let blink_t = 2_400u64;
+    ctrl.on_dynamic_frame(blink_t, 242, &[Rect::new(0, 0, 16, 32)]);
+    assert!(!ctrl.should_collect_snapshot(blink_t + 249));
+    assert!(ctrl.should_collect_snapshot(blink_t + 250));
+    let enq = ctrl.enqueue_next_slice_with(blink_t + 250, None, 6, Duration::from_secs(1), || {
+        fetch_calls += 1;
+        Some(frame.clone())
+    });
+    assert!(enq.unwrap_or(0) > 0);
+    assert_eq!(fetch_calls, 1);
+}

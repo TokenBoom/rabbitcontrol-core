@@ -334,6 +334,8 @@ pub struct QuicTransport {
     urgent_tx: Option<SyncSender<Vec<u8>>>,
     /// 最近的远端地址（检测迁移 → `PathChanged`，N9）
     last_remote: SocketAddr,
+    /// 上次查询 `conn.remote_address()` 的时刻（限频 ≤100 Hz，避免主循环每拍争抢 `quinn` 连接锁）。
+    last_remote_check: Instant,
     mtu: usize,
     /// 丢包估计（N8）
     loss: Mutex<LossEstimator>,
@@ -439,6 +441,7 @@ impl QuicTransport {
             reliable_tx: Some(reliable_send_tx),
             urgent_tx: Some(urgent_tx),
             last_remote,
+            last_remote_check: Instant::now(),
             mtu,
             loss: Mutex::new(LossEstimator::new()),
             tx_loss: Mutex::new(TxLossTracker::new(
@@ -763,11 +766,14 @@ impl Transport for QuicTransport {
         out.extend(deferred_disconnected);
 
         // N9：地址变化 = 路径迁移。QUIC 连接 ID 不变，媒体流天然不断，
-        // 这里只负责把变化暴露成事件让上层知情。
-        let remote = self.conn.remote_address();
-        if remote != self.last_remote {
-            self.last_remote = remote;
-            out.push(NetEvent::PathChanged);
+        // 这里只负责把变化暴露成事件让上层知情；限频 10ms 轮询避免高刷主循环每拍争抢 `quinn` 连接全局锁。
+        if self.last_remote_check.elapsed() >= Duration::from_millis(10) {
+            self.last_remote_check = Instant::now();
+            let remote = self.conn.remote_address();
+            if remote != self.last_remote {
+                self.last_remote = remote;
+                out.push(NetEvent::PathChanged);
+            }
         }
 
         // 丢包估计（N8）：数据报事件喂给帧到达跟踪，随后**主动结算**
@@ -861,8 +867,12 @@ impl Drop for QuicTransport {
                 let _ = cv.wait_timeout(guard, Duration::from_millis(20));
             }
         }
-        self.shared.stop.store(true, Ordering::Relaxed);
-        self.shared.pacer_cv.notify_all();
+        self.shared.stop.store(true, Ordering::Release);
+        {
+            // 先拿放 `pacer` 锁再 notify_all，消除 `pacer_worker` 检 stop 与 wait_timeout 间的丢唤醒竞态。
+            let _guard = self.shared.pacer.lock().unwrap_or_else(|e| e.into_inner());
+            self.shared.pacer_cv.notify_all();
+        }
         // 先丢弃有界 reliable 接收端：若控制流读线程正因队列满阻塞在
         // sync_channel::send，此处立即以 SendError 解除阻塞再 join。
         self.reliable_rx = None;

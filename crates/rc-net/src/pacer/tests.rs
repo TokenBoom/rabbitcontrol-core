@@ -702,3 +702,75 @@ fn pacer_packet_by_packet_empty_queue_race_still_protects_started_frame() {
         .iter()
         .all(|pkt| MediaHeader::parse(&pkt.data).is_ok_and(|h| h.frame_seq == FrameSeq(1))));
 }
+
+#[test]
+fn pacer_poll_coalesced_into_capped_respects_byte_budget_and_fifo_order() {
+    let mut p = Pacer::new(250_000_000);
+    let pkt_payload = 1000 - rc_proto::HEADER_LEN;
+    for idx in 0..20u16 {
+        p.enqueue(make_media_pkt_with_payload(1, idx, 20, false, pkt_payload));
+    }
+
+    let t0 = Instant::now();
+    let mut out = Vec::new();
+    // 预算 0 时严格不放出任何包，保持队列完整。
+    p.poll_coalesced_into_capped(t0, Duration::from_millis(2), Some(0), &mut out);
+    assert!(out.is_empty());
+    assert_eq!(p.queue.len(), 20);
+
+    // 预算 3500 B（每包 1000 B）单批最多放出 3 包，剩余留待后续批次严格按 FIFO 发出。
+    p.poll_coalesced_into_capped(t0, Duration::from_millis(2), Some(3500), &mut out);
+    assert_eq!(out.len(), 3);
+    assert_eq!(p.queue.len(), 17);
+
+    // 预算小于单包（500 B）但非 0 时，首包仍放行 1 包避免死锁。
+    let mut one = Vec::new();
+    p.poll_coalesced_into_capped(
+        t0 + Duration::from_millis(5),
+        Duration::from_millis(2),
+        Some(500),
+        &mut one,
+    );
+    assert_eq!(one.len(), 1);
+    out.extend(one);
+
+    // 放开预算收完余下 16 包，校验 0..20 连续递增无丢包无乱序。
+    p.poll_coalesced_into_capped(
+        t0 + Duration::from_millis(50),
+        Duration::from_millis(2),
+        None,
+        &mut out,
+    );
+    assert_eq!(out.len(), 20);
+    assert!(p.is_empty());
+    for (i, pkt) in out.iter().enumerate() {
+        let h = MediaHeader::parse(&pkt.data).expect("valid media header");
+        assert_eq!(h.packet_idx as usize, i);
+    }
+}
+
+#[test]
+fn pacer_reanchor_release_prevents_burst_dump_after_backpressure_stall() {
+    let mut p = Pacer::new(10_000_000); // 10 Mbps -> 1000B 包间隔 800µs
+    let pkt_payload = 1000 - rc_proto::HEADER_LEN;
+    for idx in 0..10u16 {
+        p.enqueue(make_media_pkt_with_payload(1, idx, 10, false, pkt_payload));
+    }
+    let t0 = Instant::now();
+    // 发出首包，next_release 落在 t0 + 800µs。
+    let mut out = Vec::new();
+    p.poll_coalesced_into_capped(t0, Duration::ZERO, Some(64 * 1024), &mut out);
+    assert_eq!(out.len(), 1);
+
+    // 模拟底层背压阻塞 20ms：若不 reanchor，20ms 欠债会一次倾泻全部 9 包；
+    // 调用 reanchor_release(t1) 后只按平滑速率放出 1 包，杜绝微突发。
+    let t1 = t0 + Duration::from_millis(20);
+    p.reanchor_release(t1);
+    out.clear();
+    p.poll_coalesced_into_capped(t1, Duration::ZERO, Some(64 * 1024), &mut out);
+    assert_eq!(
+        out.len(),
+        1,
+        "reanchored pacer must emit smoothly without dumping stalled debt burst"
+    );
+}

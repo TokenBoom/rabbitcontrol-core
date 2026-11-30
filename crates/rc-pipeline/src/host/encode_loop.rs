@@ -2,9 +2,12 @@ use rc_capture::{CaptureBackend, CapturedFrame};
 use rc_types::{Error, Result, Timestamp};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+/// 采集交接槽合并脏区上限：超过此数量直接退化为空切片（全帧脏区），避免多次覆盖后脏区表膨胀。
+const MAX_MERGED_DIRTY_RECTS: usize = 64;
 
 /// 采集线程 → 调用方线程的消息。
 pub(super) enum CapMsg {
@@ -12,6 +15,162 @@ pub(super) enum CapMsg {
     Invalidated(rc_capture::InvalidationReason),
     Rebuilt,
     RebuildFailed(rc_capture::InvalidationReason),
+}
+
+struct CapMailboxInner {
+    ctrl: VecDeque<CapMsg>,
+    latest_frame: Option<(Box<CapturedFrame>, Vec<rc_types::Rect>)>,
+    overwritten_frames: u64,
+}
+
+/// 采集交接邮箱：
+/// - 控制事件（`Invalidated` / `Rebuilt` / `RebuildFailed`）走有序队列，绝不覆盖丢失；
+/// - 实时硬件采集源（`overwrite_stale == true`）直接覆盖旧未消费帧并立刻在锁外释放旧 GPU 纹理，
+///   消除消费端短暂抖动引起的 2–3 帧陈旧队列积压与 `CVPixelBuffer` 池耗尽；
+/// - 逻辑时钟假后端（`overwrite_stale == false`）保持原有单槽背压语义，确保确定性单测零空转。
+pub(super) struct CapMailbox {
+    inner: Mutex<CapMailboxInner>,
+}
+
+impl CapMailbox {
+    pub(super) fn new() -> Self {
+        Self {
+            inner: Mutex::new(CapMailboxInner {
+                ctrl: VecDeque::new(),
+                latest_frame: None,
+                overwritten_frames: 0,
+            }),
+        }
+    }
+
+    /// 向交接邮箱投递一帧；返回 `false` 表示停机退出。
+    pub(super) fn push_frame(
+        &self,
+        mut frame: Box<CapturedFrame>,
+        mut dirty_rects: Vec<rc_types::Rect>,
+        overwrite_stale: bool,
+        stop_flag: &AtomicBool,
+        cap_space: &(Mutex<u64>, Condvar),
+        cap_wake: &(Mutex<u64>, Condvar),
+    ) -> bool {
+        if stop_flag.load(Ordering::Acquire) {
+            return false;
+        }
+        if overwrite_stale {
+            let stale_drop = if let Ok(mut guard) = self.inner.lock() {
+                let prev = guard.latest_frame.take();
+                if let Some((old_frame, old_dirty)) = prev {
+                    let old_repeat = old_frame.is_repeat;
+                    let new_repeat = frame.is_repeat;
+                    // 若被覆盖的旧帧携带真实变化，则合并后的最新帧不得被标为重复帧。
+                    if !old_repeat {
+                        frame.is_repeat = false;
+                    }
+                    // 合并单矩形脏区提示（任一非重复帧无脏区提示时保守退回 None 全帧脏区）。
+                    frame.dirty = match (old_repeat, new_repeat, old_frame.dirty, frame.dirty) {
+                        (true, false, _, new_d) => new_d,
+                        (false, true, old_d, _) => old_d,
+                        (_, _, Some(a), Some(b)) => Some(a.union(&b)),
+                        _ => None,
+                    };
+                    // 合并真实脏区列表：重复帧不把另一非重复帧的局部脏区误退化为全帧脏区。
+                    match (old_repeat, new_repeat) {
+                        (true, false) => {}
+                        (false, true) => dirty_rects = old_dirty,
+                        _ if old_dirty.is_empty() || dirty_rects.is_empty() => {
+                            dirty_rects.clear();
+                        }
+                        _ => {
+                            dirty_rects.extend(old_dirty);
+                            if dirty_rects.len() > MAX_MERGED_DIRTY_RECTS {
+                                dirty_rects.clear();
+                            }
+                        }
+                    }
+                    guard.overwritten_frames = guard.overwritten_frames.saturating_add(1);
+                    guard.latest_frame = Some((frame, dirty_rects));
+                    Some(old_frame)
+                } else {
+                    guard.latest_frame = Some((frame, dirty_rects));
+                    None
+                }
+            } else {
+                return false;
+            };
+            // 在锁外释放旧帧（含原生 CVPixelBuffer / GPU 句柄），缩短临界区至纳秒级。
+            drop(stale_drop);
+            signal_wake(cap_wake);
+            return true;
+        }
+
+        loop {
+            if stop_flag.load(Ordering::Acquire) {
+                return false;
+            }
+            let seen_gen = cap_space.0.lock().map(|g| *g).unwrap_or(0);
+            if let Ok(mut guard) = self.inner.lock() {
+                if guard.latest_frame.is_none() {
+                    guard.latest_frame = Some((frame, dirty_rects));
+                    drop(guard);
+                    signal_wake(cap_wake);
+                    return true;
+                }
+            } else {
+                return false;
+            }
+            let (lock, cv) = cap_space;
+            if let Ok(guard) = lock.lock() {
+                if *guard == seen_gen && !stop_flag.load(Ordering::Acquire) {
+                    let _ = cv.wait_timeout(guard, Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
+    /// 无阻塞投递控制消息；收到 `Invalidated` 时顺带丢弃此前尚未消费的过期帧。
+    pub(super) fn push_ctrl(
+        &self,
+        msg: CapMsg,
+        stop_flag: &AtomicBool,
+        cap_wake: &(Mutex<u64>, Condvar),
+    ) -> bool {
+        if stop_flag.load(Ordering::Acquire) {
+            return false;
+        }
+        let stale_drop = if let Ok(mut guard) = self.inner.lock() {
+            let dropped = if matches!(msg, CapMsg::Invalidated(_)) {
+                guard.latest_frame.take()
+            } else {
+                None
+            };
+            guard.ctrl.push_back(msg);
+            dropped
+        } else {
+            return false;
+        };
+        drop(stale_drop);
+        signal_wake(cap_wake);
+        true
+    }
+
+    /// 优先消费一条控制消息；控制队列为空时取出最新帧。返回 `(msg, freed_frame_slot)`。
+    pub(super) fn pop_next(&self) -> (Option<CapMsg>, bool) {
+        let Ok(mut guard) = self.inner.lock() else {
+            return (None, false);
+        };
+        if let Some(ctrl) = guard.ctrl.pop_front() {
+            return (Some(ctrl), false);
+        }
+        if let Some((frame, dirty_rects)) = guard.latest_frame.take() {
+            return (Some(CapMsg::Frame(frame, dirty_rects)), true);
+        }
+        (None, false)
+    }
+
+    #[cfg(test)]
+    pub(super) fn overwritten_frames(&self) -> u64 {
+        self.inner.lock().map(|g| g.overwritten_frames).unwrap_or(0)
+    }
 }
 
 /// 调用方线程 → 采集线程的命令。
@@ -342,49 +501,28 @@ pub(super) fn signal_wake(wake: &(Mutex<u64>, Condvar)) {
     }
 }
 
-/// 冷/错误路径向调用方线程投递采集控制消息（避免停机时在满通道上阻塞死锁）。
+/// 冷/错误路径向调用方线程投递采集控制消息（有序且永不因帧满而阻塞）。
 pub(super) fn send_cap_ctrl_msg(
-    mut msg: CapMsg,
-    cap_tx: &SyncSender<CapMsg>,
+    msg: CapMsg,
+    cap_mailbox: &CapMailbox,
     stop_flag: &AtomicBool,
-    cap_space: &(Mutex<u64>, Condvar),
     cap_wake: &(Mutex<u64>, Condvar),
 ) -> bool {
-    loop {
-        if stop_flag.load(Ordering::Acquire) {
-            return false;
-        }
-        let seen_gen = cap_space.0.lock().map(|g| *g).unwrap_or(0);
-        match cap_tx.try_send(msg) {
-            Ok(()) => {
-                signal_wake(cap_wake);
-                return true;
-            }
-            Err(TrySendError::Full(back)) => msg = back,
-            Err(TrySendError::Disconnected(_)) => return false,
-        }
-        let (lock, cv) = cap_space;
-        if let Ok(guard) = lock.lock() {
-            if *guard == seen_gen && !stop_flag.load(Ordering::Acquire) {
-                let _ = cv.wait_timeout(guard, Duration::from_millis(5));
-            }
-        }
-    }
+    cap_mailbox.push_ctrl(msg, stop_flag, cap_wake)
 }
 
 /// 在采集线程内执行一次 `capture.rebuild()` 并汇报结果；返回 `true` 表示线程继续运行，`false` 表示退出。
 pub(super) fn run_capture_rebuild(
     capture: &mut dyn CaptureBackend,
     invalidated: &mut bool,
-    cap_tx: &SyncSender<CapMsg>,
+    cap_mailbox: &CapMailbox,
     stop_flag: &AtomicBool,
-    cap_space: &(Mutex<u64>, Condvar),
     cap_wake: &(Mutex<u64>, Condvar),
 ) -> bool {
     match capture.rebuild() {
         Ok(()) => {
             *invalidated = false;
-            send_cap_ctrl_msg(CapMsg::Rebuilt, cap_tx, stop_flag, cap_space, cap_wake)
+            send_cap_ctrl_msg(CapMsg::Rebuilt, cap_mailbox, stop_flag, cap_wake)
         }
         Err(e) => {
             let recoverable = !e.is_fatal();
@@ -396,17 +534,15 @@ pub(super) fn run_capture_rebuild(
                     .unwrap_or(rc_capture::InvalidationReason::AccessLost);
                 send_cap_ctrl_msg(
                     CapMsg::RebuildFailed(reason),
-                    cap_tx,
+                    cap_mailbox,
                     stop_flag,
-                    cap_space,
                     cap_wake,
                 )
             } else {
                 let _ = send_cap_ctrl_msg(
                     CapMsg::Invalidated(rc_capture::InvalidationReason::Unknown),
-                    cap_tx,
+                    cap_mailbox,
                     stop_flag,
-                    cap_space,
                     cap_wake,
                 );
                 false
