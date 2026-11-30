@@ -131,6 +131,9 @@ impl DeliveryTracker {
     /// 会话层的错误策略处理）。
     pub fn observe(&mut self, datagram: &[u8], now_us: u32) -> Result<()> {
         let h = rc_pipeline::host::datagram_header(datagram)?;
+        if h.flags.is_parity() {
+            return Ok(());
+        }
         let seq = h.frame_seq.0;
         // 已结案帧的迟到分片：忽略（不复活，不占在途名额）。
         if self.highest_retired.is_some_and(|r| seq <= r) {
@@ -163,19 +166,37 @@ impl DeliveryTracker {
                 .partials
                 .remove(&seq)
                 .expect("complete implies present");
-            let frame = DeliveredFrame {
-                seq: FrameSeq(seq),
-                is_idr: partial.is_idr,
-                at_us: now_us,
-            };
-            self.completed.push_back(frame);
-            if self.completed.len() > COMPLETED_HISTORY {
-                self.completed.pop_front();
-            }
-            self.last_complete = Some(frame);
-            self.retire(seq);
+            self.record_delivered_frame(FrameSeq(seq), partial.is_idr, now_us);
         }
         Ok(())
+    }
+
+    /// 当底层管线通过 FEC 恢复出整帧时，同步将 `seq` 记为已完整交付（幂等）。
+    /// 返回 `true` 表示本次推进了最新交付记录。
+    pub fn mark_delivered_external(&mut self, seq: FrameSeq, is_idr: bool, now_us: u32) -> bool {
+        if self.highest_retired.is_some_and(|r| seq.0 <= r) {
+            return false;
+        }
+        let effective_idr = self
+            .partials
+            .remove(&seq.0)
+            .map_or(is_idr, |p| p.is_idr || is_idr);
+        self.record_delivered_frame(seq, effective_idr, now_us);
+        true
+    }
+
+    fn record_delivered_frame(&mut self, seq: FrameSeq, is_idr: bool, now_us: u32) {
+        let frame = DeliveredFrame {
+            seq,
+            is_idr,
+            at_us: now_us,
+        };
+        self.completed.push_back(frame);
+        if self.completed.len() > COMPLETED_HISTORY {
+            self.completed.pop_front();
+        }
+        self.last_complete = Some(frame);
+        self.retire(seq.0);
     }
 
     /// 标记一个分片已到；idx 越界（后续分片声明的 cnt 与首片不一致）

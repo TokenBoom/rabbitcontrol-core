@@ -244,6 +244,17 @@ impl StillTileGrid {
         }
     }
 
+    /// 快速零分配检查是否存在满足静止时长且尚未细化的候选 Tile（供主循环零运动开销前置门控）。
+    pub fn has_ready_tiles(&self, now_ms: u64, still_delay_ms: u64) -> bool {
+        self.tiles.iter().any(|t| {
+            t.dirty
+                && t.last_dynamic_seq.is_some()
+                && now_ms.saturating_sub(t.last_change_ms) >= still_delay_ms
+                && !(t.last_sent_epoch == self.stream_epoch
+                    && t.refined_base_seq == t.last_dynamic_seq)
+        })
+    }
+
     /// 收集当前静止时长 `>= config.still_delay_ms` 且尚未细化的候选 Tile，
     /// 按「距光标最近优先、其次屏幕中心优先、最后行列稳定序」排序返回。
     pub fn collect_ready_tiles(

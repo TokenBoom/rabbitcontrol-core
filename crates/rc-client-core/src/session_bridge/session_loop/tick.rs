@@ -31,7 +31,7 @@ use super::{LoopStep, SessionLoopState};
 
 impl SessionLoopState<'_> {
     /// 驱动 `SessionState::Streaming` 单拍全流程（探针、切径、媒体 tick、音频、工具通道、HUD 与解码健康）。
-    pub(super) fn tick_streaming(&mut self) -> LoopStep {
+    pub(in crate::session_bridge) fn tick_streaming(&mut self) -> LoopStep {
         let now_us = u64::from((self.clock_reader)());
         if let Err(e) = self.client.pump_probes(now_us) {
             return LoopStep::ReturnErr(classify_runtime_err_end(

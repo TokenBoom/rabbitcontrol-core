@@ -58,6 +58,7 @@ fn apply_stream_patch_validates_all_fields_atomically() {
             clear_resolution: None,
             show_hud: Some(false),
             lock_on_exit: Some(true),
+            still_refinement_enabled: Some(false),
         })
         .expect("valid patch");
     assert_eq!(prefs.bitrate_preset, "30m");
@@ -67,6 +68,7 @@ fn apply_stream_patch_validates_all_fields_atomically() {
     assert_eq!(prefs.resolution_height, Some(1080));
     assert!(!prefs.show_hud);
     assert!(prefs.lock_on_exit);
+    assert!(!prefs.still_refinement_enabled);
 
     // 清除分辨率
     prefs

@@ -236,6 +236,8 @@ impl SessionLoopCtx<'_> {
         self.still_window_sent_dgrams = 0;
         self.still_window_dropped_dgrams = 0;
         self.still_last_dropped_total = self.host.transport_tx_dropped_datagrams();
+        self.still_last_encoded_frame_count = self.host.encoded_frame_count();
+        self.still_snapshot_retry_after = None;
         self.still_loss_window_at = Instant::now();
         self.last_busy = true;
         self.host.reset_clipboard_epoch();

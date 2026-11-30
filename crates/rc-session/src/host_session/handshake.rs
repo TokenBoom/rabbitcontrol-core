@@ -700,6 +700,9 @@ impl HostSession {
         self.key_batches_total = 0;
         self.frame_seq_offset = 0;
         self.last_sent_frame_seq = None;
+        self.encoded_frames_offset = 0;
+        self.fec_smoothed_loss = 0.0;
+        self.fec_active = false;
         // H6：新会话落成重置剪贴板纪元态（避免跨纪元时钟归零卡死节流窗口）。
         self.reset_clipboard_epoch();
         self.tool_rx.clear();

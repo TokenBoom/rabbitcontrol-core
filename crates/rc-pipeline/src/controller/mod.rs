@@ -20,11 +20,12 @@ use codec_swap::{
     read_clock, SwapStatus,
 };
 use rc_decode::{DecodeOutput, Decoder};
+use rc_net::reassemble::{FrameAssembler, DEFAULT_MAX_CONCURRENT_FRAMES};
 use rc_proto::{MediaHeader, HEADER_LEN};
 use rc_render::Renderer;
 use rc_trace::{Mark, Outcome, TraceCollector};
 use rc_types::{Error, FrameKind, FrameSeq, Resolution, Result, Timestamp};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -39,19 +40,6 @@ pub struct CodecDecodeFailure {
     pub codec: rc_encode::Codec,
     /// 人类可读的失败原因（来自硬件解码器构造错误或协议校验）。
     pub reason: String,
-}
-
-/// 重组中的帧。
-struct Partial {
-    cnt: u16,
-    packets: Vec<Option<Vec<u8>>>,
-    received: u16,
-    capture_ts: Timestamp,
-    /// 发送端声明的编码完成时刻（诊断对照用，重组逻辑不依赖）。
-    #[allow(dead_code)]
-    encode_done_ts: Timestamp,
-    kind: FrameKind,
-    codec: rc_encode::Codec,
 }
 
 type ClockSlot = Arc<Mutex<Option<Arc<dyn Fn() -> u32 + Send + Sync>>>>;
@@ -90,10 +78,12 @@ pub struct ControllerPipeline {
     stream_resolution: Arc<AtomicU64>,
     mode: ControllerExecMode,
     trace: TraceCollector,
-    /// 重组表（按帧序号有序，便于「新帧到达后清理旧残帧」）。
-    partials: BTreeMap<FrameSeq, Partial>,
+    /// 分片重组器 + 自适应 XOR FEC 接收恢复（并发上限 `DEFAULT_MAX_CONCURRENT_FRAMES = 2`）。
+    assembler: FrameAssembler,
     /// 已交付的最高帧序号（其后的残帧仍在等待）。
     highest_delivered: Option<FrameSeq>,
+    /// 最近交付帧是否为关键帧（供上层在 FEC 恢复出整帧时同步通知看门狗/IDR 状态机）。
+    highest_delivered_is_idr: bool,
     /// 已因过旧或超容量淘汰的最高帧序号（防止迟到分片复活已判 `LostInNetwork` 的帧）。
     highest_evicted: Option<FrameSeq>,
     /// 需要向对端请求关键帧（粘住直到成功解出一个 IDR）。
@@ -112,11 +102,6 @@ pub struct ControllerPipeline {
     /// 可选自定义解码器热切工厂（离线测试注入；生产路径默认为 `None`，走平台严格硬件解码器工厂）。
     swap_factory: DecoderSwapSlot,
 }
-
-/// 重组表的容量上限（对应 TASK.md 铁律 1：任意并发重组帧上限 = 2，与
-/// `DEFAULT_MAX_CONCURRENT_FRAMES = 2` 一致）。超过即淘汰最旧残帧并记
-/// `LostInNetwork`，禁止为了减少丢帧而调大。
-const MAX_PARTIALS: usize = 2;
 
 impl ControllerPipeline {
     /// 用工厂后端创建（auto 模式）。
@@ -201,8 +186,9 @@ impl ControllerPipeline {
             mode,
             cfg,
             stream_resolution,
-            partials: BTreeMap::new(),
+            assembler: FrameAssembler::with_fec(DEFAULT_MAX_CONCURRENT_FRAMES, true),
             highest_delivered: None,
+            highest_delivered_is_idr: false,
             highest_evicted: None,
             need_keyframe: false,
             async_chain_broken: false,
@@ -294,7 +280,7 @@ impl ControllerPipeline {
     pub fn push_datagram(&mut self, data: &[u8], now_us: u32) -> Result<bool> {
         let mut presented_now = self.drain_async_completions()?;
         let (header, payload) = MediaHeader::parse_datagram(data)?;
-        let Some(frame_codec) = header.flags.codec() else {
+        let Some(_frame_codec) = header.flags.codec() else {
             return Err(Error::Protocol {
                 offset: 26,
                 msg: format!(
@@ -304,7 +290,6 @@ impl ControllerPipeline {
             });
         };
         let seq = header.frame_seq;
-        let idx = header.packet_idx;
 
         // 重组表里不该出现已交付或已淘汰序号更小/相等的帧到达（乱序迟到包）：
         // 直接丢弃，不复活已判 LostInNetwork 的帧（若尚未入 trace 则补记 LostInNetwork）。
@@ -315,68 +300,37 @@ impl ControllerPipeline {
         }
         if let Some(ev) = self.highest_evicted {
             if seq <= ev {
-                self.mark_lost(seq, header.capture_ts);
+                if !header.flags.is_parity() {
+                    self.mark_lost(seq, header.capture_ts);
+                }
                 return Ok(presented_now);
             }
         }
 
-        let (received, cnt) = {
-            let partial = self.partials.entry(seq).or_insert_with(|| Partial {
-                cnt: header.packet_cnt,
-                packets: vec![None; header.packet_cnt as usize],
-                received: 0,
-                capture_ts: header.capture_ts,
-                encode_done_ts: header.encode_done_ts,
-                kind: if header.flags.is_idr() {
-                    FrameKind::Idr
-                } else {
-                    FrameKind::P
-                },
-                codec: frame_codec,
-            });
-            if idx >= partial.cnt {
-                return Err(Error::Protocol {
-                    offset: 20,
-                    msg: format!("packet_idx {idx} >= packet_cnt {}", partial.cnt),
-                });
-            }
-            if partial.packets[idx as usize].is_none() {
-                partial.packets[idx as usize] = Some(payload.to_vec());
-                partial.received += 1;
-            }
-            (partial.received, partial.cnt)
+        for (stale_seq, stale_ts) in self.assembler.gc_with_capture_ts(now_us) {
+            self.mark_lost(stale_seq, stale_ts);
+        }
+        let (direct_frame, evicted) = self.assembler.push_evicting(&header, payload)?;
+        for (ev_seq, ev_ts) in evicted {
+            self.mark_lost(ev_seq, ev_ts);
+        }
+        let assembled = match direct_frame {
+            Some(frame) => Some(frame),
+            None => self.assembler.try_fec_recover(header.fec_group),
         };
-        // entry 借用已随块结束释放，先仅执行容量裁剪（MAX_PARTIALS = 2）；
-        // 绝不在相邻帧首片乱序先到时立即淘汰尚未凑齐的上一帧，避免跨帧乱序引发虚假断链与 IDR 风暴。
-        self.evict_overflow();
-        if !self.partials.contains_key(&seq) {
-            return Ok(presented_now);
-        }
-
-        if received < cnt {
-            return Ok(presented_now); // P6：缺包不交付
-        }
-
-        // 凑齐：按 packet_idx 拼接（坑 4）。remove 拿所有权。
-        let Some(partial) = self.partials.remove(&seq) else {
+        let Some(assembled) = assembled else {
             return Ok(presented_now);
         };
-        // 仅在帧 `seq` 完整凑齐并交付后，淘汰更老且已永远无需等待的残帧（判 LostInNetwork）。
-        self.evict_older_than(seq);
-        let mut payload_all = Vec::with_capacity(
-            partial
-                .packets
-                .iter()
-                .map(|p| p.as_ref().map_or(0, |v| v.len()))
-                .sum(),
-        );
-        for bytes in partial.packets.iter().flatten() {
-            payload_all.extend_from_slice(bytes);
+        for (ev_seq, ev_ts) in self.assembler.evict_older_than(assembled.seq) {
+            self.mark_lost(ev_seq, ev_ts);
         }
-        let capture_ts = partial.capture_ts;
-        let kind = partial.kind;
-        let codec = partial.codec;
+        let seq = assembled.seq;
+        let payload_all = assembled.data;
+        let capture_ts = assembled.capture_ts;
+        let kind = assembled.kind;
+        let codec = assembled.codec;
         self.highest_delivered = Some(seq);
+        self.highest_delivered_is_idr = kind == FrameKind::Idr;
 
         match &mut self.mode {
             ControllerExecMode::Sync {
@@ -593,6 +547,11 @@ impl ControllerPipeline {
         self.highest_delivered
     }
 
+    /// 最近一次交付帧是否为 IDR 关键帧。
+    pub fn highest_delivered_is_idr(&self) -> bool {
+        self.highest_delivered_is_idr
+    }
+
     /// 会话收尾：在途残帧判 `LostInNetwork`，冲刷解码器。
     pub fn shutdown(&mut self) {
         self.finish_in_flight();
@@ -633,34 +592,13 @@ impl ControllerPipeline {
     /// 把仍在重组表的残帧全部判 `LostInNetwork`（截断兜底，保证
     /// `unfinished == 0`）。60 秒会话结束时在途最多个位数帧。
     pub fn finish_in_flight(&mut self) {
-        let seqs: Vec<FrameSeq> = self.partials.keys().copied().collect();
-        for seq in seqs {
-            let p = self.partials.remove(&seq).expect("key just collected");
+        for (seq, capture_ts) in self.assembler.drain_in_flight() {
             self.highest_evicted = Some(self.highest_evicted.map_or(seq, |prev| prev.max(seq)));
             let f = self.trace.begin(seq);
-            f.mark(Mark::Captured, p.capture_ts);
+            f.mark(Mark::Captured, capture_ts);
             // 无真实到达时刻，用采集时刻占位（该帧从未凑齐）。
-            f.mark(Mark::Received, Timestamp(p.capture_ts.0));
+            f.mark(Mark::Received, Timestamp(capture_ts.0));
             f.finish(Outcome::LostInNetwork);
-        }
-    }
-
-    /// 把重组表容量压回 `MAX_PARTIALS`（= 2）上限内（超限时淘汰最旧残帧并判 LostInNetwork）。
-    fn evict_overflow(&mut self) {
-        while self.partials.len() > MAX_PARTIALS {
-            let oldest = *self.partials.keys().next().expect("non-empty");
-            let p = self.partials.remove(&oldest).expect("key exists");
-            self.mark_lost(oldest, p.capture_ts);
-        }
-        debug_assert!(self.partials.len() <= MAX_PARTIALS);
-    }
-
-    /// 完整帧 `upto` 凑齐交付后，淘汰序号更小的残帧：判 LostInNetwork。
-    fn evict_older_than(&mut self, upto: FrameSeq) {
-        let stale: Vec<FrameSeq> = self.partials.range(..upto).map(|(k, _)| *k).collect();
-        for seq in stale {
-            let p = self.partials.remove(&seq).expect("key from range");
-            self.mark_lost(seq, p.capture_ts);
         }
     }
 

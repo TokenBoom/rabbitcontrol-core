@@ -16,7 +16,8 @@ rc-capture = { path = "../rc-capture" }
 rc-encode = { path = "../rc-encode" }
 rc-decode = { path = "../rc-decode" }
 rc-render = { path = "../rc-render" }
+rc-proto = { path = "../rc-proto" }
 rand = "0.8"
 
 [dev-dependencies]
-rc-proto = { path = "../rc-proto" }
+rc-fec = { path = "../rc-fec" }

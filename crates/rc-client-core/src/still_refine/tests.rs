@@ -696,3 +696,70 @@ fn qoi_run_updates_index_like_reference_and_receiver_rejects_header_mismatch_zer
     );
     assert_eq!(receiver.metrics().drop_stale_count, 1);
 }
+
+#[test]
+fn host_still_refine_should_collect_snapshot_zero_overhead_and_input_dwell_gate() {
+    let mut ctrl = HostStillRefineController::new(1, 256, 128, true);
+    assert!(!ctrl.should_collect_snapshot(1000));
+
+    ctrl.on_client_media_caps(
+        Some(&RefinementCapability {
+            supported: true,
+            true_rgb_capture: true,
+            formats: vec!["qoi".to_string()],
+        }),
+        CodecSelectionPref::Auto,
+    );
+    ctrl.update_network(14_000_000, 0.0);
+    // 无脏区前不触发采集。
+    assert!(!ctrl.should_collect_snapshot(1000));
+
+    // 动态帧持续运动期：未满 500ms 静止窗口前必须返回 false。
+    ctrl.on_dynamic_frame(100, 1, &[]);
+    assert!(!ctrl.should_collect_snapshot(599));
+    // 输入抢占在 400ms 重置静止计时：即使距动态帧已过 500ms（t=600），仍不得在输入冷却期内采集。
+    ctrl.on_input_event_at(400);
+    assert!(!ctrl.should_collect_snapshot(600));
+    assert!(!ctrl.should_collect_snapshot(899));
+    assert!(ctrl.should_collect_snapshot(900));
+
+    // 尺寸不匹配帧安全返回 0，不污染网格。
+    let bad_frame = CpuFrame {
+        width: 128,
+        height: 128,
+        format: PixelFormat::Bgra8,
+        stride: 128 * 4,
+        data: make_text_edge_pixels(128, 128),
+    };
+    assert_eq!(
+        ctrl.collect_and_enqueue_from_frame(900, None, &bad_frame),
+        0
+    );
+    assert!(ctrl.should_collect_snapshot(900));
+
+    // 正常采集入队后（pending_len > 0），出队期间不再重复触发快照采集。
+    let frame = CpuFrame {
+        width: 256,
+        height: 128,
+        format: PixelFormat::Bgra8,
+        stride: 256 * 4,
+        data: make_text_edge_pixels(256, 128),
+    };
+    assert_eq!(ctrl.collect_and_enqueue_from_frame(900, None, &frame), 2);
+    assert!(!ctrl.should_collect_snapshot(900));
+
+    // 排空后全部 Tile 已细化，稳态下持续返回 false（零开销）。
+    assert!(ctrl.poll_next_display_ctrl_msg(900).is_none());
+    let mut t = 1000u64;
+    while ctrl.pacer().pending_len() > 0 {
+        let _ = ctrl.poll_next_display_ctrl_msg(t);
+        t += 100;
+    }
+    assert_eq!(ctrl.grid().refined_tile_count(), 2);
+    assert!(!ctrl.should_collect_snapshot(t));
+
+    // 关闭开关时直接返回 false。
+    ctrl.on_dynamic_frame(t, 2, &[]);
+    ctrl.on_still_refine_config(false);
+    assert!(!ctrl.should_collect_snapshot(t + 1000));
+}

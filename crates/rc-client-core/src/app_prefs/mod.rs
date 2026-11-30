@@ -88,6 +88,8 @@ pub struct StreamPrefsPatch {
     pub show_hud: Option<bool>,
     /// 可选「退出时锁定被控端」开关。
     pub lock_on_exit: Option<bool>,
+    /// 可选「静止画面无损文字锐化补帧」开关。
+    pub still_refinement_enabled: Option<bool>,
 }
 
 /// 被控端防窥模式与静音偏好的增量补丁。
@@ -277,6 +279,9 @@ impl AppPrefs {
         }
         if let Some(lock_on_exit) = patch.lock_on_exit {
             self.lock_on_exit = lock_on_exit;
+        }
+        if let Some(enabled) = patch.still_refinement_enabled {
+            self.still_refinement_enabled = enabled;
         }
         Ok(())
     }

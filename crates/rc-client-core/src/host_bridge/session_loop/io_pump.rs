@@ -85,15 +85,27 @@ impl SessionLoopCtx<'_> {
 
     pub(super) fn update_still_refine_on_tick(&mut self, r: &rc_session::HostTickReport) {
         // 修正 #5：收到任意输入事件或产出新动态帧时，毫秒级立即抢占清空待发静止补帧并推进状态机。
+        let now_ms =
+            u64::try_from(self.session_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         if r.events_injected > 0 {
-            self.still_refine.on_input_event();
+            self.still_refine.on_input_event_at(now_ms);
+            self.still_snapshot_retry_after = None;
         }
-        if r.datagrams_sent > 0 {
-            let now_ms =
-                u64::try_from(self.session_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let seq = self.host.last_sent_frame_seq().unwrap_or(0);
+        let cur_encoded_frames = self.host.encoded_frame_count();
+        let frame_activity =
+            cur_encoded_frames != self.still_last_encoded_frame_count || r.datagrams_sent > 0;
+        if frame_activity {
+            self.still_last_encoded_frame_count = cur_encoded_frames;
+            self.still_snapshot_retry_after = None;
+            let seq = self
+                .host
+                .last_sent_frame_seq()
+                .unwrap_or(cur_encoded_frames)
+                .max(cur_encoded_frames);
             self.still_refine
                 .on_dynamic_frame(now_ms, seq, self.host.last_dirty_rects());
+        }
+        if r.datagrams_sent > 0 {
             self.still_window_sent_dgrams = self
                 .still_window_sent_dgrams
                 .saturating_add(r.datagrams_sent as u64);
@@ -476,6 +488,47 @@ impl SessionLoopCtx<'_> {
         } else {
             self.pending_portmap_tx.clear();
         }
+        //    M9：当文件/端口映射/更新中转通道存在背压待重试帧或 Stream A 发送队列深度达高水位时，提前让渡跳过音频与静态补帧避免加剧 Stream A 拥塞。
+        let stream_a_congested = !self.pending_file_tx.is_empty()
+            || !self.pending_portmap_tx.is_empty()
+            || !self.pending_update_tx.is_empty()
+            || self.host.transport_reliable_tx_queued_len() >= 16;
+
+        // 3.5) 静止无损 Tile 补帧：零运动开销门控，仅在双端激活且静止窗口已就绪时抓帧编码并限速出队。
+        if !self.host.is_media_paused() && !stream_a_congested && self.pending_display_tx.is_empty()
+        {
+            let now_ms =
+                u64::try_from(self.session_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let retry_ok = self
+                .still_snapshot_retry_after
+                .map_or(true, |deadline| Instant::now() >= deadline);
+            if retry_ok && self.still_refine.should_collect_snapshot(now_ms) {
+                match self.host.snapshot_still_frame() {
+                    Some(frame) => {
+                        let enqueued = self
+                            .still_refine
+                            .collect_and_enqueue_from_frame(now_ms, None, &frame);
+                        if enqueued == 0 {
+                            self.still_snapshot_retry_after =
+                                Some(Instant::now() + Duration::from_millis(100));
+                        } else {
+                            self.still_snapshot_retry_after = None;
+                        }
+                    }
+                    None => {
+                        self.still_snapshot_retry_after =
+                            Some(Instant::now() + Duration::from_millis(100));
+                    }
+                }
+            }
+            if let Some(msg) = self.still_refine.poll_next_display_ctrl_msg(now_ms) {
+                if let Some(payload) = display_ctrl::encode_display_ctrl(&msg) {
+                    self.pending_display_tx.push_transient(payload);
+                    *tools_busy = true;
+                }
+            }
+        }
+
         if self.pending_display_tx.flush(
             MAX_TOOL_FRAMES_PER_TICK,
             |frame| {
@@ -498,13 +551,6 @@ impl SessionLoopCtx<'_> {
         }
 
         // 4) 系统音频采集 → IMA-ADPCM 编码 → AudioFramePacket 发送。
-        //    M9：当文件/端口映射/更新中转通道存在背压待重试帧或 Stream A 发送队列深度达高水位时，提前让渡跳过音频与静态补帧避免加剧 Stream A 拥塞。
-        let stream_a_congested = !self.pending_file_tx.is_empty()
-            || !self.pending_portmap_tx.is_empty()
-            || !self.pending_update_tx.is_empty()
-            || self.host.transport_reliable_tx_queued_len() >= 16;
-        // 3.5) 静止无损 Tile 补帧发送循环暂由 Track B 接管；保留 `still_refine` 模块与协议兼容，此处不再在主循环空闲拍轮询发射。
-        let _ = stream_a_congested;
         if self.host.is_media_paused() {
             false
         } else {

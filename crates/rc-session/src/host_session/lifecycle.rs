@@ -727,6 +727,9 @@ impl HostSession {
         }
         // ③ 停编码线程（排空已提交请求）。
         p.shutdown();
+        self.encoded_frames_offset = self
+            .encoded_frames_offset
+            .saturating_add(p.encoded_frame_count());
         // ④ 末轮 tick 收编码完成并发送。
         if let Ok(Some(mut datagrams)) = p.tick((self.clock)()) {
             stamp_and_track_datagrams(

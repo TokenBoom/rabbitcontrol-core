@@ -54,11 +54,13 @@ impl ClientSession {
             // 标记直接减 Presented（坑 1；trace 的 Captured 写入的
             // 也是 host 域值，两者同源，但换算必须显式走偏移）。
             if let Ok(h) = rc_pipeline::host::datagram_header(data) {
-                self.frame_headers
-                    .insert(h.frame_seq.0, (h.capture_ts.0, h.encode_done_ts.0));
-                while self.frame_headers.len() > FRAME_HEADER_CAP {
-                    let oldest = *self.frame_headers.keys().next().expect("非空");
-                    self.frame_headers.remove(&oldest);
+                if !h.flags.is_parity() {
+                    self.frame_headers
+                        .insert(h.frame_seq.0, (h.capture_ts.0, h.encode_done_ts.0));
+                    while self.frame_headers.len() > FRAME_HEADER_CAP {
+                        let oldest = *self.frame_headers.keys().next().expect("非空");
+                        self.frame_headers.remove(&oldest);
+                    }
                 }
             }
             // T16：先观察（tracker 顺带解析头部补可见性，管线 API
@@ -66,19 +68,32 @@ impl ClientSession {
             // 非法同源，同一停机纪律（S8 宁拒收）。
             let before = self.tracker.last_complete().map(|f| (f.seq, f.at_us));
             self.tracker.observe(data, now)?;
-            self.pipeline
-                .as_mut()
-                .expect("Streaming implies pipeline")
-                .push_datagram(data, now)?;
+            let pipeline = self.pipeline.as_mut().expect("Streaming implies pipeline");
+            let prev_delivered = pipeline.highest_delivered_seq();
+            pipeline.push_datagram(data, now)?;
+            let new_delivered = pipeline.highest_delivered_seq();
+            let new_delivered_idr = pipeline.highest_delivered_is_idr();
             report.datagrams_pushed += 1;
             report.busy = true;
-            // T16：凑齐完整帧 → 喂看门狗与 IdrController
+            // T16：凑齐完整帧（直收或 FEC 恢复）→ 喂看门狗与 IdrController
             // （ack 关联确认，两通道无序的兜底数据源）。
             let after = self.tracker.last_complete();
             if after.map(|f| (f.seq, f.at_us)) != before {
                 let frame = after.expect("changed implies some");
                 self.watchdog.on_frame_complete(now);
                 self.idr.on_frame_complete(frame);
+            } else if new_delivered != prev_delivered {
+                if let Some(seq) = new_delivered {
+                    if self
+                        .tracker
+                        .mark_delivered_external(seq, new_delivered_idr, now)
+                    {
+                        if let Some(frame) = self.tracker.last_complete() {
+                            self.watchdog.on_frame_complete(now);
+                            self.idr.on_frame_complete(frame);
+                        }
+                    }
+                }
             }
         } else {
             self.unknown_datagrams_dropped += 1;

@@ -152,6 +152,8 @@ pub(super) struct SessionLoopCtx<'a> {
     pub(super) still_window_sent_dgrams: u64,
     pub(super) still_window_dropped_dgrams: u64,
     pub(super) still_last_dropped_total: u64,
+    pub(super) still_last_encoded_frame_count: u64,
+    pub(super) still_snapshot_retry_after: Option<Instant>,
     pub(super) hevc_runtime_failed: bool,
     pub(super) base_hevc_supported: bool,
 
@@ -399,6 +401,14 @@ impl<'a> SessionLoopCtx<'a> {
             codec_selector::cached_or_platform_encode_caps(hardware_media_active);
 
         let codec_negotiator = HostCodecNegotiator::new(host_encode_caps.clone());
+        #[cfg(test)]
+        let host_refinement_supported =
+            codec_selector::cached_or_platform_refinement_caps(hardware_media_active).supported
+                || media_override
+                    .as_ref()
+                    .and_then(|ov| ov.platform.as_ref())
+                    .is_some_and(|p| p.refinement_supported);
+        #[cfg(not(test))]
         let host_refinement_supported =
             codec_selector::cached_or_platform_refinement_caps(hardware_media_active).supported;
         let init_stream_dims = host
@@ -412,6 +422,7 @@ impl<'a> SessionLoopCtx<'a> {
             host_refinement_supported,
         );
         let still_last_dropped_total = host.transport_tx_dropped_datagrams();
+        let still_last_encoded_frame_count = host.encoded_frame_count();
 
         #[cfg(test)]
         let base_hevc_supported = (hardware_media_active && rc_pipeline::platform_supports_hevc())
@@ -527,6 +538,8 @@ impl<'a> SessionLoopCtx<'a> {
             still_window_sent_dgrams: 0,
             still_window_dropped_dgrams: 0,
             still_last_dropped_total,
+            still_last_encoded_frame_count,
+            still_snapshot_retry_after: None,
             hevc_runtime_failed: false,
             base_hevc_supported,
             last_reported_screen_state: None,

@@ -859,7 +859,11 @@ fn reordered_adjacent_frame_packets_do_not_kill_previous_partial() {
     ctrl.push_datagram(&p3[0], 48_200).expect("seq3 pkt0");
     ctrl.push_datagram(&p4[0], 64_200).expect("seq4 pkt0");
     ctrl.push_datagram(&p5[0], 80_200).expect("seq5 pkt0");
-    assert_eq!(ctrl.partials.len(), 2, "并发残帧上限必须严格保持 <= 2");
+    assert_eq!(
+        ctrl.assembler.in_flight_frames(),
+        2,
+        "并发残帧上限必须严格保持 <= 2"
+    );
     assert!(
         ctrl.take_keyframe_request(),
         "超出 MAX_PARTIALS 淘汰最旧残帧后应请求关键帧"

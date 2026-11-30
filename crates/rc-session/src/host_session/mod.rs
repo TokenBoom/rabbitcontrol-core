@@ -285,6 +285,12 @@ pub struct HostSession {
     client_idle_timeout_us: u64,
     /// `BwProbeRequest` 突发期间临时抬高 pacing 速率，Pacer 排空后自动恢复常规速率。
     bw_probe_pacing_boost: bool,
+    /// 热切换/暂停重建前的累计已提交编码帧数（保持 `encoded_frame_count()` 跨重建单调不减）。
+    encoded_frames_offset: u64,
+    /// 自适应 XOR FEC 平滑观测丢包率（EMA，`0.0..=1.0`）。
+    fec_smoothed_loss: f32,
+    /// 自适应 XOR FEC 死区滞回状态（`true` 时允许发冗余包，`<= 0.5%` 退出，`>= 1.0%` 开启）。
+    fec_active: bool,
 }
 
 impl Drop for HostSession {
@@ -393,6 +399,9 @@ impl HostSession {
             last_client_rx_us: None,
             client_idle_timeout_us: 0,
             bw_probe_pacing_boost: false,
+            encoded_frames_offset: 0,
+            fec_smoothed_loss: 0.0,
+            fec_active: false,
         })
     }
 
@@ -484,6 +493,9 @@ impl HostSession {
             last_client_rx_us: None,
             client_idle_timeout_us: 0,
             bw_probe_pacing_boost: false,
+            encoded_frames_offset: 0,
+            fec_smoothed_loss: 0.0,
+            fec_active: false,
         })
     }
 
@@ -600,10 +612,12 @@ impl HostSession {
         // ② 管线一拍：产出的数据报当拍发完（S7）；纯工具模式暂停期间跳过采集/编码。
         if !poll_outcome.dirty && poll_outcome.bye.is_none() && !poll_outcome.disconnected {
             if !self.media_paused {
+                let effective_fec_loss = self.update_fec_loss_rate();
                 let effective_payload = self.effective_max_packet_payload();
                 let produced = match self.pipeline.as_mut() {
                     Some(p) => {
                         p.set_max_packet_payload(effective_payload);
+                        p.set_fec_loss_rate(effective_fec_loss);
                         p.tick((self.clock)())?
                     }
                     None => None,
@@ -817,6 +831,62 @@ impl HostSession {
     /// 最近一帧采集经 `CaptureBackend::last_dirty_rects` 上报的真实脏区矩形列表（无活跃管线时为空）。
     pub fn last_dirty_rects(&self) -> &[rc_types::Rect] {
         self.pipeline.as_ref().map_or(&[], |p| p.last_dirty_rects())
+    }
+
+    /// 按需截取当前静帧快照（零运动期拷贝开销；无活跃管线或无快照源时返回 `None`）。
+    pub fn snapshot_still_frame(&self) -> Option<rc_capture::CpuFrame> {
+        self.pipeline
+            .as_ref()
+            .filter(|_| self.pipeline_alive)
+            .and_then(HostPipeline::snapshot_still_frame)
+    }
+
+    /// 累计已提交编码的非重复帧数（跨热切换/暂停重建单调不减，供静帧补帧低成本检测画面活动）。
+    pub fn encoded_frame_count(&self) -> u64 {
+        let cur = self
+            .pipeline
+            .as_ref()
+            .filter(|_| self.pipeline_alive)
+            .map_or(0, HostPipeline::encoded_frame_count);
+        self.encoded_frames_offset.saturating_add(cur)
+    }
+
+    /// 当前自适应 XOR FEC 是否处于开启状态（经滞回死区裁定）。
+    pub fn fec_active(&self) -> bool {
+        self.fec_active
+    }
+
+    /// 当前平滑观测传输丢包率（`0.0..=1.0`）。
+    pub fn fec_smoothed_loss(&self) -> f32 {
+        self.fec_smoothed_loss
+    }
+
+    /// 采样底层传输丢包率并按滞回死区（`<= 0.5%` 置 0、`>= 1.0%` 开启）输出生效 FEC 丢包率。
+    pub(super) fn update_fec_loss_rate(&mut self) -> f32 {
+        const FEC_DISABLE_THRESHOLD: f32 = 0.005;
+        const FEC_ENABLE_THRESHOLD: f32 = 0.01;
+        const LOSS_EMA_ALPHA: f32 = 0.25;
+
+        let raw = self.transport.as_ref().map_or(0.0, |t| t.stats().loss_rate);
+        let sample = if raw.is_finite() {
+            raw.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.fec_smoothed_loss =
+            LOSS_EMA_ALPHA * sample + (1.0 - LOSS_EMA_ALPHA) * self.fec_smoothed_loss;
+        if self.fec_active {
+            if self.fec_smoothed_loss <= FEC_DISABLE_THRESHOLD {
+                self.fec_active = false;
+            }
+        } else if self.fec_smoothed_loss >= FEC_ENABLE_THRESHOLD {
+            self.fec_active = true;
+        }
+        if self.fec_active {
+            self.fec_smoothed_loss
+        } else {
+            0.0
+        }
     }
 
     /// 当前底层传输层的发送队列积压字节数（无活跃传输层时返回 0）。

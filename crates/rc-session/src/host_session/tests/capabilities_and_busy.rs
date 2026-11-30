@@ -571,3 +571,249 @@ fn host_on_set_bitrate_dispatches_manual_vs_probe_to_encoder() {
 
     host.close(ByeReason::Normal).expect("close");
 }
+
+#[test]
+fn host_fec_loss_hysteresis_zero_overhead_and_deadband() {
+    struct LossAdjustableTransport {
+        inner: MockTransport,
+        loss_bits: Arc<std::sync::atomic::AtomicU32>,
+    }
+    impl Transport for LossAdjustableTransport {
+        fn send_datagram(&mut self, data: &[u8]) -> Result<()> {
+            self.inner.send_datagram(data)
+        }
+        fn send_reliable(&mut self, data: &[u8]) -> Result<()> {
+            self.inner.send_reliable(data)
+        }
+        fn poll(&mut self, timeout: Duration) -> Result<Vec<NetEvent>> {
+            self.inner.poll(timeout)
+        }
+        fn stats(&self) -> rc_net::NetStats {
+            rc_net::NetStats {
+                loss_rate: f32::from_bits(self.loss_bits.load(Ordering::Relaxed)),
+                ..rc_net::NetStats::default()
+            }
+        }
+    }
+
+    let loss_bits = Arc::new(std::sync::atomic::AtomicU32::new(0.0f32.to_bits()));
+    let mut mock = MockTransport::new();
+    mock.deliver_reliable(&hello_msg(caps(), proto::AuthMethod::None));
+    let handle = mock.clone();
+    let transport = LossAdjustableTransport {
+        inner: mock,
+        loss_bits: Arc::clone(&loss_bits),
+    };
+
+    let (inj, _events) = RecordingInjector::new();
+    let large_enc = Box::new(
+        rc_encode::FakeEncoder::with_tuning(
+            rc_encode::EncoderConfig {
+                resolution: rc_types::Resolution::new(64, 64),
+                fps: 30,
+                bitrate_bps: 1_000_000,
+                ..rc_encode::EncoderConfig::default()
+            },
+            100,
+            6_000,
+        )
+        .expect("fake enc"),
+    );
+    let mut host = HostSession::with_parts(
+        host_cfg(Box::new(inj)),
+        Box::new(transport),
+        fake_capture(FakeContent::Dynamic),
+        large_enc,
+        zero_clock(),
+    )
+    .expect("with_parts");
+    host.handshake().expect("handshake");
+
+    // 1) 洁净链路（0.0% / 0.4% <= 0.5%）：fec_active=false，发出零个 PARITY 包。
+    loss_bits.store(0.004f32.to_bits(), Ordering::Relaxed);
+    for _ in 0..8 {
+        host.tick(Duration::ZERO).expect("tick clean");
+        host.pipeline().wait_event(Duration::from_millis(5));
+    }
+    assert!(!host.fec_active(), "0.4% <= 0.5% 不得激活 FEC");
+    assert_eq!(host.pipeline().fec_loss_rate(), 0.0);
+    assert!(
+        handle
+            .datagrams_sent()
+            .iter()
+            .all(|d| !rc_pipeline::host::datagram_header(d)
+                .expect("hdr")
+                .flags
+                .is_parity()),
+        "fec_active=false 时绝不得发送任何 PARITY 包"
+    );
+
+    // 2) 升至 3% 丢包：平滑越过 1.0% 后开启 FEC，随后发出 PARITY 包。
+    loss_bits.store(0.03f32.to_bits(), Ordering::Relaxed);
+    for _ in 0..10 {
+        host.tick(Duration::ZERO).expect("tick 3%");
+        host.pipeline().wait_event(Duration::from_millis(5));
+    }
+    assert!(host.fec_active(), "3% 丢包必须激活 FEC");
+    assert!(host.pipeline().fec_loss_rate() >= 0.01);
+    let sent_before_deadband = handle.datagrams_sent().len();
+    assert!(
+        handle.datagrams_sent()[..]
+            .iter()
+            .any(|d| rc_pipeline::host::datagram_header(d)
+                .expect("hdr")
+                .flags
+                .is_parity()),
+        "FEC 开启后对 >=4 片帧应发出 PARITY 包"
+    );
+
+    // 3) 跌入死区（0.7%，介于 0.5% 与 1.0% 之间）：保持激活不抖动。
+    loss_bits.store(0.007f32.to_bits(), Ordering::Relaxed);
+    for _ in 0..30 {
+        host.tick(Duration::ZERO).expect("tick deadband");
+    }
+    assert!(
+        host.fec_active(),
+        "死区 0.7% 内应维持开启，防止来回切换抖动"
+    );
+
+    // 4) 恢复洁净（0.0%）：平滑回落至 <= 0.5% 后关闭 FEC，后续帧零冗余。
+    loss_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+    for _ in 0..30 {
+        host.tick(Duration::ZERO).expect("tick recover");
+    }
+    assert!(!host.fec_active(), "回落至 <= 0.5% 后应关闭 FEC");
+    assert_eq!(host.pipeline().fec_loss_rate(), 0.0);
+    let idx_after_off = handle.datagrams_sent().len().max(sent_before_deadband);
+    for _ in 0..5 {
+        host.tick(Duration::ZERO).expect("tick post-off");
+        host.pipeline().wait_event(Duration::from_millis(5));
+    }
+    assert!(
+        handle.datagrams_sent()[idx_after_off..].iter().all(|d| {
+            !rc_pipeline::host::datagram_header(d)
+                .expect("hdr")
+                .flags
+                .is_parity()
+        }),
+        "FEC 关闭后不得继续发出 PARITY 包"
+    );
+
+    host.close(ByeReason::Normal).expect("close");
+}
+
+#[test]
+fn host_session_snapshot_still_frame_and_monotonic_encoded_frame_count() {
+    use rc_capture::{CpuFrame, FakeBackend, FakeBackendConfig, StillSnapshotSource};
+    use rc_types::{DisplayId, PixelFormat, Resolution};
+
+    struct StaticSource(CpuFrame);
+    impl StillSnapshotSource for StaticSource {
+        fn snapshot_still_frame(&self) -> Option<CpuFrame> {
+            Some(self.0.clone())
+        }
+    }
+
+    let expected = CpuFrame {
+        width: 4,
+        height: 4,
+        format: PixelFormat::Bgra8,
+        stride: 16,
+        data: vec![0x99; 64],
+    };
+    let cap = FakeBackend::new(FakeBackendConfig {
+        display: DisplayInfo {
+            id: DisplayId(0),
+            resolution: Resolution::new(64, 64),
+            scale: 1.0,
+            hdr: false,
+        },
+        fps: 30,
+        content: FakeContent::Dynamic,
+        dirty_rect: None,
+    })
+    .expect("fake cap")
+    .with_still_snapshot_source(Arc::new(StaticSource(expected.clone())));
+
+    let (inj, _events) = RecordingInjector::new();
+    let mut mock = MockTransport::new();
+    mock.deliver_reliable(&hello_msg(caps(), proto::AuthMethod::None));
+    let mut host = HostSession::with_parts(
+        host_cfg(Box::new(inj)),
+        Box::new(mock),
+        Box::new(cap),
+        fake_encoder(),
+        zero_clock(),
+    )
+    .expect("with_parts");
+    host.handshake().expect("handshake");
+
+    let snap = host
+        .snapshot_still_frame()
+        .expect("HostSession 应透传 snapshot_still_frame");
+    assert_eq!(snap.data, expected.data);
+
+    for _ in 0..50 {
+        let r = host.tick(Duration::ZERO).expect("tick");
+        if r.datagrams_sent > 0 {
+            break;
+        }
+        host.pipeline().wait_event(Duration::from_millis(5));
+    }
+    let before_reconfig = host.encoded_frame_count();
+    assert!(before_reconfig >= 1);
+
+    host.reconfigure_stream(128, 128, Some(30), None)
+        .expect("reconfigure");
+    assert!(
+        host.encoded_frame_count() >= before_reconfig,
+        "encoded_frame_count 跨管线重建必须保持单调不减"
+    );
+
+    host.close(ByeReason::Normal).expect("close");
+    assert!(host.snapshot_still_frame().is_none());
+    assert!(host.encoded_frame_count() >= before_reconfig);
+}
+
+#[test]
+fn stamp_and_track_datagrams_preserves_odd_packet_fec_recovery() {
+    use rc_fec::FecConfig;
+    use rc_net::fec_adapter::FecSender;
+    use rc_net::reassemble::{FrameAssembler, DEFAULT_MAX_CONCURRENT_FRAMES};
+    use rc_proto::{split_frame_with_flags, HeaderFlags, MediaHeader};
+    use rc_types::{FrameKind, FrameSeq, Timestamp};
+
+    let mut sender = FecSender::new(FecConfig::default());
+    let payload: Vec<u8> = (0..5000u32).map(|i| (i % 239) as u8).collect();
+    let pkts = split_frame_with_flags(
+        FrameSeq(1),
+        FrameKind::P,
+        HeaderFlags::empty().with_codec(rc_encode::Codec::H264),
+        Timestamp(5_000),
+        Timestamp(6_000),
+        0,
+        &payload,
+        1088,
+    );
+    assert_eq!(pkts.len() % 2, 1, "需奇数个数据包以覆盖 XOR 奇偶校验分支");
+    let mut wire = sender.wrap_frame(FrameSeq(1), pkts, 0.03);
+    let mut last_seq = None;
+    crate::host_session::stream_reconfig::stamp_and_track_datagrams(&mut wire, 100, &mut last_seq);
+    assert_eq!(last_seq, Some(101));
+
+    let mut asm = FrameAssembler::with_fec(DEFAULT_MAX_CONCURRENT_FRAMES, true);
+    asm.gc(0);
+    for (idx, d) in wire.iter().enumerate() {
+        if idx == 2 {
+            continue; // drop packet 2
+        }
+        let (h, body) = MediaHeader::parse_datagram(d).expect("parse");
+        assert!(asm.push_evicting(&h, body).expect("push").0.is_none());
+    }
+    let (parity_h, _) = MediaHeader::parse_datagram(wire.last().unwrap()).expect("parity hdr");
+    let recovered = asm
+        .try_fec_recover(parity_h.fec_group)
+        .expect("热切偏移后的奇数片帧必须能通过 FEC 完整恢复");
+    assert_eq!(recovered.seq, FrameSeq(101));
+    assert_eq!(recovered.data, payload);
+}

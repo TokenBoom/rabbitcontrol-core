@@ -23,8 +23,8 @@
 
 use std::collections::HashMap;
 
-use rc_proto::MediaHeader;
-use rc_types::{FrameKind, FrameSeq, Timestamp};
+use rc_proto::{Codec, MediaHeader};
+use rc_types::{Error, FrameKind, FrameSeq, Result, Timestamp};
 
 use crate::fec_adapter::FecReceiver;
 
@@ -42,6 +42,8 @@ pub struct AssembledFrame {
     pub seq: FrameSeq,
     /// 帧类型（IDR / P）
     pub kind: FrameKind,
+    /// 帧编码格式（来自首达分片包头标志位）
+    pub codec: Codec,
     /// 采集时刻（来自分片包头）
     pub capture_ts: Timestamp,
     /// 编码完成时刻（来自分片包头）
@@ -53,6 +55,7 @@ pub struct AssembledFrame {
 /// 一个未凑齐的帧的部分状态。
 struct PartialFrame {
     kind: FrameKind,
+    codec: Codec,
     capture_ts: Timestamp,
     encode_done_ts: Timestamp,
     /// 总分片数（来自包头，同一帧的所有分片一致）
@@ -64,6 +67,9 @@ struct PartialFrame {
     /// 首个分片到达时的采样时钟（微秒，来自 gc 注入）
     first_seen_us: u32,
 }
+
+/// 淘汰残帧清单：每条记录为 `(帧序号, 采集时间戳)`。
+pub type EvictedFrames = Vec<(FrameSeq, Timestamp)>;
 
 /// 按 frame_seq 累积分片，凑齐后交付完整帧。
 pub struct FrameAssembler {
@@ -136,6 +142,144 @@ impl FrameAssembler {
         }
     }
 
+    /// 投入一个已解析的包（淘汰最旧超限残帧的在线管线语义）。
+    ///
+    /// 返回 `(Option<完整帧>, 被容量淘汰或因新帧交付淘汰的旧残帧列表)`。
+    pub fn push_evicting(
+        &mut self,
+        header: &MediaHeader,
+        payload: &[u8],
+    ) -> Result<(Option<AssembledFrame>, EvictedFrames)> {
+        if self.fec_enabled {
+            self.fec.observe(header, payload);
+        }
+        if header.flags.is_parity() {
+            return Ok((None, Vec::new()));
+        }
+        let seq = header.frame_seq.0;
+        let idx = header.packet_idx as usize;
+        let cnt = header.packet_cnt as usize;
+        if cnt == 0 || idx >= cnt {
+            return Err(Error::Protocol {
+                offset: 20,
+                msg: format!("packet_idx {idx} >= packet_cnt {cnt}"),
+            });
+        }
+        if self.highest_retired.is_some_and(|h| seq <= h) {
+            return Ok((None, Vec::new()));
+        }
+
+        if let Some(f) = self.frames.get_mut(&seq) {
+            if idx >= f.packet_cnt as usize {
+                return Err(Error::Protocol {
+                    offset: 20,
+                    msg: format!("packet_idx {idx} >= packet_cnt {}", f.packet_cnt),
+                });
+            }
+            if f.slots[idx].is_none() {
+                f.slots[idx] = Some(payload.to_vec());
+                f.received += 1;
+            }
+        } else {
+            let mut slots = vec![None; cnt];
+            slots[idx] = Some(payload.to_vec());
+            self.frames.insert(
+                seq,
+                PartialFrame {
+                    kind: kind_of(header),
+                    codec: codec_of(header),
+                    capture_ts: header.capture_ts,
+                    encode_done_ts: header.encode_done_ts,
+                    packet_cnt: header.packet_cnt,
+                    slots,
+                    received: 1,
+                    first_seen_us: self.last_now_us,
+                },
+            );
+        }
+
+        let mut evicted = Vec::new();
+        while self.frames.len() > self.max_concurrent_frames {
+            let oldest = *self.frames.keys().min().expect("non-empty");
+            let p = self.frames.remove(&oldest).expect("key exists");
+            if self.highest_retired.map_or(true, |h| oldest > h) {
+                self.highest_retired = Some(oldest);
+            }
+            evicted.push((FrameSeq(oldest), p.capture_ts));
+        }
+
+        let ready = self
+            .frames
+            .get(&seq)
+            .is_some_and(|f| f.received == f.packet_cnt);
+        if !ready {
+            return Ok((None, evicted));
+        }
+        let f = self.frames.remove(&seq).expect("just checked");
+        evicted.extend(self.evict_older_than(FrameSeq(seq)));
+        Ok((Some(self.assemble(seq, f)), evicted))
+    }
+
+    /// 完整帧交付后，淘汰序号严格小于 `upto` 的残帧并返回其 `(FrameSeq, capture_ts)`。
+    pub fn evict_older_than(&mut self, upto: FrameSeq) -> Vec<(FrameSeq, Timestamp)> {
+        let mut stale_seqs: Vec<u64> = self
+            .frames
+            .keys()
+            .copied()
+            .filter(|&k| k < upto.0)
+            .collect();
+        stale_seqs.sort_unstable();
+        let mut evicted = Vec::with_capacity(stale_seqs.len());
+        for s in stale_seqs {
+            if let Some(p) = self.frames.remove(&s) {
+                if self.highest_retired.map_or(true, |h| s > h) {
+                    self.highest_retired = Some(s);
+                }
+                evicted.push((FrameSeq(s), p.capture_ts));
+            }
+        }
+        evicted
+    }
+
+    /// 清空全部在途残帧（停机兜底用），返回按帧序号升序排列的 `(FrameSeq, capture_ts)`。
+    pub fn drain_in_flight(&mut self) -> Vec<(FrameSeq, Timestamp)> {
+        let mut keys: Vec<u64> = self.frames.keys().copied().collect();
+        keys.sort_unstable();
+        let mut out = Vec::with_capacity(keys.len());
+        for s in keys {
+            if let Some(p) = self.frames.remove(&s) {
+                if self.highest_retired.map_or(true, |h| s > h) {
+                    self.highest_retired = Some(s);
+                }
+                out.push((FrameSeq(s), p.capture_ts));
+            }
+        }
+        out
+    }
+
+    /// 同 [`Self::gc`]，但同时返回每条超时帧的 `capture_ts` 供 trace 记账。
+    pub fn gc_with_capture_ts(&mut self, now_us: u32) -> Vec<(FrameSeq, Timestamp)> {
+        self.last_now_us = now_us;
+        let mut dropped: Vec<(FrameSeq, Timestamp)> = Vec::new();
+        self.frames.retain(|seq, f| {
+            let stale = now_us.wrapping_sub(f.first_seen_us) > FRAME_STALE_US;
+            if stale {
+                dropped.push((FrameSeq(*seq), f.capture_ts));
+            }
+            !stale
+        });
+        dropped.sort_by_key(|(s, _)| s.0);
+        if let Some(max) = dropped.last().map(|(s, _)| s.0) {
+            if self.highest_retired.map_or(true, |h| max > h) {
+                self.highest_retired = Some(max);
+            }
+        }
+        if self.fec_enabled {
+            self.fec.gc(now_us);
+        }
+        dropped
+    }
+
     /// 超时清理（超过 [`FRAME_STALE_US`] 未凑齐的帧丢弃）。
     ///
     /// 返回被丢弃帧的序号（升序）。调用方必须为每个序号记
@@ -147,27 +291,10 @@ impl FrameAssembler {
     /// 天然安全）。`saturating_sub` 在回绕点会把经过时间算成 0，
     /// 让超时帧永远滞留——8 小时 soak 必踩。
     pub fn gc(&mut self, now_us: u32) -> Vec<FrameSeq> {
-        self.last_now_us = now_us;
-        let mut dropped: Vec<FrameSeq> = Vec::new();
-        self.frames.retain(|seq, f| {
-            let stale = now_us.wrapping_sub(f.first_seen_us) > FRAME_STALE_US;
-            if stale {
-                dropped.push(FrameSeq(*seq));
-            }
-            !stale
-        });
-        dropped.sort_by_key(|s| s.0);
-        // 判丢即结案：残余分片不得复活该帧（复活会占用并发名额、
-        // 且上层已经按 LostInNetwork 记账）。
-        if let Some(max) = dropped.last().map(|s| s.0) {
-            if self.highest_retired.map_or(true, |h| max > h) {
-                self.highest_retired = Some(max);
-            }
-        }
-        if self.fec_enabled {
-            self.fec.gc(now_us);
-        }
-        dropped
+        self.gc_with_capture_ts(now_us)
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect()
     }
 
     /// 当前在途帧数（诊断用）。
@@ -213,6 +340,7 @@ impl FrameAssembler {
         if received == cnt {
             let f = PartialFrame {
                 kind: kind_of(header),
+                codec: codec_of(header),
                 capture_ts: header.capture_ts,
                 encode_done_ts: header.encode_done_ts,
                 packet_cnt: header.packet_cnt,
@@ -226,6 +354,7 @@ impl FrameAssembler {
             seq,
             PartialFrame {
                 kind: kind_of(header),
+                codec: codec_of(header),
                 capture_ts: header.capture_ts,
                 encode_done_ts: header.encode_done_ts,
                 packet_cnt: header.packet_cnt,
@@ -255,6 +384,7 @@ impl FrameAssembler {
         AssembledFrame {
             seq: FrameSeq(seq),
             kind: f.kind,
+            codec: f.codec,
             capture_ts: f.capture_ts,
             encode_done_ts: f.encode_done_ts,
             data,
@@ -269,6 +399,11 @@ fn kind_of(header: &MediaHeader) -> FrameKind {
     } else {
         FrameKind::P
     }
+}
+
+/// 从包头标志取编码格式。
+fn codec_of(header: &MediaHeader) -> Codec {
+    header.flags.codec().unwrap_or(Codec::H264)
 }
 
 impl std::fmt::Debug for FrameAssembler {

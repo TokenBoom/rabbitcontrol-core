@@ -10,9 +10,14 @@
 //! 帧间隔」前进（间隔 = ceil(1 秒 / fps) 微秒）。测试因此确定且瞬时，
 //! `next_frame` 的 `timeout` 参数被忽略（真后端用它阻塞等待）。
 
+use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
-use crate::{CaptureBackend, CapturedFrame, DisplayInfo, FrameTexture, InvalidationReason};
+use crate::{
+    CaptureBackend, CapturedFrame, DisplayInfo, FrameTexture, InvalidationReason,
+    StillSnapshotSource,
+};
 use rc_types::{CaptureSeq, CpuFrame, Error, PixelFormat, Rect, Result, Timestamp};
 
 /// 假后端的内容模式。
@@ -98,7 +103,6 @@ impl FakeBackendConfig {
 ///
 /// rebuild 不重置序号与逻辑时钟：重建模拟的是「同一会话内的资源恢复」，
 /// [`Timestamp`] 与 [`CaptureSeq`] 的连续性必须保持。
-#[derive(Debug)]
 pub struct FakeBackend {
     cfg: FakeBackendConfig,
     /// 逻辑时钟步长（微秒）。
@@ -115,6 +119,24 @@ pub struct FakeBackend {
     rebuilds: u64,
     /// 最近一帧裁剪后的真实脏区矩形列表（供 [`CaptureBackend::last_dirty_rects`] 读取）。
     last_dirty_rects: Vec<Rect>,
+    /// 可选测试用静帧快照源（默认 `None`，不改变默认采集行为）。
+    still_source: Option<Arc<dyn StillSnapshotSource>>,
+}
+
+impl fmt::Debug for FakeBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FakeBackend")
+            .field("cfg", &self.cfg)
+            .field("interval_us", &self.interval_us)
+            .field("next_content_ts", &self.next_content_ts)
+            .field("last_content_ts", &self.last_content_ts)
+            .field("next_seq", &self.next_seq)
+            .field("access_lost", &self.access_lost)
+            .field("rebuilds", &self.rebuilds)
+            .field("last_dirty_rects", &self.last_dirty_rects)
+            .field("has_still_source", &self.still_source.is_some())
+            .finish()
+    }
 }
 
 impl FakeBackend {
@@ -133,7 +155,19 @@ impl FakeBackend {
             access_lost: false,
             rebuilds: 0,
             last_dirty_rects: Vec::new(),
+            still_source: None,
         })
+    }
+
+    /// 绑定测试用静帧快照源（流式构造器，不影响默认采集输出）。
+    pub fn with_still_snapshot_source(mut self, source: Arc<dyn StillSnapshotSource>) -> Self {
+        self.still_source = Some(source);
+        self
+    }
+
+    /// 设置测试用静帧快照源。
+    pub fn set_still_snapshot_source(&mut self, source: Arc<dyn StillSnapshotSource>) {
+        self.still_source = Some(source);
     }
 
     /// 注入 `ACCESS_LOST`：模拟锁屏/权限收回。
@@ -250,5 +284,9 @@ impl CaptureBackend for FakeBackend {
 
     fn last_dirty_rects(&self) -> &[Rect] {
         &self.last_dirty_rects
+    }
+
+    fn still_snapshot_source(&self) -> Option<Arc<dyn StillSnapshotSource>> {
+        self.still_source.clone()
     }
 }

@@ -148,6 +148,11 @@ impl HostSession {
         };
         pipeline.set_clock(Arc::clone(&self.clock));
         pipeline.request_idr();
+        pipeline.set_fec_loss_rate(if self.fec_active {
+            self.fec_smoothed_loss
+        } else {
+            0.0
+        });
         let effective_fps = pipeline.effective_fps();
         if effective_fps > 0 {
             if let Some(neg) = self.negotiated.as_mut() {
@@ -370,6 +375,11 @@ impl HostSession {
                 ) {
                     restored.set_clock(Arc::clone(&session.clock));
                     restored.request_idr();
+                    restored.set_fec_loss_rate(if session.fec_active {
+                        session.fec_smoothed_loss
+                    } else {
+                        0.0
+                    });
                     let restored_fps = restored.effective_fps();
                     if restored_fps > 0 {
                         if let Some(neg) = session.negotiated.as_mut() {
@@ -432,6 +442,11 @@ impl HostSession {
         };
         pipeline.set_clock(Arc::clone(&self.clock));
         pipeline.request_idr();
+        pipeline.set_fec_loss_rate(if self.fec_active {
+            self.fec_smoothed_loss
+        } else {
+            0.0
+        });
         let effective_fps = pipeline.effective_fps();
         let actual_fps = if effective_fps > 0 {
             effective_fps
@@ -571,6 +586,17 @@ pub(super) fn stamp_and_track_datagrams(
         let wire_seq = raw_seq.saturating_add(frame_seq_offset);
         if frame_seq_offset > 0 {
             d[4..12].copy_from_slice(&wire_seq.to_le_bytes());
+            // 若该帧带有 XOR 冗余包且数据分片数为奇数，必须把 `raw_seq ^ wire_seq`
+            // 同步异或进冗余载荷里的内嵌包头 `frame_seq` 偏移，确保热切后 FEC 恢复无损。
+            if d.len() >= rc_proto::HEADER_LEN + 12 && rc_proto::HeaderFlags(d[26]).is_parity() {
+                let packet_cnt = u16::from_le_bytes([d[22], d[23]]);
+                if packet_cnt % 2 == 1 {
+                    let delta = raw_seq ^ wire_seq;
+                    let off = rc_proto::HEADER_LEN + 4;
+                    let cur = u64::from_le_bytes(d[off..off + 8].try_into().expect("8 bytes"));
+                    d[off..off + 8].copy_from_slice(&(cur ^ delta).to_le_bytes());
+                }
+            }
         }
         *last_sent_frame_seq =
             Some(last_sent_frame_seq.map_or(wire_seq, |prev| prev.max(wire_seq)));

@@ -16,6 +16,7 @@ pub(in crate::host_bridge) struct TestHostPlatformMock {
     pub(in crate::host_bridge) current_backing: Arc<Mutex<Option<Resolution>>>,
     pub(in crate::host_bridge) initial_backing: Option<Resolution>,
     pub(in crate::host_bridge) privacy_curtain_ok: bool,
+    pub(in crate::host_bridge) refinement_supported: bool,
     pub(in crate::host_bridge) cursor_snapshot:
         Arc<Mutex<Option<crate::platform::HostCursorSnapshot>>>,
 }
@@ -45,6 +46,7 @@ impl TestHostPlatformMock {
             current_backing: Arc::new(Mutex::new(Some(main_backing))),
             initial_backing: Some(main_backing),
             privacy_curtain_ok: true,
+            refinement_supported: false,
             cursor_snapshot: Arc::new(Mutex::new(None)),
         }
     }

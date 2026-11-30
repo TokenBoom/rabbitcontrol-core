@@ -45,6 +45,8 @@ pub(super) enum EncodeDone {
 pub(super) enum EncCmd {
     /// 调整编码目标码率（`manual == true` 时调用 `Encoder::set_bitrate_manual`）。
     SetBitrate { bps: u32, manual: bool },
+    /// 更新观测丢包率供 FEC 控制面同步（当前打包与 FEC 编码在 `HostPipeline::tick` 内即时生效）。
+    SetFecLossRate(f32),
 }
 
 /// 编码线程内应用一条命令：编码器侧拒绝只进 stderr——对齐本文件
@@ -67,6 +69,7 @@ pub(super) fn apply_enc_cmd(encoder: &mut dyn rc_encode::Encoder, cmd: EncCmd) {
                 eprintln!("rc-pipeline: {op}({bps}) rejected by encoder: {e}");
             }
         }
+        EncCmd::SetFecLossRate(_loss_rate) => {}
     }
 }
 

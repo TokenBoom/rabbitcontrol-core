@@ -33,12 +33,22 @@
 pub mod fake;
 
 pub use fake::{FakeBackend, FakeBackendConfig, FakeContent};
-pub use rc_types::{Error, Result};
+pub use rc_types::{CpuFrame, Error, Result};
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
-use rc_types::{CaptureSeq, CpuFrame, DisplayId, Rect, Resolution, Timestamp};
+use rc_types::{CaptureSeq, DisplayId, Rect, Resolution, Timestamp};
+
+/// 按需截取当前静帧 `CpuFrame` 的只读快照源（零运动期拷贝开销）。
+///
+/// 仅当控制端确认进入静帧且滞留阈值到达后才调用 [`Self::snapshot_still_frame`]；
+/// 平台后端或假后端不可用时返回 `None`。
+pub trait StillSnapshotSource: Send + Sync {
+    /// 获取当前最新可用画面的一份 `CpuFrame`（通常为 `PixelFormat::Bgra8`）。
+    fn snapshot_still_frame(&self) -> Option<CpuFrame>;
+}
 
 /// 采集后端。所有实现必须满足：无屏幕变化时不产生帧（契约 C1）。
 ///
@@ -78,6 +88,13 @@ pub trait CaptureBackend: Send {
     /// 默认返回空切片，供 Tile 级静止无损补帧状态机做局部脏区失效，零破坏既有实现）。
     fn last_dirty_rects(&self) -> &[Rect] {
         &[]
+    }
+
+    /// 可选的按需静帧快照源（默认返回 `None`，对正常高刷采集热路径零开销）。
+    ///
+    /// [`HostPipeline`](https://docs.rs) 等调用方在构造期捕获该 `Arc` 后，无需与采集线程争锁即可按需采样。
+    fn still_snapshot_source(&self) -> Option<Arc<dyn StillSnapshotSource>> {
+        None
     }
 }
 

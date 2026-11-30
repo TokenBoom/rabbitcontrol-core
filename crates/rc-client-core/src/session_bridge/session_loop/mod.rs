@@ -69,7 +69,7 @@ pub(in crate::session_bridge) struct SessionThreadArgs<'a> {
 }
 
 /// 单拍驱动循环控制流指令（精确对应主 `while` 循环中的继续 / `continue` / `break` / 早退 `return Err`）。
-pub(super) enum LoopStep {
+pub(in crate::session_bridge) enum LoopStep {
     Continue,
     NextIter,
     Break,
@@ -436,14 +436,23 @@ impl<'a> SessionLoopState<'a> {
             {
                 pending_display_tx.push_back(payload);
             }
-        } else if let Some(payload) =
-            display_ctrl::encode_display_ctrl(&build_client_media_caps_msg(
+        } else {
+            if let Some(payload) = display_ctrl::encode_display_ctrl(&build_client_media_caps_msg(
                 &client_decode_caps,
                 use_hw_decode,
                 CodecSelectionPref::Auto,
-            ))
-        {
-            pending_display_tx.push_back(payload);
+            )) {
+                pending_display_tx.push_back(payload);
+            }
+            if !args.cfg.still_refinement_enabled {
+                if let Some(payload) =
+                    display_ctrl::encode_display_ctrl(&DisplayControlMsg::StillRefineConfig {
+                        enabled: false,
+                    })
+                {
+                    pending_display_tx.push_back(payload);
+                }
+            }
         }
 
         let active_path_kind = est.switch_handle.as_ref().map_or_else(
@@ -474,6 +483,7 @@ impl<'a> SessionLoopState<'a> {
             est.negotiated.width,
             est.negotiated.height,
         );
+        let initial_still_refinement_enabled = args.cfg.still_refinement_enabled;
 
         Self {
             cfg: args.cfg,
@@ -550,7 +560,7 @@ impl<'a> SessionLoopState<'a> {
             host_codec_generation: 1,
             pending_unrecovered_decode_failure: None,
             legacy_hevc_requested: false,
-            still_refinement_enabled: true,
+            still_refinement_enabled: initial_still_refinement_enabled,
             pending_still_clear: false,
             still_receiver,
             hud_width: est.negotiated.width,

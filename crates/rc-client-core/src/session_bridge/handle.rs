@@ -351,6 +351,11 @@ impl SessionHandle {
         self.send(SessionCommand::RequestIdr);
     }
 
+    /// 运行期动态启停静止画面无损文字锐化补帧；关闭时同步清空本地渲染器已叠加的无损层并通知被控端停发。
+    pub fn set_still_refinement_enabled(&self, enabled: bool) {
+        self.send(SessionCommand::SetStillRefinementEnabled { enabled });
+    }
+
     /// 将纯工具态会话原地热升级为桌面控屏模式（可选传入平台主线程预分配的渲染表面）。
     ///
     /// 将预分配表面写入共享槽（若传入 `Some` 则更新共享槽供升级与后续重建复用）并投递

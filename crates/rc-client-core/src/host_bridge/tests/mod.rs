@@ -9,6 +9,7 @@ mod display_and_session_state;
 mod hidpi_and_codec;
 mod preempt_and_busy_lan_e2e;
 mod relay_and_preempt;
+mod still_refine_e2e;
 mod tools_and_terminal;
 
 pub(super) use std::collections::VecDeque;

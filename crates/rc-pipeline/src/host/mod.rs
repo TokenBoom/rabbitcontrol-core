@@ -30,13 +30,15 @@ use encode_loop::{
     apply_enc_cmd, run_capture_rebuild, run_pipelined_encode_loop, send_cap_ctrl_msg, signal_wake,
     CapCmd, CapMsg, EncCmd, EncodeDone, EncodeReq,
 };
-use rc_capture::{CaptureBackend, CapturedFrame, FrameTexture};
+use rc_capture::{CaptureBackend, CapturedFrame, FrameTexture, StillSnapshotSource};
 use rc_diff::{DiffResult, TileDiff};
-use rc_proto::{split_frame_with_flags, HeaderFlags, MediaHeader};
+use rc_fec::FecConfig;
+use rc_net::fec_adapter::FecSender;
+use rc_proto::{split_frame_with_flags, HeaderFlags, MediaHeader, HEADER_LEN};
 use rc_sched::{Decision, DropReason, Scheduler, SchedulerConfig, SchedulerStats};
 use rc_trace::{Mark, Outcome, TraceCollector};
 use rc_types::{Error, FrameKind, Result, Timestamp};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -72,8 +74,12 @@ pub struct HostPipeline {
     idr_in_flight: Option<rc_types::FrameSeq>,
     /// 是否还没编出过任何帧（首帧强制 IDR）。
     no_idr_yet: bool,
-    /// FEC 组号（每帧 +1，回绕）。
-    fec_group: u16,
+    /// 自适应 XOR FEC 发送端（零丢包时不加任何冗余包）。
+    fec_sender: FecSender,
+    /// 当前生效的自适应 FEC 观测丢包率（`f32::to_bits` 原子存读）。
+    fec_loss_rate_bits: AtomicU32,
+    /// 按需静帧快照源（构造期从 `CaptureBackend` 捕获，运动期零调用开销）。
+    still_source: Option<Arc<dyn StillSnapshotSource>>,
     /// 假采集的墙钟节流（见 `pace_capture`）。
     pace_capture: bool,
     /// 首次采集的墙钟时刻。会话时钟的零点必须锚在这里：平台时间戳
@@ -150,6 +156,7 @@ impl HostPipeline {
         pace_capture: bool,
     ) -> Result<Self> {
         cfg.validate()?;
+        let still_source = capture.still_snapshot_source();
         let max_in_flight = if cfg.fps > 240 {
             4usize
         } else if cfg.fps >= 120 {
@@ -437,7 +444,9 @@ impl HostPipeline {
             pending_idr: false,
             idr_in_flight: None,
             no_idr_yet: true,
-            fec_group: 0,
+            fec_sender: FecSender::new(FecConfig::default()),
+            fec_loss_rate_bits: AtomicU32::new(0.0f32.to_bits()),
+            still_source,
             pace_capture: pace,
             first_capture: None,
             wake,
@@ -515,19 +524,31 @@ impl HostPipeline {
                     }
                     self.consecutive_encode_overloads = 0;
                     let extra_flags = HeaderFlags::empty().with_codec(self.cfg.codec);
+                    let fec_loss_rate =
+                        f32::from_bits(self.fec_loss_rate_bits.load(Ordering::Acquire));
+                    let fec_ratio = FecConfig::default().ratio_for_loss(fec_loss_rate);
+                    let payload_budget = if fec_ratio > 0.0 {
+                        // 留出一个包头预算供 XOR 冗余包（自身包头 + 组内最长完整数据报）满足 MTU 红线（N2）。
+                        self.cfg
+                            .max_packet_payload
+                            .saturating_sub(HEADER_LEN)
+                            .max(crate::MIN_PACKET_PAYLOAD)
+                    } else {
+                        self.cfg.max_packet_payload
+                    };
                     let datagrams = split_frame_with_flags(
                         seq,
                         frame.kind,
                         extra_flags,
                         capture_ts,
                         encode_done_ts,
-                        self.fec_group,
+                        0,
                         &frame.data,
                         // 分片预算来自配置（默认 MAX_PAYLOAD = M1 行为；真 QUIC
                         // 会话层按 rc-net 的 N2 预算覆盖，见字段文档）。
-                        self.cfg.max_packet_payload,
+                        payload_budget,
                     );
-                    self.fec_group = self.fec_group.wrapping_add(1);
+                    let datagrams = self.fec_sender.wrap_frame(seq, datagrams, fec_loss_rate);
                     let sent_at = self.now(now_us);
                     if let Some(f) = self.trace.get_mut(seq) {
                         f.mark(Mark::EncodeDone, encode_done_ts);
@@ -708,6 +729,39 @@ impl HostPipeline {
     /// 当前管线配置生效的目标帧率（供会话层在管线工厂回退帧率时准确同步）。
     pub fn effective_fps(&self) -> u32 {
         self.cfg.fps
+    }
+
+    /// 动态更新自适应 FEC 观测丢包率（`0.0..=1.0`，非有限值按 `0.0` 处理）。
+    ///
+    /// 零丢包（或经平滑死区回落为 `0.0`）时不产生任何冗余包与分片头预留开销。
+    pub fn set_fec_loss_rate(&self, loss_rate: f32) {
+        let sanitized = if loss_rate.is_finite() {
+            loss_rate.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let bits = sanitized.to_bits();
+        let prev = self.fec_loss_rate_bits.swap(bits, Ordering::AcqRel);
+        if prev != bits {
+            let _ = self.enc_cmd.try_send(EncCmd::SetFecLossRate(sanitized));
+        }
+    }
+
+    /// 当前生效的自适应 FEC 观测丢包率。
+    pub fn fec_loss_rate(&self) -> f32 {
+        f32::from_bits(self.fec_loss_rate_bits.load(Ordering::Acquire))
+    }
+
+    /// 累计已提交编码的非重复帧数（低成本活动计数器，供静帧补帧检测画面静止与运动）。
+    pub fn encoded_frame_count(&self) -> u64 {
+        self.sched.stats().encoded
+    }
+
+    /// 按需截取当前静帧快照（仅在静帧滞留后按需触发；运动期零开销、无快照源返回 `None`）。
+    pub fn snapshot_still_frame(&self) -> Option<rc_capture::CpuFrame> {
+        self.still_source
+            .as_ref()
+            .and_then(|src| src.snapshot_still_frame())
     }
 
     /// 帧时间线（本端半场：Captured→Sent + 调度丢弃结局）。

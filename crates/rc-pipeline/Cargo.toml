@@ -16,4 +16,6 @@ rc-diff = { path = "../rc-diff" }
 rc-sched = { path = "../rc-sched" }
 rc-proto = { path = "../rc-proto" }
 rc-trace = { path = "../rc-trace" }
+rc-fec = { path = "../rc-fec" }
+rc-net = { path = "../rc-net" }
 serde = { version = "1", features = ["derive"] }

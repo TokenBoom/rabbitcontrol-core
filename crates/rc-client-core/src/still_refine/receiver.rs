@@ -390,6 +390,7 @@ pub struct HostStillRefineController {
     /// 已入队待发但尚未全部出队发送的网格 Tile 记账：`(col, row) -> (stream_epoch, base_frame_seq, remaining_subtiles)`。
     in_queue_tiles: BTreeMap<(u32, u32), (u64, u64, usize)>,
     last_synced_cancel_gen: u64,
+    last_input_ms: Option<u64>,
 }
 
 impl HostStillRefineController {
@@ -405,6 +406,7 @@ impl HostStillRefineController {
             peer_supported: false,
             in_queue_tiles: BTreeMap::new(),
             last_synced_cancel_gen: cancel_gen,
+            last_input_ms: None,
         }
     }
 
@@ -469,6 +471,29 @@ impl HostStillRefineController {
         self.sync_in_queue_with_pacer();
     }
 
+    /// 收到任意用户输入事件（带单调时间戳）：毫秒级抢占清空待发补帧并重置输入静止冷却窗口。
+    pub fn on_input_event_at(&mut self, now_ms: u64) {
+        self.last_input_ms = Some(self.last_input_ms.map_or(now_ms, |prev| prev.max(now_ms)));
+        self.on_input_event();
+    }
+
+    /// 零运动开销前置门控：仅在激活、待发队列已排空、输入静止冷却已过且存在就绪 Tile 时返回 `true`。
+    ///
+    /// 主循环仅在此方法返回 `true` 时才允许触发 `snapshot_still_frame()`，保证运动期间零额外帧拷贝开销。
+    pub fn should_collect_snapshot(&self, now_ms: u64) -> bool {
+        if !self.is_active() || self.pacer.pending_len() > 0 {
+            return false;
+        }
+        let delay_ms = self.pacer.config().still_delay_ms;
+        if self
+            .last_input_ms
+            .is_some_and(|t| now_ms.saturating_sub(t) < delay_ms)
+        {
+            return false;
+        }
+        self.grid.has_ready_tiles(now_ms, delay_ms)
+    }
+
     /// 检测到新动态视频帧：立即抢占清空待发补帧并更新网格局部脏区状态。
     pub fn on_dynamic_frame(&mut self, now_ms: u64, frame_seq: u64, dirty_rects: &[Rect]) {
         self.pacer.on_motion_detected();
@@ -498,6 +523,16 @@ impl HostStillRefineController {
     ) -> usize {
         self.sync_in_queue_with_pacer();
         if !self.is_active() || self.pacer.remaining_capacity() == 0 {
+            return 0;
+        }
+        let delay_ms = self.pacer.config().still_delay_ms;
+        if self
+            .last_input_ms
+            .is_some_and(|t| now_ms.saturating_sub(t) < delay_ms)
+        {
+            return 0;
+        }
+        if (frame.width, frame.height) != self.grid.dimensions() {
             return 0;
         }
         let cfg = self.pacer.config().clone();

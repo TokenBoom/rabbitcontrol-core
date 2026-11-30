@@ -117,6 +117,9 @@ pub struct UiSessionConfig {
     /// 是否启用远端音频流接收与播放（默认 `true`）。
     #[serde(default = "default_true")]
     pub audio_enabled: bool,
+    /// 是否开启静止画面 Tile 级无损文字锐化补帧（默认 `true`）。
+    #[serde(default = "default_true")]
+    pub still_refinement_enabled: bool,
     /// 可选中继/P2P 会话凭据（`Some` 时按 LAN → P2P → 中继三阶路由建连，忽略 `connect_addr`）。
     #[serde(skip)]
     pub relay_grant: Option<ConnectGrant>,
@@ -176,6 +179,7 @@ impl Default for UiSessionConfig {
             prefer_hardware_decode: true,
             clipboard_enabled: true,
             audio_enabled: true,
+            still_refinement_enabled: true,
             relay_grant: None,
             force_relay: false,
             connection_mode: ConnectionMode::Auto,
@@ -217,6 +221,7 @@ impl fmt::Debug for UiSessionConfig {
             .field("prefer_hardware_decode", &self.prefer_hardware_decode)
             .field("clipboard_enabled", &self.clipboard_enabled)
             .field("audio_enabled", &self.audio_enabled)
+            .field("still_refinement_enabled", &self.still_refinement_enabled)
             .field("has_relay_grant", &self.relay_grant.is_some())
             .field("force_relay", &self.force_relay)
             .field("connection_mode", &self.connection_mode)

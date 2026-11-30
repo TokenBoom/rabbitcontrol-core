@@ -1033,3 +1033,75 @@ fn resumed_session_preserves_manual_bitrate_cap_across_bw_probe() {
 
     client.close(ByeReason::Normal).expect("close");
 }
+
+#[test]
+fn client_session_fec_recovers_dropped_packet_and_preserves_frame_headers() {
+    use rc_fec::FecConfig;
+    use rc_net::fec_adapter::FecSender;
+    use rc_proto::split_frame_with_flags;
+
+    let (clock, now) = mutable_clock();
+    let mut mock = MockTransport::new();
+    mock.deliver_reliable(&welcome_msg(7, req(), proto::AuthStatus::Ok));
+    let mut handle = mock.clone();
+    let mut client = ClientSession::with_parts(
+        cfg(vec![]),
+        Box::new(mock),
+        fake_decoder(0),
+        fake_renderer(),
+        clock,
+    )
+    .expect("with_parts");
+    client.handshake().expect("handshake");
+
+    // FakeDecoder accepts synthetic frames; build a 5-packet IDR frame + 1 XOR parity packet.
+    let payload = vec![0x65u8; 5_000];
+    let pkts = split_frame_with_flags(
+        FrameSeq(1),
+        FrameKind::Idr,
+        rc_proto::HeaderFlags::empty(),
+        Timestamp(12_345),
+        Timestamp(12_500),
+        0,
+        &payload,
+        1088,
+    );
+    let mut sender = FecSender::new(FecConfig::default());
+    let wire = sender.wrap_frame(FrameSeq(1), pkts, 0.03);
+    assert_eq!(wire.len(), 6);
+
+    // Deliver packets 0, 2, 3, 4 and PARITY (drop packet 1).
+    for (idx, d) in wire.iter().enumerate() {
+        if idx == 1 {
+            continue;
+        }
+        handle.deliver(NetEvent::Datagram(d.clone()));
+    }
+    *now.lock().unwrap() = 20_000;
+    client
+        .tick(Duration::ZERO, std::time::Instant::now())
+        .expect("tick");
+
+    assert_eq!(
+        client.pipeline().displayed(),
+        1,
+        "ClientSession 应通过 FEC 恢复丢失分片并解码上屏"
+    );
+    assert_eq!(
+        client.frame_headers.get(&1).copied(),
+        Some((12_345, 12_500)),
+        "PARITY 包（ts=0）绝不得覆盖 frame_headers 的真实采集/编码时间戳"
+    );
+    assert_eq!(
+        client.tracker.last_complete().map(|f| f.seq),
+        Some(FrameSeq(1)),
+        "FEC 恢复整帧后 DeliveryTracker 必须同步推进"
+    );
+    assert_eq!(
+        client.idr.stats().requests_sent,
+        0,
+        "FEC 恢复成功后不应发出冗余 IdrRequest"
+    );
+
+    client.close(ByeReason::Normal).expect("close");
+}
