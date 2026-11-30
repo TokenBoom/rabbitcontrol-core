@@ -908,3 +908,44 @@ fn quic_transport_exposes_media_payload_hint_within_proto_cap() {
     drop(client);
     drop(host);
 }
+
+#[test]
+fn tx_loss_tracker_ignores_subwindow_pre_ack_bursts_and_recovers_on_clean_link() {
+    let t0 = Instant::now();
+    let mut tracker = super::TxLossTracker::new_at(0, 0, t0);
+
+    // 1) 首 200ms 内发生单帧 60 包突发：前 48 包先发出（ACK 尚未回传，lost=0），
+    //    后 12 包跟发并确认 2 个丢包（~3.3%）。不得在 pre-ACK 突发中就地降采样拉低均值。
+    let _ = tracker.sample(16, 0, t0 + Duration::from_millis(2));
+    let _ = tracker.sample(32, 0, t0 + Duration::from_millis(4));
+    let _ = tracker.sample(48, 0, t0 + Duration::from_millis(6));
+    assert_eq!(
+        tracker.sample(60, 2, t0 + Duration::from_millis(10)),
+        0.0,
+        "200ms 窗口未到，pre-ACK 突发不得提前切碎采样"
+    );
+
+    // 到 200ms 时整窗结算（300 sent, 9 lost -> 3.0%），快升至 1.5%（>= 1% 阈值）。
+    let s1 = tracker.sample(300, 9, t0 + Duration::from_millis(200));
+    assert!((s1 - 0.015).abs() < 1e-4, "expected 0.015, got {s1}");
+
+    // 再经 200ms（再发 300 丢 9 -> 3.0%），升至 2.25%，且期间亚窗口零丢突发不拉垮均值。
+    let mid = tracker.sample(348, 9, t0 + Duration::from_millis(250));
+    assert!(mid >= 0.014, "亚窗口零丢突发不应塌陷: {mid}");
+    let s2 = tracker.sample(600, 18, t0 + Duration::from_millis(400));
+    assert!((s2 - 0.0225).abs() < 1e-4, "expected 0.0225, got {s2}");
+
+    // 2) 恢复洁净链路（连续 0 丢包）：约 1.4–2.0s 内平滑回落至 <= 0.5%。
+    let mut sent = 600u64;
+    let mut t = t0 + Duration::from_millis(400);
+    let mut final_loss = s2;
+    for _ in 0..10 {
+        t += Duration::from_millis(200);
+        sent += 300;
+        final_loss = tracker.sample(sent, 18, t);
+    }
+    assert!(
+        final_loss <= 0.005,
+        "恢复洁净 2s 后应回落至 <=0.5% 以便关闭 FEC，实际 {final_loss}"
+    );
+}

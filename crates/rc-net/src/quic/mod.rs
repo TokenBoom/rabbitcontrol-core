@@ -252,10 +252,14 @@ struct TxLossTracker {
 
 impl TxLossTracker {
     fn new(sent_packets: u64, lost_packets: u64) -> Self {
+        Self::new_at(sent_packets, lost_packets, Instant::now())
+    }
+
+    fn new_at(sent_packets: u64, lost_packets: u64, now: Instant) -> Self {
         Self {
             last_sent: sent_packets,
             last_lost: lost_packets,
-            last_sample_at: Instant::now(),
+            last_sample_at: now,
             smoothed_loss: 0.0,
         }
     }
@@ -265,10 +269,21 @@ impl TxLossTracker {
         let delta_lost = lost_packets.saturating_sub(self.last_lost);
         let elapsed = now.saturating_duration_since(self.last_sample_at);
 
-        if delta_sent >= 16 || (elapsed >= Duration::from_millis(200) && delta_sent > 0) {
+        // 采样窗口必须跨过单帧突发与典型 ACK/丢包判定延迟（>= 200ms 且累计足够包数，
+        // 或低包率兜底 >= 500ms），避免 16 包级瞬时切片在 pre-ACK 突发或 3% 链路连续零丢窗口下
+        // 触发 EMA 剧烈锯齿（0.34+ 尖峰与 <0.5% 误关 FEC）。
+        if (elapsed >= Duration::from_millis(200) && delta_sent >= 16)
+            || (elapsed >= Duration::from_millis(500) && delta_sent > 0)
+        {
             let total = delta_sent.max(delta_lost).max(1);
             let window_loss = (delta_lost as f32 / total as f32).clamp(0.0, 1.0);
-            self.smoothed_loss = 0.5 * window_loss + 0.5 * self.smoothed_loss;
+            // 快升慢降：丢包突增快速响应（0.5），低/零丢平滑回落（0.25）防止偶发零丢窗口误关 FEC。
+            let alpha = if window_loss >= self.smoothed_loss {
+                0.5
+            } else {
+                0.25
+            };
+            self.smoothed_loss = alpha * window_loss + (1.0 - alpha) * self.smoothed_loss;
             if delta_lost == 0 && self.smoothed_loss < 1e-4 {
                 self.smoothed_loss = 0.0;
             }
