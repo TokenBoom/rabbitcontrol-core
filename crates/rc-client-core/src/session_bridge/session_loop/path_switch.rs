@@ -14,7 +14,7 @@ use crate::switchable_transport::{
     TransportPathKind, DEFAULT_SWITCH_STAGE_TIMEOUT,
 };
 
-use super::super::display_ctrl::sample_hud;
+use super::super::display_ctrl::sample_hud_with_loss_window;
 use super::super::routing::{
     prepare_peer_mtls_bundle, sync_direct_bwe_ctrl_on_path_switch, sync_relay_rtt_ctrl_for_path,
 };
@@ -80,7 +80,13 @@ impl SessionLoopState<'_> {
                 mtls_active: self.mtls_active,
                 peer_cert_fingerprint: self.peer_cert_fingerprint.clone(),
             });
-            let cur = sample_hud(&self.client, &self.clock_reader, cur_neg);
+            self.hud_loss_window.reset();
+            let cur = sample_hud_with_loss_window(
+                &self.client,
+                &self.clock_reader,
+                cur_neg,
+                &mut self.hud_loss_window,
+            );
             let snap = HudSnapshot::derive_with_transport(
                 Some(&self.prev_hud),
                 &cur,

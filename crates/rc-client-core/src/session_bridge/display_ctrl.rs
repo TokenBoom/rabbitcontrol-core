@@ -290,11 +290,96 @@ pub(in crate::session_bridge) fn is_persistent_decode_failure(
         && stream_elapsed >= PERSISTENT_DECODE_ERROR_MIN_ELAPSED
 }
 
+/// HUD 近期丢包率滑动窗口默认样本数（对应 1Hz HUD 采样周期下约 4 秒滑动窗口）。
+pub(in crate::session_bridge) const DEFAULT_HUD_LOSS_WINDOW_SAMPLES: usize = 4;
+
+/// 控制端 HUD 近期丢包率滑动窗口：基于 `ClientSession::rx_loss_counters()` 的
+/// `(d_arrivals, d_nacks)` 增量环形队列计算最近 ~4 秒窗口内的实时丢包率，
+/// 防止底层终身累计统计导致早期偶发丢包在 HUD 上永久锁死非零；
+/// 当传输切换/重建导致计数器回落时自动清空旧窗口不发生下溢；
+/// 仅在底层不支持计数器（`None`，如 TCP Relay）时回退 `net.loss_rate`。
+#[derive(Debug, Clone)]
+pub(in crate::session_bridge) struct HudLossWindow {
+    max_samples: usize,
+    last_counters: Option<(u64, u64)>,
+    samples: VecDeque<(u64, u64)>,
+}
+
+impl HudLossWindow {
+    pub(in crate::session_bridge) fn new() -> Self {
+        Self::with_capacity(DEFAULT_HUD_LOSS_WINDOW_SAMPLES)
+    }
+
+    pub(in crate::session_bridge) fn with_capacity(max_samples: usize) -> Self {
+        let cap = max_samples.max(1);
+        Self {
+            max_samples: cap,
+            last_counters: None,
+            samples: VecDeque::with_capacity(cap),
+        }
+    }
+
+    pub(in crate::session_bridge) fn reset(&mut self) {
+        self.last_counters = None;
+        self.samples.clear();
+    }
+
+    pub(in crate::session_bridge) fn update(
+        &mut self,
+        rx_loss_counters: Option<(u64, u64)>,
+        fallback_loss_rate: f32,
+    ) -> f32 {
+        let Some((arrivals, nacks)) = rx_loss_counters else {
+            self.reset();
+            return fallback_loss_rate;
+        };
+        let (d_arr, d_nk) = match self.last_counters.replace((arrivals, nacks)) {
+            Some((prev_arr, prev_nk)) => {
+                if arrivals < prev_arr || nacks < prev_nk {
+                    self.samples.clear();
+                    (arrivals, nacks)
+                } else {
+                    (arrivals - prev_arr, nacks - prev_nk)
+                }
+            }
+            None => (arrivals, nacks),
+        };
+        self.samples.push_back((d_arr, d_nk));
+        while self.samples.len() > self.max_samples {
+            self.samples.pop_front();
+        }
+        let mut sum_arr: u128 = 0;
+        let mut sum_nk: u128 = 0;
+        for &(a, n) in &self.samples {
+            sum_arr += u128::from(a);
+            sum_nk += u128::from(n);
+        }
+        let sum_total = sum_arr.saturating_add(sum_nk);
+        if sum_total == 0 {
+            0.0
+        } else {
+            (sum_nk as f64 / sum_total as f64) as f32
+        }
+    }
+}
+
 /// 从 `ClientSession` 提取当前 [`HudSample`]（全注入数据，铁律 4）。
+#[allow(dead_code)]
 pub(in crate::session_bridge) fn sample_hud(
     client: &ClientSession,
     clock: &SessionClock,
     negotiated: SessionParams,
+) -> HudSample {
+    let mut one_shot = HudLossWindow::new();
+    sample_hud_with_loss_window(client, clock, negotiated, &mut one_shot)
+}
+
+/// 从 `ClientSession` 提取当前 [`HudSample`]，并通过滑动窗口 [`HudLossWindow`] 计算近期真实丢包率（铁律 4）。
+pub(in crate::session_bridge) fn sample_hud_with_loss_window(
+    client: &ClientSession,
+    clock: &SessionClock,
+    negotiated: SessionParams,
+    loss_window: &mut HudLossWindow,
 ) -> HudSample {
     let at_us = u64::from((clock)());
     let displayed = client.pipeline().displayed();
@@ -302,12 +387,13 @@ pub(in crate::session_bridge) fn sample_hud(
     let probe = client.probe_snapshot();
     let rtt_us = probe.rtt_us_median.and_then(|v| u32::try_from(v).ok());
     let e2e_p50_ms = compute_recent_e2e_p50_ms(client);
+    let loss_rate = loss_window.update(client.rx_loss_counters(), net.loss_rate);
     HudSample {
         at_us,
         displayed,
         bytes_recv: net.bytes_recv,
         rtt_us,
-        loss_rate: net.loss_rate,
+        loss_rate,
         e2e_p50_ms,
         width: negotiated.width,
         height: negotiated.height,

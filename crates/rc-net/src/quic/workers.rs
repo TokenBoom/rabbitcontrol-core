@@ -318,8 +318,8 @@ pub(super) fn pacer_worker(shared: Arc<Shared>) {
                 .cwnd
                 .saturating_mul(8_000_000)
                 .saturating_div(rtt_us)
-                .saturating_mul(5)
-                / 4;
+                .saturating_mul(9)
+                / 10;
             Some(bdp_bps.max(4_000_000))
         } else {
             None

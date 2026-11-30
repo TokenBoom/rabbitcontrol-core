@@ -303,60 +303,60 @@ fn pacer_overflow_self_eviction_counts_incoming_packet_in_dropped_packets() {
 
 #[test]
 fn pacer_rate_proportional_byte_cap_bounds_backlog_and_evicts_p_frames_atomically() {
-    // 1) 公式与上下限夹紧验证（45ms 队列预算，下限 64 KiB、上限 512 KiB）：
+    // 1) 公式与上下限夹紧验证（60ms 队列预算，下限 384 KiB、上限 512 KiB）：
     //    - rate == 0 不限字节（None）；
-    //    - 8 Mbps -> 45ms = 45_000 B → 钳制到 64 KiB (65_536 B) 下限；
-    //    - 28 Mbps -> 45ms = 157_500 B；
-    //    - 40 Mbps -> 45ms = 225_000 B；
-    //    - 200 Mbps -> 45ms = 1_125_000 B → 钳制到 512 KiB (524_288 B) 上限。
+    //    - 8 Mbps / 28 Mbps / 40 Mbps -> 钳制到 384 KiB (393_216 B) 下限；
+    //    - 60 Mbps -> 60ms = 450_000 B；
+    //    - 200 Mbps -> 60ms = 1_500_000 B → 钳制到 512 KiB (524_288 B) 上限。
     assert_eq!(Pacer::new(0).max_queued_bytes(), None);
-    assert_eq!(Pacer::new(8_000_000).max_queued_bytes(), Some(64 * 1024));
-    assert_eq!(Pacer::new(28_000_000).max_queued_bytes(), Some(157_500));
-    assert_eq!(Pacer::new(40_000_000).max_queued_bytes(), Some(225_000));
+    assert_eq!(Pacer::new(8_000_000).max_queued_bytes(), Some(384 * 1024));
+    assert_eq!(Pacer::new(28_000_000).max_queued_bytes(), Some(384 * 1024));
+    assert_eq!(Pacer::new(40_000_000).max_queued_bytes(), Some(384 * 1024));
+    assert_eq!(Pacer::new(60_000_000).max_queued_bytes(), Some(450_000));
     assert_eq!(Pacer::new(200_000_000).max_queued_bytes(), Some(512 * 1024));
 
-    // 2) 40 Mbps（字节上限 225_000 B）：先入队 1 帧 60 KB IDR (seq=1，50×1200B)，
-    //    再入队 2 帧 60 KB P 帧 (seq=2, 3) 合计 180 KB <= 225_000 B；
-    //    继续入队 P 帧 seq=4（60 KB）触及字节上限时，必须整帧原子淘汰最旧非 IDR 帧 seq=2，
+    // 2) 60 Mbps（字节上限 450_000 B）：先入队 1 帧 120 KB IDR (seq=1，100×1200B)，
+    //    再入队 2 帧 120 KB P 帧 (seq=2, 3) 合计 360 KB <= 450_000 B；
+    //    继续入队 P 帧 seq=4（120 KB）触及字节上限时，必须整帧原子淘汰最旧非 IDR 帧 seq=2，
     //    保护在途 IDR (seq=1) 且零残帧尾片！
     let pkt_payload = 1200 - rc_proto::HEADER_LEN;
-    let mut p = Pacer::new(40_000_000);
-    for idx in 0..50u16 {
-        p.enqueue(make_media_pkt_with_payload(1, idx, 50, true, pkt_payload));
+    let mut p = Pacer::new(60_000_000);
+    for idx in 0..100u16 {
+        p.enqueue(make_media_pkt_with_payload(1, idx, 100, true, pkt_payload));
     }
     for seq in [2u64, 3] {
-        for idx in 0..50u16 {
+        for idx in 0..100u16 {
             p.enqueue(make_media_pkt_with_payload(
                 seq,
                 idx,
-                50,
+                100,
                 false,
                 pkt_payload,
             ));
         }
     }
-    assert_eq!(p.queued_bytes(), 180_000);
+    assert_eq!(p.queued_bytes(), 360_000);
     assert_eq!(p.dropped_packets(), 0);
 
-    for idx in 0..50u16 {
-        p.enqueue(make_media_pkt_with_payload(4, idx, 50, false, pkt_payload));
+    for idx in 0..100u16 {
+        p.enqueue(make_media_pkt_with_payload(4, idx, 100, false, pkt_payload));
     }
     assert!(
-        p.queued_bytes() <= 225_000,
-        "queued_bytes={} must stay within 225_000 B cap",
+        p.queued_bytes() <= 450_000,
+        "queued_bytes={} must stay within 450_000 B cap",
         p.queued_bytes()
     );
     assert_eq!(
         p.dropped_packets(),
-        50,
-        "entire oldest P-frame (50 pkts) must be evicted atomically"
+        100,
+        "entire oldest P-frame (100 pkts) must be evicted atomically"
     );
     let idr_cnt = p
         .queue
         .iter()
         .filter(|pkt| MediaHeader::parse(&pkt.data).is_ok_and(|h| h.frame_seq == FrameSeq(1)))
         .count();
-    assert_eq!(idr_cnt, 50, "in-flight IDR frame 1 must stay intact");
+    assert_eq!(idr_cnt, 100, "in-flight IDR frame 1 must stay intact");
     let p2_cnt = p
         .queue
         .iter()
@@ -369,21 +369,21 @@ fn pacer_rate_proportional_byte_cap_bounds_backlog_and_evicts_p_frames_atomicall
     let actual_bytes: usize = p.queue.iter().map(|pkt| pkt.data.len()).sum();
     assert_eq!(p.queued_bytes(), actual_bytes);
 
-    // 3) 队列中仅剩 IDR 且接近字节上限（28 Mbps -> 45ms = 157_500 B）时：
+    // 3) 队列中仅剩 IDR 且接近字节上限（28 Mbps -> 384 KiB = 393_216 B）时：
     //    入站 P 帧触发字节上限必须整帧放弃（含后续尾片）而不破坏在途 IDR，非媒体探测包同样不破坏 IDR。
     let mut idr_guard = Pacer::new(28_000_000);
-    // 131 * 1200 = 157_200 B <= 157_500 B
-    for idx in 0..131u16 {
-        idr_guard.enqueue(make_media_pkt_with_payload(10, idx, 131, true, pkt_payload));
+    // 327 * 1200 = 392_400 B <= 393_216 B
+    for idx in 0..327u16 {
+        idr_guard.enqueue(make_media_pkt_with_payload(10, idx, 327, true, pkt_payload));
     }
-    assert_eq!(idr_guard.queued_bytes(), 157_200);
+    assert_eq!(idr_guard.queued_bytes(), 392_400);
     idr_guard.enqueue(make_media_pkt_with_payload(11, 0, 3, false, pkt_payload));
     idr_guard.enqueue(make_media_pkt_with_payload(11, 1, 3, false, pkt_payload));
     idr_guard.enqueue(make_media_pkt_with_payload(11, 2, 3, false, pkt_payload));
     // 非媒体包（如探测包）也不得驱逐在途 IDR。
     idr_guard.enqueue(vec![0x09u8; 1000]);
     assert_eq!(idr_guard.dropped_packets(), 4);
-    assert_eq!(idr_guard.queued_bytes(), 157_200);
+    assert_eq!(idr_guard.queued_bytes(), 392_400);
     assert!(idr_guard
         .queue
         .iter()
@@ -393,8 +393,8 @@ fn pacer_rate_proportional_byte_cap_bounds_backlog_and_evicts_p_frames_atomicall
 #[test]
 fn pacer_single_large_idr_exceeding_byte_cap_never_self_evicts() {
     let pkt_payload = 1200 - rc_proto::HEADER_LEN;
-    // 1) 60 Mbps（45ms 队列预算 = 337_500 B）下入队 300 KiB IDR（256 包）+ 紧随其后的 24 KiB P 帧：
-    //    两者合计 331_200 B <= 337_500 B，须 100% 完整入队、零丢包。
+    // 1) 60 Mbps（60ms 队列预算 = 450_000 B）下入队 300 KiB IDR（256 包）+ 紧随其后的 24 KiB P 帧：
+    //    两者合计 331_200 B <= 450_000 B，须 100% 完整入队、零丢包。
     let mut p = Pacer::new(60_000_000);
     for idx in 0..256u16 {
         p.enqueue(make_media_pkt_with_payload(1, idx, 256, true, pkt_payload));
@@ -440,21 +440,27 @@ fn pacer_single_large_idr_exceeding_byte_cap_never_self_evicts() {
     assert_eq!(first.len() + rest.len(), 420);
     assert_eq!(big_idr.queued_bytes(), 0);
 
-    // 4) 8 Mbps 低码率（字节上限 64 KiB = 65_536 B）下：先入队旧 P 帧（seq=20, 48 KB = 40×1200B），
+    // 4) 8 Mbps 低码率（字节上限 384 KiB = 393_216 B）下：先入队旧 P 帧（seq=20, 300 KB = 250×1200B），
     //    再入队 204 KiB IDR（seq=21, 174×1200 B）与 504 KiB IDR（seq=22, 420×1200 B）：
     //    - 旧 P 帧被整帧原子淘汰，204 KiB IDR 完整入队零丢包；
     //    - 504 KiB IDR 淘汰旧 IDR 21 后自身完整入队零丢包，并拒收紧随其后的 P 帧（seq=23）；
     //    - 超过 MAX_PACER_QUEUE_BYTES (512 KiB) 硬天花板的病态单帧 IDR（seq=24）仍触发自淘汰，防 OOM。
     let mut low_rate = Pacer::new(8_000_000);
-    for idx in 0..40u16 {
-        low_rate.enqueue(make_media_pkt_with_payload(20, idx, 40, false, pkt_payload));
+    for idx in 0..250u16 {
+        low_rate.enqueue(make_media_pkt_with_payload(
+            20,
+            idx,
+            250,
+            false,
+            pkt_payload,
+        ));
     }
     for idx in 0..174u16 {
         low_rate.enqueue(make_media_pkt_with_payload(21, idx, 174, true, pkt_payload));
     }
     assert_eq!(
         low_rate.dropped_packets(),
-        40,
+        250,
         "older P-frame 20 must be evicted atomically to make room for 204 KiB IDR"
     );
     assert_eq!(low_rate.queue.len(), 174);
@@ -466,13 +472,13 @@ fn pacer_single_large_idr_exceeding_byte_cap_never_self_evicts() {
     for idx in 0..420u16 {
         low_rate.enqueue(make_media_pkt_with_payload(22, idx, 420, true, pkt_payload));
     }
-    assert_eq!(low_rate.dropped_packets(), 40 + 174);
+    assert_eq!(low_rate.dropped_packets(), 250 + 174);
     assert_eq!(low_rate.queue.len(), 420);
-    // 在途 504 KiB IDR 超过 64 KiB 字节上限期间，入站 P 帧 23 被整帧放弃，不破坏 IDR 22。
+    // 在途 504 KiB IDR 超过 384 KiB 字节上限期间，入站 P 帧 23 被整帧放弃，不破坏 IDR 22。
     for idx in 0..4u16 {
         low_rate.enqueue(make_media_pkt_with_payload(23, idx, 4, false, pkt_payload));
     }
-    assert_eq!(low_rate.dropped_packets(), 40 + 174 + 4);
+    assert_eq!(low_rate.dropped_packets(), 250 + 174 + 4);
     assert!(low_rate
         .queue
         .iter()
@@ -492,22 +498,22 @@ fn pacer_single_large_idr_exceeding_byte_cap_never_self_evicts() {
     assert!(huge_idr.is_empty());
     assert_eq!(huge_idr.dropped_packets(), 438);
 
-    // 5) 回归测试（#103）：在途 IDR（120 KB，100×1200 B）已占 157_500 B 上限中的 120 KB，
-    //    随后入队 72 KB P 帧（60×1200 B）：前 31 包先入队（157_200 B），第 32 包触及 157_500 B 字节上限时，
-    //    必须原子清掉该 P 帧已入队的 31 个头片并拒收剩余尾片——IDR 完好、P 帧 0 残留、
-    //    queued_bytes == 120_000、dropped_packets == 60！
+    // 5) 回归测试（#103）：在途 IDR（300 KB，250×1200 B）已占 384 KiB 上限中的 300 KB，
+    //    随后入队 120 KB P 帧（100×1200 B）：前 77 包先入队（392_400 B），第 78 包触及 384 KiB 字节上限时，
+    //    必须原子清掉该 P 帧已入队的 77 个头片并拒收剩余尾片——IDR 完好、P 帧 0 残留、
+    //    queued_bytes == 300_000、dropped_packets == 100！
     let mut partial_p = Pacer::new(28_000_000);
-    assert_eq!(partial_p.max_queued_bytes(), Some(157_500));
+    assert_eq!(partial_p.max_queued_bytes(), Some(384 * 1024));
+    for idx in 0..250u16 {
+        partial_p.enqueue(make_media_pkt_with_payload(1, idx, 250, true, pkt_payload));
+    }
+    assert_eq!(partial_p.queued_bytes(), 300_000);
     for idx in 0..100u16 {
-        partial_p.enqueue(make_media_pkt_with_payload(1, idx, 100, true, pkt_payload));
+        partial_p.enqueue(make_media_pkt_with_payload(2, idx, 100, false, pkt_payload));
     }
-    assert_eq!(partial_p.queued_bytes(), 120_000);
-    for idx in 0..60u16 {
-        partial_p.enqueue(make_media_pkt_with_payload(2, idx, 60, false, pkt_payload));
-    }
-    assert_eq!(partial_p.queue.len(), 100);
-    assert_eq!(partial_p.queued_bytes(), 120_000);
-    assert_eq!(partial_p.dropped_packets(), 60);
+    assert_eq!(partial_p.queue.len(), 250);
+    assert_eq!(partial_p.queued_bytes(), 300_000);
+    assert_eq!(partial_p.dropped_packets(), 100);
     assert!(
         partial_p
             .queue
@@ -519,24 +525,179 @@ fn pacer_single_large_idr_exceeding_byte_cap_never_self_evicts() {
 
 #[test]
 fn pacer_cwnd_rate_cap_throttles_effective_rate_and_queue_budget() {
-    assert_eq!(PACER_MAX_QUEUE_MS, 45);
-    assert_eq!(MIN_PACER_QUEUE_BYTES, 64 * 1024);
+    assert_eq!(PACER_MAX_QUEUE_MS, 60);
+    assert_eq!(MIN_PACER_QUEUE_BYTES, 384 * 1024);
     assert_eq!(MAX_PACER_QUEUE_BYTES, 512 * 1024);
 
-    let mut p = Pacer::new(40_000_000);
-    assert_eq!(p.effective_rate_bps(), 40_000_000);
-    assert_eq!(p.max_queued_bytes(), Some(225_000));
+    let mut p = Pacer::new(68_000_000);
+    assert_eq!(p.effective_rate_bps(), 68_000_000);
+    assert_eq!(p.max_queued_bytes(), Some(510_000));
 
-    p.set_cwnd_rate_cap(Some(16_000_000));
-    assert_eq!(p.effective_rate_bps(), 16_000_000);
-    assert_eq!(p.max_queued_bytes(), Some(90_000));
+    p.set_cwnd_rate_cap(Some(56_000_000));
+    assert_eq!(p.effective_rate_bps(), 56_000_000);
+    assert_eq!(p.max_queued_bytes(), Some(420_000));
 
     // When target rate is lower than cwnd cap, target rate wins.
     p.set_cwnd_rate_cap(Some(80_000_000));
-    assert_eq!(p.effective_rate_bps(), 40_000_000);
-    assert_eq!(p.max_queued_bytes(), Some(225_000));
+    assert_eq!(p.effective_rate_bps(), 68_000_000);
+    assert_eq!(p.max_queued_bytes(), Some(510_000));
 
     // Clearing cap restores target rate.
     p.set_cwnd_rate_cap(None);
-    assert_eq!(p.effective_rate_bps(), 40_000_000);
+    assert_eq!(p.effective_rate_bps(), 68_000_000);
+}
+
+#[test]
+fn pacer_never_purges_started_frame_on_incoming_p_frame_overflow() {
+    let pkt_payload = 1200 - rc_proto::HEADER_LEN;
+    let mut p = Pacer::new(28_000_000); // max_queued_bytes = 384 KiB (393_216 B)
+    for idx in 0..200u16 {
+        p.enqueue(make_media_pkt_with_payload(1, idx, 200, false, pkt_payload));
+    }
+    let t0 = Instant::now();
+    let polled = p.poll(t0);
+    assert_eq!(polled.len(), 1);
+    assert_eq!(p.started_frame_seq, Some(FrameSeq(1)));
+    assert_eq!(p.queue.len(), 199);
+
+    // Incoming P-frame 2 (200 * 1200 = 240_000 B) overflows 393_216 B: frame 1 is already
+    // partially sent so 0 packets of frame 1 may be purged; incoming frame 2 must be whole-dropped.
+    for idx in 0..200u16 {
+        p.enqueue(make_media_pkt_with_payload(2, idx, 200, false, pkt_payload));
+    }
+    assert_eq!(p.queue.len(), 199);
+    assert_eq!(p.dropped_packets(), 200);
+    assert!(p
+        .queue
+        .iter()
+        .all(|pkt| MediaHeader::parse(&pkt.data).is_ok_and(|h| h.frame_seq == FrameSeq(1))));
+
+    // Remaining 199 packets of frame 1 drain completely.
+    let rest = p.poll(t0 + Duration::from_secs(5));
+    assert_eq!(rest.len(), 199);
+    assert!(p.is_empty());
+    assert_eq!(p.queued_bytes(), 0);
+}
+
+#[test]
+fn pacer_idr_arriving_behind_started_frame_preserves_started_frame() {
+    let pkt_payload = 1200 - rc_proto::HEADER_LEN;
+    let mut p = Pacer::new(28_000_000); // max_queued_bytes = 384 KiB (393_216 B)
+    for idx in 0..160u16 {
+        p.enqueue(make_media_pkt_with_payload(1, idx, 160, false, pkt_payload));
+    }
+    // Unstarted older P-frame 2 sits behind P-frame 1.
+    for idx in 0..100u16 {
+        p.enqueue(make_media_pkt_with_payload(2, idx, 100, false, pkt_payload));
+    }
+    let t0 = Instant::now();
+    assert_eq!(p.poll(t0).len(), 1);
+    assert_eq!(p.started_frame_seq, Some(FrameSeq(1)));
+
+    // Large IDR frame 3 arrives: unstarted P-frame 2 is evicted first, then when only
+    // started P-frame 1 remains, IDR 3 completes enqueueing without evicting started frame 1.
+    for idx in 0..180u16 {
+        p.enqueue(make_media_pkt_with_payload(3, idx, 180, true, pkt_payload));
+    }
+    assert_eq!(
+        p.dropped_packets(),
+        100,
+        "only unstarted P-frame 2 should be evicted"
+    );
+    let f1_cnt = p
+        .queue
+        .iter()
+        .filter(|pkt| MediaHeader::parse(&pkt.data).is_ok_and(|h| h.frame_seq == FrameSeq(1)))
+        .count();
+    let f3_cnt = p
+        .queue
+        .iter()
+        .filter(|pkt| MediaHeader::parse(&pkt.data).is_ok_and(|h| h.frame_seq == FrameSeq(3)))
+        .count();
+    assert_eq!(f1_cnt, 159, "started frame 1 tail must stay 100% intact");
+    assert_eq!(f3_cnt, 180, "incoming IDR 3 must enqueue 100% intact");
+
+    let drained = p.poll(t0 + Duration::from_secs(5));
+    assert_eq!(drained.len(), 339);
+    assert!(p.is_empty());
+}
+
+#[test]
+fn pacer_16mbps_pacing_fits_220kib_idr_and_following_p_frames_without_drops() {
+    let pkt_payload = 1200 - rc_proto::HEADER_LEN;
+    let mut p = Pacer::new(16_000_000); // 8 Mbps stream * 2x pacing -> 384 KiB floor
+    assert_eq!(p.max_queued_bytes(), Some(384 * 1024));
+
+    // 188 * 1200 = 225_600 B (>= 220 KiB IDR)
+    for idx in 0..188u16 {
+        p.enqueue(make_media_pkt_with_payload(1, idx, 188, true, pkt_payload));
+    }
+    let t0 = Instant::now();
+    // Poll out >= 16 KiB: first poll anchors at t0 (1 pkt), +8ms drains 13 more (14 * 1200 = 16_800 B).
+    let mut polled_cnt = p.poll(t0).len();
+    polled_cnt += p.poll(t0 + Duration::from_millis(8)).len();
+    assert!(
+        polled_cnt * 1200 >= 16 * 1024,
+        "expected >=16 KiB polled, got {}",
+        polled_cnt * 1200
+    );
+
+    // Enqueue P1 (24 KiB = 21*1200 B) + P2 (24 KiB = 21*1200 B)
+    for seq in [2u64, 3] {
+        for idx in 0..21u16 {
+            p.enqueue(make_media_pkt_with_payload(
+                seq,
+                idx,
+                21,
+                false,
+                pkt_payload,
+            ));
+        }
+    }
+    assert_eq!(p.dropped_packets(), 0);
+    let remaining_idr = p
+        .queue
+        .iter()
+        .filter(|pkt| MediaHeader::parse(&pkt.data).is_ok_and(|h| h.frame_seq == FrameSeq(1)))
+        .count();
+    let p1_cnt = p
+        .queue
+        .iter()
+        .filter(|pkt| MediaHeader::parse(&pkt.data).is_ok_and(|h| h.frame_seq == FrameSeq(2)))
+        .count();
+    let p2_cnt = p
+        .queue
+        .iter()
+        .filter(|pkt| MediaHeader::parse(&pkt.data).is_ok_and(|h| h.frame_seq == FrameSeq(3)))
+        .count();
+    assert_eq!(remaining_idr, 188 - polled_cnt);
+    assert_eq!(p1_cnt, 21);
+    assert_eq!(p2_cnt, 21);
+}
+
+#[test]
+fn pacer_packet_by_packet_empty_queue_race_still_protects_started_frame() {
+    let pkt_payload = 1200 - rc_proto::HEADER_LEN;
+    let mut p = Pacer::new(28_000_000); // max_queued_bytes = 384 KiB (393_216 B)
+
+    // Enqueue ONLY packet 0 of frame 1 and immediately poll until empty.
+    p.enqueue(make_media_pkt_with_payload(1, 0, 200, false, pkt_payload));
+    let t0 = Instant::now();
+    assert_eq!(p.poll(t0).len(), 1);
+    assert!(p.is_empty());
+    assert_eq!(p.started_frame_seq, Some(FrameSeq(1)));
+
+    // Enqueue remaining 199 packets of frame 1, then overflow with P-frame 2 (200 pkts = 240 KB).
+    for idx in 1..200u16 {
+        p.enqueue(make_media_pkt_with_payload(1, idx, 200, false, pkt_payload));
+    }
+    for idx in 0..200u16 {
+        p.enqueue(make_media_pkt_with_payload(2, idx, 200, false, pkt_payload));
+    }
+    assert_eq!(p.queue.len(), 199);
+    assert_eq!(p.dropped_packets(), 200);
+    assert!(p
+        .queue
+        .iter()
+        .all(|pkt| MediaHeader::parse(&pkt.data).is_ok_and(|h| h.frame_seq == FrameSeq(1))));
 }

@@ -30,7 +30,9 @@ use super::connect::{
     build_initial_pipeline_config, clamp_meta_field, compute_controller_meta_mode,
     establish_session, reanchorable_clock, BgP2pUpgradeRx, ConnectEnv, EstablishedSession,
 };
-use super::display_ctrl::{build_client_media_caps_msg, sample_hud};
+use super::display_ctrl::{
+    build_client_media_caps_msg, sample_hud_with_loss_window, HudLossWindow,
+};
 use super::handle::ScrollDispatchState;
 use super::queues::{BoundedInputQueue, BoundedQueue, BoundedUpdateQueue, ZeroizingByteQueue};
 use super::routing::{
@@ -134,6 +136,7 @@ pub(in crate::session_bridge) struct SessionLoopState<'a> {
     pub(super) pending_audio_ctrl: Option<Vec<u8>>,
 
     pub(super) prev_hud: HudSample,
+    pub(super) hud_loss_window: HudLossWindow,
     pub(super) last_hud_at: Instant,
     pub(super) stream_started_at: Instant,
     pub(super) first_frame_logged: bool,
@@ -405,7 +408,13 @@ impl<'a> SessionLoopState<'a> {
         let pending_audio_ctrl = audio_muted.then(|| encode_audio_ctrl_muted(true));
 
         // 初始 HUD 快照（prev = None → fps/bitrate 均为 0.0）。
-        let initial_sample = sample_hud(&est.client, &clock_reader, est.negotiated);
+        let mut hud_loss_window = HudLossWindow::new();
+        let initial_sample = sample_hud_with_loss_window(
+            &est.client,
+            &clock_reader,
+            est.negotiated,
+            &mut hud_loss_window,
+        );
         args.update_tx
             .push(SessionUpdate::Hud(HudSnapshot::derive_with_transport(
                 None,
@@ -538,6 +547,7 @@ impl<'a> SessionLoopState<'a> {
             audio_muted,
             pending_audio_ctrl,
             prev_hud: initial_sample,
+            hud_loss_window,
             last_hud_at: Instant::now(),
             stream_started_at: Instant::now(),
             first_frame_logged: false,

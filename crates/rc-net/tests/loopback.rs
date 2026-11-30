@@ -870,3 +870,184 @@ fn quic_tx_loss_rate_activates_multiblock_fec_and_cuts_frame_loss_at_5pct() {
         "真实 tx_loss_rate 驱动多块 FEC 必须显著降低丢帧数（clean={clean_ok}/48, fec={fec_ok}/48）"
     );
 }
+
+struct UdpDelayProxy {
+    addr: std::net::SocketAddr,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    rx_handle: Option<thread::JoinHandle<()>>,
+    tx_handle: Option<thread::JoinHandle<()>>,
+}
+
+impl UdpDelayProxy {
+    fn spawn(target: std::net::SocketAddr, one_way_delay: Duration) -> Self {
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+        use std::sync::Arc;
+
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("delay proxy bind");
+        sock.set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("delay proxy timeout");
+        let addr = sock.local_addr().expect("delay proxy addr");
+        let sock_tx = sock.try_clone().expect("delay proxy clone");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_rx = Arc::clone(&stop);
+        let stop_tx = Arc::clone(&stop);
+        let (tx, rx) = mpsc::channel::<(Instant, std::net::SocketAddr, Vec<u8>)>();
+
+        let rx_handle = thread::Builder::new()
+            .name("rc-net-delay-rx".into())
+            .spawn(move || {
+                let mut buf = [0u8; 65_535];
+                let mut client_addr: Option<std::net::SocketAddr> = None;
+                while !stop_rx.load(Ordering::Relaxed) {
+                    match sock.recv_from(&mut buf) {
+                        Ok((n, from)) => {
+                            let due = Instant::now() + one_way_delay;
+                            if from == target {
+                                if let Some(cl) = client_addr {
+                                    let _ = tx.send((due, cl, buf[..n].to_vec()));
+                                }
+                            } else {
+                                client_addr = Some(from);
+                                let _ = tx.send((due, target, buf[..n].to_vec()));
+                            }
+                        }
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                || e.kind() == std::io::ErrorKind::TimedOut => {}
+                        Err(_) => return,
+                    }
+                }
+            })
+            .expect("spawn delay rx");
+
+        let tx_handle = thread::Builder::new()
+            .name("rc-net-delay-tx".into())
+            .spawn(move || {
+                let mut pending: VecDeque<(Instant, std::net::SocketAddr, Vec<u8>)> =
+                    VecDeque::new();
+                while !stop_tx.load(Ordering::Relaxed) {
+                    while let Ok(item) = rx.try_recv() {
+                        pending.push_back(item);
+                    }
+                    let now = Instant::now();
+                    while let Some((due, _, _)) = pending.front() {
+                        if *due <= now {
+                            let (_, dest, data) = pending.pop_front().unwrap();
+                            let _ = sock_tx.send_to(&data, dest);
+                        } else {
+                            break;
+                        }
+                    }
+                    let wait = pending
+                        .front()
+                        .map(|(due, _, _)| {
+                            due.saturating_duration_since(Instant::now())
+                                .min(Duration::from_millis(5))
+                        })
+                        .unwrap_or(Duration::from_millis(5));
+                    if !wait.is_zero() {
+                        if let Ok(item) = rx.recv_timeout(wait) {
+                            pending.push_back(item);
+                        }
+                    }
+                }
+            })
+            .expect("spawn delay tx");
+
+        Self {
+            addr,
+            stop,
+            rx_handle: Some(rx_handle),
+            tx_handle: Some(tx_handle),
+        }
+    }
+}
+
+impl Drop for UdpDelayProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(h) = self.rx_handle.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.tx_handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[test]
+fn quic_delay_5ms_mixed_bursts_zero_rx_loss() {
+    let ident = common::identity();
+    let certs = common::server_certs();
+
+    let host_ep = QuicEndpoint::new(
+        &NetConfig::new(Role::Host, "127.0.0.1:0".parse().unwrap()),
+        &ident,
+    )
+    .expect("host ep");
+    let host_addr = host_ep.local_addr().expect("host addr");
+    let proxy = UdpDelayProxy::spawn(host_addr, Duration::from_micros(2_500));
+
+    let client_ep = QuicEndpoint::new(
+        &NetConfig::new(Role::Controller, "127.0.0.1:0".parse().unwrap()),
+        &ident,
+    )
+    .expect("client ep");
+
+    let accepter = thread::spawn(move || host_ep.accept(common::CONNECT_TIMEOUT).expect("accept"));
+    let mut client = client_ep
+        .connect(proxy.addr, &certs, "rabbitcontrol", common::CONNECT_TIMEOUT)
+        .expect("connect");
+    let mut host = accepter.join().expect("accepter");
+
+    client.set_pacing_rate(32_000_000);
+    let mut fec = FecSender::new(FecConfig::default());
+    let idr_payload: Vec<u8> = (0..(24 * 1088)).map(|i| (i % 251) as u8).collect();
+    let p_payload: Vec<u8> = (0..(12 * 1088)).map(|i| ((i + 7) % 251) as u8).collect();
+
+    // 以 ~120fps（8.3ms/帧）连续推流 2s 混合 IDR/P 突发（~16–30 Mbps）。
+    let frame_interval = Duration::from_micros(8_333);
+    let start = Instant::now();
+    let end = start + Duration::from_secs(2);
+    let mut seq = 1u64;
+    let mut next_frame_at = start;
+    while Instant::now() < end {
+        if Instant::now() >= next_frame_at {
+            let is_idr = seq == 1 || seq % 30 == 0;
+            let kind = if is_idr { FrameKind::Idr } else { FrameKind::P };
+            let payload = if is_idr { &idr_payload } else { &p_payload };
+            send_frame(&mut client, &mut fec, seq, kind, payload, 0.0);
+            seq += 1;
+            next_frame_at += frame_interval;
+        }
+        let _ = host.poll(Duration::from_millis(2)).expect("host poll");
+        let _ = client.poll(Duration::ZERO).expect("client poll");
+    }
+
+    // 等待在途 datagram 排空并跨过 500ms 结算窗口。
+    let settle_until = Instant::now() + Duration::from_millis(650);
+    while Instant::now() < settle_until {
+        let _ = host
+            .poll(Duration::from_millis(10))
+            .expect("host poll settle");
+        let _ = client.poll(Duration::ZERO).expect("client poll settle");
+    }
+
+    let (arrived, nacks) = host.rx_loss_counters().expect("rx_loss_counters");
+    let stats = host.stats();
+    eprintln!(
+        "5ms RTT UDP proxy (2s mixed IDR/P @ 120fps): frames_sent={}, arrived={arrived}, nacks={nacks}, loss_rate={:.4}, tx_dropped={}",
+        seq - 1,
+        stats.loss_rate,
+        client.tx_dropped_datagrams()
+    );
+    assert!(arrived > 0, "receiver must observe arrived packets");
+    assert_eq!(nacks, 0, "5ms LAN delay with 0% UDP drop must have 0 nacks");
+    assert_eq!(
+        stats.loss_rate, 0.0,
+        "5ms LAN delay must have 0.0 loss_rate"
+    );
+    drop(proxy);
+}

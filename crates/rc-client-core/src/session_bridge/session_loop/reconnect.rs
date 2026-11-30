@@ -177,6 +177,7 @@ impl SessionLoopState<'_> {
                 sync_relay_rtt_ctrl_for_path(self.active_path_kind, target_bps, now);
             self.direct_bwe_ctrl =
                 sync_direct_bwe_ctrl_for_path(self.active_path_kind, target_bps, now);
+            self.hud_loss_window.reset();
             self.hud_display_width = 0;
             self.hud_display_height = 0;
             self.hud_display_hidpi = false;

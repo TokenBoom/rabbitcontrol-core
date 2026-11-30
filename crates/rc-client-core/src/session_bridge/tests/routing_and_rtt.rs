@@ -1299,3 +1299,184 @@ fn direct_bwe_fast_recovery_ramps_with_2s_cooldown_and_20pct_or_1mbps_step() {
         }
     }
 }
+
+#[test]
+fn hud_loss_window_decays_early_burst_tracks_sustained_loss_handles_switch_and_fallback() {
+    use super::super::display_ctrl::{sample_hud_with_loss_window, HudLossWindow};
+    use crate::hud::HudSnapshot;
+    use rc_decode::{FakeDecoder, FakeDecoderConfig};
+    use rc_input::{InputCapture, InputEvent};
+    use rc_render::{FakeRenderer, FakeRendererConfig};
+    use rc_session::proto::SessionParams;
+    use rc_session::{ClientSessionConfig, SessionClock};
+    use std::sync::atomic::AtomicU32;
+
+    // (a) 早期 NACK 突发后连续 4 个干净采样窗口回落到 0.0%（含零流量静屏情况）
+    let mut win = HudLossWindow::new();
+    assert_eq!(win.update(Some((0, 0)), 0.25), 0.0);
+    let burst = win.update(Some((90, 10)), 0.99);
+    assert!((burst - 0.10).abs() < 1e-5, "expected 10%, got {burst}");
+
+    // 接下来 3 个采样均无新增 NACK -> 仍有残留分母稀释后的下降值
+    let _ = win.update(Some((190, 10)), 0.99);
+    let _ = win.update(Some((290, 10)), 0.99);
+    let after_3 = win.update(Some((390, 10)), 0.99);
+    assert!(after_3 > 0.0 && after_3 < burst);
+    // 第 4 个后续采样挤出早期突发槽 -> 精确归 0.0%
+    let after_4 = win.update(Some((490, 10)), 0.99);
+    assert_eq!(
+        after_4, 0.0,
+        "early burst must decay to 0.0 after 4 samples"
+    );
+
+    // 静屏（d_total == 0）同样在 4 拍后安全归 0.0，不除零 NaN
+    let _ = win.update(Some((500, 12)), 0.50);
+    for _ in 0..4 {
+        let rate = win.update(Some((500, 12)), 0.50);
+        assert!(rate.is_finite());
+    }
+    assert_eq!(win.update(Some((500, 12)), 0.50), 0.0);
+
+    // (b) 持续 5% 丢包保持 ~0.05
+    let mut arr = 500u64;
+    let mut nacks = 12u64;
+    let mut last_rate = 0.0f32;
+    for _ in 0..6 {
+        arr += 190;
+        nacks += 10; // 10 / 200 = 5.0%
+        last_rate = win.update(Some((arr, nacks)), 0.99);
+    }
+    assert!(
+        (last_rate - 0.05).abs() < 1e-4,
+        "sustained 5% loss must stay ~0.05, got {last_rate}"
+    );
+
+    // (c) 传输切径导致计数器回落时禁止下溢或保留旧高丢包：自动清空旧窗并从新计数器起算；
+    //     若在已提交切径时显式调用 reset()，即使新路径计数严格大于旧路径，也不得混入旧路径样本。
+    let switched = win.update(Some((100, 0)), 0.99);
+    assert_eq!(
+        switched, 0.0,
+        "counter decrease on transport switch must reset cleanly to 0.0"
+    );
+    let switched_with_drop = win.update(Some((200, 100)), 0.99);
+    let reset_on_smaller_nack = win.update(Some((250, 1)), 0.99);
+    assert!((switched_with_drop - (100.0 / 300.0)).abs() < 1e-4);
+    assert!(
+        (reset_on_smaller_nack - (1.0 / 251.0)).abs() < 1e-4,
+        "nack decrease must reset window cleanly without underflow, got {reset_on_smaller_nack}"
+    );
+
+    let mut path_win = HudLossWindow::new();
+    let _ = path_win.update(Some((100, 50)), 0.99);
+    let _ = path_win.update(Some((200, 50)), 0.99);
+    let _ = path_win.update(Some((300, 50)), 0.99);
+    path_win.reset();
+    let new_path_first = path_win.update(Some((900, 100)), 0.99);
+    assert!(
+        (new_path_first - (100.0 / 1000.0)).abs() < 1e-5,
+        "reset() must compute strictly from new path counters, got {new_path_first}"
+    );
+    let new_path_second = path_win.update(Some((1900, 100)), 0.99);
+    assert!(
+        (new_path_second - (100.0 / 2000.0)).abs() < 1e-5,
+        "reset() must discard prior-path samples even when new counters exceed old counters, got {new_path_second}"
+    );
+
+    // (d) rx_loss_counters() 返回 None（如 TCP Relay）时回退 fallback net.loss_rate，恢复 Some 时清空基线
+    assert!((win.update(None, 0.075) - 0.075).abs() < 1e-6);
+    assert_eq!(win.update(Some((100, 0)), 0.99), 0.0);
+
+    // 端到端接入校验：sample_hud_with_loss_window 优先使用 rx_loss_counters() 而非终身 net.loss_rate，
+    // 并在 None 时回退 net.loss_rate
+    struct MockCountersTransport {
+        counters: Arc<std::sync::Mutex<Option<(u64, u64)>>>,
+        lifetime_loss: Arc<std::sync::Mutex<f32>>,
+        events: std::collections::VecDeque<NetEvent>,
+    }
+    impl Transport for MockCountersTransport {
+        fn send_datagram(&mut self, _data: &[u8]) -> rc_types::Result<()> {
+            Ok(())
+        }
+        fn send_reliable(&mut self, _data: &[u8]) -> rc_types::Result<()> {
+            Ok(())
+        }
+        fn poll(&mut self, _timeout: Duration) -> rc_types::Result<Vec<NetEvent>> {
+            Ok(self.events.drain(..).collect())
+        }
+        fn stats(&self) -> NetStats {
+            NetStats {
+                loss_rate: *self.lifetime_loss.lock().unwrap(),
+                ..NetStats::default()
+            }
+        }
+        fn rx_loss_counters(&self) -> Option<(u64, u64)> {
+            *self.counters.lock().unwrap()
+        }
+    }
+    struct NoopCapture;
+    impl InputCapture for NoopCapture {
+        fn next_events(&mut self, _timeout: Duration) -> rc_types::Result<Vec<InputEvent>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let counters = Arc::new(std::sync::Mutex::new(Some((95u64, 5u64))));
+    let lifetime_loss = Arc::new(std::sync::Mutex::new(0.42f32));
+    let params = SessionParams {
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        bitrate_bps: 14_000_000,
+    };
+    let mut welcome_bytes = Vec::new();
+    rc_session::proto::ControlMessage::Welcome(rc_session::proto::Welcome {
+        session_id: 1,
+        granted: params,
+        auth_status: rc_session::proto::AuthStatus::Ok,
+        host_flags: rc_session::proto::HostFlags(0),
+    })
+    .encode(&mut welcome_bytes);
+    let clock_us = Arc::new(AtomicU32::new(1_000_000));
+    let clock_clone = Arc::clone(&clock_us);
+    let clock: SessionClock = Arc::new(move || clock_clone.load(Ordering::Relaxed));
+    let mut client = rc_session::ClientSession::with_parts(
+        ClientSessionConfig::new(
+            SocketAddr::from(([127, 0, 0, 1], 9901)),
+            params,
+            1,
+            Box::new(NoopCapture),
+        ),
+        Box::new(MockCountersTransport {
+            counters: Arc::clone(&counters),
+            lifetime_loss: Arc::clone(&lifetime_loss),
+            events: std::collections::VecDeque::from(vec![NetEvent::Reliable(welcome_bytes)]),
+        }),
+        Box::new(FakeDecoder::new(FakeDecoderConfig::default()).unwrap()),
+        Box::new(FakeRenderer::new(FakeRendererConfig::default()).unwrap()),
+        clock.clone(),
+    )
+    .unwrap();
+    client.handshake().unwrap();
+
+    let mut hud_win = HudLossWindow::new();
+    let s1 = sample_hud_with_loss_window(&client, &clock, params, &mut hud_win);
+    assert!((s1.loss_rate - 0.05).abs() < 1e-4);
+    for step in 2..=5u32 {
+        clock_us.store(step * 1_000_000, Ordering::Relaxed);
+        *counters.lock().unwrap() = Some((95 + u64::from(step - 1) * 100, 5));
+        let s = sample_hud_with_loss_window(&client, &clock, params, &mut hud_win);
+        if step < 5 {
+            assert!(s.loss_rate > 0.0);
+        } else {
+            assert_eq!(s.loss_rate, 0.0);
+            let snap = HudSnapshot::derive(Some(&s1), &s);
+            assert_eq!(snap.loss_pct, 0.0);
+        }
+    }
+
+    *counters.lock().unwrap() = None;
+    *lifetime_loss.lock().unwrap() = 0.035;
+    let _ = client.tick(Duration::ZERO, Instant::now()).unwrap();
+    let s_fallback = sample_hud_with_loss_window(&client, &clock, params, &mut hud_win);
+    assert!((s_fallback.loss_rate - 0.035).abs() < 1e-6);
+}

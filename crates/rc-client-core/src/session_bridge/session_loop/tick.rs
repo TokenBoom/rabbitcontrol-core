@@ -19,7 +19,7 @@ use super::super::adapters::{decode_audio_packet_samples, ensure_audio_player_fo
 use super::super::classify::{classify_runtime_err_end, classify_stop_reason_end};
 use super::super::display_ctrl::{
     count_decode_errors, handle_display_ctrl_msg, is_persistent_decode_failure,
-    reconcile_decode_failure_on_capabilities, sample_hud, try_clear_still_overlay,
+    reconcile_decode_failure_on_capabilities, sample_hud_with_loss_window, try_clear_still_overlay,
 };
 use super::super::queues::{flush_pending_display_tx_checked, flush_pending_tool_queue};
 use super::super::routing::should_run_initial_bw_probe;
@@ -960,7 +960,12 @@ impl SessionLoopState<'_> {
             let mut cur_negotiated = self.client.negotiated().unwrap_or(self.negotiated);
             cur_negotiated.width = self.hud_width;
             cur_negotiated.height = self.hud_height;
-            let cur = sample_hud(&self.client, &self.clock_reader, cur_negotiated);
+            let cur = sample_hud_with_loss_window(
+                &self.client,
+                &self.clock_reader,
+                cur_negotiated,
+                &mut self.hud_loss_window,
+            );
             let snap = HudSnapshot::derive_with_transport(
                 Some(&self.prev_hud),
                 &cur,

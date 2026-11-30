@@ -71,15 +71,17 @@ pub struct Pacer {
     dropped_packets: u64,
     /// 最近在溢出淘汰中被整帧放弃的 `frame_seq`，用于拒收同一残帧的后续尾片。
     abandoned_frame_seq: Option<FrameSeq>,
+    /// 已开始弹出发送、队列中尚有后续分片的在途帧序号（绝不可在中途被淘汰，否则必成残帧丢包）。
+    started_frame_seq: Option<FrameSeq>,
 }
 
 /// pacer 排队包数上限，避免带宽骤降时排队延迟无界膨胀（按 MTU≈1200B 约 ≤2.4 MiB）。
 pub const MAX_PACER_QUEUE_PACKETS: usize = 2048;
 
 /// pacer 按速率推导队列字节上限的目标排队时长（毫秒）。
-const PACER_MAX_QUEUE_MS: u128 = 45;
-/// pacer 队列字节上限下限（64 KiB，压低低码率排队延迟并保护单帧入队语义）。
-const MIN_PACER_QUEUE_BYTES: usize = 64 * 1024;
+const PACER_MAX_QUEUE_MS: u128 = 60;
+/// pacer 队列字节上限下限（384 KiB，保障低码率 8/16 Mbps pacing 下 150–250 KiB HiDPI IDR 与后续 P1/P2 帧完整入队，避免 P1 断链触发关键帧风暴）。
+const MIN_PACER_QUEUE_BYTES: usize = 384 * 1024;
 /// pacer 队列字节上限封顶（512 KiB，防止高带宽下堆积过深）。
 const MAX_PACER_QUEUE_BYTES: usize = 512 * 1024;
 
@@ -100,7 +102,12 @@ impl Pacer {
             enqueue_seq: 0,
             dropped_packets: 0,
             abandoned_frame_seq: None,
+            started_frame_seq: None,
         }
+    }
+
+    fn is_started(&self, seq: Option<FrameSeq>) -> bool {
+        matches!((self.started_frame_seq, seq), (Some(s), Some(q)) if s == q)
     }
 
     /// 实际生效发送速率（取配置速率与 `cwnd_rate_cap` 的较小值；`rate_bps == 0` 保持不限速）。
@@ -144,6 +151,9 @@ impl Pacer {
         });
         self.queued_bytes = self.queued_bytes.saturating_sub(removed_bytes);
         self.dropped_packets = self.dropped_packets.saturating_add(removed_pkts);
+        if self.started_frame_seq == Some(seq) {
+            self.started_frame_seq = None;
+        }
     }
 
     /// 入队一个待发送的包。
@@ -179,46 +189,63 @@ impl Pacer {
             }
 
             let idx = if hard_cap_hit {
-                let evict_idx = self.queue.iter().position(|queued| !queued.is_idr);
-                match evict_idx {
-                    Some(i) => i,
-                    None if !incoming_is_idr => {
-                        // 队列中仅剩 IDR 分片时，直接放弃入站非 IDR 包（若为媒体帧则拒收后续尾片），保护在途 IDR。
-                        if incoming_seq.is_some() {
-                            self.abandoned_frame_seq = incoming_seq;
-                        }
-                        self.dropped_packets = self.dropped_packets.saturating_add(1);
-                        return;
+                if let Some(i) = self
+                    .queue
+                    .iter()
+                    .position(|queued| !queued.is_idr && !self.is_started(queued.frame_seq))
+                {
+                    i
+                } else if !incoming_is_idr {
+                    // 队列中仅剩 IDR 或已开传在途帧：直接原子放弃入站非 IDR 帧，保护在途 IDR 与已开传帧尾片。
+                    if let Some(seq) = incoming_seq {
+                        self.purge_frame(seq);
+                        self.abandoned_frame_seq = Some(seq);
                     }
-                    None => 0,
+                    self.dropped_packets = self.dropped_packets.saturating_add(1);
+                    return;
+                } else if let Some(i) = self
+                    .queue
+                    .iter()
+                    .position(|queued| !self.is_started(queued.frame_seq))
+                {
+                    i
+                } else if self.queue.len() >= MAX_PACER_QUEUE_PACKETS {
+                    0
+                } else {
+                    break;
                 }
             } else {
-                // 仅触及字节上限：只淘汰其他（更旧）帧，绝不自毁正在入队的唯一单帧（避免超大 IDR 自淘汰黑屏）。
+                // 仅触及字节上限：绝不淘汰已开传帧（started_frame_seq），也不自毁正在入队的唯一单帧。
                 let other_non_idr = self.queue.iter().position(|queued| {
-                    !queued.is_idr && !is_same_media_frame(queued.frame_seq, incoming_seq)
+                    !queued.is_idr
+                        && !self.is_started(queued.frame_seq)
+                        && !is_same_media_frame(queued.frame_seq, incoming_seq)
                 });
                 if let Some(i) = other_non_idr {
                     i
-                } else {
-                    let other_frame = self
-                        .queue
-                        .iter()
-                        .position(|queued| !is_same_media_frame(queued.frame_seq, incoming_seq));
-                    match other_frame {
-                        Some(i) if incoming_is_idr => i,
-                        Some(_) => {
-                            // 队列中存在更旧的在途 IDR 分片：整帧原子清除当前 P 帧已入队的头片并拒收后续尾片，
-                            // 保护在途 IDR 且绝不残留无法解码的残帧头片。
-                            if let Some(seq) = incoming_seq {
-                                self.purge_frame(seq);
-                                self.abandoned_frame_seq = Some(seq);
-                            }
-                            self.dropped_packets = self.dropped_packets.saturating_add(1);
-                            return;
-                        }
-                        // 队列中所有分片均属于正在入队的同一帧：允许该单帧完成入队（仍受 MAX_PACER_QUEUE_PACKETS 硬约束）。
+                } else if incoming_is_idr {
+                    match self.queue.iter().position(|queued| {
+                        !self.is_started(queued.frame_seq)
+                            && !is_same_media_frame(queued.frame_seq, incoming_seq)
+                    }) {
+                        Some(i) => i,
                         None => break,
                     }
+                } else if self
+                    .queue
+                    .iter()
+                    .any(|queued| !is_same_media_frame(queued.frame_seq, incoming_seq))
+                {
+                    // 队列中存在其他帧（如已开传帧或在途 IDR）：整帧原子放弃当前 P 帧，绝不切半已开传帧。
+                    if let Some(seq) = incoming_seq {
+                        self.purge_frame(seq);
+                        self.abandoned_frame_seq = Some(seq);
+                    }
+                    self.dropped_packets = self.dropped_packets.saturating_add(1);
+                    return;
+                } else {
+                    // 队列中所有分片均属于正在入队的同一帧：允许该单帧完成入队（仍受 MAX_PACER_QUEUE_PACKETS 硬约束）。
+                    break;
                 }
             };
             let Some(victim) = self.queue.remove(idx) else {
@@ -256,11 +283,14 @@ impl Pacer {
             self.next_release = release.checked_add(interval).or(Some(now));
             let pkt = self.queue.pop_front().expect("front checked above");
             self.queued_bytes -= pkt.data.len();
+            if pkt.frame_seq.is_some() {
+                self.started_frame_seq = pkt.frame_seq;
+            }
             out.push(pkt);
         }
         if self.queue.is_empty() {
             // 空闲复位：下一次突发仍从「首包立即放行」开始，
-            // 否则短暂的发送间隙会把后续帧整体推迟。
+            // 否则短暂的发送间隙会把后续帧整体推迟；保留 started_frame_seq 防止逐包 send_datagram 期间队列瞬空导致同帧后续包失去保护。
             self.next_release = None;
         }
     }

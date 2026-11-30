@@ -103,8 +103,8 @@ pub const URGENT_STREAM_PRIORITY: i32 = 1;
 
 /// datagram 接收缓冲（4 MiB，吸收瞬时突发乱序，非 0 = 启用 datagram，坑 1）。
 const DATAGRAM_RECV_BUFFER_BYTES: usize = 4 * 1024 * 1024;
-/// datagram 发送缓冲（128 KiB）：足以容纳单帧高分 IDR 突发，同时避免本地发送队列在拥塞下积累过深 bufferbloat。
-const DATAGRAM_SEND_BUFFER_BYTES: usize = 128 * 1024;
+/// datagram 发送缓冲（512 KiB）：防止 quinn 内部发送缓冲在高带宽突发下静默丢弃最旧未发出的媒体首片造成半帧损坏。
+const DATAGRAM_SEND_BUFFER_BYTES: usize = 512 * 1024;
 const UDP_SOCKET_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 
 /// 空闲超时（10s）。配合 1s keep-alive 维持迁移/短暂抖动，同时在无声断网时快速收敛（N9）。
