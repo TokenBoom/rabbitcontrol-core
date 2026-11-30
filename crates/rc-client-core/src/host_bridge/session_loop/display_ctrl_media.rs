@@ -575,6 +575,10 @@ impl SessionLoopCtx<'_> {
                         crate::platform::is_screen_locked(),
                         self.host.is_capture_suspended(),
                     );
+                    if let Some(ref probe) = self.sys_probe {
+                        probe.sync_screen_locked(screen_state.0);
+                        probe.set_capture_suspended(screen_state.1);
+                    }
                     if let Some(sp) =
                         display_ctrl::encode_display_ctrl(&DisplayControlMsg::HostScreenState {
                             locked: screen_state.0,

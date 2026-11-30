@@ -2,6 +2,7 @@ mod detached;
 mod display_ctrl_features;
 mod display_ctrl_media;
 mod io_pump;
+mod sys_probe;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -111,10 +112,12 @@ pub(super) struct SessionLoopCtx<'a> {
     pub(super) shows_cursor: bool,
     pub(super) mouse_mode: HostMouseMode,
     pub(super) last_cursor_poll_at: Instant,
+    pub(super) last_seen_cursor_gen: u64,
     pub(super) last_cursor_visible: Option<bool>,
     pub(super) last_cursor_shape_id: Option<u64>,
     pub(super) sent_cursor_shape_ids: HashSet<u64>,
     pub(super) sent_cursor_shape_order: VecDeque<u64>,
+    sys_probe: Option<sys_probe::HostSystemProbeWorker>,
 
     pub(super) detached_reason: Option<String>,
     pub(super) drive_err: Option<String>,
@@ -449,6 +452,17 @@ impl<'a> SessionLoopCtx<'a> {
         }
 
         let initial_screen_locked = crate::platform::is_screen_locked();
+        let sys_probe = {
+            #[cfg(test)]
+            let use_bg = test_platform.is_none();
+            #[cfg(not(test))]
+            let use_bg = true;
+            if use_bg {
+                sys_probe::HostSystemProbeWorker::spawn(initial_screen_locked)
+            } else {
+                None
+            }
+        };
         let terminal_lock_gate = TerminalLockGate::new(initial_screen_locked);
         let current_tool_perms = compute_effective_tool_permissions(
             host.authenticated_owner().is_some(),
@@ -500,10 +514,12 @@ impl<'a> SessionLoopCtx<'a> {
             shows_cursor: false,
             mouse_mode: HostMouseMode::Smart,
             last_cursor_poll_at: Instant::now() - Duration::from_millis(50),
+            last_seen_cursor_gen: 0,
             last_cursor_visible: None,
             last_cursor_shape_id: None,
             sent_cursor_shape_ids: HashSet::new(),
             sent_cursor_shape_order: VecDeque::new(),
+            sys_probe,
             detached_reason: None,
             drive_err: None,
             pending_lock_on_exit: false,
@@ -717,6 +733,8 @@ impl<'a> SessionLoopCtx<'a> {
     }
 
     fn finish(mut self, busy_lan_worker: Option<BusyLanRejectWorker>) -> DriveSessionOutcome {
+        // 先停止后台系统探测线程，避免在收尾恢复显示或退出锁屏期间继续触发 OS 查询。
+        self.sys_probe = None;
         // 停止并释放音频采集器与在途初始化接收端（H13）。
         self.audio_mgr.stop_all();
         drop(self.audio_mgr);

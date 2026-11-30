@@ -145,6 +145,7 @@ impl SessionLoopState<'_> {
             self.hud_height = n.height;
             if n.fps > 0 {
                 self.current_fps = n.fps;
+                self.sync_renderer_pacing_fps(n.fps);
             }
         }
         let is_rebuilt = matches!(outcome, ReconnectOutcome::Rebuilt);

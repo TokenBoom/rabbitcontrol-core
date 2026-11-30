@@ -340,8 +340,19 @@ impl SessionLoopCtx<'_> {
         }
         let now_screen = Instant::now();
         self.last_screen_state_check = now_screen;
-        let screen_locked = crate::platform::is_screen_locked();
         let capture_suspended = self.host.is_capture_suspended();
+        let (screen_locked, display_asleep) = if let Some(ref probe) = self.sys_probe {
+            probe.set_capture_suspended(capture_suspended);
+            (probe.is_screen_locked(), probe.is_display_asleep())
+        } else {
+            let locked = crate::platform::is_screen_locked();
+            let asleep = if capture_suspended {
+                crate::platform::is_display_asleep()
+            } else {
+                false
+            };
+            (locked, asleep)
+        };
         let cur_state = (screen_locked, capture_suspended);
         let should_emit = match self.last_reported_screen_state {
             None => screen_locked || capture_suspended,
@@ -374,7 +385,7 @@ impl SessionLoopCtx<'_> {
         if !self.host.is_media_paused()
             && self.prefer_hardware
             && capture_suspended
-            && crate::platform::is_display_asleep()
+            && display_asleep
         {
             self.mid_session_wake.maybe_spawn(now_screen, || {
                 let res = crate::platform::wake_display_if_asleep();
@@ -384,24 +395,44 @@ impl SessionLoopCtx<'_> {
         }
     }
 
-    /// 智能鼠标模式下按 ~40ms 间隔轮询宿主光标可见性与形状；仅在可见性或 `shape_id` 变更时下发，
-    /// 且仅在 `shape_id` 首次出现时附带 `bgra_b64` 位图载荷。
+    /// 智能鼠标模式下非阻塞消费后台探测线程产出的光标可见性与形状快照；
+    /// 仅在可见性或 `shape_id` 变更时下发，且仅在 `shape_id` 首次出现时附带 `bgra_b64` 位图载荷。
     pub(super) fn poll_cursor_shape(&mut self) {
         const CURSOR_POLL_INTERVAL: Duration = Duration::from_millis(40);
         const MAX_SENT_CURSOR_SHAPE_IDS: usize = 64;
 
-        if self.host.is_media_paused()
-            || self.mouse_mode != HostMouseMode::Smart
-            || self.shows_cursor
-        {
+        let active = !self.host.is_media_paused()
+            && self.mouse_mode == HostMouseMode::Smart
+            && !self.shows_cursor;
+        if let Some(ref probe) = self.sys_probe {
+            probe.set_cursor_active(active);
+            if !active {
+                probe.invalidate_cursor_cache();
+            }
+        }
+        if !active {
             return;
         }
-        if self.last_cursor_poll_at.elapsed() < CURSOR_POLL_INTERVAL {
-            return;
-        }
-        self.last_cursor_poll_at = Instant::now();
-        let Some(snap) = self.poll_session_cursor_shape() else {
-            return;
+        let snap = if let Some(ref probe) = self.sys_probe {
+            let cursor_gen = probe.cursor_gen();
+            let force_emit = self.last_cursor_visible.is_none();
+            if cursor_gen == 0 || (cursor_gen == self.last_seen_cursor_gen && !force_emit) {
+                return;
+            }
+            let Some(snap) = probe.try_read_cursor_snapshot() else {
+                return;
+            };
+            self.last_seen_cursor_gen = cursor_gen;
+            snap
+        } else {
+            if self.last_cursor_poll_at.elapsed() < CURSOR_POLL_INTERVAL {
+                return;
+            }
+            self.last_cursor_poll_at = Instant::now();
+            let Some(snap) = self.poll_session_cursor_shape() else {
+                return;
+            };
+            snap
         };
         if self.last_cursor_visible == Some(snap.visible)
             && self.last_cursor_shape_id == Some(snap.shape_id)

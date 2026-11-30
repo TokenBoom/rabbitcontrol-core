@@ -28,6 +28,10 @@ impl SessionLoopCtx<'_> {
         &mut self,
         busy_lan_worker: Option<&BusyLanRejectWorker>,
     ) -> LoopControl {
+        if let Some(ref probe) = self.sys_probe {
+            probe.set_cursor_active(false);
+            probe.invalidate_cursor_cache();
+        }
         if let Some(worker) = busy_lan_worker {
             worker.pause_and_sync();
         }
@@ -143,6 +147,10 @@ impl SessionLoopCtx<'_> {
             crate::platform::is_screen_locked(),
             self.host.is_capture_suspended(),
         );
+        if let Some(ref probe) = self.sys_probe {
+            probe.sync_screen_locked(resumed_screen_state.0);
+            probe.set_capture_suspended(resumed_screen_state.1);
+        }
         self.terminal_lock_gate
             .on_screen_lock_observed(resumed_screen_state.0);
         // 断线恢复后无条件重发一次最新状态（含 `(false, false)`），避免对端卡死在断线前收到的锁屏/挂起提示。
@@ -346,6 +354,11 @@ impl SessionLoopCtx<'_> {
             crate::platform::is_screen_locked(),
             self.host.is_capture_suspended(),
         );
+        if let Some(ref probe) = self.sys_probe {
+            probe.sync_screen_locked(replaced_screen_state.0);
+            probe.set_capture_suspended(replaced_screen_state.1);
+            probe.invalidate_cursor_cache();
+        }
         if let Some(payload) =
             display_ctrl::encode_display_ctrl(&DisplayControlMsg::HostScreenState {
                 locked: replaced_screen_state.0,

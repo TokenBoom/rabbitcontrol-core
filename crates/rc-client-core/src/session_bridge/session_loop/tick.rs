@@ -61,6 +61,9 @@ impl SessionLoopState<'_> {
         }
 
         self.pump_runtime_path_switching();
+        if let Some(fps) = self.pending_pacing_fps {
+            self.sync_renderer_pacing_fps(fps);
+        }
 
         if self.clipboard_enabled_flag.load(Ordering::Acquire) {
             let _ = self.client.pump_clipboard(now_us);
@@ -520,7 +523,11 @@ impl SessionLoopState<'_> {
             self.hud_display_height = display_height;
             self.hud_display_hidpi = display_hidpi;
             if fps > 0 {
+                let changed = fps != self.current_fps;
                 self.current_fps = fps;
+                if changed {
+                    self.sync_renderer_pacing_fps(fps);
+                }
             }
             let reported_codec = codec.as_deref().and_then(StreamCodec::parse_lossy);
             self.active_codec = reported_codec.unwrap_or(StreamCodec::H264);
@@ -686,6 +693,33 @@ impl SessionLoopState<'_> {
                 }
                 guard.set_cursor_compositing(compositing);
                 guard.set_cursor((0, 0), visible);
+            }
+        };
+    }
+
+    /// 非阻塞同步渲染器防突发节拍目标帧率（遇到解码线程持锁 `WouldBlock` 时记录待重试，绝不阻塞会话循环）。
+    pub(super) fn sync_renderer_pacing_fps(&mut self, fps: u32) {
+        let target = fps.max(120);
+        let rend_opt = self
+            .renderer_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(rend) = rend_opt else {
+            self.pending_pacing_fps = None;
+            return;
+        };
+        match rend.try_lock() {
+            Ok(mut guard) => {
+                self.pending_pacing_fps = None;
+                guard.set_pacing_fps(Some(target));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.pending_pacing_fps = Some(fps);
+            }
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                self.pending_pacing_fps = None;
+                poisoned.into_inner().set_pacing_fps(Some(target));
             }
         };
     }

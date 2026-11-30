@@ -73,6 +73,14 @@ pub trait Renderer: Send {
     /// 开关 vsync。初始必须为关（D2），仅诊断 / 对比测试才打开。
     fn set_vsync(&mut self, on: bool);
 
+    /// 设置 `vsync = false` 下的轻量防突发节拍目标帧率（`None` 关闭；默认空操作，平台渲染器按需覆写）。
+    ///
+    /// 控制端在初始协商与运行期切帧率（如 `60/120/144/240/380fps`）时透传目标帧率，
+    /// 避免高刷流（`> 120fps`）被固定 120fps 节拍误限帧。
+    fn set_pacing_fps(&mut self, fps: Option<u32>) {
+        let _ = fps;
+    }
+
     /// 光标单独渲染（延迟感知为 0）
     ///
     /// 光标不进视频管线（D7：否则位置滞后一帧）；实现应缓存位置与

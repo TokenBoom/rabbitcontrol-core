@@ -230,6 +230,13 @@ impl Renderer for SharedRenderer {
             .set_vsync(on);
     }
 
+    fn set_pacing_fps(&mut self, fps: Option<u32>) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_pacing_fps(fps);
+    }
+
     fn set_cursor(&mut self, pos: (i32, i32), visible: bool) {
         match self.inner.try_lock() {
             Ok(mut guard) => {
@@ -698,13 +705,14 @@ fn try_hardware_controller_stack(
             "hardware decoder unavailable, got {dl}"
         )));
     }
-    let hw_rend = crate::platform::create_hardware_renderer(
+    let mut hw_rend = crate::platform::create_hardware_renderer(
         pcfg.resolution.width,
         pcfg.resolution.height,
         session_start,
         preallocated_surface,
     )
     .map_err(rc_types::Error::InvalidConfig)?;
+    hw_rend.renderer.set_pacing_fps(Some(pcfg.fps.max(120)));
     let shared: RendererHandle = Arc::new(Mutex::new(hw_rend.renderer));
     let pending_resize = Arc::new(AtomicU64::new(0));
     let wrapper = SharedRenderer::new(Arc::clone(&shared), Arc::clone(&pending_resize));
