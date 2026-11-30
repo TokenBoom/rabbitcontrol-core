@@ -141,6 +141,10 @@ pub(in crate::session_bridge) struct SessionLoopState<'a> {
     pub(super) stream_started_at: Instant,
     pub(super) first_frame_logged: bool,
     pub(super) decode_error_logged: bool,
+    /// 上一次 HUD 采样时的累计真实解码硬错误数（不含可恢复 `NeedKeyframe`，防网络丢包误杀会话）。
+    pub(super) last_hud_hard_decode_errors: u64,
+    /// 首帧后连续出现“持续收包但 0 上屏且真实解码硬错误增长”的 HUD 周期数。
+    pub(super) post_first_frame_decode_fail_ticks: u8,
     pub(super) last_portmap_poll_at: Instant,
     pub(super) last_portmap_snapshot: Vec<PortMapRuleSnapshot>,
 
@@ -552,6 +556,8 @@ impl<'a> SessionLoopState<'a> {
             stream_started_at: Instant::now(),
             first_frame_logged: false,
             decode_error_logged: false,
+            last_hud_hard_decode_errors: 0,
+            post_first_frame_decode_fail_ticks: 0,
             last_portmap_poll_at: Instant::now(),
             last_portmap_snapshot: Vec::new(),
             pending_file_in: VecDeque::new(),

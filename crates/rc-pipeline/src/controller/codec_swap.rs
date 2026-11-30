@@ -12,8 +12,10 @@ use std::sync::Mutex;
 
 /// 常规单帧解码 deadline 余量（微秒；6ms 兼顾 Retina/1080p 硬解瞬态波动与 120fps 节拍）。
 const DECODE_BUDGET_US: u32 = 6_000;
-/// 高分屏（>2.6M 像素）或 IDR 帧解码 deadline 余量（微秒）。
+/// 高分屏（>2.6M 像素）P 帧解码 deadline 余量（微秒）。
 const HIGH_RES_DECODE_BUDGET_US: u32 = 10_000;
+/// IDR 关键帧解码 deadline 余量（微秒；覆盖首帧冷启动与高分 IDR 完整重建，避免误跳过首帧上屏）。
+const IDR_DECODE_BUDGET_US: u32 = 50_000;
 
 pub(super) const fn pack_resolution(res: Resolution) -> u64 {
     ((res.width as u64) << 32) | (res.height as u64)
@@ -42,8 +44,11 @@ pub(super) const fn decode_failed_codec_u8(code: u8) -> Option<rc_encode::Codec>
 }
 
 pub(super) fn frame_decode_budget_us_for_resolution(res: Resolution, kind: FrameKind) -> u32 {
+    if kind == FrameKind::Idr {
+        return IDR_DECODE_BUDGET_US;
+    }
     let pixels = u64::from(res.width) * u64::from(res.height);
-    if pixels > 2_600_000 || kind == FrameKind::Idr {
+    if pixels > 2_600_000 {
         HIGH_RES_DECODE_BUDGET_US
     } else {
         DECODE_BUDGET_US

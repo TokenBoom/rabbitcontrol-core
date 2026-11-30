@@ -19,7 +19,7 @@ use rc_capture::{CaptureBackend, FakeBackend, FakeBackendConfig, FakeContent};
 use rc_encode::{Encoder, EncoderConfig, FakeEncoder};
 use rc_pipeline::host::datagram_header;
 use rc_pipeline::{DiffMode, HostPipeline, PipelineConfig, MAX_PAYLOAD};
-use rc_proto::{split_frame, HEADER_LEN};
+use rc_proto::HEADER_LEN;
 use rc_types::{FrameKind, Resolution};
 
 /// rc-net N2 数据报预算：32B 包头 + 媒体片 ≤ 1200 - 48（QUIC 开销）。
@@ -188,12 +188,16 @@ fn default_budget_matches_m1_byte_for_byte() {
     } else {
         FrameKind::P
     };
-    let reference = split_frame(
+    assert!(h0.flags.has_wire_seq());
+    assert_eq!(h0.wire_seq, 0);
+    let reference = rc_proto::split_frame_with_wire_seq(
         h0.frame_seq,
         kind,
+        rc_proto::HeaderFlags::empty(),
         h0.capture_ts,
         h0.encode_done_ts,
         h0.fec_group,
+        Some(h0.wire_seq),
         &expected_synthetic(h0.flags.is_idr()),
         MAX_PAYLOAD,
     );

@@ -73,6 +73,11 @@ impl HeaderFlags {
     /// **互操作约束**：仅当控制面已确认对端支持扩展编解码标志位（`supports_ext_codec_flags == true`）时，
     /// 发送端才允许置位 `bit5`（如 `Codec::Av1`），避免旧接收端忽略 `bit5` 造成误解码。
     pub const CODEC_EXT: u8 = 1 << 5;
+    /// bit6: 包头 `30..32` 字节携带连续线缆发送帧序号 [`MediaHeader::wire_seq`]（`1 << 6`）。
+    ///
+    /// 发送端仅对**实际编码产出并送上网络**的媒体帧递增 `wire_seq`（静屏重复帧与编码前调度丢帧不递增），
+    /// 使接收端能够零误报识别整帧/单包完全消失造成的真实网络丢包；旧对端自动忽略该位与 `30..32` 保留字节。
+    pub const HAS_WIRE_SEQ: u8 = 1 << 6;
 
     /// 空标志。
     pub const fn empty() -> Self {
@@ -107,6 +112,11 @@ impl HeaderFlags {
     /// 是否为 FEC 冗余包。
     pub const fn is_parity(self) -> bool {
         self.has(Self::PARITY)
+    }
+
+    /// 包头是否携带有效的连续线缆帧序号（`wire_seq`）。
+    pub const fn has_wire_seq(self) -> bool {
+        self.has(Self::HAS_WIRE_SEQ)
     }
 
     /// 解析 2-bit 编解码标识（`bit5:bit4`）：
@@ -177,6 +187,8 @@ pub struct MediaHeader {
     pub layer_id: u8,
     /// 负载长度
     pub payload_len: u16,
+    /// 实际发送帧的连续 16 位回绕序号（`flags.has_wire_seq()` 为真时有效，否则恒为 0）。
+    pub wire_seq: u16,
 }
 
 impl MediaHeader {
@@ -196,7 +208,12 @@ impl MediaHeader {
         out[26] = self.flags.0;
         out[27] = self.layer_id;
         out[28..30].copy_from_slice(&self.payload_len.to_le_bytes());
-        out[30..32].copy_from_slice(&0u16.to_le_bytes());
+        let wire_seq = if self.flags.has_wire_seq() {
+            self.wire_seq
+        } else {
+            0
+        };
+        out[30..32].copy_from_slice(&wire_seq.to_le_bytes());
     }
 
     /// 写入并校验不变量。
@@ -253,6 +270,12 @@ impl MediaHeader {
                 msg: format!("bad magic 0x{magic:08X}, expected 0x{MAGIC:08X}"),
             });
         }
+        let flags = HeaderFlags(buf[26]);
+        let wire_seq = if flags.has_wire_seq() {
+            u16::from_le_bytes(buf[30..32].try_into().unwrap())
+        } else {
+            0
+        };
         let h = Self {
             frame_seq: FrameSeq(u64::from_le_bytes(buf[4..12].try_into().unwrap())),
             capture_ts: Timestamp(u32::from_le_bytes(buf[12..16].try_into().unwrap())),
@@ -260,9 +283,10 @@ impl MediaHeader {
             packet_idx: u16::from_le_bytes(buf[20..22].try_into().unwrap()),
             packet_cnt: u16::from_le_bytes(buf[22..24].try_into().unwrap()),
             fec_group: u16::from_le_bytes(buf[24..26].try_into().unwrap()),
-            flags: HeaderFlags(buf[26]),
+            flags,
             layer_id: buf[27],
             payload_len: u16::from_le_bytes(buf[28..30].try_into().unwrap()),
+            wire_seq,
         };
         h.map_invariant_errors()?;
         Ok(h)
@@ -380,6 +404,32 @@ pub fn split_frame_with_flags(
     payload: &[u8],
     max_payload: usize,
 ) -> Vec<Vec<u8>> {
+    split_frame_with_wire_seq(
+        frame_seq,
+        kind,
+        extra_flags,
+        capture_ts,
+        encode_done_ts,
+        fec_group,
+        None,
+        payload,
+        max_payload,
+    )
+}
+
+/// 把一个完整帧负载切分成多个数据报（头 + 负载），可选写入连续线缆帧序号 `wire_seq`（自动置位 [`HeaderFlags::HAS_WIRE_SEQ`]）。
+#[allow(clippy::too_many_arguments)]
+pub fn split_frame_with_wire_seq(
+    frame_seq: FrameSeq,
+    kind: FrameKind,
+    extra_flags: HeaderFlags,
+    capture_ts: Timestamp,
+    encode_done_ts: Timestamp,
+    fec_group: u16,
+    wire_seq: Option<u16>,
+    payload: &[u8],
+    max_payload: usize,
+) -> Vec<Vec<u8>> {
     assert!(max_payload > 0 && max_payload <= MAX_PAYLOAD);
 
     let chunks: Vec<&[u8]> = if payload.is_empty() {
@@ -400,6 +450,13 @@ pub fn split_frame_with_flags(
         if is_last {
             flags.set(HeaderFlags::LAST);
         }
+        let wire_seq_val = if let Some(ws) = wire_seq {
+            flags.set(HeaderFlags::HAS_WIRE_SEQ);
+            ws
+        } else {
+            flags.clear(HeaderFlags::HAS_WIRE_SEQ);
+            0
+        };
         let h = MediaHeader {
             frame_seq,
             capture_ts,
@@ -410,6 +467,7 @@ pub fn split_frame_with_flags(
             flags,
             layer_id: 0,
             payload_len: chunk.len() as u16,
+            wire_seq: wire_seq_val,
         };
 
         let mut buf = vec![0u8; HEADER_LEN + chunk.len()];
@@ -439,6 +497,7 @@ mod tests {
             flags: HeaderFlags(HeaderFlags::IDR),
             layer_id: 0,
             payload_len: 1100,
+            wire_seq: 0,
         }
     }
 
@@ -477,6 +536,7 @@ mod tests {
             flags: HeaderFlags(0x88),
             layer_id: 0x99,
             payload_len: 0xAAAA,
+            wire_seq: 0,
         };
         let mut buf = [0u8; HEADER_LEN];
         h.write(&mut buf);

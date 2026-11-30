@@ -119,6 +119,7 @@ impl FecSender {
                 },
                 layer_id: 0,
                 payload_len: parity.len() as u16,
+                wire_seq: 0,
             };
             let mut pkt = vec![0u8; HEADER_LEN + parity.len()];
             {

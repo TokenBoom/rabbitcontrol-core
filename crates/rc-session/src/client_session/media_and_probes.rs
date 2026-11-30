@@ -75,25 +75,27 @@ impl ClientSession {
             let new_delivered_idr = pipeline.highest_delivered_is_idr();
             report.datagrams_pushed += 1;
             report.busy = true;
-            // T16：凑齐完整帧（直收或 FEC 恢复）→ 喂看门狗与 IdrController
-            // （ack 关联确认，两通道无序的兜底数据源）。
+            // T16：凑齐完整帧（直收或 FEC 恢复）→ 喂看门狗（网络保活）；
+            // 而 `IdrController` 参考链恢复闭环必须由本地**真正解码成功**的 IDR 确认（防止丢 IDR 帧时提前归零退避）。
             let after = self.tracker.last_complete();
             if after.map(|f| (f.seq, f.at_us)) != before {
-                let frame = after.expect("changed implies some");
                 self.watchdog.on_frame_complete(now);
-                self.idr.on_frame_complete(frame);
             } else if new_delivered != prev_delivered {
                 if let Some(seq) = new_delivered {
                     if self
                         .tracker
                         .mark_delivered_external(seq, new_delivered_idr, now)
                     {
-                        if let Some(frame) = self.tracker.last_complete() {
-                            self.watchdog.on_frame_complete(now);
-                            self.idr.on_frame_complete(frame);
-                        }
+                        self.watchdog.on_frame_complete(now);
                     }
                 }
+            }
+            for (seq, at_us) in pipeline.drain_decoded_idrs() {
+                self.idr.on_frame_complete(crate::watchdog::DeliveredFrame {
+                    seq,
+                    is_idr: true,
+                    at_us,
+                });
             }
         } else {
             self.unknown_datagrams_dropped += 1;
@@ -108,12 +110,31 @@ impl ClientSession {
     pub(super) fn post_poll_tick(&mut self, report: &mut ClientTickReport) -> Result<()> {
         let now = (self.clock)();
         if !self.media_paused {
-            if self
-                .pipeline
-                .as_mut()
-                .expect("Streaming implies pipeline")
-                .take_keyframe_request()
-            {
+            let pipeline = self.pipeline.as_mut().expect("Streaming implies pipeline");
+            let prev_delivered = pipeline.highest_delivered_seq();
+            if pipeline.tick(now)? {
+                report.busy = true;
+            }
+            let new_delivered = pipeline.highest_delivered_seq();
+            let new_delivered_idr = pipeline.highest_delivered_is_idr();
+            if new_delivered != prev_delivered {
+                if let Some(seq) = new_delivered {
+                    if self
+                        .tracker
+                        .mark_delivered_external(seq, new_delivered_idr, now)
+                    {
+                        self.watchdog.on_frame_complete(now);
+                    }
+                }
+            }
+            for (seq, at_us) in pipeline.drain_decoded_idrs() {
+                self.idr.on_frame_complete(crate::watchdog::DeliveredFrame {
+                    seq,
+                    is_idr: true,
+                    at_us,
+                });
+            }
+            if pipeline.take_keyframe_request() {
                 self.idr.request(IdrReason::DecoderNeedKeyframe, now);
             }
             if self.watchdog.poll(now) {

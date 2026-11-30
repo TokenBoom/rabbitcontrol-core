@@ -909,3 +909,332 @@ fn update_stream_resolution_raises_p_frame_decode_budget_across_2_6m_threshold()
     );
     ctrl.shutdown();
 }
+
+#[test]
+fn single_packet_p_arriving_before_idr_tail_displays_both_frames_without_idr_request() {
+    // 审计 P0-1 反例：120 fps 下 2 包 IDR + 1 包 P 帧，仅让单包 P 帧早到 0.1 ms。
+    // 修复前：P 帧淘汰 IDR 后自己又缺参考被丢，显示 0 帧并重发 IDR。
+    // 修复后：2 帧全部按序解码上屏，零丢帧，不请求 IDR。
+    struct RefChainDecoder {
+        seen_idr: bool,
+    }
+    impl Decoder for RefChainDecoder {
+        fn decode(
+            &mut self,
+            _data: &[u8],
+            kind: FrameKind,
+            deadline_ts: Timestamp,
+        ) -> Result<DecodeOutput> {
+            if kind == FrameKind::Idr {
+                self.seen_idr = true;
+            } else if !self.seen_idr {
+                return Ok(DecodeOutput::NeedKeyframe);
+            }
+            Ok(DecodeOutput::Frame(DecodedFrame {
+                texture: FrameTexture::Cpu(CpuFrame {
+                    width: 4,
+                    height: 4,
+                    stride: 16,
+                    data: vec![0u8; 64],
+                    format: PixelFormat::Bgra8,
+                }),
+                decode_done_ts: deadline_ts,
+                width: 4,
+                height: 4,
+            }))
+        }
+        fn needs_keyframe(&self) -> bool {
+            !self.seen_idr
+        }
+        fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let cfg = PipelineConfig {
+        async_decode: false,
+        ..PipelineConfig::default()
+    };
+    let dec = RefChainDecoder { seen_idr: false };
+    let ren = FakeRenderer::new(FakeRendererConfig::default()).expect("fake renderer");
+    let mut ctrl = ControllerPipeline::with_backends(cfg, Box::new(dec), Box::new(ren))
+        .expect("controller init");
+
+    let idr_pkts = rc_proto::split_frame(
+        FrameSeq(1),
+        FrameKind::Idr,
+        Timestamp(10_000),
+        Timestamp(11_000),
+        0,
+        &vec![0x65u8; 1500],
+        1200,
+    );
+    assert_eq!(idr_pkts.len(), 2);
+    let p_pkts = rc_proto::split_frame(
+        FrameSeq(2),
+        FrameKind::P,
+        Timestamp(18_333),
+        Timestamp(19_000),
+        0,
+        &[0x41u8; 200],
+        rc_proto::MAX_PAYLOAD,
+    );
+    assert_eq!(p_pkts.len(), 1);
+
+    // 1) IDR 首包到达
+    assert!(!ctrl.push_datagram(&idr_pkts[0], 10_000).unwrap());
+    // 2) 单包 P 帧早到 0.1 ms (100 us)
+    assert!(!ctrl.push_datagram(&p_pkts[0], 10_100).unwrap());
+    // 3) 0.1 ms 后 IDR 尾包到达 -> 同拍按序解码上屏 2 帧！
+    assert!(ctrl.push_datagram(&idr_pkts[1], 10_200).unwrap());
+    assert_eq!(
+        ctrl.displayed(),
+        2,
+        "轻微 0.1ms 乱序必须让 IDR 与 P 两帧全部上屏"
+    );
+    assert!(
+        !ctrl.take_keyframe_request(),
+        "零丢失场景下绝不应额外请求关键帧"
+    );
+    ctrl.shutdown();
+    let sum = ctrl.trace().summary();
+    assert_eq!(sum.displayed, 2);
+    assert_eq!(sum.lost_in_network, 0);
+    assert_eq!(sum.decode_errors, 0);
+}
+
+#[test]
+fn async_fatal_error_is_not_swallowed_by_take_keyframe_request() {
+    // 审计 P0-3 反例：先成功显示 1 帧，再注入致命解码错误，中间调一次 take_keyframe_request()，
+    // 下一包 push_datagram 仍必须返回 Err（不得被日常查询吞掉错误后永久 Ok(false) 假死）。
+    struct FatalOnSecondFrameDecoder {
+        calls: usize,
+    }
+
+    impl Decoder for FatalOnSecondFrameDecoder {
+        fn decode(
+            &mut self,
+            _data: &[u8],
+            _kind: FrameKind,
+            deadline_ts: Timestamp,
+        ) -> Result<DecodeOutput> {
+            self.calls += 1;
+            if self.calls == 1 {
+                Ok(DecodeOutput::Frame(DecodedFrame {
+                    texture: FrameTexture::Cpu(CpuFrame {
+                        width: 4,
+                        height: 4,
+                        stride: 16,
+                        data: vec![0u8; 64],
+                        format: PixelFormat::Bgra8,
+                    }),
+                    decode_done_ts: deadline_ts,
+                    width: 4,
+                    height: 4,
+                }))
+            } else {
+                Err(Error::Decoder("injected fatal decode error".into()))
+            }
+        }
+        fn needs_keyframe(&self) -> bool {
+            self.calls >= 2
+        }
+        fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let cfg = PipelineConfig {
+        async_decode: true,
+        ..PipelineConfig::default()
+    };
+    let dec = FatalOnSecondFrameDecoder { calls: 0 };
+    let ren = FakeRenderer::new(FakeRendererConfig::default()).expect("fake renderer");
+    let mut ctrl = ControllerPipeline::with_backends(cfg, Box::new(dec), Box::new(ren))
+        .expect("controller init");
+
+    let f1 = rc_proto::split_frame(
+        FrameSeq(1),
+        FrameKind::Idr,
+        Timestamp(1_000),
+        Timestamp(1_100),
+        0,
+        &[1u8; 32],
+        1200,
+    );
+    let f2 = rc_proto::split_frame(
+        FrameSeq(2),
+        FrameKind::Idr,
+        Timestamp(2_000),
+        Timestamp(2_100),
+        0,
+        &[2u8; 32],
+        1200,
+    );
+    let f3 = rc_proto::split_frame(
+        FrameSeq(3),
+        FrameKind::Idr,
+        Timestamp(3_000),
+        Timestamp(3_100),
+        0,
+        &[3u8; 32],
+        1200,
+    );
+
+    ctrl.push_datagram(&f1[0], 1_200).expect("frame 1 ok");
+    let dl1 = Instant::now() + Duration::from_secs(1);
+    while ctrl.displayed() < 1 && Instant::now() < dl1 {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(ctrl.displayed(), 1);
+
+    // 第 2 帧触发异步工作线程致命退出。
+    ctrl.push_datagram(&f2[0], 2_200).expect("frame 2 enqueued");
+    let dl2 = Instant::now() + Duration::from_secs(1);
+    while !ctrl.has_fatal_error() && Instant::now() < dl2 {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(ctrl.has_fatal_error(), "致命错误必须立即可观测");
+
+    // 日常查询 take_keyframe_request() 与 take_decode_failure() 绝不得吞掉致命错误！
+    let _ = ctrl.take_keyframe_request();
+    let _ = ctrl.take_decode_failure();
+    assert!(ctrl.has_fatal_error(), "查询后致命错误仍须保持锁存");
+
+    // 下一包必须明确报错而非静默返回 Ok(false)！
+    let err = ctrl
+        .push_datagram(&f3[0], 3_200)
+        .expect_err("致命错误绝不能被 take_keyframe_request 吞掉");
+    assert!(err.is_fatal(), "expected fatal error, got {err:?}");
+    ctrl.shutdown();
+}
+
+#[test]
+fn controller_tick_unblocks_parked_p_frame_and_tracks_hard_errors_vs_decoded_idr() {
+    use rc_capture::{CpuFrame, FrameTexture};
+    use rc_decode::{DecodeOutput, DecodedFrame, Decoder};
+    use rc_render::{FakeRenderer, FakeRendererConfig};
+    use rc_types::PixelFormat;
+
+    struct SelectiveDecoder {
+        drop_first_idr: bool,
+        seen_good_idr: bool,
+    }
+    impl Decoder for SelectiveDecoder {
+        fn decode(
+            &mut self,
+            _data: &[u8],
+            kind: FrameKind,
+            deadline_ts: Timestamp,
+        ) -> Result<DecodeOutput> {
+            if kind == FrameKind::Idr {
+                if self.drop_first_idr {
+                    self.drop_first_idr = false;
+                    return Ok(DecodeOutput::NeedKeyframe);
+                }
+                self.seen_good_idr = true;
+            } else if !self.seen_good_idr {
+                return Ok(DecodeOutput::NeedKeyframe);
+            }
+            Ok(DecodeOutput::Frame(DecodedFrame {
+                texture: FrameTexture::Cpu(CpuFrame {
+                    width: 4,
+                    height: 4,
+                    stride: 16,
+                    data: vec![0u8; 64],
+                    format: PixelFormat::Bgra8,
+                }),
+                decode_done_ts: deadline_ts,
+                width: 4,
+                height: 4,
+            }))
+        }
+        fn needs_keyframe(&self) -> bool {
+            !self.seen_good_idr
+        }
+        fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let cfg = PipelineConfig {
+        async_decode: false,
+        ..PipelineConfig::default()
+    };
+    let dec = SelectiveDecoder {
+        drop_first_idr: true,
+        seen_good_idr: false,
+    };
+    let ren = FakeRenderer::new(FakeRendererConfig::default()).expect("fake renderer");
+    let mut ctrl = ControllerPipeline::with_backends(cfg, Box::new(dec), Box::new(ren))
+        .expect("controller init");
+
+    // 1) 首张 IDR 被解码器返回可恢复 NeedKeyframe：不得记为解码成功，也不得计入 hard_decode_errors。
+    let idr1 = rc_proto::split_frame(
+        FrameSeq(1),
+        FrameKind::Idr,
+        Timestamp(1_000),
+        Timestamp(1_100),
+        0,
+        &[0x65u8; 64],
+        1200,
+    );
+    assert!(!ctrl.push_datagram(&idr1[0], 1_200).unwrap());
+    assert!(ctrl.take_keyframe_request());
+    assert!(
+        ctrl.drain_decoded_idrs().is_empty(),
+        "未解码成功的 IDR 不得触发恢复确认"
+    );
+    assert_eq!(
+        ctrl.hard_decode_errors(),
+        0,
+        "可恢复 NeedKeyframe 不得计入 hard_decode_errors"
+    );
+
+    // 2) 第 2 张 IDR 真正解码成功：必须通过 drain_decoded_idrs 上报。
+    let idr2 = rc_proto::split_frame(
+        FrameSeq(2),
+        FrameKind::Idr,
+        Timestamp(2_000),
+        Timestamp(2_100),
+        0,
+        &[0x65u8; 64],
+        1200,
+    );
+    assert!(ctrl.push_datagram(&idr2[0], 2_200).unwrap());
+    let decoded_idrs = ctrl.drain_decoded_idrs();
+    assert_eq!(decoded_idrs.len(), 1);
+    assert_eq!(decoded_idrs[0].0, FrameSeq(2));
+
+    // 3) 断流场景：P(3) 缺尾包，P(4) 早到被暂存；后续没有任何新包，
+    //    仅靠会话时钟 tick(now) 越过 8ms 乱序宽限后必须淘汰 P(3) 并自动交付 P(4)。
+    let p3 = rc_proto::split_frame(
+        FrameSeq(3),
+        FrameKind::P,
+        Timestamp(10_000),
+        Timestamp(10_100),
+        0,
+        &vec![0x41u8; 1500],
+        1200,
+    );
+    let p4 = rc_proto::split_frame(
+        FrameSeq(4),
+        FrameKind::P,
+        Timestamp(18_333),
+        Timestamp(18_400),
+        0,
+        &[0x41u8; 64],
+        1200,
+    );
+    assert!(!ctrl.push_datagram(&p3[0], 10_200).unwrap());
+    assert!(!ctrl.push_datagram(&p4[0], 10_300).unwrap());
+    assert_eq!(ctrl.displayed(), 1);
+
+    // 宽限内 tick 不提前淘汰。
+    assert!(!ctrl.tick(18_000).unwrap());
+    assert_eq!(ctrl.displayed(), 1);
+
+    // 越过 8ms 乱序宽限（无需任何新数据报到达）：tick 淘汰残帧 P(3) 并交付 P(4)！
+    assert!(ctrl.tick(18_500).unwrap());
+    assert_eq!(ctrl.displayed(), 2);
+}

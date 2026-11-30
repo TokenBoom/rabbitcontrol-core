@@ -34,7 +34,7 @@ use rc_capture::{CaptureBackend, CapturedFrame, FrameTexture, StillSnapshotSourc
 use rc_diff::{DiffResult, TileDiff};
 use rc_fec::FecConfig;
 use rc_net::fec_adapter::FecSender;
-use rc_proto::{split_frame_with_flags, HeaderFlags, MediaHeader, HEADER_LEN};
+use rc_proto::{split_frame_with_wire_seq, HeaderFlags, MediaHeader, HEADER_LEN};
 use rc_sched::{Decision, DropReason, Scheduler, SchedulerConfig, SchedulerStats};
 use rc_trace::{Mark, Outcome, TraceCollector};
 use rc_types::{Error, FrameKind, Result, Timestamp};
@@ -98,6 +98,8 @@ pub struct HostPipeline {
     consecutive_encode_overloads: u32,
     /// 最近一帧采集经 `CaptureBackend::last_dirty_rects` 上报的真实脏区矩形列表。
     last_dirty_rects: Vec<rc_types::Rect>,
+    /// 实际编码产出并送上网络的连续 16 位线缆帧序号（静屏重复帧与编码前调度丢帧不递增）。
+    next_wire_seq: u16,
 }
 
 /// 高分物理像素流（`> 2.6M px`，如 `3024×1964` / `3456×2234` / `3840×2160`）在硬件 3-deep 流水线下
@@ -455,6 +457,7 @@ impl HostPipeline {
             rebuild_retry_at: None,
             consecutive_encode_overloads: 0,
             last_dirty_rects: Vec::new(),
+            next_wire_seq: 0,
         })
     }
 
@@ -536,13 +539,16 @@ impl HostPipeline {
                     } else {
                         self.cfg.max_packet_payload
                     };
-                    let datagrams = split_frame_with_flags(
+                    let wire_seq = self.next_wire_seq;
+                    self.next_wire_seq = self.next_wire_seq.wrapping_add(1);
+                    let datagrams = split_frame_with_wire_seq(
                         seq,
                         frame.kind,
                         extra_flags,
                         capture_ts,
                         encode_done_ts,
                         0,
+                        Some(wire_seq),
                         &frame.data,
                         // 分片预算来自配置（默认 MAX_PAYLOAD = M1 行为；真 QUIC
                         // 会话层按 rc-net 的 N2 预算覆盖，见字段文档）。

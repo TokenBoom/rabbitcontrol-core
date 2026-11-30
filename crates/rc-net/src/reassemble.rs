@@ -21,7 +21,7 @@
 //! 循环调用一次 `gc`**——这正好也是防内存增长所需的节奏，一举两得。
 //! 所有纯逻辑测试因此精确、无 sleep。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use rc_proto::{Codec, MediaHeader};
 use rc_types::{Error, FrameKind, FrameSeq, Result, Timestamp};
@@ -34,6 +34,13 @@ pub const DEFAULT_MAX_CONCURRENT_FRAMES: usize = 2;
 
 /// 超过该时长仍未凑齐的帧被 gc 丢弃（N6）。
 pub const FRAME_STALE_US: u32 = 500_000;
+
+/// 当更新的 P 帧先于更老的在途残帧收齐时的短乱序宽限窗口（微秒，8 ms）。
+///
+/// 120 fps 下单帧周期 8.33 ms；在局域网/Wi-Fi/QUIC 微乱序场景中，单包 P 帧可能比前序多包 IDR
+/// 尾包早到 0.1–3 ms。若立刻淘汰旧 IDR 并交付 P 帧，会造成「旧 IDR 被杀 + 新 P 帧缺参考被丢」的双杀。
+/// 保留 ≤8 ms 的有界保序宽限，可让轻微乱序下两帧完整按序上屏；若旧帧确实丢包，8 ms 后迅速淘汰恢复。
+pub const REORDER_GRACE_US: u32 = 8_000;
 
 /// 凑齐后交付的完整帧。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,8 +71,10 @@ struct PartialFrame {
     slots: Vec<Option<Vec<u8>>>,
     /// 已收到的分片数
     received: u16,
-    /// 首个分片到达时的采样时钟（微秒，来自 gc 注入）
+    /// 首个分片到达时的采样时钟（微秒，来自 gc 注入，供 500ms 停滞上限用）
     first_seen_us: u32,
+    /// 最近一次收到新分片时的采样时钟（微秒，供 8ms 乱序宽限与活跃大 IDR 保护用）
+    last_seen_us: u32,
 }
 
 /// 淘汰残帧清单：每条记录为 `(帧序号, 采集时间戳)`。
@@ -79,6 +88,9 @@ pub struct FrameAssembler {
     fec_enabled: bool,
     /// 在途帧，key = `frame_seq.0`
     frames: HashMap<u64, PartialFrame>,
+    /// 已收齐但等待更老在途残帧结束（或宽限超时）的有序暂存 P 帧，key = `frame_seq.0`。
+    /// 与 `frames` 共享总容量上限 `max_concurrent_frames`（严守铁律 1）。
+    ready_pending: BTreeMap<u64, (AssembledFrame, u32)>,
     /// FEC 恢复（数据与冗余分片都在 push 里喂给它）
     fec: FecReceiver,
     /// 最近一次 gc 注入的时钟（也用作包到达时刻的采样）
@@ -102,6 +114,7 @@ impl FrameAssembler {
             max_concurrent_frames: max_concurrent_frames.max(1),
             fec_enabled,
             frames: HashMap::new(),
+            ready_pending: BTreeMap::new(),
             fec: FecReceiver::new(),
             last_now_us: 0,
             highest_retired: None,
@@ -124,7 +137,24 @@ impl FrameAssembler {
         self.insert_packet(header, payload)
     }
 
-    /// 请求 FEC 恢复（在 FEC 适配层调用）。
+    /// 请求 FEC 恢复（在线 `push_evicting` 管线专用，遵循保序暂存语义并附带因 IDR 恢复淘汰的旧残帧）。
+    pub fn try_fec_recover_evicting(
+        &mut self,
+        group: u16,
+    ) -> (Option<AssembledFrame>, EvictedFrames) {
+        if !self.fec_enabled {
+            return (None, Vec::new());
+        }
+        let Some((_idx, wire)) = self.fec.try_recover(group) else {
+            return (None, Vec::new());
+        };
+        match MediaHeader::parse_datagram(&wire) {
+            Ok((h, payload)) => self.insert_packet_evicting(&h, payload),
+            Err(_) => (None, Vec::new()),
+        }
+    }
+
+    /// 请求 FEC 恢复（与 [`Self::push`] 配对的非淘汰立即交付语义）。
     ///
     /// 若该组恰好只缺 1 个数据分片且冗余已到，恢复出的分片会像正常到达
     /// 一样填进帧槽位；凑齐则返回 `Some(完整帧)`。缺 ≥2 时（N7）
@@ -134,7 +164,7 @@ impl FrameAssembler {
             return None;
         }
         let (_idx, wire) = self.fec.try_recover(group)?;
-        // 恢复出的是完整数据报（头 + 负载），重新走插入路径。
+        // 恢复出的是完整数据报（头 + 负载），重新走非暂存插入路径。
         // 不再喂 fec.observe：它已经在恢复器里了。
         match MediaHeader::parse_datagram(&wire) {
             Ok((h, payload)) => self.insert_packet(&h, payload),
@@ -144,7 +174,14 @@ impl FrameAssembler {
 
     /// 投入一个已解析的包（淘汰最旧超限残帧的在线管线语义）。
     ///
-    /// 返回 `(Option<完整帧>, 被容量淘汰或因新帧交付淘汰的旧残帧列表)`。
+    /// # 保序与防误杀语义
+    /// - 新凑齐的 **IDR** 帧自包含完整参考，会立即交付并淘汰所有更老的残帧与暂存 P 帧；
+    /// - 新凑齐的 **P** 帧若发现仍有更老的在途残帧（例如多包 IDR 还差最后 1 包），**不淘汰旧残帧**，
+    ///   而是暂存进有界 `ready_pending`（与 `frames` 共享 `max_concurrent_frames` 容量上限）；
+    /// - 待旧残帧随后收齐（或超过 [`REORDER_GRACE_US`] 被 `gc_with_capture_ts` 淘汰）后，调用方通过
+    ///   [`Self::drain_ready`] 按严格升序取出已解除阻塞的暂存帧。
+    ///
+    /// 返回 `(Option<立即交付的完整帧>, 被容量淘汰或因 IDR 交付淘汰的旧残帧列表)`。
     pub fn push_evicting(
         &mut self,
         header: &MediaHeader,
@@ -165,7 +202,8 @@ impl FrameAssembler {
                 msg: format!("packet_idx {idx} >= packet_cnt {cnt}"),
             });
         }
-        if self.highest_retired.is_some_and(|h| seq <= h) {
+        // 已收齐并暂存等待更老帧的重复分片：直接忽略。
+        if self.ready_pending.contains_key(&seq) {
             return Ok((None, Vec::new()));
         }
 
@@ -179,8 +217,13 @@ impl FrameAssembler {
             if f.slots[idx].is_none() {
                 f.slots[idx] = Some(payload.to_vec());
                 f.received += 1;
+                f.last_seen_us = self.last_now_us;
             }
         } else {
+            // 在途优先于结案拦截：仅对不在途的新帧检查 highest_retired。
+            if self.highest_retired.is_some_and(|h| seq <= h) {
+                return Ok((None, Vec::new()));
+            }
             let mut slots = vec![None; cnt];
             slots[idx] = Some(payload.to_vec());
             self.frames.insert(
@@ -194,18 +237,60 @@ impl FrameAssembler {
                     slots,
                     received: 1,
                     first_seen_us: self.last_now_us,
+                    last_seen_us: self.last_now_us,
                 },
             );
         }
 
+        let incoming_is_idr = header.flags.is_idr();
         let mut evicted = Vec::new();
-        while self.frames.len() > self.max_concurrent_frames {
-            let oldest = *self.frames.keys().min().expect("non-empty");
-            let p = self.frames.remove(&oldest).expect("key exists");
-            if self.highest_retired.map_or(true, |h| oldest > h) {
-                self.highest_retired = Some(oldest);
+        while self.frames.len() + self.ready_pending.len() > self.max_concurrent_frames {
+            // 保护活跃在途 IDR：在 `max_concurrent_frames = 2`（铁律 1）下，若最老残帧是仍在宽限内
+            // 活跃收包的 IDR 且新到包是依赖它的 P 帧，绝不让后续 P2 误杀在途 IDR（否则 IDR/P1/P2 全废）。
+            // 仅当新到帧本身是更新的 IDR、或旧 IDR 已超出乱序宽限（真丢包停滞）时才淘汰旧 IDR。
+            let victim_from_frames = self.frames.keys().min().copied();
+            let protect_oldest_idr = !incoming_is_idr
+                && victim_from_frames.is_some_and(|oldest| {
+                    self.frames.get(&oldest).is_some_and(|p| {
+                        p.kind == FrameKind::Idr
+                            && self.last_now_us.wrapping_sub(p.last_seen_us) <= REORDER_GRACE_US
+                    })
+                });
+            if protect_oldest_idr {
+                // 优先淘汰最新到达的非 IDR 残帧（如刚到达的 P2），保留在途 IDR 与紧邻的 P1。
+                if let Some((&newest_non_idr, _)) = self
+                    .frames
+                    .iter()
+                    .filter(|(_, p)| p.kind != FrameKind::Idr)
+                    .max_by_key(|(&k, _)| k)
+                {
+                    let p = self.frames.remove(&newest_non_idr).expect("key exists");
+                    self.retire(newest_non_idr);
+                    evicted.push((FrameSeq(newest_non_idr), p.capture_ts));
+                } else if let Some((&newest_ready, _)) = self.ready_pending.iter().next_back() {
+                    if let Some((frame, _)) = self.ready_pending.remove(&newest_ready) {
+                        self.retire(newest_ready);
+                        evicted.push((frame.seq, frame.capture_ts));
+                    }
+                } else if let Some(oldest) = victim_from_frames {
+                    let p = self.frames.remove(&oldest).expect("key exists");
+                    self.retire(oldest);
+                    evicted.push((FrameSeq(oldest), p.capture_ts));
+                } else {
+                    break;
+                }
+            } else if let Some(oldest) = victim_from_frames {
+                let p = self.frames.remove(&oldest).expect("key exists");
+                self.retire(oldest);
+                evicted.push((FrameSeq(oldest), p.capture_ts));
+            } else if let Some((&oldest_ready, _)) = self.ready_pending.iter().next() {
+                if let Some((frame, _)) = self.ready_pending.remove(&oldest_ready) {
+                    self.retire(oldest_ready);
+                    evicted.push((frame.seq, frame.capture_ts));
+                }
+            } else {
+                break;
             }
-            evicted.push((FrameSeq(oldest), p.capture_ts));
         }
 
         let ready = self
@@ -216,11 +301,33 @@ impl FrameAssembler {
             return Ok((None, evicted));
         }
         let f = self.frames.remove(&seq).expect("just checked");
-        evicted.extend(self.evict_older_than(FrameSeq(seq)));
-        Ok((Some(self.assemble(seq, f)), evicted))
+        let delivered = self.complete_assembled(seq, f, &mut evicted);
+        Ok((delivered, evicted))
     }
 
-    /// 完整帧交付后，淘汰序号严格小于 `upto` 的残帧并返回其 `(FrameSeq, capture_ts)`。
+    /// 取出全部已不再被更老在途残帧阻塞的暂存完整帧（按 `frame_seq` 严格升序）。
+    pub fn drain_ready(&mut self) -> Vec<AssembledFrame> {
+        if self.ready_pending.is_empty() {
+            return Vec::new();
+        }
+        let oldest_partial = self.frames.keys().min().copied();
+        let ready_seqs: Vec<u64> = self
+            .ready_pending
+            .keys()
+            .copied()
+            .take_while(|&k| oldest_partial.map_or(true, |p| k < p))
+            .collect();
+        let mut out = Vec::with_capacity(ready_seqs.len());
+        for s in ready_seqs {
+            if let Some((frame, _)) = self.ready_pending.remove(&s) {
+                self.retire(s);
+                out.push(frame);
+            }
+        }
+        out
+    }
+
+    /// 完整帧交付后，淘汰序号严格小于 `upto` 的残帧与旧暂存帧并返回其 `(FrameSeq, capture_ts)`。
     pub fn evict_older_than(&mut self, upto: FrameSeq) -> Vec<(FrameSeq, Timestamp)> {
         let mut stale_seqs: Vec<u64> = self
             .frames
@@ -232,12 +339,23 @@ impl FrameAssembler {
         let mut evicted = Vec::with_capacity(stale_seqs.len());
         for s in stale_seqs {
             if let Some(p) = self.frames.remove(&s) {
-                if self.highest_retired.map_or(true, |h| s > h) {
-                    self.highest_retired = Some(s);
-                }
+                self.retire(s);
                 evicted.push((FrameSeq(s), p.capture_ts));
             }
         }
+        let stale_ready: Vec<u64> = self
+            .ready_pending
+            .keys()
+            .copied()
+            .filter(|&k| k < upto.0)
+            .collect();
+        for s in stale_ready {
+            if let Some((frame, _)) = self.ready_pending.remove(&s) {
+                self.retire(s);
+                evicted.push((frame.seq, frame.capture_ts));
+            }
+        }
+        evicted.sort_by_key(|(s, _)| s.0);
         evicted
     }
 
@@ -245,24 +363,47 @@ impl FrameAssembler {
     pub fn drain_in_flight(&mut self) -> Vec<(FrameSeq, Timestamp)> {
         let mut keys: Vec<u64> = self.frames.keys().copied().collect();
         keys.sort_unstable();
-        let mut out = Vec::with_capacity(keys.len());
+        let mut out = Vec::with_capacity(keys.len() + self.ready_pending.len());
         for s in keys {
             if let Some(p) = self.frames.remove(&s) {
-                if self.highest_retired.map_or(true, |h| s > h) {
-                    self.highest_retired = Some(s);
-                }
+                self.retire(s);
                 out.push((FrameSeq(s), p.capture_ts));
             }
         }
+        let ready_keys: Vec<u64> = self.ready_pending.keys().copied().collect();
+        for s in ready_keys {
+            if let Some((frame, _)) = self.ready_pending.remove(&s) {
+                self.retire(s);
+                out.push((frame.seq, frame.capture_ts));
+            }
+        }
+        out.sort_by_key(|(s, _)| s.0);
         out
     }
 
     /// 同 [`Self::gc`]，但同时返回每条超时帧的 `capture_ts` 供 trace 记账。
+    ///
+    /// 除常规 [`FRAME_STALE_US`]（500 ms）超时外，若已有更新的完整 P 帧在 `ready_pending` 中
+    /// 等待更老残帧超过 [`REORDER_GRACE_US`]（8 ms），也会立刻淘汰被阻塞的更老残帧，
+    /// 避免真丢包场景下无谓等待 500 ms。
     pub fn gc_with_capture_ts(&mut self, now_us: u32) -> Vec<(FrameSeq, Timestamp)> {
         self.last_now_us = now_us;
+        let reorder_cutoff = self
+            .ready_pending
+            .iter()
+            .next()
+            .and_then(|(&r_seq, &(_, r_at))| {
+                (now_us.wrapping_sub(r_at) > REORDER_GRACE_US).then_some(r_seq)
+            });
         let mut dropped: Vec<(FrameSeq, Timestamp)> = Vec::new();
         self.frames.retain(|seq, f| {
-            let stale = now_us.wrapping_sub(f.first_seen_us) > FRAME_STALE_US;
+            let stale_500ms = now_us.wrapping_sub(f.first_seen_us) > FRAME_STALE_US;
+            // 若旧帧是正在持续收包的活跃 IDR（距上次收包仍在 8ms 宽限内），不因更晚 P 帧等待而腰斩；
+            // 一旦真丢包停滞超过 8ms（`last_seen_us` 超宽限），立即淘汰解除阻塞。
+            let active_idr =
+                f.kind == FrameKind::Idr && now_us.wrapping_sub(f.last_seen_us) <= REORDER_GRACE_US;
+            let stale_reorder = reorder_cutoff.is_some_and(|cut| *seq < cut) && !active_idr;
+            let stale = stale_500ms || stale_reorder;
             if stale {
                 dropped.push((FrameSeq(*seq), f.capture_ts));
             }
@@ -270,9 +411,7 @@ impl FrameAssembler {
         });
         dropped.sort_by_key(|(s, _)| s.0);
         if let Some(max) = dropped.last().map(|(s, _)| s.0) {
-            if self.highest_retired.map_or(true, |h| max > h) {
-                self.highest_retired = Some(max);
-            }
+            self.retire(max);
         }
         if self.fec_enabled {
             self.fec.gc(now_us);
@@ -297,41 +436,178 @@ impl FrameAssembler {
             .collect()
     }
 
-    /// 当前在途帧数（诊断用）。
+    /// 当前在途帧数（含未凑齐残帧与等待更老帧的暂存完整帧，诊断用）。
     pub fn in_flight_frames(&self) -> usize {
-        self.frames.len()
+        self.frames.len() + self.ready_pending.len()
     }
 
-    /// 把一个数据分片放进帧槽位；凑齐即组装交付。
+    /// 指定帧序号当前是否正在重组表（尚未收齐）中。
+    /// 供上层管线区分“仍在途的受保护旧 IDR 分片”与“已被淘汰帧的迟到废片”。
+    pub fn has_partial(&self, seq: FrameSeq) -> bool {
+        self.frames.contains_key(&seq.0)
+    }
+
+    fn retire(&mut self, seq: u64) {
+        if self.highest_retired.map_or(true, |h| seq > h) {
+            self.highest_retired = Some(seq);
+        }
+    }
+
+    fn has_older_partial(&self, seq: u64) -> bool {
+        self.frames.keys().any(|&k| k < seq)
+    }
+
+    /// 完成帧的统一交付/暂存裁决：
+    /// - IDR 帧立即淘汰更老残帧与暂存帧并交付；
+    /// - 非 IDR 帧会先淘汰已经超过 [`REORDER_GRACE_US`] 的陈旧更老残帧；
+    ///   若仍有处于乱序宽限内的更老残帧，则暂存到 `ready_pending` 不误杀；
+    /// - 若无更老残帧但 `ready_pending` 中已有更老已解阻帧，则保证严格按 `seq` 升序交付。
+    fn complete_assembled(
+        &mut self,
+        seq: u64,
+        f: PartialFrame,
+        evicted: &mut EvictedFrames,
+    ) -> Option<AssembledFrame> {
+        if f.kind == FrameKind::Idr {
+            evicted.extend(self.evict_older_than(FrameSeq(seq)));
+            let frame = self.build_frame(seq, f);
+            self.retire(seq);
+            return Some(frame);
+        }
+        // 先清理已经超过乱序宽限窗口（> 8ms 无新包到达）的更老残帧：真实丢包不再无谓等待。
+        let now_us = self.last_now_us;
+        let mut expired_older: Vec<u64> = self
+            .frames
+            .iter()
+            .filter(|(&k, p)| k < seq && now_us.wrapping_sub(p.last_seen_us) > REORDER_GRACE_US)
+            .map(|(&k, _)| k)
+            .collect();
+        expired_older.sort_unstable();
+        for old_seq in expired_older {
+            if let Some(p) = self.frames.remove(&old_seq) {
+                self.retire(old_seq);
+                evicted.push((FrameSeq(old_seq), p.capture_ts));
+            }
+        }
+
+        let frame = self.build_frame(seq, f);
+        if self.has_older_partial(seq) {
+            self.ready_pending.insert(seq, (frame, self.last_now_us));
+            return None;
+        }
+        if self.ready_pending.keys().next().is_some_and(|&k| k < seq) {
+            self.ready_pending.insert(seq, (frame, self.last_now_us));
+            let (&first_seq, _) = self.ready_pending.iter().next()?;
+            let (first_frame, _) = self.ready_pending.remove(&first_seq)?;
+            self.retire(first_seq);
+            return Some(first_frame);
+        }
+        self.retire(seq);
+        Some(frame)
+    }
+
+    /// 把一个数据分片放进帧槽位；凑齐即立即组装交付（供 [`Self::push`] / [`Self::try_fec_recover`] 使用，不暂存）。
     fn insert_packet(&mut self, header: &MediaHeader, payload: &[u8]) -> Option<AssembledFrame> {
+        let seq = header.frame_seq.0;
+        let idx = header.packet_idx as usize;
+        let cnt = header.packet_cnt as usize;
+        if cnt == 0 || idx >= cnt {
+            return None;
+        }
+        if let Some(f) = self.frames.get_mut(&seq) {
+            if f.slots[idx].is_none() {
+                f.slots[idx] = Some(payload.to_vec());
+                f.received += 1;
+                f.last_seen_us = self.last_now_us;
+            }
+            if f.received == f.packet_cnt {
+                let f = self.frames.remove(&seq).expect("just borrowed");
+                let frame = self.build_frame(seq, f);
+                self.retire(seq);
+                return Some(frame);
+            }
+            return None;
+        }
+        if self.highest_retired.is_some_and(|h| seq <= h) {
+            return None;
+        }
+        if self.frames.len() >= self.max_concurrent_frames {
+            return None;
+        }
+        let mut slots = vec![None; cnt];
+        slots[idx] = Some(payload.to_vec());
+        if cnt == 1 {
+            let f = PartialFrame {
+                kind: kind_of(header),
+                codec: codec_of(header),
+                capture_ts: header.capture_ts,
+                encode_done_ts: header.encode_done_ts,
+                packet_cnt: header.packet_cnt,
+                slots,
+                received: 1,
+                first_seen_us: self.last_now_us,
+                last_seen_us: self.last_now_us,
+            };
+            let frame = self.build_frame(seq, f);
+            self.retire(seq);
+            return Some(frame);
+        }
+        self.frames.insert(
+            seq,
+            PartialFrame {
+                kind: kind_of(header),
+                codec: codec_of(header),
+                capture_ts: header.capture_ts,
+                encode_done_ts: header.encode_done_ts,
+                packet_cnt: header.packet_cnt,
+                slots,
+                received: 1,
+                first_seen_us: self.last_now_us,
+                last_seen_us: self.last_now_us,
+            },
+        );
+        None
+    }
+
+    fn insert_packet_evicting(
+        &mut self,
+        header: &MediaHeader,
+        payload: &[u8],
+    ) -> (Option<AssembledFrame>, EvictedFrames) {
+        let mut evicted = Vec::new();
         let seq = header.frame_seq.0;
         let idx = header.packet_idx as usize;
         let cnt = header.packet_cnt as usize;
         if cnt == 0 || idx >= cnt {
             // parse 已挡掉非法头，这里防御直接丢弃（不 panic：恶意流量
             // 的目标是打爆我们，不是让我们崩）。
-            return None;
+            return (None, evicted);
+        }
+        if self.ready_pending.contains_key(&seq) {
+            return (None, evicted);
         }
 
         if let Some(f) = self.frames.get_mut(&seq) {
             if f.slots[idx].is_none() {
                 f.slots[idx] = Some(payload.to_vec());
                 f.received += 1;
+                f.last_seen_us = self.last_now_us;
             }
             // 重复分片不计入 received，不会提前触发交付。
             if f.received == f.packet_cnt {
                 let f = self.frames.remove(&seq).expect("just borrowed");
-                return Some(self.assemble(seq, f));
+                let frame = self.complete_assembled(seq, f, &mut evicted);
+                return (frame, evicted);
             }
-            return None;
+            return (None, evicted);
         }
 
         // 新帧的三道闸门：迟到重复 → 并发上限 → 接受。
         if self.highest_retired.is_some_and(|h| seq <= h) {
-            return None; // 该帧已结案（交付或判丢），这是迟到分片
+            return (None, evicted); // 该帧已结案（交付或判丢），这是迟到分片
         }
-        if self.frames.len() >= self.max_concurrent_frames {
-            return None; // N10：满了拒绝新帧，而不是无限增长
+        if self.frames.len() + self.ready_pending.len() >= self.max_concurrent_frames {
+            return (None, evicted); // N10：满了拒绝新帧，而不是无限增长
         }
 
         let mut slots = vec![None; cnt];
@@ -347,8 +623,10 @@ impl FrameAssembler {
                 slots,
                 received: received as u16,
                 first_seen_us: self.last_now_us,
+                last_seen_us: self.last_now_us,
             };
-            return Some(self.assemble(seq, f));
+            let frame = self.complete_assembled(seq, f, &mut evicted);
+            return (frame, evicted);
         }
         self.frames.insert(
             seq,
@@ -361,13 +639,14 @@ impl FrameAssembler {
                 slots,
                 received: received as u16,
                 first_seen_us: self.last_now_us,
+                last_seen_us: self.last_now_us,
             },
         );
-        None
+        (None, evicted)
     }
 
-    /// 把凑齐的部分帧拼成 [`AssembledFrame`]。
-    fn assemble(&mut self, seq: u64, f: PartialFrame) -> AssembledFrame {
+    /// 把凑齐的部分帧拼成 [`AssembledFrame`]（不直接推进 `highest_retired`）。
+    fn build_frame(&self, seq: u64, f: PartialFrame) -> AssembledFrame {
         let total: usize = f
             .slots
             .iter()
@@ -377,9 +656,6 @@ impl FrameAssembler {
         // N5：按 packet_idx 顺序拼接，与到达顺序无关。
         for bytes in f.slots.into_iter().flatten() {
             data.extend_from_slice(&bytes);
-        }
-        if self.highest_retired.map_or(true, |h| seq > h) {
-            self.highest_retired = Some(seq);
         }
         AssembledFrame {
             seq: FrameSeq(seq),

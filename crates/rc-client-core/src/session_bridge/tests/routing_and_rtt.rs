@@ -380,8 +380,9 @@ fn direct_bwe_controller_is_silent_on_clean_links_and_smoothly_adapts_on_congest
     }
     assert_eq!(ctrl.current_bps, 11_200_000);
 
-    // 5) 连续 4 次干净探测（含静屏 delta_total == 0 视作干净，且距上次调整 >= 2s）后加速回升 +20% = 13.44M。
-    for sec in 75..=77u64 {
+    // 5) 无视频交付（delta_total == 0）时仅靠低延迟 Pong 不得盲目升码率；
+    //    随后连续 4 次带真实媒体交付的干净探测（且距上次调整 >= 2s）后加速回升 +20% = 13.44M。
+    for sec in 75..=78u64 {
         pong += 1;
         assert_eq!(
             ctrl.on_probe(
@@ -393,10 +394,26 @@ fn direct_bwe_controller_is_silent_on_clean_links_and_smoothly_adapts_on_congest
             None
         );
     }
+    assert_eq!(ctrl.current_bps, 11_200_000);
+
+    for sec in 79..=81u64 {
+        pong += 1;
+        arr += 1_000;
+        assert_eq!(
+            ctrl.on_probe(
+                t0 + Duration::from_secs(sec),
+                pong,
+                Some(12_000),
+                Some((arr, nacks))
+            ),
+            None
+        );
+    }
     pong += 1;
+    arr += 1_000;
     assert_eq!(
         ctrl.on_probe(
-            t0 + Duration::from_secs(78),
+            t0 + Duration::from_secs(82),
             pong,
             Some(12_000),
             Some((arr, nacks))
@@ -410,7 +427,7 @@ fn direct_bwe_controller_is_silent_on_clean_links_and_smoothly_adapts_on_congest
     arr += 1_000;
     assert_eq!(
         ctrl.on_probe(
-            t0 + Duration::from_secs(79),
+            t0 + Duration::from_secs(83),
             pong,
             Some(80_000),
             Some((arr, nacks))
@@ -421,14 +438,14 @@ fn direct_bwe_controller_is_silent_on_clean_links_and_smoothly_adapts_on_congest
     arr += 1_000;
     assert_eq!(
         ctrl.on_probe(
-            t0 + Duration::from_secs(80),
+            t0 + Duration::from_secs(84),
             pong,
             Some(80_000),
             Some((arr, nacks))
         ),
         Some(10_752_000)
     );
-    let mut sec = 80u64;
+    let mut sec = 84u64;
     for _ in 0..30 {
         sec += 1;
         pong += 1;
@@ -1479,4 +1496,28 @@ fn hud_loss_window_decays_early_burst_tracks_sustained_loss_handles_switch_and_f
     let _ = client.tick(Duration::ZERO, Instant::now()).unwrap();
     let s_fallback = sample_hud_with_loss_window(&client, &clock, params, &mut hud_win);
     assert!((s_fallback.loss_rate - 0.035).abs() < 1e-6);
+}
+
+#[test]
+fn direct_bwe_does_not_ramp_bitrate_without_media_packet_delivery() {
+    // 审计反例：视频包完全停止增长（d_total == 0），仅保留低延迟 ProbePong，
+    // DirectBweController 绝不得把目标码率从 24 -> 28.8 -> 30 Mbps 盲目推高。
+    let t0 = Instant::now();
+    let mut ctrl = DirectBweController::new(30_000_000, t0);
+    ctrl.sync_initial_probe_bitrate(Some(24_000_000), t0);
+    assert_eq!(ctrl.current_bps, 24_000_000);
+
+    // 首次建立基线（100 个媒体包），随后媒体包计数完全停滞（持续 20 次低 RTT 探针）。
+    assert!(ctrl
+        .on_probe(t0 + Duration::from_secs(1), 1, Some(10_000), Some((100, 0)))
+        .is_none());
+    for pong in 2..=20u64 {
+        let t = t0 + Duration::from_secs(pong * 2);
+        let next = ctrl.on_probe(t, pong, Some(10_000), Some((100, 0)));
+        assert!(
+            next.is_none(),
+            "无媒体包交付时不得升码率 (pong={pong}, next={next:?})"
+        );
+    }
+    assert_eq!(ctrl.current_bps, 24_000_000);
 }

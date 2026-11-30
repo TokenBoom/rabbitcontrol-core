@@ -67,7 +67,7 @@ impl Encoder for MockPipelinedEncoder {
         Ok(())
     }
 
-    fn recv_encoded(&mut self, timeout: Duration) -> Result<Option<(u64, EncodedFrame)>> {
+    fn recv_encoded(&mut self, timeout: Duration) -> Result<Option<(u64, Result<EncodedFrame>)>> {
         let Some((token, ts, is_keyframe)) = self.queue.pop_front() else {
             if !timeout.is_zero() {
                 std::thread::sleep(timeout.min(Duration::from_millis(1)));
@@ -75,14 +75,17 @@ impl Encoder for MockPipelinedEncoder {
             return Ok(None);
         };
         if self.drop_token == Some(token) {
-            return Err(Error::EncoderDroppedFrame {
-                msg: "simulated overload drop".into(),
-            });
+            return Ok(Some((
+                token,
+                Err(Error::EncoderDroppedFrame {
+                    msg: "simulated overload drop".into(),
+                }),
+            )));
         }
         let nal = if is_keyframe { 0x65 } else { 0x41 };
         Ok(Some((
             token,
-            EncodedFrame {
+            Ok(EncodedFrame {
                 data: vec![0, 0, 0, 1, nal, 0xaa],
                 kind: if is_keyframe {
                     FrameKind::Idr
@@ -91,7 +94,7 @@ impl Encoder for MockPipelinedEncoder {
                 },
                 is_keyframe,
                 encode_done_ts: Timestamp(ts.0.saturating_add(1_000)),
-            },
+            }),
         )))
     }
 
@@ -755,7 +758,10 @@ fn pipelined_idr_request_emits_single_idr_not_burst_and_retries_on_failure() {
             Ok(())
         }
 
-        fn recv_encoded(&mut self, timeout: Duration) -> Result<Option<(u64, EncodedFrame)>> {
+        fn recv_encoded(
+            &mut self,
+            timeout: Duration,
+        ) -> Result<Option<(u64, Result<EncodedFrame>)>> {
             if self.queue.is_empty() {
                 if !timeout.is_zero() {
                     std::thread::sleep(timeout.min(Duration::from_millis(1)));
@@ -767,7 +773,7 @@ fn pipelined_idr_request_emits_single_idr_not_burst_and_retries_on_failure() {
                 let nal = if is_keyframe { 0x65 } else { 0x41 };
                 return Ok(Some((
                     token,
-                    EncodedFrame {
+                    Ok(EncodedFrame {
                         data: vec![0, 0, 0, 1, nal, 0xaa],
                         kind: if is_keyframe {
                             FrameKind::Idr
@@ -776,7 +782,7 @@ fn pipelined_idr_request_emits_single_idr_not_burst_and_retries_on_failure() {
                         },
                         is_keyframe,
                         encode_done_ts: Timestamp(ts.0.saturating_add(1_000)),
-                    },
+                    }),
                 )));
             }
             match self
@@ -787,12 +793,12 @@ fn pipelined_idr_request_emits_single_idr_not_burst_and_retries_on_failure() {
                     let (token, ts, is_keyframe) = self.queue.pop_front().expect("non-empty queue");
                     assert_eq!(token, expect_seq);
                     if !succeed {
-                        return Err(Error::Timeout(Duration::from_millis(5)));
+                        return Ok(Some((token, Err(Error::Timeout(Duration::from_millis(5))))));
                     }
                     let nal = if is_keyframe { 0x65 } else { 0x41 };
                     Ok(Some((
                         token,
-                        EncodedFrame {
+                        Ok(EncodedFrame {
                             data: vec![0, 0, 0, 1, nal, 0xaa],
                             kind: if is_keyframe {
                                 FrameKind::Idr
@@ -801,7 +807,7 @@ fn pipelined_idr_request_emits_single_idr_not_burst_and_retries_on_failure() {
                             },
                             is_keyframe,
                             encode_done_ts: Timestamp(ts.0.saturating_add(1_000)),
-                        },
+                        }),
                     )))
                 }
                 Err(_) => Ok(None),
@@ -1089,7 +1095,10 @@ fn rebuilt_pending_idr_survives_prior_in_flight_idr_completion() {
             Ok(())
         }
 
-        fn recv_encoded(&mut self, timeout: Duration) -> Result<Option<(u64, EncodedFrame)>> {
+        fn recv_encoded(
+            &mut self,
+            timeout: Duration,
+        ) -> Result<Option<(u64, Result<EncodedFrame>)>> {
             if self.queue.is_empty() {
                 if !timeout.is_zero() {
                     std::thread::sleep(timeout.min(Duration::from_millis(1)));
@@ -1114,7 +1123,7 @@ fn rebuilt_pending_idr_survives_prior_in_flight_idr_completion() {
             let nal = if is_keyframe { 0x65 } else { 0x41 };
             Ok(Some((
                 token,
-                EncodedFrame {
+                Ok(EncodedFrame {
                     data: vec![0, 0, 0, 1, nal, 0xaa],
                     kind: if is_keyframe {
                         FrameKind::Idr
@@ -1123,7 +1132,7 @@ fn rebuilt_pending_idr_survives_prior_in_flight_idr_completion() {
                     },
                     is_keyframe,
                     encode_done_ts: Timestamp(ts.0.saturating_add(1_000)),
-                },
+                }),
             )))
         }
 

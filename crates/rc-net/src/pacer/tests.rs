@@ -171,6 +171,7 @@ fn make_media_pkt_with_payload(
         flags,
         layer_id: 0,
         payload_len: payload_len as u16,
+        wire_seq: 0,
     };
     let mut buf = Vec::with_capacity(rc_proto::HEADER_LEN + payload_len);
     let mut hdr = [0u8; rc_proto::HEADER_LEN];

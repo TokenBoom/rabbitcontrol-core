@@ -65,6 +65,7 @@ fn header(seq: u64, idx: u16, cnt: u16) -> MediaHeader {
         flags: HeaderFlags::empty(),
         layer_id: 0,
         payload_len: 0,
+        wire_seq: 0,
     }
 }
 
@@ -199,6 +200,58 @@ fn tracker_evicts_when_table_exceeds_limit() {
     assert!(t.tracked_frames() <= RECV_TRACK_LIMIT, "表不得无限增长");
     assert!(loss.nacks() > 0, "被强制结算的最老帧必须记缺失");
     assert!(loss.arrivals() > 0);
+}
+
+#[test]
+fn single_packet_whole_frame_drops_report_accurate_10pct_loss() {
+    // 审计反例：发送 240 个单包帧，确定性丢掉 24 个（10% 整帧消失）。
+    // 修复前：因只有至少收到一片才建账，loss_rate 恒为 0.00%。
+    // 修复后：凭借连续 wire_seq 空洞追踪，准确识别 24 帧缺失（loss_rate == 10.0%）。
+    let mut t = ArrivalTracker::new();
+    let mut loss = LossEstimator::new();
+    let mut now_us: u32 = 0;
+    for i in 0u64..240 {
+        let ws = i as u16;
+        if i % 10 == 5 {
+            now_us = now_us.wrapping_add(8_333);
+            t.settle(now_us, &mut loss);
+            continue; // 整帧（单包）丢失
+        }
+        let mut h = header(i + 1, 0, 1);
+        h.flags.set(HeaderFlags::HAS_WIRE_SEQ);
+        h.wire_seq = ws;
+        t.observe(&h, now_us, &mut loss);
+        now_us = now_us.wrapping_add(8_333);
+        t.settle(now_us, &mut loss);
+    }
+    // 推进过 500ms 尾窗，结算末尾窗口内缺失帧。
+    t.settle(now_us.wrapping_add(TRACK_STALE_US + 1), &mut loss);
+    assert_eq!(loss.arrivals(), 216);
+    assert_eq!(loss.nacks(), 24);
+    assert!(
+        (loss.loss_rate() - 0.10).abs() < 1e-6,
+        "240 丢 24 单包帧必须精确报告 10% 丢包，实际 {}",
+        loss.loss_rate()
+    );
+}
+
+#[test]
+fn out_of_order_wire_seq_does_not_false_positive_nack() {
+    // 轻微乱序（wire_seq 10 晚于 11 到达）不得产生误报丢包。
+    let mut t = ArrivalTracker::new();
+    let mut loss = LossEstimator::new();
+    let mk = |seq: u64, ws: u16| {
+        let mut h = header(seq, 0, 1);
+        h.flags.set(HeaderFlags::HAS_WIRE_SEQ);
+        h.wire_seq = ws;
+        h
+    };
+    t.observe(&mk(1, 0), 0, &mut loss);
+    t.observe(&mk(3, 2), 1_000, &mut loss); // 跳过 wire_seq=1
+    t.observe(&mk(2, 1), 2_000, &mut loss); // 1ms 后乱序补到
+    t.settle(TRACK_STALE_US + 10_000, &mut loss);
+    assert_eq!(loss.arrivals(), 3);
+    assert_eq!(loss.nacks(), 0);
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -947,5 +1000,107 @@ fn tx_loss_tracker_ignores_subwindow_pre_ack_bursts_and_recovers_on_clean_link()
     assert!(
         final_loss <= 0.005,
         "恢复洁净 2s 后应回落至 <=0.5% 以便关闭 FEC，实际 {final_loss}"
+    );
+}
+
+#[test]
+fn multi_packet_whole_frame_drops_report_packet_weighted_loss_rate() {
+    // 回归测试（31f65c2b P1-4）：3K@120 单帧 50 包，连续发 100 帧并整帧丢掉 10 帧（10%）；
+    // 必须按最近平均分片数（~50 包/帧）折算 NACK，使 loss_rate ≈ 10% 而非被低估为 0.2%。
+    let mut tracker = ArrivalTracker::new();
+    let mut loss = LossEstimator::new();
+    let pkts_per_frame = 50u16;
+    let mut now = 0u32;
+    for seq in 0..100u64 {
+        now = now.wrapping_add(8_333);
+        if seq % 10 == 5 {
+            continue; // 整帧 50 包全部消失
+        }
+        for idx in 0..pkts_per_frame {
+            let h = MediaHeader {
+                frame_seq: FrameSeq(seq),
+                capture_ts: Timestamp(now),
+                encode_done_ts: Timestamp(now),
+                packet_idx: idx,
+                packet_cnt: pkts_per_frame,
+                fec_group: 0,
+                flags: HeaderFlags(HeaderFlags::HAS_WIRE_SEQ),
+                layer_id: 0,
+                payload_len: 1000,
+                wire_seq: seq as u16,
+            };
+            tracker.observe(&h, now, &mut loss);
+        }
+        tracker.settle(now, &mut loss);
+    }
+    tracker.settle(now.wrapping_add(1_000_000), &mut loss);
+    let rate = loss.loss_rate();
+    assert!(
+        (rate - 0.10).abs() < 0.015,
+        "50-pkt 帧 10% 整帧丢包应按包数加权报告 ~10%，实际 {rate:.4}"
+    );
+}
+
+#[test]
+fn wire_seq_wraparound_and_pipeline_rebuild_reset_do_not_inject_false_loss() {
+    let mut tracker = ArrivalTracker::new();
+    let mut loss = LossEstimator::new();
+    let mut now = 0u32;
+
+    // 1) 16 位回绕（65534 -> 65535 -> 0 -> 1），零丢包。
+    for (i, ws) in [65534u16, 65535, 0, 1].into_iter().enumerate() {
+        now = now.wrapping_add(8_333);
+        let h = MediaHeader {
+            frame_seq: FrameSeq(100 + i as u64),
+            capture_ts: Timestamp(now),
+            encode_done_ts: Timestamp(now),
+            packet_idx: 0,
+            packet_cnt: 1,
+            fec_group: 0,
+            flags: HeaderFlags(HeaderFlags::HAS_WIRE_SEQ),
+            layer_id: 0,
+            payload_len: 100,
+            wire_seq: ws,
+        };
+        tracker.observe(&h, now, &mut loss);
+        tracker.settle(now, &mut loss);
+    }
+    tracker.settle(now.wrapping_add(600_000), &mut loss);
+    assert_eq!(loss.loss_rate(), 0.0, "16 位正常回绕不得产生假丢包");
+
+    // 2) 模拟 HostPipeline 切码/重建：`wire_seq` 从 1000 突然归零到 0。
+    now = now.wrapping_add(8_333);
+    let h_hi = MediaHeader {
+        frame_seq: FrameSeq(1000),
+        capture_ts: Timestamp(now),
+        encode_done_ts: Timestamp(now),
+        packet_idx: 0,
+        packet_cnt: 1,
+        fec_group: 0,
+        flags: HeaderFlags(HeaderFlags::HAS_WIRE_SEQ),
+        layer_id: 0,
+        payload_len: 100,
+        wire_seq: 1000,
+    };
+    tracker.observe(&h_hi, now, &mut loss);
+    now = now.wrapping_add(8_333);
+    let h_reset = MediaHeader {
+        frame_seq: FrameSeq(1001),
+        capture_ts: Timestamp(now),
+        encode_done_ts: Timestamp(now),
+        packet_idx: 0,
+        packet_cnt: 1,
+        fec_group: 0,
+        flags: HeaderFlags(HeaderFlags::HAS_WIRE_SEQ),
+        layer_id: 0,
+        payload_len: 100,
+        wire_seq: 0,
+    };
+    tracker.observe(&h_reset, now, &mut loss);
+    tracker.settle(now.wrapping_add(600_000), &mut loss);
+    assert_eq!(
+        loss.loss_rate(),
+        0.0,
+        "管线重建导致 wire_seq 大跳变归零时应重锚定，不得灌入假丢包"
     );
 }

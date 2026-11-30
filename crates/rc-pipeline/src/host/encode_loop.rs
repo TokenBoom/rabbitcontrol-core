@@ -86,7 +86,7 @@ fn take_pending_ts(pending: &mut VecDeque<(u64, Timestamp)>, token: u64) -> Time
 /// 处理一次 `recv_encoded` 结果并投递到 `done_tx`。
 /// 返回 `None` 表示当前无就绪输出；`Some(true)` 表示已投递；`Some(false)` 表示接收端已断开。
 fn handle_pipelined_recv(
-    res: Result<Option<(u64, rc_encode::EncodedFrame)>>,
+    res: Result<Option<(u64, Result<rc_encode::EncodedFrame>)>>,
     pending: &mut VecDeque<(u64, Timestamp)>,
     in_vt: &mut usize,
     done_tx: &SyncSender<EncodeDone>,
@@ -94,13 +94,21 @@ fn handle_pipelined_recv(
 ) -> Option<bool> {
     let msg = match res {
         Ok(None) => return None,
-        Ok(Some((token, frame))) => {
+        Ok(Some((token, Ok(frame)))) => {
             *in_vt = in_vt.saturating_sub(1);
             let capture_ts = take_pending_ts(pending, token);
             EncodeDone::Ok {
                 seq: rc_types::FrameSeq(token),
                 capture_ts,
                 frame,
+            }
+        }
+        Ok(Some((token, Err(err)))) => {
+            *in_vt = in_vt.saturating_sub(1);
+            let _ = take_pending_ts(pending, token);
+            EncodeDone::Err {
+                seq: rc_types::FrameSeq(token),
+                err,
             }
         }
         Err(err) => {

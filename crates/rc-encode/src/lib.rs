@@ -94,8 +94,13 @@ pub trait Encoder: Send {
     }
 
     /// 接收下一帧已完成的异步编码输出（按 FIFO 提交顺序返回）。
-    /// 超时无就绪输出时返回 `Ok(None)`。
-    fn recv_encoded(&mut self, _timeout: Duration) -> Result<Option<(u64, EncodedFrame)>> {
+    ///
+    /// - `Ok(None)`：超时无就绪输出；
+    /// - `Ok(Some((token, Ok(frame))))`：`token` 对应帧编码成功；
+    /// - `Ok(Some((token, Err(err))))`：`token` 对应帧单帧失败/丢弃/超时（携带精确 `token`，
+    ///   防止乱序错误回调误删在途健康参考帧）；
+    /// - `Err(err)`：会话级致命错误。
+    fn recv_encoded(&mut self, _timeout: Duration) -> Result<Option<(u64, Result<EncodedFrame>)>> {
         Ok(None)
     }
 

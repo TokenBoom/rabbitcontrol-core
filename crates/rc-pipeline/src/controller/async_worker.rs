@@ -41,6 +41,8 @@ pub(super) enum AsyncFrameOutcome {
         decoded_ts: Option<Timestamp>,
         presented_ts: Option<Timestamp>,
         outcome: Outcome,
+        is_idr: bool,
+        is_hard_error: bool,
     },
 }
 
@@ -55,6 +57,7 @@ pub(super) struct InFlightDecodeMeta {
     pub(super) seq: FrameSeq,
     pub(super) capture_ts: Timestamp,
     pub(super) received_ts: Timestamp,
+    pub(super) kind: FrameKind,
 }
 
 fn take_in_flight_meta(
@@ -106,6 +109,8 @@ fn fail_remaining_in_flight(
             decoded_ts: None,
             presented_ts: None,
             outcome: Outcome::DecodeError,
+            is_idr: meta.kind == FrameKind::Idr,
+            is_hard_error: false,
         });
     }
     in_flight_len_w.store(held_frames, Ordering::Release);
@@ -120,6 +125,8 @@ fn finish_aborted_frame(frame: &PendingAsyncFrame, shared_w: &Mutex<AsyncSharedS
         decoded_ts: None,
         presented_ts: None,
         outcome: Outcome::DecodeError,
+        is_idr: frame.kind == FrameKind::Idr,
+        is_hard_error: false,
     });
 }
 
@@ -128,6 +135,7 @@ fn finish_aborted_frame(frame: &PendingAsyncFrame, shared_w: &Mutex<AsyncSharedS
 fn handle_async_decode_result(
     res: Result<DecodeOutput>,
     seq: FrameSeq,
+    kind: FrameKind,
     capture_ts: Timestamp,
     received_ts: Timestamp,
     fallback_now_us: u32,
@@ -138,6 +146,7 @@ fn handle_async_decode_result(
     need_kf_w: &AtomicBool,
     disp_w: &AtomicU64,
 ) -> bool {
+    let is_idr = kind == FrameKind::Idr;
     match res {
         Ok(DecodeOutput::NeedKeyframe) => {
             need_kf_w.store(true, Ordering::Release);
@@ -149,6 +158,8 @@ fn handle_async_decode_result(
                 decoded_ts: None,
                 presented_ts: None,
                 outcome: Outcome::DecodeError,
+                is_idr,
+                is_hard_error: false,
             });
             false
         }
@@ -160,7 +171,9 @@ fn handle_async_decode_result(
                 received_ts,
                 decoded_ts: None,
                 presented_ts: None,
-                outcome: Outcome::DecodeError,
+                outcome: Outcome::DroppedStale,
+                is_idr,
+                is_hard_error: false,
             });
             false
         }
@@ -182,6 +195,8 @@ fn handle_async_decode_result(
                         decoded_ts: Some(decoded_ts),
                         presented_ts: Some(presented_ts),
                         outcome: Outcome::Displayed,
+                        is_idr,
+                        is_hard_error: false,
                     });
                     false
                 }
@@ -195,6 +210,8 @@ fn handle_async_decode_result(
                         decoded_ts: Some(decoded_ts),
                         presented_ts: None,
                         outcome: Outcome::DecodeError,
+                        is_idr,
+                        is_hard_error: true,
                     });
                     if fatal {
                         s.fatal_error = Some(e);
@@ -217,6 +234,8 @@ fn handle_async_decode_result(
                 decoded_ts: None,
                 presented_ts: None,
                 outcome: Outcome::DecodeError,
+                is_idr,
+                is_hard_error: true,
             });
             if fatal {
                 s.fatal_error = Some(e);
@@ -261,6 +280,7 @@ fn poll_pipelined_decode_once(
             Some(handle_async_decode_result(
                 frame_res,
                 meta.seq,
+                meta.kind,
                 meta.capture_ts,
                 meta.received_ts,
                 now_us,
@@ -332,6 +352,14 @@ pub(super) fn drain_pipelined_in_flight(
     false
 }
 
+struct WorkerAliveGuard(Arc<AtomicBool>);
+
+impl Drop for WorkerAliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_decode_worker(
     mut cfg_w: PipelineConfig,
@@ -341,6 +369,7 @@ pub(super) fn spawn_decode_worker(
     mut active_codec_w: rc_encode::Codec,
     slot_w: Arc<(Mutex<VecDeque<PendingAsyncFrame>>, Condvar)>,
     stop_w: Arc<AtomicBool>,
+    worker_alive_w: Arc<AtomicBool>,
     shared_w: Arc<Mutex<AsyncSharedState>>,
     need_kf_w: Arc<AtomicBool>,
     failed_codec_code_w: Arc<AtomicU8>,
@@ -354,6 +383,7 @@ pub(super) fn spawn_decode_worker(
     std::thread::Builder::new()
         .name("rc-ctrl-decode".into())
         .spawn(move || {
+            let _alive_guard = WorkerAliveGuard(worker_alive_w);
             crate::promote_current_thread_qos();
             let mut in_flight: VecDeque<InFlightDecodeMeta> =
                 VecDeque::with_capacity(MAX_PIPELINED_DECODE_IN_FLIGHT);
@@ -487,6 +517,7 @@ pub(super) fn spawn_decode_worker(
                                         seq: frame.seq,
                                         capture_ts: frame.capture_ts,
                                         received_ts: frame.received_ts,
+                                        kind: frame.kind,
                                     },
                                 );
                             }
@@ -495,6 +526,7 @@ pub(super) fn spawn_decode_worker(
                                 if handle_async_decode_result(
                                     Ok(DecodeOutput::NeedKeyframe),
                                     frame.seq,
+                                    frame.kind,
                                     frame.capture_ts,
                                     frame.received_ts,
                                     now_us,
@@ -520,6 +552,7 @@ pub(super) fn spawn_decode_worker(
                                 if handle_async_decode_result(
                                     Err(e),
                                     frame.seq,
+                                    frame.kind,
                                     frame.capture_ts,
                                     frame.received_ts,
                                     now_us,
@@ -547,6 +580,7 @@ pub(super) fn spawn_decode_worker(
                         if handle_async_decode_result(
                             res,
                             frame.seq,
+                            frame.kind,
                             frame.capture_ts,
                             frame.received_ts,
                             now_us,

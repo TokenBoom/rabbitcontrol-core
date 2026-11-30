@@ -138,7 +138,7 @@ impl Encoder for GatedPipelinedEncoder {
         Ok(())
     }
 
-    fn recv_encoded(&mut self, timeout: Duration) -> Result<Option<(u64, EncodedFrame)>> {
+    fn recv_encoded(&mut self, timeout: Duration) -> Result<Option<(u64, Result<EncodedFrame>)>> {
         let now_us = self.virtual_clock_us.load(Ordering::Acquire);
         let ready = self.release_gate.load(Ordering::Acquire)
             && self
@@ -158,7 +158,7 @@ impl Encoder for GatedPipelinedEncoder {
         let nal = if is_keyframe { 0x65 } else { 0x41 };
         Ok(Some((
             token,
-            EncodedFrame {
+            Ok(EncodedFrame {
                 data: vec![0, 0, 0, 1, nal, 0xaa],
                 kind: if is_keyframe {
                     FrameKind::Idr
@@ -167,7 +167,7 @@ impl Encoder for GatedPipelinedEncoder {
                 },
                 is_keyframe,
                 encode_done_ts: Timestamp(ts.0.saturating_add(self.encode_delay_us.max(1_000))),
-            },
+            }),
         )))
     }
 
@@ -443,5 +443,130 @@ fn host_pipeline_120fps_slow_encoder_avoids_budget_drops_with_3_in_flight() {
     assert_eq!(
         budget_drops, 0,
         "120fps + L=3 下 18ms 编码不应触发 DroppedBudget（旧 L=2 会触发）"
+    );
+}
+
+/// 回归测试（31f65c2b P0-1）：当两帧在途且后提交的 P 帧（seq=1）先报错回调时，
+/// `recv_encoded` 携带精确 token 让 `encode_loop` 只移除 seq=1，绝不误删队首健康 IDR（seq=0）。
+#[test]
+fn out_of_order_error_callback_preserves_healthy_front_reference_frame() {
+    struct OutOfOrderErrorEncoder {
+        queue: VecDeque<(u64, Timestamp, bool)>,
+        delivered_err_for_second: bool,
+    }
+
+    impl Encoder for OutOfOrderErrorEncoder {
+        fn encode(&mut self, _: &CapturedFrame, _: bool, _: Timestamp) -> Result<EncodedFrame> {
+            unreachable!("pipelined only")
+        }
+        fn set_bitrate(&mut self, _: u32) -> Result<()> {
+            Ok(())
+        }
+        fn request_idr(&mut self) {}
+        fn capabilities(&self) -> EncoderCaps {
+            EncoderCaps {
+                codec: rc_encode::Codec::H264,
+                hardware: true,
+                bitstream_format: BitstreamFormat::AnnexB,
+                max_resolution: Resolution::new(3840, 2160),
+                profiles: &[66],
+            }
+        }
+        fn flush(&mut self) -> Result<Vec<EncodedFrame>> {
+            Ok(Vec::new())
+        }
+        fn supports_pipelined_encode(&self) -> bool {
+            true
+        }
+        fn submit_encode(
+            &mut self,
+            token: u64,
+            frame: &CapturedFrame,
+            force_idr: bool,
+            _: Timestamp,
+        ) -> Result<()> {
+            self.queue.push_back((token, frame.timestamp, force_idr));
+            Ok(())
+        }
+        fn recv_encoded(
+            &mut self,
+            timeout: Duration,
+        ) -> Result<Option<(u64, Result<EncodedFrame>)>> {
+            if !self.delivered_err_for_second {
+                if self.queue.len() < 2 {
+                    if !timeout.is_zero() {
+                        std::thread::sleep(timeout.min(Duration::from_millis(1)));
+                    }
+                    return Ok(None);
+                }
+                // 先为后提交的第二帧返回单帧错误，保留队首健康 IDR。
+                let (tok, _, _) = self.queue.pop_back().expect("2 items");
+                self.delivered_err_for_second = true;
+                return Ok(Some((
+                    tok,
+                    Err(rc_types::Error::EncoderDroppedFrame {
+                        msg: "out-of-order drop of second frame".into(),
+                    }),
+                )));
+            }
+            let Some((tok, ts, is_keyframe)) = self.queue.pop_front() else {
+                if !timeout.is_zero() {
+                    std::thread::sleep(timeout.min(Duration::from_millis(1)));
+                }
+                return Ok(None);
+            };
+            let nal = if is_keyframe { 0x65 } else { 0x41 };
+            Ok(Some((
+                tok,
+                Ok(EncodedFrame {
+                    data: vec![0, 0, 0, 1, nal, 0xaa],
+                    kind: if is_keyframe {
+                        FrameKind::Idr
+                    } else {
+                        FrameKind::P
+                    },
+                    is_keyframe,
+                    encode_done_ts: Timestamp(ts.0.saturating_add(1_000)),
+                }),
+            )))
+        }
+        fn in_flight_count(&self) -> usize {
+            self.queue.len()
+        }
+    }
+
+    let cap = FakeBackend::new(FakeBackendConfig {
+        fps: 60,
+        content: FakeContent::Dynamic,
+        ..FakeBackendConfig::default()
+    })
+    .expect("fake cap");
+    let enc = OutOfOrderErrorEncoder {
+        queue: VecDeque::new(),
+        delivered_err_for_second: false,
+    };
+    let cfg = PipelineConfig {
+        fps: 60,
+        ..PipelineConfig::default()
+    };
+    let mut pipe = HostPipeline::with_backends(cfg, Box::new(cap), Box::new(enc)).expect("host");
+
+    let mut emitted_seqs = Vec::new();
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(2);
+    while !emitted_seqs.contains(&0) && Instant::now() < deadline {
+        let now = u32::try_from(started.elapsed().as_micros()).unwrap_or(u32::MAX);
+        if let Some(dgs) = pipe.tick(now).expect("tick") {
+            for dg in dgs {
+                let (h, _) = rc_proto::MediaHeader::parse_datagram(&dg).expect("hdr");
+                emitted_seqs.push(h.frame_seq.0);
+            }
+        }
+        pipe.wait_event(Duration::from_millis(2));
+    }
+    pipe.shutdown();
+    assert!(
+        emitted_seqs.contains(&0),
+        "后提交帧 seq=1 报错后，队首健康 IDR seq=0 必须完整发出，实际发出: {emitted_seqs:?}"
     );
 }

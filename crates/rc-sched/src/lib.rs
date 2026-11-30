@@ -266,12 +266,13 @@ impl Scheduler {
             };
         }
 
-        // R2: 超期
+        // R2: 超期（编码前丢弃，未进入编码器，双方已有参考帧完全无损）。
+        // 仅当被丢弃的帧本身是 IDR（`!kind.is_droppable()`）时粘住关键帧请求；
+        // 普通 P 帧编码前过期不伤参考链，绝不因此追加昂贵 IDR（也不累加 consecutive_drops）。
         let deadline_us = capture_ts.0.saturating_add(self.cfg.target_latency_us);
         if now_us >= deadline_us {
             self.stats.dropped_stale += 1;
-            self.consecutive_drops += 1;
-            let needs_keyframe = kind.is_droppable();
+            let needs_keyframe = !kind.is_droppable();
             return Decision::Drop {
                 seq,
                 reason: DropReason::Stale,
@@ -431,10 +432,22 @@ mod tests {
             Decision::Drop {
                 seq,
                 reason: DropReason::Stale,
-                needs_keyframe: true
+                needs_keyframe: false
             }
         );
         assert_eq!(s.stats().dropped_stale, 1);
+
+        // 若过期被丢的本身是 IDR，则必须通过 needs_keyframe = true 粘住关键帧请求。
+        let idr_seq = s.alloc_seq();
+        let d_idr = s.on_captured(idr_seq, FrameKind::Idr, false, Timestamp(TS0), TS0 + 30_000);
+        assert_eq!(
+            d_idr,
+            Decision::Drop {
+                seq: idr_seq,
+                reason: DropReason::Stale,
+                needs_keyframe: true
+            }
+        );
     }
 
     /// 边界：恰好等于 deadline 视为超期（不编码）
@@ -563,29 +576,33 @@ mod tests {
         assert!(!s.on_encoded(FrameSeq(999), TS0));
     }
 
-    /// 连续超期丢帧达阈值后必须请求关键帧，且只请求一次
+    /// 编码前连续超期丢弃普通 P 帧未进入编码器，不伤参考链，不得误触发昂贵 IDR。
     #[test]
-    fn consecutive_drops_trigger_single_keyframe_request() {
+    fn consecutive_pre_encode_stale_p_drops_do_not_trigger_spurious_keyframe_request() {
         let mut s = sched();
-        for i in 0..3 {
+        for i in 0..5 {
             let seq = s.alloc_seq();
-            s.on_captured(
+            let d = s.on_captured(
                 seq,
                 FrameKind::P,
                 false,
                 Timestamp(TS0 + i),
                 TS0 + i + 30_000,
             );
+            assert_eq!(
+                d,
+                Decision::Drop {
+                    seq,
+                    reason: DropReason::Stale,
+                    needs_keyframe: false,
+                }
+            );
         }
         assert!(
-            s.take_keyframe_request(),
-            "3 consecutive stale drops must request keyframe"
-        );
-        assert!(
             !s.take_keyframe_request(),
-            "request must be consumed exactly once"
+            "pre-encode stale P drops do not corrupt DPB and must not request IDR"
         );
-        assert_eq!(s.stats().keyframe_requests, 1);
+        assert_eq!(s.stats().keyframe_requests, 0);
     }
 
     #[test]
@@ -724,7 +741,7 @@ mod tests {
 
     #[test]
     fn stale_idr_requests_keyframe_marker() {
-        // IDR 超期被丢弃时 needs_keyframe=false（它本身就是关键帧，丢了要重新要）
+        // IDR 超期被丢弃时未送入编码器，必须通过 needs_keyframe=true 粘住关键帧请求。
         let mut s = sched();
         let seq = s.alloc_seq();
         let d = s.on_captured(seq, FrameKind::Idr, false, Timestamp(TS0), TS0 + 99_999);
@@ -735,10 +752,9 @@ mod tests {
                 ..
             } => {
                 assert_eq!(reason, DropReason::Stale);
-                // IDR 不可丢的语义：需要请求新的关键帧
                 assert!(
-                    !needs_keyframe,
-                    "IDR itself is a keyframe; no re-request needed"
+                    needs_keyframe,
+                    "stale IDR was never encoded; must keep pending_idr sticky"
                 );
             }
             other => panic!("expected Drop, got {other:?}"),

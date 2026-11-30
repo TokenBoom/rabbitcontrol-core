@@ -53,6 +53,7 @@ fn make_valid_media_payload(
         flags,
         layer_id: 0,
         payload_len: u16::try_from(payload_len).unwrap(),
+        wire_seq: 0,
     };
     let mut out = vec![0u8; rc_proto::HEADER_LEN + payload_len];
     let mut hdr_bytes = [0u8; rc_proto::HEADER_LEN];

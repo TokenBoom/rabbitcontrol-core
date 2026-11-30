@@ -25,7 +25,6 @@
 //! 一律 [`u32::wrapping_sub`]（W7，对齐 rc-net 重组层的回绕免疫写法，
 //! reassemble.rs 的 gc 先例）。
 
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, VecDeque};
 
 use rc_types::{FrameSeq, Result};
@@ -135,12 +134,14 @@ impl DeliveryTracker {
             return Ok(());
         }
         let seq = h.frame_seq.0;
-        // 已结案帧的迟到分片：忽略（不复活，不占在途名额）。
-        if self.highest_retired.is_some_and(|r| seq <= r) {
-            return Ok(());
-        }
         let idx = usize::from(h.packet_idx);
-        if let Entry::Vacant(slot) = self.partials.entry(seq) {
+        // 在途优先于结案拦截（与 FrameAssembler / ArrivalTracker 同一纪律）：
+        // 乱序网络下单包 P 帧（seq=11）可能抢在多包 IDR（seq=10）尾包前到达并推高
+        // highest_retired，不得因此吞掉仍在途的旧 IDR 尾包而破坏 IdrController 闭环。
+        if !self.partials.contains_key(&seq) {
+            if self.highest_retired.is_some_and(|r| seq <= r) {
+                return Ok(());
+            }
             let mut partial = Partial {
                 packet_cnt: h.packet_cnt,
                 received: 0,
@@ -149,7 +150,7 @@ impl DeliveryTracker {
                 seen: vec![false; usize::from(h.packet_cnt)],
             };
             Self::mark_seen(&mut partial, idx)?;
-            slot.insert(partial);
+            self.partials.insert(seq, partial);
             self.evict_overflow();
         }
         let complete = {
@@ -428,20 +429,29 @@ enum IdrState {
     },
 }
 
+/// `IdrReason` 恢复优先级：真正的解码器失步与重连恢复必须高于静屏停滞看门狗，
+/// 避免在途的 `WatchdogStall`（静屏下会被被控端合法抑制）盖死随后的 `DecoderNeedKeyframe`。
+const fn idr_reason_priority(reason: IdrReason) -> u8 {
+    match reason {
+        IdrReason::WatchdogStall => 1,
+        IdrReason::DecoderNeedKeyframe => 2,
+        IdrReason::ReconnectRecovery => 3,
+    }
+}
+
 /// IdrRequest 去抖 / IdrAck 关联确认状态机（client 侧）。
 ///
 /// 状态：`Idle` →（触发）→ `InFlight{sent_at, attempt}`（已发请求等 ack）
 /// →（on_ack(seq)）→ `AwaitFrame{seq, since, attempt}`（等该 IDR 帧完整
 /// 到达）→（on_frame_complete 且 seq 匹配且 is_idr）→ `Idle`。
 ///
-/// - 两条超时路径都回到 `InFlight` 重发（attempt+1）：等 ack超
+/// - 两条超时路径都回到 `InFlight` 重发（attempt+1）：等 ack 超
 ///   `rtt + ack_margin`；ack 到了但对应 IDR 帧超时未到（IDR 数据报被丢，
 ///   窗口 = `rtt + ack_margin + FRAME_WAIT_BASE_US`）。重发额外受
 ///   `min_retry_interval_us` 地板约束（W4）。
-/// - **在途（InFlight/AwaitFrame）期间一切新触发被吞**（去抖红线 W3）；
-///   闭环时清空被吞记录——刚到的 IDR 已覆盖所有原因，持续性需求（解码器
-///   仍请求 DecoderNeedKeyframe）下一拍会经 `take_keyframe_request` 自然
-///   重触发。
+/// - **同级或更低优先级在途触发被吞**（去抖红线 W3）；但当低优先级 `WatchdogStall`
+///   在途而更高优先级 `DecoderNeedKeyframe` 到来时，立即升级本轮原因并允许触发一次
+///   即时抢占重发（突破静屏抑制死锁），后续重试仍严格受 `min_retry_interval_us` 地板约束。
 /// - IDR 走 datagram、ack 走 reliable，**两通道无序**：ack 晚于帧到达是
 ///   常态。本类型在 on_frame_complete 里顺带记住最近完整到达的 IDR 帧，
 ///   on_ack 命中即立即闭环（等价于契约所述「先查 completed」，W5）。
@@ -454,8 +464,11 @@ pub struct IdrController {
     pending: Option<IdrReason>,
     /// 在途期间被吞的触发（闭环时清空，不补发）。
     swallowed: Option<IdrReason>,
-    /// 本轮请求的原因（重发沿用）。
+    /// 本轮请求的原因（允许向更高优先级升级，重发沿用升级后原因）。
     reason: Option<IdrReason>,
+    /// `InFlight` 态发生低→高优先级原因升级（如 `WatchdogStall → DecoderNeedKeyframe`）时置位，
+    /// 允许下一拍 `poll` 立即补发 1 次高优先级请求（原静屏探测可能已被对端合法抑制）。
+    escalated_resend: bool,
     /// 最近完整到达的 IDR 帧（帧先到、ack 后到的关联查询用）。
     last_completed_idr: Option<DeliveredFrame>,
     /// 计数。
@@ -471,20 +484,42 @@ impl IdrController {
             pending: None,
             swallowed: None,
             reason: None,
+            escalated_resend: false,
             last_completed_idr: None,
             stats: IdrStats::default(),
         }
     }
 
     /// 外部触发（解码器 DecoderNeedKeyframe；看门狗 WatchdogStall）。
-    /// 在途时记入待清空记录（吞掉，不产生发送）。
+    /// 同级/低优先级在途触发去抖吞掉；更高优先级触发升级本轮 reason 并在 `InFlight` 态允许即时抢占 1 次。
     pub fn request(&mut self, reason: IdrReason, now_us: u32) {
         // 时间不参与判定（只记意图）；参数保留以对齐契约签名。
         let _ = now_us;
         match self.state {
-            IdrState::Idle => self.pending = Some(reason),
-            IdrState::InFlight { .. } | IdrState::AwaitFrame { .. } => {
+            IdrState::Idle => {
+                let replace = self.pending.map_or(true, |cur| {
+                    idr_reason_priority(reason) > idr_reason_priority(cur)
+                });
+                if replace {
+                    self.pending = Some(reason);
+                }
+            }
+            IdrState::InFlight { .. } => {
                 self.swallowed = Some(reason);
+                if self.reason.map_or(true, |cur| {
+                    idr_reason_priority(reason) > idr_reason_priority(cur)
+                }) {
+                    self.reason = Some(reason);
+                    self.escalated_resend = true;
+                }
+            }
+            IdrState::AwaitFrame { .. } => {
+                self.swallowed = Some(reason);
+                if self.reason.map_or(true, |cur| {
+                    idr_reason_priority(reason) > idr_reason_priority(cur)
+                }) {
+                    self.reason = Some(reason);
+                }
             }
         }
     }
@@ -535,6 +570,12 @@ impl IdrController {
                 self.send(reason, now_us, 1)
             }
             IdrState::InFlight { sent_at, attempt } => {
+                if self.escalated_resend {
+                    self.escalated_resend = false;
+                    let reason = self.reason.expect("in-flight implies reason");
+                    self.stats.retries += 1;
+                    return self.send(reason, now_us, attempt.saturating_add(1));
+                }
                 // 等 ack 超时 = rtt + margin（严格大于）；重发再受地板约束。
                 let elapsed = now_us.wrapping_sub(sent_at);
                 let ack_timeout = rtt_us.saturating_add(self.cfg.ack_margin_us);
@@ -592,6 +633,7 @@ impl IdrController {
         self.state = IdrState::Idle;
         self.swallowed = None;
         self.reason = None;
+        self.escalated_resend = false;
         self.stats.resolved_by_idr += 1;
     }
 }
@@ -840,26 +882,27 @@ mod tests {
 
     // ── IdrController ───────────────────────────────────────
 
-    /// 在途时第二个触发（不同 reason）不产生发送；闭环后清空记录（W3）。
+    /// 在途时同级/低优先级触发不产生发送；更高优先级触发（`WatchdogStall → DecoderNeedKeyframe`）
+    /// 必须立即升级原因并抢占发送一次，避免静屏抑制盖死解码器恢复请求；闭环后清空记录（W3）。
     #[test]
     fn idr_controller_dedups_inflight_request() {
+        // 1) 高优先级 DecoderNeedKeyframe 在途时，低优先级 WatchdogStall 与同级重复触发被去抖吞掉。
         let mut c = IdrController::new(IdrControllerConfig::default());
-        c.request(IdrReason::WatchdogStall, 0);
+        c.request(IdrReason::DecoderNeedKeyframe, 0);
         let r1 = c.poll(0, 0).expect("Idle 的触发必须发出");
-        assert_eq!(r1.reason, IdrReason::WatchdogStall);
+        assert_eq!(r1.reason, IdrReason::DecoderNeedKeyframe);
         assert_eq!(r1.attempt, 1);
 
-        // 在途期间新触发（不同 reason）被吞：不产生发送。
-        c.request(IdrReason::DecoderNeedKeyframe, 10);
-        assert!(c.poll(10, 0).is_none(), "在途不得重复发送");
+        c.request(IdrReason::WatchdogStall, 10);
+        c.request(IdrReason::DecoderNeedKeyframe, 20);
+        assert!(c.poll(20, 0).is_none(), "同级或更低优先级在途不得重复发送");
         assert!(c.poll(60_000, 0).is_none(), "超 ack 窗口但未到重发地板");
-        // 地板到：重发仍是**原** reason（被吞的不改本轮语义）。
         let r2 = c.poll(100_000, 0).expect("超时+地板满足必须重发");
-        assert_eq!(r2.reason, IdrReason::WatchdogStall);
+        assert_eq!(r2.reason, IdrReason::DecoderNeedKeyframe);
         assert_eq!(r2.attempt, 2);
         assert_eq!(c.stats().retries, 1);
         assert_eq!(c.stats().requests_sent, 2);
-        assert_eq!(c.stats().requests_by_reason, [0, 2, 0]);
+        assert_eq!(c.stats().requests_by_reason, [2, 0, 0]);
 
         // 闭环（ack → 帧到达）：被吞记录清空，之后不补发。
         c.on_ack(FrameSeq(5), 150_000);
@@ -873,7 +916,6 @@ mod tests {
             c.poll(161_000, 0).is_none(),
             "闭环后被吞的触发不得补发（持续性需求下一拍自然重触发）"
         );
-        // stats 无「被吞」计数：request 只记意图。
         assert_eq!(c.stats().requests_sent, 2);
     }
 

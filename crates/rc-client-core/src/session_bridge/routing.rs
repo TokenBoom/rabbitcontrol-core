@@ -43,6 +43,8 @@ const DIRECT_BWE_CONGESTED_PROBES: u32 = 2;
 const DIRECT_BWE_CLEAN_PROBES: u32 = 4;
 const DIRECT_BWE_MIN_LOSS_SAMPLES: u64 = 16;
 const DIRECT_BWE_MIN_LOSS_NACKS: u64 = 2;
+/// 升码率前单探针区间内必须观测到的最少媒体分片样本数（防止无视频交付/静屏仅靠低延迟 Pong 盲目推高码率）。
+const DIRECT_BWE_MIN_RAMP_SAMPLES: u64 = 8;
 
 /// 控制端 TCP Relay 基于 `ProbePong` RTT 膨胀的辅助调速器（捕获 Server→Client 段 TCP 队列膨胀）。
 pub(in crate::session_bridge) struct RelayRttController {
@@ -344,10 +346,11 @@ impl DirectBweController {
         }
 
         self.congested_probes = 0;
+        let has_media_delivery = d_total >= DIRECT_BWE_MIN_RAMP_SAMPLES;
         let rtt_clean = rtt_pair.is_some_and(|(rtt, min_rtt)| {
             rtt <= min_rtt.saturating_add(DIRECT_BWE_RTT_CLEAN_ABS_US)
         });
-        if loss_clean && rtt_clean {
+        if has_media_delivery && loss_clean && rtt_clean {
             self.clean_probes = self.clean_probes.saturating_add(1);
             if self.clean_probes >= DIRECT_BWE_CLEAN_PROBES
                 && self.current_bps < self.cap_bps

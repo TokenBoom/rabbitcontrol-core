@@ -20,7 +20,7 @@ use codec_swap::{
     read_clock, SwapStatus,
 };
 use rc_decode::{DecodeOutput, Decoder};
-use rc_net::reassemble::{FrameAssembler, DEFAULT_MAX_CONCURRENT_FRAMES};
+use rc_net::reassemble::{AssembledFrame, FrameAssembler, DEFAULT_MAX_CONCURRENT_FRAMES};
 use rc_proto::{MediaHeader, HEADER_LEN};
 use rc_render::Renderer;
 use rc_trace::{Mark, Outcome, TraceCollector};
@@ -58,6 +58,8 @@ enum ControllerExecMode {
     Async {
         slot: Arc<(Mutex<VecDeque<PendingAsyncFrame>>, Condvar)>,
         stop: Arc<AtomicBool>,
+        /// 解码工作线程存活标志（入口持 RAII guard，任何退出/panic 都会置 `false`）。
+        worker_alive: Arc<AtomicBool>,
         shared: Arc<Mutex<AsyncSharedState>>,
         need_keyframe: Arc<AtomicBool>,
         /// 当前被抑制的失败编解码器编码（`0=None, 1=H264, 2=Hevc, 3=Av1`）。
@@ -92,6 +94,12 @@ pub struct ControllerPipeline {
     async_chain_broken: bool,
     /// 已上屏帧数（诊断）。
     displayed: u64,
+    /// 真实解码器/渲染器硬错误计数（不含可恢复的 `DecodeOutput::NeedKeyframe`），
+    /// 供首帧后运行时健康监测区分真解码器损坏与普通网络丢包。
+    hard_decode_errors: u64,
+    /// 已在本地**真正解码成功**的 IDR 队列 `(FrameSeq, decoded_at_us)`，
+    /// 供会话层 `IdrController` 以“本地解码成功”而非“仅网络收齐”确认参考链恢复。
+    decoded_idrs: VecDeque<(FrameSeq, u32)>,
     /// 会话时钟（微秒）。**管线是计时员**：`Decoded` / `Presented` 在操作
     /// 返回后读本时钟打点，而不是信任后端内部时钟——假后端各持独立
     /// 逻辑时钟，真后端的时间基准也不保证与会话同轴。`None` 时退化为
@@ -99,6 +107,9 @@ pub struct ControllerPipeline {
     clock: ClockSlot,
     /// 待上层通过 [`Self::take_decode_failure`] 消费的编解码切换失败事件队列。
     pending_decode_failures: VecDeque<CodecDecodeFailure>,
+    /// 锁存的异步解码线程致命错误：一旦发生，任何日常查询（如 `take_keyframe_request` /
+    /// `take_decode_failure`）都只锁存不消费丢弃，确保下一次 `push_datagram` 与健康检查必然报错。
+    latched_fatal_error: Option<String>,
     /// 可选自定义解码器热切工厂（离线测试注入；生产路径默认为 `None`，走平台严格硬件解码器工厂）。
     swap_factory: DecoderSwapSlot,
 }
@@ -139,6 +150,7 @@ impl ControllerPipeline {
                 Condvar::new(),
             ));
             let stop = Arc::new(AtomicBool::new(false));
+            let worker_alive = Arc::new(AtomicBool::new(true));
             let shared = Arc::new(Mutex::new(AsyncSharedState::default()));
             let need_keyframe = Arc::new(AtomicBool::new(false));
             let failed_codec_code = Arc::new(AtomicU8::new(0));
@@ -153,6 +165,7 @@ impl ControllerPipeline {
                 active_codec,
                 Arc::clone(&slot),
                 Arc::clone(&stop),
+                Arc::clone(&worker_alive),
                 Arc::clone(&shared),
                 Arc::clone(&need_keyframe),
                 Arc::clone(&failed_codec_code),
@@ -165,6 +178,7 @@ impl ControllerPipeline {
             ControllerExecMode::Async {
                 slot,
                 stop,
+                worker_alive,
                 shared,
                 need_keyframe,
                 failed_codec_code,
@@ -193,8 +207,11 @@ impl ControllerPipeline {
             need_keyframe: false,
             async_chain_broken: false,
             displayed: 0,
+            hard_decode_errors: 0,
+            decoded_idrs: VecDeque::new(),
             clock,
             pending_decode_failures: VecDeque::new(),
+            latched_fatal_error: None,
             swap_factory,
         })
     }
@@ -220,20 +237,67 @@ impl ControllerPipeline {
     }
 
     /// 取出最近一次待上报的编解码切换/解码失败事件（供上层发送 `CodecDecodeFailed` 触发被控端熔断降级）。
+    ///
+    /// 本方法只锁存不消费致命错误，绝不会吞掉异步解码线程退出信号。
     pub fn take_decode_failure(&mut self) -> Option<CodecDecodeFailure> {
-        let _ = self.drain_async_completions();
+        let _ = self.drain_async_state();
         self.pending_decode_failures.pop_front()
     }
 
-    fn drain_async_completions(&mut self) -> Result<bool> {
-        let (pending_outcomes, pending_failures, fatal) = match &self.mode {
-            ControllerExecMode::Sync { .. } => return Ok(false),
-            ControllerExecMode::Async { shared, .. } => {
+    /// 异步解码线程是否已发生致命错误或非预期退出（只读健康查询，不消费错误状态）。
+    pub fn has_fatal_error(&self) -> bool {
+        if self.latched_fatal_error.is_some() {
+            return true;
+        }
+        match &self.mode {
+            ControllerExecMode::Sync { .. } => false,
+            ControllerExecMode::Async {
+                stop,
+                worker_alive,
+                shared,
+                ..
+            } => {
+                if !stop.load(Ordering::Acquire) && !worker_alive.load(Ordering::Acquire) {
+                    return true;
+                }
+                shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .fatal_error
+                    .is_some()
+            }
+        }
+    }
+
+    /// 累计真实解码/渲染硬错误数（不含可恢复的 `DecodeOutput::NeedKeyframe`）。
+    pub fn hard_decode_errors(&self) -> u64 {
+        self.hard_decode_errors
+    }
+
+    /// 取出全部已在本地真正解码成功的 IDR `(FrameSeq, decoded_at_us)`，供 `IdrController` 确认恢复。
+    pub fn drain_decoded_idrs(&mut self) -> Vec<(FrameSeq, u32)> {
+        let _ = self.drain_async_state();
+        self.decoded_idrs.drain(..).collect()
+    }
+
+    /// 排空异步解码完成记录与失败事件，并将任何致命错误（或工作线程非预期退出）持久锁存到
+    /// `self.latched_fatal_error`——日常查询方法调用本函数绝不会吞掉致命错误。
+    fn drain_async_state(&mut self) -> bool {
+        let (pending_outcomes, pending_failures, fatal, unexpected_exit) = match &self.mode {
+            ControllerExecMode::Sync { .. } => return false,
+            ControllerExecMode::Async {
+                stop,
+                worker_alive,
+                shared,
+                ..
+            } => {
                 let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
                 let items: Vec<AsyncFrameOutcome> = s.completed.drain(..).collect();
                 let failures: Vec<CodecDecodeFailure> = s.decode_failures.drain(..).collect();
                 let fatal = s.fatal_error.take();
-                (items, failures, fatal)
+                let unexpected_exit =
+                    !stop.load(Ordering::Acquire) && !worker_alive.load(Ordering::Acquire);
+                (items, failures, fatal, unexpected_exit)
             }
         };
         for failure in pending_failures {
@@ -252,6 +316,8 @@ impl ControllerPipeline {
                     decoded_ts,
                     presented_ts,
                     outcome,
+                    is_idr,
+                    is_hard_error,
                 } => {
                     let slot = self.trace.begin(seq);
                     slot.mark(Mark::Captured, capture_ts);
@@ -266,14 +332,52 @@ impl ControllerPipeline {
                     if outcome == Outcome::Displayed {
                         self.displayed += 1;
                         presented_any = true;
+                        if is_idr {
+                            if self.decoded_idrs.len() >= 16 {
+                                self.decoded_idrs.pop_front();
+                            }
+                            let at_us = decoded_ts.unwrap_or(received_ts).0;
+                            self.decoded_idrs.push_back((seq, at_us));
+                        }
+                    }
+                    if is_hard_error {
+                        self.hard_decode_errors = self.hard_decode_errors.saturating_add(1);
                     }
                 }
             }
         }
         if let Some(err) = fatal {
-            return Err(err);
+            self.latched_fatal_error
+                .get_or_insert_with(|| err.to_string());
+        } else if unexpected_exit {
+            self.latched_fatal_error
+                .get_or_insert_with(|| "async decode worker exited unexpectedly".to_string());
+        }
+        presented_any
+    }
+
+    fn drain_async_completions(&mut self) -> Result<bool> {
+        let presented_any = self.drain_async_state();
+        if let Some(msg) = &self.latched_fatal_error {
+            return Err(Error::Decoder(msg.clone()));
         }
         Ok(presented_any)
+    }
+
+    /// 会话时钟拍末推进：清理超过 8ms 乱序宽限或 500ms 停滞上限的残帧，
+    /// 及时交付已解除阻塞的暂存完整帧，并排空异步解码完成队列与致命错误。
+    /// 返回 `Ok(true)` 表示本拍有新帧上屏。
+    pub fn tick(&mut self, now_us: u32) -> Result<bool> {
+        let mut presented_now = self.drain_async_completions()?;
+        for (stale_seq, stale_ts) in self.assembler.gc_with_capture_ts(now_us) {
+            self.mark_lost(stale_seq, stale_ts);
+        }
+        for ready in self.assembler.drain_ready() {
+            if self.deliver_assembled_frame(ready, now_us)? {
+                presented_now = true;
+            }
+        }
+        Ok(presented_now)
     }
 
     /// 投入一个收到的数据报。返回 `Ok(true)` 表示有新帧上屏。
@@ -292,38 +396,62 @@ impl ControllerPipeline {
         let seq = header.frame_seq;
 
         // 重组表里不该出现已交付或已淘汰序号更小/相等的帧到达（乱序迟到包）：
-        // 直接丢弃，不复活已判 LostInNetwork 的帧（若尚未入 trace 则补记 LostInNetwork）。
+        // 若该帧仍在重组表中受保护在途（如活跃大 IDR 导致更晚 P2 被淘汰），则优先放行其后续分片。
         if let Some(hi) = self.highest_delivered {
             if seq <= hi {
                 return Ok(presented_now);
             }
         }
-        if let Some(ev) = self.highest_evicted {
-            if seq <= ev {
-                if !header.flags.is_parity() {
-                    self.mark_lost(seq, header.capture_ts);
+        if !self.assembler.has_partial(seq) {
+            if let Some(ev) = self.highest_evicted {
+                if seq <= ev {
+                    if !header.flags.is_parity() {
+                        self.mark_lost(seq, header.capture_ts);
+                    }
+                    return Ok(presented_now);
                 }
-                return Ok(presented_now);
             }
         }
 
         for (stale_seq, stale_ts) in self.assembler.gc_with_capture_ts(now_us) {
             self.mark_lost(stale_seq, stale_ts);
         }
+        for ready in self.assembler.drain_ready() {
+            if self.deliver_assembled_frame(ready, now_us)? {
+                presented_now = true;
+            }
+        }
+
         let (direct_frame, evicted) = self.assembler.push_evicting(&header, payload)?;
         for (ev_seq, ev_ts) in evicted {
             self.mark_lost(ev_seq, ev_ts);
         }
         let assembled = match direct_frame {
             Some(frame) => Some(frame),
-            None => self.assembler.try_fec_recover(header.fec_group),
+            None => {
+                let (recovered, fec_evicted) =
+                    self.assembler.try_fec_recover_evicting(header.fec_group);
+                for (ev_seq, ev_ts) in fec_evicted {
+                    self.mark_lost(ev_seq, ev_ts);
+                }
+                recovered
+            }
         };
-        let Some(assembled) = assembled else {
-            return Ok(presented_now);
-        };
-        for (ev_seq, ev_ts) in self.assembler.evict_older_than(assembled.seq) {
-            self.mark_lost(ev_seq, ev_ts);
+        if let Some(frame) = assembled {
+            if self.deliver_assembled_frame(frame, now_us)? {
+                presented_now = true;
+            }
         }
+        for ready in self.assembler.drain_ready() {
+            if self.deliver_assembled_frame(ready, now_us)? {
+                presented_now = true;
+            }
+        }
+        Ok(presented_now)
+    }
+
+    fn deliver_assembled_frame(&mut self, assembled: AssembledFrame, now_us: u32) -> Result<bool> {
+        let mut presented_now = false;
         let seq = assembled.seq;
         let payload_all = assembled.data;
         let capture_ts = assembled.capture_ts;
@@ -397,9 +525,16 @@ impl ControllerPipeline {
                             f.finish(Outcome::Displayed);
                         }
                         self.displayed += 1;
+                        if kind == FrameKind::Idr {
+                            if self.decoded_idrs.len() >= 16 {
+                                self.decoded_idrs.pop_front();
+                            }
+                            self.decoded_idrs.push_back((seq, decoded_at.0));
+                        }
                         Ok(true)
                     }
                     Err(e) => {
+                        self.hard_decode_errors = self.hard_decode_errors.saturating_add(1);
                         if let Some(f) = self.trace.get_mut(seq) {
                             f.finish(Outcome::DecodeError);
                         }
@@ -493,8 +628,9 @@ impl ControllerPipeline {
     /// 由解码器自己跟踪，解出 IDR 前它会让本标志再次置位）。
     ///
     /// 当目标编解码器热切失败等待对端降级时返回 `false`，避免在旧解码器上制造 `NeedKeyframe` 风暴。
+    /// 本方法只锁存不消费致命错误，绝不会吞掉异步解码线程退出信号。
     pub fn take_keyframe_request(&mut self) -> bool {
-        let _ = self.drain_async_completions();
+        let _ = self.drain_async_state();
         match &self.mode {
             ControllerExecMode::Sync {
                 decoder,
@@ -584,7 +720,7 @@ impl ControllerPipeline {
                     f.mark(Mark::Received, p.received_ts);
                     f.finish(Outcome::DroppedStale);
                 }
-                let _ = self.drain_async_completions();
+                let _ = self.drain_async_state();
             }
         }
     }

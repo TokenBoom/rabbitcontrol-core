@@ -978,39 +978,83 @@ impl SessionLoopState<'_> {
                 self.hud_display_height,
                 self.hud_display_hidpi,
             );
+            let prev_displayed = self.prev_hud.displayed;
+            let prev_bytes_recv = self.prev_hud.bytes_recv;
+            let cur_bytes_recv = cur.bytes_recv;
             self.update_tx.push(SessionUpdate::Hud(snap));
             self.prev_hud = cur;
             self.last_hud_at = Instant::now();
 
-            // 当本地启用 VideoToolbox 硬件解码但远端持续产出非 H.264 码流（例如被控端
-            // 未授屏幕录制权限而降级到 FakeEncoder）时，`displayed` 恒为 0 且持续出现
-            // `Outcome::DecodeError`。达到阈值时显式报错并结束会话，避免无限静默黑屏。
+            // 1) 解码工作线程致命退出检测（不限首帧前后）：一旦异步解码线程退出或锁存致命错，
+            // 立即终止会话并明确报错，杜绝“连接还在、流量还在、画面永久定格”。
+            if !self.client.is_media_paused() && self.client.pipeline().has_fatal_error() {
+                eprintln!(
+                    "rc-ui: decode worker exited fatally (backend={}, displayed={displayed_now}); ending session",
+                    self.backend
+                );
+                self.end_state = SessionEnd::fatal("视频解码器异常退出，请重新连接");
+                return LoopStep::Break;
+            }
+
+            // 2) 当本地启用 VideoToolbox 硬件解码但远端持续产出无法解码码流时：
+            // - 首帧前（`displayed_now == 0`）：沿用快速判定（如未授屏幕录制权限而降级到 FakeEncoder）；
+            // - 首帧后（`displayed_now > 0`）：若连续 5 个 HUD 周期持续收到媒体流量且 `Δdisplayed == 0`
+            //   同时 `Δdecode_errors > 0`，明确报错退出，避免运行时参考链/会话永久卡死。
             // 媒体处于暂停态（纯工具模式）时跳过检查。
-            if !self.client.is_media_paused() && self.is_hardware_decoder && displayed_now == 0 {
+            if !self.client.is_media_paused() && self.is_hardware_decoder {
                 let decode_errors = count_decode_errors(&self.client);
-                if decode_errors > 0 && !self.decode_error_logged {
-                    self.decode_error_logged = true;
-                    eprintln!(
-                        "rc-ui: hardware decoder reporting decode errors before first frame \
-                         (backend={}, decode_errors={decode_errors})",
-                        self.backend
-                    );
-                }
-                if is_persistent_decode_failure(
-                    self.is_hardware_decoder,
-                    displayed_now,
-                    decode_errors,
-                    self.stream_started_at.elapsed(),
-                ) {
-                    eprintln!(
-                        "rc-ui: persistent hardware decode failure \
-                         (backend={}, displayed=0, decode_errors={decode_errors}); \
-                         ending session",
-                        self.backend
-                    );
-                    self.end_state =
-                        SessionEnd::fatal("远端画面解码失败（请确认被控端已授予屏幕录制权限）");
-                    return LoopStep::Break;
+                let hard_decode_errors = self.client.pipeline().hard_decode_errors();
+                let delta_hard_decode_errors =
+                    hard_decode_errors.saturating_sub(self.last_hud_hard_decode_errors);
+                self.last_hud_hard_decode_errors = hard_decode_errors;
+
+                if displayed_now == 0 {
+                    self.post_first_frame_decode_fail_ticks = 0;
+                    if decode_errors > 0 && !self.decode_error_logged {
+                        self.decode_error_logged = true;
+                        eprintln!(
+                            "rc-ui: hardware decoder reporting decode errors before first frame \
+                             (backend={}, decode_errors={decode_errors})",
+                            self.backend
+                        );
+                    }
+                    if is_persistent_decode_failure(
+                        self.is_hardware_decoder,
+                        displayed_now,
+                        decode_errors,
+                        self.stream_started_at.elapsed(),
+                    ) {
+                        eprintln!(
+                            "rc-ui: persistent hardware decode failure \
+                             (backend={}, displayed=0, decode_errors={decode_errors}); \
+                             ending session",
+                            self.backend
+                        );
+                        self.end_state =
+                            SessionEnd::fatal("远端画面解码失败（请确认被控端已授予屏幕录制权限）");
+                        return LoopStep::Break;
+                    }
+                } else {
+                    const POST_FIRST_FRAME_FAIL_TICKS: u8 = 5;
+                    let delta_displayed = displayed_now.saturating_sub(prev_displayed);
+                    let delta_bytes = cur_bytes_recv.saturating_sub(prev_bytes_recv);
+                    if delta_displayed == 0 && delta_bytes > 0 && delta_hard_decode_errors > 0 {
+                        self.post_first_frame_decode_fail_ticks =
+                            self.post_first_frame_decode_fail_ticks.saturating_add(1);
+                        if self.post_first_frame_decode_fail_ticks >= POST_FIRST_FRAME_FAIL_TICKS {
+                            eprintln!(
+                                "rc-ui: persistent post-first-frame hardware decode failure \
+                                 (backend={}, displayed={displayed_now}, hard_decode_errors={hard_decode_errors}, \
+                                 stalled_ticks={}); ending session",
+                                self.backend, self.post_first_frame_decode_fail_ticks
+                            );
+                            self.end_state =
+                                SessionEnd::fatal("远端画面持续解码失败，连接已中止，请重新连接");
+                            return LoopStep::Break;
+                        }
+                    } else if delta_displayed > 0 || delta_hard_decode_errors == 0 {
+                        self.post_first_frame_decode_fail_ticks = 0;
+                    }
                 }
             }
         }
