@@ -103,9 +103,8 @@ pub const URGENT_STREAM_PRIORITY: i32 = 1;
 
 /// datagram 接收缓冲（4 MiB，吸收瞬时突发乱序，非 0 = 启用 datagram，坑 1）。
 const DATAGRAM_RECV_BUFFER_BYTES: usize = 4 * 1024 * 1024;
-/// datagram 发送缓冲（512 KiB）：容纳单帧高分 IDR 突发，同时将 QUIC 本地发送排队上限压至 ≤100ms 级，
-/// 避免 4 MiB 在 BBR/路径拥塞下静默堆积出数十毫秒至近秒级 bufferbloat。
-const DATAGRAM_SEND_BUFFER_BYTES: usize = 512 * 1024;
+/// datagram 发送缓冲（128 KiB）：足以容纳单帧高分 IDR 突发，同时避免本地发送队列在拥塞下积累过深 bufferbloat。
+const DATAGRAM_SEND_BUFFER_BYTES: usize = 128 * 1024;
 const UDP_SOCKET_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 
 /// 空闲超时（10s）。配合 1s keep-alive 维持迁移/短暂抖动，同时在无声断网时快速收敛（N9）。
@@ -243,6 +242,51 @@ impl Drop for EndpointCloser {
 // 连接
 // ─────────────────────────────────────────────────────────────────
 
+/// 基于 QUIC `path.{sent_packets, lost_packets}` 增量的发送端滑窗丢包估计器。
+struct TxLossTracker {
+    last_sent: u64,
+    last_lost: u64,
+    last_sample_at: Instant,
+    smoothed_loss: f32,
+}
+
+impl TxLossTracker {
+    fn new(sent_packets: u64, lost_packets: u64) -> Self {
+        Self {
+            last_sent: sent_packets,
+            last_lost: lost_packets,
+            last_sample_at: Instant::now(),
+            smoothed_loss: 0.0,
+        }
+    }
+
+    fn sample(&mut self, sent_packets: u64, lost_packets: u64, now: Instant) -> f32 {
+        let delta_sent = sent_packets.saturating_sub(self.last_sent);
+        let delta_lost = lost_packets.saturating_sub(self.last_lost);
+        let elapsed = now.saturating_duration_since(self.last_sample_at);
+
+        if delta_sent >= 16 || (elapsed >= Duration::from_millis(200) && delta_sent > 0) {
+            let total = delta_sent.max(delta_lost).max(1);
+            let window_loss = (delta_lost as f32 / total as f32).clamp(0.0, 1.0);
+            self.smoothed_loss = 0.5 * window_loss + 0.5 * self.smoothed_loss;
+            if delta_lost == 0 && self.smoothed_loss < 1e-4 {
+                self.smoothed_loss = 0.0;
+            }
+            self.last_sent = sent_packets;
+            self.last_lost = lost_packets;
+            self.last_sample_at = now;
+        } else if delta_sent == 0 && elapsed >= Duration::from_secs(1) {
+            self.smoothed_loss *= 0.5;
+            if self.smoothed_loss < 1e-4 {
+                self.smoothed_loss = 0.0;
+            }
+            self.last_lost = lost_packets;
+            self.last_sample_at = now;
+        }
+        self.smoothed_loss
+    }
+}
+
 /// `Transport` 的 QUIC 实现。
 ///
 /// 构造途径只有 [`QuicEndpoint::connect`] / [`QuicEndpoint::accept`]。
@@ -278,6 +322,8 @@ pub struct QuicTransport {
     mtu: usize,
     /// 丢包估计（N8）
     loss: Mutex<LossEstimator>,
+    /// 发送端 TX 路径滑窗丢包估计（驱动自适应 FEC）
+    tx_loss: Mutex<TxLossTracker>,
     /// 接收侧的帧到达跟踪（按 packet_idx 去重 + 过期主动结算），喂 `loss`
     recv_track: ArrivalTracker,
     threads: Vec<JoinHandle<()>>,
@@ -369,6 +415,7 @@ impl QuicTransport {
             }),
         ];
 
+        let initial_path = conn.stats().path;
         Ok(Self {
             conn,
             shared,
@@ -379,6 +426,10 @@ impl QuicTransport {
             last_remote,
             mtu,
             loss: Mutex::new(LossEstimator::new()),
+            tx_loss: Mutex::new(TxLossTracker::new(
+                initial_path.sent_packets,
+                initial_path.lost_packets,
+            )),
             recv_track: ArrivalTracker::new(),
             threads,
             last_ext_wake_seq: 0,
@@ -747,6 +798,15 @@ impl Transport for QuicTransport {
     fn rx_loss_counters(&self) -> Option<(u64, u64)> {
         let loss = self.loss.lock().expect("loss");
         Some((loss.arrivals(), loss.nacks()))
+    }
+
+    fn tx_loss_rate(&self) -> f32 {
+        let path = self.conn.stats().path;
+        self.tx_loss.lock().expect("tx_loss").sample(
+            path.sent_packets,
+            path.lost_packets,
+            Instant::now(),
+        )
     }
 
     fn reliable_tx_queued_len(&self) -> usize {

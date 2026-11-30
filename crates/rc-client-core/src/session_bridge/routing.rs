@@ -37,7 +37,7 @@ const DIRECT_BWE_LOSS_CLEAN: f32 = 0.01;
 const DIRECT_BWE_RTT_INFLATE_ABS_US: u64 = 45_000;
 const DIRECT_BWE_RTT_CLEAN_ABS_US: u64 = 15_000;
 const DIRECT_BWE_BACKOFF_COOLDOWN: Duration = Duration::from_secs(2);
-const DIRECT_BWE_RAMP_COOLDOWN: Duration = Duration::from_secs(4);
+const DIRECT_BWE_RAMP_COOLDOWN: Duration = Duration::from_secs(2);
 const DIRECT_BWE_MIN_RTT_WINDOW: Duration = Duration::from_secs(10);
 const DIRECT_BWE_CONGESTED_PROBES: u32 = 2;
 const DIRECT_BWE_CLEAN_PROBES: u32 = 4;
@@ -173,7 +173,7 @@ impl RelayRttController {
 /// - 基于底层 `rx_loss_counters()` 计算探针区间增量丢包率（杜绝终身累计 `loss_rate` 导致的早期抖动锁死低码率或长会话失敏）；
 /// - 持续区间丢包（`>= 2%` 连续 2 次探测）或强 RTT 膨胀（`rtt > min_rtt + 45ms && rtt > 2 * min_rtt`
 ///   连续 2 次探测）时平滑回退 `×0.80`（下限 2 Mbps）；
-/// - 连续 4 次干净探测且冷却 `>= 4s` 后以 `+12.5%`（最低 +500 kbps）温和回升至 `cap_bps`。
+/// - 连续 4 次干净探测且冷却 `>= 2s` 后以 `+20%`（最低 +1 Mbps）温和回升至 `cap_bps`。
 pub(in crate::session_bridge) struct DirectBweController {
     min_rtt_us: Option<u64>,
     min_rtt_updated_at: Option<Instant>,
@@ -353,7 +353,7 @@ impl DirectBweController {
                 && self.current_bps < self.cap_bps
                 && now.saturating_duration_since(self.last_adjust) >= DIRECT_BWE_RAMP_COOLDOWN
             {
-                let step = (self.current_bps / 8).max(500_000);
+                let step = (self.current_bps / 5).max(1_000_000);
                 let next = self.current_bps.saturating_add(step).min(self.cap_bps);
                 self.last_adjust = now;
                 self.clean_probes = 0;

@@ -322,6 +322,10 @@ impl Transport for P2pQuicConnection {
         self.transport.rx_loss_counters()
     }
 
+    fn tx_loss_rate(&self) -> f32 {
+        self.transport.tx_loss_rate()
+    }
+
     fn reliable_tx_queued_len(&self) -> usize {
         self.transport.reliable_tx_queued_len()
     }

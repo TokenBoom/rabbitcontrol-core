@@ -138,12 +138,28 @@ impl Transport for E2eeRelayTransport {
         self.inner.tx_dropped_datagrams()
     }
 
+    fn rx_loss_counters(&self) -> Option<(u64, u64)> {
+        self.inner.rx_loss_counters()
+    }
+
+    fn tx_loss_rate(&self) -> f32 {
+        self.inner.tx_loss_rate()
+    }
+
     fn reliable_tx_queued_len(&self) -> usize {
         self.inner.reliable_tx_queued_len()
     }
 
+    fn has_live_rtt(&self) -> bool {
+        self.inner.has_live_rtt()
+    }
+
     fn wake_handle(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
         self.inner.wake_handle()
+    }
+
+    fn max_media_payload_hint(&self) -> Option<usize> {
+        self.inner.max_media_payload_hint()
     }
 }
 
@@ -312,6 +328,10 @@ impl Transport for TcpRelayTransport {
 
     fn tx_dropped_datagrams(&self) -> u64 {
         self.tx.dropped_datagrams()
+    }
+
+    fn tx_loss_rate(&self) -> f32 {
+        self.tx.recent_loss_rate()
     }
 
     fn reliable_tx_queued_len(&self) -> usize {

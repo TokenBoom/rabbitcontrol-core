@@ -119,6 +119,11 @@ impl SessionLoopCtx<'_> {
         self.sent_cursor_shape_order.clear();
         self.last_cursor_poll_at = Instant::now() - std::time::Duration::from_millis(50);
         self.push_session_display_caps();
+        if let Some(mmp) = display_ctrl::encode_display_ctrl(&DisplayControlMsg::MouseModeState {
+            mode: self.mouse_mode.as_str().to_string(),
+        }) {
+            self.pending_display_tx.push_transient(mmp);
+        }
         if self.hw_display_ops_active {
             if let Some(dp) = self.encode_displays_state(self.active_display_id) {
                 self.pending_display_tx.push_transient(dp);

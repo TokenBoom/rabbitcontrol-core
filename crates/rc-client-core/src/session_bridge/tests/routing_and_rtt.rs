@@ -380,7 +380,7 @@ fn direct_bwe_controller_is_silent_on_clean_links_and_smoothly_adapts_on_congest
     }
     assert_eq!(ctrl.current_bps, 11_200_000);
 
-    // 5) 连续 4 次干净探测（含静屏 delta_total == 0 视作干净，且距上次调整 >= 4s）后温和回升 +12.5% = 12.6M。
+    // 5) 连续 4 次干净探测（含静屏 delta_total == 0 视作干净，且距上次调整 >= 2s）后加速回升 +20% = 13.44M。
     for sec in 75..=77u64 {
         pong += 1;
         assert_eq!(
@@ -401,10 +401,10 @@ fn direct_bwe_controller_is_silent_on_clean_links_and_smoothly_adapts_on_congest
             Some(12_000),
             Some((arr, nacks))
         ),
-        Some(12_600_000)
+        Some(13_440_000)
     );
 
-    // 6) 强 RTT 膨胀（> min_rtt + 45ms && > 2*min_rtt 连续 2 次探测）→ ×0.80 = 10.08M；
+    // 6) 强 RTT 膨胀（> min_rtt + 45ms && > 2*min_rtt 连续 2 次探测）→ ×0.80 = 10.752M；
     //    连续持续拥塞绝不跌破 2 Mbps 下限。
     pong += 1;
     arr += 1_000;
@@ -426,7 +426,7 @@ fn direct_bwe_controller_is_silent_on_clean_links_and_smoothly_adapts_on_congest
             Some(80_000),
             Some((arr, nacks))
         ),
-        Some(10_080_000)
+        Some(10_752_000)
     );
     let mut sec = 80u64;
     for _ in 0..30 {
@@ -1246,4 +1246,56 @@ fn dial_lan_addrs_happy_eyeballs_does_not_block_on_unreachable_candidate() {
         elapsed < Duration::from_millis(600),
         "dead first LAN candidate must not block second candidate for 1500ms, took {elapsed:?}"
     );
+}
+
+#[test]
+fn direct_bwe_fast_recovery_ramps_with_2s_cooldown_and_20pct_or_1mbps_step() {
+    let t0 = Instant::now();
+    let mut ctrl = DirectBweController::new(14_000_000, t0);
+    // 先把码率打到 2.5 Mbps，验证低档至少 +1 Mbps、高档 +20% 且 2s 冷却生效。
+    ctrl.current_bps = 2_500_000;
+    let mut pong = 0u64;
+
+    // 1) 在 1.5s 时即便完成第 4 次干净探测，因距上次调整 < 2s，不应抢先爬坡。
+    for dt_ms in [400u64, 800, 1200, 1500] {
+        pong += 1;
+        let t = t0 + Duration::from_millis(dt_ms);
+        assert_eq!(
+            ctrl.on_probe(t, pong, Some(10_000), Some((1_000 * pong, 0))),
+            None
+        );
+    }
+    assert_eq!(ctrl.current_bps, 2_500_000);
+
+    // 2) 跨过 2s 冷却后（t=2000ms）第 5 次干净探测触发回升：max(2.5M/5, 1M) = +1M -> 3.5M。
+    pong += 1;
+    let t = t0 + Duration::from_millis(2000);
+    assert_eq!(
+        ctrl.on_probe(t, pong, Some(10_000), Some((1_000 * pong, 0))),
+        Some(3_500_000)
+    );
+
+    // 3) 2s 后再经历 4 次干净探测（每 500ms 一次），+1M -> 4.5M；之后 6M 时 +20% -> 7.2M。
+    for step_idx in 1..=4u64 {
+        pong += 1;
+        let t = t0 + Duration::from_millis(2000 + step_idx * 500);
+        let res = ctrl.on_probe(t, pong, Some(10_000), Some((1_000 * pong, 0)));
+        if step_idx < 4 {
+            assert_eq!(res, None);
+        } else {
+            assert_eq!(res, Some(4_500_000));
+        }
+    }
+
+    ctrl.current_bps = 6_000_000;
+    for step_idx in 1..=4u64 {
+        pong += 1;
+        let t = t0 + Duration::from_millis(4000 + step_idx * 500);
+        let res = ctrl.on_probe(t, pong, Some(10_000), Some((1_000 * pong, 0)));
+        if step_idx < 4 {
+            assert_eq!(res, None);
+        } else {
+            assert_eq!(res, Some(7_200_000));
+        }
+    }
 }

@@ -158,6 +158,10 @@ impl Transport for SwitchableTransport {
         self.active.rx_loss_counters()
     }
 
+    fn tx_loss_rate(&self) -> f32 {
+        self.active.tx_loss_rate()
+    }
+
     fn reliable_tx_queued_len(&self) -> usize {
         self.active.reliable_tx_queued_len()
     }

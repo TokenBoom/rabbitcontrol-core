@@ -1451,3 +1451,90 @@ fn set_stream_hevc_upgrade_syncs_codec_negotiator_manual_pref() {
     stop_flag.store(true, Ordering::Release);
     let _ = driver.join();
 }
+
+#[test]
+fn host_bridge_media_resume_resets_cursor_and_emits_mouse_mode_state() {
+    let clock: SessionClock = Arc::new(|| 10_000);
+    let fail_hevc = Arc::new(AtomicBool::new(false));
+    let (host, in_tx, out_rx) =
+        build_hidpi_channel_host(Arc::clone(&clock), 1512, 982, 60, 144, fail_hevc);
+    let platform_mock = TestHostPlatformMock::new(
+        Resolution::new(1512, 982),
+        Resolution::new(3024, 1964),
+        Vec::new(),
+    );
+    let cursor_slot = Arc::clone(&platform_mock.cursor_snapshot);
+    *cursor_slot.lock().unwrap() = Some(crate::platform::HostCursorSnapshot {
+        visible: true,
+        shape_id: 77,
+        width: 2,
+        height: 2,
+        hotspot_x: 1,
+        hotspot_y: 1,
+        bgra: vec![0xBBu8; 2 * 2 * 4],
+    });
+    let (stop_flag, driver) = spawn_hidpi_channel_driver(
+        host,
+        clock,
+        TestHostMediaOverride {
+            native_res: Resolution::new(1512, 982),
+            max_res: Resolution::new(3024, 1964),
+            auto_hidpi: false,
+            hevc_available: false,
+            encode_caps: rc_pipeline::default_codec_capabilities(false),
+            platform: Some(platform_mock),
+        },
+    );
+
+    // 1) 初始应发送带 bgra_b64 的 shape_id=77。
+    let init = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
+        matches!(m, DisplayControlMsg::CursorShapeUpdate { shape_id: 77, .. })
+    });
+    assert!(init.iter().any(|m| matches!(
+        m,
+        DisplayControlMsg::CursorShapeUpdate {
+            shape_id: 77,
+            bgra_b64: Some(_),
+            ..
+        }
+    )));
+
+    // 2) 暂停并恢复媒体（模拟暂停后恢复 / tools_only 升级场景）：即使光标 ID 仍为 77，
+    //    也必须同步 MouseModeState 并强制重新下发含位图的 CursorShapeUpdate(77)。
+    send_display_ctrl_event(&in_tx, &DisplayControlMsg::SetMediaPaused { paused: true });
+    let _paused_ack = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
+        matches!(m, DisplayControlMsg::MediaState { paused: true })
+    });
+    send_display_ctrl_event(&in_tx, &DisplayControlMsg::SetMediaPaused { paused: false });
+    let resumed = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
+        matches!(
+            m,
+            DisplayControlMsg::CursorShapeUpdate {
+                shape_id: 77,
+                bgra_b64: Some(_),
+                ..
+            }
+        )
+    });
+    assert!(
+        resumed.iter().any(|m| matches!(
+            m,
+            DisplayControlMsg::MouseModeState { mode } if mode == "smart"
+        )),
+        "resuming media must re-sync MouseModeState: {resumed:?}"
+    );
+    assert!(
+        resumed.iter().any(|m| matches!(
+            m,
+            DisplayControlMsg::CursorShapeUpdate {
+                shape_id: 77,
+                bgra_b64: Some(_),
+                ..
+            }
+        )),
+        "resuming media must re-emit CursorShapeUpdate with bitmap: {resumed:?}"
+    );
+
+    stop_flag.store(true, Ordering::Release);
+    let _ = driver.join();
+}

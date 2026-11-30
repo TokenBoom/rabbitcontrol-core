@@ -57,6 +57,8 @@ impl QueuedPacket {
 pub struct Pacer {
     /// 当前速率（bps）。0 表示不限速（测试/诊断用，生产路径不会设 0）。
     rate_bps: u64,
+    /// 可选来自 QUIC 拥塞窗口的软上限（仅在真实 RTT >= 2ms 路径上由 `pacer_worker` 注入）。
+    cwnd_rate_cap: Option<u64>,
     /// 待发送队列（FIFO，保证同一帧内分片按序上线）
     queue: VecDeque<QueuedPacket>,
     /// 队列总字节数（增量维护，O(1) 查询）
@@ -75,11 +77,11 @@ pub struct Pacer {
 pub const MAX_PACER_QUEUE_PACKETS: usize = 2048;
 
 /// pacer 按速率推导队列字节上限的目标排队时长（毫秒）。
-const PACER_MAX_QUEUE_MS: u128 = 100;
-/// pacer 队列字节上限下限（384 KiB，确保单帧 200–300 KiB 清晰文字 IDR 及紧随其后的首帧 P 帧完整入队）。
-const MIN_PACER_QUEUE_BYTES: usize = 384 * 1024;
-/// pacer 队列字节上限封顶（2 MiB，防止高带宽下无界堆积）。
-const MAX_PACER_QUEUE_BYTES: usize = 2 * 1024 * 1024;
+const PACER_MAX_QUEUE_MS: u128 = 45;
+/// pacer 队列字节上限下限（64 KiB，压低低码率排队延迟并保护单帧入队语义）。
+const MIN_PACER_QUEUE_BYTES: usize = 64 * 1024;
+/// pacer 队列字节上限封顶（512 KiB，防止高带宽下堆积过深）。
+const MAX_PACER_QUEUE_BYTES: usize = 512 * 1024;
 
 /// 两个媒体包是否属于同一 `frame_seq`（非媒体包 `None` 互不视作同帧）。
 fn is_same_media_frame(pkt_seq: Option<FrameSeq>, incoming_seq: Option<FrameSeq>) -> bool {
@@ -91,6 +93,7 @@ impl Pacer {
     pub fn new(initial_rate_bps: u64) -> Self {
         Self {
             rate_bps: initial_rate_bps,
+            cwnd_rate_cap: None,
             queue: VecDeque::new(),
             queued_bytes: 0,
             next_release: None,
@@ -100,12 +103,27 @@ impl Pacer {
         }
     }
 
-    /// 按当前发送速率推导队列最大积压字节上限（`rate_bps == 0` 时返回 `None`，仅受 [`MAX_PACER_QUEUE_PACKETS`] 约束）。
+    /// 实际生效发送速率（取配置速率与 `cwnd_rate_cap` 的较小值；`rate_bps == 0` 保持不限速）。
+    pub fn effective_rate_bps(&self) -> u64 {
+        match (self.rate_bps, self.cwnd_rate_cap) {
+            (0, _) => 0,
+            (r, None) => r,
+            (r, Some(cap)) => r.min(cap),
+        }
+    }
+
+    /// 更新来自 QUIC 拥塞窗口的软上限（`None` 表示不限制）。
+    pub(crate) fn set_cwnd_rate_cap(&mut self, cap_bps: Option<u64>) {
+        self.cwnd_rate_cap = cap_bps;
+    }
+
+    /// 按当前发送速率推导队列最大积压字节上限（`effective_rate_bps == 0` 时返回 `None`，仅受 [`MAX_PACER_QUEUE_PACKETS`] 约束）。
     pub fn max_queued_bytes(&self) -> Option<usize> {
-        if self.rate_bps == 0 {
+        let rate = self.effective_rate_bps();
+        if rate == 0 {
             return None;
         }
-        let target_bytes = u128::from(self.rate_bps).saturating_mul(PACER_MAX_QUEUE_MS) / 8_000;
+        let target_bytes = u128::from(rate).saturating_mul(PACER_MAX_QUEUE_MS) / 8_000;
         let clamped =
             target_bytes.clamp(MIN_PACER_QUEUE_BYTES as u128, MAX_PACER_QUEUE_BYTES as u128);
         Some(clamped as usize)
@@ -232,7 +250,7 @@ impl Pacer {
             if release > now {
                 break;
             }
-            let interval = send_interval(self.rate_bps, front.data.len());
+            let interval = send_interval(self.effective_rate_bps(), front.data.len());
             // checked_add 防 Instant 溢出；溢出时退化为「立即放行」，
             // 比 panic 更符合传输层「尽力而为」的定位。
             self.next_release = release.checked_add(interval).or(Some(now));

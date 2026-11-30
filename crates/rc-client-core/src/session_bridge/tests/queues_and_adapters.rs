@@ -862,3 +862,73 @@ fn ui_session_config_decouples_platform_backends_from_hardware_decode() {
     assert!(pcfg.prefer_hardware);
     assert!(pcfg.async_decode);
 }
+
+#[test]
+fn bridge_transport_forwards_tx_loss_rate_batch_and_hints() {
+    use crate::session_bridge::adapters::BridgeTransport;
+    use rc_net::{NetEvent, NetStats, Transport};
+
+    struct RichStubTransport {
+        batches: Vec<usize>,
+        owned_batches: Vec<usize>,
+    }
+    impl Transport for RichStubTransport {
+        fn send_datagram(&mut self, _data: &[u8]) -> rc_types::Result<()> {
+            Ok(())
+        }
+        fn send_datagrams_batch(&mut self, datagrams: &[Vec<u8>]) -> rc_types::Result<usize> {
+            self.batches.push(datagrams.len());
+            Ok(datagrams.len())
+        }
+        fn send_datagrams_owned(&mut self, datagrams: Vec<Vec<u8>>) -> rc_types::Result<usize> {
+            self.owned_batches.push(datagrams.len());
+            Ok(datagrams.len())
+        }
+        fn send_reliable(&mut self, _data: &[u8]) -> rc_types::Result<()> {
+            Ok(())
+        }
+        fn poll(&mut self, _timeout: Duration) -> rc_types::Result<Vec<NetEvent>> {
+            Ok(Vec::new())
+        }
+        fn stats(&self) -> NetStats {
+            NetStats {
+                loss_rate: 0.01,
+                ..NetStats::default()
+            }
+        }
+        fn tx_loss_rate(&self) -> f32 {
+            0.125
+        }
+        fn rx_loss_counters(&self) -> Option<(u64, u64)> {
+            Some((120, 6))
+        }
+        fn has_live_rtt(&self) -> bool {
+            true
+        }
+        fn max_media_payload_hint(&self) -> Option<usize> {
+            Some(1180)
+        }
+    }
+
+    let mut bt = BridgeTransport {
+        inner: Box::new(RichStubTransport {
+            batches: Vec::new(),
+            owned_batches: Vec::new(),
+        }),
+        pending_control: Arc::new(Mutex::new(VecDeque::new())),
+        disconnect_flag: Arc::new(AtomicBool::new(false)),
+        relay_shutdown: None,
+        streaming_started: Arc::new(AtomicBool::new(true)),
+    };
+
+    assert!((bt.tx_loss_rate() - 0.125).abs() < 1e-6);
+    assert_eq!(bt.rx_loss_counters(), Some((120, 6)));
+    assert!(bt.has_live_rtt());
+    assert_eq!(bt.max_media_payload_hint(), Some(1180));
+    assert_eq!(
+        bt.send_datagrams_batch(&[vec![1], vec![2], vec![3]])
+            .unwrap(),
+        3
+    );
+    assert_eq!(bt.send_datagrams_owned(vec![vec![4], vec![5]]).unwrap(), 2);
+}

@@ -2,12 +2,136 @@
 
 use rc_fec::FecConfig;
 use rc_net::fec_adapter::FecSender;
+use rc_net::pacer::Pacer;
 use rc_net::reassemble::{FrameAssembler, DEFAULT_MAX_CONCURRENT_FRAMES};
 use rc_proto::{split_frame_with_flags, Codec, HeaderFlags, MediaHeader};
 use rc_types::{FrameKind, FrameSeq, Timestamp};
 
 fn parse(pkt: &[u8]) -> (MediaHeader, &[u8]) {
     MediaHeader::parse_datagram(pkt).expect("test packets are well-formed")
+}
+
+#[test]
+fn zero_and_half_percent_loss_emit_no_parity_and_120_pkt_idr_recovers_three_subgroups() {
+    let mut sender = FecSender::new(FecConfig::default());
+    // 120 data packets * 1088 B = 130_560 B IDR payload.
+    let payload: Vec<u8> = (0..(120 * 1088) as u32).map(|i| (i % 251) as u8).collect();
+    let flags = HeaderFlags::empty().with_codec(Codec::Hevc);
+
+    let pkts = split_frame_with_flags(
+        FrameSeq(1),
+        FrameKind::Idr,
+        flags,
+        Timestamp(1_000),
+        Timestamp(2_000),
+        0,
+        &payload,
+        1088,
+    );
+    assert_eq!(pkts.len(), 120);
+    let wire = sender.wrap_frame(FrameSeq(1), pkts, 0.0);
+    assert_eq!(wire.len(), 120, "loss=0.0 (0%) must emit 0 parity");
+    assert!(wire.iter().all(|p| !parse(p).0.flags.is_parity()));
+
+    // 5% loss (>=4%): block_size=6 -> 120 / 6 = 20 sub-groups => 20 parity packets.
+    let pkts = split_frame_with_flags(
+        FrameSeq(2),
+        FrameKind::Idr,
+        flags,
+        Timestamp(3_000),
+        Timestamp(4_000),
+        0,
+        &payload,
+        1088,
+    );
+    assert_eq!(pkts.len(), 120);
+    let wire = sender.wrap_frame(FrameSeq(2), pkts, 0.05);
+    assert_eq!(wire.len(), 140, "120 data + 20 sub-group parity packets");
+
+    // Verify sub-group partitioning at 2.5% (block=10 -> 12 parity) and 1.5% (block=16 -> 8 balanced sub-groups).
+    let pkts_mid = split_frame_with_flags(
+        FrameSeq(3),
+        FrameKind::Idr,
+        flags,
+        Timestamp(5_000),
+        Timestamp(6_000),
+        0,
+        &payload,
+        1088,
+    );
+    assert_eq!(
+        sender.wrap_frame(FrameSeq(3), pkts_mid, 0.025).len(),
+        120 + 12
+    );
+    let pkts_low = split_frame_with_flags(
+        FrameSeq(4),
+        FrameKind::Idr,
+        flags,
+        Timestamp(7_000),
+        Timestamp(8_000),
+        0,
+        &payload,
+        1088,
+    );
+    assert_eq!(
+        sender.wrap_frame(FrameSeq(4), pkts_low, 0.015).len(),
+        120 + 8
+    );
+
+    // Drop 3 data packets in 3 distinct 6-packet sub-groups: idx 1 (group 0), idx 33 (group 5), idx 119 (group 19).
+    let drop_indices = [1usize, 33, 119];
+    let mut asm = FrameAssembler::with_fec(DEFAULT_MAX_CONCURRENT_FRAMES, true);
+    asm.gc(0);
+    let mut recovered_frame = None;
+    for (i, pkt) in wire.iter().enumerate() {
+        if i < 120 && drop_indices.contains(&i) {
+            continue;
+        }
+        let (h, p) = parse(pkt);
+        let (direct, _) = asm.push_evicting(&h, p).expect("push ok");
+        assert!(
+            direct.is_none(),
+            "missing 3 packets must not assemble early"
+        );
+        if let Some(frame) = asm.try_fec_recover(h.fec_group) {
+            assert!(recovered_frame.is_none());
+            recovered_frame = Some(frame);
+        }
+    }
+    let frame = recovered_frame.expect("3 distinct sub-group losses must recover 100%");
+    assert_eq!(frame.seq, FrameSeq(2));
+    assert_eq!(frame.codec, Codec::Hevc);
+    assert_eq!(frame.data, payload);
+}
+
+#[test]
+fn pacer_caps_queue_delay_at_45ms_and_preserves_single_large_idr() {
+    let p = Pacer::new(40_000_000);
+    assert_eq!(p.effective_rate_bps(), 40_000_000);
+    assert_eq!(p.max_queued_bytes(), Some(225_000)); // 45ms @ 40Mbps
+    assert_eq!(Pacer::new(8_000_000).max_queued_bytes(), Some(64 * 1024));
+    assert_eq!(Pacer::new(200_000_000).max_queued_bytes(), Some(512 * 1024));
+
+    // At 8 Mbps (64 KiB P-frame queue cap), a 400 KiB single IDR never self-evicts.
+    let mut low = Pacer::new(8_000_000);
+    assert_eq!(low.max_queued_bytes(), Some(64 * 1024));
+    let idr_payload = vec![0xABu8; 400 * 1024];
+    let pkts = split_frame_with_flags(
+        FrameSeq(1),
+        FrameKind::Idr,
+        HeaderFlags::empty(),
+        Timestamp(1_000),
+        Timestamp(2_000),
+        0,
+        &idr_payload,
+        1168,
+    );
+    let expected_bytes: usize = pkts.iter().map(Vec::len).sum();
+    for pkt in pkts {
+        low.enqueue(pkt);
+    }
+    assert_eq!(low.dropped_packets(), 0);
+    assert_eq!(low.queued_bytes(), expected_bytes);
 }
 
 #[test]

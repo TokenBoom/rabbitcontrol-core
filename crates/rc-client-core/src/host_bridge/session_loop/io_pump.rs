@@ -502,22 +502,19 @@ impl SessionLoopCtx<'_> {
             let retry_ok = self
                 .still_snapshot_retry_after
                 .map_or(true, |deadline| Instant::now() >= deadline);
-            if retry_ok && self.still_refine.should_collect_snapshot(now_ms) {
-                match self.host.snapshot_still_frame() {
-                    Some(frame) => {
-                        let enqueued = self
-                            .still_refine
-                            .collect_and_enqueue_from_frame(now_ms, None, &frame);
-                        if enqueued == 0 {
-                            self.still_snapshot_retry_after =
-                                Some(Instant::now() + Duration::from_millis(100));
-                        } else {
-                            self.still_snapshot_retry_after = None;
-                        }
-                    }
-                    None => {
+            if retry_ok {
+                if let Some(enqueued) = self.still_refine.enqueue_next_slice_with(
+                    now_ms,
+                    None,
+                    crate::still_refine::MAX_STILL_TILES_PER_ROUND,
+                    crate::still_refine::MAX_STILL_ENCODE_BUDGET,
+                    || self.host.snapshot_still_frame(),
+                ) {
+                    if enqueued == 0 {
                         self.still_snapshot_retry_after =
                             Some(Instant::now() + Duration::from_millis(100));
+                    } else {
+                        self.still_snapshot_retry_after = None;
                     }
                 }
             }

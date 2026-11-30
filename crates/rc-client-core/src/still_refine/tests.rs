@@ -763,3 +763,110 @@ fn host_still_refine_should_collect_snapshot_zero_overhead_and_input_dwell_gate(
     ctrl.on_still_refine_config(false);
     assert!(!ctrl.should_collect_snapshot(t + 1000));
 }
+
+#[test]
+fn host_still_refine_incremental_slice_reuses_snapshot_and_invalidates_on_preemption() {
+    use std::time::Duration;
+
+    // 1024x512 = 8x4 = 32 tiles，单拍上限 6 tile，验证单次抓帧跨多批无损完成并释放缓存。
+    let mut ctrl = HostStillRefineController::new(1, 1024, 512, true);
+    ctrl.on_client_media_caps(
+        Some(&RefinementCapability {
+            supported: true,
+            true_rgb_capture: true,
+            formats: vec!["qoi".to_string()],
+        }),
+        CodecSelectionPref::Auto,
+    );
+    ctrl.update_network(100_000_000, 0.0);
+    ctrl.on_dynamic_frame(0, 1, &[]);
+
+    let frame = CpuFrame {
+        width: 1024,
+        height: 512,
+        format: PixelFormat::Bgra8,
+        stride: 1024 * 4,
+        data: make_solid_pixels(1024, 512, [0x11, 0x22, 0x33, 0xFF]),
+    };
+
+    let mut fetch_calls = 0usize;
+    let first = ctrl
+        .enqueue_next_slice_with(500, None, 6, Duration::from_secs(1), || {
+            fetch_calls += 1;
+            Some(frame.clone())
+        })
+        .expect("must enqueue first 6-tile slice");
+    assert_eq!(first, 6);
+    assert_eq!(fetch_calls, 1);
+    assert_eq!(ctrl.pacer().pending_len(), 6);
+    assert!(
+        ctrl.has_cached_snapshot(),
+        "partial slice must retain cached snapshot for remaining tiles"
+    );
+
+    // pending_len > 0 时再次调度必须跳过抓帧/编码，等待令牌桶排空。
+    assert_eq!(
+        ctrl.enqueue_next_slice_with(500, None, 6, Duration::from_secs(1), || {
+            fetch_calls += 1;
+            Some(frame.clone())
+        }),
+        None
+    );
+
+    // 排空后全部 32 个 tile 分批编码完成且仅抓帧 1 次，完成后立即释放 cached_snapshot。
+    let mut t = 600u64;
+    let mut sent = 0usize;
+    loop {
+        while ctrl.poll_next_display_ctrl_msg(t).is_some() {
+            sent += 1;
+        }
+        if ctrl.grid().dirty_tile_count() == 0 {
+            break;
+        }
+        t += 100;
+        let _ = ctrl.enqueue_next_slice_with(t, None, 6, Duration::from_secs(1), || {
+            fetch_calls += 1;
+            Some(frame.clone())
+        });
+    }
+    assert_eq!(sent, 32);
+    assert_eq!(
+        fetch_calls, 1,
+        "entire still window must capture snapshot once"
+    );
+    assert!(
+        !ctrl.has_cached_snapshot(),
+        "completed still pass must release cached snapshot RAM immediately"
+    );
+
+    // 抢占边界：部分编码持缓存期间触发 on_dynamic_frame / on_input_event / on_stream_reset / disable，缓存必须立刻清零。
+    ctrl.on_dynamic_frame(t, 2, &[]);
+    let _ = ctrl.enqueue_next_slice_with(t + 500, None, 6, Duration::from_secs(1), || {
+        Some(frame.clone())
+    });
+    assert!(ctrl.has_cached_snapshot());
+    ctrl.on_input_event_at(t + 510);
+    assert!(!ctrl.has_cached_snapshot());
+
+    let _ = ctrl.enqueue_next_slice_with(t + 1100, None, 6, Duration::from_secs(1), || {
+        Some(frame.clone())
+    });
+    assert!(ctrl.has_cached_snapshot());
+    ctrl.on_dynamic_frame(t + 1110, 3, &[]);
+    assert!(!ctrl.has_cached_snapshot());
+
+    let _ = ctrl.enqueue_next_slice_with(t + 1700, None, 6, Duration::from_secs(1), || {
+        Some(frame.clone())
+    });
+    assert!(ctrl.has_cached_snapshot());
+    ctrl.on_still_refine_config(false);
+    assert!(!ctrl.has_cached_snapshot());
+
+    ctrl.on_still_refine_config(true);
+    let _ = ctrl.enqueue_next_slice_with(t + 2300, None, 6, Duration::from_secs(1), || {
+        Some(frame.clone())
+    });
+    assert!(ctrl.has_cached_snapshot());
+    ctrl.on_stream_reset(1024, 512);
+    assert!(!ctrl.has_cached_snapshot());
+}

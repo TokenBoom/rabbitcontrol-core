@@ -447,6 +447,10 @@ impl Transport for CancellableHostTransport {
         self.inner.rx_loss_counters()
     }
 
+    fn tx_loss_rate(&self) -> f32 {
+        self.inner.tx_loss_rate()
+    }
+
     fn reliable_tx_queued_len(&self) -> usize {
         self.inner.reliable_tx_queued_len()
     }

@@ -1017,3 +1017,47 @@ fn switch_shared_state_rx_silence_is_lock_free_and_accurate() {
         "touch_rx must reset silence near zero, got {after_touch:?}"
     );
 }
+
+#[test]
+fn switchable_transport_forwards_tx_loss_rate_and_optional_getters() {
+    struct StubLossTransport {
+        loss: f32,
+        hint: Option<usize>,
+    }
+    impl Transport for StubLossTransport {
+        fn send_datagram(&mut self, _data: &[u8]) -> rc_types::Result<()> {
+            Ok(())
+        }
+        fn send_reliable(&mut self, _data: &[u8]) -> rc_types::Result<()> {
+            Ok(())
+        }
+        fn poll(&mut self, _timeout: Duration) -> rc_types::Result<Vec<NetEvent>> {
+            Ok(Vec::new())
+        }
+        fn stats(&self) -> rc_net::NetStats {
+            rc_net::NetStats::default()
+        }
+        fn tx_loss_rate(&self) -> f32 {
+            self.loss
+        }
+        fn has_live_rtt(&self) -> bool {
+            true
+        }
+        fn max_media_payload_hint(&self) -> Option<usize> {
+            self.hint
+        }
+    }
+
+    let (sw, _h) = SwitchableTransport::new(
+        Box::new(StubLossTransport {
+            loss: 0.085,
+            hint: Some(1212),
+        }),
+        Role::Host,
+        TransportPathKind::P2p,
+        false,
+    );
+    assert!((sw.tx_loss_rate() - 0.085).abs() < 1e-6);
+    assert!(sw.has_live_rtt());
+    assert_eq!(sw.max_media_payload_hint(), Some(1212));
+}

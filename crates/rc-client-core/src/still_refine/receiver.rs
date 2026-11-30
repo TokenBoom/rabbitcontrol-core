@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use rc_pipeline::RefinementCapability;
 use rc_render::{Renderer, StillTilePatch};
@@ -375,6 +376,12 @@ impl StillRefineReceiver {
 // 5. 被控端综合控制器 HostStillRefineController（供 host_bridge 接线）
 // ─────────────────────────────────────────────────────────────────
 
+/// 单次主循环增量编码允许处理的网格 Tile 上限，避免高分屏首次进入静止期时在 `host.tick()` 内同步编码数百个 Tile。
+pub const MAX_STILL_TILES_PER_ROUND: usize = 6;
+
+/// 单次主循环增量编码的时间片上限（至少完成 1 个 Tile 后生效），保证主控输入与音频泵不被长耗时 QOI 编码卡顿。
+pub const MAX_STILL_ENCODE_BUDGET: Duration = Duration::from_millis(2);
+
 /// 被控端静止无损补帧综合控制器：组合 [`StillTileGrid`] 与 [`StillRefinePacer`]，
 /// 统一处理能力协商、运行期开关、输入/动态帧抢占、流重置与限速出队。
 ///
@@ -389,6 +396,7 @@ pub struct HostStillRefineController {
     peer_supported: bool,
     /// 已入队待发但尚未全部出队发送的网格 Tile 记账：`(col, row) -> (stream_epoch, base_frame_seq, remaining_subtiles)`。
     in_queue_tiles: BTreeMap<(u32, u32), (u64, u64, usize)>,
+    cached_snapshot: Option<(u64, CpuFrame)>,
     last_synced_cancel_gen: u64,
     last_input_ms: Option<u64>,
 }
@@ -405,6 +413,7 @@ impl HostStillRefineController {
             host_supported,
             peer_supported: false,
             in_queue_tiles: BTreeMap::new(),
+            cached_snapshot: None,
             last_synced_cancel_gen: cancel_gen,
             last_input_ms: None,
         }
@@ -414,7 +423,13 @@ impl HostStillRefineController {
         let cur_gen = self.pacer.cancel_generation();
         if cur_gen != self.last_synced_cancel_gen || self.pacer.pending_len() == 0 {
             self.in_queue_tiles.clear();
+            if cur_gen != self.last_synced_cancel_gen {
+                self.cached_snapshot = None;
+            }
             self.last_synced_cancel_gen = cur_gen;
+        }
+        if !self.is_active() {
+            self.cached_snapshot = None;
         }
     }
 
@@ -455,7 +470,17 @@ impl HostStillRefineController {
     /// 收到控制端 `StillRefineConfig` 时运行期动态启停静止无损补帧。
     pub fn on_still_refine_config(&mut self, enabled: bool) {
         self.pacer.set_enabled(enabled);
+        if !enabled {
+            self.cached_snapshot = None;
+        }
         self.sync_in_queue_with_pacer();
+    }
+
+    /// 返回当前控制器是否仍持有对应当前纪元与尺寸的增量快照缓存。
+    pub fn has_cached_snapshot(&self) -> bool {
+        self.cached_snapshot.as_ref().is_some_and(|(ep, frame)| {
+            *ep == self.grid.stream_epoch() && (frame.width, frame.height) == self.grid.dimensions()
+        })
     }
 
     /// 更新当前估算可用带宽与丢包率。
@@ -467,6 +492,7 @@ impl HostStillRefineController {
 
     /// 收到任意用户输入事件：毫秒级抢占清空待发补帧并递增 `cancel_generation`。
     pub fn on_input_event(&mut self) {
+        self.cached_snapshot = None;
         self.pacer.on_input_event();
         self.sync_in_queue_with_pacer();
     }
@@ -496,6 +522,7 @@ impl HostStillRefineController {
 
     /// 检测到新动态视频帧：立即抢占清空待发补帧并更新网格局部脏区状态。
     pub fn on_dynamic_frame(&mut self, now_ms: u64, frame_seq: u64, dirty_rects: &[Rect]) {
+        self.cached_snapshot = None;
         self.pacer.on_motion_detected();
         self.sync_in_queue_with_pacer();
         self.grid.on_dynamic_frame(now_ms, frame_seq, dirty_rects);
@@ -503,6 +530,7 @@ impl HostStillRefineController {
 
     /// 切分辨率、切显示器、切编码器或会话重建时递增 `stream_epoch`、重置网格并清空待发队列。
     pub fn on_stream_reset(&mut self, width: u32, height: u32) -> u64 {
+        self.cached_snapshot = None;
         let next = self.grid.stream_epoch().saturating_add(1);
         self.grid.on_stream_reset(next, width, height);
         self.pacer.on_motion_detected();
@@ -510,37 +538,40 @@ impl HostStillRefineController {
         self.grid.stream_epoch()
     }
 
-    /// 在静止期从完整 CPU 帧中收集就绪 Tile、执行 QOI 编码（超 24 KiB 自动切分子块）并入队待发。
-    ///
-    /// - 队列满载时立即早停编码并保留队首光标/屏幕中心最高优先级 Tile；
-    /// - 仅在后续 [`Self::poll_next_display_ctrl_msg`] 真正出队发完某 Tile 全部子块后才在网格中标记已细化，
-    ///   保证抢占/弱网/开关切换后未发出的 Tile 仍保持脏态并在再次静止时自动补全。
-    pub fn collect_and_enqueue_from_frame(
+    fn collect_and_enqueue_budgeted(
         &mut self,
         now_ms: u64,
         cursor_xy: Option<(u32, u32)>,
         frame: &CpuFrame,
-    ) -> usize {
+        max_tiles: Option<usize>,
+        max_duration: Option<Duration>,
+    ) -> (usize, bool) {
         self.sync_in_queue_with_pacer();
         if !self.is_active() || self.pacer.remaining_capacity() == 0 {
-            return 0;
+            return (0, false);
         }
         let delay_ms = self.pacer.config().still_delay_ms;
         if self
             .last_input_ms
             .is_some_and(|t| now_ms.saturating_sub(t) < delay_ms)
         {
-            return 0;
+            return (0, false);
         }
         if (frame.width, frame.height) != self.grid.dimensions() {
-            return 0;
+            return (0, false);
         }
+        let started_at = Instant::now();
         let cfg = self.pacer.config().clone();
         let ready = self.grid.collect_ready_tiles(now_ms, cursor_xy, &cfg);
         let mut enqueued = 0usize;
+        let mut tiles_encoded = 0usize;
         for tile in ready {
-            if self.pacer.remaining_capacity() == 0 {
-                break;
+            if max_tiles.is_some_and(|cap| tiles_encoded >= cap)
+                || (tiles_encoded > 0
+                    && max_duration.is_some_and(|budget| started_at.elapsed() >= budget))
+                || self.pacer.remaining_capacity() == 0
+            {
+                return (enqueued, false);
             }
             if self
                 .in_queue_tiles
@@ -556,6 +587,7 @@ impl HostStillRefineController {
                 tile.base_frame_seq,
                 cfg.max_tile_payload_bytes,
             ) {
+                tiles_encoded = tiles_encoded.saturating_add(1);
                 if subtiles.is_empty() {
                     // 极高熵噪声块跳过后直接结案，避免下一拍空转重复编码。
                     self.grid.mark_tile_refined(
@@ -568,7 +600,7 @@ impl HostStillRefineController {
                 }
                 if subtiles.len() > self.pacer.remaining_capacity() {
                     // 剩余队列容量不足以容纳该 Tile 全部子片，立即早停留待下拍继续编码。
-                    break;
+                    return (enqueued, false);
                 }
                 let mut pushed = 0usize;
                 for sub in subtiles {
@@ -585,7 +617,73 @@ impl HostStillRefineController {
                 }
             }
         }
-        enqueued
+        (enqueued, true)
+    }
+
+    /// 在静止期从完整 CPU 帧中收集就绪 Tile、执行 QOI 编码（超 24 KiB 自动切分子块）并入队待发。
+    ///
+    /// - 队列满载时立即早停编码并保留队首光标/屏幕中心最高优先级 Tile；
+    /// - 仅在后续 [`Self::poll_next_display_ctrl_msg`] 真正出队发完某 Tile 全部子块后才在网格中标记已细化，
+    ///   保证抢占/弱网/开关切换后未发出的 Tile 仍保持脏态并在再次静止时自动补全。
+    pub fn collect_and_enqueue_from_frame(
+        &mut self,
+        now_ms: u64,
+        cursor_xy: Option<(u32, u32)>,
+        frame: &CpuFrame,
+    ) -> usize {
+        self.collect_and_enqueue_budgeted(now_ms, cursor_xy, frame, None, None)
+            .0
+    }
+
+    /// 按单拍 Tile 上限与时间片预算增量推进静止补帧编码：
+    ///
+    /// - 仅在待发队列排空且尚无有效缓存快照时才调用一次 `fetch_frame` 抓取整帧；
+    /// - 后续批次直接复用同一静止窗口快照切片编码，待全部就绪 Tile 编码入队或发生输入/动态帧/重置/失活后立即释放帧缓存；
+    /// - 若本拍无需抓帧/编码返回 `None`，执行了本轮探测/编码则返回 `Some(enqueued_subtiles)`。
+    pub fn enqueue_next_slice_with<F>(
+        &mut self,
+        now_ms: u64,
+        cursor_xy: Option<(u32, u32)>,
+        max_tiles: usize,
+        max_duration: Duration,
+        fetch_frame: F,
+    ) -> Option<usize>
+    where
+        F: FnOnce() -> Option<CpuFrame>,
+    {
+        self.sync_in_queue_with_pacer();
+        if !self.should_collect_snapshot(now_ms) {
+            return None;
+        }
+        let cur_epoch = self.grid.stream_epoch();
+        let expected_dims = self.grid.dimensions();
+        let cached_valid = self.cached_snapshot.as_ref().is_some_and(|(ep, frame)| {
+            *ep == cur_epoch && (frame.width, frame.height) == expected_dims
+        });
+        if !cached_valid {
+            self.cached_snapshot = None;
+            let Some(frame) = fetch_frame() else {
+                return Some(0);
+            };
+            if (frame.width, frame.height) != expected_dims {
+                return Some(0);
+            }
+            self.cached_snapshot = Some((cur_epoch, frame));
+        }
+        let Some((ep, frame)) = self.cached_snapshot.take() else {
+            return Some(0);
+        };
+        let (enqueued, completed_all) = self.collect_and_enqueue_budgeted(
+            now_ms,
+            cursor_xy,
+            &frame,
+            Some(max_tiles.max(1)),
+            Some(max_duration),
+        );
+        if !completed_all && enqueued > 0 && self.is_active() && ep == self.grid.stream_epoch() {
+            self.cached_snapshot = Some((ep, frame));
+        }
+        Some(enqueued)
     }
 
     /// 按令牌桶限速出队至多 1 条 `DisplayControlMsg::StillTileRefine`，

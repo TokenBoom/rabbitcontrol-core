@@ -795,12 +795,12 @@ fn realtime_cc_keeps_min_window_and_respects_queue_delay_guard() {
     assert_eq!(cc.window(), init);
     assert_eq!(cc.metrics().pacing_rate, None);
 
-    // 多次连续丢包也不得跌破 16 * MTU，避免 120fps 视频数据报被彻底卡死。
+    // 多次连续丢包也不得跌破 40 * MTU，避免高帧率视频数据报被彻底卡死。
     for i in 0..20u64 {
         let t = now + Duration::from_millis(50 + i * 20);
         cc.on_congestion_event(t, t, true, 1200);
     }
-    assert!(cc.window() >= 16 * 1200);
+    assert!(cc.window() >= 40 * 1200);
 
     // 排队延迟超过 QUEUE_DELAY_GUARD (35ms) 且 smoothed > 2 * min 时停止扩窗并温和收缩。
     let mut cc2 = super::cc::RealtimeCc::new(Arc::new(RealtimeCcConfig::default()), 1200);
@@ -821,11 +821,11 @@ fn realtime_cc_keeps_min_window_and_respects_queue_delay_guard() {
     // initial_window() 返回值应与构造期钳位结果一致。
     let tiny = Arc::new(RealtimeCcConfig {
         initial_window: 1024,
-        max_window: 32_768,
+        max_window: 64 * 1024,
     });
     let cc_tiny = tiny.build(now, 1200);
     assert_eq!(cc_tiny.initial_window(), cc_tiny.window());
-    assert!(cc_tiny.initial_window() >= 16 * 1200);
+    assert!(cc_tiny.initial_window() >= 40 * 1200);
 
     let inverted = Arc::new(RealtimeCcConfig {
         initial_window: 256 * 1024,

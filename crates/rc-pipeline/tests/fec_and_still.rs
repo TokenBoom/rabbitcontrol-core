@@ -211,3 +211,76 @@ fn host_pipeline_passthrough_for_snapshot_still_frame_and_encoded_frame_count() 
     assert!(host_dyn.encoded_frame_count() >= 1);
     host_dyn.shutdown();
 }
+
+#[test]
+fn multiblock_idr_120_packets_recovers_three_distinct_subgroup_losses_in_controller() {
+    let mut cfg = pipeline_cfg(false);
+    cfg.max_packet_payload = max_media_payload_with_fec(DEFAULT_MTU);
+    let mut host = HostPipeline::with_backends_paced(
+        cfg.clone(),
+        dynamic_capture(),
+        large_fake_encoder(130_000),
+        true,
+    )
+    .expect("host pipeline");
+    let mut ctrl = ControllerPipeline::with_backends(
+        cfg,
+        Box::new(FakeDecoder::new(FakeDecoderConfig::default()).expect("dec")),
+        Box::new(FakeRenderer::new(FakeRendererConfig::default()).expect("ren")),
+    )
+    .expect("ctrl pipeline");
+
+    // 1) 0% loss must emit zero parity packets even on 120+ packet IDR.
+    host.set_fec_loss_rate(0.0);
+    let low_loss_dgs = next_frame_datagrams(&mut host);
+    let low_data_cnt = low_loss_dgs
+        .iter()
+        .filter(|d| !datagram_header(d).expect("hdr").flags.is_parity())
+        .count();
+    let low_parity_cnt = low_loss_dgs.len() - low_data_cnt;
+    assert!(low_data_cnt >= 120, "130KB 帧应拆分为 >=120 个数据包");
+    assert_eq!(low_parity_cnt, 0, "0% 丢包下必须发 0 个冗余包");
+    for d in &low_loss_dgs {
+        let _ = ctrl.push_datagram(d, 1_000).expect("push clean");
+    }
+    assert_eq!(ctrl.displayed(), 1);
+
+    // 2) 5% loss partitions 120+ packets into sub-groups of 6; dropping 3 packets
+    //    in 3 distinct sub-groups must recover 100% without keyframe request.
+    host.set_fec_loss_rate(0.05);
+    let fec_dgs = next_frame_datagrams(&mut host);
+    let data_cnt = fec_dgs
+        .iter()
+        .filter(|d| !datagram_header(d).expect("hdr").flags.is_parity())
+        .count();
+    let parity_cnt = fec_dgs.len() - data_cnt;
+    assert!(data_cnt >= 120);
+    assert!(
+        parity_cnt >= 20,
+        "5% 丢包下 120+ 包帧必须拆分为多块子组并产生 >=20 个冗余包（实际 {parity_cnt}）"
+    );
+
+    let drop_data_indices = [1usize, 37, 99];
+    let mut seen_data_idx = 0usize;
+    for d in &fec_dgs {
+        let hdr = datagram_header(d).expect("hdr");
+        if !hdr.flags.is_parity() {
+            let skip = drop_data_indices.contains(&seen_data_idx);
+            seen_data_idx += 1;
+            if skip {
+                continue;
+            }
+        }
+        let _ = ctrl.push_datagram(d, 35_000).expect("push with 3 losses");
+    }
+    assert_eq!(
+        ctrl.displayed(),
+        2,
+        "120 包帧在不同子组丢失 3 包后 ControllerPipeline 必须 100% 恢复并上屏"
+    );
+    assert!(!ctrl.take_keyframe_request());
+    assert_eq!(ctrl.trace().summary().lost_in_network, 0);
+
+    ctrl.shutdown();
+    host.shutdown();
+}

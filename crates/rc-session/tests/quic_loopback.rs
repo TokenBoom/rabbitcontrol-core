@@ -611,3 +611,236 @@ fn quic_multi_packet_large_frames_survive_n2_budget() {
         "连续完整帧数必须 ≥{want_frames}"
     );
 }
+
+struct UdpLossProxy {
+    addr: std::net::SocketAddr,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl UdpLossProxy {
+    fn spawn(target: std::net::SocketAddr, loss: f32, seed: u64) -> Self {
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("proxy bind");
+        sock.set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("proxy timeout");
+        let addr = sock.local_addr().expect("proxy addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = Arc::clone(&stop);
+        let handle = thread::Builder::new()
+            .name("rc-session-loss-proxy".into())
+            .spawn(move || {
+                // 确定性 LCG PRNG（避免额外引入测试依赖）。
+                let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut next_unit = || -> f32 {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    ((state >> 40) as f32) / ((1u32 << 24) as f32)
+                };
+                let mut buf = [0u8; 65_535];
+                let mut client_addr: Option<std::net::SocketAddr> = None;
+                while !stop2.load(Ordering::Relaxed) {
+                    match sock.recv_from(&mut buf) {
+                        Ok((n, from)) => {
+                            if from == target {
+                                if let Some(cl) = client_addr {
+                                    if next_unit() >= loss {
+                                        let _ = sock.send_to(&buf[..n], cl);
+                                    }
+                                }
+                            } else {
+                                client_addr = Some(from);
+                                if next_unit() >= loss {
+                                    let _ = sock.send_to(&buf[..n], target);
+                                }
+                            }
+                        }
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                || e.kind() == std::io::ErrorKind::TimedOut => {}
+                        Err(_) => return,
+                    }
+                }
+            })
+            .expect("spawn proxy");
+        Self {
+            addr,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for UdpLossProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn verify_host_tx_loss_activates_fec(loss: f32, seed: u64) {
+    let origin: OriginSlot = Arc::new(Mutex::new(None));
+    let clock = origin_clock(Arc::clone(&origin));
+    let big_params = SessionParams {
+        bitrate_bps: 20_000_000,
+        ..params()
+    };
+    let big_pcfg = PipelineConfig {
+        bitrate_bps: 20_000_000,
+        ..pcfg()
+    };
+
+    let mut host = HostSession::new(
+        HostSessionConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            mtu: DEFAULT_MTU,
+            caps: big_params,
+            pipeline: big_pcfg.clone(),
+            handshake_timeout: CONNECT_TIMEOUT,
+            injector: Box::new(RecordingInjector {
+                events: Arc::new(Mutex::new(Vec::new())),
+            }),
+            pace_capture: true,
+            auth: rc_session::HostAuthConfig::default(),
+            approver: Box::new(rc_session::AutoApprover),
+            tool_permissions: rc_session::ToolPermissions::all_allowed(),
+        },
+        SERVER_CERT_PEM,
+        SERVER_KEY_PEM,
+        Arc::clone(&clock),
+    )
+    .expect("host endpoint");
+    let received: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+    host.set_pipeline_factory_for(Box::new(|pcfg: &PipelineConfig| {
+        HostPipeline::with_backends_paced(
+            pcfg.clone(),
+            big_fake_capture(),
+            Box::new(BigPatternEncoder { encoded: 0 }),
+            true,
+        )
+    }));
+    let host_addr = host.local_addr().expect("host local_addr");
+    let _proxy = UdpLossProxy::spawn(host_addr, loss, seed);
+
+    let accepter = thread::spawn(move || {
+        host.accept_and_handshake(CONNECT_TIMEOUT)
+            .expect("host accept_and_handshake");
+        host
+    });
+    let mut client = ClientSession::new(
+        ClientSessionConfig {
+            peer_addr: _proxy.addr,
+            mtu: DEFAULT_MTU,
+            requested: big_params,
+            session_id: SESSION_ID,
+            pipeline: big_pcfg,
+            connect_timeout: CONNECT_TIMEOUT,
+            handshake_timeout: CONNECT_TIMEOUT,
+            capture: Box::new(IdleCapture),
+            input_window: rc_input::DEFAULT_WINDOW,
+            auth: rc_session::ClientAuthConfig::default(),
+        },
+        SERVER_CERT_PEM,
+        SERVER_KEY_PEM,
+        SERVER_CERT_PEM,
+        "rabbitcontrol",
+        Arc::clone(&clock),
+    )
+    .expect("client session");
+    let received_for_factory = Arc::clone(&received);
+    client.set_pipeline_factory_for(Box::new(
+        move |pcfg: &PipelineConfig| -> Result<ControllerPipeline> {
+            ControllerPipeline::with_backends(
+                pcfg.clone(),
+                Box::new(VerifyingDecoder {
+                    received: Arc::clone(&received_for_factory),
+                }),
+                Box::new(
+                    rc_render::FakeRenderer::new(rc_render::FakeRendererConfig {
+                        size: (64, 64),
+                        ..rc_render::FakeRendererConfig::default()
+                    })
+                    .expect("fake renderer"),
+                ),
+            )
+        },
+    ));
+    client
+        .connect_and_handshake()
+        .expect("client connect_and_handshake");
+    let mut host = accepter.join().expect("accepter thread");
+    {
+        let mut slot = origin.lock().expect("origin lock");
+        if slot.is_none() {
+            *slot = host.pipeline().first_capture();
+        }
+        if slot.is_none() {
+            *slot = Some(Instant::now());
+        }
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_for_host = Arc::clone(&stop);
+    let fec_observed = Arc::new(AtomicBool::new(false));
+    let fec_observed_for_host = Arc::clone(&fec_observed);
+    let host_thread = thread::spawn(move || {
+        while !stop_for_host.load(Ordering::Relaxed) && host.state() == SessionState::Streaming {
+            let report = host.tick(Duration::from_millis(5)).expect("host tick");
+            if host.fec_active() {
+                fec_observed_for_host.store(true, Ordering::Relaxed);
+            }
+            if !report.busy {
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        host
+    });
+
+    // 至少流满 2.5s，且等到 client 稳定上屏 >=15 帧并观测到 FEC 激活（安全上限 12s，防高负载 CI 调度抖动）。
+    let stream_start = Instant::now();
+    let min_stream = Duration::from_millis(2500);
+    let safety_deadline = stream_start + Duration::from_secs(12);
+    loop {
+        client
+            .tick(Duration::from_millis(5), Instant::now())
+            .expect("client tick");
+        let min_elapsed = stream_start.elapsed() >= min_stream;
+        let ready = client.pipeline().displayed() >= 15 && fec_observed.load(Ordering::Relaxed);
+        if (min_elapsed && ready) || Instant::now() >= safety_deadline {
+            break;
+        }
+    }
+    let displayed = client.pipeline().displayed();
+    let _ = client.close(ByeReason::Normal).expect("client close");
+    thread::sleep(Duration::from_millis(150));
+    stop.store(true, Ordering::Relaxed);
+    let mut host_after = host_thread.join().expect("host thread");
+    if host_after.state() == SessionState::Streaming {
+        let _ = host_after.close(ByeReason::Normal);
+    }
+
+    eprintln!(
+        "HostSession real UDP loss={:.1}%: fec_active={}, smoothed_loss={:.4}, client_displayed={displayed}",
+        loss * 100.0,
+        host_after.fec_active(),
+        host_after.fec_smoothed_loss(),
+    );
+    assert!(
+        host_after.fec_active(),
+        "loss={:.1}% 时 HostSession 必须通过 tx_loss_rate 激活 FEC（smoothed={:.4}）",
+        loss * 100.0,
+        host_after.fec_smoothed_loss()
+    );
+    assert!(host_after.fec_smoothed_loss() >= 0.01);
+    assert!(
+        displayed >= 15,
+        "loss={:.1}% 下启 FEC 后应稳定上屏 >=15 帧（实际 {displayed}）",
+        loss * 100.0
+    );
+}
+
+#[test]
+fn host_session_real_quic_loss_activates_multiblock_fec_at_3pct_and_5pct() {
+    verify_host_tx_loss_activates_fec(0.03, 101);
+    verify_host_tx_loss_activates_fec(0.05, 202);
+}

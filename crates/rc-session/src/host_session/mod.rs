@@ -867,7 +867,7 @@ impl HostSession {
         const FEC_ENABLE_THRESHOLD: f32 = 0.01;
         const LOSS_EMA_ALPHA: f32 = 0.25;
 
-        let raw = self.transport.as_ref().map_or(0.0, |t| t.stats().loss_rate);
+        let raw = self.transport.as_ref().map_or(0.0, |t| t.tx_loss_rate());
         let sample = if raw.is_finite() {
             raw.clamp(0.0, 1.0)
         } else {

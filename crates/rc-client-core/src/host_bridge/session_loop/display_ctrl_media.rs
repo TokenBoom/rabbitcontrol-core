@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rc_types::Resolution;
 
@@ -586,6 +586,20 @@ impl SessionLoopCtx<'_> {
                     self.last_reported_screen_state = Some(screen_state);
                     self.last_screen_state_check = Instant::now();
                     self.audio_mgr.resume(&mut self.audio_silence_gate);
+                    if was_paused {
+                        self.last_cursor_visible = None;
+                        self.last_cursor_shape_id = None;
+                        self.sent_cursor_shape_ids.clear();
+                        self.sent_cursor_shape_order.clear();
+                        self.last_cursor_poll_at = Instant::now() - Duration::from_millis(50);
+                        if let Some(mmp) =
+                            display_ctrl::encode_display_ctrl(&DisplayControlMsg::MouseModeState {
+                                mode: self.mouse_mode.as_str().to_string(),
+                            })
+                        {
+                            self.pending_display_tx.push_transient(mmp);
+                        }
+                    }
                     if let Some(mp) =
                         display_ctrl::encode_display_ctrl(&DisplayControlMsg::MediaState {
                             paused: false,

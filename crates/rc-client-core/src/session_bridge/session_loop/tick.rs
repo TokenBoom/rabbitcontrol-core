@@ -483,7 +483,7 @@ impl SessionLoopState<'_> {
                 let cached = self.cursor_shape_cache.get(shape_id).cloned();
                 if cached.is_some() {
                     self.last_cursor_shape_id = Some(*shape_id);
-                } else if *shape_id == 0 {
+                } else {
                     self.last_cursor_shape_id = None;
                 }
                 self.apply_renderer_cursor(None, false, false);

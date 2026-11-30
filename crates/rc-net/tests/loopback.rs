@@ -790,3 +790,83 @@ fn frame_assembler_with_fec_disabled_completes_single_packet_frame() {
     assert_eq!(frame.seq, FrameSeq(7));
     assert_eq!(frame.data, vec![0x5Au8; 64]);
 }
+
+#[test]
+fn quic_tx_loss_rate_activates_multiblock_fec_and_cuts_frame_loss_at_5pct() {
+    fn run_5pct(use_tx_loss_fec: bool) -> (usize, usize, f32, f32) {
+        let (mut client, mut host, _proxy) = common::pair_with_proxy(0.05, 77);
+        let mut fec = FecSender::new(FecConfig::default());
+
+        // 48 帧 × 24 片（26_112 B，超过 6 包子组阈值，必然走多块 XOR FEC）。
+        // 无 FEC 时 5% 单包丢率下 24 包帧理论存活率仅 (0.95)^24 ≈ 29%；
+        // 开启 tx_loss_rate 驱动的多块 FEC 后应显著抬升完整帧率。
+        const FRAMES: u64 = 48;
+        const FRAME_BYTES: usize = 24 * 1088;
+        let payload: Vec<u8> = (0..FRAME_BYTES).map(|i| (i % 251) as u8).collect();
+
+        let mut rx = Receiver::new(&mut host);
+        let mut assembled = 0usize;
+        let mut lost = 0usize;
+        let mut next_seq = 1u64;
+        let mut in_flight: HashSet<u64> = HashSet::new();
+        let mut max_tx_loss = 0.0f32;
+        let deadline = Instant::now() + Duration::from_secs(30);
+
+        while assembled + lost < FRAMES as usize {
+            assert!(
+                Instant::now() < deadline,
+                "5% 丢包 30s 内未收齐（assembled={assembled}, lost={lost}）"
+            );
+            let tx_loss = client.tx_loss_rate();
+            max_tx_loss = max_tx_loss.max(tx_loss);
+            while in_flight.len() < 2 && next_seq <= FRAMES {
+                let effective_loss = if use_tx_loss_fec {
+                    // 首 16 帧之后 tx_loss 已采样；若已观测到丢包则按真实 tx_loss 驱动 FEC。
+                    tx_loss
+                } else {
+                    0.0
+                };
+                send_frame(
+                    &mut client,
+                    &mut fec,
+                    next_seq,
+                    FrameKind::P,
+                    &payload,
+                    effective_loss,
+                );
+                in_flight.insert(next_seq);
+                next_seq += 1;
+            }
+            let (frames, dropped) = rx.step(Duration::from_millis(40));
+            for f in frames {
+                assert_eq!(f.data, payload);
+                assembled += 1;
+                in_flight.remove(&f.seq.0);
+            }
+            for seq in dropped {
+                lost += 1;
+                in_flight.remove(&seq.0);
+            }
+        }
+        // 给 QUIC path 再留一小窗采样最后几帧的 ACK/丢包。
+        let _ = client.poll(Duration::from_millis(250));
+        max_tx_loss = max_tx_loss.max(client.tx_loss_rate());
+        let rx_loss = client.stats().loss_rate;
+        (assembled, lost, max_tx_loss, rx_loss)
+    }
+
+    let (clean_ok, clean_lost, _, _) = run_5pct(false);
+    let (fec_ok, fec_lost, max_tx_loss, rx_loss) = run_5pct(true);
+    eprintln!(
+        "5% UDP 丢包 24-pkt 帧对比: 无FEC={clean_ok}/48 (lost={clean_lost}), tx_loss_rate+多块FEC={fec_ok}/48 (lost={fec_lost}), max_tx_loss={max_tx_loss:.4}, sender_rx_loss={rx_loss:.4}"
+    );
+    assert_eq!(rx_loss, 0.0, "纯发送端不收视频帧，stats().loss_rate 仍为 0");
+    assert!(
+        max_tx_loss >= 0.015,
+        "5% UDP 丢包下 tx_loss_rate 必须真实测得 >=1.5%（实际 {max_tx_loss:.4}）"
+    );
+    assert!(
+        fec_ok > clean_ok + 8 && fec_lost < clean_lost,
+        "真实 tx_loss_rate 驱动多块 FEC 必须显著降低丢帧数（clean={clean_ok}/48, fec={fec_ok}/48）"
+    );
+}

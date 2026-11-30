@@ -239,6 +239,10 @@ impl Transport for P2pHeldTransport {
         self.conn.rx_loss_counters()
     }
 
+    fn tx_loss_rate(&self) -> f32 {
+        self.conn.tx_loss_rate()
+    }
+
     fn reliable_tx_queued_len(&self) -> usize {
         self.conn.reliable_tx_queued_len()
     }

@@ -149,6 +149,14 @@ pub trait Transport: Send {
         None
     }
 
+    /// 发送端滑动窗口实测丢包率（`0.0..=1.0`，默认回退 [`NetStats::loss_rate`]）。
+    ///
+    /// [`quic::QuicTransport`] 在被控端仅单向发送视频时，基于 QUIC TX 路径
+    /// `lost_packets / sent_packets` 增量计算真实链路丢包率，供自适应 FEC 使用。
+    fn tx_loss_rate(&self) -> f32 {
+        self.stats().loss_rate
+    }
+
     /// 批量发送媒体数据报（默认逐条委托 [`Transport::send_datagram`]；`QuicTransport` 等可合并加锁与唤醒）。
     fn send_datagrams_batch(&mut self, datagrams: &[Vec<u8>]) -> Result<usize> {
         let mut sent = 0usize;

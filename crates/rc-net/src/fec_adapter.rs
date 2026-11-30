@@ -55,72 +55,136 @@ impl FecSender {
         packets: Vec<Vec<u8>>,
         loss_rate: f32,
     ) -> Vec<Vec<u8>> {
-        let group = self.next_group;
-        self.next_group = self.next_group.wrapping_add(1);
+        let n = packets.len();
+        let min_g = usize::from(self.cfg.min_group_size).max(1);
+        let max_g = usize::from(self.cfg.max_group_size).max(min_g);
+        let ratio = self.cfg.ratio_for_loss(loss_rate);
 
         let mut out = packets;
-        // 把组号写进每个数据包头部（偏移 24..26，小端）。
-        // 先验魔数：非媒体包（误用）不修改、不参与，宁可不保护也不写坏。
-        for p in &mut out {
-            if p.len() >= HEADER_LEN && p[0..4] == MAGIC.to_le_bytes() {
-                p[24..26].copy_from_slice(&group.to_le_bytes());
-            }
-        }
-
-        let ratio = self.cfg.ratio_for_loss(loss_rate);
-        if self.cfg.parity_count(out.len(), ratio) == 0 {
+        if n < min_g || ratio <= 0.0 {
+            let group = self.next_group;
+            self.next_group = self.next_group.wrapping_add(1);
+            stamp_fec_group(&mut out, group);
             return out;
         }
 
-        let mut grp = FecGroup::new(group);
-        for p in &out {
-            if p.len() >= HEADER_LEN && p[0..4] == MAGIC.to_le_bytes() {
-                grp.push(p);
-            }
-        }
-        let Some(parity) = grp.build_parity() else {
-            return out;
+        let dynamic_block = if loss_rate < 0.02 {
+            16usize
+        } else if loss_rate < 0.04 {
+            10usize
+        } else {
+            6usize
         };
-        if parity.len() > MAX_PAYLOAD {
-            // 组内最长数据报已经装不进一个合法数据报 → 这组分片本身
-            // 违反 N2，放弃冗余（数据包照发，交给上层诊断）。
-            return out;
-        }
+        let block_size = dynamic_block.min(max_g).max(min_g);
+        let ranges = partition_fec_chunks(n, block_size, min_g);
 
-        let hdr = MediaHeader {
-            frame_seq: seq,
-            capture_ts: Timestamp(0),
-            encode_done_ts: Timestamp(0),
-            packet_idx: 0,
-            // 冗余包不参与帧槽位计数；cnt 取数据包数只为通过
-            // idx < cnt 的协议校验（接收端按 PARITY 标志分流）。
-            packet_cnt: out.len() as u16,
-            fec_group: group,
-            flags: {
-                let mut f = HeaderFlags::empty();
-                f.set(HF::PARITY);
-                f
-            },
-            layer_id: 0,
-            payload_len: parity.len() as u16,
-        };
-        let mut pkt = vec![0u8; HEADER_LEN + parity.len()];
-        {
-            let (head, body) = pkt.split_at_mut(HEADER_LEN);
-            let head_arr: &mut [u8; HEADER_LEN] = head.try_into().expect("exact split");
-            hdr.write(head_arr);
-            body.copy_from_slice(&parity);
+        let mut parities = Vec::with_capacity(ranges.len());
+        for (start, end) in ranges {
+            let group = self.next_group;
+            self.next_group = self.next_group.wrapping_add(1);
+            stamp_fec_group(&mut out[start..end], group);
+
+            let chunk_len = end - start;
+            if self.cfg.parity_count(chunk_len, ratio) == 0 {
+                continue;
+            }
+            let mut grp = FecGroup::new(group);
+            for p in &out[start..end] {
+                if p.len() >= HEADER_LEN && p[0..4] == MAGIC.to_le_bytes() {
+                    grp.push(p);
+                }
+            }
+            let Some(parity) = grp.build_parity() else {
+                continue;
+            };
+            if parity.len() > MAX_PAYLOAD {
+                // 组内最长数据报已经装不进一个合法数据报 → 这组分片本身
+                // 违反 N2，放弃冗余（数据包照发，交给上层诊断）。
+                continue;
+            }
+
+            let hdr = MediaHeader {
+                frame_seq: seq,
+                // 兼容单组语义（start=0），并让接收端据此定位子组全局分片起点。
+                capture_ts: Timestamp(start as u32),
+                encode_done_ts: Timestamp(0),
+                packet_idx: 0,
+                // 保持与 `stamp_and_track_datagrams` 的 `packet_cnt % 2 == 1` 奇偶异或校验一致。
+                packet_cnt: chunk_len as u16,
+                fec_group: group,
+                flags: {
+                    let mut f = HeaderFlags::empty();
+                    f.set(HF::PARITY);
+                    f
+                },
+                layer_id: 0,
+                payload_len: parity.len() as u16,
+            };
+            let mut pkt = vec![0u8; HEADER_LEN + parity.len()];
+            {
+                let (head, body) = pkt.split_at_mut(HEADER_LEN);
+                let head_arr: &mut [u8; HEADER_LEN] = head.try_into().expect("exact split");
+                hdr.write(head_arr);
+                body.copy_from_slice(&parity);
+            }
+            parities.push(pkt);
         }
-        out.push(pkt);
+        out.extend(parities);
         out
     }
+}
+
+fn stamp_fec_group(packets: &mut [Vec<u8>], group: u16) {
+    let group_le = group.to_le_bytes();
+    for p in packets {
+        if p.len() >= HEADER_LEN && p[0..4] == MAGIC.to_le_bytes() {
+            p[24..26].copy_from_slice(&group_le);
+        }
+    }
+}
+
+fn partition_fec_chunks(n: usize, block_size: usize, min_g: usize) -> Vec<(usize, usize)> {
+    if n <= block_size {
+        return vec![(0, n)];
+    }
+    let mut ranges = Vec::with_capacity(n.div_ceil(block_size));
+    let mut pos = 0usize;
+    while pos < n {
+        let end = (pos + block_size).min(n);
+        ranges.push((pos, end));
+        pos = end;
+    }
+    if ranges.len() >= 2 {
+        let last_len = ranges[ranges.len() - 1].1 - ranges[ranges.len() - 1].0;
+        if last_len < min_g {
+            let last = ranges.pop().expect("len >= 2");
+            let prev = ranges.pop().expect("len >= 2");
+            let combined = last.1 - prev.0;
+            if combined >= min_g * 2 {
+                let first_len = combined / 2;
+                let mid = prev.0 + first_len;
+                ranges.push((prev.0, mid));
+                ranges.push((mid, last.1));
+            } else {
+                ranges.push((prev.0, last.1));
+            }
+        }
+    }
+    ranges
 }
 
 /// 一个 FEC 组的接收侧条目。
 struct GroupEntry {
     /// 属于哪一帧（组号回绕时用于消歧，坑 7）
     seq: u64,
-    recoverer: FecRecoverer,
+    /// 子组在整帧内的起始全局分片序号（由冗余包 `capture_ts.0` 携带）
+    start_idx: Option<usize>,
+    /// 子组包含的数据分片数（由冗余包 `packet_cnt` 携带）
+    chunk_len: Option<usize>,
+    /// 已到达的数据报（按全局 `packet_idx` 去重）
+    data_packets: HashMap<usize, Vec<u8>>,
+    /// 冗余负载（`PARITY` 包体）
+    parity: Option<Vec<u8>>,
     /// 最近一次观察时的采样时钟（由 gc 注入刷新）
     last_seen_us: u32,
 }
@@ -159,7 +223,10 @@ impl FecReceiver {
     pub fn observe(&mut self, header: &MediaHeader, payload: &[u8]) {
         let group = header.fec_group;
         let seq = header.frame_seq.0;
-        let expected = header.packet_cnt as usize;
+
+        if header.flags.is_parity() && header.packet_cnt == 0 {
+            return;
+        }
 
         let entries = self.groups.entry(group).or_default();
         let entry = match entries.iter_mut().find(|e| e.seq == seq) {
@@ -167,7 +234,10 @@ impl FecReceiver {
             None => {
                 entries.push(GroupEntry {
                     seq,
-                    recoverer: FecRecoverer::new(group, expected.max(1)),
+                    start_idx: None,
+                    chunk_len: None,
+                    data_packets: HashMap::new(),
+                    parity: None,
                     last_seen_us: self.last_now_us,
                 });
                 entries.last_mut().expect("just pushed")
@@ -176,16 +246,19 @@ impl FecReceiver {
         entry.last_seen_us = self.last_now_us;
 
         if header.flags.is_parity() {
-            entry.recoverer.push_parity(payload.to_vec());
+            entry.start_idx = Some(header.capture_ts.0 as usize);
+            entry.chunk_len = Some(header.packet_cnt as usize);
+            entry.parity = Some(payload.to_vec());
         } else {
-            let mut wire = vec![0u8; HEADER_LEN + payload.len()];
-            {
+            let global_idx = header.packet_idx as usize;
+            entry.data_packets.entry(global_idx).or_insert_with(|| {
+                let mut wire = vec![0u8; HEADER_LEN + payload.len()];
                 let (head, body) = wire.split_at_mut(HEADER_LEN);
                 let head_arr: &mut [u8; HEADER_LEN] = head.try_into().expect("exact split");
                 header.write(head_arr);
                 body.copy_from_slice(payload);
-            }
-            let _ = entry.recoverer.push_data(header.packet_idx as usize, wire);
+                wire
+            });
         }
     }
 
@@ -196,18 +269,47 @@ impl FecReceiver {
     /// 恢复成功后该条目即被消费（移除），不会重复恢复。
     pub fn try_recover(&mut self, group: u16) -> Option<(u16, Vec<u8>)> {
         let entries = self.groups.get_mut(&group)?;
+        let mut recovered_out = None;
         for i in (0..entries.len()).rev() {
-            if let RecoverResult::Recovered(padded, idx) = entries[i].recoverer.try_recover() {
-                // 截掉 XOR 补零：包头里的 payload_len 是权威长度。
-                let wire = truncate_to_header(&padded)?;
+            let (Some(start), Some(chunk_len), Some(parity)) = (
+                entries[i].start_idx,
+                entries[i].chunk_len,
+                entries[i].parity.as_ref(),
+            ) else {
+                continue;
+            };
+            if chunk_len == 0 {
+                continue;
+            }
+            let present = (start..start + chunk_len)
+                .filter(|g_idx| entries[i].data_packets.contains_key(g_idx))
+                .count();
+            if present == chunk_len {
                 entries.remove(i);
-                if entries.is_empty() {
-                    self.groups.remove(&group);
+                continue;
+            }
+            if present + 1 != chunk_len {
+                continue;
+            }
+            let mut recoverer = FecRecoverer::new(group, chunk_len);
+            for local_idx in 0..chunk_len {
+                if let Some(wire) = entries[i].data_packets.get(&(start + local_idx)) {
+                    let _ = recoverer.push_data(local_idx, wire.clone());
                 }
-                return Some((idx as u16, wire));
+            }
+            recoverer.push_parity(parity.clone());
+            if let RecoverResult::Recovered(padded, local_missing) = recoverer.try_recover() {
+                if let Some(wire) = truncate_to_header(&padded) {
+                    entries.remove(i);
+                    recovered_out = Some(((start + local_missing) as u16, wire));
+                    break;
+                }
             }
         }
-        None
+        if entries.is_empty() {
+            self.groups.remove(&group);
+        }
+        recovered_out
     }
 
     /// 清理超时的组。

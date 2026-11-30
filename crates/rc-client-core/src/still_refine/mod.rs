@@ -34,6 +34,7 @@ pub use detector::{ReadyStillTile, StillRefineConfig, StillTileGrid, StillTileSt
 pub use pacer::{StillRefinePacer, StillRefinePauseReason};
 pub use receiver::{
     HostStillRefineController, StillPatchRejectReason, StillRefineMetrics, StillRefineReceiver,
+    MAX_STILL_ENCODE_BUDGET, MAX_STILL_TILES_PER_ROUND,
 };
 
 /// 默认 Tile 网格边长（像素：`128×128`）。

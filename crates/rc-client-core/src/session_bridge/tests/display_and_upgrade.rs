@@ -1370,6 +1370,40 @@ fn session_loop_cursor_shape_update_caches_and_respects_mouse_modes() {
             },
         ]
     );
+
+    // Uncached shape_id without bitmap must clear last_cursor_shape_id so a subsequent
+    // MouseModeState("smart") does not resurrect stale custom shape 101.
+    let uncached = DisplayControlMsg::CursorShapeUpdate {
+        visible: true,
+        shape_id: 999,
+        width: 2,
+        height: 2,
+        hotspot_x: 0,
+        hotspot_y: 0,
+        bgra_b64: None,
+    };
+    state.handle_incoming_display_ctrl(&serde_json::to_vec(&uncached).unwrap(), &mut tools_busy);
+    while update_tx.try_pop().is_some() {}
+    state.handle_incoming_display_ctrl(&serde_json::to_vec(&mode_smart).unwrap(), &mut tools_busy);
+    let after_uncached: Vec<SessionUpdate> = std::iter::from_fn(|| update_tx.try_pop()).collect();
+    assert_eq!(
+        after_uncached,
+        vec![
+            SessionUpdate::CursorShapeState {
+                visible: true,
+                has_custom_shape: false,
+                shape_id: 0,
+                width: 0,
+                height: 0,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                rgba_b64: None,
+            },
+            SessionUpdate::MouseModeState {
+                mode: "smart".to_string(),
+            },
+        ]
+    );
 }
 
 #[test]

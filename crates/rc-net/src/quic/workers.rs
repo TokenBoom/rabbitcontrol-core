@@ -309,9 +309,25 @@ pub(super) fn pacer_worker(shared: Arc<Shared>) {
         }
         let now = Instant::now();
         due.clear();
+        let path = shared.conn.stats().path;
+        let cwnd_cap = if path.rtt >= Duration::from_millis(2) {
+            let rtt_us = u64::try_from(path.rtt.as_micros())
+                .unwrap_or(u64::MAX)
+                .max(1);
+            let bdp_bps = path
+                .cwnd
+                .saturating_mul(8_000_000)
+                .saturating_div(rtt_us)
+                .saturating_mul(5)
+                / 4;
+            Some(bdp_bps.max(4_000_000))
+        } else {
+            None
+        };
         let observed_seq = {
             let mut p = shared.pacer.lock().expect("pacer");
-            let horizon = effective_coalesce_horizon(p.rate_bps());
+            p.set_cwnd_rate_cap(cwnd_cap);
+            let horizon = effective_coalesce_horizon(p.effective_rate_bps());
             p.poll_coalesced_into(now, horizon, &mut due);
             p.enqueue_seq()
         };

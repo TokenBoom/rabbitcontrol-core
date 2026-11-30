@@ -19,8 +19,8 @@ use quinn_proto::RttEstimator;
 const DEFAULT_INITIAL_WINDOW_BYTES: u64 = 128 * 1024;
 /// 拥塞窗口上限（4 MiB）。
 const DEFAULT_MAX_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
-/// 最小拥塞窗口倍数（16 × current_mtu，防止偶发丢包把视频通道锁死）。
-const MIN_WINDOW_MTU_FACTOR: u64 = 16;
+/// 最小拥塞窗口倍数（40 × current_mtu ≈ 48 KiB，防止偶发丢包把视频通道锁死）。
+const MIN_WINDOW_MTU_FACTOR: u64 = 40;
 /// 触发排队抑胀的最小额外排队延迟阈值（35 ms）。
 const QUEUE_DELAY_GUARD: Duration = Duration::from_millis(35);
 
@@ -189,7 +189,7 @@ impl Controller for RealtimeCc {
         }
         self.recovery_start_time = Some(now);
         let min_win = self.min_window();
-        let factor_pct = if is_persistent_congestion { 70 } else { 85 };
+        let factor_pct = if is_persistent_congestion { 75 } else { 90 };
         self.window = (self.window.saturating_mul(factor_pct) / 100).max(min_win);
         self.ssthresh = self.window;
         self.cwnd_inc = 0;

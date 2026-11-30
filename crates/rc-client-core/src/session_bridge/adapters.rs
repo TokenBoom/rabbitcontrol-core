@@ -422,6 +422,14 @@ impl Transport for BridgeTransport {
         self.inner.send_datagram(data)
     }
 
+    fn send_datagrams_batch(&mut self, datagrams: &[Vec<u8>]) -> rc_types::Result<usize> {
+        self.inner.send_datagrams_batch(datagrams)
+    }
+
+    fn send_datagrams_owned(&mut self, datagrams: Vec<Vec<u8>>) -> rc_types::Result<usize> {
+        self.inner.send_datagrams_owned(datagrams)
+    }
+
     fn send_reliable(&mut self, data: &[u8]) -> rc_types::Result<()> {
         self.inner.send_reliable(data)
     }
@@ -465,6 +473,10 @@ impl Transport for BridgeTransport {
         self.inner.rx_loss_counters()
     }
 
+    fn tx_loss_rate(&self) -> f32 {
+        self.inner.tx_loss_rate()
+    }
+
     fn reliable_tx_queued_len(&self) -> usize {
         self.inner.reliable_tx_queued_len()
     }
@@ -490,6 +502,14 @@ pub(in crate::session_bridge) struct LanQuicTransport {
 impl Transport for LanQuicTransport {
     fn send_datagram(&mut self, data: &[u8]) -> rc_types::Result<()> {
         self.transport.send_datagram(data)
+    }
+
+    fn send_datagrams_batch(&mut self, datagrams: &[Vec<u8>]) -> rc_types::Result<usize> {
+        self.transport.send_datagrams_batch(datagrams)
+    }
+
+    fn send_datagrams_owned(&mut self, datagrams: Vec<Vec<u8>>) -> rc_types::Result<usize> {
+        self.transport.send_datagrams_owned(datagrams)
     }
 
     fn send_reliable(&mut self, data: &[u8]) -> rc_types::Result<()> {
@@ -522,6 +542,10 @@ impl Transport for LanQuicTransport {
 
     fn rx_loss_counters(&self) -> Option<(u64, u64)> {
         self.transport.rx_loss_counters()
+    }
+
+    fn tx_loss_rate(&self) -> f32 {
+        self.transport.tx_loss_rate()
     }
 
     fn reliable_tx_queued_len(&self) -> usize {
