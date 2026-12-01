@@ -1,4 +1,69 @@
+use std::collections::HashSet;
+
 use super::*;
+
+thread_local! {
+    static TEST_ENABLED_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    static TEST_LOG_DIR_OVERRIDE: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn test_enabled_override() -> Option<bool> {
+    TEST_ENABLED_OVERRIDE.with(std::cell::Cell::get)
+}
+
+pub(super) fn test_log_dir_override() -> Option<PathBuf> {
+    TEST_LOG_DIR_OVERRIDE.with(|slot| slot.borrow().clone())
+}
+
+struct ScopedTestLogEnv {
+    dir: PathBuf,
+    prev_enabled_override: Option<bool>,
+    prev_dir_override: Option<PathBuf>,
+}
+
+impl ScopedTestLogEnv {
+    fn new(tag: &str, enabled: bool) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "rc-debug-log-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let prev_dir_override =
+            TEST_LOG_DIR_OVERRIDE.with(|slot| slot.borrow_mut().replace(dir.clone()));
+        let prev_enabled_override = TEST_ENABLED_OVERRIDE.with(|slot| slot.replace(Some(enabled)));
+        Self {
+            dir,
+            prev_enabled_override,
+            prev_dir_override,
+        }
+    }
+}
+
+impl Drop for ScopedTestLogEnv {
+    fn drop(&mut self) {
+        TEST_ENABLED_OVERRIDE.with(|slot| slot.set(self.prev_enabled_override));
+        TEST_LOG_DIR_OVERRIDE.with(|slot| *slot.borrow_mut() = self.prev_dir_override.take());
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn wait_for_file_contains(path: &Path, needle: &str, timeout: Duration) -> String {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(content) = fs::read_to_string(path) {
+            if content.contains(needle) {
+                return content;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    fs::read_to_string(path).unwrap_or_default()
+}
 
 #[test]
 fn format_unix_duration_matches_iso_utc() {
@@ -32,6 +97,7 @@ fn write_line_rotates_at_max_bytes() {
 
 #[test]
 fn host_tracker_computes_exact_deltas_and_handles_reset() {
+    let env = ScopedTestLogEnv::new("host-tracker", false);
     let mut tracker = HostDebugTracker::new();
     let t0 = Instant::now();
     let mut s0 = HostDebugSample {
@@ -74,10 +140,17 @@ fn host_tracker_computes_exact_deltas_and_handles_reset() {
     assert!(line.contains("pacer_df=1 pacer_dp=28"), "{line}");
     assert!(line.contains("pq_max_kb=96.0"), "{line}");
     assert!(line.contains("q_bp=7"), "{line}");
+    // Drain async writer so the enqueued line never leaks into subsequent tests' temp dirs.
+    let _ = wait_for_file_contains(
+        &env.dir.join(HOST_DEBUG_LOG_FILE),
+        "[1S HOST]",
+        Duration::from_secs(2),
+    );
 }
 
 #[test]
 fn client_tracker_separates_partial_nacks_from_wire_holes() {
+    let env = ScopedTestLogEnv::new("client-tracker", false);
     let mut tracker = ClientDebugTracker::new();
     let t0 = Instant::now();
     let mut s = ClientDebugSample {
@@ -113,4 +186,152 @@ fn client_tracker_separates_partial_nacks_from_wire_holes() {
     assert!(line.contains("nk_part=3 nk_hole=40(2f)"), "{line}");
     assert!(line.contains("broken_ms=185 broken_p=18"), "{line}");
     assert!(line.contains("disp=84 m_pres=80 m_sup=4"), "{line}");
+    // Drain async writer so the enqueued line never leaks into subsequent tests' temp dirs.
+    let _ = wait_for_file_contains(
+        &env.dir.join(CLIENT_DEBUG_LOG_FILE),
+        "[1S CLIENT]",
+        Duration::from_secs(2),
+    );
+}
+
+#[test]
+fn log_p2p_event_creates_no_files_when_disabled() {
+    let env = ScopedTestLogEnv::new("p2p-disabled", false);
+    assert!(!is_debug_log_enabled());
+
+    log_p2p_event(
+        DebugLogRole::Client,
+        "sid-disabled-1",
+        "punch_start",
+        "cause=ok",
+    );
+    log_p2p_event(
+        DebugLogRole::Host,
+        "sid-disabled-2",
+        "punch_done",
+        "cause=no_rx_blackhole",
+    );
+    std::thread::sleep(Duration::from_millis(40));
+
+    assert!(
+        !env.dir.exists(),
+        "disabled log_p2p_event must not create log directory or files"
+    );
+}
+
+#[test]
+fn log_p2p_event_sanitizes_newlines_and_formats_client_and_host_lines() {
+    let env = ScopedTestLogEnv::new("p2p-enabled", true);
+    assert!(is_debug_log_enabled());
+
+    log_p2p_event(
+        DebugLogRole::Client,
+        "sid\r\n123",
+        "tcp\npunch",
+        "cause=tcp_punch_timeout\rnote=line1\nline2",
+    );
+    log_p2p_event(
+        DebugLogRole::Host,
+        "sid-host\r456",
+        "udp_rx\r\ncheck",
+        "cause=one_way_rx_only\nextra=ok",
+    );
+
+    let client_path = env.dir.join(CLIENT_DEBUG_LOG_FILE);
+    let host_path = env.dir.join(HOST_DEBUG_LOG_FILE);
+
+    let client_content =
+        wait_for_file_contains(&client_path, "[P2P CLIENT]", Duration::from_secs(2));
+    let host_content = wait_for_file_contains(&host_path, "[P2P HOST]", Duration::from_secs(2));
+
+    let client_lines: Vec<&str> = client_content.lines().collect();
+    assert_eq!(
+        client_lines.len(),
+        1,
+        "multiline input must be collapsed into a single client log line: {client_content:?}"
+    );
+    assert!(
+        client_lines[0].contains(
+            "[P2P CLIENT] sid=sid 123 stage=tcp punch cause=tcp_punch_timeout note=line1 line2"
+        ),
+        "unexpected client P2P line: {}",
+        client_lines[0]
+    );
+
+    let host_p2p_lines: Vec<&str> = host_content
+        .lines()
+        .filter(|l| l.contains("[P2P HOST]"))
+        .collect();
+    assert_eq!(
+        host_p2p_lines.len(),
+        1,
+        "multiline input must be collapsed into a single host log line: {host_content:?}"
+    );
+    assert!(
+        host_p2p_lines[0].contains(
+            "[P2P HOST] sid=sid-host 456 stage=udp_rx check cause=one_way_rx_only extra=ok"
+        ),
+        "unexpected host P2P line: {}",
+        host_p2p_lines[0]
+    );
+}
+
+#[test]
+fn secret_fingerprint_hex4_is_deterministic_and_redacts_secret() {
+    assert_eq!(secret_fingerprint_hex4(""), "-");
+    assert_eq!(secret_fingerprint_hex4("   \t\n  "), "-");
+
+    let secret = "SECRET-TOKEN-XYZ-!@#";
+    let fp1 = secret_fingerprint_hex4(secret);
+    let fp2 = secret_fingerprint_hex4(secret);
+    assert_eq!(fp1, fp2);
+    assert_eq!(fp1.len(), 4);
+    assert!(
+        fp1.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')),
+        "fingerprint must be 4 lowercase hex chars, got {fp1:?}"
+    );
+    assert!(!secret.contains(&fp1));
+    assert!(!fp1.contains("SECRET"));
+    assert_ne!(fp1, secret_fingerprint_hex4("DIFFERENT-SECRET-TOKEN-UVW"));
+}
+
+#[test]
+fn p2p_fail_cause_as_str_values_are_unique_and_non_empty() {
+    let all = [
+        P2pFailCause::Ok,
+        P2pFailCause::ProxyBypass,
+        P2pFailCause::NoCandidates,
+        P2pFailCause::PortLeaseMismatch,
+        P2pFailCause::UdpBlockedSelf,
+        P2pFailCause::UdpBlockedPeer,
+        P2pFailCause::TunHijackSuspected,
+        P2pFailCause::NoRxBlackhole,
+        P2pFailCause::OneWayRxOnly,
+        P2pFailCause::AuthOrSessionMismatch,
+        P2pFailCause::PeerStaleOrOffline,
+        P2pFailCause::QuicHandshakeTimeout,
+        P2pFailCause::MtlsVerifyFailed,
+        P2pFailCause::TcpProbeFailed,
+        P2pFailCause::TcpPeerUnsupported,
+        P2pFailCause::TcpPunchTimeout,
+        P2pFailCause::TcpRcptFailed,
+        P2pFailCause::CancelledByWinner,
+        P2pFailCause::CancelledByTakeover,
+        P2pFailCause::CancelledByUser,
+    ];
+    let mut seen = HashSet::new();
+    for cause in all {
+        let s = cause.as_str();
+        assert!(!s.is_empty());
+        assert!(
+            s.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
+            "cause label must be snake_case: {s:?}"
+        );
+        assert!(seen.insert(s), "duplicate P2pFailCause::as_str(): {s:?}");
+    }
+    assert_eq!(seen.len(), 20);
+    assert_eq!(P2pFailCause::Ok.as_str(), "ok");
+    assert_eq!(P2pFailCause::TcpRcptFailed.as_str(), "tcp_rcpt_failed");
+    assert_eq!(P2pFailCause::CancelledByUser.as_str(), "cancelled_by_user");
 }

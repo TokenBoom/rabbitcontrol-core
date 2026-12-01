@@ -1,5 +1,5 @@
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -157,6 +157,7 @@ pub struct SessionHandle {
     pub(in crate::session_bridge) base_config: UiSessionConfig,
     pub(in crate::session_bridge) layer_lease: Arc<Mutex<Option<LayerLease>>>,
     pub(in crate::session_bridge) upgrade_surface: Arc<Mutex<Option<PreallocatedRenderSurface>>>,
+    pub(in crate::session_bridge) external_network_gen: Arc<AtomicU64>,
     pub(in crate::session_bridge) thread: Option<JoinHandle<()>>,
 }
 
@@ -189,6 +190,7 @@ impl SessionHandle {
         let running = Arc::new(AtomicBool::new(true));
         let layer_lease = Arc::new(Mutex::new(None));
         let upgrade_surface = Arc::new(Mutex::new(preallocated_surface));
+        let external_network_gen = Arc::new(AtomicU64::new(0));
         let watch_only = Arc::new(AtomicBool::new(cfg.watch_only));
         let tool_permissions = Arc::new(Mutex::new(ToolPermissions::all_allowed()));
         let still_refine_metrics = Arc::new(Mutex::new(
@@ -215,6 +217,7 @@ impl SessionHandle {
         let t_scroll_state = Arc::clone(&scroll_state);
         let t_layer = Arc::clone(&layer_lease);
         let t_upgrade_surface = Arc::clone(&upgrade_surface);
+        let t_external_network_gen = Arc::clone(&external_network_gen);
 
         let handle = thread::Builder::new()
             .name("rc-ui-session".to_string())
@@ -242,6 +245,7 @@ impl SessionHandle {
                         tool_permissions: t_tool_permissions,
                         still_refine_metrics: t_still_refine_metrics,
                         scroll_state: t_scroll_state,
+                        external_network_gen: t_external_network_gen,
                     })
                 }));
                 let end = match res {
@@ -314,8 +318,15 @@ impl SessionHandle {
             base_config,
             layer_lease,
             upgrade_surface,
+            external_network_gen,
             thread: Some(handle),
         }
+    }
+
+    /// 通知会话运行期路径切换监控器底层网络接口或路由已发生变化（无锁原子递增，
+    /// 由会话主循环轮询并重置复探退避与预约切网快速直连复探）。
+    pub fn notify_network_changed(&self) {
+        self.external_network_gen.fetch_add(1, Ordering::AcqRel);
     }
 
     /// 标记本次会话在断开前向被控端发送锁屏指令（供「退出时锁定被控端」使用）。

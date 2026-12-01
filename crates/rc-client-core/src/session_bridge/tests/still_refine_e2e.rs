@@ -174,6 +174,7 @@ fn make_test_session_loop(
             crate::still_refine::StillRefineMetrics::default(),
         )),
         scroll_state: Arc::new(ScrollDispatchState::new()),
+        external_network_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
     };
 
     let est = EstablishedSession {

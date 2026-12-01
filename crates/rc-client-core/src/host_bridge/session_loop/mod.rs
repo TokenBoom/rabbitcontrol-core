@@ -478,9 +478,11 @@ impl<'a> SessionLoopCtx<'a> {
             .map(|n| n.bitrate_bps)
             .filter(|&b| b > 0)
             .unwrap_or_else(|| host.current_bitrate_bps().max(1));
-        let relay_bitrate_ctrl = (transport_kind == HostTransportKind::Relay).then(|| {
-            RelayBitrateController::new(host.current_bitrate_bps().max(1), Instant::now())
-        });
+        let relay_bitrate_ctrl = matches!(
+            transport_kind,
+            HostTransportKind::Relay | HostTransportKind::TcpP2p
+        )
+        .then(|| RelayBitrateController::new(host.current_bitrate_bps().max(1), Instant::now()));
         let still_last_idr_requests = host.idr_requests_forwarded();
 
         let mut ctx = Self {
@@ -762,6 +764,7 @@ impl<'a> SessionLoopCtx<'a> {
             HostTransportKind::Lan => "UDP_LAN",
             HostTransportKind::MtlsLan => "UDP_LAN_MTLS",
             HostTransportKind::P2p => "UDP_P2P",
+            HostTransportKind::TcpP2p => "TCP_P2P",
             HostTransportKind::Relay => "TCP_RELAY",
         };
         let sample = crate::debug_log::HostDebugSample {
@@ -781,6 +784,10 @@ impl<'a> SessionLoopCtx<'a> {
     }
 
     fn finish(mut self, busy_lan_worker: Option<BusyLanRejectWorker>) -> DriveSessionOutcome {
+        // 立刻中止任何在途后台路径升级/复探/TCP P2P 响应器（确保 takeover / ForceDisconnect / Detached <= 50ms 收敛）。
+        if let Some(ref sw_rt) = self.switch_rt {
+            sw_rt.bg_cancel.store(true, Ordering::Release);
+        }
         // 先停止后台系统探测线程，避免在收尾恢复显示或退出锁屏期间继续触发 OS 查询。
         self.sys_probe = None;
         // 停止并释放音频采集器与在途初始化接收端（H13）。

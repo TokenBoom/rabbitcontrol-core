@@ -112,28 +112,35 @@ pub fn encode_punch_packet_v2(
     out
 }
 
-/// 解码并常量时间验签 48 字节 `RCP2 v2` 认证打洞报文；任何字段或 MAC 失败均返回 `None`。
-pub fn decode_and_verify_punch_packet_v2(
+/// `RCP2 v2` 报文解码与验签的细粒度错误分类（用于遥测统计与自动根因归因）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DecodeV2Error {
+    Malformed,
+    BadRole,
+    BadHmac,
+}
+
+/// 解码并常量时间验签 48 字节 `RCP2 v2` 认证打洞报文，返回细粒度错误供遥测计数。
+pub(super) fn decode_and_verify_punch_packet_v2_detailed(
     buf: &[u8],
     punch_secret: &[u8; 16],
-) -> Option<PunchPacketV2> {
+) -> Result<PunchPacketV2, DecodeV2Error> {
     if buf.len() != PUNCH_V2_PACKET_LEN {
-        return None;
+        return Err(DecodeV2Error::Malformed);
     }
     if &buf[0..4] != PUNCH_MAGIC {
-        return None;
+        return Err(DecodeV2Error::Malformed);
     }
     if buf[4] != PUNCH_VERSION_V2 {
-        return None;
+        return Err(DecodeV2Error::Malformed);
     }
-    let role = P2pRole::from_u8(buf[5])?;
     let flags = buf[6];
     if (flags & !PUNCH_V2_FLAG_ACK) != 0 {
-        return None;
+        return Err(DecodeV2Error::Malformed);
     }
     let reserved = buf[7];
     if reserved != 0 {
-        return None;
+        return Err(DecodeV2Error::Malformed);
     }
 
     let key = hmac::Key::new(hmac::HMAC_SHA256, punch_secret);
@@ -145,8 +152,10 @@ pub fn decode_and_verify_punch_packet_v2(
         diff |= expected_tag[i] ^ recv_tag[i];
     }
     if diff != 0 {
-        return None;
+        return Err(DecodeV2Error::BadHmac);
     }
+
+    let role = P2pRole::from_u8(buf[5]).ok_or(DecodeV2Error::BadRole)?;
 
     let mut session_hash = [0u8; 8];
     session_hash.copy_from_slice(&buf[8..16]);
@@ -157,7 +166,7 @@ pub fn decode_and_verify_punch_packet_v2(
     let mut mac_tag = [0u8; 16];
     mac_tag.copy_from_slice(&buf[32..48]);
 
-    Some(PunchPacketV2 {
+    Ok(PunchPacketV2 {
         version: PUNCH_VERSION_V2,
         role,
         flags,
@@ -167,6 +176,14 @@ pub fn decode_and_verify_punch_packet_v2(
         echo_nonce,
         mac_tag,
     })
+}
+
+/// 解码并常量时间验签 48 字节 `RCP2 v2` 认证打洞报文；任何字段或 MAC 失败均返回 `None`。
+pub fn decode_and_verify_punch_packet_v2(
+    buf: &[u8],
+    punch_secret: &[u8; 16],
+) -> Option<PunchPacketV2> {
+    decode_and_verify_punch_packet_v2_detailed(buf, punch_secret).ok()
 }
 
 pub(super) fn parse_valid_candidate_addr(raw: &str) -> Option<SocketAddr> {
@@ -339,6 +356,7 @@ pub(super) enum PunchAuthMode {
         session_hash: [u8; 16],
         probe_pkt: [u8; PUNCH_PACKET_LEN],
         ack_pkt: [u8; PUNCH_PACKET_LEN],
+        rate_limiter: AckRateLimiter,
     },
     V2 {
         role: P2pRole,
@@ -394,6 +412,7 @@ impl PunchAuthMode {
                 session_hash,
                 probe_pkt,
                 ack_pkt,
+                rate_limiter: AckRateLimiter::default(),
             }
         }
     }

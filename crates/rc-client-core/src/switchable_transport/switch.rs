@@ -8,6 +8,7 @@ use rc_net::{NetEvent, Role, Transport};
 use rc_types::Result;
 
 use super::handle::{SwitchHandle, SwitchPathEvent, SwitchSharedState, TransportPathKind};
+use super::reaper::reap_transport_async;
 use super::wire::{
     encode_cap_frame, encode_commit_frame, encode_data_frame, encode_drain_ack_frame,
     encode_health_frame, encode_prepare_frame, encode_tunnel_control, encode_urgent_mark_frame,
@@ -79,11 +80,21 @@ impl SwitchableTransport {
     }
 
     pub(super) fn maybe_send_cap_probe(&mut self, now: Instant) {
-        if self.cap_state != CapState::Pending || self.role != Role::Controller {
+        if self.cap_state != CapState::Pending {
             return;
         }
-        if now.saturating_duration_since(self.cap_started_at) > CAP_PROBE_WINDOW {
+        // 被控端等待老控制端时也必须设置能力探测截止窗口（比控制端宽 1s RTT 裕量），
+        // 避免与不支持热切的老控制端对接时永久停在 Pending、锁死 pending_candidate 与 switch_inflight。
+        let probe_window = if self.role == Role::Controller {
+            CAP_PROBE_WINDOW
+        } else {
+            CAP_PROBE_WINDOW + Duration::from_secs(1)
+        };
+        if now.saturating_duration_since(self.cap_started_at) > probe_window {
             self.cap_state = CapState::Legacy;
+            return;
+        }
+        if self.role != Role::Controller {
             return;
         }
         let due = self.last_cap_probe_at.map_or(true, |last| {
@@ -165,7 +176,9 @@ impl SwitchableTransport {
         if !matches!(self.switch_state, SwitchState::Idle) {
             self.shared.switches_aborted.fetch_add(1, Ordering::AcqRel);
         }
-        self.candidate = None;
+        if let Some(cand) = self.candidate.take() {
+            reap_transport_async(cand);
+        }
         self.switch_state = SwitchState::Idle;
         self.shared.switch_inflight.store(false, Ordering::Release);
         let _ = self.flush_paused_onto_active();
@@ -188,7 +201,12 @@ impl SwitchableTransport {
         let next_wake = new_transport.wake_handle();
         let old_transport = std::mem::replace(&mut self.active, new_transport);
         *self.active_wake.lock().unwrap_or_else(|e| e.into_inner()) = next_wake;
-        self.draining_old = Some((old_transport, Instant::now() + DEFAULT_OLD_DRAIN_GRACE));
+        if let Some((prev_draining, _)) = self
+            .draining_old
+            .replace((old_transport, Instant::now() + DEFAULT_OLD_DRAIN_GRACE))
+        {
+            reap_transport_async(prev_draining);
+        }
         self.active_kind = candidate_kind;
         *self
             .shared
@@ -220,7 +238,10 @@ impl SwitchableTransport {
     }
 
     pub(super) fn accept_pending_candidate_if_idle(&mut self, now: Instant) {
-        if !matches!(self.switch_state, SwitchState::Idle) {
+        if !matches!(self.switch_state, SwitchState::Idle)
+            || self.cap_state == CapState::Pending
+            || !self.shared.switch_inflight.load(Ordering::Acquire)
+        {
             return;
         }
         let req = self
@@ -233,6 +254,7 @@ impl SwitchableTransport {
             return;
         };
         if self.cap_state != CapState::Capable {
+            reap_transport_async(req.candidate.transport);
             self.shared.switches_aborted.fetch_add(1, Ordering::AcqRel);
             self.shared.switch_inflight.store(false, Ordering::Release);
             return;
@@ -342,6 +364,7 @@ impl SwitchableTransport {
                                 last_rel_seq,
                                 last_urg_seq,
                                 now,
+                                false,
                             );
                         }
                         _ => {}
@@ -426,6 +449,7 @@ impl SwitchableTransport {
         peer_last_rel_seq: u64,
         peer_last_urg_seq: u64,
         now: Instant,
+        from_candidate: bool,
     ) {
         match &mut self.switch_state {
             SwitchState::HealthProbing {
@@ -442,6 +466,10 @@ impl SwitchableTransport {
                     (rtts_us.iter().map(|v| u64::from(*v)).sum::<u64>() / (rtts_us.len() as u64))
                         as u32
                 };
+                let is_degrade =
+                    self.active_kind.is_direct() && *candidate_kind == TransportPathKind::Relay;
+                let force_drain_at = (from_candidate || is_degrade)
+                    .then(|| now + (*stage_timeout / 4).min(Duration::from_millis(200)));
                 self.switch_state = SwitchState::ResponderDraining {
                     switch_id,
                     candidate_kind: *candidate_kind,
@@ -451,6 +479,7 @@ impl SwitchableTransport {
                     peer_last_rel_seq,
                     peer_last_urg_seq,
                     drain_ack_sent: false,
+                    force_drain_at,
                     deadline: now + *stage_timeout,
                 };
             }
@@ -460,9 +489,18 @@ impl SwitchableTransport {
                 candidate_mtls,
                 candidate_fp,
                 avg_rtt_us,
+                force_drain_at,
                 deadline,
                 ..
             } if self.role == Role::Host => {
+                let is_degrade =
+                    self.active_kind.is_direct() && *candidate_kind == TransportPathKind::Relay;
+                let next_force = force_drain_at.or_else(|| {
+                    (from_candidate || is_degrade).then(|| {
+                        now + (deadline.saturating_duration_since(now) / 4)
+                            .min(Duration::from_millis(200))
+                    })
+                });
                 self.switch_state = SwitchState::ResponderDraining {
                     switch_id,
                     candidate_kind: *candidate_kind,
@@ -472,6 +510,7 @@ impl SwitchableTransport {
                     peer_last_rel_seq,
                     peer_last_urg_seq,
                     drain_ack_sent: false,
+                    force_drain_at: next_force,
                     deadline: *deadline,
                 };
             }
@@ -512,6 +551,19 @@ impl SwitchableTransport {
                             nonce,
                         } => {
                             self.on_health_pong(switch_id, idx, nonce, now);
+                        }
+                        ParsedSwFrame::SwitchPrepare {
+                            switch_id,
+                            last_rel_seq,
+                            last_urg_seq,
+                        } => {
+                            self.on_switch_prepare_from_peer(
+                                switch_id,
+                                last_rel_seq,
+                                last_urg_seq,
+                                now,
+                                true,
+                            );
                         }
                         ParsedSwFrame::SwitchDrainAck {
                             switch_id,
@@ -666,16 +718,33 @@ impl SwitchableTransport {
             return;
         };
 
+        let is_degrade =
+            self.active_kind.is_direct() && *candidate_kind == TransportPathKind::Relay;
         let last_rel = self.tx_rel_seq;
         let last_urg = self.tx_urg_seq;
         let prep = encode_prepare_frame(*my_id, last_rel, last_urg);
         let urg_mark = encode_urgent_mark_frame(*my_id, last_urg);
-        let send_ok = self.active.send_reliable(&prep).is_ok()
+        let active_ok = self.active.send_reliable(&prep).is_ok()
             && self.active.send_reliable_urgent(&urg_mark).is_ok();
-        if !send_ok {
-            self.abort_switch_and_rollback();
-            return;
-        }
+        let force_drain_at = if is_degrade {
+            // 降级切换（如 active 黑洞静默）：除旧通道尽力发送外，同步在候选通道镜像 SwitchPrepare，
+            // 确保旧通道 100% 丢包或断流时响应端仍可经候选通道推进排空与提交。
+            let cand_ok = self
+                .candidate
+                .as_mut()
+                .is_some_and(|cand| cand.send_reliable(&prep).is_ok());
+            if !cand_ok {
+                self.abort_switch_and_rollback();
+                return;
+            }
+            Some(now + (*stage_timeout / 4).min(Duration::from_millis(200)))
+        } else {
+            if !active_ok {
+                self.abort_switch_and_rollback();
+                return;
+            }
+            None
+        };
         self.switch_state = SwitchState::InitiatorDraining {
             switch_id: *my_id,
             candidate_kind: *candidate_kind,
@@ -685,6 +754,7 @@ impl SwitchableTransport {
             drain_ack_received: false,
             peer_last_rel_seq: 0,
             peer_last_urg_seq: 0,
+            force_drain_at,
             deadline: now + *stage_timeout,
         };
     }
@@ -762,6 +832,7 @@ impl SwitchableTransport {
                     }
                 }
                 Err(_) => {
+                    reap_transport_async(cand);
                     self.abort_switch_and_rollback();
                     return;
                 }
@@ -799,19 +870,20 @@ impl SwitchableTransport {
             return;
         }
 
-        // 4) 检查响应方是否已排空旧流并应答 SwitchDrainAck
+        // 4) 检查响应方是否已排空旧流（或黑洞降级短宽限到期）并应答 SwitchDrainAck
         if let SwitchState::ResponderDraining {
             switch_id,
             peer_last_rel_seq,
             peer_last_urg_seq,
             drain_ack_sent,
+            force_drain_at,
             ..
         } = &mut self.switch_state
         {
-            if !*drain_ack_sent
-                && self.rx_rel_seq >= *peer_last_rel_seq
-                && self.rx_urg_seq >= *peer_last_urg_seq
-            {
+            let drained =
+                self.rx_rel_seq >= *peer_last_rel_seq && self.rx_urg_seq >= *peer_last_urg_seq;
+            let force_drain = force_drain_at.is_some_and(|at| now >= at);
+            if !*drain_ack_sent && (drained || force_drain) {
                 let ack = encode_drain_ack_frame(
                     *switch_id,
                     *peer_last_rel_seq,
@@ -829,7 +901,7 @@ impl SwitchableTransport {
             }
         }
 
-        // 5) 检查发起方是否已收到 SwitchDrainAck 且双向旧流排空完毕 -> 发 SwitchCommit 并提交
+        // 5) 检查发起方是否已收到 SwitchDrainAck 且双向旧流排空完毕（或黑洞降级短宽限到期）-> 发 SwitchCommit 并提交
         let commit_ready = match &self.switch_state {
             SwitchState::InitiatorDraining {
                 switch_id,
@@ -840,8 +912,12 @@ impl SwitchableTransport {
                 drain_ack_received: true,
                 peer_last_rel_seq,
                 peer_last_urg_seq,
+                force_drain_at,
                 ..
-            } if self.rx_rel_seq >= *peer_last_rel_seq && self.rx_urg_seq >= *peer_last_urg_seq => {
+            } if (self.rx_rel_seq >= *peer_last_rel_seq
+                && self.rx_urg_seq >= *peer_last_urg_seq)
+                || force_drain_at.is_some_and(|at| now >= at) =>
+            {
                 Some((
                     *switch_id,
                     *candidate_kind,

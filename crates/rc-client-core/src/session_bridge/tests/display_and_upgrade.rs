@@ -1179,6 +1179,7 @@ fn session_loop_cursor_shape_update_caches_and_respects_mouse_modes() {
             crate::still_refine::StillRefineMetrics::default(),
         )),
         scroll_state: Arc::new(ScrollDispatchState::new()),
+        external_network_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
     };
 
     let est = EstablishedSession {

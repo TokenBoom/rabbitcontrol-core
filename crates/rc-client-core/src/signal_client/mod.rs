@@ -35,8 +35,9 @@ pub(crate) use transport::is_connect_in_progress;
 pub use transport::{probe_server_connectivity, probe_server_connectivity_with_proxy};
 pub use types::{
     ActiveControllerSummary, ConnectGrant, DeviceStatusEvent, DeviceWolCapabilityEvent,
-    ForceDisconnectEvent, RelayIncoming, SignalClientOptions, TokenProvider, TokenRefresher,
-    WolAckResult, MAX_ACTIVE_CONTROLLERS_REPORT, MAX_SIGNAL_FRAME_LEN,
+    ForceDisconnectEvent, RelayIncoming, SignalClientOptions, TcpPunchCoordIncoming,
+    TcpPunchRequestIncoming, TokenProvider, TokenRefresher, WolAckResult,
+    MAX_ACTIVE_CONTROLLERS_REPORT, MAX_SIGNAL_FRAME_LEN,
 };
 pub use udp_probe::{
     build_udp_probe_packet, build_udp_probe_packet_v2, parse_udp_answer_packet, UDP_PROBE_LEN,

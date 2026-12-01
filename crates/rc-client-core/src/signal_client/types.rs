@@ -1,6 +1,6 @@
 use std::fmt;
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -43,6 +43,12 @@ pub(super) const STATUS_QUEUE_CAP: usize = 32;
 pub(super) const DEVICE_STATUS_QUEUE_CAP: usize = 128;
 /// 踢线原因通知队列最大容量（满载丢最旧）。
 pub(super) const KICKED_REASON_QUEUE_CAP: usize = 16;
+/// 入站 TCP P2P 打洞请求队列最大容量（满载先清过期再丢最旧）。
+pub(super) const TCP_PUNCH_REQUEST_QUEUE_CAP: usize = 32;
+/// 待消费 TCP P2P 打洞协调消息表最大容量（满载先清过期再驱逐最旧）。
+pub(super) const TCP_PUNCH_COORD_MAP_CAP: usize = 64;
+/// TCP P2P 打洞请求与协调消息本地缓存 TTL（超过 20 秒自动过期清理）。
+pub(super) const TCP_PUNCH_ENTRY_TTL: Duration = Duration::from_secs(20);
 /// TCP Keepalive 空闲探测时间（30s）。
 pub(super) const KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
 /// TCP Keepalive 探测间隔（10s）。
@@ -232,6 +238,46 @@ pub struct ConnectGrant {
     pub owner_grant: Option<OwnerGrantPayload>,
     /// 本次连接是否为同一登录账号的自控连接。
     pub is_owner_connection: bool,
+}
+
+/// 服务端推送的入站 TCP P2P 打洞请求（对端已发起 `tcp_punch_offer`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TcpPunchRequestIncoming {
+    /// 关联的会话标识。
+    pub session_id: String,
+    /// 对端 9 位数字设备码。
+    pub peer_id: String,
+    /// 对端上报的外网 TCP 候选地址列表。
+    pub peer_public_tcp_addrs: Vec<String>,
+    /// 对端上报的局域网 TCP 候选地址列表。
+    pub peer_lan_tcp_addrs: Vec<String>,
+    /// 本轮打洞尝试的可选唯一标识（区分 Track A / Track B 重试，防旧协调包误消费）。
+    pub nonce: Option<String>,
+    /// 本端收到该请求的本地单调时间戳（用于 TTL 过期清理）。
+    pub received_at: Instant,
+}
+
+/// 服务端下发的双端匹配成功的 TCP P2P 打洞协调消息（含共享 HMAC 密钥与起跑延时）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TcpPunchCoordIncoming {
+    /// 关联的会话标识。
+    pub session_id: String,
+    /// 本端在本轮 TCP 打洞中的角色（`"client"` / `"host"`）。
+    pub role: String,
+    /// 对端 9 位数字设备码。
+    pub peer_id: String,
+    /// 对端上报的外网 TCP 候选地址列表。
+    pub peer_public_tcp_addrs: Vec<String>,
+    /// 对端上报的局域网 TCP 候选地址列表。
+    pub peer_lan_tcp_addrs: Vec<String>,
+    /// 服务端下发的会话共享 `RCPT` HMAC 密钥（32 位十六进制字符串）。
+    pub punch_secret: String,
+    /// 服务端协调的快侧打洞起跑延迟（毫秒）。
+    pub start_after_ms: Option<u16>,
+    /// 本轮打洞尝试的可选唯一标识（由服务端回显，与发起方 `nonce` 精确配对）。
+    pub nonce: Option<String>,
+    /// 本端收到该协调消息的本地单调时间戳（用于 TTL 过期清理）。
+    pub received_at: Instant,
 }
 
 /// 同账号其他设备的上下线与远程协助状态变更通知（由信令服务端广播）。
@@ -470,6 +516,7 @@ pub(super) enum OutgoingSignalMsg {
         #[serde(skip_serializing_if = "Option::is_none")]
         nat_port_range: Option<[u16; 2]>,
         rcp2_v2: bool,
+        tcp_punch: bool,
     },
     Heartbeat {
         lan_addrs: Vec<String>,
@@ -537,6 +584,16 @@ pub(super) enum OutgoingSignalMsg {
     WolRequest {
         request_id: String,
         target_device_id: String,
+    },
+    TcpPunchOffer {
+        target_id: String,
+        session_id: String,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        public_tcp_addrs: Vec<String>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        lan_tcp_addrs: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        nonce: Option<String>,
     },
 }
 
@@ -683,6 +740,30 @@ pub(super) enum IncomingSignalMsg {
         #[serde(default)]
         takeover: bool,
     },
+    TcpPunchRequest {
+        session_id: String,
+        peer_id: String,
+        #[serde(default)]
+        peer_public_tcp_addrs: Vec<String>,
+        #[serde(default)]
+        peer_lan_tcp_addrs: Vec<String>,
+        #[serde(default)]
+        nonce: Option<String>,
+    },
+    TcpPunchCoord {
+        session_id: String,
+        role: String,
+        peer_id: String,
+        #[serde(default)]
+        peer_public_tcp_addrs: Vec<String>,
+        #[serde(default)]
+        peer_lan_tcp_addrs: Vec<String>,
+        punch_secret: String,
+        #[serde(default)]
+        start_after_ms: Option<u16>,
+        #[serde(default)]
+        nonce: Option<String>,
+    },
     PeerOffline {
         target_id: String,
         #[serde(default)]
@@ -723,6 +804,8 @@ pub(super) enum IncomingSignalMsg {
         code: String,
         #[serde(default)]
         message: String,
+        #[serde(default)]
+        session_id: Option<String>,
     },
 }
 

@@ -1,18 +1,23 @@
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::app_prefs::ConnectionMode;
+use crate::debug_log::{
+    is_debug_log_enabled, log_p2p_event, secret_fingerprint_hex4, DebugLogRole,
+};
 use crate::hud::HudSnapshot;
-use crate::p2p::{self, P2pCandidates};
+use crate::nat::NatType;
+use crate::p2p::{self, P2pCandidates, P2pRole, PunchBudgetConfig, SharedPunchRateBudget};
 use crate::relay_transport::{E2eeRelayTransport, RelayE2eeMode, RelayRole, TcpRelayTransport};
 use crate::signal_client::ConnectGrant;
 use crate::switchable_transport::{
     CandidateTransport, HysteresisConfig, HysteresisDecision, SwitchControlMsg, SwitchHandle,
     TransportPathKind, DEFAULT_SWITCH_STAGE_TIMEOUT,
 };
+use crate::tcp_p2p::{self, TcpP2pCandidates, DEFAULT_TCP_MTLS_TIMEOUT, DEFAULT_TCP_PUNCH_TIMEOUT};
 
 use super::super::display_ctrl::sample_hud_with_loss_window;
 use super::super::routing::{
@@ -22,8 +27,9 @@ use super::super::types::SessionUpdate;
 use super::SessionLoopState;
 
 impl SessionLoopState<'_> {
-    /// 驱动运行期多路径无缝切换状态机（事件上报、后台升级/降级/重探回收、滞回评估）。
-    pub(super) fn pump_runtime_path_switching(&mut self) {
+    /// 驱动运行期多路径无缝切换状态机（网络变化感知、事件上报、后台升级/降级/重探回收、滞回评估）。
+    pub(in crate::session_bridge) fn pump_runtime_path_switching(&mut self) {
+        self.poll_network_change_generations();
         let Some(sw_h) = self.switch_handle.clone() else {
             return;
         };
@@ -34,13 +40,79 @@ impl SessionLoopState<'_> {
         self.evaluate_path_hysteresis(&sw_h);
     }
 
+    pub(in crate::session_bridge) fn poll_network_change_generations(&mut self) {
+        let cur_ext_gen = self.external_network_gen.load(Ordering::Acquire);
+        let cur_sig_gen = self
+            .cfg
+            .signal_client
+            .as_ref()
+            .map_or(0, |sc| sc.network_generation());
+        if cur_ext_gen != self.last_seen_external_network_gen
+            || cur_sig_gen != self.last_seen_signal_network_gen
+        {
+            let prev_ext = self.last_seen_external_network_gen;
+            let prev_sig = self.last_seen_signal_network_gen;
+            self.last_seen_external_network_gen = cur_ext_gen;
+            self.last_seen_signal_network_gen = cur_sig_gen;
+            if let Some(ref bg_cancel) = self.bg_p2p_cancel_slot {
+                bg_cancel.store(true, Ordering::Release);
+            }
+            if let Some(up_rx) = self.bg_p2p_upgrade_rx.take() {
+                if let Ok(Ok(stale_cand)) = up_rx.try_recv() {
+                    crate::switchable_transport::reap_transport_async(stale_cand.transport);
+                }
+            }
+            let reset_accepted = self.path_monitor.on_network_changed(Instant::now());
+            self.path_monitor.set_udp_blocked(false);
+            if reset_accepted {
+                self.next_reprobe_uses_net_change_budget = true;
+            }
+            if is_debug_log_enabled() {
+                let sid = self
+                    .cfg
+                    .relay_grant
+                    .as_ref()
+                    .map_or("-", |g| g.session_id.as_str());
+                log_p2p_event(
+                    DebugLogRole::Client,
+                    sid,
+                    "SWITCH",
+                    &format!(
+                        "action=network_changed ext_gen={prev_ext}->{cur_ext_gen} sig_gen={prev_sig}->{cur_sig_gen} active={}",
+                        self.active_path_kind.as_label()
+                    ),
+                );
+            }
+        }
+    }
+
     pub(in crate::session_bridge) fn drain_switch_path_events(&mut self, sw_h: &SwitchHandle) {
         for ev in sw_h.drain_path_events() {
+            let prev_kind = self.active_path_kind;
             self.transport_label = ev.label;
             self.active_backend_suffix = ev.backend_suffix;
             self.mtls_active = ev.mtls_active;
             self.peer_cert_fingerprint = ev.peer_cert_fingerprint.clone();
             self.active_path_kind = ev.kind;
+            if is_debug_log_enabled() {
+                let sid = self
+                    .cfg
+                    .relay_grant
+                    .as_ref()
+                    .map_or("-", |g| g.session_id.as_str());
+                log_p2p_event(
+                    DebugLogRole::Client,
+                    sid,
+                    "SWITCH",
+                    &format!(
+                        "action=committed from={} to={} rtt_us={} mtls={}",
+                        prev_kind.as_label(),
+                        ev.kind.as_label(),
+                        ev.rtt_us,
+                        u8::from(ev.mtls_active),
+                    ),
+                );
+            }
             let mut cur_neg = self.client.negotiated().unwrap_or(self.negotiated);
             cur_neg.width = self.hud_width;
             cur_neg.height = self.hud_height;
@@ -119,11 +191,42 @@ impl SessionLoopState<'_> {
             let committed = cur_committed > self.last_seen_committed;
             self.last_seen_committed = cur_committed;
             self.last_seen_aborted = cur_aborted;
-            match self.runtime_switch_inflight.take() {
+            let inflight_tag = self.runtime_switch_inflight.take();
+            if is_debug_log_enabled() {
+                let sid = self
+                    .cfg
+                    .relay_grant
+                    .as_ref()
+                    .map_or("-", |g| g.session_id.as_str());
+                log_p2p_event(
+                    DebugLogRole::Client,
+                    sid,
+                    "SWITCH",
+                    &format!(
+                        "action=completion kind={} committed={} active={}",
+                        match inflight_tag {
+                            Some(1) => "degrade",
+                            Some(2) => "reprobe",
+                            _ => "bg_upgrade",
+                        },
+                        u8::from(committed),
+                        self.active_path_kind.as_label(),
+                    ),
+                );
+            }
+            match inflight_tag {
                 Some(1) => self
                     .path_monitor
                     .on_degrade_finished(committed, Instant::now()),
-                Some(2) => self.path_monitor.on_reprobe_finished(Instant::now()),
+                Some(2) => {
+                    self.inflight_reprobe_is_udp_upgrade = false;
+                    self.path_monitor
+                        .on_reprobe_finished_with_outcome(committed, Instant::now());
+                }
+                Some(3) => {
+                    self.path_monitor
+                        .on_reprobe_finished_with_outcome(committed, Instant::now());
+                }
                 _ => {}
             }
         }
@@ -132,15 +235,35 @@ impl SessionLoopState<'_> {
     fn poll_switch_background_workers(&mut self, sw_h: &SwitchHandle) {
         if let Some(ref up_rx) = self.bg_p2p_upgrade_rx {
             match up_rx.try_recv() {
-                Ok(Ok((t, fp))) => {
+                Ok(Ok(cand)) => {
                     self.bg_p2p_upgrade_rx = None;
-                    self.path_monitor.on_reprobe_finished(Instant::now());
-                    let _ = sw_h.initiate_switch(CandidateTransport {
-                        transport: t,
-                        kind: TransportPathKind::P2p,
-                        mtls_verified: !self.cfg.encrypt_connection || fp.is_some(),
-                        peer_cert_fingerprint: fp,
-                    });
+                    if self.active_path_kind != TransportPathKind::Relay {
+                        crate::switchable_transport::reap_transport_async(cand.transport);
+                    } else {
+                        let cand_kind = cand.kind;
+                        if is_debug_log_enabled() {
+                            let sid = self
+                                .cfg
+                                .relay_grant
+                                .as_ref()
+                                .map_or("-", |g| g.session_id.as_str());
+                            log_p2p_event(
+                                DebugLogRole::Client,
+                                sid,
+                                "SWITCH",
+                                &format!(
+                                    "action=bg_upgrade_submit from={} to={}",
+                                    self.active_path_kind.as_label(),
+                                    cand_kind.as_label(),
+                                ),
+                            );
+                        }
+                        if sw_h.initiate_switch(cand).is_ok() {
+                            self.runtime_switch_inflight = Some(3);
+                        } else {
+                            self.path_monitor.on_reprobe_finished(Instant::now());
+                        }
+                    }
                 }
                 Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
                     self.bg_p2p_upgrade_rx = None;
@@ -173,10 +296,35 @@ impl SessionLoopState<'_> {
                 Ok(Ok(cand)) => {
                     self.reprobe_rx = None;
                     self.reprobe_answer_tx = None;
-                    let max_rtt_us = self
-                        .path_monitor
-                        .relay_rtt_ms()
-                        .map(|r| r.saturating_add(40).saturating_mul(1_000));
+                    let is_udp_upgrade = self.inflight_reprobe_is_udp_upgrade;
+                    let max_rtt_us = if is_udp_upgrade {
+                        self.path_monitor
+                            .tcp_p2p_rtt_ms()
+                            .map(|r| r.saturating_add(20).saturating_mul(1_000))
+                    } else {
+                        self.path_monitor
+                            .relay_rtt_ms()
+                            .map(|r| r.saturating_add(40).saturating_mul(1_000))
+                    };
+                    if is_debug_log_enabled() {
+                        let sid = self
+                            .cfg
+                            .relay_grant
+                            .as_ref()
+                            .map_or("-", |g| g.session_id.as_str());
+                        log_p2p_event(
+                            DebugLogRole::Client,
+                            sid,
+                            "SWITCH",
+                            &format!(
+                                "action=reprobe_submit from={} to={} udp_upgrade={} max_rtt_us={}",
+                                self.active_path_kind.as_label(),
+                                cand.kind.as_label(),
+                                u8::from(is_udp_upgrade),
+                                max_rtt_us.unwrap_or(0),
+                            ),
+                        );
+                    }
                     if sw_h
                         .submit_candidate_with_hold(
                             cand,
@@ -189,6 +337,7 @@ impl SessionLoopState<'_> {
                         .is_err()
                     {
                         self.runtime_switch_inflight = None;
+                        self.inflight_reprobe_is_udp_upgrade = false;
                         self.path_monitor.on_reprobe_finished(Instant::now());
                     }
                 }
@@ -196,6 +345,7 @@ impl SessionLoopState<'_> {
                     self.reprobe_rx = None;
                     self.reprobe_answer_tx = None;
                     self.runtime_switch_inflight = None;
+                    self.inflight_reprobe_is_udp_upgrade = false;
                     self.path_monitor.on_reprobe_finished(Instant::now());
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -225,14 +375,44 @@ impl SessionLoopState<'_> {
             sw_h.rx_silence(),
         ) {
             HysteresisDecision::Hold => {}
-            HysteresisDecision::TriggerDegradeToRelay { .. } => {
+            HysteresisDecision::TriggerUdpUpgradeReprobe => {
+                if let Some(grant) = self.cfg.relay_grant.clone() {
+                    self.spawn_runtime_p2p_reprobe_worker(sw_h, &grant, true);
+                } else {
+                    self.path_monitor
+                        .on_reprobe_finished_with_outcome(false, self.last_path_sample_at);
+                }
+            }
+            HysteresisDecision::TriggerDegradeToRelay { reason } => {
+                if is_debug_log_enabled() {
+                    let sid = self
+                        .cfg
+                        .relay_grant
+                        .as_ref()
+                        .map_or("-", |g| g.session_id.as_str());
+                    log_p2p_event(
+                        DebugLogRole::Client,
+                        sid,
+                        "SWITCH",
+                        &format!(
+                            "action=degrade_trigger from={} reason={reason}",
+                            self.active_path_kind.as_label()
+                        ),
+                    );
+                }
                 if let Some(grant) = self.cfg.relay_grant.clone() {
                     self.spawn_runtime_degrade_worker(sw_h, &grant);
+                } else {
+                    self.path_monitor
+                        .on_degrade_finished(false, self.last_path_sample_at);
                 }
             }
             HysteresisDecision::TriggerP2pReprobe => {
                 if let Some(grant) = self.cfg.relay_grant.clone() {
-                    self.spawn_runtime_p2p_reprobe_worker(sw_h, &grant);
+                    self.spawn_runtime_p2p_reprobe_worker(sw_h, &grant, false);
+                } else {
+                    self.path_monitor
+                        .on_reprobe_finished_with_outcome(false, self.last_path_sample_at);
                 }
             }
         }
@@ -350,8 +530,20 @@ impl SessionLoopState<'_> {
             });
     }
 
-    fn spawn_runtime_p2p_reprobe_worker(&mut self, sw_h: &SwitchHandle, grant: &ConnectGrant) {
+    fn spawn_runtime_p2p_reprobe_worker(
+        &mut self,
+        sw_h: &SwitchHandle,
+        grant: &ConnectGrant,
+        udp_upgrade_only: bool,
+    ) {
         self.runtime_switch_inflight = Some(2);
+        self.inflight_reprobe_is_udp_upgrade = udp_upgrade_only;
+        let use_net_change_budget = std::mem::take(&mut self.next_reprobe_uses_net_change_budget);
+        let budget_cfg = if use_net_change_budget {
+            PunchBudgetConfig::network_change_reprobe()
+        } else {
+            PunchBudgetConfig::light_reprobe()
+        };
         let (rtx, rrx) = mpsc::channel();
         let (atx, arx) = mpsc::channel();
         self.reprobe_rx = Some(rrx);
@@ -363,10 +555,19 @@ impl SessionLoopState<'_> {
         let initial_local_port = grant.local_udp_port;
         let initial_self_pub = grant.self_public_addr.clone();
         let initial_peer_pubs = grant.peer_public_addrs.clone();
+        let grant_sid = grant.session_id.clone();
+        let target_id = if !grant.target_id.trim().is_empty() {
+            grant.target_id.clone()
+        } else {
+            self.cfg.target_device_id.clone().unwrap_or_default()
+        };
         let sc_opt = self.cfg.signal_client.clone();
         let encrypt_c = self.cfg.encrypt_connection;
+        let peer_bundle = prepare_peer_mtls_bundle(&self.cfg, grant);
         let q_mtls = if encrypt_c {
-            prepare_peer_mtls_bundle(&self.cfg, grant).and_then(|b| b.to_quic_mtls_config().ok())
+            peer_bundle
+                .as_ref()
+                .and_then(|b| b.to_quic_mtls_config().ok())
         } else {
             None
         };
@@ -420,10 +621,81 @@ impl SessionLoopState<'_> {
                     }
                 }
                 let self_nat_type = sc_nat
-                    .filter(|n| *n != crate::nat::NatType::Unknown)
+                    .filter(|n| *n != NatType::Unknown)
                     .unwrap_or(initial_nat_type);
                 let self_nat_delta = sc_delta.or(initial_nat_delta);
                 let self_nat_range = sc_range.or(initial_nat_range);
+
+                if udp_upgrade_only && self_nat_type == NatType::UdpBlocked {
+                    let _ = rtx.send(Err("udp_upgrade_blocked".into()));
+                    return;
+                }
+
+                let prefer_tcp = !udp_upgrade_only && self_nat_type == NatType::UdpBlocked;
+                let mut self_tcp_addrs: Vec<String> = Vec::new();
+                let mut self_tcp_pub_addrs: Vec<String> = Vec::new();
+                let mut local_tcp_port: Option<u16> = None;
+                let mut obs_tcp_pub: Option<SocketAddr> = None;
+                let mut tcp_probe_ms: Option<u32> = None;
+
+                if !udp_upgrade_only && peer_bundle.is_some() && !disc_c.load(Ordering::Acquire) {
+                    if let Some(ref sc) = sc_opt {
+                        if let Ok(outcome) =
+                            sc.probe_tcp_external_addr(None, Duration::from_millis(1_200), &disc_c)
+                        {
+                            local_tcp_port = Some(outcome.local_tcp_port);
+                            obs_tcp_pub = Some(outcome.observed_tcp_addr);
+                            tcp_probe_ms = Some(outcome.rtt_ms);
+                            let pub_s = outcome.observed_tcp_addr.to_string();
+                            self_tcp_pub_addrs.push(pub_s.clone());
+                            self_tcp_addrs.push(pub_s);
+                            for lan in sc.current_lan_addrs_for_port(
+                                outcome.local_tcp_port,
+                                outcome.observed_tcp_addr.is_ipv6(),
+                            ) {
+                                if !self_tcp_addrs.contains(&lan) {
+                                    self_tcp_addrs.push(lan);
+                                }
+                            }
+                        }
+                    }
+                    if local_tcp_port.is_none() {
+                        if let Ok(listener) = TcpListener::bind("0.0.0.0:0") {
+                            if let Ok(addr) = listener.local_addr() {
+                                if addr.port() != 0 {
+                                    local_tcp_port = Some(addr.port());
+                                    for lan in
+                                        crate::bridge_shared::collect_host_lan_addrs(addr.port())
+                                    {
+                                        if !self_tcp_addrs.contains(&lan) {
+                                            self_tcp_addrs.push(lan);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if is_debug_log_enabled() {
+                    let secret_fp = secret_fingerprint_hex4(&secret_hex);
+                    log_p2p_event(
+                        DebugLogRole::Client,
+                        &grant_sid,
+                        "COORD",
+                        &format!(
+                            "reprobe_id={probe_id} udp_upgrade={} net_change={} prefer_tcp={} max_pkts={} max_aux={} tcp_cands={} secret_fp={secret_fp}",
+                            u8::from(udp_upgrade_only),
+                            u8::from(use_net_change_budget),
+                            u8::from(prefer_tcp),
+                            budget_cfg.max_total_pkts,
+                            budget_cfg.max_aux_sockets,
+                            self_tcp_addrs.len(),
+                        ),
+                    );
+                }
+
+                let self_udp_addrs_empty = self_addrs.is_empty();
                 if sw_clone
                     .send_control_msg(&SwitchControlMsg::P2pReprobeOffer {
                         probe_id: probe_id.clone(),
@@ -433,71 +705,221 @@ impl SessionLoopState<'_> {
                         nat_port_delta: self_nat_delta,
                         nat_port_range: self_nat_range,
                         punch_secret: secret_hex.clone(),
+                        tcp_addrs: self_tcp_addrs,
+                        prefer_tcp,
                     })
                     .is_err()
                 {
                     let _ = rtx.send(Err("send offer fail".into()));
                     return;
                 }
-                let Ok(SwitchControlMsg::P2pReprobeAnswer {
-                    local_udp_port: _,
-                    addrs: peer_addrs,
-                    nat_type: peer_nat,
-                    nat_port_delta: peer_delta,
-                    nat_port_range: peer_range,
-                    ..
-                }) = arx.recv_timeout(Duration::from_secs(5))
-                else {
-                    let _ = rtx.send(Err("answer timeout".into()));
-                    return;
-                };
-                let (peer_public_addrs, peer_lan_addrs) =
-                    crate::signal_client::split_public_and_lan_addrs(
-                        &peer_addrs,
-                        &initial_peer_pubs,
-                    );
-                let cands = P2pCandidates {
-                    session_id: format!("reprobe-{probe_id}"),
-                    peer_public_addr: peer_public_addrs.first().cloned(),
-                    peer_public_addrs,
-                    peer_lan_addrs,
-                    local_udp_port: Some(local_port),
-                    self_nat_type,
-                    self_nat_port_delta: self_nat_delta,
-                    self_nat_port_range: self_nat_range,
-                    peer_nat_type: peer_nat,
-                    peer_nat_port_delta: peer_delta,
-                    peer_nat_port_range: peer_range,
-                    punch_secret: Some(secret_hex),
-                    start_after_ms: None,
-                    relay_fallback_after_ms: None,
-                };
-                let port_hold =
-                    crate::signal_client::acquire_local_udp_port_for_p2p(Some(local_port));
-                match p2p::attempt_p2p_quic_client_mtls(
-                    &cands,
-                    p2p::DEFAULT_PUNCH_TIMEOUT,
-                    p2p::DEFAULT_QUIC_HANDSHAKE_TIMEOUT,
-                    &disc_c,
-                    q_mtls.as_ref(),
-                ) {
-                    Ok(p2p_conn) => {
-                        let fp = p2p_conn
-                            .peer_mtls_identity()
-                            .map(|i| i.cert_fingerprint_sha256);
-                        let held = crate::signal_client::P2pHeldTransport::new(p2p_conn, port_hold);
-                        let _ = rtx.send(Ok(CandidateTransport {
-                            transport: Box::new(held),
-                            kind: TransportPathKind::P2p,
-                            mtls_verified: !encrypt_c || fp.is_some(),
-                            peer_cert_fingerprint: fp,
-                        }));
+
+                let answer_deadline = Instant::now() + Duration::from_secs(5);
+                let answer = loop {
+                    if disc_c.load(Ordering::Acquire) {
+                        let _ = rtx.send(Err("cancelled".into()));
+                        return;
                     }
-                    Err(e) => {
-                        drop(port_hold);
-                        let _ = rtx.send(Err(e));
+                    let Some(rem) = answer_deadline.checked_duration_since(Instant::now()) else {
+                        let _ = rtx.send(Err("answer timeout".into()));
+                        return;
+                    };
+                    match arx.recv_timeout(rem.min(Duration::from_millis(50))) {
+                        Ok(SwitchControlMsg::P2pReprobeAnswer {
+                            probe_id: ans_id,
+                            addrs,
+                            nat_type,
+                            nat_port_delta,
+                            nat_port_range,
+                            tcp_addrs,
+                            ..
+                        }) if ans_id == probe_id => {
+                            break (addrs, nat_type, nat_port_delta, nat_port_range, tcp_addrs);
+                        }
+                        Ok(_) => continue,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            let _ = rtx.send(Err("answer disconnected".into()));
+                            return;
+                        }
+                    }
+                };
+                let (peer_addrs, peer_nat, peer_delta, peer_range, peer_tcp_addrs) = answer;
+
+                let phase_plan = crate::bridge_shared::plan_in_session_reprobe_phases(
+                    udp_upgrade_only,
+                    prefer_tcp,
+                    self_nat_type,
+                    peer_nat,
+                    self_udp_addrs_empty,
+                    peer_addrs.is_empty(),
+                    peer_bundle.is_some(),
+                    peer_tcp_addrs.is_empty(),
+                );
+                if phase_plan.bail_udp_upgrade_blocked {
+                    let _ = rtx.send(Err("udp_upgrade_blocked".into()));
+                    return;
+                }
+
+                let mut udp_err: Option<String> = None;
+
+                if !phase_plan.skip_udp_for_tcp {
+                    let reprobe_sid = format!("reprobe-{probe_id}");
+                    let peer_key = (!target_id.trim().is_empty()).then_some(target_id.as_str());
+                    let cooled_cfg = crate::p2p::PeerPunchCooldown::global()
+                        .select_budget_for_peer_session(
+                            peer_key,
+                            Some(reprobe_sid.as_str()),
+                            budget_cfg,
+                            Instant::now(),
+                        );
+                    let capped_base_cfg = if cooled_cfg == PunchBudgetConfig::phase1_only() {
+                        PunchBudgetConfig {
+                            phase1_max_pps: budget_cfg
+                                .phase1_max_pps
+                                .min(cooled_cfg.phase1_max_pps),
+                            phase1_max_aux: 0,
+                            max_phase1_pkts: budget_cfg
+                                .max_phase1_pkts
+                                .min(cooled_cfg.max_phase1_pkts),
+                            phase2a_max_pps: budget_cfg
+                                .phase2a_max_pps
+                                .min(cooled_cfg.phase2a_max_pps),
+                            phase2a_max_aux: 0,
+                            phase2b_max_pps: budget_cfg
+                                .phase2b_max_pps
+                                .min(cooled_cfg.phase2b_max_pps),
+                            max_aux_sockets: 0,
+                            max_total_pkts: budget_cfg
+                                .max_total_pkts
+                                .min(cooled_cfg.max_total_pkts),
+                            max_duration: budget_cfg.max_duration,
+                        }
+                    } else {
+                        cooled_cfg
+                    };
+                    let udp_phase_end = phase_plan
+                        .tcp_reprobe_eligible
+                        .then(|| Instant::now() + crate::bridge_shared::REPROBE_UDP_PHASE_BUDGET);
+                    let (effective_budget_cfg, punch_timeout, quic_timeout) =
+                        crate::bridge_shared::capped_reprobe_udp_timeouts(
+                            capped_base_cfg,
+                            udp_phase_end,
+                            Instant::now(),
+                        );
+                    let (peer_public_addrs, peer_lan_addrs) =
+                        crate::signal_client::split_public_and_lan_addrs(
+                            &peer_addrs,
+                            &initial_peer_pubs,
+                        );
+                    let shared_budget = Arc::new(SharedPunchRateBudget::new(effective_budget_cfg));
+                    let cands = P2pCandidates {
+                        session_id: reprobe_sid,
+                        peer_public_addr: peer_public_addrs.first().cloned(),
+                        peer_public_addrs,
+                        peer_lan_addrs,
+                        local_udp_port: Some(local_port),
+                        self_nat_type,
+                        self_nat_port_delta: self_nat_delta,
+                        self_nat_port_range: self_nat_range,
+                        peer_nat_type: peer_nat,
+                        peer_nat_port_delta: peer_delta,
+                        peer_nat_port_range: peer_range,
+                        punch_secret: Some(secret_hex.clone()),
+                        start_after_ms: None,
+                        relay_fallback_after_ms: None,
+                        budget: Some(Arc::clone(&shared_budget)),
+                        track_label: Some("A"),
+                        peer_device_id: (!target_id.trim().is_empty()).then(|| target_id.clone()),
+                        ..P2pCandidates::default()
+                    };
+                    let port_hold =
+                        crate::signal_client::acquire_local_udp_port_for_p2p(Some(local_port));
+                    match p2p::attempt_p2p_quic_client_mtls(
+                        &cands,
+                        punch_timeout,
+                        quic_timeout,
+                        &disc_c,
+                        q_mtls.as_ref(),
+                    ) {
+                        Ok(p2p_conn) => {
+                            let fp = p2p_conn
+                                .peer_mtls_identity()
+                                .map(|i| i.cert_fingerprint_sha256);
+                            let held =
+                                crate::signal_client::P2pHeldTransport::new(p2p_conn, port_hold);
+                            let _ = rtx.send(Ok(CandidateTransport {
+                                transport: Box::new(held),
+                                kind: TransportPathKind::P2p,
+                                mtls_verified: !encrypt_c || fp.is_some(),
+                                peer_cert_fingerprint: fp,
+                            }));
+                            return;
+                        }
+                        Err(e) => {
+                            drop(port_hold);
+                            udp_err = Some(e);
+                            if let Some(phase_end) = udp_phase_end {
+                                if !crate::bridge_shared::wait_until_reprobe_udp_phase_end(
+                                    phase_end, &disc_c,
+                                ) {
+                                    let _ = rtx.send(Err("cancelled".into()));
+                                    return;
+                                }
+                            }
+                        }
                     }
                 }
+
+                if phase_plan.tcp_reprobe_eligible && !disc_c.load(Ordering::Acquire) {
+                    if let Some(bundle) = peer_bundle {
+                        let (peer_pub_tcp, peer_lan_tcp) =
+                            crate::signal_client::split_public_and_lan_addrs(&peer_tcp_addrs, &[]);
+                        let tcp_cands = TcpP2pCandidates {
+                            session_id: format!("reprobe-{probe_id}"),
+                            punch_secret: secret_hex,
+                            peer_public_tcp_addrs: peer_pub_tcp,
+                            peer_lan_tcp_addrs: peer_lan_tcp,
+                            self_public_addrs: self_tcp_pub_addrs,
+                            local_tcp_port,
+                            observed_public_tcp_addr: obs_tcp_pub,
+                            probe_ms: tcp_probe_ms,
+                            start_after_ms: None,
+                            outbound_interface: None,
+                            peer_device_id: (!target_id.trim().is_empty()).then_some(target_id),
+                        };
+                        match tcp_p2p::attempt_tcp_p2p_mtls(
+                            P2pRole::Client,
+                            &tcp_cands,
+                            DEFAULT_TCP_PUNCH_TIMEOUT,
+                            DEFAULT_TCP_MTLS_TIMEOUT,
+                            Arc::clone(&disc_c),
+                            bundle,
+                        ) {
+                            Ok(tcp_conn) => {
+                                let fp = tcp_conn
+                                    .peer_mtls_identity()
+                                    .map(|i| i.cert_fingerprint_sha256.clone());
+                                let _ = rtx.send(Ok(CandidateTransport {
+                                    transport: Box::new(tcp_conn),
+                                    kind: TransportPathKind::TcpP2p,
+                                    mtls_verified: fp.is_some(),
+                                    peer_cert_fingerprint: fp,
+                                }));
+                                return;
+                            }
+                            Err(e) => {
+                                let _ = rtx.send(Err(format!(
+                                    "udp={}; tcp={e}",
+                                    udp_err.as_deref().unwrap_or("skipped")
+                                )));
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                let _ = rtx.send(Err(udp_err.unwrap_or_else(|| "reprobe failed".to_string())));
             });
     }
 }

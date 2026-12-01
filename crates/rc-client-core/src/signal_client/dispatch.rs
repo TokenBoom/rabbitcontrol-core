@@ -11,9 +11,9 @@ use super::shared_state::SharedState;
 use super::types::{
     ActiveControllerSummary, ConnectGrant, CoordPayload, DeviceStatusEvent,
     DeviceWolCapabilityEvent, ForceDisconnectEvent, IncomingAction, IncomingSignalMsg,
-    OutgoingSignalMsg, RelayIncoming, WolAckResult, ASSIST_FALSE, ASSIST_TRUE,
-    MAX_ACTIVE_CONTROLLERS_REPORT, MAX_CONCURRENT_WOL_RELAYS, REMOTE_CTRL_FALSE, REMOTE_CTRL_TRUE,
-    WOL_RELAY_RATE_MAX, WOL_RELAY_RATE_WINDOW,
+    OutgoingSignalMsg, RelayIncoming, TcpPunchCoordIncoming, TcpPunchRequestIncoming, WolAckResult,
+    ASSIST_FALSE, ASSIST_TRUE, MAX_ACTIVE_CONTROLLERS_REPORT, MAX_CONCURRENT_WOL_RELAYS,
+    REMOTE_CTRL_FALSE, REMOTE_CTRL_TRUE, WOL_RELAY_RATE_MAX, WOL_RELAY_RATE_WINDOW,
 };
 
 /// 将服务端下发的踢线/拒绝原因枚举映射为 `(是否终止重连, 本地化中文说明)`。
@@ -290,6 +290,52 @@ pub(super) fn handle_incoming_message(
             );
             IncomingAction::Continue
         }
+        IncomingSignalMsg::TcpPunchRequest {
+            session_id,
+            peer_id,
+            peer_public_tcp_addrs,
+            peer_lan_tcp_addrs,
+            nonce,
+        } => {
+            let sid = session_id.trim().to_string();
+            if !sid.is_empty() {
+                shared.push_tcp_punch_request(TcpPunchRequestIncoming {
+                    session_id: sid,
+                    peer_id: peer_id.trim().to_string(),
+                    peer_public_tcp_addrs: normalize_addr_list(peer_public_tcp_addrs),
+                    peer_lan_tcp_addrs: normalize_addr_list(peer_lan_tcp_addrs),
+                    nonce: normalize_optional_addr(nonce),
+                    received_at: Instant::now(),
+                });
+            }
+            IncomingAction::Continue
+        }
+        IncomingSignalMsg::TcpPunchCoord {
+            session_id,
+            role,
+            peer_id,
+            peer_public_tcp_addrs,
+            peer_lan_tcp_addrs,
+            punch_secret,
+            start_after_ms,
+            nonce,
+        } => {
+            let sid = session_id.trim().to_string();
+            if !sid.is_empty() {
+                shared.push_tcp_punch_coord(TcpPunchCoordIncoming {
+                    session_id: sid,
+                    role: role.trim().to_string(),
+                    peer_id: peer_id.trim().to_string(),
+                    peer_public_tcp_addrs: normalize_addr_list(peer_public_tcp_addrs),
+                    peer_lan_tcp_addrs: normalize_addr_list(peer_lan_tcp_addrs),
+                    punch_secret: punch_secret.trim().to_string(),
+                    start_after_ms,
+                    nonce: normalize_optional_addr(nonce),
+                    received_at: Instant::now(),
+                });
+            }
+            IncomingAction::Continue
+        }
         IncomingSignalMsg::PeerOffline {
             target_id,
             session_id,
@@ -359,9 +405,29 @@ pub(super) fn handle_incoming_message(
             handle_incoming_wol_relay(shared, &mac_addr, target_lan_addrs);
             IncomingAction::Continue
         }
-        IncomingSignalMsg::Error { code, message } => {
+        IncomingSignalMsg::Error {
+            code,
+            message,
+            session_id,
+        } => {
             let detail = format_signal_error(&code, &message);
-            shared.fail_all_pending(&detail);
+            if let Some(sid) = session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                // 会话级错误仅定向唤醒对应 session_id 的 TCP 打洞等待者，严禁误杀并发在途 connect / wol 请求。
+                shared.push_tcp_punch_error(sid, detail);
+            } else {
+                // 兼容老版本服务端（Error 不携带 session_id）：混部灰度期后台可选 tcp_punch_offer
+                // 遇到老版本对端会收到 invalid_payload("both peers must declare tcp_punch support")，
+                // 不得误杀并发在途的 connect / relay_alloc / wol 请求。
+                let is_optional_tcp_punch_cap_err =
+                    code == "invalid_payload" && message.contains("tcp_punch");
+                if !is_optional_tcp_punch_cap_err {
+                    shared.fail_all_pending(&detail);
+                }
+            }
             IncomingAction::Continue
         }
         IncomingSignalMsg::Kicked { reason } => {

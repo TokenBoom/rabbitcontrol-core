@@ -414,13 +414,16 @@ pub(super) fn sync_host_bitrate_on_path_switch(
 ) -> Option<RelayBitrateController> {
     let had_remote_probe = host.last_remote_probe_bitrate_bps().is_some();
     host.clear_remote_probe_bitrate();
-    if (was_relay && new_kind != HostTransportKind::Relay) || had_remote_probe {
-        let restore_bps = host
-            .last_manual_bitrate_bps()
-            .unwrap_or(negotiated_initial_bitrate_bps)
-            .max(1);
-        let _ = host.on_set_bitrate(restore_bps, rc_session::proto::BitrateReason::Probe as u8);
+    let restore_bps = host
+        .last_manual_bitrate_bps()
+        .unwrap_or(negotiated_initial_bitrate_bps)
+        .max(1);
+    let is_tcp_rate_controlled = matches!(
+        new_kind,
+        HostTransportKind::Relay | HostTransportKind::TcpP2p
+    );
+    if was_relay || had_remote_probe {
+        let _ = host.on_set_bitrate(restore_bps, rc_session::proto::BitrateReason::Initial as u8);
     }
-    (new_kind == HostTransportKind::Relay)
-        .then(|| RelayBitrateController::new(host.current_bitrate_bps().max(1), now))
+    is_tcp_rate_controlled.then(|| RelayBitrateController::new(restore_bps, now))
 }

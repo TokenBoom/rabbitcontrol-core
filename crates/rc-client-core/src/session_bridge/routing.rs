@@ -1,18 +1,30 @@
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
+use rand::rngs::OsRng;
+use rand::RngCore;
 use rc_net::quic::{Identity, QuicEndpoint};
 use rc_net::{NetConfig, Role, Transport};
 use rc_session::dev_cert::{dev_server_cert_pem, DEV_CERT_PEM, DEV_KEY_PEM, DEV_SERVER_NAME};
 
 use crate::app_prefs::ConnectionMode;
+use crate::debug_log::{
+    is_debug_log_enabled, log_p2p_event, secret_fingerprint_hex4, DebugLogRole, P2pFailCause,
+};
 use crate::lan_discovery;
-use crate::p2p::{self, P2pCandidates};
-use crate::relay_transport::SessionMtlsBundle;
-use crate::signal_client::ConnectGrant;
+use crate::net_iface::{
+    discover_interfaces, format_iface_debug_fields, should_enable_physical_bypass,
+    InterfaceSnapshot, LocalInterface,
+};
+use crate::p2p::{
+    self, P2pCandidates, P2pRole, PeerPunchCooldown, PunchBudgetConfig, SharedPunchRateBudget,
+};
+use crate::relay_transport::{RelayShutdownHandle, SessionMtlsBundle};
+use crate::signal_client::{ConnectGrant, SignalClientHandle};
 use crate::switchable_transport::TransportPathKind;
+use crate::tcp_p2p::{self, TcpP2pCandidates, DEFAULT_TCP_MTLS_TIMEOUT, DEFAULT_TCP_PUNCH_TIMEOUT};
 
 use super::adapters::LanQuicTransport;
 use super::classify::is_mtls_cert_or_config_error;
@@ -377,6 +389,7 @@ pub(in crate::session_bridge) fn path_kind_from_transport_label(label: &str) -> 
     match label {
         "TCP Relay" => TransportPathKind::Relay,
         "UDP P2P" => TransportPathKind::P2p,
+        "TCP P2P" => TransportPathKind::TcpP2p,
         "UDP LAN (mTLS)" => TransportPathKind::MtlsLan,
         _ => TransportPathKind::Lan,
     }
@@ -391,7 +404,11 @@ pub(in crate::session_bridge) fn sync_relay_rtt_ctrl_for_path(
     target_bps: u32,
     now: Instant,
 ) -> Option<RelayRttController> {
-    (path_kind == TransportPathKind::Relay).then(|| RelayRttController::new(target_bps.max(1), now))
+    matches!(
+        path_kind,
+        TransportPathKind::Relay | TransportPathKind::TcpP2p
+    )
+    .then(|| RelayRttController::new(target_bps.max(1), now))
 }
 
 pub(in crate::session_bridge) fn sync_direct_bwe_ctrl_for_path(
@@ -535,6 +552,8 @@ pub(in crate::session_bridge) type LanDialResult =
     Result<(Box<dyn Transport>, Option<String>, SocketAddr), (Vec<String>, Option<String>)>;
 pub(in crate::session_bridge) type P2pDialResult =
     Result<(Box<dyn Transport>, Option<String>), (String, Option<String>)>;
+pub(in crate::session_bridge) type TcpP2pDialResult =
+    Result<(Box<dyn Transport>, RelayShutdownHandle, Option<String>), (String, Option<String>)>;
 
 enum RaceBranchOutcome {
     LanOk {
@@ -825,6 +844,9 @@ pub(in crate::session_bridge) fn build_client_p2p_candidates(
         punch_secret: grant.punch_secret.clone(),
         start_after_ms: grant.start_after_ms,
         relay_fallback_after_ms: grant.relay_fallback_after_ms,
+        track_label: Some("A"),
+        peer_device_id: (!grant.target_id.trim().is_empty()).then(|| grant.target_id.clone()),
+        ..P2pCandidates::default()
     }
 }
 
@@ -842,7 +864,11 @@ pub(in crate::session_bridge) fn dial_p2p_held_transport(
     cancel: &AtomicBool,
     punch_timeout: Duration,
 ) -> P2pDialResult {
-    let port_hold = crate::signal_client::acquire_local_udp_port_for_p2p(candidates.local_udp_port);
+    let port_hold = if candidates.outbound_interface.is_none() {
+        crate::signal_client::acquire_local_udp_port_for_p2p(candidates.local_udp_port)
+    } else {
+        crate::signal_client::acquire_local_udp_port_for_p2p(None)
+    };
     match p2p::attempt_p2p_quic_client_mtls(
         candidates,
         punch_timeout,
@@ -862,6 +888,374 @@ pub(in crate::session_bridge) fn dial_p2p_held_transport(
             let fatal_mtls = (encrypt_connection && is_mtls_cert_or_config_error(&err))
                 .then(|| format!("P2P mTLS 证书校验失败（严禁静默降级）: {err}"));
             Err((err, fatal_mtls))
+        }
+    }
+}
+
+/// 控制端双轨 UDP P2P 拨号（Track A 默认路由 + 可选 Track B 物理网卡直出旁路）。
+///
+/// 双轨强制共享同一 [`SharedPunchRateBudget`] 与同一取消原子量：
+/// 任一轨率先完成 QUIC/mTLS 建连后立即置位取消并干净 `join` 落败轨（`<= 50ms` 收敛），
+/// 确保合并发包与辅助套接字严格不翻倍。
+pub(in crate::session_bridge) fn dial_p2p_dual_track_client(
+    candidates: &P2pCandidates,
+    quic_mtls: Option<&rc_net::mtls::MtlsConfig>,
+    encrypt_connection: bool,
+    outer_cancel: &AtomicBool,
+    punch_timeout: Duration,
+    signal_client: Option<&SignalClientHandle>,
+    budget_override: Option<Arc<SharedPunchRateBudget>>,
+) -> P2pDialResult {
+    let iface_snap = discover_interfaces();
+    dial_p2p_dual_track_client_with_snapshot(
+        candidates,
+        &iface_snap,
+        quic_mtls,
+        encrypt_connection,
+        outer_cancel,
+        punch_timeout,
+        signal_client,
+        budget_override,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::session_bridge) fn dial_p2p_dual_track_client_with_snapshot(
+    candidates: &P2pCandidates,
+    iface_snap: &InterfaceSnapshot,
+    quic_mtls: Option<&rc_net::mtls::MtlsConfig>,
+    encrypt_connection: bool,
+    outer_cancel: &AtomicBool,
+    punch_timeout: Duration,
+    signal_client: Option<&SignalClientHandle>,
+    budget_override: Option<Arc<SharedPunchRateBudget>>,
+) -> P2pDialResult {
+    let bypass_iface = should_enable_physical_bypass(iface_snap, Some(candidates.self_nat_type));
+    if is_debug_log_enabled() {
+        let fields = format_iface_debug_fields(iface_snap, bypass_iface.as_ref());
+        log_p2p_event(
+            DebugLogRole::Client,
+            &candidates.session_id,
+            "IFACE",
+            &fields,
+        );
+    }
+
+    let shared_budget = budget_override
+        .or_else(|| candidates.budget.clone())
+        .unwrap_or_else(|| {
+            let cfg = PeerPunchCooldown::global().select_budget_for_peer_session(
+                candidates.peer_device_id.as_deref(),
+                Some(&candidates.session_id),
+                PunchBudgetConfig::standard(),
+                Instant::now(),
+            );
+            Arc::new(SharedPunchRateBudget::new(cfg))
+        });
+
+    let mut track_a = candidates.clone();
+    track_a.outbound_interface = None;
+    track_a.track_label = Some("A");
+    track_a.budget = Some(Arc::clone(&shared_budget));
+
+    let Some(phys_iface) = bypass_iface else {
+        return dial_p2p_held_transport(
+            &track_a,
+            quic_mtls,
+            encrypt_connection,
+            outer_cancel,
+            punch_timeout,
+        );
+    };
+
+    let track_cancel = Arc::new(AtomicBool::new(outer_cancel.load(Ordering::Acquire)));
+    if track_cancel.load(Ordering::Acquire) {
+        return Err(("UDP P2P 双轨拨号已取消".to_string(), None));
+    }
+
+    let mut track_b = candidates.clone();
+    track_b.outbound_interface = Some(phys_iface.clone());
+    track_b.track_label = Some("B");
+    track_b.budget = Some(Arc::clone(&shared_budget));
+    track_b.local_udp_port = None;
+
+    let (tx, rx) = mpsc::sync_channel::<(&'static str, P2pDialResult)>(2);
+    std::thread::scope(|scope| {
+        let tx_a = tx.clone();
+        let cancel_a = Arc::clone(&track_cancel);
+        let track_a_ref = &track_a;
+        scope.spawn(move || {
+            let res = dial_p2p_held_transport(
+                track_a_ref,
+                quic_mtls,
+                encrypt_connection,
+                &cancel_a,
+                punch_timeout,
+            );
+            let _ = tx_a.send(("A", res));
+        });
+
+        let tx_b = tx;
+        let cancel_b = Arc::clone(&track_cancel);
+        let track_a_port = track_a.local_udp_port;
+        scope.spawn(move || {
+            let mut b_cands = track_b;
+            if let Some(sc) = signal_client {
+                let probe_timeout = Duration::from_millis(600).min(punch_timeout);
+                if let Some((probed_port, _obs_pub)) =
+                    sc.probe_udp_external_addr_on_interface(&phys_iface, probe_timeout, &cancel_b)
+                {
+                    if Some(probed_port) != track_a_port {
+                        b_cands.local_udp_port = Some(probed_port);
+                    }
+                }
+            }
+            if cancel_b.load(Ordering::Acquire) {
+                let _ = tx_b.send(("B", Err(("Track B 已取消".to_string(), None))));
+                return;
+            }
+            let res = dial_p2p_held_transport(
+                &b_cands,
+                quic_mtls,
+                encrypt_connection,
+                &cancel_b,
+                punch_timeout,
+            );
+            let _ = tx_b.send(("B", res));
+        });
+
+        let mut received = 0usize;
+        let mut errors: Vec<String> = Vec::with_capacity(2);
+        let mut fatal_mtls: Option<String> = None;
+        let mut winner: Option<(Box<dyn Transport>, Option<String>)> = None;
+
+        while received < 2 {
+            if outer_cancel.load(Ordering::Acquire) {
+                track_cancel.store(true, Ordering::Release);
+            }
+            match rx.recv_timeout(Duration::from_millis(5)) {
+                Ok((track, Ok((transport, fp)))) => {
+                    received += 1;
+                    track_cancel.store(true, Ordering::Release);
+                    if winner.is_none() {
+                        if is_debug_log_enabled() {
+                            log_p2p_event(
+                                DebugLogRole::Client,
+                                &candidates.session_id,
+                                "SUMMARY",
+                                &format!(
+                                    "tier=udp_p2p ok=1 winner_track={track} total_pkts={} aux_reserved={}",
+                                    shared_budget.total_packets_taken(),
+                                    shared_budget.total_aux_reserved(),
+                                ),
+                            );
+                        }
+                        winner = Some((transport, fp));
+                    }
+                }
+                Ok((track, Err((err, fatal)))) => {
+                    received += 1;
+                    if fatal_mtls.is_none() && fatal.is_some() {
+                        fatal_mtls = fatal;
+                        track_cancel.store(true, Ordering::Release);
+                    }
+                    errors.push(format!("Track {track}: {err}"));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        if let Some(win) = winner {
+            return Ok(win);
+        }
+        if let Some(fatal) = fatal_mtls {
+            return Err((errors.join("；"), Some(fatal)));
+        }
+        Err((errors.join("；"), None))
+    })
+}
+
+fn next_tcp_punch_nonce(is_track_b: bool) -> String {
+    let mut bytes = [0u8; 8];
+    OsRng.fill_bytes(&mut bytes);
+    let prefix = if is_track_b { 'b' } else { 'a' };
+    format!("{prefix}-{:016x}", u64::from_be_bytes(bytes))
+}
+
+fn dial_tcp_p2p_client_once(
+    grant: &ConnectGrant,
+    sig: &SignalClientHandle,
+    bundle: &SessionMtlsBundle,
+    outbound_iface: Option<&LocalInterface>,
+    cancel: &Arc<AtomicBool>,
+    punch_timeout: Duration,
+) -> TcpP2pDialResult {
+    const TCP_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+    const TCP_COORD_TIMEOUT: Duration = Duration::from_millis(4_000);
+
+    if cancel.load(Ordering::Acquire) {
+        return Err(("TCP P2P 已取消".to_string(), None));
+    }
+
+    let probe = sig
+        .probe_tcp_external_addr(outbound_iface, TCP_PROBE_TIMEOUT, cancel)
+        .map_err(|e| (format!("TCP P2P 外网探测失败: {e}"), None))?;
+
+    let pub_addrs = vec![probe.observed_tcp_addr.to_string()];
+    let lan_tcp_addrs =
+        sig.current_lan_addrs_for_port(probe.local_tcp_port, probe.observed_tcp_addr.is_ipv6());
+
+    let conn_gen = sig.signal_conn_gen();
+    let attempt_nonce = next_tcp_punch_nonce(outbound_iface.is_some());
+    sig.send_tcp_punch_offer_with_nonce(
+        &grant.target_id,
+        &grant.session_id,
+        pub_addrs.clone(),
+        lan_tcp_addrs,
+        Some(&attempt_nonce),
+    )
+    .map_err(|e| (format!("发送 tcp_punch_offer 失败: {e}"), None))?;
+
+    let coord = sig
+        .wait_tcp_punch_coord_with_nonce(
+            &grant.session_id,
+            Some(&attempt_nonce),
+            Some(conn_gen),
+            TCP_COORD_TIMEOUT,
+            cancel,
+        )
+        .ok_or_else(|| {
+            if cancel.load(Ordering::Acquire) {
+                ("TCP P2P 协调已取消".to_string(), None)
+            } else {
+                ("等待服务端 tcp_punch_coord 超时".to_string(), None)
+            }
+        })?;
+
+    if is_debug_log_enabled() {
+        let secret_fp = secret_fingerprint_hex4(&coord.punch_secret);
+        let iface_name = outbound_iface.map_or("default", |i| i.name.as_str());
+        log_p2p_event(
+            DebugLogRole::Client,
+            &grant.session_id,
+            "COORD",
+            &format!(
+                "tier=tcp_p2p role={} peer={} iface={iface_name} pub_cnt={} lan_cnt={} start_after_ms={} secret_fp={secret_fp}",
+                coord.role,
+                coord.peer_id,
+                coord.peer_public_tcp_addrs.len(),
+                coord.peer_lan_tcp_addrs.len(),
+                coord.start_after_ms.unwrap_or(0),
+            ),
+        );
+    }
+
+    let tcp_cands = TcpP2pCandidates {
+        session_id: coord.session_id.clone(),
+        punch_secret: coord.punch_secret.clone(),
+        peer_public_tcp_addrs: coord.peer_public_tcp_addrs,
+        peer_lan_tcp_addrs: coord.peer_lan_tcp_addrs,
+        self_public_addrs: pub_addrs,
+        local_tcp_port: Some(probe.local_tcp_port),
+        observed_public_tcp_addr: Some(probe.observed_tcp_addr),
+        probe_ms: Some(probe.rtt_ms),
+        start_after_ms: coord.start_after_ms,
+        outbound_interface: outbound_iface.cloned(),
+        peer_device_id: (!grant.target_id.trim().is_empty()).then(|| grant.target_id.clone()),
+    };
+
+    match tcp_p2p::attempt_tcp_p2p_mtls(
+        P2pRole::Client,
+        &tcp_cands,
+        punch_timeout,
+        DEFAULT_TCP_MTLS_TIMEOUT,
+        Arc::clone(cancel),
+        bundle.clone(),
+    ) {
+        Ok(conn) => {
+            let shutdown = conn.shutdown_handle();
+            let fp = conn
+                .peer_mtls_identity()
+                .map(|id| id.cert_fingerprint_sha256.clone());
+            Ok((Box::new(conn) as Box<dyn Transport>, shutdown, fp))
+        }
+        Err(err) => {
+            let fatal_mtls = (err.cause == P2pFailCause::MtlsVerifyFailed)
+                .then(|| format!("TCP P2P mTLS 证书校验失败（严禁静默降级）: {err}"));
+            Err((err.to_string(), fatal_mtls))
+        }
+    }
+}
+
+/// 控制端 Tier 2b TCP P2P 直连拨号（强制双向 mTLS，支持默认路由与物理网卡旁路 Track B 兜底）。
+pub(in crate::session_bridge) fn dial_tcp_p2p_client(
+    grant: &ConnectGrant,
+    signal_client: Option<&SignalClientHandle>,
+    peer_bundle: Option<&SessionMtlsBundle>,
+    cancel: Arc<AtomicBool>,
+    punch_timeout: Option<Duration>,
+) -> TcpP2pDialResult {
+    let iface_snap = discover_interfaces();
+    dial_tcp_p2p_client_with_snapshot(
+        grant,
+        &iface_snap,
+        signal_client,
+        peer_bundle,
+        cancel,
+        punch_timeout,
+    )
+}
+
+pub(in crate::session_bridge) fn dial_tcp_p2p_client_with_snapshot(
+    grant: &ConnectGrant,
+    iface_snap: &InterfaceSnapshot,
+    signal_client: Option<&SignalClientHandle>,
+    peer_bundle: Option<&SessionMtlsBundle>,
+    cancel: Arc<AtomicBool>,
+    punch_timeout: Option<Duration>,
+) -> TcpP2pDialResult {
+    if cancel.load(Ordering::Acquire) {
+        return Err(("TCP P2P 已取消".to_string(), None));
+    }
+    let Some(sig) = signal_client else {
+        return Err(("缺少信令客户端，跳过 TCP P2P".to_string(), None));
+    };
+    let Some(bundle) = peer_bundle else {
+        return Err(("缺少 mTLS 设备证书，跳过 TCP P2P".to_string(), None));
+    };
+    if grant.target_id.trim().is_empty() || grant.session_id.trim().is_empty() {
+        return Err(("缺少会话或目标设备标识，跳过 TCP P2P".to_string(), None));
+    }
+
+    let timeout = punch_timeout.unwrap_or(DEFAULT_TCP_PUNCH_TIMEOUT);
+    match dial_tcp_p2p_client_once(grant, sig, bundle, None, &cancel, timeout) {
+        Ok(win) => Ok(win),
+        Err((err_a, Some(fatal))) => Err((err_a, Some(fatal))),
+        Err((err_a, None)) => {
+            if cancel.load(Ordering::Acquire) {
+                return Err((err_a, None));
+            }
+            if let Some(phys_iface) =
+                should_enable_physical_bypass(iface_snap, Some(grant.self_nat_type))
+            {
+                match dial_tcp_p2p_client_once(
+                    grant,
+                    sig,
+                    bundle,
+                    Some(&phys_iface),
+                    &cancel,
+                    timeout,
+                ) {
+                    Ok(win) => Ok(win),
+                    Err((err_b, fatal_b)) => Err((
+                        format!("{err_a}；Track B({}) {err_b}", phys_iface.name),
+                        fatal_b,
+                    )),
+                }
+            } else {
+                Err((err_a, None))
+            }
         }
     }
 }

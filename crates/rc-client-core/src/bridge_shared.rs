@@ -166,3 +166,116 @@ pub fn classify_relay_connect_error(
     let _ = (encrypt_connection, had_outer_mtls);
     format!("中继连接失败：{raw}")
 }
+
+/// 会话内重探（UDP → TCP P2P 回退）双端对齐的 UDP 阶段统一预算（2.5s）。
+pub(crate) const REPROBE_UDP_PHASE_BUDGET: std::time::Duration =
+    std::time::Duration::from_millis(2_500);
+
+/// 会话内重探启用 TCP 回退时的 QUIC 握手超时上限（1.5s），防止单边超时拖慢 TCP 同步波次。
+pub(crate) const REPROBE_QUIC_HANDSHAKE_CAP: std::time::Duration =
+    std::time::Duration::from_millis(1_500);
+
+/// 会话内重探 UDP 阶段提前失败后，等待对齐 `udp_phase_end` 的单次取消检查切片（25ms）。
+pub(crate) const REPROBE_PHASE_WAIT_SLICE: std::time::Duration =
+    std::time::Duration::from_millis(25);
+
+/// 会话内重探阶段调度决策（控制端与被控端严格对称）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReprobePhasePlan {
+    /// `udp_upgrade_only` 模式下任一端为 `UdpBlocked` 时立即中止重探，不执行无效 UDP 打洞。
+    pub bail_udp_upgrade_blocked: bool,
+    /// 本端满足 TCP P2P 重探条件（非仅 UDP 升迁、具备 mTLS 证书且对端提供 TCP 候选）。
+    pub tcp_reprobe_eligible: bool,
+    /// 跳过 UDP 阶段直接进入 TCP P2P（或任一端 `UdpBlocked` 时跳过无效 UDP 打洞）。
+    pub skip_udp_for_tcp: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_in_session_reprobe_phases(
+    udp_upgrade_only: bool,
+    prefer_tcp: bool,
+    self_nat_type: crate::nat::NatType,
+    peer_nat_type: crate::nat::NatType,
+    self_udp_addrs_empty: bool,
+    peer_udp_addrs_empty: bool,
+    has_mtls_bundle: bool,
+    peer_tcp_addrs_empty: bool,
+) -> ReprobePhasePlan {
+    let either_udp_blocked = self_nat_type == crate::nat::NatType::UdpBlocked
+        || peer_nat_type == crate::nat::NatType::UdpBlocked;
+    if udp_upgrade_only && either_udp_blocked {
+        return ReprobePhasePlan {
+            bail_udp_upgrade_blocked: true,
+            tcp_reprobe_eligible: false,
+            skip_udp_for_tcp: true,
+        };
+    }
+
+    let tcp_reprobe_eligible = !udp_upgrade_only && has_mtls_bundle && !peer_tcp_addrs_empty;
+    let missing_udp_cands = self_udp_addrs_empty || peer_udp_addrs_empty;
+    let skip_udp_for_tcp = (!udp_upgrade_only && (prefer_tcp || either_udp_blocked))
+        || (tcp_reprobe_eligible && missing_udp_cands);
+
+    ReprobePhasePlan {
+        bail_udp_upgrade_blocked: false,
+        tcp_reprobe_eligible,
+        skip_udp_for_tcp,
+    }
+}
+
+/// 当启用 TCP P2P 回退时，将 UDP 阶段的打洞预算与 QUIC 握手超时统一收紧到
+/// `REPROBE_UDP_PHASE_BUDGET`（2.5s）及 `min(remaining, REPROBE_QUIC_HANDSHAKE_CAP(1.5s))`，
+/// 确保双端在相同时间窗口内结束 UDP 阶段。
+pub(crate) fn capped_reprobe_udp_timeouts(
+    mut budget_cfg: crate::p2p::PunchBudgetConfig,
+    udp_phase_end: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> (
+    crate::p2p::PunchBudgetConfig,
+    std::time::Duration,
+    std::time::Duration,
+) {
+    if let Some(phase_end) = udp_phase_end {
+        let rem = phase_end.saturating_duration_since(now);
+        let capped_punch = budget_cfg
+            .max_duration
+            .map_or(REPROBE_UDP_PHASE_BUDGET, |d| {
+                d.min(REPROBE_UDP_PHASE_BUDGET)
+            })
+            .min(rem);
+        budget_cfg.max_duration = Some(capped_punch);
+        let quic_timeout = rem.min(REPROBE_QUIC_HANDSHAKE_CAP);
+        (budget_cfg, capped_punch, quic_timeout)
+    } else {
+        let punch_timeout = budget_cfg
+            .max_duration
+            .unwrap_or(crate::p2p::DEFAULT_PUNCH_TIMEOUT);
+        (
+            budget_cfg,
+            punch_timeout,
+            crate::p2p::DEFAULT_QUIC_HANDSHAKE_TIMEOUT,
+        )
+    }
+}
+
+/// 当 UDP 重探阶段在 `udp_phase_end` 之前提前失败且即将回退 TCP P2P 时，
+/// 以 25ms 可取消切片等待至 `udp_phase_end`，确保双端同步发起 TCP 同时打开波次。
+/// 等待期间若 `cancel` 置位返回 `false`，否则到达 `udp_phase_end` 后返回 `true`。
+pub(crate) fn wait_until_reprobe_udp_phase_end(
+    udp_phase_end: std::time::Instant,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> bool {
+    loop {
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        let Some(rem) = udp_phase_end.checked_duration_since(std::time::Instant::now()) else {
+            return true;
+        };
+        std::thread::sleep(rem.min(REPROBE_PHASE_WAIT_SLICE));
+    }
+}
+
+#[cfg(test)]
+#[path = "bridge_shared_tests.rs"]
+mod tests;

@@ -68,6 +68,7 @@ pub(in crate::session_bridge) struct SessionThreadArgs<'a> {
     pub(in crate::session_bridge) still_refine_metrics:
         Arc<Mutex<crate::still_refine::StillRefineMetrics>>,
     pub(in crate::session_bridge) scroll_state: Arc<ScrollDispatchState>,
+    pub(in crate::session_bridge) external_network_gen: Arc<AtomicU64>,
 }
 
 /// 单拍驱动循环控制流指令（精确对应主 `while` 循环中的继续 / `continue` / `break` / 早退 `return Err`）。
@@ -185,6 +186,11 @@ pub(in crate::session_bridge) struct SessionLoopState<'a> {
     pub(super) degrade_rx: Option<mpsc::Receiver<Result<CandidateTransport, String>>>,
     pub(super) reprobe_rx: Option<mpsc::Receiver<Result<CandidateTransport, String>>>,
     pub(super) reprobe_answer_tx: Option<mpsc::Sender<SwitchControlMsg>>,
+    pub(super) external_network_gen: Arc<AtomicU64>,
+    pub(super) last_seen_external_network_gen: u64,
+    pub(super) last_seen_signal_network_gen: u64,
+    pub(super) next_reprobe_uses_net_change_budget: bool,
+    pub(super) inflight_reprobe_is_udp_upgrade: bool,
 
     pub(super) last_manual_bitrate_bps: Option<u32>,
     pub(super) pending_manual_bitrate_sync: bool,
@@ -474,11 +480,23 @@ impl<'a> SessionLoopState<'a> {
             || path_kind_from_transport_label(est.transport_label),
             |h| h.active_kind(),
         );
-        let path_monitor = RuntimePathMonitor::with_initial_path(
+        let mut path_monitor = RuntimePathMonitor::with_initial_path(
             HysteresisConfig::default(),
             active_path_kind,
             Instant::now(),
         );
+        if args.cfg.relay_grant.as_ref().is_some_and(|g| {
+            g.self_nat_type == crate::nat::NatType::UdpBlocked
+                || g.peer_nat_type == crate::nat::NatType::UdpBlocked
+        }) {
+            path_monitor.set_udp_blocked(true);
+        }
+        let last_seen_external_network_gen = args.external_network_gen.load(Ordering::Acquire);
+        let last_seen_signal_network_gen = args
+            .cfg
+            .signal_client
+            .as_ref()
+            .map_or(0, |sc| sc.network_generation());
         let last_seen_committed = est
             .switch_handle
             .as_ref()
@@ -597,6 +615,11 @@ impl<'a> SessionLoopState<'a> {
             degrade_rx: None,
             reprobe_rx: None,
             reprobe_answer_tx: None,
+            external_network_gen: args.external_network_gen,
+            last_seen_external_network_gen,
+            last_seen_signal_network_gen,
+            next_reprobe_uses_net_change_budget: false,
+            inflight_reprobe_is_udp_upgrade: false,
             last_manual_bitrate_bps: None,
             pending_manual_bitrate_sync: false,
             desired_stream_size: None,

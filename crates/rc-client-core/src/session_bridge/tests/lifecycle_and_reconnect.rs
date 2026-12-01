@@ -66,6 +66,7 @@ fn detach_and_abort_returns_within_bounded_max_wait_for_stuck_thread() {
         base_config: UiSessionConfig::default(),
         layer_lease: Arc::new(Mutex::new(None)),
         upgrade_surface: Arc::new(Mutex::new(None)),
+        external_network_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         thread: Some(stuck_thread),
     };
 
@@ -303,6 +304,7 @@ fn detach_and_abort_waits_graceful_window_before_triggering_force_disconnect() {
         base_config: UiSessionConfig::default(),
         layer_lease: Arc::new(Mutex::new(None)),
         upgrade_surface: Arc::new(Mutex::new(None)),
+        external_network_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         thread: Some(graceful_thread),
     };
 
@@ -371,6 +373,7 @@ fn detach_and_abort_waits_graceful_window_before_triggering_force_disconnect() {
         base_config: UiSessionConfig::default(),
         layer_lease: Arc::new(Mutex::new(None)),
         upgrade_surface: Arc::new(Mutex::new(None)),
+        external_network_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         thread: Some(force_thread),
     };
 
@@ -974,6 +977,7 @@ fn session_loop_auth_phase_isolation_bitrate_cache_rebuilt_replay_path_switch_an
             crate::still_refine::StillRefineMetrics::default(),
         )),
         scroll_state: Arc::new(ScrollDispatchState::new()),
+        external_network_gen: Arc::new(AtomicU64::new(0)),
     };
 
     let est = EstablishedSession {
@@ -1306,6 +1310,7 @@ fn session_command_request_idr_sends_idr_when_streaming_and_ignores_otherwise() 
             crate::still_refine::StillRefineMetrics::default(),
         )),
         scroll_state: Arc::new(ScrollDispatchState::new()),
+        external_network_gen: Arc::new(AtomicU64::new(0)),
     };
 
     let est = EstablishedSession {

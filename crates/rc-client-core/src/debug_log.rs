@@ -4,7 +4,7 @@
 //! - 默认关闭（`debug_log_enabled = false`），热路径仅做单次 `AtomicBool::load(Relaxed)` 检查，
 //!   **零文件打开、零线程派生、零字符串分配**；
 //! - 开启后（支持运行期热开关与 `RC_DEBUG_LOG=1` 环境变量覆盖），由懒加载后台单线程
-//!   `rc-debug-log` 经有界 `sync_channel(256)` 异步写盘（队列满静默丢弃日志行，绝不阻塞媒体循环），
+//!   `rc-debug-log` 经有界 `sync_channel(512)` 异步写盘（队列满静默丢弃日志行，绝不阻塞媒体循环），
 //!   分别写入 `<logs_dir>/debug-host.log` 与 `<logs_dir>/debug-client.log`（单文件上限 `16 MiB` 自动轮转 1 份备份）。
 
 use std::fs::{self, OpenOptions};
@@ -29,13 +29,86 @@ pub const CLIENT_DEBUG_LOG_FILE: &str = "debug-client.log";
 /// 单文件自动轮转上限（16 MiB，保留 `.1` 备份，单角色磁盘上限 ≤ 32 MiB）。
 const MAX_DEBUG_LOG_BYTES: u64 = 16 * 1024 * 1024;
 /// 异步写盘通道容量（满时丢弃日志行，绝不阻塞媒体主循环）。
-const LOG_CHANNEL_CAPACITY: usize = 256;
+const LOG_CHANNEL_CAPACITY: usize = 512;
 /// 1 秒对账采样周期。
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
 static DEBUG_LOG_ENABLED: AtomicBool = AtomicBool::new(false);
 static ENV_OVERRIDE_CACHE: OnceLock<bool> = OnceLock::new();
-static WRITER_TX: OnceLock<SyncSender<(DebugLogRole, String)>> = OnceLock::new();
+static WRITER_TX: OnceLock<SyncSender<(PathBuf, String)>> = OnceLock::new();
+
+/// P2P 建连、打洞、升级与回退的结构化根因分类码。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum P2pFailCause {
+    /// 成功建立或完成目标阶段。
+    Ok,
+    /// 出站代理启用，按策略跳过 P2P 直连。
+    ProxyBypass,
+    /// 缺少可用的对端候选地址。
+    NoCandidates,
+    /// 本地打洞端口租约不匹配或已漂移。
+    PortLeaseMismatch,
+    /// 本端 UDP 被防火墙或网络策略阻断。
+    UdpBlockedSelf,
+    /// 对端 UDP 被防火墙或网络策略阻断。
+    UdpBlockedPeer,
+    /// 疑似 TUN/VPN 虚拟网卡劫持或路由异常。
+    TunHijackSuspected,
+    /// 发包后持续无任何回包（黑洞）。
+    NoRxBlackhole,
+    /// 仅单向收到对端报文，无法完成双向确认。
+    OneWayRxOnly,
+    /// 打洞密钥或会话鉴权不匹配。
+    AuthOrSessionMismatch,
+    /// 对端信令状态过期或已离线。
+    PeerStaleOrOffline,
+    /// QUIC 握手超时。
+    QuicHandshakeTimeout,
+    /// 双向 mTLS 证书链或 SAN 校验失败。
+    MtlsVerifyFailed,
+    /// TCP 外网地址探测失败。
+    TcpProbeFailed,
+    /// 对端不支持 TCP P2P 直连能力。
+    TcpPeerUnsupported,
+    /// TCP 同时打开 / 打洞建连超时。
+    TcpPunchTimeout,
+    /// TCP `RCPT` 鉴权握手失败。
+    TcpRcptFailed,
+    /// 因其他竞速路径率先胜出而被取消。
+    CancelledByWinner,
+    /// 因新会话抢占接管而被取消。
+    CancelledByTakeover,
+    /// 因用户主动断开或取消而中止。
+    CancelledByUser,
+}
+
+impl P2pFailCause {
+    /// 返回稳定的小写蛇形根因字符串标识（用于日志聚合与对账）。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::ProxyBypass => "proxy_bypass",
+            Self::NoCandidates => "no_candidates",
+            Self::PortLeaseMismatch => "port_lease_mismatch",
+            Self::UdpBlockedSelf => "udp_blocked_self",
+            Self::UdpBlockedPeer => "udp_blocked_peer",
+            Self::TunHijackSuspected => "tun_hijack_suspected",
+            Self::NoRxBlackhole => "no_rx_blackhole",
+            Self::OneWayRxOnly => "one_way_rx_only",
+            Self::AuthOrSessionMismatch => "auth_or_session_mismatch",
+            Self::PeerStaleOrOffline => "peer_stale_or_offline",
+            Self::QuicHandshakeTimeout => "quic_handshake_timeout",
+            Self::MtlsVerifyFailed => "mtls_verify_failed",
+            Self::TcpProbeFailed => "tcp_probe_failed",
+            Self::TcpPeerUnsupported => "tcp_peer_unsupported",
+            Self::TcpPunchTimeout => "tcp_punch_timeout",
+            Self::TcpRcptFailed => "tcp_rcpt_failed",
+            Self::CancelledByWinner => "cancelled_by_winner",
+            Self::CancelledByTakeover => "cancelled_by_takeover",
+            Self::CancelledByUser => "cancelled_by_user",
+        }
+    }
+}
 
 /// 调试日志归属角色（决定落盘文件名）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,12 +157,73 @@ pub fn set_debug_log_enabled(enabled: bool) {
 /// 查询当前调试日志是否处于开启状态（热路径仅一次 `Relaxed` 原子读）。
 #[inline]
 pub fn is_debug_log_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = tests::test_enabled_override() {
+        return enabled;
+    }
     DEBUG_LOG_ENABLED.load(Ordering::Relaxed) || env_override_enabled()
 }
 
 /// 返回当前生效的调试日志目录（与 `config_paths::logs_dir()` 一致）。
 pub fn debug_log_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(dir) = tests::test_log_dir_override() {
+        return dir;
+    }
     config_paths::logs_dir()
+}
+
+/// 计算敏感密钥/令牌的 4 位小写十六进制 SHA-256 指纹（空串返回 `"-"`），绝不泄露明文。
+pub fn secret_fingerprint_hex4(secret: &str) -> String {
+    if secret.trim().is_empty() {
+        return "-".to_string();
+    }
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(secret.as_bytes());
+    format!("{:02x}{:02x}", digest[0], digest[1])
+}
+
+fn sanitize_single_line(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(' ');
+            }
+            '\n' => out.push(' '),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// 记录一条结构化 P2P 根因诊断事件（仅在调试日志开启时生效；关闭时零堆分配直接返回）。
+pub fn log_p2p_event(role: DebugLogRole, sid: &str, stage: &str, fields: &str) {
+    if !is_debug_log_enabled() {
+        return;
+    }
+    let role_str = match role {
+        DebugLogRole::Host => "HOST",
+        DebugLogRole::Client => "CLIENT",
+    };
+    let clean_sid = sanitize_single_line(sid);
+    let clean_stage = sanitize_single_line(stage);
+    let clean_fields = sanitize_single_line(fields);
+    enqueue_line(
+        role,
+        format!(
+            "{} [P2P {}] sid={} stage={} {}",
+            format_wall_clock_now(),
+            role_str,
+            clean_sid,
+            clean_stage,
+            clean_fields
+        ),
+    );
 }
 
 /// 记录一条被控端离散控制事件（如 `SetBitrate` / `IdrRequest` / `Reconfigure`），仅在调试日志开启时生效。
@@ -115,19 +249,19 @@ pub fn log_client_event(msg: &str) {
 }
 
 fn enqueue_line(role: DebugLogRole, line: String) {
+    let path = debug_log_dir().join(role.file_name());
     let tx = WRITER_TX.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<(DebugLogRole, String)>(LOG_CHANNEL_CAPACITY);
+        let (tx, rx) = mpsc::sync_channel::<(PathBuf, String)>(LOG_CHANNEL_CAPACITY);
         let _ = std::thread::Builder::new()
             .name("rc-debug-log".to_string())
             .spawn(move || {
-                while let Ok((role, text)) = rx.recv() {
-                    let path = debug_log_dir().join(role.file_name());
+                while let Ok((path, text)) = rx.recv() {
                     write_line_with_rotation(&path, &text, MAX_DEBUG_LOG_BYTES);
                 }
             });
         tx
     });
-    let _ = tx.try_send((role, line));
+    let _ = tx.try_send((path, line));
 }
 
 fn write_line_with_rotation(path: &Path, line: &str, max_bytes: u64) {

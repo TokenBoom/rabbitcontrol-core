@@ -35,9 +35,16 @@ impl SessionLoopCtx<'_> {
         if let Some(worker) = busy_lan_worker {
             worker.pause_and_sync();
         }
+        if let Some(ref sw_rt) = self.switch_rt {
+            sw_rt.bg_cancel.store(true, Ordering::Release);
+        }
         match self.transport_kind {
             HostTransportKind::P2p => {
                 self.detached_reason = Some("P2P 连接已断开".to_string());
+                return LoopControl::Break;
+            }
+            HostTransportKind::TcpP2p => {
+                self.detached_reason = Some("TCP P2P 连接已断开".to_string());
                 return LoopControl::Break;
             }
             HostTransportKind::Relay => {

@@ -353,3 +353,24 @@ pub(super) fn collect_local_public_ips(
     }
     out
 }
+
+pub(super) fn sanitize_tcp_candidate_addrs(addrs: Vec<String>) -> Vec<String> {
+    let mut trimmed = Vec::with_capacity(addrs.len());
+    for raw in addrs {
+        let t = raw.trim();
+        if !t.is_empty() && !trimmed.iter().any(|existing: &String| existing == t) {
+            trimmed.push(t.to_string());
+        }
+    }
+    sanitize_lan_addrs(&trimmed)
+}
+
+pub(super) fn encode_probe_token_hex(token: [u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(32);
+    for b in token {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}

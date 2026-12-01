@@ -7,6 +7,10 @@ use std::time::{Duration, Instant};
 use rc_net::quic::QuicEndpoint;
 use rc_net::Transport;
 
+use crate::debug_log::{
+    is_debug_log_enabled, log_p2p_event, secret_fingerprint_hex4, DebugLogRole,
+};
+use crate::nat::NatType;
 use crate::p2p::{self, P2pCandidates};
 use crate::relay_transport::SessionMtlsBundle;
 use crate::signal_client::RelayIncoming;
@@ -24,7 +28,8 @@ use super::session_loop::drive_ui_host_session_with_switch_and_tracking;
 use super::transport_dial::{
     build_and_handshake_transport, build_host_p2p_candidates, dial_relay_for_incoming,
     is_p2p_handshake_fallback_eligible, maybe_rotate_password_after_session, rebuild_host_p2p_mtls,
-    EstablishedIncomingHost, HandshakeTransportOutcome,
+    spawn_host_tcp_p2p_responder, EstablishedIncomingHost, HandshakeTransportOutcome,
+    PendingP2pTransport,
 };
 use super::types::{
     ActiveControllerPeerHints, ActiveRelayInterrupt, AuthRuntimeState, HostControllerTracking,
@@ -67,13 +72,21 @@ fn try_poll_for_first_hello(
     }
 }
 
-type PendingP2pTransport = (
-    Box<dyn Transport>,
-    HostTransportKind,
-    String,
-    Option<String>,
-);
 type RelayDialRx = mpsc::Receiver<Option<(Box<dyn Transport>, HostTransportKind, String)>>;
+
+fn pending_to_candidate(pending: PendingP2pTransport, require_mtls: bool) -> CandidateTransport {
+    let mtls_verified = if pending.kind == TransportPathKind::TcpP2p {
+        pending.peer_cert_fingerprint.is_some()
+    } else {
+        !require_mtls || pending.peer_cert_fingerprint.is_some()
+    };
+    CandidateTransport {
+        transport: pending.transport,
+        kind: pending.kind,
+        mtls_verified,
+        peer_cert_fingerprint: pending.peer_cert_fingerprint,
+    }
+}
 
 fn validate_incoming_p2p_mtls(
     auth_snapshot: &AuthRuntimeState,
@@ -123,6 +136,7 @@ fn spawn_initial_p2p_dial(
     is_owner_connection: bool,
     session_cancel: Arc<AtomicBool>,
     bg_cancel: Arc<AtomicBool>,
+    udp_cancel: Arc<AtomicBool>,
 ) -> mpsc::Receiver<Option<PendingP2pTransport>> {
     let (tx, rx) = mpsc::channel();
     let punch_timeout = if has_relay {
@@ -142,10 +156,14 @@ fn spawn_initial_p2p_dial(
             let comb_w = Arc::clone(&combined_cancel);
             let sc_w = Arc::clone(&session_cancel);
             let bg_w = Arc::clone(&bg_cancel);
+            let uc_w = Arc::clone(&udp_cancel);
             let ws_w = Arc::clone(&watch_stop);
             let watcher = thread::spawn(move || {
                 while !ws_w.load(Ordering::Acquire) {
-                    if sc_w.load(Ordering::Acquire) || bg_w.load(Ordering::Acquire) {
+                    if sc_w.load(Ordering::Acquire)
+                        || bg_w.load(Ordering::Acquire)
+                        || uc_w.load(Ordering::Acquire)
+                    {
                         comb_w.store(true, Ordering::Release);
                         break;
                     }
@@ -168,12 +186,12 @@ fn spawn_initial_p2p_dial(
                         .peer_mtls_identity()
                         .map(|id| id.cert_fingerprint_sha256);
                     let held_p2p = crate::signal_client::P2pHeldTransport::new(p2p_conn, port_hold);
-                    Some((
-                        Box::new(held_p2p) as Box<dyn Transport>,
-                        HostTransportKind::P2p,
-                        format!("设备 {peer_id} (P2P 直连)"),
-                        fp,
-                    ))
+                    Some(PendingP2pTransport {
+                        transport: Box::new(held_p2p) as Box<dyn Transport>,
+                        kind: TransportPathKind::P2p,
+                        peer_label: TransportPathKind::P2p.host_label(&peer_id),
+                        peer_cert_fingerprint: fp,
+                    })
                 }
                 Err(_) => {
                     drop(port_hold);
@@ -241,8 +259,12 @@ fn spawn_initial_relay_dial(
     rx
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_bg_p2p_upgrade_bridge(
-    bg_rx: mpsc::Receiver<Option<PendingP2pTransport>>,
+    mut udp_rx: Option<mpsc::Receiver<Option<PendingP2pTransport>>>,
+    mut tcp_rx: Option<mpsc::Receiver<Option<PendingP2pTransport>>>,
+    udp_cancel: Arc<AtomicBool>,
+    tcp_cancel: Arc<AtomicBool>,
     sw_handle: SwitchHandle,
     require_mtls: bool,
     bg_cancel: Arc<AtomicBool>,
@@ -253,35 +275,59 @@ fn spawn_bg_p2p_upgrade_bridge(
     let _ = thread::Builder::new()
         .name("rc-host-bg-p2p-upgrade".to_string())
         .spawn(move || {
-            while !bg_cancel.load(Ordering::Acquire)
+            while (udp_rx.is_some() || tcp_rx.is_some())
+                && !bg_cancel.load(Ordering::Acquire)
                 && !session_cancel.load(Ordering::Acquire)
                 && !disconnect_flag.load(Ordering::Acquire)
                 && !stop_flag.load(Ordering::Acquire)
             {
-                match bg_rx.recv_timeout(Duration::from_millis(50)) {
-                    Ok(Some((t, _k, _lbl, fp))) => {
-                        let _ = sw_handle.accept_switch_candidate(CandidateTransport {
-                            transport: t,
-                            kind: TransportPathKind::P2p,
-                            mtls_verified: !require_mtls || fp.is_some(),
-                            peer_cert_fingerprint: fp,
-                        });
-                        break;
+                if let Some(ref rx) = udp_rx {
+                    match rx.try_recv() {
+                        Ok(Some(pending)) => {
+                            tcp_cancel.store(true, Ordering::Release);
+                            let _ = sw_handle.accept_switch_candidate(pending_to_candidate(
+                                pending,
+                                require_mtls,
+                            ));
+                            return;
+                        }
+                        Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                            udp_rx = None;
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {}
                     }
-                    Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
+                if let Some(ref rx) = tcp_rx {
+                    match rx.try_recv() {
+                        Ok(Some(pending)) => {
+                            udp_cancel.store(true, Ordering::Release);
+                            let _ = sw_handle.accept_switch_candidate(pending_to_candidate(
+                                pending,
+                                require_mtls,
+                            ));
+                            return;
+                        }
+                        Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                            tcp_rx = None;
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {}
+                    }
+                }
+                thread::sleep(Duration::from_millis(15));
             }
+            udp_cancel.store(true, Ordering::Release);
+            tcp_cancel.store(true, Ordering::Release);
         });
 }
 
 #[allow(clippy::too_many_arguments)]
 fn race_incoming_hello(
     incoming: &RelayIncoming,
-    can_try_p2p: bool,
+    can_try_direct_p2p: bool,
     has_relay: bool,
     relay_first_delay: Duration,
     mut p2p_rx_slot: Option<mpsc::Receiver<Option<PendingP2pTransport>>>,
+    mut tcp_p2p_rx_slot: Option<mpsc::Receiver<Option<PendingP2pTransport>>>,
     mtls_bundle: &Option<SessionMtlsBundle>,
     require_mtls: bool,
     actual_addr: SocketAddr,
@@ -295,11 +341,13 @@ fn race_incoming_hello(
     session_cancel: &Arc<AtomicBool>,
     relay_cancel: &Arc<AtomicBool>,
     bg_cancel: &Arc<AtomicBool>,
+    udp_cancel: &Arc<AtomicBool>,
+    tcp_cancel: &Arc<AtomicBool>,
     disconnect_flag: &Arc<AtomicBool>,
     stop_flag: &Arc<AtomicBool>,
 ) -> Option<(EstablishedIncomingHost, Option<SwitchHandle>)> {
     let race_start = Instant::now();
-    let mut relay_rx: Option<RelayDialRx> = if !can_try_p2p && has_relay {
+    let mut relay_rx: Option<RelayDialRx> = if !can_try_direct_p2p && has_relay {
         Some(spawn_initial_relay_dial(
             incoming,
             mtls_bundle,
@@ -316,9 +364,12 @@ fn race_incoming_hello(
 
     let mut active_switch_handle: Option<SwitchHandle> = None;
     let mut established: Option<EstablishedIncomingHost> = None;
-    let mut connected_p2p: Option<(Box<dyn Transport>, String, Option<String>)> = None;
+    let mut connected_p2p: Option<PendingP2pTransport> = None;
     let mut p2p_prebuf: Vec<rc_net::NetEvent> = Vec::new();
     let mut p2p_done = p2p_rx_slot.is_none();
+    let mut connected_tcp_p2p: Option<PendingP2pTransport> = None;
+    let mut tcp_p2p_prebuf: Vec<rc_net::NetEvent> = Vec::new();
+    let mut tcp_p2p_done = tcp_p2p_rx_slot.is_none();
     let mut connected_relay: Option<(Box<dyn Transport>, String)> = None;
     let mut relay_prebuf: Vec<rc_net::NetEvent> = Vec::new();
     let mut relay_done = !has_relay;
@@ -359,13 +410,26 @@ fn race_incoming_hello(
 
         if let Some(ref rx) = p2p_rx_slot {
             match rx.try_recv() {
-                Ok(Some((t, _kind, lbl, fp))) => {
-                    connected_p2p = Some((t, lbl, fp));
+                Ok(Some(pending)) => {
+                    connected_p2p = Some(pending);
                     p2p_rx_slot = None;
                 }
                 Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
                     p2p_done = true;
                     p2p_rx_slot = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(ref rx) = tcp_p2p_rx_slot {
+            match rx.try_recv() {
+                Ok(Some(pending)) => {
+                    connected_tcp_p2p = Some(pending);
+                    tcp_p2p_rx_slot = None;
+                }
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                    tcp_p2p_done = true;
+                    tcp_p2p_rx_slot = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
@@ -392,23 +456,43 @@ fn race_incoming_hello(
             Vec<rc_net::NetEvent>,
         );
         let mut chosen: Option<ChosenHelloWinner> = None;
-        if let Some((mut t, lbl, fp)) = connected_p2p.take() {
-            match try_poll_for_first_hello(&mut t, &mut p2p_prebuf) {
+        if let Some(mut pending) = connected_p2p.take() {
+            match try_poll_for_first_hello(&mut pending.transport, &mut p2p_prebuf) {
                 Ok(true) => {
-                    let _ = fp;
                     chosen = Some((
-                        t,
+                        pending.transport,
                         HostTransportKind::P2p,
-                        lbl,
+                        pending.peer_label,
                         std::mem::take(&mut p2p_prebuf),
                     ));
                 }
                 Ok(false) => {
-                    connected_p2p = Some((t, lbl, fp));
+                    connected_p2p = Some(pending);
                 }
                 Err(()) => {
                     p2p_done = true;
                     p2p_prebuf.clear();
+                }
+            }
+        }
+        if chosen.is_none() {
+            if let Some(mut pending) = connected_tcp_p2p.take() {
+                match try_poll_for_first_hello(&mut pending.transport, &mut tcp_p2p_prebuf) {
+                    Ok(true) => {
+                        chosen = Some((
+                            pending.transport,
+                            HostTransportKind::TcpP2p,
+                            pending.peer_label,
+                            std::mem::take(&mut tcp_p2p_prebuf),
+                        ));
+                    }
+                    Ok(false) => {
+                        connected_tcp_p2p = Some(pending);
+                    }
+                    Err(()) => {
+                        tcp_p2p_done = true;
+                        tcp_p2p_prebuf.clear();
+                    }
                 }
             }
         }
@@ -437,6 +521,7 @@ fn race_incoming_hello(
         if let Some((raw_t, kind, peer_label, prebuf)) = chosen {
             let sw_kind = match kind {
                 HostTransportKind::P2p => TransportPathKind::P2p,
+                HostTransportKind::TcpP2p => TransportPathKind::TcpP2p,
                 HostTransportKind::Relay => TransportPathKind::Relay,
                 HostTransportKind::Lan => TransportPathKind::Lan,
                 HostTransportKind::MtlsLan => TransportPathKind::MtlsLan,
@@ -466,24 +551,40 @@ fn race_incoming_hello(
                     live_cfg_ver,
                 } => {
                     active_switch_handle = Some(sw_handle.clone());
-                    if kind == HostTransportKind::P2p {
-                        // P2P 已完成握手胜出，立即取消任何尚未启动或在途的初始 Relay 拨号，保留服务端初始一次性 token 供 50s 内运行期降级复用
+                    if matches!(kind, HostTransportKind::P2p | HostTransportKind::TcpP2p) {
+                        // 直连 P2P 已完成握手胜出，立即取消任何尚未启动或在途的初始 Relay 及落败直连轨，
+                        // 保留服务端初始一次性 token 供 50s 内运行期降级复用
                         relay_cancel.store(true, Ordering::Release);
+                        if kind == HostTransportKind::P2p {
+                            tcp_cancel.store(true, Ordering::Release);
+                        } else {
+                            udp_cancel.store(true, Ordering::Release);
+                        }
                         drop(relay_rx.take());
                         drop(connected_relay.take());
+                        drop(connected_p2p.take());
+                        drop(connected_tcp_p2p.take());
                     }
-                    // 若初始走 Relay，且后台 P2P 已有就绪连接或仍在穿透窗口内，提交给 SwitchableTransport 无损升直连
-                    if kind == HostTransportKind::Relay && can_try_p2p {
-                        if let Some((t, _lbl, fp)) = connected_p2p.take() {
-                            let _ = sw_handle.accept_switch_candidate(CandidateTransport {
-                                transport: t,
-                                kind: TransportPathKind::P2p,
-                                mtls_verified: !require_mtls || fp.is_some(),
-                                peer_cert_fingerprint: fp,
-                            });
-                        } else if let Some(bg_rx) = p2p_rx_slot.take() {
+                    // 若初始走 Relay，且后台 UDP P2P / TCP P2P 已有就绪连接或仍在穿透窗口内，提交给 SwitchableTransport 无损升直连
+                    if kind == HostTransportKind::Relay && can_try_direct_p2p {
+                        if let Some(pending) = connected_p2p.take() {
+                            tcp_cancel.store(true, Ordering::Release);
+                            let _ = sw_handle.accept_switch_candidate(pending_to_candidate(
+                                pending,
+                                require_mtls,
+                            ));
+                        } else if let Some(pending) = connected_tcp_p2p.take() {
+                            udp_cancel.store(true, Ordering::Release);
+                            let _ = sw_handle.accept_switch_candidate(pending_to_candidate(
+                                pending,
+                                require_mtls,
+                            ));
+                        } else if p2p_rx_slot.is_some() || tcp_p2p_rx_slot.is_some() {
                             spawn_bg_p2p_upgrade_bridge(
-                                bg_rx,
+                                p2p_rx_slot.take(),
+                                tcp_p2p_rx_slot.take(),
+                                Arc::clone(udp_cancel),
+                                Arc::clone(tcp_cancel),
                                 sw_handle,
                                 require_mtls,
                                 Arc::clone(bg_cancel),
@@ -504,28 +605,43 @@ fn race_incoming_hello(
                     break;
                 }
                 HandshakeTransportOutcome::Failed(err) => {
-                    let can_fallback_relay = kind == HostTransportKind::P2p
-                        && is_p2p_handshake_fallback_eligible(&err)
-                        && !stop_flag.load(Ordering::Acquire)
-                        && !disconnect_flag.load(Ordering::Acquire)
-                        && !session_cancel.load(Ordering::Acquire)
-                        && has_relay;
+                    let can_fallback_relay =
+                        matches!(kind, HostTransportKind::P2p | HostTransportKind::TcpP2p)
+                            && is_p2p_handshake_fallback_eligible(&err)
+                            && !stop_flag.load(Ordering::Acquire)
+                            && !disconnect_flag.load(Ordering::Acquire)
+                            && !session_cancel.load(Ordering::Acquire)
+                            && has_relay;
                     if !can_fallback_relay {
                         bg_cancel.store(true, Ordering::Release);
+                        udp_cancel.store(true, Ordering::Release);
+                        tcp_cancel.store(true, Ordering::Release);
                         disconnect_flag.store(false, Ordering::Release);
                         return None;
                     }
-                    p2p_done = true;
+                    if kind == HostTransportKind::P2p {
+                        p2p_done = true;
+                    } else {
+                        tcp_p2p_done = true;
+                    }
                 }
                 HandshakeTransportOutcome::BuildError => {
                     bg_cancel.store(true, Ordering::Release);
+                    udp_cancel.store(true, Ordering::Release);
+                    tcp_cancel.store(true, Ordering::Release);
                     disconnect_flag.store(false, Ordering::Release);
                     return None;
                 }
             }
         }
 
-        if p2p_done && connected_p2p.is_none() && relay_done && connected_relay.is_none() {
+        if p2p_done
+            && connected_p2p.is_none()
+            && tcp_p2p_done
+            && connected_tcp_p2p.is_none()
+            && relay_done
+            && connected_relay.is_none()
+        {
             break;
         }
         thread::sleep(Duration::from_millis(5));
@@ -537,6 +653,8 @@ fn race_incoming_hello(
     {
         relay_cancel.store(true, Ordering::Release);
         bg_cancel.store(true, Ordering::Release);
+        udp_cancel.store(true, Ordering::Release);
+        tcp_cancel.store(true, Ordering::Release);
         disconnect_flag.store(false, Ordering::Release);
         return None;
     }
@@ -546,6 +664,8 @@ fn race_incoming_hello(
         None => {
             relay_cancel.store(true, Ordering::Release);
             bg_cancel.store(true, Ordering::Release);
+            udp_cancel.store(true, Ordering::Release);
+            tcp_cancel.store(true, Ordering::Release);
             disconnect_flag.store(false, Ordering::Release);
             None
         }
@@ -625,9 +745,23 @@ pub(super) fn serve_relay_incoming(
         ),
     };
     let candidates = build_host_p2p_candidates(&incoming);
-    let can_try_p2p = !skip_p2p_for_proxy
+    let udp_blocked = incoming.self_nat_type == NatType::UdpBlocked
+        || incoming.peer_nat_type == NatType::UdpBlocked;
+    let can_try_udp_p2p = !skip_p2p_for_proxy
         && !incoming.is_relay_alloc
+        && !udp_blocked
         && !p2p::parse_candidate_addrs(&candidates).is_empty();
+    let signal_client_opt = opts
+        .signal_client
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let can_try_tcp_p2p = !skip_p2p_for_proxy
+        && !incoming.is_relay_alloc
+        && mtls_bundle.is_some()
+        && signal_client_opt.is_some()
+        && !incoming.session_id.trim().is_empty();
+    let can_try_direct_p2p = can_try_udp_p2p || can_try_tcp_p2p;
     let has_relay = !incoming.relay_addr.is_empty() && !incoming.relay_token.is_empty();
     let relay_first_delay = Duration::from_millis(
         u64::from(
@@ -638,9 +772,35 @@ pub(super) fn serve_relay_incoming(
         .clamp(50, 5_000),
     );
     let bg_cancel = Arc::new(AtomicBool::new(false));
+    let udp_cancel = Arc::new(AtomicBool::new(false));
+    let tcp_cancel = Arc::new(AtomicBool::new(false));
     let relay_cancel = Arc::new(AtomicBool::new(false));
 
-    let p2p_rx = if can_try_p2p
+    if is_debug_log_enabled() {
+        let secret_fp = incoming
+            .punch_secret
+            .as_deref()
+            .map(secret_fingerprint_hex4)
+            .unwrap_or_else(|| "-".to_string());
+        log_p2p_event(
+            DebugLogRole::Host,
+            &incoming.session_id,
+            "COORD",
+            &format!(
+                "peer={} self_nat={} peer_nat={} udp_blocked={} udp_eligible={} tcp_eligible={} proxy_skip={} has_relay={} secret_fp={secret_fp}",
+                incoming.peer_id,
+                incoming.self_nat_type.as_str(),
+                incoming.peer_nat_type.as_str(),
+                u8::from(udp_blocked),
+                u8::from(can_try_udp_p2p),
+                u8::from(can_try_tcp_p2p),
+                u8::from(skip_p2p_for_proxy),
+                u8::from(has_relay),
+            ),
+        );
+    }
+
+    let p2p_rx = if can_try_udp_p2p
         && !stop_flag.load(Ordering::Acquire)
         && !disconnect_flag.load(Ordering::Acquire)
     {
@@ -653,7 +813,35 @@ pub(super) fn serve_relay_incoming(
             incoming.is_owner_connection,
             Arc::clone(&session_cancel),
             Arc::clone(&bg_cancel),
+            Arc::clone(&udp_cancel),
         ))
+    } else {
+        None
+    };
+
+    let tcp_p2p_rx = if can_try_tcp_p2p
+        && !stop_flag.load(Ordering::Acquire)
+        && !disconnect_flag.load(Ordering::Acquire)
+    {
+        match (mtls_bundle.as_ref(), signal_client_opt.as_ref()) {
+            (Some(bundle), Some(sc)) => {
+                let (rx, _jh) = spawn_host_tcp_p2p_responder(
+                    incoming.session_id.clone(),
+                    incoming.peer_id.clone(),
+                    incoming.is_owner_connection,
+                    bundle.clone(),
+                    Arc::clone(sc),
+                    BACKGROUND_P2P_UPGRADE_WINDOW,
+                    Arc::clone(&session_cancel),
+                    Arc::clone(&bg_cancel),
+                    Arc::clone(&tcp_cancel),
+                    Arc::clone(disconnect_flag),
+                    Arc::clone(stop_flag),
+                );
+                Some(rx)
+            }
+            _ => None,
+        }
     } else {
         None
     };
@@ -670,10 +858,11 @@ pub(super) fn serve_relay_incoming(
         active_switch_handle,
     )) = race_incoming_hello(
         &incoming,
-        can_try_p2p,
+        can_try_direct_p2p,
         has_relay,
         relay_first_delay,
         p2p_rx,
+        tcp_p2p_rx,
         &mtls_bundle,
         auth_snapshot.accept_mtls_lan,
         actual_addr,
@@ -687,6 +876,8 @@ pub(super) fn serve_relay_incoming(
         &session_cancel,
         &relay_cancel,
         &bg_cancel,
+        &udp_cancel,
+        &tcp_cancel,
         disconnect_flag,
         stop_flag,
     )
@@ -719,6 +910,10 @@ pub(super) fn serve_relay_incoming(
         active_relay_interrupt: Arc::new(Mutex::new(None)),
         bg_cancel: Arc::clone(&bg_cancel),
         signal_client: Arc::clone(&opts.signal_client),
+        reprobe_inflight: Arc::new(AtomicBool::new(false)),
+        relay_switch_inflight: Arc::new(AtomicBool::new(false)),
+        initial_relay_used: transport_kind == HostTransportKind::Relay,
+        last_reprobe_started_at: None,
     });
 
     let outcome = drive_ui_host_session_with_switch_and_tracking(
@@ -765,6 +960,8 @@ pub(super) fn serve_relay_incoming(
         busy_lan_endpoint,
     );
     bg_cancel.store(true, Ordering::Release);
+    udp_cancel.store(true, Ordering::Release);
+    tcp_cancel.store(true, Ordering::Release);
     let reason = outcome.reason;
     let last_backend = backend_label
         .lock()

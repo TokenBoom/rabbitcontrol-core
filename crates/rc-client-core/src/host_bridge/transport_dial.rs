@@ -1,21 +1,28 @@
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread;
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use rc_net::Transport;
 use rc_session::auth::ConnectionApprover;
 use rc_session::AutoApprover;
 
-use crate::p2p::{self, P2pCandidates};
+use crate::debug_log::{
+    is_debug_log_enabled, log_p2p_event, secret_fingerprint_hex4, DebugLogRole,
+};
+use crate::nat::NatType;
+use crate::net_iface::{discover_interfaces, should_enable_physical_bypass};
+use crate::p2p::{self, P2pCandidates, P2pRole, PunchBudgetConfig, SharedPunchRateBudget};
 use crate::relay_transport::{
     E2eeRelayTransport, RelayE2eeMode, RelayRole, RelayShutdownHandle, SessionMtlsBundle,
     TcpRelayTransport,
 };
-use crate::signal_client::RelayIncoming;
+use crate::signal_client::{RelayIncoming, SignalClientHandle};
 use crate::switchable_transport::{
     CandidateTransport, SwitchControlMsg, SwitchHandle, TransportPathKind,
 };
+use crate::tcp_p2p::{self, TcpP2pCandidates, DEFAULT_TCP_MTLS_TIMEOUT, DEFAULT_TCP_PUNCH_TIMEOUT};
 
 use super::approver::UiApprover;
 use super::pipeline_factory::{
@@ -23,9 +30,18 @@ use super::pipeline_factory::{
 };
 use super::queues::BoundedHostUpdateQueue;
 use super::types::{
-    generate_temp_code, ActiveRelayInterrupt, AuthRuntimeState, HostTransportKind, HostUpdate,
-    HostWorkerOptions, PasswordState, SharedSignalClient, RELAY_CONNECT_TIMEOUT,
+    generate_temp_code, ActiveRelayInterrupt, AtomicFlagReset, AuthRuntimeState, HostTransportKind,
+    HostUpdate, HostWorkerOptions, PasswordState, SharedSignalClient, RELAY_CONNECT_TIMEOUT,
+    RELAY_INCOMING_TTL,
 };
+
+/// 后台 UDP P2P / TCP P2P 建连完成的候选传输（用于初始 `ClientHello` 竞速或 Relay-first 无损升直连）。
+pub(super) struct PendingP2pTransport {
+    pub(super) transport: Box<dyn Transport>,
+    pub(super) kind: TransportPathKind,
+    pub(super) peer_label: String,
+    pub(super) peer_cert_fingerprint: Option<String>,
+}
 
 /// 会话结束后若启用临时验证码自动轮换（且未停机），在工作线程内原子生成新码并推进版本号，
 /// 确保紧随其后的下一条入站请求不可能复用已过期的旧临时验证码（M7）。
@@ -224,7 +240,6 @@ pub(super) fn dial_relay_for_incoming(
         ) {
             Ok(t) => t,
             Err(e) => {
-                disconnect_flag.store(false, Ordering::Release);
                 if !stop_flag.load(Ordering::Acquire) && !session_cancel.load(Ordering::Acquire) {
                     let friendly =
                         crate::bridge_shared::classify_relay_connect_error(&e, require_e2ee, true);
@@ -251,7 +266,6 @@ pub(super) fn dial_relay_for_incoming(
         ) {
             Ok(t) => t,
             Err(e) => {
-                disconnect_flag.store(false, Ordering::Release);
                 if !stop_flag.load(Ordering::Acquire) && !session_cancel.load(Ordering::Acquire) {
                     updates.push(HostUpdate::error(format!(
                         "中继通道连接失败 ({}): {e}",
@@ -271,9 +285,9 @@ pub(super) fn dial_relay_for_incoming(
         Some(ActiveRelayInterrupt::Connected(shutdown_handle.clone()));
 
     // 注册中断句柄后立刻复核停机/断连标志，消除建连完成与 stop()/disconnect_client() 之间的竞态（H3）。
+    // 注意：此处仅只读观测 disconnect_flag，严禁由后台拨号线程清零，避免吞掉主循环尚未消费的断连请求。
     if stop_flag.load(Ordering::Acquire) || disconnect_flag.load(Ordering::Acquire) {
         shutdown_handle.shutdown();
-        disconnect_flag.store(false, Ordering::Release);
         return None;
     }
 
@@ -314,10 +328,12 @@ pub(super) fn spawn_host_switch_relay_candidate(
     disconnect_flag: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     handle: SwitchHandle,
+    inflight_guard: AtomicFlagReset,
 ) {
     let _ = thread::Builder::new()
         .name("rc-host-sw-relay".to_string())
         .spawn(move || {
+            let _inflight_guard = inflight_guard;
             if bg_cancel.load(Ordering::Acquire)
                 || stop_flag.load(Ordering::Acquire)
                 || disconnect_flag.load(Ordering::Acquire)
@@ -344,38 +360,291 @@ pub(super) fn spawn_host_switch_relay_candidate(
         });
 }
 
+/// 启动可随时取消的 Host 端 Tier 2b TCP P2P 响应器（严格绑定 `session_cancel + bg_cancel +
+/// sibling_cancel + disconnect_flag + stop_flag`，在 `takeover` / `ForceDisconnect` / `Detached`
+/// 置位后 `<= 50ms` 内干净退出，且绝不触碰 `incoming_relay` 抢占队列）。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_host_tcp_p2p_responder(
+    session_id: String,
+    peer_id: String,
+    is_owner_connection: bool,
+    mtls_bundle: SessionMtlsBundle,
+    signal_client: Arc<SignalClientHandle>,
+    window: Duration,
+    session_cancel: Arc<AtomicBool>,
+    bg_cancel: Arc<AtomicBool>,
+    sibling_cancel: Arc<AtomicBool>,
+    disconnect_flag: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
+) -> (
+    mpsc::Receiver<Option<PendingP2pTransport>>,
+    Option<JoinHandle<()>>,
+) {
+    let (tx, rx) = mpsc::channel();
+    let jh = thread::Builder::new()
+        .name("rc-host-tcp-p2p-resp".to_string())
+        .spawn(move || {
+            let combined_cancel = Arc::new(AtomicBool::new(false));
+            let watch_stop = Arc::new(AtomicBool::new(false));
+            let comb_w = Arc::clone(&combined_cancel);
+            let sc_w = Arc::clone(&session_cancel);
+            let bg_w = Arc::clone(&bg_cancel);
+            let sib_w = Arc::clone(&sibling_cancel);
+            let df_w = Arc::clone(&disconnect_flag);
+            let sf_w = Arc::clone(&stop_flag);
+            let ws_w = Arc::clone(&watch_stop);
+            let watcher = thread::spawn(move || {
+                while !ws_w.load(Ordering::Acquire) {
+                    if sc_w.load(Ordering::Acquire)
+                        || bg_w.load(Ordering::Acquire)
+                        || sib_w.load(Ordering::Acquire)
+                        || df_w.load(Ordering::Acquire)
+                        || sf_w.load(Ordering::Acquire)
+                    {
+                        comb_w.store(true, Ordering::Release);
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+            });
+
+            let is_cancelled = || {
+                combined_cancel.load(Ordering::Acquire)
+                    || session_cancel.load(Ordering::Acquire)
+                    || bg_cancel.load(Ordering::Acquire)
+                    || sibling_cancel.load(Ordering::Acquire)
+                    || disconnect_flag.load(Ordering::Acquire)
+                    || stop_flag.load(Ordering::Acquire)
+            };
+
+            let deadline = Instant::now() + window;
+            let mut result_opt: Option<PendingP2pTransport> = None;
+
+            while Instant::now() < deadline && !is_cancelled() {
+                let Some(req) = signal_client
+                    .pop_tcp_punch_request_for_session(&session_id, RELAY_INCOMING_TTL)
+                else {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    thread::sleep(rem.min(Duration::from_millis(15)));
+                    continue;
+                };
+                if !peer_id.is_empty() && !req.peer_id.is_empty() && req.peer_id != peer_id {
+                    continue;
+                }
+                if is_cancelled() {
+                    break;
+                }
+
+                let mut chosen_iface = None;
+                let probe_timeout = Duration::from_millis(1_200);
+                let probe = match signal_client.probe_tcp_external_addr(
+                    None,
+                    probe_timeout,
+                    &combined_cancel,
+                ) {
+                    Ok(p) => Some(p),
+                    Err(_) if !is_cancelled() => {
+                        let snap = discover_interfaces();
+                        if let Some(phys) = should_enable_physical_bypass(&snap, None) {
+                            match signal_client.probe_tcp_external_addr(
+                                Some(&phys),
+                                probe_timeout,
+                                &combined_cancel,
+                            ) {
+                                Ok(p) => {
+                                    chosen_iface = Some(phys);
+                                    Some(p)
+                                }
+                                Err(_) => None,
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    Err(_) => None,
+                };
+                let Some(probe) = probe else {
+                    if is_cancelled() {
+                        break;
+                    }
+                    continue;
+                };
+
+                let pub_addrs = vec![probe.observed_tcp_addr.to_string()];
+                let lan_tcp_addrs = signal_client.current_lan_addrs_for_port(
+                    probe.local_tcp_port,
+                    probe.observed_tcp_addr.is_ipv6(),
+                );
+                let target_peer = if peer_id.is_empty() {
+                    req.peer_id.clone()
+                } else {
+                    peer_id.clone()
+                };
+                let conn_gen = signal_client.signal_conn_gen();
+                if signal_client
+                    .send_tcp_punch_offer_with_nonce(
+                        &target_peer,
+                        &session_id,
+                        pub_addrs.clone(),
+                        lan_tcp_addrs,
+                        req.nonce.as_deref(),
+                    )
+                    .is_err()
+                {
+                    if is_cancelled() {
+                        break;
+                    }
+                    continue;
+                }
+
+                let coord_timeout = Duration::from_secs(3);
+                let Some(coord) = signal_client.wait_tcp_punch_coord_with_nonce(
+                    &session_id,
+                    req.nonce.as_deref(),
+                    Some(conn_gen),
+                    coord_timeout,
+                    &combined_cancel,
+                ) else {
+                    if is_cancelled() {
+                        break;
+                    }
+                    continue;
+                };
+
+                if is_debug_log_enabled() {
+                    let secret_fp = secret_fingerprint_hex4(&coord.punch_secret);
+                    let iface_name = chosen_iface
+                        .as_ref()
+                        .map_or("default", |i| i.name.as_str());
+                    log_p2p_event(
+                        DebugLogRole::Host,
+                        &session_id,
+                        "COORD",
+                        &format!(
+                            "tier=tcp_p2p role={} peer={} iface={iface_name} pub_cnt={} lan_cnt={} start_after_ms={} secret_fp={secret_fp}",
+                            coord.role,
+                            coord.peer_id,
+                            coord.peer_public_tcp_addrs.len(),
+                            coord.peer_lan_tcp_addrs.len(),
+                            coord.start_after_ms.unwrap_or(0),
+                        ),
+                    );
+                }
+
+                let expected_user = is_owner_connection.then(|| mtls_bundle.local_user_id.clone());
+                let peer_bundle = mtls_bundle
+                    .clone()
+                    .with_expected_peer(Some(target_peer.clone()), expected_user);
+                let tcp_cands = TcpP2pCandidates {
+                    session_id: coord.session_id.clone(),
+                    punch_secret: coord.punch_secret.clone(),
+                    peer_public_tcp_addrs: coord.peer_public_tcp_addrs,
+                    peer_lan_tcp_addrs: coord.peer_lan_tcp_addrs,
+                    self_public_addrs: pub_addrs,
+                    local_tcp_port: Some(probe.local_tcp_port),
+                    observed_public_tcp_addr: Some(probe.observed_tcp_addr),
+                    probe_ms: Some(probe.rtt_ms),
+                    start_after_ms: coord.start_after_ms,
+                    outbound_interface: chosen_iface,
+                    peer_device_id: (!target_peer.is_empty()).then(|| target_peer.clone()),
+                };
+
+                match tcp_p2p::attempt_tcp_p2p_mtls(
+                    P2pRole::Host,
+                    &tcp_cands,
+                    DEFAULT_TCP_PUNCH_TIMEOUT,
+                    DEFAULT_TCP_MTLS_TIMEOUT,
+                    Arc::clone(&combined_cancel),
+                    peer_bundle,
+                ) {
+                    Ok(tcp_conn) => {
+                        let fp = tcp_conn
+                            .peer_mtls_identity()
+                            .map(|id| id.cert_fingerprint_sha256.clone());
+                        if is_debug_log_enabled() {
+                            log_p2p_event(
+                                DebugLogRole::Host,
+                                &session_id,
+                                "SUMMARY",
+                                &format!(
+                                    "tier=tcp_p2p ok=1 peer={} rtt_us={}",
+                                    target_peer, tcp_conn.rtt_us,
+                                ),
+                            );
+                        }
+                        result_opt = Some(PendingP2pTransport {
+                            transport: Box::new(tcp_conn),
+                            kind: TransportPathKind::TcpP2p,
+                            peer_label: TransportPathKind::TcpP2p.host_label(&target_peer),
+                            peer_cert_fingerprint: fp,
+                        });
+                        break;
+                    }
+                    Err(err) => {
+                        if is_debug_log_enabled() {
+                            log_p2p_event(
+                                DebugLogRole::Host,
+                                &session_id,
+                                "SUMMARY",
+                                &format!(
+                                    "tier=tcp_p2p ok=0 peer={} cause={}",
+                                    target_peer,
+                                    err.cause.as_str(),
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+
+            watch_stop.store(true, Ordering::Release);
+            let _ = watcher.join();
+            let _ = tx.send(result_opt);
+        })
+        .ok();
+    (rx, jh)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_host_reprobe_p2p_candidate(
+    session_id: String,
+    peer_id: String,
+    is_owner_connection: bool,
     probe_id: String,
     _peer_port: u16,
     peer_addrs: Vec<String>,
-    peer_nat_type: crate::nat::NatType,
+    peer_nat_type: NatType,
     peer_nat_port_delta: Option<i16>,
     peer_nat_port_range: Option<crate::nat::PortRangeHint>,
     punch_secret: String,
-    initial_nat_type: crate::nat::NatType,
+    peer_tcp_addrs: Vec<String>,
+    prefer_tcp: bool,
+    initial_nat_type: NatType,
     initial_nat_delta: Option<i16>,
     initial_nat_range: Option<crate::nat::PortRangeHint>,
     initial_local_udp_port: Option<u16>,
     initial_self_public_addr: Option<String>,
     initial_peer_public_addrs: Vec<String>,
     signal_client: SharedSignalClient,
+    mtls_bundle: Option<SessionMtlsBundle>,
     p2p_mtls: Option<rc_net::mtls::MtlsConfig>,
     require_mtls: bool,
     bg_cancel: Arc<AtomicBool>,
     handle: SwitchHandle,
+    inflight_guard: AtomicFlagReset,
 ) {
     let _ = thread::Builder::new()
         .name("rc-host-reprobe-p2p".to_string())
         .spawn(move || {
+            let _inflight_guard = inflight_guard;
             if bg_cancel.load(Ordering::Acquire) {
                 return;
             }
-            let sc_snap = signal_client
+            let sc_handle = signal_client
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .map(|sc| sc.snapshot_p2p_reprobe_info());
+                .clone();
+            let sc_snap = sc_handle.as_ref().map(|sc| sc.snapshot_p2p_reprobe_info());
             let (sc_port, sc_addrs, sc_nat, sc_delta, sc_range) = match sc_snap {
                 Some((p, addrs, nat, d, r)) => (p, addrs, Some(nat), d, r),
                 None => (None, Vec::new(), None, None, None),
@@ -411,10 +680,72 @@ pub(super) fn spawn_host_reprobe_p2p_candidate(
                 }
             }
             let self_nat_type = sc_nat
-                .filter(|n| *n != crate::nat::NatType::Unknown)
+                .filter(|n| *n != NatType::Unknown)
                 .unwrap_or(initial_nat_type);
             let self_nat_port_delta = sc_delta.or(initial_nat_delta);
             let self_nat_port_range = sc_range.or(initial_nat_range);
+
+            let want_tcp_reprobe =
+                mtls_bundle.is_some() && (prefer_tcp || !peer_tcp_addrs.is_empty());
+            let mut self_tcp_addrs: Vec<String> = Vec::new();
+            let mut self_tcp_pub_addrs: Vec<String> = Vec::new();
+            let mut local_tcp_port: Option<u16> = None;
+            let mut obs_tcp_pub: Option<SocketAddr> = None;
+            let mut tcp_probe_ms: Option<u32> = None;
+
+            if want_tcp_reprobe && !bg_cancel.load(Ordering::Acquire) {
+                if let Some(ref sc) = sc_handle {
+                    if let Ok(outcome) =
+                        sc.probe_tcp_external_addr(None, Duration::from_millis(1_200), &bg_cancel)
+                    {
+                        local_tcp_port = Some(outcome.local_tcp_port);
+                        obs_tcp_pub = Some(outcome.observed_tcp_addr);
+                        tcp_probe_ms = Some(outcome.rtt_ms);
+                        let pub_s = outcome.observed_tcp_addr.to_string();
+                        self_tcp_pub_addrs.push(pub_s.clone());
+                        self_tcp_addrs.push(pub_s);
+                        for lan in sc.current_lan_addrs_for_port(
+                            outcome.local_tcp_port,
+                            outcome.observed_tcp_addr.is_ipv6(),
+                        ) {
+                            if !self_tcp_addrs.contains(&lan) {
+                                self_tcp_addrs.push(lan);
+                            }
+                        }
+                    }
+                }
+                if local_tcp_port.is_none() {
+                    if let Ok(listener) = TcpListener::bind("0.0.0.0:0") {
+                        if let Ok(addr) = listener.local_addr() {
+                            if addr.port() != 0 {
+                                local_tcp_port = Some(addr.port());
+                                for lan in collect_host_lan_addrs(addr.port()) {
+                                    if !self_tcp_addrs.contains(&lan) {
+                                        self_tcp_addrs.push(lan);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if is_debug_log_enabled() {
+                let secret_fp = secret_fingerprint_hex4(&punch_secret);
+                log_p2p_event(
+                    DebugLogRole::Host,
+                    &session_id,
+                    "COORD",
+                    &format!(
+                        "reprobe_id={probe_id} prefer_tcp={} peer_tcp_cnt={} self_tcp_cnt={} secret_fp={secret_fp}",
+                        u8::from(prefer_tcp),
+                        peer_tcp_addrs.len(),
+                        self_tcp_addrs.len(),
+                    ),
+                );
+            }
+
+            let self_udp_addrs_empty = self_addrs.is_empty();
             let _ = handle.send_control_msg(&SwitchControlMsg::P2pReprobeAnswer {
                 probe_id: probe_id.clone(),
                 local_udp_port: local_port,
@@ -422,46 +753,126 @@ pub(super) fn spawn_host_reprobe_p2p_candidate(
                 nat_type: self_nat_type,
                 nat_port_delta: self_nat_port_delta,
                 nat_port_range: self_nat_port_range,
+                tcp_addrs: self_tcp_addrs,
             });
-            let (peer_public_addrs, peer_lan_addrs) =
-                crate::signal_client::split_public_and_lan_addrs(
-                    &peer_addrs,
-                    &initial_peer_public_addrs,
-                );
-            let cands = P2pCandidates {
-                session_id: format!("reprobe-{probe_id}"),
-                peer_public_addr: peer_public_addrs.first().cloned(),
-                peer_public_addrs,
-                peer_lan_addrs,
-                local_udp_port: Some(local_port),
+
+            let phase_plan = crate::bridge_shared::plan_in_session_reprobe_phases(
+                false,
+                prefer_tcp,
                 self_nat_type,
-                self_nat_port_delta,
-                self_nat_port_range,
                 peer_nat_type,
-                peer_nat_port_delta,
-                peer_nat_port_range,
-                punch_secret: Some(punch_secret),
-                start_after_ms: None,
-                relay_fallback_after_ms: None,
-            };
-            let port_hold = crate::signal_client::acquire_local_udp_port_for_p2p(Some(local_port));
-            if let Ok(p2p_conn) = p2p::attempt_p2p_quic_host_mtls(
-                &cands,
-                p2p::DEFAULT_PUNCH_TIMEOUT,
-                p2p::DEFAULT_QUIC_HANDSHAKE_TIMEOUT,
-                &bg_cancel,
-                p2p_mtls.as_ref(),
-            ) {
-                let fp = p2p_conn
-                    .peer_mtls_identity()
-                    .map(|id| id.cert_fingerprint_sha256);
-                let held = crate::signal_client::P2pHeldTransport::new(p2p_conn, port_hold);
-                let _ = handle.accept_switch_candidate(CandidateTransport {
-                    transport: Box::new(held),
-                    kind: TransportPathKind::P2p,
-                    mtls_verified: !require_mtls || fp.is_some(),
-                    peer_cert_fingerprint: fp,
-                });
+                self_udp_addrs_empty,
+                peer_addrs.is_empty(),
+                mtls_bundle.is_some(),
+                peer_tcp_addrs.is_empty(),
+            );
+            if !phase_plan.skip_udp_for_tcp && !bg_cancel.load(Ordering::Acquire) {
+                let udp_phase_end = phase_plan
+                    .tcp_reprobe_eligible
+                    .then(|| Instant::now() + crate::bridge_shared::REPROBE_UDP_PHASE_BUDGET);
+                let (effective_budget_cfg, punch_timeout, quic_timeout) =
+                    crate::bridge_shared::capped_reprobe_udp_timeouts(
+                        PunchBudgetConfig::light_reprobe(),
+                        udp_phase_end,
+                        Instant::now(),
+                    );
+                let (peer_public_addrs, peer_lan_addrs) =
+                    crate::signal_client::split_public_and_lan_addrs(
+                        &peer_addrs,
+                        &initial_peer_public_addrs,
+                    );
+                let shared_budget = Arc::new(SharedPunchRateBudget::new(effective_budget_cfg));
+                let cands = P2pCandidates {
+                    session_id: format!("reprobe-{probe_id}"),
+                    peer_public_addr: peer_public_addrs.first().cloned(),
+                    peer_public_addrs,
+                    peer_lan_addrs,
+                    local_udp_port: Some(local_port),
+                    self_nat_type,
+                    self_nat_port_delta,
+                    self_nat_port_range,
+                    peer_nat_type,
+                    peer_nat_port_delta,
+                    peer_nat_port_range,
+                    punch_secret: Some(punch_secret.clone()),
+                    start_after_ms: None,
+                    relay_fallback_after_ms: None,
+                    budget: Some(shared_budget),
+                    track_label: Some("A"),
+                    peer_device_id: (!peer_id.trim().is_empty()).then(|| peer_id.clone()),
+                    ..P2pCandidates::default()
+                };
+                let port_hold =
+                    crate::signal_client::acquire_local_udp_port_for_p2p(Some(local_port));
+                if let Ok(p2p_conn) = p2p::attempt_p2p_quic_host_mtls(
+                    &cands,
+                    punch_timeout,
+                    quic_timeout,
+                    &bg_cancel,
+                    p2p_mtls.as_ref(),
+                ) {
+                    let fp = p2p_conn
+                        .peer_mtls_identity()
+                        .map(|id| id.cert_fingerprint_sha256);
+                    let held = crate::signal_client::P2pHeldTransport::new(p2p_conn, port_hold);
+                    let _ = handle.accept_switch_candidate(CandidateTransport {
+                        transport: Box::new(held),
+                        kind: TransportPathKind::P2p,
+                        mtls_verified: !require_mtls || fp.is_some(),
+                        peer_cert_fingerprint: fp,
+                    });
+                    return;
+                }
+                drop(port_hold);
+                if let Some(phase_end) = udp_phase_end {
+                    if !crate::bridge_shared::wait_until_reprobe_udp_phase_end(
+                        phase_end, &bg_cancel,
+                    ) {
+                        return;
+                    }
+                }
+            }
+
+            if phase_plan.tcp_reprobe_eligible && !bg_cancel.load(Ordering::Acquire) {
+                if let Some(bundle) = mtls_bundle {
+                    let expected_user =
+                        is_owner_connection.then(|| bundle.local_user_id.clone());
+                    let peer_bundle = bundle
+                        .with_expected_peer((!peer_id.is_empty()).then(|| peer_id.clone()), expected_user);
+                    let (peer_pub_tcp, peer_lan_tcp) =
+                        crate::signal_client::split_public_and_lan_addrs(&peer_tcp_addrs, &[]);
+                    let tcp_cands = TcpP2pCandidates {
+                        session_id: format!("reprobe-{probe_id}"),
+                        punch_secret,
+                        peer_public_tcp_addrs: peer_pub_tcp,
+                        peer_lan_tcp_addrs: peer_lan_tcp,
+                        self_public_addrs: self_tcp_pub_addrs,
+                        local_tcp_port,
+                        observed_public_tcp_addr: obs_tcp_pub,
+                        probe_ms: tcp_probe_ms,
+                        start_after_ms: None,
+                        outbound_interface: None,
+                        peer_device_id: (!peer_id.trim().is_empty()).then_some(peer_id),
+                    };
+                    if let Ok(tcp_conn) = tcp_p2p::attempt_tcp_p2p_mtls(
+                        P2pRole::Host,
+                        &tcp_cands,
+                        DEFAULT_TCP_PUNCH_TIMEOUT,
+                        DEFAULT_TCP_MTLS_TIMEOUT,
+                        Arc::clone(&bg_cancel),
+                        peer_bundle,
+                    ) {
+                        let fp = tcp_conn
+                            .peer_mtls_identity()
+                            .map(|id| id.cert_fingerprint_sha256.clone());
+                        let _ = handle.accept_switch_candidate(CandidateTransport {
+                            transport: Box::new(tcp_conn),
+                            kind: TransportPathKind::TcpP2p,
+                            mtls_verified: fp.is_some(),
+                            peer_cert_fingerprint: fp,
+                        });
+                    }
+                }
             }
         });
 }
@@ -491,5 +902,8 @@ pub(super) fn build_host_p2p_candidates(incoming: &RelayIncoming) -> P2pCandidat
         punch_secret: incoming.punch_secret.clone(),
         start_after_ms: incoming.start_after_ms,
         relay_fallback_after_ms: incoming.relay_fallback_after_ms,
+        track_label: Some("A"),
+        peer_device_id: (!incoming.peer_id.trim().is_empty()).then(|| incoming.peer_id.clone()),
+        ..P2pCandidates::default()
     }
 }

@@ -22,7 +22,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[cfg(target_os = "macos")]
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -283,13 +283,14 @@ const DEFAULT_ROUTE_PROBE_TARGETS: [SocketAddrV4; 2] = [
     SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 80),
 ];
 
-/// 判断 IPv4 地址是否为可向对端通告的本机局域网候选地址（排除未指定、回环、多播、链路本地与广播）。
+/// 判断 IPv4 地址是否为可向对端通告的本机局域网候选地址（排除未指定、回环、多播、链路本地、广播与代理 Fake-IP `198.18.0.0/15`）。
 pub fn is_usable_lan_ipv4(ip: Ipv4Addr) -> bool {
     !ip.is_unspecified()
         && !ip.is_loopback()
         && !ip.is_multicast()
         && !ip.is_link_local()
         && !ip.is_broadcast()
+        && !crate::net_iface::is_proxy_fake_tun_ipv4(ip)
 }
 
 fn probe_route_local_ipv4(target: SocketAddrV4) -> Option<Ipv4Addr> {
@@ -360,12 +361,6 @@ const DEFAULT_V6_ROUTE_PROBE_TARGETS: [Ipv6Addr; 2] = [
     Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111),
 ];
 
-fn push_unique_v4(out: &mut Vec<Ipv4Addr>, ip: Ipv4Addr) {
-    if is_usable_lan_ipv4(ip) && !out.contains(&ip) {
-        out.push(ip);
-    }
-}
-
 fn push_unique_global_v6(out: &mut Vec<Ipv6Addr>, ip: Ipv6Addr) {
     if crate::nat::is_global_unicast_ipv6(ip) && !out.contains(&ip) {
         out.push(ip);
@@ -381,118 +376,29 @@ fn probe_route_local_ipv6(target: SocketAddrV6) -> Option<Ipv6Addr> {
     }
 }
 
-fn parse_ipv4_token(raw: &str) -> Option<Ipv4Addr> {
-    let token = raw.trim().split('/').next()?.trim();
-    token.parse::<Ipv4Addr>().ok()
-}
-
-fn parse_ipv6_token(raw: &str) -> Option<Ipv6Addr> {
-    let no_cidr = raw.trim().split('/').next()?.trim();
-    let no_zone = no_cidr.split('%').next()?.trim();
-    let trimmed = no_zone.trim_start_matches('[').trim_end_matches(']');
-    match trimmed.parse::<Ipv6Addr>().ok()? {
-        v6 if v6.to_ipv4_mapped().is_some() => None,
-        v6 => Some(v6),
-    }
-}
-
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 fn parse_macos_ifconfig_output(stdout: &str) -> LocalInterfaceIps {
-    let mut out = LocalInterfaceIps::default();
-    let mut iface_active = false;
-    let mut current_v4s: Vec<Ipv4Addr> = Vec::new();
-    let mut current_v6s: Vec<Ipv6Addr> = Vec::new();
-    let mut flush_iface = |active: bool, v4s: &mut Vec<Ipv4Addr>, v6s: &mut Vec<Ipv6Addr>| {
-        if active {
-            for ip in v4s.drain(..) {
-                push_unique_v4(&mut out.ipv4s, ip);
-            }
-            for ip in v6s.drain(..) {
-                push_unique_global_v6(&mut out.global_ipv6s, ip);
-            }
-        } else {
-            v4s.clear();
-            v6s.clear();
-        }
-    };
-
-    for line in stdout.lines() {
-        let is_header = !line.is_empty() && !line.starts_with([' ', '\t']);
-        if is_header {
-            flush_iface(iface_active, &mut current_v4s, &mut current_v6s);
-            let is_up_non_loopback = line
-                .split('<')
-                .nth(1)
-                .and_then(|s| s.split('>').next())
-                .map(|flags| {
-                    let parts: Vec<&str> = flags.split(',').map(str::trim).collect();
-                    parts.contains(&"UP") && !parts.contains(&"LOOPBACK")
-                })
-                .unwrap_or(false);
-            iface_active = is_up_non_loopback;
-            continue;
-        }
-        if !iface_active {
-            continue;
-        }
-        let trimmed = line.trim();
-        if trimmed.starts_with("status:") && trimmed.contains("inactive") {
-            iface_active = false;
-            current_v4s.clear();
-            current_v6s.clear();
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("inet ") {
-            if let Some(tok) = rest.split_whitespace().next() {
-                if let Some(v4) = parse_ipv4_token(tok) {
-                    current_v4s.push(v4);
-                }
-            }
-        } else if let Some(rest) = trimmed.strip_prefix("inet6 ") {
-            if trimmed.contains("deprecated") {
-                continue;
-            }
-            if let Some(tok) = rest.split_whitespace().next() {
-                if let Some(v6) = parse_ipv6_token(tok) {
-                    current_v6s.push(v6);
-                }
-            }
-        }
+    let ifaces = crate::net_iface::parse_macos_ifconfig_verbose(stdout);
+    let snap = crate::net_iface::build_interface_snapshot(ifaces, None);
+    let (ipv4s, global_ipv6s) = crate::net_iface::rank_candidate_ips(&snap, &[], &[]);
+    LocalInterfaceIps {
+        ipv4s,
+        global_ipv6s,
     }
-    flush_iface(iface_active, &mut current_v4s, &mut current_v6s);
-    out
 }
 
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 fn parse_linux_ip_addr_show(stdout: &str) -> LocalInterfaceIps {
-    let mut out = LocalInterfaceIps::default();
-    for line in stdout.lines() {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 4 {
-            continue;
-        }
-        let ifname = cols[1].trim_end_matches(':');
-        if ifname == "lo" || line.contains(" deprecated ") {
-            continue;
-        }
-        match cols[2] {
-            "inet" => {
-                if let Some(v4) = parse_ipv4_token(cols[3]) {
-                    push_unique_v4(&mut out.ipv4s, v4);
-                }
-            }
-            "inet6" => {
-                if let Some(v6) = parse_ipv6_token(cols[3]) {
-                    push_unique_global_v6(&mut out.global_ipv6s, v6);
-                }
-            }
-            _ => {}
-        }
+    let ifaces = crate::net_iface::parse_linux_ip_addr_show(stdout, None);
+    let snap = crate::net_iface::build_interface_snapshot(ifaces, None);
+    let (ipv4s, global_ipv6s) = crate::net_iface::rank_candidate_ips(&snap, &[], &[]);
+    LocalInterfaceIps {
+        ipv4s,
+        global_ipv6s,
     }
-    out
 }
 
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 fn parse_proc_if_inet6(content: &str) -> Vec<Ipv6Addr> {
     let mut out = Vec::new();
     for line in content.lines() {
@@ -529,129 +435,53 @@ fn parse_proc_if_inet6(content: &str) -> Vec<Ipv6Addr> {
     out
 }
 
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 fn parse_windows_ipconfig_output(stdout: &str) -> LocalInterfaceIps {
-    let mut out = LocalInterfaceIps::default();
-    let mut skip_adapter = false;
-    for raw_line in stdout.lines() {
-        let trimmed_end = raw_line.trim_end();
-        if trimmed_end.is_empty() {
-            continue;
-        }
-        let is_header = !raw_line.starts_with([' ', '\t']);
-        if is_header {
-            let lower = trimmed_end.to_ascii_lowercase();
-            skip_adapter = lower.contains("loopback") || lower.contains("回环");
-            continue;
-        }
-        if skip_adapter {
-            continue;
-        }
-        let Some((_label, value)) = trimmed_end.split_once(": ") else {
-            continue;
-        };
-        let mut cand = value.trim();
-        if let Some((prefix, _)) = cand.split_once('(') {
-            cand = prefix.trim();
-        }
-        if let Some(v4) = parse_ipv4_token(cand) {
-            push_unique_v4(&mut out.ipv4s, v4);
-        } else if let Some(v6) = parse_ipv6_token(cand) {
-            push_unique_global_v6(&mut out.global_ipv6s, v6);
-        }
-    }
-    out
-}
-
-fn discover_os_interface_ips() -> LocalInterfaceIps {
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(output) = Command::new("ifconfig").output() {
-            if output.status.success() {
-                let text = String::from_utf8_lossy(&output.stdout);
-                return parse_macos_ifconfig_output(&text);
-            }
-        }
-        LocalInterfaceIps::default()
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let mut out = LocalInterfaceIps::default();
-        if let Ok(output) = Command::new("ip")
-            .args(["-o", "addr", "show", "up"])
-            .output()
-        {
-            if output.status.success() {
-                let text = String::from_utf8_lossy(&output.stdout);
-                out = parse_linux_ip_addr_show(&text);
-            }
-        }
-        if let Ok(proc_v6) = std::fs::read_to_string("/proc/net/if_inet6") {
-            for v6 in parse_proc_if_inet6(&proc_v6) {
-                push_unique_global_v6(&mut out.global_ipv6s, v6);
-            }
-        }
-        out
-    }
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(output) = Command::new("ipconfig").output() {
-            if output.status.success() {
-                let text = String::from_utf8_lossy(&output.stdout);
-                return parse_windows_ipconfig_output(&text);
-            }
-        }
-        LocalInterfaceIps::default()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    {
-        LocalInterfaceIps::default()
+    let ifaces = crate::net_iface::parse_windows_ipconfig(stdout);
+    let snap = crate::net_iface::build_interface_snapshot(ifaces, None);
+    let (ipv4s, global_ipv6s) = crate::net_iface::rank_candidate_ips(&snap, &[], &[]);
+    LocalInterfaceIps {
+        ipv4s,
+        global_ipv6s,
     }
 }
 
 /// 枚举本机全部 UP 非回环网卡上的可用 IPv4（含多网卡/VPN 网段）与全球单播 IPv6（`2000::/3`）。
 ///
-/// 全实现基于纯安全 Rust（`#![deny(unsafe_code)]`、零第三方 crate），先通过 UDP `connect`
-/// 路由探测保证首选出向路由地址排在最前，再并入操作系统全网卡枚举出的其余私网/VPN/全球 IPv6 地址，
-/// 自动过滤回环（`127.0.0.0/8`、`::1`）、未指定（`0.0.0.0`、`::`）、链路本地（`169.254.0.0/16`、`fe80::/10`）、
-/// IPv6 ULA（`fc00::/7`）与多播/广播地址。
+/// 全实现基于纯安全 Rust（`#![deny(unsafe_code)]`、零第三方 crate），依托 [`crate::net_iface`]
+/// 四层网卡发现与排序：剔除代理 Fake-IP TUN（`198.18.0.0/15`）及容器/虚拟机/内部桥接接口，
+/// 优先保留物理网卡（首选出向/同子网优先）并次选真实 Overlay VPN，同时自动过滤回环、未指定、
+/// 链路本地、IPv6 ULA（`fc00::/7`）与多播/广播地址。
 pub fn detect_local_interface_ips_for_targets(
     preferred_targets: &[SocketAddr],
 ) -> LocalInterfaceIps {
-    let mut out = LocalInterfaceIps::default();
+    let preferred_v4s = discover_local_lan_ipv4s(preferred_targets);
 
-    // 1. 首选出向路由 IPv4 排最前，保证与既有单网卡排序完全一致
-    for v4 in discover_local_lan_ipv4s(preferred_targets) {
-        push_unique_v4(&mut out.ipv4s, v4);
-    }
-
-    // 2. 首选出向全球单播 IPv6 排最前
+    let mut preferred_v6s = Vec::new();
     for target in preferred_targets {
         if let IpAddr::V6(v6) = target.ip().to_canonical() {
             if !v6.is_unspecified() && !v6.is_loopback() && !v6.is_multicast() {
                 let port = if target.port() == 0 { 9 } else { target.port() };
                 if let Some(src) = probe_route_local_ipv6(SocketAddrV6::new(v6, port, 0, 0)) {
-                    push_unique_global_v6(&mut out.global_ipv6s, src);
+                    push_unique_global_v6(&mut preferred_v6s, src);
                 }
             }
         }
     }
     for v6_probe in DEFAULT_V6_ROUTE_PROBE_TARGETS {
         if let Some(src) = probe_route_local_ipv6(SocketAddrV6::new(v6_probe, 80, 0, 0)) {
-            push_unique_global_v6(&mut out.global_ipv6s, src);
+            push_unique_global_v6(&mut preferred_v6s, src);
         }
     }
 
-    // 3. 并入全部 UP 非回环网卡上的多网卡 / VPN IPv4 与全球单播 IPv6
-    let os_ips = discover_os_interface_ips();
-    for v4 in os_ips.ipv4s {
-        push_unique_v4(&mut out.ipv4s, v4);
-    }
-    for v6 in os_ips.global_ipv6s {
-        push_unique_global_v6(&mut out.global_ipv6s, v6);
-    }
+    let snapshot = crate::net_iface::discover_interfaces();
+    let (ipv4s, global_ipv6s) =
+        crate::net_iface::rank_candidate_ips(&snapshot, &preferred_v4s, &preferred_v6s);
 
-    out
+    LocalInterfaceIps {
+        ipv4s,
+        global_ipv6s,
+    }
 }
 
 /// 枚举本机全部 UP 非回环网卡上的可用 IPv4（含多网卡/VPN 网段）与全球单播 IPv6。

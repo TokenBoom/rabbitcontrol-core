@@ -21,7 +21,7 @@ use crate::relay_transport::{
     E2eeRelayTransport, RelayE2eeMode, RelayRole, RelayShutdownHandle, SessionMtlsBundle,
     TcpRelayTransport,
 };
-use crate::switchable_transport::{SwitchHandle, SwitchableTransport};
+use crate::switchable_transport::{CandidateTransport, SwitchHandle, SwitchableTransport};
 
 use super::adapters::{
     build_controller_pipeline, create_clipboard_backend, fake_controller_stack,
@@ -40,7 +40,7 @@ mod relay_first;
 mod signaling;
 
 pub(in crate::session_bridge) type BgP2pUpgradeRx =
-    mpsc::Receiver<Result<(Box<dyn Transport>, Option<String>), String>>;
+    mpsc::Receiver<Result<CandidateTransport, String>>;
 
 type PipelineFactory =
     Box<dyn FnMut(&PipelineConfig) -> rc_types::Result<ControllerPipeline> + Send>;

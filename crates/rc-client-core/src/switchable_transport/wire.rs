@@ -76,7 +76,7 @@ pub(super) enum SwitchState {
         deadline: Instant,
         stage_timeout: Duration,
     },
-    /// 发起方已暂停新出站可靠帧并在旧链路上发出 `SwitchPrepare`，等待旧链路余量排空及对端新链 `SwitchDrainAck`。
+    /// 发起方已暂停新出站可靠帧并在旧链路上发出 `SwitchPrepare`（降级场景同步镜像到候选链），等待旧链路余量排空及对端新链 `SwitchDrainAck`。
     InitiatorDraining {
         switch_id: u64,
         candidate_kind: TransportPathKind,
@@ -86,9 +86,10 @@ pub(super) enum SwitchState {
         drain_ack_received: bool,
         peer_last_rel_seq: u64,
         peer_last_urg_seq: u64,
+        force_drain_at: Option<Instant>,
         deadline: Instant,
     },
-    /// 响应方已在旧链路上收到 `SwitchPrepare`，排空至 `(peer_last_rel_seq, peer_last_urg_seq)` 后经新链回 `SwitchDrainAck` 并等待 `SwitchCommit`。
+    /// 响应方已收到 `SwitchPrepare`，排空至 `(peer_last_rel_seq, peer_last_urg_seq)`（或黑洞降级短宽限到期）后经新链回 `SwitchDrainAck` 并等待 `SwitchCommit`。
     ResponderDraining {
         switch_id: u64,
         candidate_kind: TransportPathKind,
@@ -98,6 +99,7 @@ pub(super) enum SwitchState {
         peer_last_rel_seq: u64,
         peer_last_urg_seq: u64,
         drain_ack_sent: bool,
+        force_drain_at: Option<Instant>,
         deadline: Instant,
     },
 }

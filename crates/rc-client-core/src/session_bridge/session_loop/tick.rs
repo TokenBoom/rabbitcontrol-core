@@ -153,10 +153,12 @@ impl SessionLoopState<'_> {
             None
         };
         if let Some(next_bps) = next_bps {
-            crate::debug_log::log_client_event(&format!(
-                "bwe_set_bitrate bps={} path={} rtt_us={:?}",
-                next_bps, self.transport_label, rtt_us
-            ));
+            if crate::debug_log::is_debug_log_enabled() {
+                crate::debug_log::log_client_event(&format!(
+                    "bwe_set_bitrate bps={} path={} rtt_us={:?}",
+                    next_bps, self.transport_label, rtt_us
+                ));
+            }
             let mut buf = Vec::new();
             ControlMessage::SetBitrate {
                 bps: next_bps,

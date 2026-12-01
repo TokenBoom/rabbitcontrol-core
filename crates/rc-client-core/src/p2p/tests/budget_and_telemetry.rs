@@ -1,0 +1,762 @@
+use super::*;
+
+use std::net::Ipv4Addr;
+
+use crate::debug_log::P2pFailCause;
+use crate::net_iface::LocalInterface;
+use crate::p2p::budget::{
+    PeerPunchCooldown, PunchBudgetConfig, PunchTelemetry, SharedPunchRateBudget,
+    MAX_PEER_COOLDOWN_ENTRIES, PEER_PUNCH_COOLDOWN,
+};
+use crate::p2p::punch::punch_udp_pair_diagnosed;
+use crate::p2p::socket::proactive_packet_cap;
+
+#[test]
+fn shared_budget_enforces_hard_caps_across_dual_tracks() {
+    let budget = Arc::new(SharedPunchRateBudget::new(PunchBudgetConfig::standard()));
+    let t0 = Instant::now();
+
+    // 1. 双轨并发抢占 aux 套接字：Phase 1 = 0, Phase 2a <= 16, Phase 2b <= 48
+    assert_eq!(budget.try_reserve_aux_sockets(10, 0), 0);
+    let b1 = Arc::clone(&budget);
+    let b2 = Arc::clone(&budget);
+    let j1 = thread::spawn(move || b1.try_reserve_aux_sockets(40, 16));
+    let j2 = thread::spawn(move || b2.try_reserve_aux_sockets(40, 16));
+    let g1 = j1.join().unwrap();
+    let g2 = j2.join().unwrap();
+    assert_eq!(g1 + g2, 16);
+    assert_eq!(budget.total_aux_reserved(), 16);
+
+    let b3 = Arc::clone(&budget);
+    let b4 = Arc::clone(&budget);
+    let j3 = thread::spawn(move || b3.try_reserve_aux_sockets(48, 48));
+    let j4 = thread::spawn(move || b4.try_reserve_aux_sockets(48, 48));
+    let g3 = j3.join().unwrap();
+    let g4 = j4.join().unwrap();
+    assert_eq!(g3 + g4, 32);
+    assert_eq!(budget.total_aux_reserved(), 48);
+    assert_eq!(budget.try_reserve_aux_sockets(1, 48), 0);
+
+    // 2. 令牌桶 + 1s 窗口 + 600 包硬上限（模拟 10 秒高频双轨持续抽包）
+    let mut total_taken = 0u32;
+    for sec in 0..10u64 {
+        let mut sec_taken = 0u32;
+        for step in 0..50u64 {
+            let now = t0 + Duration::from_secs(sec) + Duration::from_millis(step * 20);
+            let a = budget.try_take_packets(20, 180, now);
+            let b = budget.try_take_packets(20, 180, now);
+            sec_taken += a + b;
+            total_taken += a + b;
+        }
+        assert!(
+            sec_taken <= 180,
+            "1s window combined rate must not exceed 180 pps, got {sec_taken}"
+        );
+    }
+    assert_eq!(total_taken, 600);
+    assert_eq!(budget.total_packets_taken(), 600);
+    assert!(budget.peak_pps() <= 180);
+    assert!(budget.was_capped());
+}
+
+#[test]
+fn peer_punch_cooldown_downgrades_rapid_retry_and_bounds_entries() {
+    let cooldown = PeerPunchCooldown::new(PEER_PUNCH_COOLDOWN, MAX_PEER_COOLDOWN_ENTRIES);
+    let t0 = Instant::now();
+
+    // 首次打洞获得标准预算
+    let b1 = cooldown.select_budget_for_peer(Some("604928235"), PunchBudgetConfig::standard(), t0);
+    assert_eq!(b1, PunchBudgetConfig::standard());
+
+    // 5 秒内快速重连自动降级为 phase1_only
+    let b2 = cooldown.select_budget_for_peer(
+        Some("604928235"),
+        PunchBudgetConfig::standard(),
+        t0 + Duration::from_secs(2),
+    );
+    assert_eq!(b2, PunchBudgetConfig::phase1_only());
+    assert_eq!(b2.max_total_pkts, 25);
+    assert_eq!(b2.max_aux_sockets, 0);
+
+    // 超过 5 秒冷却窗口后恢复标准预算
+    let b3 = cooldown.select_budget_for_peer(
+        Some("604928235"),
+        PunchBudgetConfig::standard(),
+        t0 + Duration::from_secs(6),
+    );
+    assert_eq!(b3, PunchBudgetConfig::standard());
+
+    // 容量有界校验（插入 400 个不同 peer 不得超出 MAX_PEER_COOLDOWN_ENTRIES = 256）
+    for i in 0..400u32 {
+        let peer = format!("90000{i:04}");
+        let _ = cooldown.check_and_record(&peer, t0 + Duration::from_millis(u64::from(i)));
+    }
+    assert!(
+        cooldown.len() <= MAX_PEER_COOLDOWN_ENTRIES,
+        "cooldown table must stay bounded <= {MAX_PEER_COOLDOWN_ENTRIES}, got {}",
+        cooldown.len()
+    );
+}
+
+#[test]
+fn blackhole_punch_respects_light_reprobe_and_dual_track_standard_caps() {
+    let _fd_guard = AUX_SOCKET_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // 1. light_reprobe 黑洞压测：<= 80 pkts & <= 8 aux sockets & <= 2.5s
+    let blackhole_light = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let light_port = blackhole_light.local_addr().unwrap().port();
+    let light_budget = Arc::new(SharedPunchRateBudget::new(
+        PunchBudgetConfig::light_reprobe(),
+    ));
+    let light_cand = P2pCandidates {
+        session_id: "blackhole-light-reprobe".to_string(),
+        peer_public_addr: Some(format!("127.0.0.1:{light_port}")),
+        self_nat_type: NatType::ApdmRandom,
+        peer_nat_type: NatType::ConeVerified,
+        budget: Some(Arc::clone(&light_budget)),
+        track_label: Some("A"),
+        ..Default::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let light_err = punch_udp_pair_diagnosed(
+        P2pRole::Client,
+        &light_cand,
+        Duration::from_millis(1_500),
+        &cancel,
+    )
+    .expect_err("blackhole light_reprobe must time out");
+    assert_eq!(light_err.cause, P2pFailCause::NoRxBlackhole);
+    assert!(
+        light_err.telemetry.tx_pkts <= 80 && light_budget.total_packets_taken() <= 80,
+        "light_reprobe must emit <= 80 pkts, tel={} budget={}",
+        light_err.telemetry.tx_pkts,
+        light_budget.total_packets_taken()
+    );
+    assert!(
+        light_err.telemetry.aux_used <= 8 && light_budget.total_aux_reserved() <= 8,
+        "light_reprobe must use <= 8 aux sockets, tel={} budget={}",
+        light_err.telemetry.aux_used,
+        light_budget.total_aux_reserved()
+    );
+
+    // 2. 双轨 Track A + Track B 共享 standard 预算在黑洞下绝不超过合计 600 pkts / 48 aux / 180 pps
+    let blackhole_a = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let blackhole_b = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port_a = blackhole_a.local_addr().unwrap().port();
+    let port_b = blackhole_b.local_addr().unwrap().port();
+    let shared_std = Arc::new(SharedPunchRateBudget::new(PunchBudgetConfig::standard()));
+
+    let cand_a = P2pCandidates {
+        session_id: "dual-track-blackhole".to_string(),
+        peer_public_addr: Some(format!("127.0.0.1:{port_a}")),
+        self_nat_type: NatType::ApdmRandom,
+        peer_nat_type: NatType::ConeVerified,
+        budget: Some(Arc::clone(&shared_std)),
+        track_label: Some("A"),
+        ..Default::default()
+    };
+    let cand_b = P2pCandidates {
+        session_id: "dual-track-blackhole".to_string(),
+        peer_public_addr: Some(format!("127.0.0.1:{port_b}")),
+        self_nat_type: NatType::ApdmRandom,
+        peer_nat_type: NatType::ConeVerified,
+        budget: Some(Arc::clone(&shared_std)),
+        track_label: Some("B"),
+        ..Default::default()
+    };
+    let cancel_a = Arc::new(AtomicBool::new(false));
+    let cancel_b = Arc::clone(&cancel_a);
+    let jh_a = thread::spawn(move || {
+        punch_udp_pair_diagnosed(
+            P2pRole::Client,
+            &cand_a,
+            Duration::from_millis(1_800),
+            &cancel_a,
+        )
+    });
+    let res_b = punch_udp_pair_diagnosed(
+        P2pRole::Client,
+        &cand_b,
+        Duration::from_millis(1_800),
+        &cancel_b,
+    );
+    let res_a = jh_a.join().unwrap();
+    let err_a = res_a.expect_err("track A blackhole must time out");
+    let err_b = res_b.expect_err("track B blackhole must time out");
+
+    let combined_tx = err_a.telemetry.tx_pkts + err_b.telemetry.tx_pkts;
+    let combined_aux = err_a.telemetry.aux_used + err_b.telemetry.aux_used;
+    assert!(
+        combined_tx <= 600 && shared_std.total_packets_taken() <= 600,
+        "dual-track combined tx must be <= 600, got combined_tx={combined_tx} budget={}",
+        shared_std.total_packets_taken()
+    );
+    assert!(
+        combined_aux <= 48 && shared_std.total_aux_reserved() <= 48,
+        "dual-track combined aux must be <= 48, got combined_aux={combined_aux} budget={}",
+        shared_std.total_aux_reserved()
+    );
+    assert!(
+        shared_std.peak_pps() <= 180,
+        "dual-track combined peak pps must be <= 180, got {}",
+        shared_std.peak_pps()
+    );
+}
+
+#[test]
+fn rapid_retry_with_same_peer_device_id_downgrades_to_phase1_only() {
+    let blackhole = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let bh_port = blackhole.local_addr().unwrap().port();
+    let peer_id = "888777666";
+    let cancel = AtomicBool::new(false);
+
+    let cand1 = P2pCandidates {
+        session_id: "cooldown-retry-1".to_string(),
+        peer_public_addr: Some(format!("127.0.0.1:{bh_port}")),
+        self_nat_type: NatType::ApdmRandom,
+        peer_nat_type: NatType::ConeVerified,
+        peer_device_id: Some(peer_id.to_string()),
+        ..Default::default()
+    };
+    let _ = punch_udp_pair_diagnosed(P2pRole::Client, &cand1, Duration::from_millis(120), &cancel);
+
+    // 紧接着重试同一 peer_device_id，命中 5s 冷却 -> 自动降级为 phase1_only（0 aux, <= 25 pkts）
+    let cand2 = P2pCandidates {
+        session_id: "cooldown-retry-2".to_string(),
+        peer_public_addr: Some(format!("127.0.0.1:{bh_port}")),
+        self_nat_type: NatType::ApdmRandom,
+        peer_nat_type: NatType::ConeVerified,
+        peer_device_id: Some(peer_id.to_string()),
+        ..Default::default()
+    };
+    let err2 =
+        punch_udp_pair_diagnosed(P2pRole::Client, &cand2, Duration::from_millis(600), &cancel)
+            .expect_err("cooled-down blackhole punch must time out");
+    assert_eq!(err2.cause, P2pFailCause::NoRxBlackhole);
+    assert_eq!(
+        err2.telemetry.aux_used, 0,
+        "phase1_only cooldown must spawn 0 aux sockets"
+    );
+    assert!(
+        err2.telemetry.tx_pkts <= 25,
+        "phase1_only cooldown must emit <= 25 packets, got {}",
+        err2.telemetry.tx_pkts
+    );
+}
+
+#[test]
+fn telemetry_automatically_derives_fail_causes_live_and_unit() {
+    // 1. 单元测试校验 derive_fail_cause 全部核心分支
+    let mut t = PunchTelemetry {
+        want_port: 50000,
+        actual_port: 50001,
+        lease_held: false,
+        ..PunchTelemetry::default()
+    };
+    assert_eq!(
+        t.derive_fail_cause(false, false, false),
+        P2pFailCause::PortLeaseMismatch
+    );
+    t.rx_bad_hmac = 2;
+    assert_eq!(
+        t.derive_fail_cause(false, false, false),
+        P2pFailCause::AuthOrSessionMismatch
+    );
+    t.rx_req = 1;
+    assert_eq!(
+        t.derive_fail_cause(false, false, false),
+        P2pFailCause::OneWayRxOnly
+    );
+    assert_eq!(
+        t.derive_fail_cause(false, false, true),
+        P2pFailCause::TunHijackSuspected
+    );
+    assert_eq!(
+        t.derive_fail_cause(false, true, false),
+        P2pFailCause::CancelledByUser
+    );
+    assert_eq!(t.derive_fail_cause(true, false, false), P2pFailCause::Ok);
+
+    // 2. 真套接字端到端验证 PortLeaseMismatch
+    let occupied_port = reserve_ephemeral_udp_port();
+    let _held_lease = LocalUdpPortLease::try_acquire(occupied_port).expect("acquire test lease");
+    let bh = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let bh_port = bh.local_addr().unwrap().port();
+    let cancel = AtomicBool::new(false);
+    let lease_cand = P2pCandidates {
+        session_id: "cause-port-lease".to_string(),
+        peer_public_addr: Some(format!("127.0.0.1:{bh_port}")),
+        local_udp_port: Some(occupied_port),
+        ..Default::default()
+    };
+    let err_lease = punch_udp_pair_diagnosed(
+        P2pRole::Client,
+        &lease_cand,
+        Duration::from_millis(120),
+        &cancel,
+    )
+    .expect_err("lease conflict blackhole must time out");
+    assert_eq!(err_lease.cause, P2pFailCause::PortLeaseMismatch);
+    assert_eq!(err_lease.telemetry.want_port, occupied_port);
+    assert_ne!(err_lease.telemetry.actual_port, occupied_port);
+    assert!(!err_lease.telemetry.lease_held);
+    drop(_held_lease);
+
+    // 3. 真套接字端到端验证 OneWayRxOnly（对端仅发 Probe 不发 Ack）
+    let peer_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer_sock.set_nonblocking(true).unwrap();
+    let peer_port = peer_sock.local_addr().unwrap().port();
+    let client_port = reserve_ephemeral_udp_port();
+    let sid_oneway = "cause-oneway-rx";
+    let hash_oneway = derive_session_hash(sid_oneway);
+    let peer_jh = thread::spawn(move || {
+        let mut buf = [0u8; 256];
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            if let Ok((_, src)) = peer_sock.recv_from(&mut buf) {
+                let probe = encode_punch_packet(&PunchPacket {
+                    version: PUNCH_VERSION,
+                    role: P2pRole::Host,
+                    ack: false,
+                    session_hash: hash_oneway,
+                    nonce: [7u8; 6],
+                });
+                let _ = peer_sock.send_to(&probe, src);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let oneway_cand = P2pCandidates {
+        session_id: sid_oneway.to_string(),
+        peer_public_addr: Some(format!("127.0.0.1:{peer_port}")),
+        local_udp_port: Some(client_port),
+        ..Default::default()
+    };
+    let err_oneway = punch_udp_pair_diagnosed(
+        P2pRole::Client,
+        &oneway_cand,
+        Duration::from_millis(220),
+        &cancel,
+    )
+    .expect_err("one-way probe only must time out");
+    peer_jh.join().unwrap();
+    assert_eq!(err_oneway.cause, P2pFailCause::OneWayRxOnly);
+    assert!(err_oneway.telemetry.rx_req >= 1);
+    assert_eq!(err_oneway.telemetry.rx_ack, 0);
+    assert!(!err_oneway.telemetry.rx_from_sample.is_empty());
+
+    // 4. 真套接字端到端验证 AuthOrSessionMismatch（对端使用错误 punch_secret 签名）
+    let peer_auth = UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer_auth.set_nonblocking(true).unwrap();
+    let peer_auth_port = peer_auth.local_addr().unwrap().port();
+    let client_auth_port = reserve_ephemeral_udp_port();
+    let sid_auth = "cause-auth-mismatch";
+    let wrong_secret = parse_punch_secret(Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")).unwrap();
+    let hash_v2 = derive_session_hash_v2(sid_auth);
+    let auth_jh = thread::spawn(move || {
+        let mut buf = [0u8; 256];
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            if let Ok((_, src)) = peer_auth.recv_from(&mut buf) {
+                let bad_pkt = encode_punch_packet_v2(
+                    P2pRole::Host,
+                    false,
+                    hash_v2,
+                    [1u8; 8],
+                    [0u8; 8],
+                    &wrong_secret,
+                );
+                let _ = peer_auth.send_to(&bad_pkt, src);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let auth_cand = P2pCandidates {
+        session_id: sid_auth.to_string(),
+        peer_public_addr: Some(format!("127.0.0.1:{peer_auth_port}")),
+        local_udp_port: Some(client_auth_port),
+        punch_secret: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()),
+        ..Default::default()
+    };
+    let err_auth = punch_udp_pair_diagnosed(
+        P2pRole::Client,
+        &auth_cand,
+        Duration::from_millis(220),
+        &cancel,
+    )
+    .expect_err("wrong HMAC secret must time out");
+    auth_jh.join().unwrap();
+    assert_eq!(err_auth.cause, P2pFailCause::AuthOrSessionMismatch);
+    assert!(err_auth.telemetry.rx_bad_hmac >= 1);
+
+    // 5. Track B 出向物理网卡绑定失败不得静默回落 TUN，应归因 TunHijackSuspected
+    let _binder_guard =
+        crate::platform::set_test_outbound_interface_binder(Arc::new(|_sock, _iface, _is_v6| {
+            Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "simulated bind failure",
+            ))
+        }));
+    let track_b_cand = P2pCandidates {
+        session_id: "cause-tun-hijack".to_string(),
+        peer_public_addr: Some(format!("127.0.0.1:{bh_port}")),
+        outbound_interface: Some(LocalInterface {
+            name: "en0".to_string(),
+            index: Some(17),
+            ipv4: Some(Ipv4Addr::new(192, 168, 1, 10)),
+            ipv6: None,
+        }),
+        track_label: Some("B"),
+        ..Default::default()
+    };
+    let err_b = punch_udp_pair_diagnosed(
+        P2pRole::Client,
+        &track_b_cand,
+        Duration::from_millis(500),
+        &cancel,
+    )
+    .expect_err("Track B outbound interface bind failure must NOT fall back into TUN");
+    assert_eq!(err_b.cause, P2pFailCause::TunHijackSuspected);
+    assert!(err_b.message.contains("tun_hijack_suspected"));
+    assert_eq!(err_b.telemetry.tx_pkts, 0);
+    assert_eq!(err_b.telemetry.os_err_perm, 1);
+
+    // 6. V1 模式下收到 V2 认证包也应对称归因 AuthOrSessionMismatch（Issue #5）
+    drop(_binder_guard);
+    let peer_v2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer_v2.set_nonblocking(true).unwrap();
+    let peer_v2_port = peer_v2.local_addr().unwrap().port();
+    let client_v1_port = reserve_ephemeral_udp_port();
+    let sid_v1_vs_v2 = "cause-v1-recv-v2";
+    let v2_secret = parse_punch_secret(Some("0123456789abcdef0123456789abcdef")).unwrap();
+    let v2_hash = derive_session_hash_v2(sid_v1_vs_v2);
+    let v2_jh = thread::spawn(move || {
+        let mut buf = [0u8; 256];
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            if let Ok((_, src)) = peer_v2.recv_from(&mut buf) {
+                let v2_pkt = encode_punch_packet_v2(
+                    P2pRole::Host,
+                    false,
+                    v2_hash,
+                    [0x33u8; 8],
+                    [0u8; 8],
+                    &v2_secret,
+                );
+                let _ = peer_v2.send_to(&v2_pkt, src);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let v1_cand = P2pCandidates {
+        session_id: sid_v1_vs_v2.to_string(),
+        peer_public_addr: Some(format!("127.0.0.1:{peer_v2_port}")),
+        local_udp_port: Some(client_v1_port),
+        punch_secret: None,
+        ..Default::default()
+    };
+    let err_v1_v2 = punch_udp_pair_diagnosed(
+        P2pRole::Client,
+        &v1_cand,
+        Duration::from_millis(220),
+        &cancel,
+    )
+    .expect_err("V1 receiving V2 must time out with AuthOrSessionMismatch");
+    v2_jh.join().unwrap();
+    assert_eq!(err_v1_v2.cause, P2pFailCause::AuthOrSessionMismatch);
+    assert!(err_v1_v2.telemetry.rx_bad_hmac >= 1);
+    assert!(!err_v1_v2.telemetry.rx_from_sample.is_empty());
+}
+
+#[test]
+fn proactive_probes_reserve_headroom_for_reactive_ack_burst_and_ignore_stale_clock() {
+    let t0 = Instant::now();
+    for cfg in [
+        PunchBudgetConfig::standard(),
+        PunchBudgetConfig::light_reprobe(),
+        PunchBudgetConfig::phase1_only(),
+    ] {
+        let budget = SharedPunchRateBudget::new(cfg);
+        let proactive_cap = proactive_packet_cap(cfg.max_total_pkts);
+        assert!(
+            proactive_cap < cfg.max_total_pkts,
+            "proactive cap must leave reactive Ack headroom"
+        );
+        // 持续抽满主动探测配额直至触顶
+        let mut cursor = t0;
+        for _ in 0..200 {
+            cursor += Duration::from_millis(100);
+            let _ = budget.try_take_packets_with_cap(50, cfg.max_pps(), proactive_cap, cursor);
+        }
+        assert_eq!(budget.total_packets_taken(), proactive_cap);
+        assert_eq!(
+            budget.try_take_packets_with_cap(
+                1,
+                cfg.max_pps(),
+                proactive_cap,
+                cursor + Duration::from_secs(1)
+            ),
+            0,
+            "proactive probes must stop at proactive_cap"
+        );
+
+        // 即使主动探测已满，反应式 IMMEDIATE_ACK_BURST 仍可完整获批且总量不超 max_total_pkts
+        let ack_granted = budget.try_take_reactive_ack_packets(IMMEDIATE_ACK_BURST as u32, cursor);
+        assert_eq!(ack_granted, IMMEDIATE_ACK_BURST as u32);
+        assert!(budget.total_packets_taken() <= cfg.max_total_pkts);
+    }
+
+    // 乱序并发时间戳（now < prev）不得倒拨 last_refill 凭空放大令牌桶
+    let budget = SharedPunchRateBudget::new(PunchBudgetConfig::standard());
+    let t_future = t0 + Duration::from_secs(10);
+    let _ = budget.try_take_packets(4, 60, t_future);
+    // 传入早于 t_future 的滞后时间戳不应重置 last_refill
+    assert_eq!(budget.try_take_packets(10, 60, t0), 0);
+    // 再传入 t_future + 10ms，仅按 10ms（0.6 个令牌）补桶而非按 10.01s 满额补桶
+    assert_eq!(
+        budget.try_take_packets(10, 60, t_future + Duration::from_millis(10)),
+        0
+    );
+}
+
+#[test]
+fn peer_punch_cooldown_preserves_same_session_sibling_track_and_downgrades_new_session() {
+    let cooldown = PeerPunchCooldown::new(PEER_PUNCH_COOLDOWN, MAX_PEER_COOLDOWN_ENTRIES);
+    let t0 = Instant::now();
+
+    // Track A 启动会话 sess-dual-1：获得完整标准预算
+    let track_a = cooldown.select_budget_for_peer_session(
+        Some("604928235"),
+        Some("sess-dual-1"),
+        PunchBudgetConfig::standard(),
+        t0,
+    );
+    assert_eq!(track_a, PunchBudgetConfig::standard());
+
+    // 50ms 后同会话 Track B（同一 peer_device_id + 同一 session_id）：不得被降级！
+    let track_b = cooldown.select_budget_for_peer_session(
+        Some("604928235"),
+        Some("sess-dual-1"),
+        PunchBudgetConfig::standard(),
+        t0 + Duration::from_millis(50),
+    );
+    assert_eq!(track_b, PunchBudgetConfig::standard());
+
+    // 500ms 后换新会话 sess-dual-2（不同 session_id，仍在 5s 冷却窗内）：必须降级为 phase1_only
+    let rapid_new_sess = cooldown.select_budget_for_peer_session(
+        Some("604928235"),
+        Some("sess-dual-2"),
+        PunchBudgetConfig::standard(),
+        t0 + Duration::from_millis(500),
+    );
+    assert_eq!(rapid_new_sess, PunchBudgetConfig::phase1_only());
+
+    // 6s 后冷却窗过期，新会话 sess-dual-3 恢复完整标准预算
+    let after_cooldown = cooldown.select_budget_for_peer_session(
+        Some("604928235"),
+        Some("sess-dual-3"),
+        PunchBudgetConfig::standard(),
+        t0 + Duration::from_secs(6),
+    );
+    assert_eq!(after_cooldown, PunchBudgetConfig::standard());
+}
+
+#[test]
+fn two_wave_birthday_aux_light_and_network_change_reprobe_retain_wave2_aux() {
+    let _fd_guard = AUX_SOCKET_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    for (label, cfg) in [
+        ("light_reprobe", PunchBudgetConfig::light_reprobe()),
+        (
+            "network_change_reprobe",
+            PunchBudgetConfig::network_change_reprobe(),
+        ),
+    ] {
+        let host_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        host_sock.set_nonblocking(true).unwrap();
+        let host_port = host_sock.local_addr().unwrap().port();
+        let client_port = reserve_ephemeral_udp_port();
+        let sid = format!("wave2-{label}");
+        let session_hash = derive_session_hash(&sid);
+        let budget = Arc::new(SharedPunchRateBudget::new(cfg));
+
+        // 模拟 Wave 1（0..850ms）完全丢弃，仅在 Wave 2（850ms+）应答非主端口的辅助 socket
+        let host_jh = thread::spawn(move || {
+            let mut buf = [0u8; 256];
+            let wave2_open = Instant::now() + Duration::from_millis(850);
+            while Instant::now() < wave2_open {
+                while host_sock.recv_from(&mut buf).is_ok() {}
+                thread::sleep(Duration::from_millis(5));
+            }
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                match host_sock.recv_from(&mut buf) {
+                    Ok((n, src)) if src.port() != client_port => {
+                        if decode_punch_packet(&buf[..n]).is_some_and(|p| {
+                            p.session_hash == session_hash && p.role == P2pRole::Client
+                        }) {
+                            let ack = encode_punch_packet(&PunchPacket {
+                                version: PUNCH_VERSION,
+                                role: P2pRole::Host,
+                                ack: true,
+                                session_hash,
+                                nonce: [0x55u8; 6],
+                            });
+                            let _ = host_sock.send_to(&ack, src);
+                            return src.port();
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("{label} host recv error: {e}"),
+                }
+            }
+            panic!("{label}: host never received Wave 2 aux probe");
+        });
+
+        let cand = P2pCandidates {
+            session_id: sid,
+            peer_public_addr: Some(format!("127.0.0.1:{host_port}")),
+            local_udp_port: Some(client_port),
+            self_nat_type: NatType::ApdmRandom,
+            peer_nat_type: NatType::ConeVerified,
+            budget: Some(Arc::clone(&budget)),
+            ..Default::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let out = punch_udp_pair_diagnosed(
+            P2pRole::Client,
+            &cand,
+            Duration::from_millis(1_600),
+            &cancel,
+        )
+        .unwrap_or_else(|e| panic!("{label}: Wave 2 aux punch must succeed: {}", e.message));
+        let won_port = host_jh.join().unwrap();
+        assert_eq!(out.socket.local_addr().unwrap().port(), won_port);
+        assert!(
+            out.telemetry.aux_used > 0 && budget.total_aux_reserved() <= cfg.max_aux_sockets,
+            "{label}: aux_used={} reserved={} max={}",
+            out.telemetry.aux_used,
+            budget.total_aux_reserved(),
+            cfg.max_aux_sockets
+        );
+    }
+}
+
+#[test]
+fn reactive_ack_enforces_per_second_ceiling_and_wave2_reserves_before_clearing() {
+    // 1) light_reprobe (30 pps, 80 total)：1ms 内连调反应式 ACK 不得打穿每秒上限或瞬间耗尽 80 包总预算。
+    let cfg = PunchBudgetConfig::light_reprobe();
+    let budget = SharedPunchRateBudget::new(cfg);
+    let t0 = Instant::now();
+    let mut granted_in_1ms = 0u32;
+    for _ in 0..40 {
+        granted_in_1ms += budget.try_take_reactive_ack_packets(IMMEDIATE_ACK_BURST as u32, t0);
+    }
+    let expected_sec_cap = cfg.max_pps().saturating_add(REACTIVE_ACK_HEADROOM);
+    assert_eq!(
+        granted_in_1ms, expected_sec_cap,
+        "reactive ACK burst in a single second must be capped at max_pps + REACTIVE_ACK_HEADROOM"
+    );
+    assert!(
+        budget.total_packets_taken() < cfg.max_total_pkts,
+        "1ms reactive burst must NOT exhaust entire 80-packet light_reprobe budget"
+    );
+    assert!(budget.was_capped());
+    // 进入下一秒后可继续获批，直到总包上限 80
+    let next_sec = budget.try_take_reactive_ack_packets(
+        IMMEDIATE_ACK_BURST as u32,
+        t0 + Duration::from_millis(1_050),
+    );
+    assert_eq!(next_sec, IMMEDIATE_ACK_BURST as u32);
+
+    // 2) TwoWaveBirthdayAux Wave 2 共享预算先原子预留再清理 Wave 1（零 TOCTOU）：
+    //    当兄弟轨已把共享辅 socket 配额耗尽时，Wave 2 不得清空已建好的 Wave 1 套接字。
+    let _lock = AUX_SOCKET_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let shared_cfg = PunchBudgetConfig::light_reprobe(); // max_aux_sockets = 8, phase2a_max_aux = 8
+    let shared_budget = Arc::new(SharedPunchRateBudget::new(shared_cfg));
+    let cancel = AtomicBool::new(false);
+    let punch_start = Instant::now();
+    let target: SocketAddr = "127.0.0.1:45678".parse().unwrap();
+    let targets = [target];
+    let strategy = PunchStrategy::TwoWaveBirthdayAux { aux_count: 8 };
+    let candidates = P2pCandidates {
+        session_id: "sess-wave2-reserve-order".to_string(),
+        peer_public_addr: Some(target.to_string()),
+        ..Default::default()
+    };
+    let ctx = PunchLoopCtx {
+        role: P2pRole::Client,
+        expected_role: P2pRole::Host,
+        candidates: &candidates,
+        targets: &targets,
+        socket_is_ipv6: false,
+        has_ipv4: true,
+        strategy: &strategy,
+        timeout: Duration::from_secs(3),
+        punch_start,
+        p2b_start_at: punch_start + Duration::from_secs(2),
+        p2b_swap_at: None,
+        budget: Arc::clone(&shared_budget),
+        budget_cfg: shared_cfg,
+        cancel: &cancel,
+    };
+    let mut target_canons = HashSet::from([target]);
+    let mut state = init_punch_loop_state(
+        &ctx,
+        Duration::from_secs(3),
+        &mut target_canons,
+        PunchTelemetry::default(),
+    );
+    // 进入 Phase 2a：创建 Wave 1 辅助套接字（占 4 个）
+    advance_punch_phase(&ctx, &mut state, punch_start + Duration::from_millis(400));
+    let wave1_len = state.aux_sockets.len();
+    assert!(wave1_len > 0, "Wave 1 must spawn aux sockets in Phase 2a");
+    let wave1_ports: Vec<u16> = state
+        .aux_sockets
+        .iter()
+        .map(|a| a.socket.local_addr().unwrap().port())
+        .collect();
+
+    // 模拟兄弟轨并发耗尽全部剩余共享辅 socket 预算
+    let remaining = shared_cfg
+        .max_aux_sockets
+        .saturating_sub(shared_budget.total_aux_reserved());
+    assert_eq!(
+        shared_budget.try_reserve_aux_sockets(remaining, shared_cfg.max_aux_sockets),
+        remaining
+    );
+    assert_eq!(
+        shared_budget.total_aux_reserved(),
+        shared_cfg.max_aux_sockets
+    );
+
+    // 到达 wave2_at：原子预留返回 0，必须完整保留 Wave 1 套接字不清空！
+    let wave2_ts = state
+        .wave2_at
+        .expect("TwoWaveBirthdayAux must set wave2_at");
+    advance_punch_phase(&ctx, &mut state, wave2_ts + Duration::from_millis(10));
+    assert!(state.wave2_done);
+    assert!(state.telemetry.budget_capped);
+    assert_eq!(
+        state.aux_sockets.len(),
+        wave1_len,
+        "when Wave 2 reservation returns 0, Wave 1 sockets must remain intact"
+    );
+    let after_ports: Vec<u16> = state
+        .aux_sockets
+        .iter()
+        .map(|a| a.socket.local_addr().unwrap().port())
+        .collect();
+    assert_eq!(after_ports, wave1_ports);
+}

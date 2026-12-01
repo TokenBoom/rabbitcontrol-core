@@ -9,6 +9,7 @@ mod display_and_session_state;
 mod hidpi_and_codec;
 mod preempt_and_busy_lan_e2e;
 mod relay_and_preempt;
+mod route_c_host_e2e;
 mod still_refine_e2e;
 mod tools_and_terminal;
 
@@ -101,8 +102,9 @@ pub(super) use super::tools_worker::{
 pub(super) use super::transport_dial::{
     build_and_handshake_transport, build_host_p2p_candidates, dial_relay_for_incoming,
     is_p2p_handshake_fallback_eligible, maybe_rotate_password_after_session, rebuild_host_p2p_mtls,
-    spawn_host_reprobe_p2p_candidate, spawn_host_switch_relay_candidate, DialedIncomingTransport,
-    EstablishedIncomingHost, HandshakeTransportOutcome,
+    spawn_host_reprobe_p2p_candidate, spawn_host_switch_relay_candidate,
+    spawn_host_tcp_p2p_responder, DialedIncomingTransport, EstablishedIncomingHost,
+    HandshakeTransportOutcome, PendingP2pTransport,
 };
 pub(super) use super::transport_worker::serve_relay_incoming;
 pub(super) use super::types::{
@@ -115,13 +117,13 @@ pub(super) use super::types::{
     AUDIO_RECOVERY_STABLE_WINDOW, BACKGROUND_P2P_UPGRADE_WINDOW, DEFAULT_HOST_PORT,
     DEFAULT_RELAY_FIRST_AFTER_MS, DISPLAY_CTRL_QUEUE_CAP, FAKE_ENCODE_COST_US,
     FILE_HOST_WORKER_CHAN_CAP, HOST_ACCEPT_SLICE, HOST_ENCODE_OVERLOAD_TRIP_LIMIT,
-    HOST_LAN_RESUME_TTL, HOST_QUIC_HANDSHAKE_TIMEOUT, HOST_UPDATE_CHANNEL_CAP,
-    LAN_STALE_SIGNAL_GRACE, MAX_AUDIO_FRAMES_PER_TICK, MAX_TOOL_FRAMES_PER_TICK,
-    MAX_VIRTUAL_DISPLAYS_PER_SESSION, PREEMPT_ANY_IDLE_THRESHOLD_US, PREEMPT_CHECK_INTERVAL,
-    PREEMPT_OWNER_IDLE_THRESHOLD_US, RELAY_BACKOFF_COOLDOWN, RELAY_CONNECT_TIMEOUT,
-    RELAY_DROP_BURST_THRESHOLD, RELAY_HIGH_QUEUE_HOLD, RELAY_INCOMING_QUEUE_CAP,
-    RELAY_INCOMING_TTL, RELAY_MIN_BITRATE_BPS, RELAY_QUEUE_HIGH_BYTES, RELAY_QUEUE_LOW_BYTES,
-    RELAY_RAMP_INTERVAL, SWITCH_SIGNAL_PROTECT_WINDOW, TEMP_CODE_LEN,
+    HOST_LAN_RESUME_TTL, HOST_QUIC_HANDSHAKE_TIMEOUT, HOST_REPROBE_MIN_COOLDOWN,
+    HOST_UPDATE_CHANNEL_CAP, LAN_STALE_SIGNAL_GRACE, MAX_AUDIO_FRAMES_PER_TICK,
+    MAX_TOOL_FRAMES_PER_TICK, MAX_VIRTUAL_DISPLAYS_PER_SESSION, PREEMPT_ANY_IDLE_THRESHOLD_US,
+    PREEMPT_CHECK_INTERVAL, PREEMPT_OWNER_IDLE_THRESHOLD_US, RELAY_BACKOFF_COOLDOWN,
+    RELAY_CONNECT_TIMEOUT, RELAY_DROP_BURST_THRESHOLD, RELAY_HIGH_QUEUE_HOLD,
+    RELAY_INCOMING_QUEUE_CAP, RELAY_INCOMING_TTL, RELAY_MIN_BITRATE_BPS, RELAY_QUEUE_HIGH_BYTES,
+    RELAY_QUEUE_LOW_BYTES, RELAY_RAMP_INTERVAL, SWITCH_SIGNAL_PROTECT_WINDOW, TEMP_CODE_LEN,
     TOOL_PERMISSION_DENIED_THROTTLE,
 };
 pub(super) use super::worker::{accept_error_backoff, run_host_worker, sleep_cancelable};

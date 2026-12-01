@@ -7,6 +7,7 @@ use rc_session::{
     TOOL_CHANNEL_TERMINAL,
 };
 
+use crate::debug_log::{is_debug_log_enabled, log_p2p_event, DebugLogRole};
 use crate::display_ctrl::{self, DisplayControlMsg};
 use crate::switchable_transport::{SwitchControlMsg, TransportPathKind};
 
@@ -619,20 +620,38 @@ impl SessionLoopCtx<'_> {
     }
 
     pub(super) fn poll_path_switch_runtime(&mut self) {
-        let Some(ref sw_rt) = self.switch_rt else {
+        let Some(ref mut sw_rt) = self.switch_rt else {
             return;
         };
         for ev in sw_rt.handle.drain_path_events() {
-            let was_relay = self.transport_kind == HostTransportKind::Relay;
+            let prev_kind = self.transport_kind;
+            let was_tcp_rate_controlled = matches!(
+                prev_kind,
+                HostTransportKind::Relay | HostTransportKind::TcpP2p
+            );
             self.transport_kind = match ev.kind {
                 TransportPathKind::Relay => HostTransportKind::Relay,
                 TransportPathKind::P2p => HostTransportKind::P2p,
+                TransportPathKind::TcpP2p => HostTransportKind::TcpP2p,
                 TransportPathKind::Lan => HostTransportKind::Lan,
                 TransportPathKind::MtlsLan => HostTransportKind::MtlsLan,
             };
+            if is_debug_log_enabled() {
+                log_p2p_event(
+                    DebugLogRole::Host,
+                    &sw_rt.incoming.session_id,
+                    "SWITCH",
+                    &format!(
+                        "action=committed from={prev_kind:?} to={} rtt_us={} mtls={}",
+                        ev.kind.as_label(),
+                        ev.rtt_us,
+                        u8::from(ev.mtls_active),
+                    ),
+                );
+            }
             self.relay_bitrate_ctrl = sync_host_bitrate_on_path_switch(
                 self.host,
-                was_relay,
+                was_tcp_rate_controlled,
                 self.transport_kind,
                 self.negotiated_initial_bitrate_bps,
                 Instant::now(),
@@ -644,9 +663,7 @@ impl SessionLoopCtx<'_> {
         for ctrl_msg in sw_rt.handle.drain_control_msgs() {
             match ctrl_msg {
                 SwitchControlMsg::UseInitialRelay => {
-                    if !sw_rt.incoming.relay_addr.is_empty()
-                        && !sw_rt.incoming.relay_token.is_empty()
-                    {
+                    if let Some(inflight_guard) = sw_rt.try_acquire_initial_relay() {
                         spawn_host_switch_relay_candidate(
                             sw_rt.incoming.clone(),
                             sw_rt.mtls_bundle.clone(),
@@ -657,25 +674,34 @@ impl SessionLoopCtx<'_> {
                             Arc::clone(&sw_rt.disconnect_flag),
                             Arc::clone(&sw_rt.stop_flag),
                             sw_rt.handle.clone(),
+                            inflight_guard,
                         );
                     }
                 }
                 SwitchControlMsg::RelayAllocReady { session_id } => {
-                    if let Some(relay_q) = self.incoming_relay {
-                        if let Some(fresh_inc) =
-                            relay_q.pop_by_session_id(&session_id, RELAY_INCOMING_TTL)
-                        {
-                            spawn_host_switch_relay_candidate(
-                                fresh_inc,
-                                sw_rt.mtls_bundle.clone(),
-                                sw_rt.require_mtls,
-                                Arc::clone(&sw_rt.updates),
-                                Arc::clone(&sw_rt.active_relay_interrupt),
-                                Arc::clone(&sw_rt.bg_cancel),
-                                Arc::clone(&sw_rt.disconnect_flag),
-                                Arc::clone(&sw_rt.stop_flag),
-                                sw_rt.handle.clone(),
-                            );
+                    if !sw_rt.handle.is_switch_inflight()
+                        && !sw_rt.relay_switch_inflight.load(Ordering::Acquire)
+                    {
+                        if let Some(relay_q) = self.incoming_relay {
+                            if let Some(fresh_inc) =
+                                relay_q.pop_by_session_id(&session_id, RELAY_INCOMING_TTL)
+                            {
+                                if let Some(inflight_guard) = sw_rt.try_acquire_relay_alloc_switch()
+                                {
+                                    spawn_host_switch_relay_candidate(
+                                        fresh_inc,
+                                        sw_rt.mtls_bundle.clone(),
+                                        sw_rt.require_mtls,
+                                        Arc::clone(&sw_rt.updates),
+                                        Arc::clone(&sw_rt.active_relay_interrupt),
+                                        Arc::clone(&sw_rt.bg_cancel),
+                                        Arc::clone(&sw_rt.disconnect_flag),
+                                        Arc::clone(&sw_rt.stop_flag),
+                                        sw_rt.handle.clone(),
+                                        inflight_guard,
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -687,8 +713,10 @@ impl SessionLoopCtx<'_> {
                     nat_port_delta,
                     nat_port_range,
                     punch_secret,
+                    tcp_addrs,
+                    prefer_tcp,
                 } => {
-                    if !sw_rt.skip_p2p_for_proxy {
+                    if let Some(inflight_guard) = sw_rt.try_acquire_reprobe(Instant::now()) {
                         let reprobe_mtls = rebuild_host_p2p_mtls(
                             sw_rt.mtls_bundle.as_ref(),
                             sw_rt.require_mtls,
@@ -696,6 +724,9 @@ impl SessionLoopCtx<'_> {
                             sw_rt.incoming.is_owner_connection,
                         );
                         spawn_host_reprobe_p2p_candidate(
+                            sw_rt.incoming.session_id.clone(),
+                            sw_rt.incoming.peer_id.clone(),
+                            sw_rt.incoming.is_owner_connection,
                             probe_id,
                             peer_port,
                             addrs,
@@ -703,6 +734,8 @@ impl SessionLoopCtx<'_> {
                             nat_port_delta,
                             nat_port_range,
                             punch_secret,
+                            tcp_addrs,
+                            prefer_tcp,
                             sw_rt.incoming.self_nat_type,
                             sw_rt.incoming.self_nat_port_delta,
                             sw_rt.incoming.self_nat_port_range,
@@ -710,10 +743,12 @@ impl SessionLoopCtx<'_> {
                             sw_rt.incoming.self_public_addr.clone(),
                             sw_rt.incoming.peer_public_addrs.clone(),
                             Arc::clone(&sw_rt.signal_client),
+                            sw_rt.mtls_bundle.clone(),
                             reprobe_mtls,
                             sw_rt.require_mtls,
                             Arc::clone(&sw_rt.bg_cancel),
                             sw_rt.handle.clone(),
+                            inflight_guard,
                         );
                     }
                 }
@@ -741,6 +776,9 @@ impl SessionLoopCtx<'_> {
         ) {
             self.force_disconnected = true;
             self.disconnect_flag.store(true, Ordering::Release);
+            if let Some(ref sw_rt) = self.switch_rt {
+                sw_rt.bg_cancel.store(true, Ordering::Release);
+            }
             return true;
         }
         if let Some(relay_q) = self.incoming_relay {
@@ -787,10 +825,16 @@ impl SessionLoopCtx<'_> {
                 PreemptDecision::TakeoverOwner => {
                     self.preempted_by_incoming = true;
                     self.preempted_by_takeover = true;
+                    if let Some(ref sw_rt) = self.switch_rt {
+                        sw_rt.bg_cancel.store(true, Ordering::Release);
+                    }
                     return true;
                 }
                 PreemptDecision::SamePeerOrIdle => {
                     self.preempted_by_incoming = true;
+                    if let Some(ref sw_rt) = self.switch_rt {
+                        sw_rt.bg_cancel.store(true, Ordering::Release);
+                    }
                     return true;
                 }
                 PreemptDecision::None => {}

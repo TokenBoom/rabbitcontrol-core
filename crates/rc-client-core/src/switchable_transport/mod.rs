@@ -20,6 +20,7 @@
 
 mod handle;
 mod monitor;
+mod reaper;
 mod switch;
 mod wire;
 
@@ -37,6 +38,7 @@ pub use handle::{
     CandidateTransport, SwitchControlMsg, SwitchHandle, SwitchPathEvent, TransportPathKind,
 };
 pub use monitor::{HysteresisConfig, HysteresisDecision, RuntimePathMonitor};
+pub(crate) use reaper::reap_transport_async;
 
 /// `HealthPing` 需要通过的最小有效 RTT 样本数量。
 pub const DEFAULT_HEALTH_PING_COUNT: u32 = 3;
@@ -118,7 +120,7 @@ impl Transport for SwitchableTransport {
             self.handle_active_event(ev, Instant::now(), &mut out);
         }
 
-        // 旧传输 2s 宽限排空窗口
+        // 旧传输 2s 宽限排空窗口（到期或 poll 失败均异步回收，绝不在媒体主循环同步 Drop）
         if let Some((mut old, drain_until)) = self.draining_old.take() {
             if Instant::now() < drain_until {
                 if let Ok(old_events) = old.poll(Duration::ZERO) {
@@ -126,11 +128,17 @@ impl Transport for SwitchableTransport {
                         self.handle_draining_old_event(ev, &mut out);
                     }
                     self.draining_old = Some((old, drain_until));
+                } else {
+                    reap_transport_async(old);
                 }
+            } else {
+                reap_transport_async(old);
             }
         }
 
-        self.step_switch_machine(Instant::now(), &mut out);
+        let post_now = Instant::now();
+        self.accept_pending_candidate_if_idle(post_now);
+        self.step_switch_machine(post_now, &mut out);
         Ok(out)
     }
 

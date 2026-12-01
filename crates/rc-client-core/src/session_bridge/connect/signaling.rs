@@ -4,15 +4,20 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::app_prefs::ConnectionMode;
+use crate::debug_log::{
+    is_debug_log_enabled, log_p2p_event, secret_fingerprint_hex4, DebugLogRole, P2pFailCause,
+};
+use crate::nat::NatType;
 use crate::p2p::{self, P2pCandidates};
+use crate::relay_transport::SessionMtlsBundle;
 use crate::signal_client::ConnectGrant;
 
 use super::super::adapters::ActiveRelayInterrupt;
 use super::super::routing::{
     build_client_p2p_candidates, collect_lan_candidate_addrs, dial_lan_addrs_happy_eyeballs,
-    dial_p2p_held_transport, prepare_peer_mtls_bundle, punch_timeout_for_mode,
-    race_lan_and_p2p_with, DirectTierRaceError, DirectTierWinner, LAN_DIRECT_HANDSHAKE_TIMEOUT,
-    P2P_DIRECT_HANDSHAKE_TIMEOUT,
+    dial_p2p_dual_track_client, dial_tcp_p2p_client, prepare_peer_mtls_bundle,
+    punch_timeout_for_mode, race_lan_and_p2p_with, DirectTierRaceError, DirectTierWinner,
+    LAN_DIRECT_HANDSHAKE_TIMEOUT, P2P_DIRECT_HANDSHAKE_TIMEOUT,
 };
 use super::super::types::{ConnectPhase, SessionEnd, SessionUpdate};
 use super::relay_first::connect_relay_first_race;
@@ -97,14 +102,57 @@ pub(super) fn connect_signaling_session(
     let mut bg_p2p_upgrade_rx: Option<BgP2pUpgradeRx> = None;
 
     let allow_lan_and_p2p = effective_mode != ConnectionMode::TcpRelay && !proxy_active_for_relay;
+    if proxy_active_for_relay && is_debug_log_enabled() {
+        log_p2p_event(
+            DebugLogRole::Client,
+            &grant.session_id,
+            "SUMMARY",
+            &format!(
+                "tier=all ok=0 cause={} mode={:?}",
+                P2pFailCause::ProxyBypass.as_str(),
+                effective_mode,
+            ),
+        );
+    }
     if allow_lan_and_p2p && !env.disconnect_flag.load(Ordering::Acquire) {
         let lan_addrs = collect_lan_candidate_addrs(cfg, grant);
         let p2p_candidates = build_client_p2p_candidates(grant);
         let has_lan = !lan_addrs.is_empty();
-        let has_p2p = !p2p::parse_candidate_addrs(&p2p_candidates).is_empty();
+        let udp_blocked = grant.self_nat_type == NatType::UdpBlocked
+            || grant.peer_nat_type == NatType::UdpBlocked;
+        let has_udp_p2p = !udp_blocked && !p2p::parse_candidate_addrs(&p2p_candidates).is_empty();
+        let can_try_tcp_p2p = cfg.signal_client.is_some()
+            && peer_bundle.is_some()
+            && !grant.target_id.trim().is_empty()
+            && !grant.session_id.trim().is_empty();
         let has_relay = !grant.relay_addr.is_empty() && !grant.relay_token.is_empty();
-        let use_relay_first =
-            effective_mode == ConnectionMode::Auto && has_relay && (has_lan || has_p2p);
+        let use_relay_first = effective_mode == ConnectionMode::Auto
+            && has_relay
+            && (has_lan || has_udp_p2p || can_try_tcp_p2p);
+
+        if is_debug_log_enabled() {
+            let secret_fp = grant
+                .punch_secret
+                .as_deref()
+                .map(secret_fingerprint_hex4)
+                .unwrap_or_else(|| "-".to_string());
+            log_p2p_event(
+                DebugLogRole::Client,
+                &grant.session_id,
+                "COORD",
+                &format!(
+                    "mode={:?} self_nat={} peer_nat={} udp_blocked={} lan_cnt={} udp_cand={} tcp_eligible={} has_relay={} secret_fp={secret_fp}",
+                    effective_mode,
+                    grant.self_nat_type.as_str(),
+                    grant.peer_nat_type.as_str(),
+                    u8::from(udp_blocked),
+                    lan_addrs.len(),
+                    u8::from(has_udp_p2p),
+                    u8::from(can_try_tcp_p2p),
+                    u8::from(has_relay),
+                ),
+            );
+        }
 
         if use_relay_first {
             connect_relay_first_race(
@@ -114,7 +162,9 @@ pub(super) fn connect_signaling_session(
                 &lan_addrs,
                 &p2p_candidates,
                 has_lan,
-                has_p2p,
+                has_udp_p2p,
+                can_try_tcp_p2p,
+                udp_blocked,
                 &bg_p2p_cancel,
                 &mut ready,
                 &mut direct_fail_reasons,
@@ -124,11 +174,15 @@ pub(super) fn connect_signaling_session(
         } else {
             connect_direct_tier_blocking(
                 env,
+                grant,
+                peer_bundle.as_ref(),
                 quic_mtls.as_ref(),
                 &lan_addrs,
                 &p2p_candidates,
                 has_lan,
-                has_p2p,
+                has_udp_p2p,
+                can_try_tcp_p2p,
+                udp_blocked,
                 &mut ready,
                 &mut direct_fail_reasons,
             )?;
@@ -226,19 +280,24 @@ pub(super) fn connect_signaling_session(
 #[allow(clippy::too_many_arguments)]
 fn connect_direct_tier_blocking(
     env: &ConnectEnv<'_>,
+    grant: &ConnectGrant,
+    peer_bundle: Option<&SessionMtlsBundle>,
     quic_mtls: Option<&rc_net::mtls::MtlsConfig>,
     lan_addrs: &[SocketAddr],
     p2p_candidates: &P2pCandidates,
     has_lan: bool,
-    has_p2p: bool,
+    has_udp_p2p: bool,
+    can_try_tcp_p2p: bool,
+    udp_blocked: bool,
     ready: &mut Option<ReadySignalingSession>,
     direct_fail_reasons: &mut Vec<String>,
 ) -> Result<(), Result<SessionEnd, SessionEnd>> {
     let cfg = env.cfg;
     let effective_mode = env.effective_mode;
     let p2p_punch_timeout = punch_timeout_for_mode(effective_mode);
+    let signal_client = cfg.signal_client.as_deref();
 
-    let direct_winner: Option<DirectTierWinner> = if has_lan && has_p2p {
+    let direct_winner: Option<DirectTierWinner> = if !udp_blocked && has_lan && has_udp_p2p {
         let encrypt_conn = cfg.encrypt_connection;
         let disc_ref = &env.disconnect_flag;
         match race_lan_and_p2p_with(
@@ -248,12 +307,14 @@ fn connect_direct_tier_blocking(
                 dial_lan_addrs_happy_eyeballs(lan_addrs, quic_mtls, encrypt_conn, lan_cancel)
             },
             |p2p_cancel| {
-                dial_p2p_held_transport(
+                dial_p2p_dual_track_client(
                     p2p_candidates,
                     quic_mtls,
                     encrypt_conn,
                     p2p_cancel,
                     p2p_punch_timeout,
+                    signal_client,
+                    None,
                 )
             },
         ) {
@@ -293,13 +354,15 @@ fn connect_direct_tier_blocking(
                 None
             }
         }
-    } else if has_p2p {
-        match dial_p2p_held_transport(
+    } else if !udp_blocked && has_udp_p2p {
+        match dial_p2p_dual_track_client(
             p2p_candidates,
             quic_mtls,
             cfg.encrypt_connection,
             &env.disconnect_flag,
             p2p_punch_timeout,
+            signal_client,
+            None,
         ) {
             Ok((transport, peer_cert_fingerprint)) => Some(DirectTierWinner::P2p {
                 transport,
@@ -315,7 +378,9 @@ fn connect_direct_tier_blocking(
             }
         }
     } else {
-        if effective_mode == ConnectionMode::P2pOnly {
+        if udp_blocked {
+            direct_fail_reasons.push("UDP 被阻断，跳过 UDP P2P".to_string());
+        } else if effective_mode == ConnectionMode::P2pOnly && !can_try_tcp_p2p {
             direct_fail_reasons.push("无可用直连或 P2P 候选地址".to_string());
         }
         None
@@ -371,15 +436,18 @@ fn connect_direct_tier_blocking(
                     watch_only: env.live_watch_only.load(Ordering::Acquire),
                 });
                 if retry_p2p_on_lan_fallback
-                    && has_p2p
+                    && has_udp_p2p
+                    && !udp_blocked
                     && !env.disconnect_flag.load(Ordering::Acquire)
                 {
-                    match dial_p2p_held_transport(
+                    match dial_p2p_dual_track_client(
                         p2p_candidates,
                         quic_mtls,
                         cfg.encrypt_connection,
                         &env.disconnect_flag,
                         p2p_punch_timeout,
+                        signal_client,
+                        None,
                     ) {
                         Ok((transport, peer_cert_fingerprint)) => {
                             let p2p_path = SelectedRelayPath {
@@ -419,6 +487,68 @@ fn connect_direct_tier_blocking(
                 }
             }
             TierHandshakeResult::Abort(res) => return Err(res),
+        }
+    }
+
+    // Tier 2b TCP P2P：`UdpBlocked` 直奔 TCP P2P，或 LAN/UDP 非致命失败后自动串联 TCP P2P。
+    if ready.is_none() && can_try_tcp_p2p && !env.disconnect_flag.load(Ordering::Acquire) {
+        match dial_tcp_p2p_client(
+            grant,
+            signal_client,
+            peer_bundle,
+            Arc::clone(&env.disconnect_flag),
+            None,
+        ) {
+            Ok((transport, shutdown_handle, peer_cert_fingerprint)) => {
+                *env.relay_interrupt
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) =
+                    Some(ActiveRelayInterrupt::Connected(shutdown_handle.clone()));
+                let tcp_path = SelectedRelayPath {
+                    transport,
+                    relay_shutdown: Some(shutdown_handle),
+                    transport_label: "TCP P2P",
+                    backend_suffix: Some("(TCP P2P 直连)"),
+                    mtls_active: true,
+                    peer_cert_fingerprint,
+                };
+                match env.attempt_tier_handshake(
+                    tcp_path,
+                    cfg.connect_addr,
+                    P2P_DIRECT_HANDSHAKE_TIMEOUT,
+                    effective_mode != ConnectionMode::P2pOnly,
+                ) {
+                    TierHandshakeResult::Ready(session) => {
+                        if is_debug_log_enabled() {
+                            log_p2p_event(
+                                DebugLogRole::Client,
+                                &grant.session_id,
+                                "SUMMARY",
+                                &format!(
+                                    "tier=tcp_p2p ok=1 mode={:?} udp_blocked={}",
+                                    effective_mode,
+                                    u8::from(udp_blocked),
+                                ),
+                            );
+                        }
+                        *ready = Some(*session);
+                    }
+                    TierHandshakeResult::Fallback(tcp_reason) => {
+                        direct_fail_reasons.push(tcp_reason);
+                        env.update_tx.push(SessionUpdate::Connecting {
+                            phase: ConnectPhase::Connecting,
+                            watch_only: env.live_watch_only.load(Ordering::Acquire),
+                        });
+                    }
+                    TierHandshakeResult::Abort(res) => return Err(res),
+                }
+            }
+            Err((_, Some(fatal_mtls))) => {
+                return Err(Err(SessionEnd::fatal(fatal_mtls)));
+            }
+            Err((err, None)) => {
+                direct_fail_reasons.push(format!("TCP P2P 失败: {err}"));
+            }
         }
     }
 

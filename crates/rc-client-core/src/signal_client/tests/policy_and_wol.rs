@@ -27,6 +27,7 @@ fn allow_remote_control_wire_serialization_and_reconnect_and_legacy_status_fallb
         nat_port_delta: None,
         nat_port_range: None,
         rcp2_v2: true,
+        tcp_punch: true,
     })
     .unwrap();
     assert!(
@@ -59,6 +60,7 @@ fn allow_remote_control_wire_serialization_and_reconnect_and_legacy_status_fallb
         nat_port_delta: None,
         nat_port_range: None,
         rcp2_v2: true,
+        tcp_punch: true,
     })
     .unwrap();
     assert_eq!(reg_false["allow_remote_control"], false);
@@ -836,6 +838,7 @@ fn signal_register_attaches_device_hardware_info_and_skips_empty_fields() {
         nat_port_delta: None,
         nat_port_range: None,
         rcp2_v2: true,
+        tcp_punch: true,
     })
     .unwrap();
     for key in [
@@ -876,6 +879,7 @@ fn signal_register_attaches_device_hardware_info_and_skips_empty_fields() {
         nat_port_delta: None,
         nat_port_range: None,
         rcp2_v2: true,
+        tcp_punch: true,
     })
     .unwrap();
     assert_eq!(reg_full["cpu_model"], "Apple M3 Max");

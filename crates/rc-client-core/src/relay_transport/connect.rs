@@ -17,9 +17,9 @@ use super::tls::{
 };
 use super::transport::TcpRelayTransport;
 use super::types::{
-    RelayE2eeMode, RelayMtlsConfig, RelayRole, RelayShutdownHandle, CH_DATAGRAM, CH_RELIABLE,
-    CH_RELIABLE_URGENT, HANDSHAKE_POLL_SLICE, MAX_RX_QUEUE_BYTES, MAX_TOKEN_LEN, RELAY_MAGIC,
-    RELAY_READ_POLL_TIMEOUT, RELAY_RX_QUEUE_CAP, RELAY_TX_DATAGRAM_CAP,
+    RelayE2eeMode, RelayMtlsConfig, RelayRole, RelayShutdownHandle, SessionMtlsBundle, CH_DATAGRAM,
+    CH_RELIABLE, CH_RELIABLE_URGENT, HANDSHAKE_POLL_SLICE, MAX_RX_QUEUE_BYTES, MAX_TOKEN_LEN,
+    RELAY_MAGIC, RELAY_READ_POLL_TIMEOUT, RELAY_RX_QUEUE_CAP, RELAY_TX_DATAGRAM_CAP,
     RELAY_TX_DATAGRAM_MAX_BYTES, RELAY_TX_RELIABLE_CAP, RELAY_WRITE_TIMEOUT, REPLY_OK,
 };
 use super::wire::{
@@ -394,131 +394,23 @@ fn negotiate_e2ee_layer(
     Ok((inner_conn, peer_identity, initial_plaintext))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn connect_relay_internal(
-    relay_addr: &str,
-    role: RelayRole,
-    token: &str,
-    timeout: Duration,
-    cancel: Arc<AtomicBool>,
-    outer_mtls: Option<&RelayMtlsConfig>,
-    e2ee_mode: RelayE2eeMode,
-    proxy_override: Option<&crate::proxy::ProxyConfig>,
-) -> Result<(TcpRelayTransport, Option<PeerMtlsIdentity>)> {
-    let token_bytes = token.as_bytes();
-    if token_bytes.is_empty() || token_bytes.len() > MAX_TOKEN_LEN {
-        return Err(Error::InvalidConfig(format!(
-            "invalid relay token length {} (expected 1..={MAX_TOKEN_LEN})",
-            token_bytes.len()
-        )));
-    }
-    if cancel.load(Ordering::Acquire) {
-        return Err(Error::Network("relay connect cancelled".to_string()));
-    }
-
-    match (&e2ee_mode, role) {
-        (RelayE2eeMode::Disabled, _) => {}
-        (RelayE2eeMode::ClientRequired(_), RelayRole::Client) => {}
-        (RelayE2eeMode::HostRequired(_) | RelayE2eeMode::HostAuto(_), RelayRole::Host) => {}
-        _ => {
-            return Err(Error::InvalidConfig(
-                "RelayE2eeMode does not match RelayRole".to_string(),
-            ));
-        }
-    }
-
-    let connect_start = Instant::now();
-    let deadline = connect_start + timeout;
-    let effective_proxy = proxy_override
-        .cloned()
-        .unwrap_or_else(crate::proxy::active_proxy_config);
-    let (relay_host, relay_port) = crate::proxy::split_host_port(relay_addr)
-        .map_err(|e| Error::Network(format!("resolve relay addr {relay_addr:?} failed: {e}")))?;
-
-    let mut outer_conn = match outer_mtls {
-        Some(mtls) => {
-            let tls_cfg = build_outer_relay_client_config(mtls)?;
-            let server_name = parse_relay_server_name(relay_addr, mtls.server_name.as_deref())?;
-            let conn = ClientConnection::new(Arc::new(tls_cfg), server_name).map_err(|e| {
-                Error::InvalidConfig(format!("init outer relay mTLS connection: {e}"))
-            })?;
-            Some(Box::new(conn))
-        }
-        None => None,
-    };
-
-    let mut stream = dial_relay_tcp_stream(
-        relay_addr,
-        &relay_host,
-        relay_port,
-        &effective_proxy,
-        deadline,
-        timeout,
-        &cancel,
-    )?;
-    let peer_addr = stream.peer_addr()?;
+fn tune_tcp_stream(stream: &TcpStream) -> Result<()> {
     stream.set_nodelay(true)?;
-    configure_tcp_keepalive(&stream);
+    configure_tcp_keepalive(stream);
+    Ok(())
+}
 
-    if cancel.load(Ordering::Acquire) {
-        let _ = stream.shutdown(Shutdown::Both);
-        return Err(Error::Network("relay connect cancelled".to_string()));
-    }
-
-    if let Some(ref mut conn) = outer_conn {
-        complete_outer_tls_handshake(&mut stream, conn, deadline, timeout, &cancel)?;
-    }
-
-    let rem = remaining_or_timeout(deadline, timeout)?;
-    stream.set_write_timeout(Some(rem))?;
-
-    // RCR1 握手帧：[b"RCR1"][role: u8][token_len: u8][token]
-    let mut handshake = Vec::with_capacity(6 + token_bytes.len());
-    handshake.extend_from_slice(RELAY_MAGIC);
-    handshake.push(role as u8);
-    handshake.push(token_bytes.len() as u8);
-    handshake.extend_from_slice(token_bytes);
-    outer_or_tcp_write_all(&mut stream, outer_conn.as_deref_mut(), &handshake, timeout)?;
-
-    // 可中断等待对端配对并读取 1 字节服务器应答。
-    let mut reply = [0u8; 1];
-    let n_reply = outer_or_tcp_read_some(
-        &mut stream,
-        outer_conn.as_deref_mut(),
-        &mut reply,
-        deadline,
-        timeout,
-        &cancel,
-    )?;
-    if n_reply == 0 {
-        return Err(Error::Network(
-            "relay stream hit EOF before completing handshake".to_string(),
-        ));
-    }
-    if reply[0] != REPLY_OK {
-        return Err(Error::Network(format!(
-            "relay handshake rejected by {peer_addr} (reply=0x{:02x})",
-            reply[0]
-        )));
-    }
-
-    // 记录建连 + 外层 TLS + RCR1 握手 RTT（微秒，下限 1us）用于初始化 HUD / NetStats RTT。
-    let rtt_us = (connect_start
-        .elapsed()
-        .as_micros()
-        .min(u128::from(u32::MAX)) as u32)
-        .max(1);
-
-    // 可选内层端到端 E2EE TLS 1.3 mTLS 握手。
-    let (inner_conn, peer_identity, initial_plaintext) = negotiate_e2ee_layer(
-        &mut stream,
-        outer_conn.as_deref_mut(),
-        e2ee_mode,
-        deadline,
-        timeout,
-        &cancel,
-    )?;
-
+#[allow(clippy::too_many_arguments)]
+fn spawn_relay_transport_threads(
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+    rtt_us: u32,
+    cancel: &AtomicBool,
+    outer_conn: Option<Box<ClientConnection>>,
+    inner_conn: Option<E2eeTlsConn>,
+    initial_plaintext: Vec<u8>,
+    peer_identity: Option<PeerMtlsIdentity>,
+) -> Result<(TcpRelayTransport, Option<PeerMtlsIdentity>)> {
     // 握手成功：读端设置短读超时以按切片响应 cancel（Windows 下 shutdown 不一定唤醒阻塞 read），
     // 写端设有限超时防黑洞卡死。
     stream.set_read_timeout(Some(RELAY_READ_POLL_TIMEOUT))?;
@@ -539,8 +431,12 @@ pub(super) fn connect_relay_internal(
         RELAY_TX_DATAGRAM_MAX_BYTES,
         RELAY_TX_RELIABLE_CAP,
     ));
+    // 为已建连传输分配独立的 per-transport 关闭标志，绝不复用调用方传入的拨号 `cancel`
+    // （可能为会话级 `disconnect_flag` 或 `bg_cancel`），避免热切换释放旧传输执行 `Drop` 时
+    // 反向污染调用方标志导致误断流或后续重探被永久取消。
+    let transport_cancel = Arc::new(AtomicBool::new(false));
     let shutdown_handle = RelayShutdownHandle {
-        cancel,
+        cancel: transport_cancel,
         stream: Arc::new(Mutex::new(Some(shutdown_stream))),
         tx: Some(Arc::clone(&tx)),
         rx: Some(Arc::clone(&rx)),
@@ -631,6 +527,191 @@ pub(super) fn connect_relay_internal(
         },
         peer_identity,
     ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn connect_direct_tcp_internal(
+    mut stream: TcpStream,
+    peer_addr: SocketAddr,
+    role: RelayRole,
+    initial_rtt_us: u32,
+    timeout: Duration,
+    cancel: Arc<AtomicBool>,
+    mtls_bundle: SessionMtlsBundle,
+) -> Result<(TcpRelayTransport, Option<PeerMtlsIdentity>)> {
+    if cancel.load(Ordering::Acquire) {
+        let _ = stream.shutdown(Shutdown::Both);
+        return Err(Error::Network("direct tcp connect cancelled".to_string()));
+    }
+
+    let deadline = Instant::now() + timeout;
+    stream.set_nonblocking(false)?;
+    tune_tcp_stream(&stream)?;
+
+    let rem = remaining_or_timeout(deadline, timeout)?;
+    stream.set_write_timeout(Some(rem))?;
+
+    let e2ee_mode = match role {
+        RelayRole::Client => RelayE2eeMode::ClientRequired(mtls_bundle),
+        RelayRole::Host => RelayE2eeMode::HostRequired(mtls_bundle),
+    };
+
+    let (inner_conn, peer_identity, initial_plaintext) =
+        negotiate_e2ee_layer(&mut stream, None, e2ee_mode, deadline, timeout, &cancel)?;
+
+    if peer_identity.is_none() {
+        let _ = stream.shutdown(Shutdown::Both);
+        return Err(Error::Network(
+            "direct tcp mTLS handshake completed without verified peer identity".to_string(),
+        ));
+    }
+
+    spawn_relay_transport_threads(
+        stream,
+        peer_addr,
+        initial_rtt_us.max(1),
+        &cancel,
+        None,
+        inner_conn,
+        initial_plaintext,
+        peer_identity,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn connect_relay_internal(
+    relay_addr: &str,
+    role: RelayRole,
+    token: &str,
+    timeout: Duration,
+    cancel: Arc<AtomicBool>,
+    outer_mtls: Option<&RelayMtlsConfig>,
+    e2ee_mode: RelayE2eeMode,
+    proxy_override: Option<&crate::proxy::ProxyConfig>,
+) -> Result<(TcpRelayTransport, Option<PeerMtlsIdentity>)> {
+    let token_bytes = token.as_bytes();
+    if token_bytes.is_empty() || token_bytes.len() > MAX_TOKEN_LEN {
+        return Err(Error::InvalidConfig(format!(
+            "invalid relay token length {} (expected 1..={MAX_TOKEN_LEN})",
+            token_bytes.len()
+        )));
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Err(Error::Network("relay connect cancelled".to_string()));
+    }
+
+    match (&e2ee_mode, role) {
+        (RelayE2eeMode::Disabled, _) => {}
+        (RelayE2eeMode::ClientRequired(_), RelayRole::Client) => {}
+        (RelayE2eeMode::HostRequired(_) | RelayE2eeMode::HostAuto(_), RelayRole::Host) => {}
+        _ => {
+            return Err(Error::InvalidConfig(
+                "RelayE2eeMode does not match RelayRole".to_string(),
+            ));
+        }
+    }
+
+    let connect_start = Instant::now();
+    let deadline = connect_start + timeout;
+    let effective_proxy = proxy_override
+        .cloned()
+        .unwrap_or_else(crate::proxy::active_proxy_config);
+    let (relay_host, relay_port) = crate::proxy::split_host_port(relay_addr)
+        .map_err(|e| Error::Network(format!("resolve relay addr {relay_addr:?} failed: {e}")))?;
+
+    let mut outer_conn = match outer_mtls {
+        Some(mtls) => {
+            let tls_cfg = build_outer_relay_client_config(mtls)?;
+            let server_name = parse_relay_server_name(relay_addr, mtls.server_name.as_deref())?;
+            let conn = ClientConnection::new(Arc::new(tls_cfg), server_name).map_err(|e| {
+                Error::InvalidConfig(format!("init outer relay mTLS connection: {e}"))
+            })?;
+            Some(Box::new(conn))
+        }
+        None => None,
+    };
+
+    let mut stream = dial_relay_tcp_stream(
+        relay_addr,
+        &relay_host,
+        relay_port,
+        &effective_proxy,
+        deadline,
+        timeout,
+        &cancel,
+    )?;
+    let peer_addr = stream.peer_addr()?;
+    tune_tcp_stream(&stream)?;
+
+    if cancel.load(Ordering::Acquire) {
+        let _ = stream.shutdown(Shutdown::Both);
+        return Err(Error::Network("relay connect cancelled".to_string()));
+    }
+
+    if let Some(ref mut conn) = outer_conn {
+        complete_outer_tls_handshake(&mut stream, conn, deadline, timeout, &cancel)?;
+    }
+
+    let rem = remaining_or_timeout(deadline, timeout)?;
+    stream.set_write_timeout(Some(rem))?;
+
+    // RCR1 握手帧：[b"RCR1"][role: u8][token_len: u8][token]
+    let mut handshake = Vec::with_capacity(6 + token_bytes.len());
+    handshake.extend_from_slice(RELAY_MAGIC);
+    handshake.push(role as u8);
+    handshake.push(token_bytes.len() as u8);
+    handshake.extend_from_slice(token_bytes);
+    outer_or_tcp_write_all(&mut stream, outer_conn.as_deref_mut(), &handshake, timeout)?;
+
+    // 可中断等待对端配对并读取 1 字节服务器应答。
+    let mut reply = [0u8; 1];
+    let n_reply = outer_or_tcp_read_some(
+        &mut stream,
+        outer_conn.as_deref_mut(),
+        &mut reply,
+        deadline,
+        timeout,
+        &cancel,
+    )?;
+    if n_reply == 0 {
+        return Err(Error::Network(
+            "relay stream hit EOF before completing handshake".to_string(),
+        ));
+    }
+    if reply[0] != REPLY_OK {
+        return Err(Error::Network(format!(
+            "relay handshake rejected by {peer_addr} (reply=0x{:02x})",
+            reply[0]
+        )));
+    }
+
+    // 记录建连 + 外层 TLS + RCR1 握手 RTT（微秒，下限 1us）用于初始化 HUD / NetStats RTT。
+    let rtt_us = (connect_start
+        .elapsed()
+        .as_micros()
+        .min(u128::from(u32::MAX)) as u32)
+        .max(1);
+
+    // 可选内层端到端 E2EE TLS 1.3 mTLS 握手。
+    let (inner_conn, peer_identity, initial_plaintext) = negotiate_e2ee_layer(
+        &mut stream,
+        outer_conn.as_deref_mut(),
+        e2ee_mode,
+        deadline,
+        timeout,
+        &cancel,
+    )?;
+
+    spawn_relay_transport_threads(
+        stream,
+        peer_addr,
+        rtt_us,
+        &cancel,
+        outer_conn,
+        inner_conn,
+        initial_plaintext,
+        peer_identity,
+    )
 }
 
 /// 当本机未启用被控监听时，并发快速拒绝入站中继请求的最大在途线程数（H10）。

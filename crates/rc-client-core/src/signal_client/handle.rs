@@ -1,9 +1,11 @@
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::debug_log::P2pFailCause;
 use crate::nat::{canonicalize_socket_addr, NatType, PortRangeHint};
 use crate::server_config::{
     format_device_id, next_status_revision, parse_device_id_input, ServerConfig,
@@ -11,16 +13,19 @@ use crate::server_config::{
 };
 use crate::upnp::UpnpStatus;
 
-use super::addr::{sanitize_hostname, sanitize_lan_addrs};
+use super::addr::{
+    encode_probe_token_hex, sanitize_hostname, sanitize_lan_addrs, sanitize_tcp_candidate_addrs,
+};
 use super::dispatch::sanitize_active_controllers_for_report;
 use super::shared_state::SharedState;
 use super::transport::random_hex;
 use super::types::{
     ActiveControllerSummary, ConnectGrant, DeviceStatusEvent, DeviceWolCapabilityEvent,
     ForceDisconnectEvent, OutgoingSignalMsg, PendingConnect, RelayIncoming, SignalClientOptions,
-    SignalTiming, WolAckResult, ASSIST_FALSE, ASSIST_TRUE, REMOTE_CTRL_FALSE, REMOTE_CTRL_TRUE,
-    WOL_FALSE, WOL_TRUE,
+    SignalTiming, TcpPunchCoordIncoming, TcpPunchRequestIncoming, WolAckResult, ASSIST_FALSE,
+    ASSIST_TRUE, REMOTE_CTRL_FALSE, REMOTE_CTRL_TRUE, WOL_FALSE, WOL_TRUE,
 };
+use super::udp_probe::probe_udp_external_addr_on_interface_inner;
 use super::upnp::spawn_upnp_map_task;
 use super::worker::worker_loop;
 
@@ -115,6 +120,7 @@ impl SignalClientHandle {
         };
 
         let shared = SharedState::new(
+            &cfg,
             initial_snapshot.clone(),
             clean_lan_addrs.clone(),
             active,
@@ -777,6 +783,398 @@ impl SignalClientHandle {
             nat_delta,
             nat_range,
         )
+    }
+
+    /// 返回当前信令与 NAT 探测单调网络代际号（每次重连或 `public_v4` / `public_v6` / `nat_type` 变化时递增）。
+    pub fn network_generation(&self) -> u64 {
+        self.shared.network_generation.load(Ordering::Acquire)
+    }
+
+    /// 返回当前信令连接代际号（每次断连清理或停机单调递增，供调用方关联 `send_tcp_punch_offer` 与 `wait_tcp_punch_coord`）。
+    pub fn signal_conn_gen(&self) -> u64 {
+        self.shared.signal_conn_gen.load(Ordering::Acquire)
+    }
+
+    /// 向服务端发送 TCP P2P 打洞候选交换请求（`tcp_punch_offer`，不携带 `nonce`）。
+    pub fn send_tcp_punch_offer(
+        &self,
+        target_id: &str,
+        session_id: &str,
+        public_tcp_addrs: Vec<String>,
+        lan_tcp_addrs: Vec<String>,
+    ) -> Result<(), String> {
+        self.send_tcp_punch_offer_with_nonce(
+            target_id,
+            session_id,
+            public_tcp_addrs,
+            lan_tcp_addrs,
+            None,
+        )
+    }
+
+    /// 向服务端发送携带可选本轮 `nonce` 的 TCP P2P 打洞候选交换请求（`tcp_punch_offer`）。
+    pub fn send_tcp_punch_offer_with_nonce(
+        &self,
+        target_id: &str,
+        session_id: &str,
+        public_tcp_addrs: Vec<String>,
+        lan_tcp_addrs: Vec<String>,
+        nonce: Option<&str>,
+    ) -> Result<(), String> {
+        if !self.shared.enabled {
+            return Err("未启用信令服务器".to_string());
+        }
+        let normalized_target = parse_device_id_input(target_id)
+            .ok_or_else(|| "目标设备码格式无效，请输入 9 位数字设备码".to_string())?;
+        let trimmed_sid = session_id.trim();
+        if trimmed_sid.is_empty() {
+            return Err("tcp_punch_offer 会话标识不能为空".to_string());
+        }
+        let clean_pub = sanitize_tcp_candidate_addrs(public_tcp_addrs);
+        let clean_lan = sanitize_tcp_candidate_addrs(lan_tcp_addrs);
+        let clean_nonce = nonce
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        // 发送新 Offer 前驱逐同 session_id 的陈旧无 nonce / 错误项及同 nonce 陈旧 coord，防重探/轨 B 误消费。
+        {
+            let mut coords = self
+                .shared
+                .pending_tcp_punch_coords
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            coords.remove(&(trimmed_sid.to_string(), String::new()));
+            if let Some(ref n) = clean_nonce {
+                coords.remove(&(trimmed_sid.to_string(), n.clone()));
+            }
+        }
+        self.shared.send_msg(&OutgoingSignalMsg::TcpPunchOffer {
+            target_id: normalized_target,
+            session_id: trimmed_sid.to_string(),
+            public_tcp_addrs: clean_pub,
+            lan_tcp_addrs: clean_lan,
+            nonce: clean_nonce,
+        })
+    }
+
+    /// 阻塞等待匹配 `session_id` 的服务端 `tcp_punch_coord` 协调消息（以不超过 `50ms` 的切片响应 `cancel`、断连或 `stop()`）。
+    pub fn wait_tcp_punch_coord(
+        &self,
+        session_id: &str,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Option<TcpPunchCoordIncoming> {
+        self.wait_tcp_punch_coord_with_nonce(session_id, None, None, timeout, cancel)
+    }
+
+    /// 阻塞等待匹配 `(session_id, expected_nonce)` 的服务端 `tcp_punch_coord`；
+    /// 当收到该 `session_id` 的定向错误、信令连接代际号变化（断连/停机）或 `cancel` 置位时立即返回 `None`。
+    pub fn wait_tcp_punch_coord_with_nonce(
+        &self,
+        session_id: &str,
+        expected_nonce: Option<&str>,
+        expected_conn_gen: Option<u64>,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Option<TcpPunchCoordIncoming> {
+        const WAIT_SLICE_MAX: Duration = Duration::from_millis(50);
+
+        let sid = session_id.trim();
+        let conn_gen = expected_conn_gen
+            .unwrap_or_else(|| self.shared.signal_conn_gen.load(Ordering::Acquire));
+        if sid.is_empty()
+            || cancel.load(Ordering::Acquire)
+            || self.shared.stop_flag.load(Ordering::Acquire)
+            || self.shared.signal_conn_gen.load(Ordering::Acquire) != conn_gen
+        {
+            return None;
+        }
+        let nonce_key = expected_nonce.map(str::trim).unwrap_or("").to_string();
+        let exact_key = (sid.to_string(), nonce_key.clone());
+        let unscoped_key = (sid.to_string(), String::new());
+        let deadline = Instant::now() + timeout;
+        let mut guard = self
+            .shared
+            .pending_tcp_punch_coords
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        loop {
+            let now = Instant::now();
+            SharedState::purge_expired_tcp_punch_coords_locked(&mut guard, now);
+            if let Some((_, entry)) = guard.remove(&exact_key) {
+                return entry.ok();
+            }
+            if !nonce_key.is_empty() {
+                if let Some((_, entry)) = guard.remove(&unscoped_key) {
+                    return entry.ok();
+                }
+            }
+            if cancel.load(Ordering::Acquire)
+                || self.shared.stop_flag.load(Ordering::Acquire)
+                || self.shared.signal_conn_gen.load(Ordering::Acquire) != conn_gen
+            {
+                return None;
+            }
+            if now >= deadline {
+                return None;
+            }
+            let wait_for = (deadline - now).min(WAIT_SLICE_MAX);
+            let (next_guard, _) = self
+                .shared
+                .tcp_punch_cv
+                .wait_timeout(guard, wait_for)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+        }
+    }
+
+    /// 非阻塞弹出指定 `session_id` 对应的未过期入站 `tcp_punch_request`（超出 `ttl` 或 20s 缓存上限则丢弃）。
+    pub fn pop_tcp_punch_request_for_session(
+        &self,
+        session_id: &str,
+        ttl: Duration,
+    ) -> Option<TcpPunchRequestIncoming> {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return None;
+        }
+        let now = Instant::now();
+        let mut q = self
+            .shared
+            .pending_tcp_punch_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        SharedState::purge_expired_tcp_punch_requests_locked(&mut q, now);
+        let pos = q.iter().position(|r| r.session_id == sid)?;
+        let item = q.remove(pos)?;
+        if now.saturating_duration_since(item.received_at) <= ttl {
+            Some(item)
+        } else {
+            None
+        }
+    }
+
+    /// 非阻塞按 FIFO 顺序弹出任意一条未过期入站 `tcp_punch_request`（自动跳过并丢弃超过 `ttl` 的条目）。
+    pub fn pop_any_tcp_punch_request(&self, ttl: Duration) -> Option<TcpPunchRequestIncoming> {
+        let now = Instant::now();
+        let mut q = self
+            .shared
+            .pending_tcp_punch_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        SharedState::purge_expired_tcp_punch_requests_locked(&mut q, now);
+        while let Some(item) = q.pop_front() {
+            if now.saturating_duration_since(item.received_at) <= ttl {
+                return Some(item);
+            }
+        }
+        None
+    }
+
+    /// 按需向信令服务器发起短连接 `TcpProbe`，观测本端外网 TCP 地址与可复用的本地端口。
+    ///
+    /// 复用当前信令地址、TLS 配置（开启 `use_https` 时严格使用锚定 Root CA 构建 TLS 1.3，
+    /// 缺失 CA 时 fail-closed 不降级明文）、已注册 `device_id` 与服务端下发的 `udp_probe_token`。
+    pub fn probe_tcp_external_addr(
+        &self,
+        outbound_iface: Option<&crate::net_iface::LocalInterface>,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<crate::tcp_p2p::TcpProbeOutcome, crate::tcp_p2p::TcpProbeError> {
+        if cancel.load(Ordering::Acquire) || self.shared.stop_flag.load(Ordering::Acquire) {
+            return Err(crate::tcp_p2p::TcpProbeError {
+                cause: P2pFailCause::CancelledByUser,
+                message: "TcpProbe 已取消".to_string(),
+            });
+        }
+        if !self.shared.enabled {
+            return Err(crate::tcp_p2p::TcpProbeError {
+                cause: P2pFailCause::TcpProbeFailed,
+                message: "未启用信令服务器".to_string(),
+            });
+        }
+        if self.shared.proxy_active.load(Ordering::Acquire) {
+            return Err(crate::tcp_p2p::TcpProbeError {
+                cause: P2pFailCause::ProxyBypass,
+                message: "已启用网络代理，跳过 TcpProbe".to_string(),
+            });
+        }
+
+        let device_id = self
+            .shared
+            .device_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .or_else(|| self.status().device_id)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| crate::tcp_p2p::TcpProbeError {
+                cause: P2pFailCause::TcpProbeFailed,
+                message: "尚未完成信令注册，缺少有效 device_id".to_string(),
+            })?;
+
+        let token_bytes = self
+            .shared
+            .udp_probe_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ok_or_else(|| crate::tcp_p2p::TcpProbeError {
+                cause: P2pFailCause::TcpProbeFailed,
+                message: "信令服务器未下发探测令牌 (udp_probe_token)".to_string(),
+            })?;
+        let token_hex = encode_probe_token_hex(token_bytes);
+
+        let signal_addr = self
+            .resolve_signal_tcp_addr_for_probe(outbound_iface)
+            .ok_or_else(|| crate::tcp_p2p::TcpProbeError {
+                cause: P2pFailCause::TcpProbeFailed,
+                message: "无法解析信令服务器 TCP 地址".to_string(),
+            })?;
+
+        let (tls_cfg, server_name) = if self.shared.use_tls {
+            let ca_pem = self.shared.tls_ca_cert_pem.as_deref().ok_or_else(|| {
+                crate::tcp_p2p::TcpProbeError {
+                    cause: P2pFailCause::TcpProbeFailed,
+                    message: "已开启 TLS/HTTPS 但缺少服务器 Root CA 证书，拒绝明文 TcpProbe"
+                        .to_string(),
+                }
+            })?;
+            let cfg = crate::tcp_p2p::build_tcp_probe_tls_config(ca_pem)?;
+            let sname = crate::tcp_p2p::parse_tcp_probe_server_name(&self.shared.server_host)?;
+            (Some(cfg), Some(sname))
+        } else {
+            (None, None)
+        };
+
+        crate::tcp_p2p::probe_tcp_external_addr_with_stop(
+            signal_addr,
+            &device_id,
+            &token_hex,
+            outbound_iface,
+            tls_cfg,
+            server_name,
+            timeout,
+            cancel,
+            Some(&self.shared.stop_flag),
+        )
+    }
+
+    /// 绑定指定物理出向网卡的临时 UDP 套接字并向主 `udp_probe_addr` 执行按需 `RCSP` 探测（供 Track B 使用）。
+    ///
+    /// 网卡绑定失败时严格 fail-closed 返回 `None`；成功时返回 `(local_udp_port, observed_public_udp_addr)`。
+    pub fn probe_udp_external_addr_on_interface(
+        &self,
+        iface: &crate::net_iface::LocalInterface,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Option<(u16, SocketAddr)> {
+        if !self.shared.enabled
+            || cancel.load(Ordering::Acquire)
+            || self.shared.stop_flag.load(Ordering::Acquire)
+            || self.shared.proxy_active.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let target = *self
+            .shared
+            .udp_probe_addr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let target = target?;
+        let device_id = self
+            .shared
+            .device_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .or_else(|| self.status().device_id)
+            .filter(|s| !s.trim().is_empty())?;
+        let token = *self
+            .shared
+            .udp_probe_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        probe_udp_external_addr_on_interface_inner(
+            target,
+            &device_id,
+            token,
+            iface,
+            timeout,
+            cancel,
+            &self.shared.stop_flag,
+        )
+    }
+
+    /// 按指定本地端口与地址族格式化本机有效局域网候选地址列表（不含 Track A UDP UPnP 外网地址，供 TCP P2P 与 Track B 复用）。
+    pub fn current_lan_addrs_for_port(&self, port: u16, is_ipv6: bool) -> Vec<String> {
+        self.shared
+            .current_local_lan_addrs_for_port(&self.shared.lan_addrs, port, is_ipv6)
+    }
+
+    pub(super) fn resolve_signal_tcp_addr_for_probe(
+        &self,
+        outbound_iface: Option<&crate::net_iface::LocalInterface>,
+    ) -> Option<SocketAddr> {
+        let connected = *self
+            .shared
+            .connected_signal_peer_addr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let peer_v4 = *self
+            .shared
+            .connected_signal_peer_v4
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let peer_v6 = *self
+            .shared
+            .connected_signal_peer_v6
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let family_matches_iface = |addr: SocketAddr| -> bool {
+            let Some(iface) = outbound_iface else {
+                return true;
+            };
+            match (iface.ipv4.is_some(), iface.ipv6.is_some()) {
+                (true, false) => addr.is_ipv4(),
+                (false, true) => addr.is_ipv6(),
+                _ => true,
+            }
+        };
+        if let Some(peer) = connected.map(canonicalize_socket_addr) {
+            if family_matches_iface(peer) {
+                return Some(peer);
+            }
+        }
+        for cand in [peer_v4, peer_v6]
+            .into_iter()
+            .flatten()
+            .map(canonicalize_socket_addr)
+        {
+            if family_matches_iface(cand) {
+                return Some(cand);
+            }
+        }
+        // 纯非阻塞字面量 IP 兜底（绝不调用阻塞式 to_socket_addrs() 卡死探测取消切片）。
+        let clean_host = self
+            .shared
+            .server_host
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        if let Ok(ip) = clean_host.parse::<IpAddr>() {
+            if self.shared.signal_port != 0 {
+                let literal =
+                    canonicalize_socket_addr(SocketAddr::new(ip, self.shared.signal_port));
+                if family_matches_iface(literal) {
+                    return Some(literal);
+                }
+                return connected.map(canonicalize_socket_addr).or(Some(literal));
+            }
+        }
+        connected
+            .map(canonicalize_socket_addr)
+            .or_else(|| peer_v4.map(canonicalize_socket_addr))
+            .or_else(|| peer_v6.map(canonicalize_socket_addr))
     }
 }
 

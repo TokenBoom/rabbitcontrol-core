@@ -324,6 +324,23 @@ fn dispatch_coord_and_peer_offline_enforce_strict_role_and_session_matching() {
         latest_control_state: Mutex::new(Vec::new()),
         kicked_reasons: Mutex::new(VecDeque::new()),
         pending_connects: Mutex::new(HashMap::new()),
+        pending_tcp_punch_requests: Mutex::new(VecDeque::new()),
+        pending_tcp_punch_coords: Mutex::new(HashMap::new()),
+        tcp_punch_cv: Condvar::new(),
+        signal_conn_gen: AtomicU64::new(1),
+        network_generation: AtomicU64::new(0),
+        last_nat_net_key: Mutex::new((None, None, NatType::Unknown)),
+        server_host: String::new(),
+        signal_port: 0,
+        server_addr: String::new(),
+        use_tls: false,
+        tls_ca_cert_pem: None,
+        connected_signal_peer_addr: Mutex::new(None),
+        connected_signal_peer_v4: Mutex::new(None),
+        connected_signal_peer_v6: Mutex::new(None),
+        device_id: Mutex::new(None),
+        udp_probe_addr: Mutex::new(None),
+        udp_probe_token: Mutex::new(None),
         active_writer: Mutex::new(None),
         shutdown_stream: Mutex::new(None),
         stop_flag: AtomicBool::new(false),
@@ -869,4 +886,1015 @@ fn control_state_takeover_and_force_disconnect_roundtrip_and_handle_e2e() {
     let _ = done_tx.send(());
     client.stop();
     server_thread.join().unwrap();
+}
+
+#[test]
+fn register_serializes_tcp_punch_true_and_tcp_punch_wire_roundtrip() {
+    let reg_val = serde_json::to_value(&OutgoingSignalMsg::Register {
+        device_id: Some("604928235".to_string()),
+        device_key: "a".repeat(64),
+        hostname: "host-a".to_string(),
+        os: "macos".to_string(),
+        app_version: String::new(),
+        arch: String::new(),
+        cpu_model: String::new(),
+        mac_address: String::new(),
+        total_memory_mb: 0,
+        os_version: String::new(),
+        gpu_model: String::new(),
+        device_group: "default".to_string(),
+        lan_addrs: Vec::new(),
+        access_token: None,
+        device_pubkey: None,
+        allow_remote_assist: None,
+        allow_remote_control: None,
+        mac_addr: None,
+        wol_enabled: None,
+        nat_type: None,
+        nat_port_delta: None,
+        nat_port_range: None,
+        rcp2_v2: true,
+        tcp_punch: true,
+    })
+    .unwrap();
+    assert_eq!(reg_val["type"], "register");
+    assert_eq!(reg_val["rcp2_v2"], true);
+    assert_eq!(reg_val["tcp_punch"], true);
+
+    let offer_empty = serde_json::to_value(&OutgoingSignalMsg::TcpPunchOffer {
+        target_id: "987654321".to_string(),
+        session_id: "sid-tcp-1".to_string(),
+        public_tcp_addrs: Vec::new(),
+        lan_tcp_addrs: Vec::new(),
+        nonce: None,
+    })
+    .unwrap();
+    assert_eq!(offer_empty["type"], "tcp_punch_offer");
+    assert_eq!(offer_empty["target_id"], "987654321");
+    assert_eq!(offer_empty["session_id"], "sid-tcp-1");
+    assert!(offer_empty.get("public_tcp_addrs").is_none());
+    assert!(offer_empty.get("lan_tcp_addrs").is_none());
+    assert!(offer_empty.get("nonce").is_none());
+
+    let offer_full = serde_json::to_value(&OutgoingSignalMsg::TcpPunchOffer {
+        target_id: "987654321".to_string(),
+        session_id: "sid-tcp-2".to_string(),
+        public_tcp_addrs: vec!["198.51.100.10:54321".to_string()],
+        lan_tcp_addrs: vec!["192.168.1.10:54321".to_string()],
+        nonce: Some("a-0123456789abcdef".to_string()),
+    })
+    .unwrap();
+    assert_eq!(
+        offer_full["public_tcp_addrs"],
+        serde_json::json!(["198.51.100.10:54321"])
+    );
+    assert_eq!(
+        offer_full["lan_tcp_addrs"],
+        serde_json::json!(["192.168.1.10:54321"])
+    );
+    assert_eq!(offer_full["nonce"], "a-0123456789abcdef");
+
+    let req_msg: IncomingSignalMsg = serde_json::from_value(serde_json::json!({
+        "type": "tcp_punch_request",
+        "session_id": "sid-req-1",
+        "peer_id": "111222333",
+        "peer_public_tcp_addrs": ["203.0.113.5:41000"],
+        "peer_lan_tcp_addrs": ["10.0.0.5:41000"],
+        "nonce": "a-req1",
+    }))
+    .unwrap();
+    match req_msg {
+        IncomingSignalMsg::TcpPunchRequest {
+            session_id,
+            peer_id,
+            peer_public_tcp_addrs,
+            peer_lan_tcp_addrs,
+            nonce,
+        } => {
+            assert_eq!(session_id, "sid-req-1");
+            assert_eq!(peer_id, "111222333");
+            assert_eq!(peer_public_tcp_addrs, vec!["203.0.113.5:41000"]);
+            assert_eq!(peer_lan_tcp_addrs, vec!["10.0.0.5:41000"]);
+            assert_eq!(nonce.as_deref(), Some("a-req1"));
+        }
+        other => panic!("expected TcpPunchRequest, got {other:?}"),
+    }
+
+    let coord_msg: IncomingSignalMsg = serde_json::from_value(serde_json::json!({
+        "type": "tcp_punch_coord",
+        "session_id": "sid-coord-1",
+        "role": "client",
+        "peer_id": "987654321",
+        "peer_public_tcp_addrs": ["198.51.100.8:52000"],
+        "peer_lan_tcp_addrs": ["192.168.1.8:52000"],
+        "punch_secret": "0123456789abcdef0123456789abcdef",
+        "start_after_ms": 120,
+        "nonce": "b-coord1",
+    }))
+    .unwrap();
+    match coord_msg {
+        IncomingSignalMsg::TcpPunchCoord {
+            session_id,
+            role,
+            peer_id,
+            peer_public_tcp_addrs,
+            peer_lan_tcp_addrs,
+            punch_secret,
+            start_after_ms,
+            nonce,
+        } => {
+            assert_eq!(session_id, "sid-coord-1");
+            assert_eq!(role, "client");
+            assert_eq!(peer_id, "987654321");
+            assert_eq!(peer_public_tcp_addrs, vec!["198.51.100.8:52000"]);
+            assert_eq!(peer_lan_tcp_addrs, vec!["192.168.1.8:52000"]);
+            assert_eq!(punch_secret, "0123456789abcdef0123456789abcdef");
+            assert_eq!(start_after_ms, Some(120));
+            assert_eq!(nonce.as_deref(), Some("b-coord1"));
+        }
+        other => panic!("expected TcpPunchCoord, got {other:?}"),
+    }
+}
+
+#[test]
+fn tcp_punch_dispatch_uses_dedicated_bounded_channels_never_polluting_incoming() {
+    let cfg = ServerConfig::default();
+    let shared = SharedState::new(&cfg, cfg.disabled_snapshot(), Vec::new(), true, None);
+
+    let (tx_connect, rx_connect) = mpsc::sync_channel(1);
+    shared.pending_connects.lock().unwrap().insert(
+        "sess-tcp-1".to_string(),
+        PendingConnect {
+            target_id: "987654321".to_string(),
+            tx: tx_connect,
+        },
+    );
+
+    handle_incoming_message(
+        &shared,
+        "604928235",
+        IncomingSignalMsg::TcpPunchRequest {
+            session_id: "sess-tcp-1".to_string(),
+            peer_id: "111222333".to_string(),
+            peer_public_tcp_addrs: vec![" 203.0.113.10:50001 ".to_string(), "".to_string()],
+            peer_lan_tcp_addrs: vec!["192.168.1.50:50001".to_string()],
+            nonce: None,
+        },
+        "127.0.0.1",
+        21117,
+        "127.0.0.1:21117",
+        "127.0.0.1:21117",
+    );
+    handle_incoming_message(
+        &shared,
+        "604928235",
+        IncomingSignalMsg::TcpPunchCoord {
+            session_id: "sess-tcp-1".to_string(),
+            role: "host".to_string(),
+            peer_id: "111222333".to_string(),
+            peer_public_tcp_addrs: vec!["203.0.113.10:50001".to_string()],
+            peer_lan_tcp_addrs: vec!["192.168.1.50:50001".to_string()],
+            punch_secret: "abcdef0123456789abcdef0123456789".to_string(),
+            start_after_ms: Some(80),
+            nonce: None,
+        },
+        "127.0.0.1",
+        21117,
+        "127.0.0.1:21117",
+        "127.0.0.1:21117",
+    );
+
+    // 绝对不可污染 incoming_relay 或 pending_connects
+    assert!(shared.incoming.lock().unwrap().is_empty());
+    assert!(rx_connect.try_recv().is_err());
+    assert!(shared
+        .pending_connects
+        .lock()
+        .unwrap()
+        .contains_key("sess-tcp-1"));
+
+    {
+        let reqs = shared.pending_tcp_punch_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].session_id, "sess-tcp-1");
+        assert_eq!(reqs[0].peer_public_tcp_addrs, vec!["203.0.113.10:50001"]);
+    }
+    {
+        let coords = shared.pending_tcp_punch_coords.lock().unwrap();
+        assert_eq!(coords.len(), 1);
+        let (_, res) = coords
+            .get(&("sess-tcp-1".to_string(), String::new()))
+            .unwrap();
+        let coord = res.as_ref().unwrap();
+        assert_eq!(coord.role, "host");
+        assert_eq!(coord.start_after_ms, Some(80));
+        assert_eq!(coord.punch_secret, "abcdef0123456789abcdef0123456789");
+    }
+
+    // 容量上限驱逐校验：requests cap 32, coords cap 64
+    for idx in 0..(TCP_PUNCH_REQUEST_QUEUE_CAP + 5) {
+        shared.push_tcp_punch_request(TcpPunchRequestIncoming {
+            session_id: format!("req-{idx}"),
+            peer_id: "111222333".to_string(),
+            peer_public_tcp_addrs: Vec::new(),
+            peer_lan_tcp_addrs: Vec::new(),
+            nonce: None,
+            received_at: Instant::now(),
+        });
+    }
+    assert_eq!(
+        shared.pending_tcp_punch_requests.lock().unwrap().len(),
+        TCP_PUNCH_REQUEST_QUEUE_CAP
+    );
+
+    let base_now = Instant::now();
+    for idx in 0..(TCP_PUNCH_COORD_MAP_CAP + 5) {
+        shared.push_tcp_punch_coord(TcpPunchCoordIncoming {
+            session_id: format!("coord-{idx}"),
+            role: "client".to_string(),
+            peer_id: "987654321".to_string(),
+            peer_public_tcp_addrs: Vec::new(),
+            peer_lan_tcp_addrs: Vec::new(),
+            punch_secret: "a".repeat(32),
+            start_after_ms: None,
+            nonce: None,
+            received_at: base_now + Duration::from_micros(idx as u64),
+        });
+    }
+    assert_eq!(
+        shared.pending_tcp_punch_coords.lock().unwrap().len(),
+        TCP_PUNCH_COORD_MAP_CAP
+    );
+    assert!(!shared
+        .pending_tcp_punch_coords
+        .lock()
+        .unwrap()
+        .contains_key(&("sess-tcp-1".to_string(), String::new())));
+}
+
+#[test]
+fn tcp_punch_offer_wait_coord_pop_request_ttl_and_cancel_e2e() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let signal_addr = listener.local_addr().unwrap();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+
+    let server_thread = thread::spawn(move || {
+        let read_non_hb = |s: &mut TcpStream| -> serde_json::Value {
+            loop {
+                let v = read_test_frame(s);
+                if v["type"] != "heartbeat" {
+                    return v;
+                }
+            }
+        };
+        let (mut conn, _) = listener.accept().unwrap();
+        let reg = read_non_hb(&mut conn);
+        assert_eq!(reg["type"], "register");
+        assert_eq!(reg["tcp_punch"], true);
+        write_test_frame(
+            &mut conn,
+            &serde_json::json!({
+                "type": "registered",
+                "device_id": "604928235",
+                "formatted_id": "604 928 235",
+                "udp_probe_addr": "",
+                "relay_addr": "127.0.0.1:21117",
+            }),
+        );
+
+        let offer = read_non_hb(&mut conn);
+        assert_eq!(offer["type"], "tcp_punch_offer");
+        assert_eq!(offer["target_id"], "987654321");
+        assert_eq!(offer["session_id"], "tcp-sess-e2e");
+        assert_eq!(
+            offer["public_tcp_addrs"],
+            serde_json::json!(["198.51.100.11:51000"])
+        );
+        assert_eq!(
+            offer["lan_tcp_addrs"],
+            serde_json::json!(["192.168.1.11:51000"])
+        );
+
+        // 下发两条 tcp_punch_request（一条正常弹出，一条用于 TTL 过期验证）
+        write_test_frame(
+            &mut conn,
+            &serde_json::json!({
+                "type": "tcp_punch_request",
+                "session_id": "tcp-req-live",
+                "peer_id": "111222333",
+                "peer_public_tcp_addrs": ["203.0.113.21:42000"],
+                "peer_lan_tcp_addrs": ["192.168.1.21:42000"],
+            }),
+        );
+        write_test_frame(
+            &mut conn,
+            &serde_json::json!({
+                "type": "tcp_punch_request",
+                "session_id": "tcp-req-expire",
+                "peer_id": "444555666",
+                "peer_public_tcp_addrs": ["203.0.113.22:42001"],
+                "peer_lan_tcp_addrs": [],
+            }),
+        );
+
+        // 稍作延迟后下发 tcp_punch_coord，验证 wait_tcp_punch_coord 阻塞唤醒
+        thread::sleep(Duration::from_millis(60));
+        write_test_frame(
+            &mut conn,
+            &serde_json::json!({
+                "type": "tcp_punch_coord",
+                "session_id": "tcp-sess-e2e",
+                "role": "client",
+                "peer_id": "987654321",
+                "peer_public_tcp_addrs": ["198.51.100.99:55555"],
+                "peer_lan_tcp_addrs": ["192.168.1.99:55555"],
+                "punch_secret": "fedcba9876543210fedcba9876543210",
+                "start_after_ms": 95,
+            }),
+        );
+
+        let _ = done_rx.recv_timeout(Duration::from_secs(5));
+    });
+
+    let cfg = ServerConfig {
+        enabled: true,
+        server_host: "127.0.0.1".to_string(),
+        signal_port: signal_addr.port(),
+        relay_port: 21117,
+        use_https: false,
+        ..ServerConfig::default()
+    };
+    let mut client = SignalClientHandle::spawn(cfg, "tcp-e2e".to_string(), Vec::new());
+    wait_until_connected(&client, Duration::from_secs(3));
+
+    client
+        .send_tcp_punch_offer(
+            "987 654 321",
+            "tcp-sess-e2e",
+            vec!["198.51.100.11:51000".to_string()],
+            vec!["192.168.1.11:51000".to_string()],
+        )
+        .expect("send_tcp_punch_offer must succeed");
+
+    let cancel = AtomicBool::new(false);
+    let coord = client
+        .wait_tcp_punch_coord("tcp-sess-e2e", Duration::from_secs(2), &cancel)
+        .expect("must receive matching tcp_punch_coord");
+    assert_eq!(coord.session_id, "tcp-sess-e2e");
+    assert_eq!(coord.role, "client");
+    assert_eq!(coord.peer_id, "987654321");
+    assert_eq!(coord.peer_public_tcp_addrs, vec!["198.51.100.99:55555"]);
+    assert_eq!(coord.peer_lan_tcp_addrs, vec!["192.168.1.99:55555"]);
+    assert_eq!(coord.punch_secret, "fedcba9876543210fedcba9876543210");
+    assert_eq!(coord.start_after_ms, Some(95));
+
+    // incoming_relay 必须始终为空
+    assert!(client.try_recv_incoming().is_none());
+
+    // 弹出存活的 tcp-req-live
+    let req = client
+        .pop_tcp_punch_request_for_session("tcp-req-live", Duration::from_secs(5))
+        .expect("must pop tcp-req-live");
+    assert_eq!(req.peer_id, "111222333");
+    assert_eq!(req.peer_public_tcp_addrs, vec!["203.0.113.21:42000"]);
+
+    // 等待超过短 TTL 后，tcp-req-expire 被判定过期丢弃
+    thread::sleep(Duration::from_millis(25));
+    assert!(client
+        .pop_tcp_punch_request_for_session("tcp-req-expire", Duration::from_millis(5))
+        .is_none());
+    assert!(client
+        .pop_any_tcp_punch_request(Duration::from_secs(5))
+        .is_none());
+
+    // cancel 切片唤醒校验（2s 超时下在 ~30ms 置位 cancel，应在 250ms 内返回 None）
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let cancel_setter = Arc::clone(&cancel_flag);
+    let canceller = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(30));
+        cancel_setter.store(true, Ordering::Release);
+    });
+    let t0 = Instant::now();
+    let cancelled =
+        client.wait_tcp_punch_coord("never-arrives", Duration::from_secs(2), &cancel_flag);
+    assert!(cancelled.is_none());
+    assert!(
+        t0.elapsed() < Duration::from_millis(350),
+        "wait_tcp_punch_coord cancel wakeup too slow: {:?}",
+        t0.elapsed()
+    );
+    canceller.join().unwrap();
+
+    let _ = done_tx.send(());
+    client.stop();
+    server_thread.join().unwrap();
+}
+
+#[test]
+fn network_generation_increments_on_nat_ip_change_and_reconnect() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let signal_addr = listener.local_addr().unwrap();
+    let udp_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let udp_addr = udp_sock.local_addr().unwrap();
+    udp_sock
+        .set_read_timeout(Some(Duration::from_millis(20)))
+        .unwrap();
+
+    let stop_udp = Arc::new(AtomicBool::new(false));
+    let stop_udp_bg = Arc::clone(&stop_udp);
+    let observed_addr: Arc<Mutex<SocketAddr>> =
+        Arc::new(Mutex::new("198.51.100.10:40001".parse().unwrap()));
+    let observed_addr_bg = Arc::clone(&observed_addr);
+
+    let udp_thread = thread::spawn(move || {
+        let mut buf = [0u8; 64];
+        while !stop_udp_bg.load(Ordering::Acquire) {
+            if let Ok((n, from)) = udp_sock.recv_from(&mut buf) {
+                if n >= UDP_PROBE_LEN && &buf[0..4] == b"RCSP" {
+                    let mut nonce = [0u8; 8];
+                    nonce.copy_from_slice(&buf[14..22]);
+                    let obs = *observed_addr_bg.lock().unwrap();
+                    let rcsa = build_test_rcsa(obs, nonce);
+                    let _ = udp_sock.send_to(&rcsa, from);
+                }
+            }
+        }
+    });
+
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let server_thread = thread::spawn(move || {
+        for _conn_idx in 0..2 {
+            let Ok((mut conn, _)) = listener.accept() else {
+                break;
+            };
+            let _ = conn.set_read_timeout(Some(Duration::from_millis(50)));
+            let reg = loop {
+                if let Some(v) = try_read_test_frame(&mut conn) {
+                    break v;
+                }
+            };
+            assert_eq!(reg["type"], "register");
+            assert_eq!(reg["tcp_punch"], true);
+            write_test_frame(
+                &mut conn,
+                &serde_json::json!({
+                    "type": "registered",
+                    "device_id": "604928235",
+                    "formatted_id": "604 928 235",
+                    "udp_probe_addr": udp_addr.to_string(),
+                    "relay_addr": "127.0.0.1:21117",
+                }),
+            );
+            // 持续消耗心跳直到客户端重连断开或测试结束
+            while done_rx.try_recv().is_err() {
+                let mut len_buf = [0u8; 4];
+                match conn.read_exact(&mut len_buf) {
+                    Ok(()) => {
+                        let len = u32::from_be_bytes(len_buf) as usize;
+                        let mut body = vec![0u8; len];
+                        if conn.read_exact(&mut body).is_err() {
+                            break;
+                        }
+                        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) {
+                            if v["type"] == "heartbeat" {
+                                write_test_frame(
+                                    &mut conn,
+                                    &serde_json::json!({ "type": "heartbeat_ack" }),
+                                );
+                            }
+                        }
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    });
+
+    let cfg = ServerConfig {
+        enabled: true,
+        server_host: "127.0.0.1".to_string(),
+        signal_port: signal_addr.port(),
+        relay_port: 21117,
+        use_https: false,
+        ..ServerConfig::default()
+    };
+    let mut client = SignalClientHandle::spawn(cfg, "net-gen-test".to_string(), Vec::new());
+    wait_until_connected(&client, Duration::from_secs(3));
+
+    let gen_after_connect = client.network_generation();
+    assert!(
+        gen_after_connect >= 1,
+        "expected network_generation >= 1 after connect, got {gen_after_connect}"
+    );
+
+    // 同一观测公网地址刷新不应误递增 network_generation
+    client.shared.trigger_lightweight_probe_refresh();
+    thread::sleep(Duration::from_millis(40));
+    client.shared.trigger_lightweight_probe_refresh();
+    assert_eq!(client.network_generation(), gen_after_connect);
+
+    // 观测到新的 public_v4 -> network_generation 必须递增
+    *observed_addr.lock().unwrap() = "198.51.100.77:40099".parse().unwrap();
+    client.shared.trigger_lightweight_probe_refresh();
+    thread::sleep(Duration::from_millis(50));
+    client.shared.trigger_lightweight_probe_refresh();
+    let gen_after_ip_change = client.network_generation();
+    assert!(
+        gen_after_ip_change > gen_after_connect,
+        "expected network_generation to increment on public_v4 change: before={gen_after_connect}, after={gen_after_ip_change}"
+    );
+
+    // 观测到 nat_type 变化 -> network_generation 必须递增
+    {
+        let mut prof = client.shared.nat_profile.lock().unwrap();
+        prof.nat_type = NatType::AdmSeq;
+    }
+    assert!(client.shared.sync_network_generation_from_nat_profile());
+    let gen_after_nat_change = client.network_generation();
+    assert!(gen_after_nat_change > gen_after_ip_change);
+
+    // 触发重连 -> network_generation 必须再次递增
+    client.trigger_reconnect("unit_test_reconnect");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if client.network_generation() > gen_after_nat_change
+            && client.status().state == ServerConnectionState::Connected
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        client.network_generation() > gen_after_nat_change,
+        "expected network_generation to increment on reconnect"
+    );
+
+    let _ = done_tx.send(());
+    stop_udp.store(true, Ordering::Release);
+    client.stop();
+    server_thread.join().unwrap();
+    udp_thread.join().unwrap();
+}
+
+#[test]
+fn handle_probe_tcp_external_addr_lan_addrs_for_port_and_track_b_udp_fail_closed() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let signal_addr = listener.local_addr().unwrap();
+    let udp_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let udp_addr = udp_sock.local_addr().unwrap();
+    let probe_token_hex = "0123456789abcdef0123456789abcdef";
+    let expected_observed: SocketAddr = "203.0.113.88:54321".parse().unwrap();
+
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let server_thread = thread::spawn(move || {
+        // 连接 1：主信令长连接
+        let (mut main_conn, _) = listener.accept().unwrap();
+        let reg = read_test_frame(&mut main_conn);
+        assert_eq!(reg["type"], "register");
+        assert_eq!(reg["tcp_punch"], true);
+        write_test_frame(
+            &mut main_conn,
+            &serde_json::json!({
+                "type": "registered",
+                "device_id": "604928235",
+                "formatted_id": "604 928 235",
+                "udp_probe_addr": udp_addr.to_string(),
+                "udp_probe_token": probe_token_hex,
+                "relay_addr": "127.0.0.1:21117",
+            }),
+        );
+
+        // 连接 2：按需 TcpProbe 短连接
+        let (mut probe_conn, _probe_peer) = listener.accept().unwrap();
+        let probe_req = read_test_frame(&mut probe_conn);
+        assert_eq!(probe_req["type"], "tcp_probe");
+        assert_eq!(probe_req["device_id"], "604928235");
+        assert_eq!(probe_req["probe_token"], probe_token_hex);
+        let nonce = probe_req["nonce"].as_str().unwrap().to_string();
+        assert_eq!(nonce.len(), 16);
+        write_test_frame(
+            &mut probe_conn,
+            &serde_json::json!({
+                "type": "tcp_probe_ack",
+                "observed_tcp_addr": expected_observed.to_string(),
+                "nonce": nonce,
+            }),
+        );
+
+        let _ = done_rx.recv_timeout(Duration::from_secs(5));
+    });
+
+    let cfg = ServerConfig {
+        enabled: true,
+        server_host: "127.0.0.1".to_string(),
+        signal_port: signal_addr.port(),
+        relay_port: 21117,
+        use_https: false,
+        ..ServerConfig::default()
+    };
+    let mut client = SignalClientHandle::spawn(
+        cfg,
+        "tcp-probe-handle-test".to_string(),
+        vec!["192.168.1.10:9901".to_string()],
+    );
+    wait_until_connected(&client, Duration::from_secs(3));
+
+    let cancel = AtomicBool::new(false);
+    let outcome = client
+        .probe_tcp_external_addr(None, Duration::from_secs(2), &cancel)
+        .expect("SignalClientHandle::probe_tcp_external_addr must succeed");
+    assert_ne!(outcome.local_tcp_port, 0);
+    assert_eq!(outcome.observed_tcp_addr, expected_observed);
+
+    // current_lan_addrs_for_port 复用本地 LAN 过滤逻辑并改写为指定端口，且绝不混入 Track A 的 UPnP UDP 外网地址
+    *client.shared.upnp_external_addr.lock().unwrap() = Some("198.51.100.77:41234".to_string());
+    let lan_tcp = client.current_lan_addrs_for_port(outcome.local_tcp_port, false);
+    assert_eq!(
+        lan_tcp,
+        vec![format!("192.168.1.10:{}", outcome.local_tcp_port)]
+    );
+    assert!(client.current_lan_addrs_for_port(0, false).is_empty());
+
+    // Track B UDP 探测在出向网卡绑定失败时必须严格 fail-closed 返回 None
+    let invalid_iface = crate::net_iface::LocalInterface {
+        name: "nonexistent-rc-if999".to_string(),
+        index: Some(0),
+        ipv4: Some(Ipv4Addr::new(192, 168, 1, 10)),
+        ipv6: None,
+    };
+    assert!(client
+        .probe_udp_external_addr_on_interface(&invalid_iface, Duration::from_millis(200), &cancel)
+        .is_none());
+
+    let _ = done_tx.send(());
+    client.stop();
+    server_thread.join().unwrap();
+}
+
+#[test]
+fn tcp_punch_offer_purges_stale_coord_and_tcp_punch_cap_error_preserves_pending_connect() {
+    // 1. 混部老端触发的 optional tcp_punch 能力拒绝错误不得误杀无关的在途 pending_connects。
+    let cfg_state = ServerConfig::default();
+    let shared = SharedState::new(
+        &cfg_state,
+        cfg_state.disabled_snapshot(),
+        Vec::new(),
+        true,
+        None,
+    );
+    let (conn_tx, conn_rx) = mpsc::sync_channel(1);
+    shared.pending_connects.lock().unwrap().insert(
+        "unrelated-connect-sid".to_string(),
+        PendingConnect {
+            target_id: "987654321".to_string(),
+            tx: conn_tx,
+        },
+    );
+    let action = handle_incoming_message(
+        &shared,
+        "604928235",
+        IncomingSignalMsg::Error {
+            code: "invalid_payload".to_string(),
+            message: "both peers must declare tcp_punch support".to_string(),
+            session_id: None,
+        },
+        "127.0.0.1",
+        21117,
+        "127.0.0.1:21117",
+        "127.0.0.1:21117",
+    );
+    assert!(matches!(action, IncomingAction::Continue));
+    assert!(
+        shared
+            .pending_connects
+            .lock()
+            .unwrap()
+            .contains_key("unrelated-connect-sid"),
+        "tcp_punch capability error must not abort unrelated pending_connects"
+    );
+    assert!(conn_rx.try_recv().is_err());
+
+    // 2. 真实会话错误（非 tcp_punch 能力拒绝且无 session_id）仍应正常失败在途请求。
+    let _ = handle_incoming_message(
+        &shared,
+        "604928235",
+        IncomingSignalMsg::Error {
+            code: "peer_offline".to_string(),
+            message: "target offline".to_string(),
+            session_id: None,
+        },
+        "127.0.0.1",
+        21117,
+        "127.0.0.1:21117",
+        "127.0.0.1:21117",
+    );
+    assert!(conn_rx.try_recv().is_ok());
+
+    // 3. send_tcp_punch_offer 发送前必须先驱逐同 session_id 的陈旧 coord，防重探误消费旧密钥/旧端口。
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let signal_addr = listener.local_addr().unwrap();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let server_thread = thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        let _ = read_test_frame(&mut conn);
+        write_test_frame(
+            &mut conn,
+            &serde_json::json!({
+                "type": "registered",
+                "device_id": "604928235",
+                "formatted_id": "604 928 235",
+                "udp_probe_addr": "",
+                "relay_addr": "127.0.0.1:21117",
+            }),
+        );
+        loop {
+            let msg = read_test_frame(&mut conn);
+            if msg["type"] == "tcp_punch_offer" {
+                break;
+            }
+        }
+        let _ = done_rx.recv_timeout(Duration::from_secs(3));
+    });
+
+    let cfg = ServerConfig {
+        enabled: true,
+        server_host: "127.0.0.1".to_string(),
+        signal_port: signal_addr.port(),
+        relay_port: 21117,
+        use_https: false,
+        ..ServerConfig::default()
+    };
+    let mut client = SignalClientHandle::spawn(cfg, "stale-coord-test".to_string(), vec![]);
+    wait_until_connected(&client, Duration::from_secs(3));
+
+    client.shared.push_tcp_punch_coord(TcpPunchCoordIncoming {
+        session_id: "sess-retry-1".to_string(),
+        role: "client".to_string(),
+        peer_id: "987654321".to_string(),
+        peer_public_tcp_addrs: vec!["203.0.113.1:50001".to_string()],
+        peer_lan_tcp_addrs: Vec::new(),
+        punch_secret: "1".repeat(32),
+        start_after_ms: Some(10),
+        nonce: None,
+        received_at: Instant::now(),
+    });
+    assert!(client
+        .shared
+        .pending_tcp_punch_coords
+        .lock()
+        .unwrap()
+        .contains_key(&("sess-retry-1".to_string(), String::new())));
+
+    client
+        .send_tcp_punch_offer(
+            "987654321",
+            "sess-retry-1",
+            vec!["198.51.100.2:50002".to_string()],
+            vec![],
+        )
+        .expect("send_tcp_punch_offer must succeed");
+    assert!(
+        !client
+            .shared
+            .pending_tcp_punch_coords
+            .lock()
+            .unwrap()
+            .contains_key(&("sess-retry-1".to_string(), String::new())),
+        "stale coord for sess-retry-1 must be purged before sending a fresh offer"
+    );
+
+    let _ = done_tx.send(());
+    client.stop();
+    server_thread.join().unwrap();
+}
+
+#[test]
+fn tcp_punch_scoped_error_disconnect_wakeup_and_track_nonce_isolation() {
+    let cfg = ServerConfig::default();
+    let client = Arc::new(SignalClientHandle::spawn(
+        cfg,
+        "tcp-punch-audit-regress".to_string(),
+        Vec::new(),
+    ));
+
+    // (a) Error { session_id: Some(sid) } 必须立即唤醒 wait_tcp_punch_coord，同时绝不误杀 pending_connects。
+    let (conn_tx, conn_rx) = mpsc::sync_channel(1);
+    client.shared.pending_connects.lock().unwrap().insert(
+        "inflight-connect-sid".to_string(),
+        PendingConnect {
+            target_id: "987654321".to_string(),
+            tx: conn_tx,
+        },
+    );
+    let client_a = Arc::clone(&client);
+    let waiter_a = thread::spawn(move || {
+        let t0 = Instant::now();
+        let cancel = AtomicBool::new(false);
+        let res = client_a.wait_tcp_punch_coord_with_nonce(
+            "tcp-err-sid",
+            Some("a-1111"),
+            None,
+            Duration::from_secs(3),
+            &cancel,
+        );
+        (res, t0.elapsed())
+    });
+    thread::sleep(Duration::from_millis(25));
+    handle_incoming_message(
+        &client.shared,
+        "604928235",
+        IncomingSignalMsg::Error {
+            code: "peer_offline".to_string(),
+            message: "peer offline during tcp punch".to_string(),
+            session_id: Some("tcp-err-sid".to_string()),
+        },
+        "127.0.0.1",
+        21117,
+        "127.0.0.1:21117",
+        "127.0.0.1:21117",
+    );
+    let (res_a, elapsed_a) = waiter_a.join().unwrap();
+    assert!(
+        res_a.is_none(),
+        "scoped Error must abort matching wait_tcp_punch_coord"
+    );
+    assert!(
+        elapsed_a < Duration::from_millis(350),
+        "scoped Error must wake wait_tcp_punch_coord promptly, elapsed={elapsed_a:?}"
+    );
+    assert!(
+        client
+            .shared
+            .pending_connects
+            .lock()
+            .unwrap()
+            .contains_key("inflight-connect-sid"),
+        "scoped Error must NOT fail unrelated pending_connects"
+    );
+    assert!(conn_rx.try_recv().is_err());
+
+    // (b) clear_active_writer() 必须立即唤醒阻塞的 wait_tcp_punch_coord 并清空陈旧 TCP punch 状态。
+    client
+        .shared
+        .push_tcp_punch_request(TcpPunchRequestIncoming {
+            session_id: "stale-req-before-drop".to_string(),
+            peer_id: "111222333".to_string(),
+            peer_public_tcp_addrs: Vec::new(),
+            peer_lan_tcp_addrs: Vec::new(),
+            nonce: Some("a-stale".to_string()),
+            received_at: Instant::now(),
+        });
+    client.shared.push_tcp_punch_coord(TcpPunchCoordIncoming {
+        session_id: "stale-coord-before-drop".to_string(),
+        role: "client".to_string(),
+        peer_id: "987654321".to_string(),
+        peer_public_tcp_addrs: Vec::new(),
+        peer_lan_tcp_addrs: Vec::new(),
+        punch_secret: "b".repeat(32),
+        start_after_ms: None,
+        nonce: Some("a-stale".to_string()),
+        received_at: Instant::now(),
+    });
+    let gen_before_drop = client.signal_conn_gen();
+    let client_b = Arc::clone(&client);
+    let waiter_b = thread::spawn(move || {
+        let t0 = Instant::now();
+        let cancel = AtomicBool::new(false);
+        let res = client_b.wait_tcp_punch_coord_with_nonce(
+            "tcp-drop-sid",
+            Some("a-2222"),
+            Some(gen_before_drop),
+            Duration::from_secs(3),
+            &cancel,
+        );
+        (res, t0.elapsed())
+    });
+    thread::sleep(Duration::from_millis(25));
+    client.shared.clear_active_writer();
+    let (res_b, elapsed_b) = waiter_b.join().unwrap();
+    assert!(
+        res_b.is_none(),
+        "clear_active_writer must wake wait_tcp_punch_coord with None"
+    );
+    assert!(
+        elapsed_b < Duration::from_millis(350),
+        "clear_active_writer wakeup too slow: {elapsed_b:?}"
+    );
+    assert!(client.signal_conn_gen() > gen_before_drop);
+    assert!(client
+        .shared
+        .pending_tcp_punch_requests
+        .lock()
+        .unwrap()
+        .is_empty());
+    assert!(client
+        .shared
+        .pending_tcp_punch_coords
+        .lock()
+        .unwrap()
+        .is_empty());
+    // 若在 send 与 wait 之间断线（传入旧 gen_before_drop），进入 wait 必须 0 阻塞立刻返回 None。
+    let t_pre = Instant::now();
+    assert!(client
+        .wait_tcp_punch_coord_with_nonce(
+            "tcp-between-send-and-wait",
+            Some("a-3333"),
+            Some(gen_before_drop),
+            Duration::from_secs(3),
+            &AtomicBool::new(false),
+        )
+        .is_none());
+    assert!(t_pre.elapsed() < Duration::from_millis(50));
+
+    // (c) Track A vs Track B nonce 隔离：迟到的 Track A coord 绝不能被 Track B 误消费。
+    let gen_c = client.signal_conn_gen();
+    let client_c = Arc::clone(&client);
+    let waiter_track_b = thread::spawn(move || {
+        let cancel = AtomicBool::new(false);
+        client_c.wait_tcp_punch_coord_with_nonce(
+            "tcp-dual-track-sid",
+            Some("b-track2"),
+            Some(gen_c),
+            Duration::from_secs(2),
+            &cancel,
+        )
+    });
+    thread::sleep(Duration::from_millis(20));
+    // 先推送迟到的 Track A coord（不同 nonce），Track B 不得消费它
+    client.shared.push_tcp_punch_coord(TcpPunchCoordIncoming {
+        session_id: "tcp-dual-track-sid".to_string(),
+        role: "client".to_string(),
+        peer_id: "987654321".to_string(),
+        peer_public_tcp_addrs: vec!["203.0.113.10:40001".to_string()],
+        peer_lan_tcp_addrs: Vec::new(),
+        punch_secret: "1".repeat(32),
+        start_after_ms: Some(10),
+        nonce: Some("a-track1".to_string()),
+        received_at: Instant::now(),
+    });
+    thread::sleep(Duration::from_millis(30));
+    // 再推送匹配的 Track B coord，Track B 必须精确收到 Track B 的密钥与地址
+    client.shared.push_tcp_punch_coord(TcpPunchCoordIncoming {
+        session_id: "tcp-dual-track-sid".to_string(),
+        role: "client".to_string(),
+        peer_id: "987654321".to_string(),
+        peer_public_tcp_addrs: vec!["203.0.113.20:40002".to_string()],
+        peer_lan_tcp_addrs: Vec::new(),
+        punch_secret: "2".repeat(32),
+        start_after_ms: Some(25),
+        nonce: Some("b-track2".to_string()),
+        received_at: Instant::now(),
+    });
+    let got_b = waiter_track_b
+        .join()
+        .unwrap()
+        .expect("Track B must receive its own matching nonce coord");
+    assert_eq!(got_b.nonce.as_deref(), Some("b-track2"));
+    assert_eq!(got_b.punch_secret, "2".repeat(32));
+    assert_eq!(got_b.peer_public_tcp_addrs, vec!["203.0.113.20:40002"]);
+    // Track A 的 coord 仍留在表中未被误消费
+    assert!(client
+        .shared
+        .pending_tcp_punch_coords
+        .lock()
+        .unwrap()
+        .contains_key(&("tcp-dual-track-sid".to_string(), "a-track1".to_string())));
+
+    // (d) 缓存双栈地址族选择：不经阻塞 DNS，按出向网卡地址族直接命中 connected_signal_peer_v4 / v6。
+    let v4_addr: SocketAddr = "198.51.100.10:21116".parse().unwrap();
+    let v6_addr: SocketAddr = "[2001:db8::10]:21116".parse().unwrap();
+    *client.shared.connected_signal_peer_addr.lock().unwrap() = Some(v6_addr);
+    *client.shared.connected_signal_peer_v4.lock().unwrap() = Some(v4_addr);
+    *client.shared.connected_signal_peer_v6.lock().unwrap() = Some(v6_addr);
+    let v4_only_iface = crate::net_iface::LocalInterface {
+        name: "en0".to_string(),
+        index: Some(1),
+        ipv4: Some(Ipv4Addr::new(192, 168, 1, 10)),
+        ipv6: None,
+    };
+    assert_eq!(
+        client.resolve_signal_tcp_addr_for_probe(Some(&v4_only_iface)),
+        Some(v4_addr),
+        "IPv4-only outbound_iface must pick cached connected_signal_peer_v4 without blocking DNS"
+    );
+    let v6_only_iface = crate::net_iface::LocalInterface {
+        name: "en1".to_string(),
+        index: Some(2),
+        ipv4: None,
+        ipv6: Some("2001:db8::99".parse().unwrap()),
+    };
+    *client.shared.connected_signal_peer_addr.lock().unwrap() = Some(v4_addr);
+    assert_eq!(
+        client.resolve_signal_tcp_addr_for_probe(Some(&v6_only_iface)),
+        Some(v6_addr),
+        "IPv6-only outbound_iface must pick cached connected_signal_peer_v6 without blocking DNS"
+    );
 }

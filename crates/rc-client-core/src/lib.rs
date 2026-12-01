@@ -22,6 +22,7 @@ pub mod input_bridge;
 pub mod lan_discovery;
 pub mod model;
 pub mod nat;
+pub mod net_iface;
 pub mod p2p;
 pub mod platform;
 pub mod proxy;
@@ -31,6 +32,7 @@ pub mod session_bridge;
 pub mod signal_client;
 pub mod still_refine;
 pub mod switchable_transport;
+pub mod tcp_p2p;
 pub mod ui_error;
 pub mod updater;
 pub mod upnp;
@@ -48,18 +50,5 @@ pub fn default_allow_remote_control_for_os(os: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::default_allow_remote_control_for_os;
-
-    #[test]
-    fn default_allow_remote_control_for_os_blocks_mobile_and_allows_desktop() {
-        assert!(!default_allow_remote_control_for_os("android"));
-        assert!(!default_allow_remote_control_for_os("Android 14"));
-        assert!(!default_allow_remote_control_for_os("iOS"));
-        assert!(!default_allow_remote_control_for_os("ios-arm64"));
-        assert!(default_allow_remote_control_for_os("macos"));
-        assert!(default_allow_remote_control_for_os("windows"));
-        assert!(default_allow_remote_control_for_os("linux"));
-        assert!(default_allow_remote_control_for_os(""));
-    }
-}
+#[path = "lib_tests.rs"]
+mod tests;

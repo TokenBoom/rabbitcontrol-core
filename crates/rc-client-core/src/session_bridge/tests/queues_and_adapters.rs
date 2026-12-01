@@ -550,6 +550,7 @@ fn session_scroll_dispatch_routes_pixel_vs_legacy_line_mode() {
         base_config: UiSessionConfig::default(),
         layer_lease: Arc::new(Mutex::new(None)),
         upgrade_surface: Arc::new(Mutex::new(None)),
+        external_network_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         thread: None,
     };
 
@@ -694,6 +695,7 @@ fn session_input_handle_and_wake_hook_notify_on_empty_to_nonempty_and_skip_wheel
         base_config: UiSessionConfig::default(),
         layer_lease: Arc::new(Mutex::new(None)),
         upgrade_surface: Arc::new(Mutex::new(None)),
+        external_network_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         thread: None,
     };
 

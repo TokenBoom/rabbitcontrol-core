@@ -1,5 +1,6 @@
 #![allow(unused_imports)]
 
+mod budget_and_telemetry;
 mod codec_and_planning;
 mod nat_traversal;
 mod punch_and_quic;
@@ -18,21 +19,27 @@ pub(super) use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 pub(super) use crate::nat::{canonicalize_socket_addr, NatType, PortRangeHint};
 
+pub(super) use super::budget::{PunchTelemetry, REACTIVE_ACK_HEADROOM};
 pub(super) use super::codec::{
     decode_and_verify_punch_packet_v2, decode_punch_packet, derive_session_hash,
     derive_session_hash_v2, encode_punch_packet, encode_punch_packet_v2,
     filter_cross_site_lan_addrs, has_global_v6_or_explicit_lan, normalize_addr_for_socket,
     parse_candidate_addrs, parse_punch_secret, AckRateLimiter, PunchAuthMode,
 };
-pub(super) use super::punch::{
-    bind_punch_socket, prepare_punch_socket_and_targets, punch_udp_pair, spawn_aux_punch_sockets,
-    wait_start_after_delay,
-};
+pub(super) use super::punch::punch_udp_pair;
+pub(super) use super::punch_loop::{advance_punch_phase, init_punch_loop_state, PunchLoopCtx};
 pub(super) use super::quic::{
     attempt_p2p_quic_client, attempt_p2p_quic_client_mtls, attempt_p2p_quic_host,
     attempt_p2p_quic_host_mtls,
 };
-pub(super) use super::rx::{drain_punch_rx, DrainOutcome, PunchSocketOps};
+pub(super) use super::rx::{
+    drain_punch_rx_with_telemetry, DrainOutcome, PunchSocketOps, MAX_RX_DRAIN_PER_TICK,
+};
+pub(super) use super::socket::{
+    bind_punch_socket_with_iface, prepare_punch_socket_and_targets_inner,
+    spawn_aux_punch_sockets_inner, wait_start_after_delay, AuxPunchSocket, BindPunchError,
+    PunchSetup,
+};
 pub(super) use super::strategy::{
     build_predicted_targets, compute_p2b_swap_at, compute_wave2_at, select_punch_strategy,
     should_use_aux_sockets, PunchStrategy,
@@ -46,9 +53,79 @@ pub(super) use super::types::{
     PUNCH_V2_PACKET_LEN, PUNCH_VERSION, PUNCH_VERSION_V2, WAVE2_FIXED_SWITCH_ELAPSED,
 };
 
+pub(super) static AUX_SOCKET_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub(super) fn reserve_ephemeral_udp_port() -> u16 {
     let s = UdpSocket::bind("127.0.0.1:0").expect("bind ephemeral udp");
     s.local_addr().expect("local addr").port()
+}
+
+pub(super) fn bind_punch_socket(
+    preferred_port: Option<u16>,
+    use_ipv6: bool,
+    require_dual_stack: bool,
+) -> Result<(UdpSocket, Option<LocalUdpPortLease>), String> {
+    bind_punch_socket_with_iface(preferred_port, use_ipv6, require_dual_stack, None)
+        .map_err(BindPunchError::into_message)
+}
+
+pub(super) fn prepare_punch_socket_and_targets(
+    candidates: &P2pCandidates,
+    all_targets: &[SocketAddr],
+) -> Result<PunchSetup, String> {
+    prepare_punch_socket_and_targets_inner(candidates, all_targets)
+        .map_err(BindPunchError::into_message)
+}
+
+pub(super) fn spawn_aux_punch_sockets(
+    count: usize,
+    socket_is_ipv6: bool,
+    has_ipv4: bool,
+    role: P2pRole,
+    session_id: &str,
+    punch_secret: Option<&str>,
+    cancel: &AtomicBool,
+) -> Vec<AuxPunchSocket> {
+    let capped = count.min(MAX_AUX_SOCKETS_HARD_CAP);
+    spawn_aux_punch_sockets_inner(
+        capped,
+        socket_is_ipv6,
+        has_ipv4,
+        None,
+        role,
+        session_id,
+        punch_secret,
+        cancel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn drain_punch_rx(
+    recv_buf: &mut [u8],
+    socket_is_ipv6: bool,
+    auth: &mut PunchAuthMode,
+    expected_role: P2pRole,
+    role: P2pRole,
+    target_canons: &HashSet<SocketAddr>,
+    confirmed_peer: &mut Option<SocketAddr>,
+    peer_sender_nonce: &mut Option<[u8; 8]>,
+    valid_rx_count: &mut u32,
+    ops: &mut dyn PunchSocketOps,
+) -> Result<DrainOutcome, String> {
+    drain_punch_rx_with_telemetry(
+        recv_buf,
+        socket_is_ipv6,
+        auth,
+        expected_role,
+        role,
+        target_canons,
+        confirmed_peer,
+        peer_sender_nonce,
+        valid_rx_count,
+        None,
+        None,
+        ops,
+    )
 }
 
 #[cfg(unix)]

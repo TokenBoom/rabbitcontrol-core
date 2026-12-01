@@ -69,8 +69,8 @@ pub(super) const WAVE2_FIXED_SWITCH_ELAPSED: Duration = Duration::from_millis(2_
 /// RTT 同步起跑最大允许延迟上限（毫秒）。
 pub(super) const MAX_START_AFTER_MS: u16 = 500;
 
-/// 辅助临时 UDP 套接字硬上限（防止耗尽进程 FD）。
-pub(super) const MAX_AUX_SOCKETS_HARD_CAP: usize = 96;
+/// 辅助临时 UDP 套接字硬上限（防止耗尽进程 FD 与触发 NAT/防火墙风暴告警）。
+pub(super) const MAX_AUX_SOCKETS_HARD_CAP: usize = 48;
 
 /// `Cone* ↔ ApdmSeq/AdmSeq` 对称侧辅助套接字数量。
 pub(super) const AUX_SEQ_TO_CONE_COUNT: usize = 8;
@@ -87,8 +87,8 @@ pub(super) const MAX_PREDICTED_PORTS_PER_TICK: usize = 6;
 /// 单波次 Cone 侧随机端口扫描预算。
 pub(super) const CONE_SCAN_BUDGET_PER_WAVE: usize = 512;
 
-/// 单次 tick 最多轮转发送探测包的辅助套接字数量（抑制突发 UDP 洪泛）。
-pub(super) const MAX_AUX_PROBES_PER_TICK: usize = 24;
+/// 单次 tick 最多轮转发送探测包的辅助套接字数量（配合 `SharedPunchRateBudget` 彻底消除突发 UDP 洪泛）。
+pub(super) const MAX_AUX_PROBES_PER_TICK: usize = 6;
 
 /// 接收轮询与取消检查步长。
 pub(super) const POLL_STEP: Duration = Duration::from_millis(5);
@@ -163,6 +163,14 @@ pub struct P2pCandidates {
     pub start_after_ms: Option<u16>,
     /// 服务端协调的并发中继回退延迟（毫秒）。
     pub relay_fallback_after_ms: Option<u16>,
+    /// 可选的强制出向绑定网卡（用于 Track B 物理网卡旁路，避免回落入代理 TUN）。
+    pub outbound_interface: Option<crate::net_iface::LocalInterface>,
+    /// 可选的跨轨共享反风暴速率/总量预算器（未提供时按进程级冷却表与标准预算自动创建）。
+    pub budget: Option<Arc<super::budget::SharedPunchRateBudget>>,
+    /// 诊断轨标签（默认 `"A"`；物理网卡旁路轨一般传 `"B"`）。
+    pub track_label: Option<&'static str>,
+    /// 可选的对端 9 位设备码（用于进程级 5 秒防风暴冷却与结构化调试日志）。
+    pub peer_device_id: Option<String>,
 }
 
 /// 解码后的 `RCP2 v1` 29 字节 UDP 打洞包。

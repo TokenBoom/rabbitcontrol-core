@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -8,11 +8,11 @@ use rc_net::mtls::PeerMtlsIdentity;
 use rc_net::{NetEvent, NetStats, Transport};
 use rc_types::{Error, Result};
 
-use super::connect::connect_relay_internal;
+use super::connect::{connect_direct_tcp_internal, connect_relay_internal};
 use super::queues::{RxQueue, TxQueue};
 use super::types::{
-    RelayE2eeMode, RelayMtlsConfig, RelayRole, RelayShutdownHandle, CH_DATAGRAM, CH_RELIABLE,
-    CH_RELIABLE_URGENT, MAX_RELAY_FRAME_LEN,
+    RelayE2eeMode, RelayMtlsConfig, RelayRole, RelayShutdownHandle, SessionMtlsBundle, CH_DATAGRAM,
+    CH_RELIABLE, CH_RELIABLE_URGENT, MAX_RELAY_FRAME_LEN,
 };
 
 /// 基于 RabbitControl `RCR1` TCP 中继服务器的 [`Transport`] 实现（支持明文与外层 TLS 1.3 mTLS）。
@@ -69,6 +69,32 @@ impl E2eeRelayTransport {
     ) -> Result<Self> {
         let (transport, peer_identity) = connect_relay_internal(
             relay_addr, role, token, timeout, cancel, outer_mtls, e2ee_mode, proxy,
+        )?;
+        Ok(Self {
+            inner: transport,
+            peer_identity,
+        })
+    }
+
+    /// 在已建立的直连 TCP 套接字上跳过 `RCR1` 中继配对头，直接执行强制 TLS 1.3 双向 mTLS 握手
+    /// 与 `urn:rabbitcontrol:user:{uid}:device:{did}` SAN URI 身份校验，并启动通道复用读写线程。
+    pub fn from_direct_tcp_stream(
+        stream: TcpStream,
+        peer_addr: SocketAddr,
+        role: RelayRole,
+        initial_rtt_us: u32,
+        timeout: Duration,
+        cancel: Arc<AtomicBool>,
+        mtls_bundle: SessionMtlsBundle,
+    ) -> Result<Self> {
+        let (transport, peer_identity) = connect_direct_tcp_internal(
+            stream,
+            peer_addr,
+            role,
+            initial_rtt_us,
+            timeout,
+            cancel,
+            mtls_bundle,
         )?;
         Ok(Self {
             inner: transport,

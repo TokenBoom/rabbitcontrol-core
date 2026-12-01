@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -439,12 +439,15 @@ pub(super) enum HostTransportKind {
     Lan,
     MtlsLan,
     P2p,
+    TcpP2p,
     Relay,
 }
 
 pub(super) fn host_resume_ttl(transport_kind: HostTransportKind) -> Duration {
     match transport_kind {
-        HostTransportKind::Relay | HostTransportKind::P2p => Duration::ZERO,
+        HostTransportKind::Relay | HostTransportKind::P2p | HostTransportKind::TcpP2p => {
+            Duration::ZERO
+        }
         HostTransportKind::Lan | HostTransportKind::MtlsLan => HOST_LAN_RESUME_TTL,
     }
 }
@@ -453,6 +456,9 @@ pub(super) struct DriveSessionOutcome {
     pub(super) reason: String,
     pub(super) preempted_by_incoming: bool,
 }
+
+/// Host 侧响应控制端 `P2pReprobeOffer` 的最小冷却间隔（5s，防对端高频触发打洞风暴）。
+pub(super) const HOST_REPROBE_MIN_COOLDOWN: Duration = Duration::from_secs(5);
 
 pub(super) struct HostSwitchRuntime {
     pub(super) handle: SwitchHandle,
@@ -466,6 +472,57 @@ pub(super) struct HostSwitchRuntime {
     pub(super) active_relay_interrupt: Arc<Mutex<Option<ActiveRelayInterrupt>>>,
     pub(super) bg_cancel: Arc<AtomicBool>,
     pub(super) signal_client: SharedSignalClient,
+    pub(super) reprobe_inflight: Arc<AtomicBool>,
+    pub(super) relay_switch_inflight: Arc<AtomicBool>,
+    pub(super) initial_relay_used: bool,
+    pub(super) last_reprobe_started_at: Option<Instant>,
+}
+
+impl HostSwitchRuntime {
+    /// 尝试获取 `P2pReprobeOffer` 并发/冷却许可（拒绝并发热切、5s 冷却期内或重复在途复探）。
+    pub(super) fn try_acquire_reprobe(&mut self, now: Instant) -> Option<AtomicFlagReset> {
+        if self.skip_p2p_for_proxy || self.handle.is_switch_inflight() {
+            return None;
+        }
+        if self
+            .last_reprobe_started_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) < HOST_REPROBE_MIN_COOLDOWN)
+        {
+            return None;
+        }
+        if self.reprobe_inflight.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        self.last_reprobe_started_at = Some(now);
+        Some(AtomicFlagReset(Arc::clone(&self.reprobe_inflight)))
+    }
+
+    /// 尝试获取 `UseInitialRelay` 一次性并发许可（禁止二次复用初始中继令牌或并发拉起中继拨号）。
+    pub(super) fn try_acquire_initial_relay(&mut self) -> Option<AtomicFlagReset> {
+        if self.initial_relay_used
+            || self.incoming.relay_addr.is_empty()
+            || self.incoming.relay_token.is_empty()
+            || self.handle.is_switch_inflight()
+        {
+            return None;
+        }
+        if self.relay_switch_inflight.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        self.initial_relay_used = true;
+        Some(AtomicFlagReset(Arc::clone(&self.relay_switch_inflight)))
+    }
+
+    /// 尝试获取 `RelayAllocReady` 中继热切并发许可（防重复并发拉起中继拨号线程）。
+    pub(super) fn try_acquire_relay_alloc_switch(&self) -> Option<AtomicFlagReset> {
+        if self.handle.is_switch_inflight() {
+            return None;
+        }
+        if self.relay_switch_inflight.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        Some(AtomicFlagReset(Arc::clone(&self.relay_switch_inflight)))
+    }
 }
 
 pub(super) struct HostControllerTracking {

@@ -1,5 +1,5 @@
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -441,4 +441,419 @@ fn e2ee_relay_transport_roundtrip_host_auto_and_san_rejection() {
     assert!(c_res.is_err(), "SAN device_id mismatch must reject peer");
     let _ = h_jh3.join();
     let _ = srv_jh3.join();
+}
+
+fn tcp_loopback_pair() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = TcpStream::connect(addr).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    (client, server)
+}
+
+fn collect_transport_until(
+    transport: &mut impl Transport,
+    expected: usize,
+    deadline: Instant,
+) -> Vec<NetEvent> {
+    let mut out = Vec::new();
+    while out.len() < expected && Instant::now() < deadline {
+        out.extend(transport.poll(Duration::from_millis(20)).unwrap());
+    }
+    out
+}
+
+#[test]
+fn direct_tcp_mtls_stream_roundtrip_all_channels_and_verifies_peer_identity() {
+    let mut ca = mtls_test_certs::TestCa::new("DirectTcpTestCA");
+    let (c_cert, c_key) = ca.issue_device("owner-direct", "100000111");
+    let (h_cert, h_key) = ca.issue_device("owner-direct", "200000222");
+
+    let client_bundle = SessionMtlsBundle {
+        ca_cert_pem: ca.ca_pem.clone(),
+        cert_pem: c_cert,
+        key_pem: c_key,
+        local_user_id: "owner-direct".to_string(),
+        expected_peer_device_id: Some("200000222".to_string()),
+        expected_peer_user_id: Some("owner-direct".to_string()),
+    };
+    let host_bundle = SessionMtlsBundle {
+        ca_cert_pem: ca.ca_pem,
+        cert_pem: h_cert,
+        key_pem: h_key,
+        local_user_id: "owner-direct".to_string(),
+        expected_peer_device_id: Some("100000111".to_string()),
+        expected_peer_user_id: Some("owner-direct".to_string()),
+    };
+
+    let (c_sock, h_sock) = tcp_loopback_pair();
+    let c_peer = c_sock.peer_addr().unwrap();
+    let h_peer = h_sock.peer_addr().unwrap();
+
+    let h_jh = thread::spawn(move || {
+        E2eeRelayTransport::from_direct_tcp_stream(
+            h_sock,
+            h_peer,
+            RelayRole::Host,
+            12_345,
+            Duration::from_secs(3),
+            Arc::new(AtomicBool::new(false)),
+            host_bundle,
+        )
+        .expect("host direct tcp mTLS handshake must succeed")
+    });
+
+    let mut client = E2eeRelayTransport::from_direct_tcp_stream(
+        c_sock,
+        c_peer,
+        RelayRole::Client,
+        9_876,
+        Duration::from_secs(3),
+        Arc::new(AtomicBool::new(false)),
+        client_bundle,
+    )
+    .expect("client direct tcp mTLS handshake must succeed");
+    let mut host = h_jh.join().unwrap();
+
+    assert!(client.is_e2ee_active());
+    assert!(host.is_e2ee_active());
+    assert_eq!(client.peer_addr(), c_peer);
+    assert_eq!(host.peer_addr(), h_peer);
+    assert_eq!(client.stats().rtt_us, 9_876);
+    assert_eq!(host.stats().rtt_us, 12_345);
+
+    let c_peer_id = client.peer_mtls_identity().expect("client peer identity");
+    assert_eq!(c_peer_id.user_id, "owner-direct");
+    assert_eq!(c_peer_id.device_id, "200000222");
+    assert!(!c_peer_id.cert_fingerprint_sha256.is_empty());
+
+    let h_peer_id = host.peer_mtls_identity().expect("host peer identity");
+    assert_eq!(h_peer_id.user_id, "owner-direct");
+    assert_eq!(h_peer_id.device_id, "100000111");
+    assert!(!h_peer_id.cert_fingerprint_sha256.is_empty());
+
+    // Host -> Client: Datagram, Reliable, ReliableUrgent
+    host.send_datagram(b"direct-tcp-video-0").unwrap();
+    host.send_reliable(b"direct-tcp-ctrl-0").unwrap();
+    host.send_reliable_urgent(b"direct-tcp-urgent-0").unwrap();
+    let got_c = collect_transport_until(&mut client, 3, Instant::now() + Duration::from_secs(2));
+    assert_eq!(got_c.len(), 3);
+    assert!(got_c.contains(&NetEvent::Datagram(b"direct-tcp-video-0".to_vec())));
+    assert!(got_c.contains(&NetEvent::Reliable(b"direct-tcp-ctrl-0".to_vec())));
+    assert!(got_c.contains(&NetEvent::ReliableUrgent(b"direct-tcp-urgent-0".to_vec())));
+
+    // Client -> Host: Datagram, Reliable, ReliableUrgent
+    client.send_datagram(b"direct-tcp-c2h-dg").unwrap();
+    client.send_reliable(b"direct-tcp-c2h-rel").unwrap();
+    client.send_reliable_urgent(b"direct-tcp-c2h-urg").unwrap();
+    let got_h = collect_transport_until(&mut host, 3, Instant::now() + Duration::from_secs(2));
+    assert_eq!(got_h.len(), 3);
+    assert!(got_h.contains(&NetEvent::Datagram(b"direct-tcp-c2h-dg".to_vec())));
+    assert!(got_h.contains(&NetEvent::Reliable(b"direct-tcp-c2h-rel".to_vec())));
+    assert!(got_h.contains(&NetEvent::ReliableUrgent(b"direct-tcp-c2h-urg".to_vec())));
+}
+
+#[test]
+fn direct_tcp_mtls_stream_rejects_mismatched_device_user_and_untrusted_ca() {
+    let mut ca = mtls_test_certs::TestCa::new("DirectRejectCA");
+    let (c_cert, c_key) = ca.issue_device("user-alpha", "100000333");
+    let (h_cert, h_key) = ca.issue_device("user-alpha", "200000444");
+
+    let base_client = SessionMtlsBundle {
+        ca_cert_pem: ca.ca_pem.clone(),
+        cert_pem: c_cert,
+        key_pem: c_key,
+        local_user_id: "user-alpha".to_string(),
+        expected_peer_device_id: Some("200000444".to_string()),
+        expected_peer_user_id: Some("user-alpha".to_string()),
+    };
+    let base_host = SessionMtlsBundle {
+        ca_cert_pem: ca.ca_pem.clone(),
+        cert_pem: h_cert,
+        key_pem: h_key,
+        local_user_id: "user-alpha".to_string(),
+        expected_peer_device_id: Some("100000333".to_string()),
+        expected_peer_user_id: Some("user-alpha".to_string()),
+    };
+
+    // 1) Mismatched expected_peer_device_id
+    {
+        let (c_sock, h_sock) = tcp_loopback_pair();
+        let c_peer = c_sock.peer_addr().unwrap();
+        let h_peer = h_sock.peer_addr().unwrap();
+        let mut bad_client = base_client.clone();
+        bad_client.expected_peer_device_id = Some("999999999".to_string());
+        let h_bundle = base_host.clone();
+        let h_jh = thread::spawn(move || {
+            E2eeRelayTransport::from_direct_tcp_stream(
+                h_sock,
+                h_peer,
+                RelayRole::Host,
+                1_000,
+                Duration::from_secs(2),
+                Arc::new(AtomicBool::new(false)),
+                h_bundle,
+            )
+        });
+        let c_res = E2eeRelayTransport::from_direct_tcp_stream(
+            c_sock,
+            c_peer,
+            RelayRole::Client,
+            1_000,
+            Duration::from_secs(2),
+            Arc::new(AtomicBool::new(false)),
+            bad_client,
+        );
+        assert!(
+            c_res.is_err(),
+            "mismatched expected_peer_device_id must fail direct TCP mTLS"
+        );
+        let _ = h_jh.join();
+    }
+
+    // 2) Mismatched expected_peer_user_id
+    {
+        let (c_sock, h_sock) = tcp_loopback_pair();
+        let c_peer = c_sock.peer_addr().unwrap();
+        let h_peer = h_sock.peer_addr().unwrap();
+        let mut bad_client = base_client.clone();
+        bad_client.expected_peer_user_id = Some("user-other".to_string());
+        let h_bundle = base_host.clone();
+        let h_jh = thread::spawn(move || {
+            E2eeRelayTransport::from_direct_tcp_stream(
+                h_sock,
+                h_peer,
+                RelayRole::Host,
+                1_000,
+                Duration::from_secs(2),
+                Arc::new(AtomicBool::new(false)),
+                h_bundle,
+            )
+        });
+        let c_res = E2eeRelayTransport::from_direct_tcp_stream(
+            c_sock,
+            c_peer,
+            RelayRole::Client,
+            1_000,
+            Duration::from_secs(2),
+            Arc::new(AtomicBool::new(false)),
+            bad_client,
+        );
+        assert!(
+            c_res.is_err(),
+            "mismatched expected_peer_user_id must fail direct TCP mTLS"
+        );
+        let _ = h_jh.join();
+    }
+
+    // 3) Untrusted CA
+    {
+        let mut rogue_ca = mtls_test_certs::TestCa::new("DirectRogueCA");
+        let (rogue_cert, rogue_key) = rogue_ca.issue_device("user-alpha", "200000444");
+        let rogue_host = SessionMtlsBundle {
+            ca_cert_pem: rogue_ca.ca_pem,
+            cert_pem: rogue_cert,
+            key_pem: rogue_key,
+            local_user_id: "user-alpha".to_string(),
+            expected_peer_device_id: Some("100000333".to_string()),
+            expected_peer_user_id: Some("user-alpha".to_string()),
+        };
+        let (c_sock, h_sock) = tcp_loopback_pair();
+        let c_peer = c_sock.peer_addr().unwrap();
+        let h_peer = h_sock.peer_addr().unwrap();
+        let h_jh = thread::spawn(move || {
+            E2eeRelayTransport::from_direct_tcp_stream(
+                h_sock,
+                h_peer,
+                RelayRole::Host,
+                1_000,
+                Duration::from_secs(2),
+                Arc::new(AtomicBool::new(false)),
+                rogue_host,
+            )
+        });
+        let c_res = E2eeRelayTransport::from_direct_tcp_stream(
+            c_sock,
+            c_peer,
+            RelayRole::Client,
+            1_000,
+            Duration::from_secs(2),
+            Arc::new(AtomicBool::new(false)),
+            base_client,
+        );
+        assert!(
+            c_res.is_err(),
+            "untrusted CA certificate must fail direct TCP mTLS"
+        );
+        assert!(
+            h_jh.join().unwrap().is_err(),
+            "host with rogue CA must also fail direct TCP mTLS"
+        );
+    }
+}
+
+#[test]
+fn direct_tcp_mtls_stream_aborts_promptly_when_cancelled() {
+    let mut ca = mtls_test_certs::TestCa::new("DirectCancelCA");
+    let (c_cert, c_key) = ca.issue_device("user-cancel", "100000555");
+    let client_bundle = SessionMtlsBundle {
+        ca_cert_pem: ca.ca_pem,
+        cert_pem: c_cert,
+        key_pem: c_key,
+        local_user_id: "user-cancel".to_string(),
+        expected_peer_device_id: Some("200000666".to_string()),
+        expected_peer_user_id: Some("user-cancel".to_string()),
+    };
+
+    // Silent peer that never responds to ClientHello
+    let (c_sock, _silent_peer) = tcp_loopback_pair();
+    let c_peer = c_sock.peer_addr().unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_trigger = Arc::clone(&cancel);
+    let killer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(40));
+        cancel_trigger.store(true, Ordering::Release);
+    });
+
+    let start = Instant::now();
+    let res = E2eeRelayTransport::from_direct_tcp_stream(
+        c_sock,
+        c_peer,
+        RelayRole::Client,
+        1_000,
+        Duration::from_secs(10),
+        cancel,
+        client_bundle,
+    );
+    let elapsed = start.elapsed();
+    assert!(res.is_err());
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "direct TCP mTLS handshake should cancel promptly, took {elapsed:?}"
+    );
+    let _ = killer.join();
+}
+
+#[test]
+fn drop_direct_tcp_and_relay_transport_never_poisons_caller_cancel_flag() {
+    // 1. Direct TCP mTLS (`E2eeRelayTransport::from_direct_tcp_stream`):
+    // 模拟控制端传入会话级 `disconnect_flag`、被控端传入 `bg_cancel`，
+    // 传输建连成功并完成数据收发后执行显式 shutdown / Drop，绝不得将调用方标志置位。
+    let mut ca = mtls_test_certs::TestCa::new("NoPoisonDirectCA");
+    let (c_cert, c_key) = ca.issue_device("user-np", "100000701");
+    let (h_cert, h_key) = ca.issue_device("user-np", "200000702");
+    let c_bundle = SessionMtlsBundle {
+        ca_cert_pem: ca.ca_pem.clone(),
+        cert_pem: c_cert,
+        key_pem: c_key,
+        local_user_id: "user-np".to_string(),
+        expected_peer_device_id: Some("200000702".to_string()),
+        expected_peer_user_id: Some("user-np".to_string()),
+    };
+    let h_bundle = SessionMtlsBundle {
+        ca_cert_pem: ca.ca_pem,
+        cert_pem: h_cert,
+        key_pem: h_key,
+        local_user_id: "user-np".to_string(),
+        expected_peer_device_id: Some("100000701".to_string()),
+        expected_peer_user_id: Some("user-np".to_string()),
+    };
+
+    let client_disconnect_flag = Arc::new(AtomicBool::new(false));
+    let host_bg_cancel = Arc::new(AtomicBool::new(false));
+
+    let (c_sock, h_sock) = tcp_loopback_pair();
+    let c_peer = c_sock.peer_addr().unwrap();
+    let h_peer = h_sock.peer_addr().unwrap();
+    let h_cancel_arg = Arc::clone(&host_bg_cancel);
+    let h_jh = thread::spawn(move || {
+        E2eeRelayTransport::from_direct_tcp_stream(
+            h_sock,
+            h_peer,
+            RelayRole::Host,
+            500,
+            Duration::from_secs(3),
+            h_cancel_arg,
+            h_bundle,
+        )
+        .expect("host direct tcp mtls")
+    });
+    let mut client_t = E2eeRelayTransport::from_direct_tcp_stream(
+        c_sock,
+        c_peer,
+        RelayRole::Client,
+        500,
+        Duration::from_secs(3),
+        Arc::clone(&client_disconnect_flag),
+        c_bundle,
+    )
+    .expect("client direct tcp mtls");
+    let mut host_t = h_jh.join().unwrap();
+
+    client_t.send_reliable(b"ping-before-drop").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut got_ping = false;
+    while Instant::now() < deadline {
+        for ev in host_t.poll(Duration::from_millis(20)).unwrap() {
+            if matches!(ev, NetEvent::Reliable(ref b) if b == b"ping-before-drop") {
+                got_ping = true;
+            }
+        }
+        if got_ping {
+            break;
+        }
+    }
+    assert!(got_ping);
+
+    // 显式 shutdown + Drop 旧传输后，调用方的 disconnect_flag / bg_cancel 必须严格为 false
+    client_t.shutdown_handle().shutdown();
+    drop(client_t);
+    drop(host_t);
+    assert!(
+        !client_disconnect_flag.load(Ordering::Acquire),
+        "dropping/shutting down E2eeRelayTransport must never mutate caller disconnect_flag"
+    );
+    assert!(
+        !host_bg_cancel.load(Ordering::Acquire),
+        "dropping E2eeRelayTransport must never mutate caller bg_cancel"
+    );
+
+    // 2. TcpRelayTransport::connect_cancellable: Drop 同样不得污染调用方拨号 cancel 标志
+    let (relay_addr, server) = spawn_mock_relay_pair_server("tok-no-poison".to_string());
+    let addr_str = relay_addr.to_string();
+    let relay_cancel_c = Arc::new(AtomicBool::new(false));
+    let relay_cancel_h = Arc::new(AtomicBool::new(false));
+    let addr_h = addr_str.clone();
+    let rc_h = Arc::clone(&relay_cancel_h);
+    let h_relay_jh = thread::spawn(move || {
+        TcpRelayTransport::connect_cancellable(
+            &addr_h,
+            RelayRole::Host,
+            "tok-no-poison",
+            Duration::from_secs(3),
+            rc_h,
+        )
+        .expect("host relay")
+    });
+    let client_relay = TcpRelayTransport::connect_cancellable(
+        &addr_str,
+        RelayRole::Client,
+        "tok-no-poison",
+        Duration::from_secs(3),
+        Arc::clone(&relay_cancel_c),
+    )
+    .expect("client relay");
+    let host_relay = h_relay_jh.join().unwrap();
+
+    drop(client_relay);
+    drop(host_relay);
+    let _ = server.join();
+    assert!(
+        !relay_cancel_c.load(Ordering::Acquire),
+        "dropping TcpRelayTransport must never mutate caller cancel flag (client)"
+    );
+    assert!(
+        !relay_cancel_h.load(Ordering::Acquire),
+        "dropping TcpRelayTransport must never mutate caller cancel flag (host)"
+    );
 }

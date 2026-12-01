@@ -6,15 +6,17 @@ use std::time::{Duration, Instant};
 
 use rc_net::Transport;
 
+use crate::debug_log::{is_debug_log_enabled, log_p2p_event, DebugLogRole};
 use crate::p2p::{self, P2pCandidates};
 use crate::relay_transport::{RelayShutdownHandle, SessionMtlsBundle};
-use crate::signal_client::ConnectGrant;
+use crate::signal_client::{ConnectGrant, SignalClientHandle};
+use crate::switchable_transport::{CandidateTransport, TransportPathKind};
 
 use super::super::adapters::ActiveRelayInterrupt;
-use super::super::classify::is_mtls_cert_or_config_error;
 use super::super::routing::{
-    dial_lan_addrs_happy_eyeballs, race_lan_and_p2p_with, DirectTierRaceError, DirectTierWinner,
-    LAN_DIRECT_HANDSHAKE_TIMEOUT, P2P_DIRECT_HANDSHAKE_TIMEOUT,
+    dial_lan_addrs_happy_eyeballs, dial_p2p_dual_track_client, dial_tcp_p2p_client,
+    race_lan_and_p2p_with, DirectTierRaceError, DirectTierWinner, LAN_DIRECT_HANDSHAKE_TIMEOUT,
+    P2P_DIRECT_HANDSHAKE_TIMEOUT,
 };
 use super::super::types::SessionEnd;
 use super::{
@@ -22,17 +24,75 @@ use super::{
     TierHandshakeResult,
 };
 
-type PendingDirectTransport = (
-    Box<dyn Transport>,
-    &'static str,
-    Option<&'static str>,
-    Option<String>,
-    SocketAddr,
-    Duration,
-);
+struct CancelOnDrop {
+    flag: Arc<AtomicBool>,
+    armed: bool,
+}
 
-/// `Auto` 模式下拥有中继且存在直连/P2P 候选时：先等待 `relay_first_delay` 优先直连，
-/// 超时未成行则并发启动 Relay 与直连赛跑，若 Relay 先就绪则把后台直连交接给运行期无损升级通道。
+impl CancelOnDrop {
+    fn new(flag: Arc<AtomicBool>) -> Self {
+        Self { flag, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, Ordering::Release);
+        }
+    }
+}
+
+struct PendingDirectTransport {
+    transport: Box<dyn Transport>,
+    kind: TransportPathKind,
+    relay_shutdown: Option<RelayShutdownHandle>,
+    transport_label: &'static str,
+    backend_suffix: Option<&'static str>,
+    mtls_active: bool,
+    peer_cert_fingerprint: Option<String>,
+    peer_addr: SocketAddr,
+    handshake_timeout: Duration,
+}
+
+impl PendingDirectTransport {
+    fn into_selected_path(self) -> (SelectedRelayPath, SocketAddr, Duration) {
+        (
+            SelectedRelayPath {
+                transport: self.transport,
+                relay_shutdown: self.relay_shutdown,
+                transport_label: self.transport_label,
+                backend_suffix: self.backend_suffix,
+                mtls_active: self.mtls_active,
+                peer_cert_fingerprint: self.peer_cert_fingerprint,
+            },
+            self.peer_addr,
+            self.handshake_timeout,
+        )
+    }
+
+    fn into_upgrade_candidate(self, encrypt_conn: bool) -> CandidateTransport {
+        let mtls_verified = if self.kind == TransportPathKind::TcpP2p {
+            self.peer_cert_fingerprint.is_some()
+        } else {
+            !encrypt_conn || self.peer_cert_fingerprint.is_some()
+        };
+        CandidateTransport {
+            transport: self.transport,
+            kind: self.kind,
+            mtls_verified,
+            peer_cert_fingerprint: self.peer_cert_fingerprint,
+        }
+    }
+}
+
+/// `Auto` 模式下拥有中继且存在直连/P2P/TCP P2P 候选时：先等待 `relay_first_delay` 优先直连，
+/// 超时未成行则并发启动 Relay 与直连赛跑，若 Relay 先就绪则把后台直连（UDP P2P 或 Tier 2b TCP P2P）
+/// 交接给运行期无损升级通道。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn connect_relay_first_race(
     env: &ConnectEnv<'_>,
@@ -41,7 +101,9 @@ pub(super) fn connect_relay_first_race(
     lan_addrs: &[SocketAddr],
     p2p_candidates: &P2pCandidates,
     has_lan: bool,
-    has_p2p: bool,
+    has_udp_p2p: bool,
+    can_try_tcp_p2p: bool,
+    udp_blocked: bool,
     bg_p2p_cancel: &Arc<AtomicBool>,
     ready: &mut Option<ReadySignalingSession>,
     direct_fail_reasons: &mut Vec<String>,
@@ -55,14 +117,20 @@ pub(super) fn connect_relay_first_race(
     let direct_rx = spawn_direct_race_thread(
         cfg.connect_addr,
         cfg.encrypt_connection,
+        grant,
+        cfg.signal_client.clone(),
         peer_bundle,
         lan_addrs,
         p2p_candidates,
         has_lan,
-        has_p2p,
+        has_udp_p2p,
+        can_try_tcp_p2p,
+        udp_blocked,
         &env.disconnect_flag,
         bg_p2p_cancel,
     );
+    // RAII 兜底：除 Relay 胜出并成功交接后台升直连通道外，任何退出路径（含 Abort / FatalMtls / 取消）必置位 bg_p2p_cancel。
+    let mut bg_cancel_guard = CancelOnDrop::new(Arc::clone(bg_p2p_cancel));
 
     // t = 0..400ms 优先等待直连；超时未成行则于 t = 400ms 启动 Relay 同步起流
     let relay_start_at = Instant::now() + relay_first_delay;
@@ -71,21 +139,16 @@ pub(super) fn connect_relay_first_race(
     while Instant::now() < relay_start_at && !env.disconnect_flag.load(Ordering::Acquire) {
         if let Some(ref rx) = direct_rx_slot {
             match rx.try_recv() {
-                Ok(Ok((t, lbl, suffix, fp, p_addr, hs_to))) => {
+                Ok(Ok(pending)) => {
                     direct_rx_slot = None;
-                    match env.attempt_tier_handshake(
-                        SelectedRelayPath {
-                            transport: t,
-                            relay_shutdown: None,
-                            transport_label: lbl,
-                            backend_suffix: suffix,
-                            mtls_active: cfg.encrypt_connection,
-                            peer_cert_fingerprint: fp,
-                        },
-                        p_addr,
-                        hs_to,
-                        true,
-                    ) {
+                    let (selected, p_addr, hs_to) = pending.into_selected_path();
+                    if let Some(ref shutdown_handle) = selected.relay_shutdown {
+                        *env.relay_interrupt
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) =
+                            Some(ActiveRelayInterrupt::Connected(shutdown_handle.clone()));
+                    }
+                    match env.attempt_tier_handshake(selected, p_addr, hs_to, true) {
                         TierHandshakeResult::Ready(sess) => {
                             *ready = Some(*sess);
                             bg_p2p_cancel.store(true, Ordering::Release);
@@ -96,7 +159,10 @@ pub(super) fn connect_relay_first_race(
                             direct_finished_early = true;
                             break;
                         }
-                        TierHandshakeResult::Abort(res) => return Err(res),
+                        TierHandshakeResult::Abort(res) => {
+                            bg_p2p_cancel.store(true, Ordering::Release);
+                            return Err(res);
+                        }
                     }
                 }
                 Ok(Err(DirectTierRaceError::FatalMtls(msg))) => {
@@ -143,6 +209,10 @@ pub(super) fn connect_relay_first_race(
         )?;
     }
 
+    if ready.is_some() && bg_p2p_upgrade_rx.is_some() {
+        bg_cancel_guard.disarm();
+    }
+
     Ok(())
 }
 
@@ -150,11 +220,15 @@ pub(super) fn connect_relay_first_race(
 fn spawn_direct_race_thread(
     connect_addr: SocketAddr,
     encrypt_conn: bool,
+    grant: &ConnectGrant,
+    signal_client: Option<Arc<SignalClientHandle>>,
     peer_bundle: Option<&SessionMtlsBundle>,
     lan_addrs: &[SocketAddr],
     p2p_candidates: &P2pCandidates,
     has_lan: bool,
-    has_p2p: bool,
+    has_udp_p2p: bool,
+    can_try_tcp_p2p: bool,
+    udp_blocked: bool,
     disconnect_flag: &Arc<AtomicBool>,
     bg_p2p_cancel: &Arc<AtomicBool>,
 ) -> mpsc::Receiver<Result<PendingDirectTransport, DirectTierRaceError>> {
@@ -163,6 +237,8 @@ fn spawn_direct_race_thread(
     } else {
         None
     };
+    let grant_c = grant.clone();
+    let peer_bundle_c = peer_bundle.cloned();
     let lan_addrs_c = lan_addrs.to_vec();
     let p2p_cands_c = p2p_candidates.clone();
     let disc_c = Arc::clone(disconnect_flag);
@@ -187,130 +263,223 @@ fn spawn_direct_race_thread(
                 }
             });
 
-            const BG_P2P_PUNCH_TIMEOUT: Duration = Duration::from_secs(14);
-            let res = if has_lan && has_p2p {
-                match race_lan_and_p2p_with(
-                    encrypt_conn,
-                    &direct_cancel,
-                    |lan_cancel| {
-                        dial_lan_addrs_happy_eyeballs(
-                            &lan_addrs_c,
-                            quic_mtls_c.as_ref(),
-                            encrypt_conn,
-                            lan_cancel,
-                        )
-                    },
-                    |p2p_cancel| {
-                        let port_hold = crate::signal_client::acquire_local_udp_port_for_p2p(
-                            p2p_cands_c.local_udp_port,
-                        );
-                        match p2p::attempt_p2p_quic_client_mtls(
-                            &p2p_cands_c,
-                            BG_P2P_PUNCH_TIMEOUT,
-                            p2p::DEFAULT_QUIC_HANDSHAKE_TIMEOUT,
-                            p2p_cancel,
-                            quic_mtls_c.as_ref(),
-                        ) {
-                            Ok(p2p_conn) => {
-                                let held = crate::signal_client::P2pHeldTransport::new(
-                                    p2p_conn, port_hold,
-                                );
-                                let fp = held
-                                    .peer_mtls_identity()
-                                    .map(|id| id.cert_fingerprint_sha256);
-                                Ok((Box::new(held) as Box<dyn Transport>, fp))
-                            }
-                            Err(e) => {
-                                drop(port_hold);
-                                Err((e, None))
-                            }
-                        }
-                    },
-                ) {
-                    Ok(DirectTierWinner::Lan {
-                        transport,
-                        peer_cert_fingerprint,
-                        lan_addr,
-                        ..
-                    }) => Ok((
-                        transport,
-                        "UDP LAN",
+            // 存在 Tier 2b TCP P2P 兜底时为 UDP 分配 8s 窗口，在 14s 后台升迁窗内为 TCP P2P 留足建连时间。
+            let bg_udp_punch_timeout = if can_try_tcp_p2p {
+                p2p::P2P_ONLY_PUNCH_TIMEOUT
+            } else {
+                Duration::from_secs(14)
+            };
+            let lan_kind = if encrypt_conn {
+                TransportPathKind::MtlsLan
+            } else {
+                TransportPathKind::Lan
+            };
+            let lan_label = "UDP LAN";
+
+            let mut accumulated_reasons: Vec<String> = Vec::new();
+            let mut winner_res: Option<Result<PendingDirectTransport, DirectTierRaceError>> = None;
+
+            if !udp_blocked && (has_lan || has_udp_p2p) {
+                let udp_res = if has_lan && has_udp_p2p {
+                    match race_lan_and_p2p_with(
+                        encrypt_conn,
+                        &direct_cancel,
+                        |lan_cancel| {
+                            dial_lan_addrs_happy_eyeballs(
+                                &lan_addrs_c,
+                                quic_mtls_c.as_ref(),
+                                encrypt_conn,
+                                lan_cancel,
+                            )
+                        },
+                        |p2p_cancel| {
+                            dial_p2p_dual_track_client(
+                                &p2p_cands_c,
+                                quic_mtls_c.as_ref(),
+                                encrypt_conn,
+                                p2p_cancel,
+                                bg_udp_punch_timeout,
+                                signal_client.as_deref(),
+                                None,
+                            )
+                        },
+                    ) {
+                        Ok(DirectTierWinner::Lan {
+                            transport,
+                            peer_cert_fingerprint,
+                            lan_addr,
+                            ..
+                        }) => Ok(PendingDirectTransport {
+                            transport,
+                            kind: lan_kind,
+                            relay_shutdown: None,
+                            transport_label: lan_label,
+                            backend_suffix: None,
+                            mtls_active: encrypt_conn,
+                            peer_cert_fingerprint,
+                            peer_addr: lan_addr,
+                            handshake_timeout: LAN_DIRECT_HANDSHAKE_TIMEOUT,
+                        }),
+                        Ok(DirectTierWinner::P2p {
+                            transport,
+                            peer_cert_fingerprint,
+                        }) => Ok(PendingDirectTransport {
+                            transport,
+                            kind: TransportPathKind::P2p,
+                            relay_shutdown: None,
+                            transport_label: "UDP P2P",
+                            backend_suffix: Some("(P2P 直连)"),
+                            mtls_active: encrypt_conn,
+                            peer_cert_fingerprint,
+                            peer_addr: connect_addr,
+                            handshake_timeout: P2P_DIRECT_HANDSHAKE_TIMEOUT,
+                        }),
+                        Err(e) => Err(e),
+                    }
+                } else if has_lan {
+                    dial_lan_addrs_happy_eyeballs(
+                        &lan_addrs_c,
+                        quic_mtls_c.as_ref(),
+                        encrypt_conn,
+                        &direct_cancel,
+                    )
+                    .map(
+                        |(transport, peer_cert_fingerprint, lan_addr)| PendingDirectTransport {
+                            transport,
+                            kind: lan_kind,
+                            relay_shutdown: None,
+                            transport_label: lan_label,
+                            backend_suffix: None,
+                            mtls_active: encrypt_conn,
+                            peer_cert_fingerprint,
+                            peer_addr: lan_addr,
+                            handshake_timeout: LAN_DIRECT_HANDSHAKE_TIMEOUT,
+                        },
+                    )
+                    .map_err(|(reasons, fatal)| match fatal {
+                        Some(m) => DirectTierRaceError::FatalMtls(m),
+                        None => DirectTierRaceError::NonFatal(reasons),
+                    })
+                } else {
+                    match dial_p2p_dual_track_client(
+                        &p2p_cands_c,
+                        quic_mtls_c.as_ref(),
+                        encrypt_conn,
+                        &direct_cancel,
+                        bg_udp_punch_timeout,
+                        signal_client.as_deref(),
                         None,
-                        peer_cert_fingerprint,
-                        lan_addr,
-                        LAN_DIRECT_HANDSHAKE_TIMEOUT,
-                    )),
-                    Ok(DirectTierWinner::P2p {
-                        transport,
-                        peer_cert_fingerprint,
-                    }) => Ok((
-                        transport,
-                        "UDP P2P",
-                        Some("(P2P 直连)"),
-                        peer_cert_fingerprint,
-                        connect_addr,
-                        P2P_DIRECT_HANDSHAKE_TIMEOUT,
-                    )),
-                    Err(e) => Err(e),
+                    ) {
+                        Ok((transport, peer_cert_fingerprint)) => Ok(PendingDirectTransport {
+                            transport,
+                            kind: TransportPathKind::P2p,
+                            relay_shutdown: None,
+                            transport_label: "UDP P2P",
+                            backend_suffix: Some("(P2P 直连)"),
+                            mtls_active: encrypt_conn,
+                            peer_cert_fingerprint,
+                            peer_addr: connect_addr,
+                            handshake_timeout: P2P_DIRECT_HANDSHAKE_TIMEOUT,
+                        }),
+                        Err((_, Some(fatal_mtls))) => {
+                            Err(DirectTierRaceError::FatalMtls(fatal_mtls))
+                        }
+                        Err((e, None)) => Err(DirectTierRaceError::NonFatal(vec![e])),
+                    }
+                };
+
+                match udp_res {
+                    Ok(win) => winner_res = Some(Ok(win)),
+                    Err(DirectTierRaceError::FatalMtls(m)) => {
+                        winner_res = Some(Err(DirectTierRaceError::FatalMtls(m)));
+                    }
+                    Err(DirectTierRaceError::Cancelled) => {
+                        winner_res = Some(Err(DirectTierRaceError::Cancelled));
+                    }
+                    Err(DirectTierRaceError::NonFatal(reasons)) => {
+                        accumulated_reasons.extend(reasons);
+                    }
                 }
-            } else if has_lan {
-                dial_lan_addrs_happy_eyeballs(
+            } else if udp_blocked && has_lan {
+                match dial_lan_addrs_happy_eyeballs(
                     &lan_addrs_c,
                     quic_mtls_c.as_ref(),
                     encrypt_conn,
                     &direct_cancel,
-                )
-                .map(|(t, fp, lan_addr)| {
-                    (
-                        t,
-                        "UDP LAN",
-                        None,
-                        fp,
-                        lan_addr,
-                        LAN_DIRECT_HANDSHAKE_TIMEOUT,
-                    )
-                })
-                .map_err(|(reasons, fatal)| match fatal {
-                    Some(m) => DirectTierRaceError::FatalMtls(m),
-                    None => DirectTierRaceError::NonFatal(reasons),
-                })
-            } else {
-                let port_hold = crate::signal_client::acquire_local_udp_port_for_p2p(
-                    p2p_cands_c.local_udp_port,
-                );
-                match p2p::attempt_p2p_quic_client_mtls(
-                    &p2p_cands_c,
-                    BG_P2P_PUNCH_TIMEOUT,
-                    p2p::DEFAULT_QUIC_HANDSHAKE_TIMEOUT,
-                    &direct_cancel,
-                    quic_mtls_c.as_ref(),
                 ) {
-                    Ok(p2p_conn) => {
-                        let held = crate::signal_client::P2pHeldTransport::new(p2p_conn, port_hold);
-                        let fp = held
-                            .peer_mtls_identity()
-                            .map(|id| id.cert_fingerprint_sha256);
-                        Ok((
-                            Box::new(held) as Box<dyn Transport>,
-                            "UDP P2P",
-                            Some("(P2P 直连)"),
-                            fp,
-                            connect_addr,
-                            P2P_DIRECT_HANDSHAKE_TIMEOUT,
-                        ))
+                    Ok((transport, peer_cert_fingerprint, lan_addr)) => {
+                        winner_res = Some(Ok(PendingDirectTransport {
+                            transport,
+                            kind: lan_kind,
+                            relay_shutdown: None,
+                            transport_label: lan_label,
+                            backend_suffix: None,
+                            mtls_active: encrypt_conn,
+                            peer_cert_fingerprint,
+                            peer_addr: lan_addr,
+                            handshake_timeout: LAN_DIRECT_HANDSHAKE_TIMEOUT,
+                        }));
                     }
-                    Err(e) => {
-                        drop(port_hold);
-                        if encrypt_conn && is_mtls_cert_or_config_error(&e) {
-                            Err(DirectTierRaceError::FatalMtls(format!(
-                                "P2P mTLS 证书校验失败（严禁静默降级）: {e}"
-                            )))
-                        } else {
-                            Err(DirectTierRaceError::NonFatal(vec![e]))
-                        }
+                    Err((_, Some(fatal_mtls))) => {
+                        winner_res = Some(Err(DirectTierRaceError::FatalMtls(fatal_mtls)));
+                    }
+                    Err((reasons, None)) => {
+                        accumulated_reasons.extend(reasons);
                     }
                 }
-            };
+            }
+
+            // Tier 2b TCP P2P：当 `UdpBlocked` 跳过 UDP 打洞，或 UDP 失败且尚未取消时自动串联 TCP P2P。
+            if winner_res.is_none() && can_try_tcp_p2p && !direct_cancel.load(Ordering::Acquire) {
+                match dial_tcp_p2p_client(
+                    &grant_c,
+                    signal_client.as_deref(),
+                    peer_bundle_c.as_ref(),
+                    Arc::clone(&direct_cancel),
+                    None,
+                ) {
+                    Ok((transport, shutdown_handle, peer_cert_fingerprint)) => {
+                        if is_debug_log_enabled() {
+                            log_p2p_event(
+                                DebugLogRole::Client,
+                                &grant_c.session_id,
+                                "SUMMARY",
+                                &format!(
+                                    "tier=tcp_p2p ok=1 udp_blocked={} chained_after_udp={}",
+                                    u8::from(udp_blocked),
+                                    u8::from(!udp_blocked && has_udp_p2p),
+                                ),
+                            );
+                        }
+                        winner_res = Some(Ok(PendingDirectTransport {
+                            transport,
+                            kind: TransportPathKind::TcpP2p,
+                            relay_shutdown: Some(shutdown_handle),
+                            transport_label: "TCP P2P",
+                            backend_suffix: Some("(TCP P2P 直连)"),
+                            mtls_active: true,
+                            peer_cert_fingerprint,
+                            peer_addr: connect_addr,
+                            handshake_timeout: P2P_DIRECT_HANDSHAKE_TIMEOUT,
+                        }));
+                    }
+                    Err((_, Some(fatal_mtls))) => {
+                        winner_res = Some(Err(DirectTierRaceError::FatalMtls(fatal_mtls)));
+                    }
+                    Err((err, None)) => {
+                        accumulated_reasons.push(format!("TCP P2P 失败: {err}"));
+                    }
+                }
+            }
+
+            let res = winner_res.unwrap_or_else(|| {
+                if direct_cancel.load(Ordering::Acquire) {
+                    Err(DirectTierRaceError::Cancelled)
+                } else {
+                    Err(DirectTierRaceError::NonFatal(accumulated_reasons))
+                }
+            });
+
             watch_stop.store(true, Ordering::Release);
             let _ = watcher.join();
             let _ = direct_tx.send(res);
@@ -337,6 +506,15 @@ fn race_relay_and_direct_handshakes(
     let peer_b_c = peer_bundle.cloned();
     let encrypt_c = cfg.encrypt_connection;
     let relay_cancel = Arc::new(AtomicBool::new(false));
+    let mut relay_cancel_guard = CancelOnDrop::new(Arc::clone(&relay_cancel));
+    *env.relay_interrupt
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) =
+        Some(ActiveRelayInterrupt::Dialing(Arc::clone(&relay_cancel)));
+    if env.disconnect_flag.load(Ordering::Acquire) {
+        bg_p2p_cancel.store(true, Ordering::Release);
+        return Ok(());
+    }
     let rc_c = Arc::clone(&relay_cancel);
     let dc_c = Arc::clone(&env.disconnect_flag);
     let (relay_tx, relay_rx) = mpsc::channel();
@@ -365,34 +543,32 @@ fn race_relay_and_direct_handshakes(
         while ready.is_none() && !env.disconnect_flag.load(Ordering::Acquire) {
             if let Some(ref drx) = direct_rx_slot {
                 match drx.try_recv() {
-                    Ok(Ok((t, lbl, suffix, fp, p_addr, hs_to))) => {
+                    Ok(Ok(pending)) => {
                         direct_rx_slot = None;
                         if relay_hs_rx.is_some() {
                             // Relay 应用层握手已在途：保留已打通直连，若 Relay 失败立即回退直连，若 Relay 成功则立即交接无损升级
-                            pending_direct = Some((t, lbl, suffix, fp, p_addr, hs_to));
+                            pending_direct = Some(pending);
                         } else {
                             relay_cancel.store(true, Ordering::Release);
-                            match env.attempt_tier_handshake(
-                                SelectedRelayPath {
-                                    transport: t,
-                                    relay_shutdown: None,
-                                    transport_label: lbl,
-                                    backend_suffix: suffix,
-                                    mtls_active: cfg.encrypt_connection,
-                                    peer_cert_fingerprint: fp,
-                                },
-                                p_addr,
-                                hs_to,
-                                relay_rx_open,
-                            ) {
+                            let (selected, p_addr, hs_to) = pending.into_selected_path();
+                            if let Some(ref shutdown_handle) = selected.relay_shutdown {
+                                *env.relay_interrupt
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) =
+                                    Some(ActiveRelayInterrupt::Connected(shutdown_handle.clone()));
+                            }
+                            match env.attempt_tier_handshake(selected, p_addr, hs_to, relay_rx_open)
+                            {
                                 TierHandshakeResult::Ready(sess) => {
                                     *ready = Some(*sess);
+                                    bg_p2p_cancel.store(true, Ordering::Release);
                                     break;
                                 }
                                 TierHandshakeResult::Fallback(r) => {
                                     direct_fail_reasons.push(r);
                                 }
                                 TierHandshakeResult::Abort(res) => {
+                                    bg_p2p_cancel.store(true, Ordering::Release);
                                     return Some(res);
                                 }
                             }
@@ -425,6 +601,7 @@ fn race_relay_and_direct_handshakes(
                     Ok(Ok(relay_path)) => {
                         *initial_relay_token_consumed = true;
                         relay_rx_open = false;
+                        relay_cancel_guard.disarm();
                         relay_hs_shutdown = relay_path.relay_shutdown.clone();
                         if let Some(ref handle) = relay_path.relay_shutdown {
                             *env.relay_interrupt
@@ -462,13 +639,14 @@ fn race_relay_and_direct_handshakes(
                         relay_hs_rx = None;
                         relay_hs_shutdown = None;
                         *ready = Some(*sess);
-                        if let Some((t, _l, _s, fp, _, _)) = pending_direct.take() {
+                        if let Some(pending) = pending_direct.take() {
                             let (up_tx, up_rx) = mpsc::channel();
-                            let _ = up_tx.send(Ok((t, fp)));
+                            let _ = up_tx.send(Ok(pending.into_upgrade_candidate(encrypt_c)));
                             *bg_p2p_upgrade_rx = Some(up_rx);
                         } else if let Some(bg_drx) = direct_rx_slot.take() {
                             *bg_p2p_upgrade_rx = Some(spawn_bg_p2p_upgrade_forwarder(
                                 bg_drx,
+                                encrypt_c,
                                 Arc::clone(bg_p2p_cancel),
                                 Arc::clone(&env.disconnect_flag),
                             ));
@@ -480,28 +658,24 @@ fn race_relay_and_direct_handshakes(
                         relay_hs_shutdown = None;
                         relay_done_err =
                             Some(Err(SessionEnd::fatal(format!("连接/握手失败: {r}"))));
-                        if let Some((t, lbl, suffix, fp, p_addr, hs_to)) = pending_direct.take() {
+                        if let Some(pending) = pending_direct.take() {
+                            let (selected, p_addr, hs_to) = pending.into_selected_path();
                             match env.attempt_tier_handshake(
-                                SelectedRelayPath {
-                                    transport: t,
-                                    relay_shutdown: None,
-                                    transport_label: lbl,
-                                    backend_suffix: suffix,
-                                    mtls_active: cfg.encrypt_connection,
-                                    peer_cert_fingerprint: fp,
-                                },
+                                selected,
                                 p_addr,
                                 hs_to,
                                 direct_rx_slot.is_some(),
                             ) {
                                 TierHandshakeResult::Ready(sess) => {
                                     *ready = Some(*sess);
+                                    bg_p2p_cancel.store(true, Ordering::Release);
                                     break;
                                 }
                                 TierHandshakeResult::Fallback(dr) => {
                                     direct_fail_reasons.push(dr);
                                 }
                                 TierHandshakeResult::Abort(res) => {
+                                    bg_p2p_cancel.store(true, Ordering::Release);
                                     return Some(res);
                                 }
                             }
@@ -510,6 +684,7 @@ fn race_relay_and_direct_handshakes(
                     Ok(TierHandshakeResult::Abort(res)) => {
                         relay_hs_rx = None;
                         relay_hs_shutdown = None;
+                        bg_p2p_cancel.store(true, Ordering::Release);
                         return Some(res);
                     }
                     Err(mpsc::TryRecvError::Disconnected) => {
@@ -526,6 +701,7 @@ fn race_relay_and_direct_handshakes(
                 && relay_hs_rx.is_none()
             {
                 if let Some(err_res) = relay_done_err {
+                    bg_p2p_cancel.store(true, Ordering::Release);
                     return Some(err_res);
                 }
                 break;
@@ -546,6 +722,7 @@ fn race_relay_and_direct_handshakes(
 
 fn spawn_bg_p2p_upgrade_forwarder(
     bg_drx: mpsc::Receiver<Result<PendingDirectTransport, DirectTierRaceError>>,
+    encrypt_conn: bool,
     bg_c2: Arc<AtomicBool>,
     disc_c2: Arc<AtomicBool>,
 ) -> BgP2pUpgradeRx {
@@ -555,8 +732,8 @@ fn spawn_bg_p2p_upgrade_forwarder(
         .spawn(move || {
             while !bg_c2.load(Ordering::Acquire) && !disc_c2.load(Ordering::Acquire) {
                 match bg_drx.recv_timeout(Duration::from_millis(50)) {
-                    Ok(Ok((t, _l, _s, fp, _, _))) => {
-                        let _ = up_tx.send(Ok((t, fp)));
+                    Ok(Ok(pending)) => {
+                        let _ = up_tx.send(Ok(pending.into_upgrade_candidate(encrypt_conn)));
                         break;
                     }
                     Ok(Err(DirectTierRaceError::FatalMtls(e))) => {

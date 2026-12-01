@@ -32,22 +32,30 @@
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
 
+mod budget;
 mod codec;
 mod punch;
+mod punch_loop;
 mod quic;
 mod rx;
+mod socket;
 mod strategy;
 mod types;
 
 #[cfg(test)]
 mod tests;
 
+pub use budget::{
+    PeerPunchCooldown, PunchBudgetConfig, PunchTelemetry, SharedPunchRateBudget,
+    MAX_PEER_COOLDOWN_ENTRIES, PEER_PUNCH_COOLDOWN,
+};
+
 pub use codec::{
     decode_and_verify_punch_packet_v2, decode_punch_packet, derive_session_hash,
     derive_session_hash_v2, encode_punch_packet, encode_punch_packet_v2,
     filter_cross_site_lan_addrs, parse_candidate_addrs, parse_punch_secret,
 };
-pub use punch::punch_udp_pair;
+pub use punch::{punch_udp_pair, punch_udp_pair_diagnosed, PunchDiagnosedOutput, PunchFailure};
 pub use quic::{
     attempt_p2p_quic_client, attempt_p2p_quic_client_mtls, attempt_p2p_quic_host,
     attempt_p2p_quic_host_mtls,

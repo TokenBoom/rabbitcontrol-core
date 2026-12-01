@@ -303,6 +303,7 @@ fn perform_register_handshake(
         nat_port_delta,
         nat_port_range,
         rcp2_v2: true,
+        tcp_punch: true,
     };
     let reg_sent_at = Instant::now();
     let send_reg_res = match &reader {
@@ -425,7 +426,7 @@ fn perform_register_handshake(
                         device_id, fmt_id, eff_relay, eff_udp, eff_alt, eff_alt_ip, token,
                     );
                 }
-                IncomingSignalMsg::Error { code, message } => {
+                IncomingSignalMsg::Error { code, message, .. } => {
                     if code == "token_expired" {
                         *expired_token = sent_access_token.take();
                     }
@@ -585,6 +586,67 @@ fn setup_udp_probe_and_upnp(
     shared
         .server_is_loopback
         .store(server_is_loopback, Ordering::Release);
+    *shared.device_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(reg.assigned_id.clone());
+    *shared
+        .udp_probe_token
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = reg.udp_probe_token;
+    *shared
+        .udp_probe_addr
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = udp_probe_target.map(canonicalize_socket_addr);
+    let (signal_peer_v4, signal_peer_v6) = if proxy_active {
+        (None, None)
+    } else {
+        let mut peer_v4: Option<SocketAddr> = None;
+        let mut peer_v6: Option<SocketAddr> = None;
+        if let Some(peer) = reg.peer_addr.map(canonicalize_socket_addr) {
+            if peer.is_ipv4() {
+                peer_v4 = Some(peer);
+            } else {
+                peer_v6 = Some(peer);
+            }
+        }
+        if peer_v4.is_none() || peer_v6.is_none() {
+            let clean_host = cfg
+                .server_host
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']');
+            if !clean_host.is_empty() && cfg.signal_port != 0 {
+                if let Ok(iter) = (clean_host, cfg.signal_port).to_socket_addrs() {
+                    for addr in iter.map(canonicalize_socket_addr) {
+                        if addr.is_ipv4() && peer_v4.is_none() {
+                            peer_v4 = Some(addr);
+                        } else if addr.is_ipv6() && peer_v6.is_none() {
+                            peer_v6 = Some(addr);
+                        }
+                        if peer_v4.is_some() && peer_v6.is_some() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        (peer_v4, peer_v6)
+    };
+    *shared
+        .connected_signal_peer_addr
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = if proxy_active {
+        None
+    } else {
+        reg.peer_addr.map(canonicalize_socket_addr)
+    };
+    *shared
+        .connected_signal_peer_v4
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = signal_peer_v4;
+    *shared
+        .connected_signal_peer_v6
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = signal_peer_v6;
+    shared.bump_network_generation();
     {
         let mut targets = shared
             .connected_probe_targets
@@ -634,6 +696,7 @@ fn setup_udp_probe_and_upnp(
         .store(bound_udp_port, Ordering::Release);
     if let Some(ref probe) = udp_probe {
         probe.run_initial_probe_round(&shared.nat_profile, &shared.rtt_ms, &shared.stop_flag);
+        shared.sync_network_generation_from_nat_profile();
         if shared.stop_flag.load(Ordering::Acquire) {
             return Err(ConnectionOutcome::Stopped);
         }
@@ -665,6 +728,19 @@ fn setup_udp_probe_and_upnp(
                 kicked: false,
             });
         }
+    }
+
+    if !proxy_active && crate::debug_log::is_debug_log_enabled() {
+        let iface_snap = crate::net_iface::discover_interfaces();
+        let nat_type = shared.current_nat_profile().nat_type;
+        let bypass = crate::net_iface::should_enable_physical_bypass(&iface_snap, Some(nat_type));
+        let fields = crate::net_iface::format_iface_debug_fields(&iface_snap, bypass.as_ref());
+        crate::debug_log::log_p2p_event(
+            crate::debug_log::DebugLogRole::Host,
+            "-",
+            "IFACE",
+            &fields,
+        );
     }
 
     // 异步非阻塞启动 UPnP / NAT-PMP 端口映射（绝不阻塞注册、心跳与 Connected 宣告）；代理激活时跳过。

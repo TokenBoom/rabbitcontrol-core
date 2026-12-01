@@ -412,6 +412,16 @@ pub trait ClientPlatformHooks: Send + Sync {
 
 static PLATFORM_HOOKS: OnceLock<Arc<dyn ClientPlatformHooks>> = OnceLock::new();
 static UPDATE_HOOKS: OnceLock<Arc<dyn ClientUpdateHooks>> = OnceLock::new();
+static OUTBOUND_INTERFACE_BINDER: OnceLock<OutboundInterfaceBinder> = OnceLock::new();
+
+/// 平台自定义的出向网卡绑定钩子（接收底层 `socket2::Socket`、目标网卡描述与是否为 IPv6 套接字）。
+///
+/// 采用独立可选注册口注入，不改动 [`ClientPlatformHooks`] 结构或必选实现，保持跨仓向后兼容。
+pub type OutboundInterfaceBinder = Arc<
+    dyn Fn(&socket2::Socket, &crate::net_iface::LocalInterface, bool) -> std::io::Result<()>
+        + Send
+        + Sync,
+>;
 
 /// 客户端自动更新与远程更新钩子接口（独立注册口，供宿主 App / 后台服务在不侵入硬件渲染钩子时注入）。
 ///
@@ -483,6 +493,25 @@ pub fn register_platform_hooks(hooks: Arc<dyn ClientPlatformHooks>) -> bool {
 /// 注册当前进程的客户端自动更新钩子实现（仅首次调用生效，优先于 [`ClientPlatformHooks`] 的默认更新方法）。
 pub fn register_update_hooks(hooks: Arc<dyn ClientUpdateHooks>) -> bool {
     UPDATE_HOOKS.set(hooks).is_ok()
+}
+
+/// 注册当前进程的出向网卡绑定钩子（仅首次调用生效；未注册时回退至 `net_iface` 内置 OS 实现）。
+pub fn register_outbound_interface_binder(binder: OutboundInterfaceBinder) {
+    let _ = OUTBOUND_INTERFACE_BINDER.set(binder);
+}
+
+pub(crate) fn invoke_outbound_interface_binder(
+    sock: &socket2::Socket,
+    iface: &crate::net_iface::LocalInterface,
+    is_ipv6: bool,
+) -> Option<std::io::Result<()>> {
+    #[cfg(test)]
+    if let Some(res) = tests::try_invoke_test_outbound_interface_binder(sock, iface, is_ipv6) {
+        return Some(res);
+    }
+    OUTBOUND_INTERFACE_BINDER
+        .get()
+        .map(|binder| binder(sock, iface, is_ipv6))
 }
 
 /// 提升当前线程 QoS（未注册钩子时无操作）。
@@ -782,11 +811,7 @@ pub fn primary_mac_address() -> Option<String> {
 /// 查询宿主设备静态硬件与系统版本元数据（未注册平台钩子时返回默认空结构体，并自动清洗越界/控制字符）。
 pub fn device_hardware_info() -> DeviceHardwareInfo {
     #[cfg(test)]
-    if let Some(ov) = TEST_DEVICE_HARDWARE_INFO
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-    {
+    if let Some(ov) = tests::get_test_device_hardware_info() {
         return ov.sanitized();
     }
     PLATFORM_HOOKS
@@ -803,129 +828,8 @@ pub fn poll_host_cursor_shape() -> Option<HostCursorSnapshot> {
 }
 
 #[cfg(test)]
-static TEST_DEVICE_HARDWARE_INFO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[path = "platform_tests.rs"]
+mod tests;
 
 #[cfg(test)]
-static TEST_DEVICE_HARDWARE_INFO: std::sync::Mutex<Option<DeviceHardwareInfo>> =
-    std::sync::Mutex::new(None);
-
-#[cfg(test)]
-pub(crate) struct TestDeviceHardwareInfoGuard {
-    _serial_guard: std::sync::MutexGuard<'static, ()>,
-}
-
-#[cfg(test)]
-impl TestDeviceHardwareInfoGuard {
-    pub(crate) fn set(&self, info: Option<DeviceHardwareInfo>) {
-        *TEST_DEVICE_HARDWARE_INFO
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = info;
-    }
-}
-
-#[cfg(test)]
-impl Drop for TestDeviceHardwareInfoGuard {
-    fn drop(&mut self) {
-        *TEST_DEVICE_HARDWARE_INFO
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn lock_test_device_hardware_info() -> TestDeviceHardwareInfoGuard {
-    let serial_guard = TEST_DEVICE_HARDWARE_INFO_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    *TEST_DEVICE_HARDWARE_INFO
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = None;
-    TestDeviceHardwareInfoGuard {
-        _serial_guard: serial_guard,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct DefaultHooks;
-    impl ClientPlatformHooks for DefaultHooks {}
-
-    struct CustomHooks;
-    impl ClientPlatformHooks for CustomHooks {
-        fn device_hardware_info(&self) -> DeviceHardwareInfo {
-            DeviceHardwareInfo {
-                cpu_model: "Apple M3 Max".to_string(),
-                mac_address: "aa:bb:cc:dd:ee:ff".to_string(),
-                total_memory_mb: 32768,
-                os_version: "macOS 15.1".to_string(),
-                gpu_model: "Apple M3 Max".to_string(),
-            }
-        }
-    }
-
-    #[test]
-    fn device_hardware_info_serde_and_default_hooks() {
-        let guard = lock_test_device_hardware_info();
-        let empty = DeviceHardwareInfo::default();
-        assert!(empty.is_empty());
-        assert_eq!(DefaultHooks.device_hardware_info(), empty);
-        assert_eq!(device_hardware_info(), empty);
-
-        // 缺省字段与 null 值均可安全反序列化
-        let from_empty_obj: DeviceHardwareInfo = serde_json::from_str("{}").unwrap();
-        assert_eq!(from_empty_obj, empty);
-
-        let from_nulls: DeviceHardwareInfo = serde_json::from_str(
-            r#"{
-                "cpu_model": null,
-                "mac_address": null,
-                "total_memory_mb": null,
-                "os_version": null,
-                "gpu_model": null
-            }"#,
-        )
-        .unwrap();
-        assert_eq!(from_nulls, empty);
-
-        // 全字段 roundtrip
-        let full = CustomHooks.device_hardware_info();
-        assert!(!full.is_empty());
-        let json = serde_json::to_string(&full).unwrap();
-        let parsed: DeviceHardwareInfo = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed, full);
-
-        // 同一串行守卫作用域内测试覆写与清理，避免并行单测竞争
-        guard.set(Some(full.clone()));
-        assert_eq!(device_hardware_info(), full);
-        guard.set(None);
-        assert_eq!(device_hardware_info(), empty);
-
-        // 脏控制字符、NUL、首尾空白、多字节 UTF-8 越界截断与 total_memory_mb 上限钳制
-        let dirty = DeviceHardwareInfo {
-            cpu_model: format!("  Apple\0 M3\r\n {}", "芯".repeat(50)),
-            mac_address: format!(" aa:bb:cc:dd:ee:ff\n\t{}", "x".repeat(80)),
-            total_memory_mb: u64::MAX,
-            os_version: format!("macOS 15.2\0\r\n {}", "a".repeat(200)),
-            gpu_model: format!("  GPU\t\0Model {}  ", "中".repeat(50)),
-        };
-        guard.set(Some(dirty));
-        let sanitized = device_hardware_info();
-        assert!(!sanitized.cpu_model.contains('\0'));
-        assert!(!sanitized.cpu_model.chars().any(char::is_control));
-        assert!(sanitized.cpu_model.len() <= MAX_CPU_MODEL_BYTES);
-        assert!(sanitized.cpu_model.starts_with("Apple M3 "));
-        assert!(!sanitized.mac_address.chars().any(char::is_control));
-        assert!(sanitized.mac_address.len() <= MAX_MAC_ADDRESS_BYTES);
-        assert_eq!(sanitized.total_memory_mb, MAX_TOTAL_MEMORY_MB);
-        assert!(!sanitized.os_version.contains('\0'));
-        assert!(!sanitized.os_version.chars().any(char::is_control));
-        assert!(sanitized.os_version.len() <= MAX_OS_VERSION_BYTES);
-        assert!(!sanitized.gpu_model.contains('\0'));
-        assert!(!sanitized.gpu_model.chars().any(char::is_control));
-        assert!(sanitized.gpu_model.len() <= MAX_GPU_MODEL_BYTES);
-        guard.set(None);
-        assert_eq!(device_hardware_info(), empty);
-    }
-}
+pub(crate) use tests::{lock_test_device_hardware_info, set_test_outbound_interface_binder};

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::nat::{NatType, PortRangeHint};
 
+use super::reaper::reap_transport_async;
 use super::DEFAULT_SWITCH_STAGE_TIMEOUT;
 
 /// 当前底层激活路径类型。
@@ -21,6 +22,8 @@ pub enum TransportPathKind {
     MtlsLan,
     /// 公网 UDP 打洞 P2P QUIC。
     P2p,
+    /// 公网 TCP 打洞直连（含端到端 TLS 1.3 mTLS）。
+    TcpP2p,
     /// TCP `:21117` 中继（含外层 mTLS 与可选内层 E2EE）。
     Relay,
 }
@@ -32,6 +35,7 @@ impl TransportPathKind {
             Self::Lan => "UDP LAN",
             Self::MtlsLan => "UDP LAN (mTLS)",
             Self::P2p => "UDP P2P",
+            Self::TcpP2p => "TCP P2P",
             Self::Relay => "TCP Relay",
         }
     }
@@ -41,6 +45,7 @@ impl TransportPathKind {
         match self {
             Self::Lan | Self::MtlsLan => None,
             Self::P2p => Some("(P2P 直连)"),
+            Self::TcpP2p => Some("(TCP P2P 直连)"),
             Self::Relay => Some("(中继)"),
         }
     }
@@ -51,11 +56,12 @@ impl TransportPathKind {
             Self::Lan => format!("设备 {peer_id} (局域网直连)"),
             Self::MtlsLan => format!("设备 {peer_id} (局域网 mTLS)"),
             Self::P2p => format!("设备 {peer_id} (P2P 直连)"),
+            Self::TcpP2p => format!("设备 {peer_id} (TCP P2P 直连)"),
             Self::Relay => format!("设备 {peer_id} (中继)"),
         }
     }
 
-    /// 是否属于直连路径（LAN / mTLS LAN / UDP P2P）。
+    /// 是否属于直连路径（LAN / mTLS LAN / UDP P2P / TCP P2P）。
     pub const fn is_direct(self) -> bool {
         !matches!(self, Self::Relay)
     }
@@ -105,6 +111,12 @@ pub enum SwitchControlMsg {
         nat_port_range: Option<PortRangeHint>,
         /// 本次复探共享 `RCP2 v2` HMAC 密钥（32 位十六进制）。
         punch_secret: String,
+        /// 发起方可选 TCP 打洞候选地址列表（空时不序列化，向后兼容旧端）。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tcp_addrs: Vec<String>,
+        /// 是否优先尝试 TCP P2P 路径（向后兼容旧端默认 `false`）。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        prefer_tcp: bool,
     },
     /// 被控端响应 `Relay -> P2P` 复探候选。
     P2pReprobeAnswer {
@@ -120,6 +132,9 @@ pub enum SwitchControlMsg {
         nat_port_delta: Option<i16>,
         /// 被控端端口范围提示（如有）。
         nat_port_range: Option<PortRangeHint>,
+        /// 被控端可选 TCP 打洞候选地址列表（空时不序列化，向后兼容旧端）。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tcp_addrs: Vec<String>,
     },
 }
 
@@ -255,6 +270,7 @@ impl SwitchHandle {
         if self.require_mtls
             && (!candidate.mtls_verified || candidate.peer_cert_fingerprint.is_none())
         {
+            reap_transport_async(candidate.transport);
             self.shared
                 .candidate_rejected_security
                 .fetch_add(1, Ordering::AcqRel);
@@ -268,6 +284,8 @@ impl SwitchHandle {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if slot.is_some() || self.shared.switch_inflight.load(Ordering::Acquire) {
+            drop(slot);
+            reap_transport_async(candidate.transport);
             self.shared
                 .candidate_rejected_busy
                 .fetch_add(1, Ordering::AcqRel);

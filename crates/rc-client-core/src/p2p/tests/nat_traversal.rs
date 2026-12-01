@@ -129,6 +129,9 @@ fn punch_udp_pair_cone_to_sequential_symmetric_delta_plus_3_succeeds() {
 
 #[test]
 fn punch_udp_pair_cone_to_random_symmetric_birthday_succeeds_without_fd_leak() {
+    let _fd_guard = AUX_SOCKET_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     #[cfg(unix)]
     let fd_before = open_fd_count();
 
@@ -345,6 +348,9 @@ fn single_side_udp_blocked_still_probes_known_peer_public_addr() {
 
 #[test]
 fn directed_rendezvous_apdm_seq_succeeds_with_independent_aux_nonces() {
+    let _fd_guard = AUX_SOCKET_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let host_secret = "00112233445566778899aabbccddeeff";
     let secret_bytes = parse_punch_secret(Some(host_secret)).unwrap();
     let session_hash = derive_session_hash_v2("directed-apdm-seq");
@@ -439,6 +445,9 @@ fn directed_rendezvous_apdm_seq_succeeds_with_independent_aux_nonces() {
 
 #[test]
 fn two_wave_birthday_aux_drops_wave1_before_wave2_and_caps_at_96() {
+    let _fd_guard = AUX_SOCKET_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let cancel = AtomicBool::new(false);
     let capped = spawn_aux_punch_sockets(
         200,

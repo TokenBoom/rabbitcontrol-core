@@ -8,7 +8,10 @@ use std::time::{Duration, Instant};
 use crate::nat::{
     canonicalize_socket_addr, is_global_unicast_ipv6, NatProfile, NatType, PortRangeHint,
 };
-use crate::server_config::{next_status_revision, parse_device_id_input, ServerStatusSnapshot};
+use crate::server_config::{
+    format_host_port, next_status_revision, parse_device_id_input, ServerConfig,
+    ServerStatusSnapshot,
+};
 use crate::upnp::{UpnpMappingLease, UpnpStatus};
 
 use super::addr::effective_lan_addrs;
@@ -16,12 +19,17 @@ use super::transport::SignalWriter;
 use super::types::{
     ActiveControllerSummary, DeviceStatusEvent, DeviceWolCapabilityEvent, ForceDisconnectEvent,
     OutgoingSignalMsg, PendingConnect, RelayIncoming, SignalClientOptions, SleepWake,
-    TokenProvider, TokenRefresher, WolAckResult, ASSIST_FALSE, ASSIST_TRUE, ASSIST_UNSET,
-    DEVICE_STATUS_QUEUE_CAP, INCOMING_QUEUE_CAP, KICKED_REASON_QUEUE_CAP, MAX_LAN_ADDRS,
-    MAX_LAN_ADDR_BYTES, REMOTE_CTRL_FALSE, REMOTE_CTRL_TRUE, REMOTE_CTRL_UNSET, STATUS_QUEUE_CAP,
-    TIMEOUT_RECONNECT_ACTIVITY_GRACE, TIMEOUT_RECONNECT_COOLDOWN, WOL_FALSE, WOL_TRUE, WOL_UNSET,
+    TcpPunchCoordIncoming, TcpPunchRequestIncoming, TokenProvider, TokenRefresher, WolAckResult,
+    ASSIST_FALSE, ASSIST_TRUE, ASSIST_UNSET, DEVICE_STATUS_QUEUE_CAP, INCOMING_QUEUE_CAP,
+    KICKED_REASON_QUEUE_CAP, MAX_LAN_ADDRS, MAX_LAN_ADDR_BYTES, REMOTE_CTRL_FALSE,
+    REMOTE_CTRL_TRUE, REMOTE_CTRL_UNSET, STATUS_QUEUE_CAP, TCP_PUNCH_COORD_MAP_CAP,
+    TCP_PUNCH_ENTRY_TTL, TCP_PUNCH_REQUEST_QUEUE_CAP, TIMEOUT_RECONNECT_ACTIVITY_GRACE,
+    TIMEOUT_RECONNECT_COOLDOWN, WOL_FALSE, WOL_TRUE, WOL_UNSET,
 };
 use super::udp_probe::{record_rtt_sample_into, PersistentUdpProbe};
+
+pub(super) type TcpPunchCoordKey = (String, String);
+pub(super) type TcpPunchCoordEntry = (Instant, Result<TcpPunchCoordIncoming, String>);
 
 #[cfg(test)]
 pub(super) type WolRelayTestSink = Mutex<Option<mpsc::Sender<(String, Vec<String>)>>>;
@@ -36,6 +44,30 @@ pub(super) struct SharedState {
     pub(super) latest_control_state: Mutex<Vec<ActiveControllerSummary>>,
     pub(super) kicked_reasons: Mutex<VecDeque<String>>,
     pub(super) pending_connects: Mutex<HashMap<String, PendingConnect>>,
+    /// 入站 TCP P2P 打洞请求独立有界队列（容量 32，严禁混入 `incoming`）。
+    pub(super) pending_tcp_punch_requests: Mutex<VecDeque<TcpPunchRequestIncoming>>,
+    /// 待消费 TCP P2P 打洞协调消息或会话级错误独立有界表（容量 64，按 `(session_id, nonce)` 索引，严禁混入 `incoming`）。
+    pub(super) pending_tcp_punch_coords: Mutex<HashMap<TcpPunchCoordKey, TcpPunchCoordEntry>>,
+    /// 仅与 `pending_tcp_punch_coords` 互斥锁配对的唤醒条件变量。
+    pub(super) tcp_punch_cv: Condvar,
+    /// 信令连接代际号（从 1 起单调递增，`clear_active_writer` / `signal_stop` 递增以唤醒阻塞的 TCP 打洞协调等待）。
+    pub(super) signal_conn_gen: AtomicU64,
+    /// 网络代际号：信令重连或观测到 `public_v4` / `public_v6` / `nat_type` 变化时单调递增。
+    pub(super) network_generation: AtomicU64,
+    /// 最近一次触发或对齐网络代际号时记录的 `(public_v4, public_v6, nat_type)`。
+    pub(super) last_nat_net_key: Mutex<(Option<SocketAddr>, Option<SocketAddr>, NatType)>,
+    pub(super) server_host: String,
+    pub(super) signal_port: u16,
+    #[allow(dead_code)]
+    pub(super) server_addr: String,
+    pub(super) use_tls: bool,
+    pub(super) tls_ca_cert_pem: Option<String>,
+    pub(super) connected_signal_peer_addr: Mutex<Option<SocketAddr>>,
+    pub(super) connected_signal_peer_v4: Mutex<Option<SocketAddr>>,
+    pub(super) connected_signal_peer_v6: Mutex<Option<SocketAddr>>,
+    pub(super) device_id: Mutex<Option<String>>,
+    pub(super) udp_probe_addr: Mutex<Option<SocketAddr>>,
+    pub(super) udp_probe_token: Mutex<Option<[u8; 16]>>,
     pub(super) active_writer: Mutex<Option<SignalWriter>>,
     /// 独立于 `active_writer` 的关闭句柄：`signal_stop()` / `trigger_reconnect()` 永不等待写锁即可瞬间切断套接字。
     pub(super) shutdown_stream: Mutex<Option<TcpStream>>,
@@ -121,6 +153,7 @@ fn snapshots_same_payload(a: &ServerStatusSnapshot, b: &ServerStatusSnapshot) ->
 
 impl SharedState {
     pub(super) fn new(
+        cfg: &ServerConfig,
         initial_snapshot: ServerStatusSnapshot,
         clean_lan_addrs: Vec<String>,
         active: bool,
@@ -176,6 +209,12 @@ impl SharedState {
             UpnpStatus::Disabled
         };
 
+        let server_addr = if cfg.server_host.trim().is_empty() || cfg.signal_port == 0 {
+            String::new()
+        } else {
+            format_host_port(&cfg.server_host, cfg.signal_port)
+        };
+
         Arc::new(Self {
             status: Mutex::new(initial_snapshot),
             status_updates: Mutex::new(VecDeque::new()),
@@ -186,6 +225,23 @@ impl SharedState {
             latest_control_state: Mutex::new(Vec::new()),
             kicked_reasons: Mutex::new(VecDeque::new()),
             pending_connects: Mutex::new(HashMap::new()),
+            pending_tcp_punch_requests: Mutex::new(VecDeque::new()),
+            pending_tcp_punch_coords: Mutex::new(HashMap::new()),
+            tcp_punch_cv: Condvar::new(),
+            signal_conn_gen: AtomicU64::new(1),
+            network_generation: AtomicU64::new(0),
+            last_nat_net_key: Mutex::new((None, None, NatType::Unknown)),
+            server_host: cfg.server_host.clone(),
+            signal_port: cfg.signal_port,
+            server_addr,
+            use_tls: cfg.use_https,
+            tls_ca_cert_pem: cfg.ca_cert_pem.clone(),
+            connected_signal_peer_addr: Mutex::new(None),
+            connected_signal_peer_v4: Mutex::new(None),
+            connected_signal_peer_v6: Mutex::new(None),
+            device_id: Mutex::new(cfg.cached_device_id.clone()),
+            udp_probe_addr: Mutex::new(None),
+            udp_probe_token: Mutex::new(None),
             active_writer: Mutex::new(None),
             shutdown_stream: Mutex::new(None),
             stop_flag: AtomicBool::new(false),
@@ -268,6 +324,126 @@ impl SharedState {
             q.pop_front();
         }
         q.push_back(item);
+    }
+
+    pub(super) fn purge_expired_tcp_punch_requests_locked(
+        q: &mut VecDeque<TcpPunchRequestIncoming>,
+        now: Instant,
+    ) {
+        q.retain(|item| now.saturating_duration_since(item.received_at) <= TCP_PUNCH_ENTRY_TTL);
+    }
+
+    pub(super) fn purge_expired_tcp_punch_coords_locked(
+        map: &mut HashMap<TcpPunchCoordKey, TcpPunchCoordEntry>,
+        now: Instant,
+    ) {
+        map.retain(|_, (received_at, _)| {
+            now.saturating_duration_since(*received_at) <= TCP_PUNCH_ENTRY_TTL
+        });
+    }
+
+    pub(super) fn push_tcp_punch_request(&self, item: TcpPunchRequestIncoming) {
+        let now = Instant::now();
+        let mut q = self
+            .pending_tcp_punch_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Self::purge_expired_tcp_punch_requests_locked(&mut q, now);
+        q.retain(|existing| existing.session_id != item.session_id);
+        while q.len() >= TCP_PUNCH_REQUEST_QUEUE_CAP {
+            q.pop_front();
+        }
+        q.push_back(item);
+    }
+
+    pub(super) fn push_tcp_punch_coord(&self, item: TcpPunchCoordIncoming) {
+        let now = Instant::now();
+        let key = (
+            item.session_id.clone(),
+            item.nonce
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string(),
+        );
+        let received_at = item.received_at;
+        let mut map = self
+            .pending_tcp_punch_coords
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Self::purge_expired_tcp_punch_coords_locked(&mut map, now);
+        if !map.contains_key(&key) && map.len() >= TCP_PUNCH_COORD_MAP_CAP {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+        map.insert(key, (received_at, Ok(item)));
+        self.tcp_punch_cv.notify_all();
+    }
+
+    pub(super) fn push_tcp_punch_error(&self, session_id: &str, error: String) {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let key = (sid.to_string(), String::new());
+        let mut map = self
+            .pending_tcp_punch_coords
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Self::purge_expired_tcp_punch_coords_locked(&mut map, now);
+        if !map.contains_key(&key) && map.len() >= TCP_PUNCH_COORD_MAP_CAP {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+        map.insert(key, (now, Err(error)));
+        self.tcp_punch_cv.notify_all();
+    }
+
+    pub(super) fn clear_tcp_punch_state_and_wake(&self) {
+        self.pending_tcp_punch_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let mut coords = self
+            .pending_tcp_punch_coords
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        coords.clear();
+        self.signal_conn_gen.fetch_add(1, Ordering::AcqRel);
+        self.tcp_punch_cv.notify_all();
+    }
+
+    pub(super) fn bump_network_generation(&self) -> u64 {
+        self.network_generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub(super) fn sync_network_generation_from_nat_profile(&self) -> bool {
+        let current_key = {
+            let guard = self.nat_profile.lock().unwrap_or_else(|e| e.into_inner());
+            (guard.public_v4, guard.public_v6, guard.nat_type)
+        };
+        let mut last = self
+            .last_nat_net_key
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *last != current_key {
+            *last = current_key;
+            self.network_generation.fetch_add(1, Ordering::AcqRel);
+            true
+        } else {
+            false
+        }
     }
 
     pub(super) fn push_device_status(&self, ev: DeviceStatusEvent) {
@@ -426,6 +602,28 @@ impl SharedState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        *self
+            .connected_signal_peer_addr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .connected_signal_peer_v4
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .connected_signal_peer_v6
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self.device_id.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .udp_probe_addr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .udp_probe_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.clear_tcp_punch_state_and_wake();
         self.reset_upnp_for_disconnect();
         self.shutdown_active_socket();
         let writer = self
@@ -500,7 +698,9 @@ impl SharedState {
         self: &Arc<Self>,
         probe: &Arc<PersistentUdpProbe>,
     ) {
-        if probe.send_lightweight_refresh(&self.nat_profile) {
+        let recovered = probe.send_lightweight_refresh(&self.nat_profile);
+        self.sync_network_generation_from_nat_profile();
+        if recovered {
             self.maybe_spawn_udp_blocked_recovery_reprobe(probe);
         }
     }
@@ -538,6 +738,7 @@ impl SharedState {
                     &shared.rtt_ms,
                     &shared.stop_flag,
                 );
+                shared.sync_network_generation_from_nat_profile();
                 if !shared.stop_flag.load(Ordering::Acquire)
                     && shared.current_nat_profile().nat_type != NatType::UdpBlocked
                 {
@@ -642,17 +843,17 @@ impl SharedState {
         self.shutdown_active_socket();
     }
 
-    pub(super) fn current_effective_lan_addrs(
+    pub(super) fn current_local_lan_addrs_for_port(
         &self,
         static_lan_addrs: &[String],
-        local_udp_port: u16,
-        local_udp_is_ipv6: bool,
+        port: u16,
+        is_ipv6: bool,
     ) -> Vec<String> {
-        if local_udp_port == 0 || self.proxy_active.load(Ordering::Acquire) {
+        if port == 0 || self.proxy_active.load(Ordering::Acquire) {
             return Vec::new();
         }
         let allow_loopback = self.server_is_loopback.load(Ordering::Acquire);
-        let mut out = if self.dynamic_lan_discovery {
+        if self.dynamic_lan_discovery {
             let targets = self
                 .connected_probe_targets
                 .lock()
@@ -660,7 +861,7 @@ impl SharedState {
                 .clone();
             let local_ips = crate::lan_discovery::detect_local_interface_ips_for_targets(&targets);
             let mut combined: Vec<String> = Vec::new();
-            if !local_udp_is_ipv6 {
+            if !is_ipv6 {
                 for ip in local_ips.ipv4s {
                     let s = ip.to_string();
                     if !combined.contains(&s) {
@@ -679,15 +880,26 @@ impl SharedState {
                     combined.push(raw.clone());
                 }
             }
-            effective_lan_addrs(&combined, local_udp_port, local_udp_is_ipv6, allow_loopback)
+            effective_lan_addrs(&combined, port, is_ipv6, allow_loopback)
         } else {
-            effective_lan_addrs(
-                static_lan_addrs,
-                local_udp_port,
-                local_udp_is_ipv6,
-                allow_loopback,
-            )
-        };
+            effective_lan_addrs(static_lan_addrs, port, is_ipv6, allow_loopback)
+        }
+    }
+
+    pub(super) fn current_effective_lan_addrs(
+        &self,
+        static_lan_addrs: &[String],
+        local_udp_port: u16,
+        local_udp_is_ipv6: bool,
+    ) -> Vec<String> {
+        let mut out = self.current_local_lan_addrs_for_port(
+            static_lan_addrs,
+            local_udp_port,
+            local_udp_is_ipv6,
+        );
+        if out.is_empty() && (local_udp_port == 0 || self.proxy_active.load(Ordering::Acquire)) {
+            return out;
+        }
 
         let upnp_ext = self
             .upnp_external_addr
@@ -783,6 +995,7 @@ impl SharedState {
             *guard = true;
             self.stop_cv.notify_all();
         }
+        self.clear_tcp_punch_state_and_wake();
         // 先立即失败所有在途请求，再通过独立 shutdown_stream 切断套接字（绝不等待 active_writer 锁）。
         self.fail_all_pending("信令客户端已停止");
         self.shutdown_active_socket();

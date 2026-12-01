@@ -200,6 +200,7 @@ fn drain_punch_rx_continues_across_transient_errors_and_caps_spin() {
         session_hash,
         probe_pkt: local_ack,
         ack_pkt: local_ack,
+        rate_limiter: AckRateLimiter::default(),
     };
     let mut peer_nonce1 = None;
     let mut valid_rx1 = 0u32;
@@ -716,4 +717,219 @@ fn rcp2_v2_punch_udp_pair_localhost_and_v1_fallback_on_invalid_secret() {
         .join()
         .unwrap()
         .expect("host v1 fallback must succeed");
+}
+
+#[test]
+fn ack_rate_limiter_blocks_alternating_aux_ping_pong_v1_v2_and_caps_rx_drain_per_tick() {
+    struct FloodSocket {
+        peek_results: VecDeque<(Vec<u8>, SocketAddr)>,
+        recv_results: VecDeque<(Vec<u8>, SocketAddr)>,
+        sent_packets: Vec<(Vec<u8>, SocketAddr)>,
+        peeks: usize,
+    }
+
+    impl PunchSocketOps for FloodSocket {
+        fn peek_from(&mut self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+            self.peeks += 1;
+            match self.peek_results.pop_front() {
+                Some((pkt, addr)) => {
+                    buf[..pkt.len()].copy_from_slice(&pkt);
+                    Ok((pkt.len(), addr))
+                }
+                None => Err(io::Error::from(ErrorKind::WouldBlock)),
+            }
+        }
+
+        fn recv_from(&mut self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+            match self.recv_results.pop_front() {
+                Some((pkt, addr)) => {
+                    buf[..pkt.len()].copy_from_slice(&pkt);
+                    Ok((pkt.len(), addr))
+                }
+                None => Err(io::Error::from(ErrorKind::WouldBlock)),
+            }
+        }
+
+        fn send_to(&mut self, buf: &[u8], addr: SocketAddr) {
+            self.sent_packets.push((buf.to_vec(), addr));
+        }
+    }
+
+    let peer_a: SocketAddr = "198.51.100.44:50001".parse().unwrap();
+    let peer_b: SocketAddr = "198.51.100.44:50002".parse().unwrap();
+    let target_canons: HashSet<SocketAddr> = [peer_a, peer_b].into_iter().collect();
+
+    // 1) RCP2 v2：对端两个辅助端口 A/B 交替发送 10 轮 Probe（20 帧），每个端口 20ms 内最多回 1 次突发（共 2 * IMMEDIATE_ACK_BURST）
+    let secret = [0x55u8; 16];
+    let sh_v2 = derive_session_hash_v2("sess-ping-pong-v2");
+    let local_nonce = [0x11u8; 8];
+    let mut auth_v2 = PunchAuthMode::V2 {
+        role: P2pRole::Host,
+        secret,
+        session_hash: sh_v2,
+        local_sender_nonce: local_nonce,
+        probe_pkt: encode_punch_packet_v2(
+            P2pRole::Host,
+            false,
+            sh_v2,
+            local_nonce,
+            [0u8; 8],
+            &secret,
+        ),
+        rate_limiter: AckRateLimiter::default(),
+    };
+    let probe_a_v2 = encode_punch_packet_v2(
+        P2pRole::Client,
+        false,
+        sh_v2,
+        [0x21u8; 8],
+        [0u8; 8],
+        &secret,
+    );
+    let probe_b_v2 = encode_punch_packet_v2(
+        P2pRole::Client,
+        false,
+        sh_v2,
+        [0x22u8; 8],
+        [0u8; 8],
+        &secret,
+    );
+    let mut q_v2 = VecDeque::new();
+    for _ in 0..10 {
+        q_v2.push_back((probe_a_v2.to_vec(), peer_a));
+        q_v2.push_back((probe_b_v2.to_vec(), peer_b));
+    }
+    let mut sock_v2 = FloodSocket {
+        peek_results: q_v2.clone(),
+        recv_results: q_v2,
+        sent_packets: Vec::new(),
+        peeks: 0,
+    };
+    let mut recv_buf = [0u8; 128];
+    let mut confirmed_v2 = None;
+    let mut peer_nonce_v2 = None;
+    let mut valid_rx_v2 = 0u32;
+    assert_eq!(
+        drain_punch_rx(
+            &mut recv_buf,
+            false,
+            &mut auth_v2,
+            P2pRole::Client,
+            P2pRole::Host,
+            &target_canons,
+            &mut confirmed_v2,
+            &mut peer_nonce_v2,
+            &mut valid_rx_v2,
+            &mut sock_v2,
+        )
+        .unwrap(),
+        DrainOutcome::Continue
+    );
+    assert_eq!(valid_rx_v2, 20);
+    assert_eq!(
+        sock_v2.sent_packets.len(),
+        IMMEDIATE_ACK_BURST * 2,
+        "alternating peer aux sockets must NOT bypass 20ms AckRateLimiter in RCP2 v2"
+    );
+
+    // 2) RCP2 v1：同样受 20ms AckRateLimiter 约束，对端交替 A/B 10 轮仅各回复 1 次突发
+    let sh_v1 = derive_session_hash("sess-ping-pong-v1");
+    let local_ack_v1 = encode_punch_packet(&PunchPacket {
+        version: PUNCH_VERSION,
+        role: P2pRole::Host,
+        ack: true,
+        session_hash: sh_v1,
+        nonce: [1u8; 6],
+    });
+    let mut auth_v1 = PunchAuthMode::V1 {
+        session_hash: sh_v1,
+        probe_pkt: local_ack_v1,
+        ack_pkt: local_ack_v1,
+        rate_limiter: AckRateLimiter::default(),
+    };
+    let probe_v1 = encode_punch_packet(&PunchPacket {
+        version: PUNCH_VERSION,
+        role: P2pRole::Client,
+        ack: false,
+        session_hash: sh_v1,
+        nonce: [2u8; 6],
+    });
+    let mut q_v1 = VecDeque::new();
+    for _ in 0..10 {
+        q_v1.push_back((probe_v1.to_vec(), peer_a));
+        q_v1.push_back((probe_v1.to_vec(), peer_b));
+    }
+    let mut sock_v1 = FloodSocket {
+        peek_results: q_v1.clone(),
+        recv_results: q_v1,
+        sent_packets: Vec::new(),
+        peeks: 0,
+    };
+    let mut confirmed_v1 = None;
+    let mut peer_nonce_v1 = None;
+    let mut valid_rx_v1 = 0u32;
+    assert_eq!(
+        drain_punch_rx(
+            &mut recv_buf,
+            false,
+            &mut auth_v1,
+            P2pRole::Client,
+            P2pRole::Host,
+            &target_canons,
+            &mut confirmed_v1,
+            &mut peer_nonce_v1,
+            &mut valid_rx_v1,
+            &mut sock_v1,
+        )
+        .unwrap(),
+        DrainOutcome::Continue
+    );
+    assert_eq!(valid_rx_v1, 20);
+    assert_eq!(
+        sock_v1.sent_packets.len(),
+        IMMEDIATE_ACK_BURST * 2,
+        "alternating peer aux sockets must also be rate-limited in RCP2 v1"
+    );
+
+    // 3) UDP 洪泛封顶：单次 drain_punch_rx_with_telemetry 最多处理 MAX_RX_DRAIN_PER_TICK (128) 个报文，绝不饿死 cancel/deadline。
+    let stray = b"FLOOD_GARBAGE_UDP_DATAGRAM".to_vec();
+    let stranger: SocketAddr = "203.0.113.99:9999".parse().unwrap();
+    let flood_total = MAX_RX_DRAIN_PER_TICK + 64;
+    let flood_q: VecDeque<_> = (0..flood_total)
+        .map(|_| (stray.clone(), stranger))
+        .collect();
+    let mut flood_sock = FloodSocket {
+        peek_results: flood_q.clone(),
+        recv_results: flood_q,
+        sent_packets: Vec::new(),
+        peeks: 0,
+    };
+    let mut confirmed_flood = None;
+    let mut nonce_flood = None;
+    let mut valid_flood = 0u32;
+    assert_eq!(
+        drain_punch_rx(
+            &mut recv_buf,
+            false,
+            &mut auth_v2,
+            P2pRole::Client,
+            P2pRole::Host,
+            &target_canons,
+            &mut confirmed_flood,
+            &mut nonce_flood,
+            &mut valid_flood,
+            &mut flood_sock,
+        )
+        .unwrap(),
+        DrainOutcome::Continue
+    );
+    assert_eq!(
+        flood_sock.peeks, MAX_RX_DRAIN_PER_TICK,
+        "RX drain loop must yield after MAX_RX_DRAIN_PER_TICK datagrams"
+    );
+    assert_eq!(
+        flood_sock.peek_results.len(),
+        64,
+        "remaining flood packets must be left for subsequent ticks after cancel/deadline check"
+    );
 }
