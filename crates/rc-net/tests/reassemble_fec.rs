@@ -105,17 +105,17 @@ fn zero_and_half_percent_loss_emit_no_parity_and_120_pkt_idr_recovers_three_subg
 }
 
 #[test]
-fn pacer_caps_queue_delay_at_60ms_and_preserves_single_large_idr() {
+fn pacer_caps_queue_delay_at_25ms_and_preserves_single_large_idr() {
     let p = Pacer::new(60_000_000);
     assert_eq!(p.effective_rate_bps(), 60_000_000);
-    assert_eq!(p.max_queued_bytes(), Some(450_000)); // 60ms @ 60Mbps
-    assert_eq!(Pacer::new(8_000_000).max_queued_bytes(), Some(384 * 1024));
-    assert_eq!(Pacer::new(40_000_000).max_queued_bytes(), Some(384 * 1024));
-    assert_eq!(Pacer::new(200_000_000).max_queued_bytes(), Some(512 * 1024));
+    assert_eq!(p.max_queued_bytes(), Some(187_500)); // 25ms @ 60Mbps
+    assert_eq!(Pacer::new(8_000_000).max_queued_bytes(), Some(64 * 1024));
+    assert_eq!(Pacer::new(40_000_000).max_queued_bytes(), Some(125_000)); // 25ms @ 40Mbps
+    assert_eq!(Pacer::new(200_000_000).max_queued_bytes(), Some(288 * 1024));
 
-    // At 8 Mbps (384 KiB P-frame queue cap), a 400 KiB single IDR never self-evicts.
+    // At 8 Mbps (64 KiB steady P-frame queue cap), a 400 KiB single IDR never self-evicts.
     let mut low = Pacer::new(8_000_000);
-    assert_eq!(low.max_queued_bytes(), Some(384 * 1024));
+    assert_eq!(low.max_queued_bytes(), Some(64 * 1024));
     let idr_payload = vec![0xABu8; 400 * 1024];
     let pkts = split_frame_with_flags(
         FrameSeq(1),

@@ -302,14 +302,14 @@ pub(super) fn effective_coalesce_horizon(rate_bps: u64) -> Duration {
     }
 }
 
-/// `quinn` 内部 `datagram_send_buffer` 的背压高水位（64 KiB）：
+/// `quinn` 内部 `datagram_send_buffer` 的背压高水位（32 KiB）：
 /// 底层未发数据报超过此水位时暂停从应用层 `Pacer` 出队，确保排队与帧级原子淘汰始终留在
-/// `Pacer` 内完成，数学上杜绝 `quinn::Connection::send_datagram(drop=true)` 的 512 KiB 隐形缓冲膨胀与队头残帧静默吞包。
-const QUINN_DATAGRAM_BACKPRESSURE_HIGH_WATER: usize = 64 * 1024;
+/// `Pacer` 内完成，既将低中码率下的不可见排队压至 ≤10.6ms（24 Mbps），又为高速 LAN 保留足够发包余量。
+const QUINN_DATAGRAM_BACKPRESSURE_HIGH_WATER: usize = 32 * 1024;
 const _: () =
     assert!(DATAGRAM_SEND_BUFFER_BYTES >= QUINN_DATAGRAM_BACKPRESSURE_HIGH_WATER + 64 * 1024);
-/// 底层 `quinn` 缓冲触发背压高水位时的短等待间隔（500µs，不持 `pacer` 锁以免阻塞入队）。
-const QUINN_BACKPRESSURE_WAIT: Duration = Duration::from_micros(500);
+/// 底层 `quinn` 缓冲触发背压高水位时的短等待间隔（250µs，不持 `pacer` 锁以免阻塞入队）。
+const QUINN_BACKPRESSURE_WAIT: Duration = Duration::from_micros(250);
 /// 从 `quinn::Connection::stats()` 刷新拥塞窗口速率上限的最小间隔（10ms，消除每包争抢 `quinn` 全局连接锁）。
 const PACER_STATS_REFRESH_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -374,7 +374,7 @@ pub(super) fn pacer_worker(shared: Arc<Shared>) {
             last_stats_at = Some(now);
         }
 
-        // 先检查 `quinn` 内部 datagram 发送缓冲剩余空间：超过 64 KiB 高水位时暂缓出队，
+        // 先检查 `quinn` 内部 datagram 发送缓冲剩余空间：超过高水位（32 KiB）时暂缓出队，
         // 杜绝 `make_space_for()` 静默销毁最旧在途帧头。
         let free_space = shared.conn.datagram_send_buffer_space();
         let quinn_budget = free_space.saturating_sub(min_quinn_free_space);

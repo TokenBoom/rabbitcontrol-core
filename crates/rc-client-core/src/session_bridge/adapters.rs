@@ -712,7 +712,9 @@ fn try_hardware_controller_stack(
         preallocated_surface,
     )
     .map_err(rc_types::Error::InvalidConfig)?;
-    hw_rend.renderer.set_pacing_fps(Some(pcfg.fps.max(120)));
+    // 生产渲染默认关闭同步 `AntiBurstPacer` 阻塞等待（实测 120fps 下同步睡 4.16ms 会直接抬高
+    // frm +4.1ms 并把 `rc-ctrl-decode` 拖成队列积压与 0% 丢包 IDR 风暴）；`set_pacing_fps` 接口保留供诊断显式开启。
+    hw_rend.renderer.set_pacing_fps(None);
     let shared: RendererHandle = Arc::new(Mutex::new(hw_rend.renderer));
     let pending_resize = Arc::new(AtomicU64::new(0));
     let wrapper = SharedRenderer::new(Arc::clone(&shared), Arc::clone(&pending_resize));

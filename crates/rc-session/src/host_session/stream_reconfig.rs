@@ -10,13 +10,15 @@ use crate::SessionState;
 
 use super::{HostSession, PipelineFactoryFor};
 
-/// QUIC Pacer 最低平滑发送速率（bps）：8 Mbps 足够小 P 帧快速发包，同时避免在慢速 WAN/Wi-Fi P2P 链路上以 200 Mbps 微突发挤爆路由器队列。
-const MIN_PACING_RATE_BPS: u64 = 8_000_000;
+/// QUIC Pacer 最低平滑发送速率（bps）：24 Mbps（3.0 MB/s）避免 6–10 Mbps 低目标码率下
+/// 帧串行化与 IDR 排空拖出 45–59ms 队尾延迟；`< 60 Mbps` 路径仍关闭 250µs 合批以抑制微突发，
+/// 高 RTT 窄链路（约 RTT ≥ 37ms，受 `RealtimeCc` 96-MTU 最小窗口约束）另由 `cwnd_rate_cap`（0.95× BDP）兜底限速。
+const MIN_PACING_RATE_BPS: u64 = 24_000_000;
 
-/// 按当前目标编码码率推导 Pacer 发送速率（2.0× 突发余量，严格高于编码器 1.5× DataRateLimits，最低 8 Mbps）。
+/// 按当前目标编码码率推导 Pacer 发送速率（3.0× 突发余量，严格高于编码器 1.35× DataRateLimits，最低 24 Mbps）。
 pub(super) fn compute_pacing_rate_bps(bitrate_bps: u32) -> u64 {
     u64::from(bitrate_bps)
-        .saturating_mul(2)
+        .saturating_mul(3)
         .max(MIN_PACING_RATE_BPS)
 }
 

@@ -61,8 +61,8 @@ impl SessionLoopState<'_> {
         }
 
         self.pump_runtime_path_switching();
-        if let Some(fps) = self.pending_pacing_fps {
-            self.sync_renderer_pacing_fps(fps);
+        if self.pending_pacing_disable {
+            self.sync_renderer_pacing_disabled();
         }
 
         if self.clipboard_enabled_flag.load(Ordering::Acquire) {
@@ -526,7 +526,7 @@ impl SessionLoopState<'_> {
                 let changed = fps != self.current_fps;
                 self.current_fps = fps;
                 if changed {
-                    self.sync_renderer_pacing_fps(fps);
+                    self.sync_renderer_pacing_disabled();
                 }
             }
             let reported_codec = codec.as_deref().and_then(StreamCodec::parse_lossy);
@@ -697,29 +697,29 @@ impl SessionLoopState<'_> {
         };
     }
 
-    /// 非阻塞同步渲染器防突发节拍目标帧率（遇到解码线程持锁 `WouldBlock` 时记录待重试，绝不阻塞会话循环）。
-    pub(super) fn sync_renderer_pacing_fps(&mut self, fps: u32) {
-        let target = fps.max(120);
+    /// 非阻塞同步渲染器节拍策略：生产渲染保持 `None`（零同步阻塞等待），避免在 `rc-ctrl-decode`
+    /// 线程上休眠造成解码排空停顿与 0% 丢包 IDR 风暴。
+    pub(super) fn sync_renderer_pacing_disabled(&mut self) {
         let rend_opt = self
             .renderer_handle
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let Some(rend) = rend_opt else {
-            self.pending_pacing_fps = None;
+            self.pending_pacing_disable = false;
             return;
         };
         match rend.try_lock() {
             Ok(mut guard) => {
-                self.pending_pacing_fps = None;
-                guard.set_pacing_fps(Some(target));
+                self.pending_pacing_disable = false;
+                guard.set_pacing_fps(None);
             }
             Err(std::sync::TryLockError::WouldBlock) => {
-                self.pending_pacing_fps = Some(fps);
+                self.pending_pacing_disable = true;
             }
             Err(std::sync::TryLockError::Poisoned(poisoned)) => {
-                self.pending_pacing_fps = None;
-                poisoned.into_inner().set_pacing_fps(Some(target));
+                self.pending_pacing_disable = false;
+                poisoned.into_inner().set_pacing_fps(None);
             }
         };
     }

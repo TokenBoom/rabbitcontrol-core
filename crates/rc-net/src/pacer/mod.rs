@@ -63,6 +63,8 @@ pub struct Pacer {
     queue: VecDeque<QueuedPacket>,
     /// 队列总字节数（增量维护，O(1) 查询）
     queued_bytes: usize,
+    /// 队列中在途 IDR 帧字节数（增量维护，仅在有 IDR 排队时动态叠加 [`IDR_HEADROOM_BYTES`] 保护紧随的 P1/P2，稳态零膨胀）
+    queued_idr_bytes: usize,
     /// 下一个包的最早放行时刻。`None` 表示队列空闲过，下一个包可立即发。
     next_release: Option<Instant>,
     /// 单调递增入队序号（用于 `pacer_worker` 检测持锁外发送期间的并发入队，防止丢失唤醒）。
@@ -73,16 +75,25 @@ pub struct Pacer {
     abandoned_frame_seq: Option<FrameSeq>,
     /// 已开始弹出发送、队列中尚有后续分片的在途帧序号（绝不可在中途被淘汰，否则必成残帧丢包）。
     started_frame_seq: Option<FrameSeq>,
+    /// 最近入队的 IDR 帧序号：用于在 [`Self::enqueue`] 中把同一 IDR 帧的 FEC 冗余包（包头仅带 `PARITY` 未置 `IDR` 标志）
+    /// 识别为同一 IDR 帧成员，避免被误当普通 P 帧淘汰而误删整帧 IDR。
+    last_idr_frame_seq: Option<FrameSeq>,
 }
 
 /// pacer 排队包数上限，避免带宽骤降时排队延迟无界膨胀（按 MTU≈1200B 约 ≤2.4 MiB）。
 pub const MAX_PACER_QUEUE_PACKETS: usize = 2048;
 
-/// pacer 按速率推导队列字节上限的目标排队时长（毫秒）。
-const PACER_MAX_QUEUE_MS: u128 = 60;
-/// pacer 队列字节上限下限（384 KiB，保障低码率 8/16 Mbps pacing 下 150–250 KiB HiDPI IDR 与后续 P1/P2 帧完整入队，避免 P1 断链触发关键帧风暴）。
-const MIN_PACER_QUEUE_BYTES: usize = 384 * 1024;
-/// pacer 队列字节上限封顶（512 KiB，防止高带宽下堆积过深）。
+/// pacer 稳态按速率推导队列字节上限的目标排队时长（25ms，严格限制稳态 P 帧 bufferbloat）。
+const PACER_MAX_QUEUE_MS: u128 = 25;
+/// pacer 稳态队列字节上限下限（64 KiB，保障 2–3 帧常规 P 帧完整入队，避免旧 384 KiB 固定底限在 6–12 Mbps 下积压 256ms 延迟）。
+const MIN_PACER_QUEUE_BYTES: usize = 64 * 1024;
+/// pacer 稳态队列字节上限封顶（288 KiB，既高于 256 KiB `BwProbeRequest` 整批线长 `264,448 B` 防启动自淘汰，又将 200 Mbps 排队封顶在 ≤11.8ms）。
+const MAX_STEADY_PACER_QUEUE_BYTES: usize = 288 * 1024;
+/// 队列中存在在途 IDR 时额外预留给后续 P1/P2 帧的动态字节余量上下限（`64–128 KiB`，按 `queued_idr_bytes / 2` 伸缩），
+/// 保障 220–300 KiB HiDPI IDR 排空期间后续 P 帧完整入队不引发关键帧风暴，IDR 排空后立即恢复稳态 25ms 上限。
+const MIN_IDR_HEADROOM_BYTES: usize = 64 * 1024;
+const MAX_IDR_HEADROOM_BYTES: usize = 128 * 1024;
+/// pacer 绝对硬天花板（512 KiB，保护超大单帧 HiDPI IDR 完整入队且防 OOM）。
 const MAX_PACER_QUEUE_BYTES: usize = 512 * 1024;
 
 /// 两个媒体包是否属于同一 `frame_seq`（非媒体包 `None` 互不视作同帧）。
@@ -98,11 +109,13 @@ impl Pacer {
             cwnd_rate_cap: None,
             queue: VecDeque::new(),
             queued_bytes: 0,
+            queued_idr_bytes: 0,
             next_release: None,
             enqueue_seq: 0,
             dropped_packets: 0,
             abandoned_frame_seq: None,
             started_frame_seq: None,
+            last_idr_frame_seq: None,
         }
     }
 
@@ -124,25 +137,48 @@ impl Pacer {
         self.cwnd_rate_cap = cap_bps;
     }
 
-    /// 按当前发送速率推导队列最大积压字节上限（`effective_rate_bps == 0` 时返回 `None`，仅受 [`MAX_PACER_QUEUE_PACKETS`] 约束）。
+    /// 按当前发送速率推导稳态队列最大积压字节上限（`effective_rate_bps == 0` 时返回 `None`，仅受 [`MAX_PACER_QUEUE_PACKETS`] 约束）。
     pub fn max_queued_bytes(&self) -> Option<usize> {
         let rate = self.effective_rate_bps();
         if rate == 0 {
             return None;
         }
         let target_bytes = u128::from(rate).saturating_mul(PACER_MAX_QUEUE_MS) / 8_000;
-        let clamped =
-            target_bytes.clamp(MIN_PACER_QUEUE_BYTES as u128, MAX_PACER_QUEUE_BYTES as u128);
+        let clamped = target_bytes.clamp(
+            MIN_PACER_QUEUE_BYTES as u128,
+            MAX_STEADY_PACER_QUEUE_BYTES as u128,
+        );
         Some(clamped as usize)
+    }
+
+    /// 结合在途 IDR 字节的实时队列字节上限：
+    /// - 新入队帧是 IDR 或队内无 IDR 时：使用稳态上限 [`Self::max_queued_bytes`]（确保新 IDR 立即淘汰前方陈旧 P 帧）；
+    /// - 新入队帧是非 IDR 且队内存在在途 IDR 时：临时放宽至 `queued_idr_bytes + clamp(queued_idr_bytes / 2, 64 KiB, 128 KiB)`
+    ///   （封顶 [`MAX_PACER_QUEUE_BYTES`]），保护紧随大 IDR 之后的 P 帧免遭断链重传，IDR 排空后立即恢复稳态 25ms 上限。
+    fn effective_byte_cap(&self, base_cap: Option<usize>, incoming_is_idr: bool) -> Option<usize> {
+        base_cap.map(|cap| {
+            if !incoming_is_idr && self.queued_idr_bytes > 0 {
+                let headroom = (self.queued_idr_bytes / 2)
+                    .clamp(MIN_IDR_HEADROOM_BYTES, MAX_IDR_HEADROOM_BYTES);
+                cap.max(self.queued_idr_bytes.saturating_add(headroom))
+                    .min(MAX_PACER_QUEUE_BYTES)
+            } else {
+                cap
+            }
+        })
     }
 
     /// 从队列中原子清除指定 `frame_seq` 的全部已入队分片并同步账目。
     fn purge_frame(&mut self, seq: FrameSeq) {
         let mut removed_bytes = 0usize;
+        let mut removed_idr_bytes = 0usize;
         let mut removed_pkts = 0u64;
         self.queue.retain(|pkt| {
             if pkt.frame_seq == Some(seq) {
                 removed_bytes = removed_bytes.saturating_add(pkt.data.len());
+                if pkt.is_idr {
+                    removed_idr_bytes = removed_idr_bytes.saturating_add(pkt.data.len());
+                }
                 removed_pkts += 1;
                 false
             } else {
@@ -150,6 +186,7 @@ impl Pacer {
             }
         });
         self.queued_bytes = self.queued_bytes.saturating_sub(removed_bytes);
+        self.queued_idr_bytes = self.queued_idr_bytes.saturating_sub(removed_idr_bytes);
         self.dropped_packets = self.dropped_packets.saturating_add(removed_pkts);
         if self.started_frame_seq == Some(seq) {
             self.started_frame_seq = None;
@@ -164,8 +201,22 @@ impl Pacer {
     /// 保护在途 IDR 并避免只弹出单包留下必废残帧尾片；仅触发字节上限（未触及包数硬上限）时绝不自毁
     /// 队列中唯一的当前入队帧（如超大高清晰度 IDR）。
     pub fn enqueue(&mut self, data: Vec<u8>) {
-        let pkt = QueuedPacket::new(data);
+        let mut pkt = QueuedPacket::new(data);
         let incoming_seq = pkt.frame_seq;
+        // FEC 冗余包沿用所属帧的 `frame_seq` 但包头不含 `HeaderFlags::IDR`；若属于当前/在途 IDR 帧，
+        // 必须在进入上限与淘汰逻辑前提升为 `is_idr = true`，避免 P 帧溢出误选该冗余包并连带整帧清除 IDR。
+        if pkt.is_idr {
+            self.last_idr_frame_seq = incoming_seq;
+        } else if incoming_seq.is_some()
+            && (self.last_idr_frame_seq == incoming_seq
+                || self
+                    .queue
+                    .iter()
+                    .rev()
+                    .any(|q| q.is_idr && q.frame_seq == incoming_seq))
+        {
+            pkt.is_idr = true;
+        }
         let incoming_is_idr = pkt.is_idr;
         let incoming_len = pkt.data.len();
 
@@ -179,11 +230,12 @@ impl Pacer {
 
         let max_bytes = self.max_queued_bytes();
         while !self.queue.is_empty() {
+            let effective_cap = self.effective_byte_cap(max_bytes, incoming_is_idr);
             let hard_cap_hit = self.queue.len() >= MAX_PACER_QUEUE_PACKETS
                 || (max_bytes.is_some()
                     && self.queued_bytes.saturating_add(incoming_len) > MAX_PACER_QUEUE_BYTES);
-            let byte_cap_hit =
-                max_bytes.is_some_and(|cap| self.queued_bytes.saturating_add(incoming_len) > cap);
+            let byte_cap_hit = effective_cap
+                .is_some_and(|cap| self.queued_bytes.saturating_add(incoming_len) > cap);
             if !hard_cap_hit && !byte_cap_hit {
                 break;
             }
@@ -252,6 +304,9 @@ impl Pacer {
                 break;
             };
             self.queued_bytes = self.queued_bytes.saturating_sub(victim.data.len());
+            if victim.is_idr {
+                self.queued_idr_bytes = self.queued_idr_bytes.saturating_sub(victim.data.len());
+            }
             self.dropped_packets = self.dropped_packets.saturating_add(1);
             if let Some(victim_seq) = victim.frame_seq {
                 self.purge_frame(victim_seq);
@@ -263,6 +318,9 @@ impl Pacer {
             }
         }
         self.queued_bytes += incoming_len;
+        if incoming_is_idr {
+            self.queued_idr_bytes += incoming_len;
+        }
         self.queue.push_back(pkt);
         self.enqueue_seq = self.enqueue_seq.wrapping_add(1);
     }
@@ -298,6 +356,9 @@ impl Pacer {
             let pkt = self.queue.pop_front().expect("front checked above");
             let pkt_len = pkt.data.len();
             self.queued_bytes -= pkt_len;
+            if pkt.is_idr {
+                self.queued_idr_bytes = self.queued_idr_bytes.saturating_sub(pkt_len);
+            }
             *emitted_bytes = emitted_bytes.saturating_add(pkt_len);
             if pkt.frame_seq.is_some() {
                 self.started_frame_seq = pkt.frame_seq;

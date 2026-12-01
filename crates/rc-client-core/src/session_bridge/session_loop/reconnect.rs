@@ -131,6 +131,7 @@ impl SessionLoopState<'_> {
             self.last_cursor_shape_id = None;
             self.last_cursor_visible = true;
             self.pending_cursor_apply = None;
+            self.pending_pacing_disable = false;
             if let Some((w, h)) = self.last_stage_rect {
                 apply_stage_rect_to_slot(
                     &self.renderer_handle,
@@ -145,7 +146,7 @@ impl SessionLoopState<'_> {
             self.hud_height = n.height;
             if n.fps > 0 {
                 self.current_fps = n.fps;
-                self.sync_renderer_pacing_fps(n.fps);
+                self.sync_renderer_pacing_disabled();
             }
         }
         let is_rebuilt = matches!(outcome, ReconnectOutcome::Rebuilt);
