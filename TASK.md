@@ -13,7 +13,7 @@
 | 语言 | **Rust**（已定，不再讨论） |
 | 被控端优先级 | **macOS 为 P0**，Windows 为 P1，Linux 为 P2 |
 | 核心命题 | 打赢 RustDesk 的**实际**帧率与延迟 |
-| 当前状态 | 四仓版本与门禁见下行。正式版前台 TestUFO 仍有帧率波动（被控端 `macos v0.2.23 / core v0.2.25`，系统采集 600 帧/5s 时 HUD 曾报 84 fps）。**本地未发版工作区（`core` + `macos`）已落地「设置 → 常规 → 诊断与日志（调试日志输出）」与 1 秒同钟双端帧级对账日志**（`debug-host.log` / `debug-client.log`，默认关闭零开销，热同步至 `rc-host-agent`，已通过 M1 Pro 真机 `3024×1964@120` 环回单帧守恒实测），待真机抓样钉死 20–120fps 低谷与 4% 丢包起点后推进根治。详见 §12、§13。 |
+| 当前状态 | **已发版（`core v0.2.26` / `apple-media v0.2.23` / `android-media 0.2.26` / `macos v0.2.24` 四仓全绿正式发布，双架构签名 DMG 已上架，未提下游 Issue）**：上线「设置 → 常规 → 诊断与日志（调试日志输出）」开关与 1 秒同钟双端帧级对账日志（`debug-host.log` / `debug-client.log`，默认关闭零开销，热同步至 `rc-host-agent`），用于真机 30 秒抓样钉死正式版前台 TestUFO 20–120fps 波动与快速拖窗 4% 丢包起点后推进根治。详见 §12、§13。 |
 | 上次发版验收（受控工况） | **已发版（`core v0.2.25` / `apple-media v0.2.22` / `android-media 0.2.25` / `macos v0.2.23` 四仓全绿正式发布，双仓真机 A/B 与独立对抗评审全闭环，未提下游 Issue）**：100% 实证并根治 3K@120Hz 拖动窗口掉帧/飙丢包/不跟手与稳态掉帧三大问题（并实证后台窗口被任意前景应用遮挡掉 60Hz 属 macOS WindowServer 后台合成降频机制）——① `rc-net` / `rc-session`：`MIN_PACING_RATE_BPS 24→36 Mbps`、`Pacer` 稳态窗口扩至 `40ms`（`>=24M` 底限 `192 KiB`、`<24M` 窄带保 `64 KiB`、上限 `384 KiB`）、编码前背压收紧至 `12ms`（`48–96 KiB`）、`effective_coalesce_horizon` 降至 `12M` 彻底消除 Apple AVE 3K@120 硬件码率下限（`26–32 Mbps`）撞爆 Pacer 引发的 `5–10%` 假丢包与 IDR 风暴；② `Transport::notify_fec_recovered` + `FrameAssembler::drain_fec_recovered_headers()` 回填 `ArrivalTracker`，杜绝 FEC 已恢复分片 500ms 后过期计为假 NACK；③ `quinn` 升级为角色非对称 `transport_config_for_role`（Host→Controller 视频 `pkt=32 / ack_eliciting=8 / 5ms`，Controller→Host 输入 `pkt=3 / ack_eliciting=0 / 1ms / reorder=2`），叠加 `input_window=1ms` + `InputBatcher::has_pending()` 1ms poll 上限 + `HostSession::run` 1ms 休眠 + `HostSession::tick` `Some(vec![])` 置 `busy=true` + `ClientSession` `net_stats_cache` 10ms 节流与 `ControllerPipeline` 90Hz+ 3/3 对齐；④ `macos`：`rc-input-macos` 置 `CGEventSourceSetLocalEventsSuppressionInterval(0.0)`、补全 `MOUSE_EVENT_DELTA_X/Y`（整点量化防亚像素漂移）、贯通 `MOUSE_EVENT_NUMBER` 与拖拽 `CLICK_STATE`；`rc-platform-macos` 将真机 `CGEventPost` 卸载至 `QOS_CLASS_USER_INTERACTIVE` 非阻塞 `rc-input-inject` 线程（队尾 Move 合并、释放事件零丢弃）；`rc-encode-vt` 上浮码率与 `set_bitrate` 均避开 `in_flight>0` 同步排空（12 帧/100ms 兜底）；`rc-capture-macos` 撤除 `Sparse120Pacer` 60fps 限帧并对齐 `SCK_SURFACE_POOL_DEPTH=8`；`rc-ui` 前端 Stage 补齐 `user-select:none / touch-action:none`、`.sn-hud-wrap { pointer-events:none }`、`setPointerCapture`、`pointercancel`/`lostpointercapture`/`blur` 安全松键与 `2ms` 移动合批。真机 A/B：`D1` 洁净 6ms LAN 拖动从 `54–68fps / 5.3–10.0% loss / 36–37ms frm / pDrop=178–267 / 46 IDR` 提升至 **`120fps / 0.00% loss / 24.4ms frm / pDrop=0 / 0 IDR / 输入 3.6–4.2ms`**；`D2` 2.5% Wi-Fi 丢包从 `50–65fps / 9–14%` 提升至 **`64–99fps / 0.18–0.50%`**；`V1a`（`120fps / 0 drops`）与 `deep3`（`R4 16.36ms / R5 18.42ms`）零回退；四仓 CI & Release 全绿，详参 §12–§13 |
 | 你的第一个动作 | 读完 §1–§5，然后接 §8 的第一张任务卡 |
 
@@ -745,7 +745,7 @@ VideoToolbox `RealTime=true` + `EnableLowLatencyRateControl=true` 单段编码�
   - 系统样本数已比硬编整场输入多 2,125。`macos/crates/rc-capture-macos/src/ffi/stream_handler.rs` 会过滤 Idle 和空脏区样本，`core/crates/rc-pipeline/src/host/encode_loop.rs` 可覆盖未消费的旧帧，`core/crates/rc-pipeline/src/host/mod.rs` 可在队列拥塞时编码前跳帧；各项贡献尚无现场分项计数。
   - 快速拖窗时另有 HUD 样本（3024×1964 HEVC，57 fps，4.2% loss），与上述 2816×1824 三个截图分开计。`core/crates/rc-client-core/src/session_bridge/display_ctrl.rs` 按最近约 4 秒媒体分片缺失估算 loss；`core/crates/rc-pipeline/src/controller/mod.rs` 会在残帧淘汰后等待关键帧。定位 20 fps 低谷与 4% 缺片起点，仍需在同秒对齐编码前丢帧、发送队列淘汰、接收端重组淘汰、等待关键帧时长和 Metal 实际呈现。
 
-- **2026-12-01 — 落地「设置 → 常规 → 诊断与日志（调试日志输出）」与 1 秒同钟双端帧级对账闭环（本地未发版工作区：`core` + `macos`）**：
+- **2026-12-01 — 落地并正式发版「设置 → 常规 → 诊断与日志（调试日志输出）」与 1 秒同钟双端帧级对账闭环（`core v0.2.26` / `apple-media v0.2.23` / `android-media 0.2.26` / `macos v0.2.24`，未提下游 Issue）**：
   - **目标**：针对上条未决的 2,125 帧差额与 4% 缺片起点归因，提供零侵入、一键开关的 1 秒 UTC 墙钟双端对账日志，取代手工翻 macOS 统一日志。
   - **核心仓（`rabbitcontrol-core`）**：
     - `rc-capture` / `rc-render` 新增无锁原子 `CaptureDiagCounters`（`callbacks_total`、`filtered_non_complete`、`filtered_empty_dirty`、`mailbox_overwrites`、`delivered_frames`）与 `RenderDiagCounters`（`presented_drawables`、`superseded_frames`、`no_drawable_drops`）及默认 trait 方法 `diag_counters()`；
@@ -755,7 +755,12 @@ VideoToolbox `RealTime=true` + `EnableLowLatencyRateControl=true` 单段编码�
   - **macOS 仓（`rabbitcontrol-macos`）**：
     - `rc-capture-macos` 与 `rc-render-macos` 接入上述无锁计数器；
     - `rc-ui` 在「设置 → 常规 → 诊断与日志」（`settings.html` + `bridge.js` + `prefs_general.rs` + `permissions/default.toml`）新增开关、路径回显与「打开日志目录」（`open_debug_log_dir`），启动与运行期保存热同步至 `rc-ui` 和后台 `rc-host-agent`（`ReloadPrefs`）。
-  - **真机与单测验证**：M1 Pro 真机硬件环回（`./scripts/macos-dev-run.sh test rc-cli --test diag_debug_log_e2e`）实证双端 1 秒对账精确至单帧守恒，随后移除临时 E2E 测试文件；双仓 `clippy -D warnings` 及 `rc-client-core`/`rc-net`/`rc-pipeline`/`rc-capture-macos`/`rc-render-macos`/`rc-ui` 专项测试全绿。
+  - **真机与单测验证**：M1 Pro 真机硬件环回（`./scripts/macos-dev-run.sh test rc-cli --test diag_debug_log_e2e`）实证双端 1 秒对账精确至单帧守恒，随后移除临时 E2E 测试文件；按 §13.2 将 `debug_log` 单测外拆至 `debug_log_tests.rs`。
+  - **四仓无补丁正式发版记录**：
+    - `rabbitcontrol-core` `v0.2.26`（`965ffc3`）：本地 `clippy -D warnings` + `1,184 passed`，云端 `Core CI`（`46605822324`）、`Core Release Orchestrator`（`46606909367`）、`Finalize Core Release`（`46607437892`）全绿正式发布（`isDraft=false`，9 份产物齐全，已回填中文 Release Notes）；
+    - `rabbitcontrol-apple-media` `v0.2.23`（`020c183`）：无补丁同步 `core v0.2.26`，本地 `clippy -D warnings` + 单测/doc-test 全绿，云端联动构建（`46606966180`）与 tag `Release xcframework`（`46607196325`）全绿正式发布（`isDraft=false`，已回填中文 Release Notes）；
+    - `rabbitcontrol-android-media` `0.2.26`（`ef18973`）：无补丁同步 `core v0.2.26`，本地 `clippy -D warnings` + `--locked` 单测全绿，云端 `CI`（`46607269380`）与联动 `Release Android Native Runtime`（`46606963590`）全绿；
+    - `rabbitcontrol-macos` `v0.2.24`（`8b2e5a4`）：删除本地 `.cargo/` 补丁锁定 `core v0.2.26` + `apple-media v0.2.23`，本地 `fmt`/JS 门禁/`clippy -D warnings` + `413 passed` + `4 doc-tests` 全绿，云端 `macOS CI`（`46608100951`）与 `macOS Release`（`46608271161`，`x86_64` 首跑遇 runner 偶发 `hdiutil: Resource temporarily unavailable` 后重跑失败 job 全绿，`arm64` + `x86_64` 双架构签名 DMG + `SHA256SUMS.txt` 共 5 份产物）全绿正式发布（`isDraft=false`，已回填中文 Release Notes）。
 
 ---
 
