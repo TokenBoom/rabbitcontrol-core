@@ -239,6 +239,10 @@ impl Transport for P2pHeldTransport {
         self.conn.rx_loss_counters()
     }
 
+    fn notify_fec_recovered(&mut self, header: &rc_proto::MediaHeader) {
+        self.conn.notify_fec_recovered(header);
+    }
+
     fn tx_loss_rate(&self) -> f32 {
         self.conn.tx_loss_rate()
     }

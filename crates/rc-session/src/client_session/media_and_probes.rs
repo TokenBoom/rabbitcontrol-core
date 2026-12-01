@@ -97,6 +97,14 @@ impl ClientSession {
                     at_us,
                 });
             }
+            let fec_recovered = pipeline.drain_fec_recovered_headers();
+            if !fec_recovered.is_empty() {
+                if let Some(t) = self.transport.as_mut() {
+                    for h in &fec_recovered {
+                        t.notify_fec_recovered(h);
+                    }
+                }
+            }
         } else {
             self.unknown_datagrams_dropped += 1;
             self.log_ignore_once("unknown datagram（首字节既非 MAGIC 也非探测块）");
@@ -134,19 +142,27 @@ impl ClientSession {
                     at_us,
                 });
             }
+            let fec_recovered = pipeline.drain_fec_recovered_headers();
             if pipeline.take_keyframe_request() {
                 self.idr.request(IdrReason::DecoderNeedKeyframe, now);
+            }
+            if !fec_recovered.is_empty() {
+                if let Some(t) = self.transport.as_mut() {
+                    for h in &fec_recovered {
+                        t.notify_fec_recovered(h);
+                    }
+                }
             }
             if self.watchdog.poll(now) {
                 self.idr.request(IdrReason::WatchdogStall, now);
             }
-            // QUIC 等具备传输层逐包实时 RTT 的路径优先使用实时 `transport.stats().rtt_us`；
+            // QUIC 等具备传输层逐包实时 RTT 的路径优先使用 10ms 缓存的 `net_stats_cache.rtt_us`；
             // TCP Relay 等不具备实时 RTT 的路径取最新探测 RTT 与传输 RTT 的较大值，避免 8 秒中位数滞后。
             let transport = self
                 .transport
                 .as_ref()
                 .expect("Streaming implies transport");
-            let transport_rtt_us = transport.stats().rtt_us;
+            let transport_rtt_us = self.net_stats_cache.rtt_us;
             let has_live_rtt = transport.has_live_rtt();
             let rtt_us =
                 effective_idr_rtt_us(self.probe.latest_rtt_us(), transport_rtt_us, has_live_rtt);

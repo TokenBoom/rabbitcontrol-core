@@ -256,7 +256,7 @@ impl QuicEndpoint {
         let quic_client = quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(tls))
             .map_err(|e| Error::InvalidConfig(format!("quic client crypto: {e}")))?;
         let mut client_config = quinn::ClientConfig::new(Arc::new(quic_client));
-        client_config.transport_config(transport_config());
+        client_config.transport_config(transport_config_for_role(Role::Controller));
 
         let connecting = self
             .endpoint()
@@ -611,7 +611,7 @@ fn finish_server_config(tls: rustls::ServerConfig) -> Result<quinn::ServerConfig
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_server));
     server_config
         .migration(true) // N9：允许连接迁移
-        .transport_config(transport_config());
+        .transport_config(transport_config_for_role(Role::Host));
     Ok(server_config)
 }
 
@@ -671,12 +671,15 @@ pub(super) fn validate_mtu(mtu: usize) -> Result<()> {
     Ok(())
 }
 
-/// 两端一致的 [`quinn::TransportConfig`]。
-///
-/// datagram 缓冲非 0 是「能收 datagram」的前提，同时把尺寸上限协商给
-/// 对端（坑 1 / 坑 2）；keep-alive + 空闲超时配合，迁移或短暂丢包
-/// 不会断连（N9）。
-pub(super) fn transport_config() -> Arc<quinn::TransportConfig> {
+/// 按连接角色构造非对称优化的 [`quinn::TransportConfig`]：
+/// 注意：`quinn` 的 `ack_frequency_config` 是通过 `ACK_FREQUENCY` 帧下发给**对端**、用于控制对端
+/// 确认**本端发包**行为的，因此必须与本端发包方向的 `packet_threshold` / `time_threshold` 保持一致：
+/// - `Role::Host`（出向为高速视频流）：`packet_threshold=32 / time_threshold=1.75` 容忍 Wi-Fi 视频包乱序，
+///   同时指示控制端按 `ack_eliciting_threshold=8 / max_ack_delay=5ms / reordering_threshold=32` 批处理视频 ACK；
+/// - `Role::Controller`（出向为低频交互输入流）：`packet_threshold=3 / time_threshold=1.25` 使拖拽丢包 3 包即
+///   快速重传，同时指示被控端按 `ack_eliciting_threshold=0 / max_ack_delay=1ms / reordering_threshold=2`
+///   逐包立即确认每个鼠标/键盘输入包并在 2 包乱序时即刻回 ACK，彻底消除 5ms 延迟 ACK 与 267ms 队头卡顿。
+pub(super) fn transport_config_for_role(role: Role) -> Arc<quinn::TransportConfig> {
     let mut tc = quinn::TransportConfig::default();
     tc.datagram_receive_buffer_size(Some(DATAGRAM_RECV_BUFFER_BYTES));
     tc.datagram_send_buffer_size(DATAGRAM_SEND_BUFFER_BYTES);
@@ -686,18 +689,25 @@ pub(super) fn transport_config() -> Arc<quinn::TransportConfig> {
     ));
     tc.initial_rtt(Duration::from_millis(30));
     tc.mtu_discovery_config(Some(quinn::MtuDiscoveryConfig::default()));
-    // 高码率实时流（20-60 Mbps ≈ 2,000-5,000 pkt/s，每包间隔 0.2-0.5ms）下，
-    // Wi-Fi / P2P 正常 1.5-3ms 抖动即可造成 10-20 包乱序，且默认 time_threshold=9/8 (1.125)
-    // 在 12ms RTT 下仅有 1.5ms 抖动裕度，会把轻微抖动误判成 15-45% 假丢包，导致误开满载 FEC
-    // 并把拥塞窗口打到地板。放宽 packet_threshold/reordering_threshold=32 与 time_threshold=1.75
-    //（12ms RTT 下留出 9ms 抖动裕度），在零物理丢包高抖动 Wi-Fi 下消除误判，同时真实丢包仍可快速检出。
-    tc.packet_threshold(32);
-    tc.time_threshold(1.75);
     let mut ack_freq = quinn::AckFrequencyConfig::default();
-    ack_freq
-        .ack_eliciting_threshold(quinn::VarInt::from_u32(8))
-        .max_ack_delay(Some(Duration::from_millis(5)))
-        .reordering_threshold(quinn::VarInt::from_u32(32));
+    match role {
+        Role::Host => {
+            tc.packet_threshold(32);
+            tc.time_threshold(1.75);
+            ack_freq
+                .ack_eliciting_threshold(quinn::VarInt::from_u32(8))
+                .max_ack_delay(Some(Duration::from_millis(5)))
+                .reordering_threshold(quinn::VarInt::from_u32(32));
+        }
+        Role::Controller => {
+            tc.packet_threshold(3);
+            tc.time_threshold(1.25);
+            ack_freq
+                .ack_eliciting_threshold(quinn::VarInt::from_u32(0))
+                .max_ack_delay(Some(Duration::from_millis(1)))
+                .reordering_threshold(quinn::VarInt::from_u32(2));
+        }
+    }
     tc.ack_frequency_config(Some(ack_freq));
     tc.congestion_controller_factory(Arc::new(super::cc::RealtimeCcConfig::default()));
     Arc::new(tc)

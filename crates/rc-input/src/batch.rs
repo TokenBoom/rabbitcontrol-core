@@ -238,6 +238,12 @@ impl InputBatcher {
         self.last_push = Some(now);
     }
 
+    /// 当前批内是否仍有待到期的合并事件（如尚未满 `window` 的 `MouseMove`），
+    /// 供会话循环缩短 `poll_budget` 避免在空闲睡眠中额外延迟拖拽事件。
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     /// 取出到期批次；未到期 / 空批返回空表。
     ///
     /// 到期条件（任一）：
@@ -287,6 +293,7 @@ mod tests {
     #[test]
     fn move_events_coalesce_to_latest() {
         let mut b = InputBatcher::new(DEFAULT_WINDOW);
+        assert!(!b.has_pending());
         let t0 = Instant::now();
         for i in 0..10u16 {
             b.push(
@@ -297,7 +304,9 @@ mod tests {
                 t0,
             );
         }
+        assert!(b.has_pending());
         let out = b.poll(t0 + DEFAULT_WINDOW);
+        assert!(!b.has_pending());
         assert_eq!(
             out,
             vec![InputEvent::MouseMove { x: 109, y: 209 }],

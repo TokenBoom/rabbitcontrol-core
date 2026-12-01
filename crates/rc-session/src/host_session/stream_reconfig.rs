@@ -10,15 +10,16 @@ use crate::SessionState;
 
 use super::{HostSession, PipelineFactoryFor};
 
-/// QUIC Pacer 最低平滑发送速率（bps）：24 Mbps（3.0 MB/s）避免 6–10 Mbps 低目标码率下
-/// 帧串行化与 IDR 排空拖出 45–59ms 队尾延迟；`< 60 Mbps` 路径仍关闭 250µs 合批以抑制微突发，
-/// 高 RTT 窄链路（约 RTT ≥ 37ms，受 `RealtimeCc` 96-MTU 最小窗口约束）另由 `cwnd_rate_cap`（0.95× BDP）兜底限速。
-const MIN_PACING_RATE_BPS: u64 = 24_000_000;
+/// QUIC Pacer 最低平滑发送速率（bps）：36 Mbps（4.5 MB/s），覆盖 3K@120fps HEVC 窗口拖动时
+/// Apple AVE 硬件最低 QP 天花板产生的 26–32 Mbps 瞬时输出（避免 14M 默认档或 BWE 降速后 Pacer 自我溢出
+/// 引发 5–10% 假丢包与 IDR 风暴），同时低于 45 Mbps Wi-Fi AP 上限防尾丢；
+/// 高 RTT 窄链路另由 `cwnd_rate_cap`（0.95× BDP）在 `pacer_worker` 动态限速兜底。
+const MIN_PACING_RATE_BPS: u64 = 36_000_000;
 
-/// 按当前目标编码码率推导 Pacer 发送速率（1.5× 平滑突发余量、最低 24 Mbps）：
-/// - 低中码率（6–14 Mbps）由 24 Mbps 地板提供 1.7×–4.0× 加速，确保低延迟排空 IDR；
-/// - 高码率（24–30 Mbps）按 1.5× 对应 36–45 Mbps，既高于编码器 1.35× DataRateLimits，
-///   又彻底避免 3.0×（72–90 Mbps）超高突发打爆 Wi-Fi AP / 网卡发送队列导致尾丢与多秒 0 fps。
+/// 按当前目标编码码率推导 Pacer 发送速率（1.5× 平滑突发余量、最低 36 Mbps）：
+/// - 低中码率（6–24 Mbps）由 36 Mbps 地板吸收 3K@120fps 拖动突刺与大 IDR 排空；
+/// - 高码率（30 Mbps+）按 1.5× 对应 45 Mbps+，既高于编码器 1.35× DataRateLimits，
+///   又避免 3.0×（90 Mbps）打爆 Wi-Fi AP / 网卡发送队列。
 pub(super) fn compute_pacing_rate_bps(bitrate_bps: u32) -> u64 {
     u64::from(bitrate_bps)
         .saturating_mul(3)

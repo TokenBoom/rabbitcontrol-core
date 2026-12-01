@@ -623,10 +623,11 @@ impl HostSession {
                 let effective_fec_loss = self.update_fec_loss_rate();
                 let effective_payload = self.effective_max_packet_payload();
                 let pacing_bps = compute_pacing_rate_bps(self.current_bitrate_bps());
-                // 仅在具备实时 RTT 与 Pacer 的传输（QUIC）上启用编码前 15ms 排队背压；
-                // TCP 中继（`has_live_rtt() == false`）由 `RelayBitrateController` 独立观察 256 KiB 水位执行 AIMD 降速，不在此截流。
-                let tx_backpressure_threshold = ((pacing_bps / 8).saturating_mul(15) / 1000)
-                    .clamp(48 * 1024, 128 * 1024)
+                // 仅在具备实时 RTT 与 Pacer 的传输（QUIC）上启用编码前 12ms 排队背压（48–96 KiB）：
+                // 严格低于 Pacer 192–384 KiB 队满阈值至少 96 KiB，确保 3-deep 硬件在途编码帧全部完整入队排空、
+                // 绝不触碰 Pacer 淘汰墙破坏参考链；TCP 中继由 RelayBitrateController 独立观察 256 KiB 水位执行 AIMD。
+                let tx_backpressure_threshold = ((pacing_bps / 8).saturating_mul(12) / 1000)
+                    .clamp(48 * 1024, 96 * 1024)
                     as usize;
                 let tx_congested = self.transport.as_ref().is_some_and(|t| {
                     t.has_live_rtt() && t.tx_queued_bytes() >= tx_backpressure_threshold
@@ -641,14 +642,14 @@ impl HostSession {
                     None => None,
                 };
                 if let Some(mut datagrams) = produced {
+                    // `Some(vec![])` 表示本拍已消费采集帧并提交编码（异步编码完成将在后续 tick 到达），
+                    // 同样标记本拍活跃，避免立刻落入 500µs 空闲尾轮询拖慢下一帧交接。
+                    report.busy = true;
                     stamp_and_track_datagrams(
                         &mut datagrams,
                         self.frame_seq_offset,
                         &mut self.last_sent_frame_seq,
                     );
-                    if !datagrams.is_empty() {
-                        report.busy = true;
-                    }
                     // T16（W5）：先于 owned 发送提取 IDR frame_seq，随后零拷贝移交底层传输 pacer。
                     let idr_seqs = crate::watchdog::idr_frame_seqs(&datagrams);
                     report.datagrams_sent = self.send_datagrams_owned_best_effort(datagrams);

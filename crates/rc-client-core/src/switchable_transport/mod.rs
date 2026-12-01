@@ -158,6 +158,10 @@ impl Transport for SwitchableTransport {
         self.active.rx_loss_counters()
     }
 
+    fn notify_fec_recovered(&mut self, header: &rc_proto::MediaHeader) {
+        self.active.notify_fec_recovered(header);
+    }
+
     fn tx_loss_rate(&self) -> f32 {
         self.active.tx_loss_rate()
     }

@@ -145,10 +145,15 @@ impl ControllerPipeline {
         let swap_factory: DecoderSwapSlot = Arc::new(Mutex::new(None));
         let stream_resolution = Arc::new(AtomicU64::new(pack_resolution(cfg.resolution)));
         let active_codec = cfg.codec;
+        let async_queue_cap = if cfg.fps >= 90 {
+            3
+        } else {
+            ASYNC_DECODE_QUEUE_CAP
+        };
         let mode = if cfg.async_decode {
             let slot = Arc::new((
                 Mutex::new(VecDeque::<PendingAsyncFrame>::with_capacity(
-                    ASYNC_DECODE_QUEUE_CAP,
+                    async_queue_cap,
                 )),
                 Condvar::new(),
             ));
@@ -201,12 +206,18 @@ impl ControllerPipeline {
             }
         };
 
+        // 高刷（>=90fps）重组并发窗口与异步解码排队上限对齐为 3 帧，确保 IDR + 2 帧 P 帧同拍凑齐时不会溢出解码队列触发假断链。
+        let max_concurrent_frames = if cfg.fps >= 90 {
+            3
+        } else {
+            DEFAULT_MAX_CONCURRENT_FRAMES
+        };
         Ok(Self {
             trace,
             mode,
             cfg,
             stream_resolution,
-            assembler: FrameAssembler::with_fec(DEFAULT_MAX_CONCURRENT_FRAMES, true),
+            assembler: FrameAssembler::with_fec(max_concurrent_frames, true),
             highest_delivered: None,
             highest_delivered_is_idr: false,
             highest_evicted: None,
@@ -240,6 +251,11 @@ impl ControllerPipeline {
         self.cfg.resolution = resolution;
         self.stream_resolution
             .store(pack_resolution(resolution), Ordering::Release);
+    }
+
+    /// 取出最近经 XOR FEC 恢复出的媒体分片包头（供会话层同步更新传输层丢包追踪，避免已恢复分片过期误记 NACK）。
+    pub fn drain_fec_recovered_headers(&mut self) -> Vec<MediaHeader> {
+        self.assembler.drain_fec_recovered_headers()
     }
 
     /// 取出最近一次待上报的编解码切换/解码失败事件（供上层发送 `CodecDecodeFailed` 触发被控端熔断降级）。
@@ -589,6 +605,11 @@ impl ControllerPipeline {
                     kind,
                     codec,
                 };
+                let (async_queue_cap, async_total_cap) = if self.cfg.fps >= 90 {
+                    (3usize, 5usize)
+                } else {
+                    (ASYNC_DECODE_QUEUE_CAP, ASYNC_DECODE_TOTAL_CAP)
+                };
                 let dropped_frames: Vec<(FrameSeq, Timestamp, Timestamp)> = {
                     let (lock, cv) = &**slot;
                     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -599,8 +620,8 @@ impl ControllerPipeline {
                             dropped.push((prev.seq, prev.capture_ts, prev.received_ts));
                         }
                         guard.push_back(incoming);
-                    } else if guard.len() < ASYNC_DECODE_QUEUE_CAP
-                        && guard.len().saturating_add(cur_in_flight) < ASYNC_DECODE_TOTAL_CAP
+                    } else if guard.len() < async_queue_cap
+                        && guard.len().saturating_add(cur_in_flight) < async_total_cap
                     {
                         guard.push_back(incoming);
                     } else {

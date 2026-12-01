@@ -690,8 +690,7 @@ impl<'a> SessionLoopCtx<'a> {
         self.poll_relay_bitrate();
         self.poll_audio_and_wallpaper();
 
-        // 1) 剪贴板本机侧轮询泵。
-        let _ = self.host.pump_clipboard(u64::from((self.clock)()));
+        // 剪贴板本机侧轮询已由 `HostSession::tick()` 内统一泵送，这里不再重复调用避免冗余 NSPasteboard 探测。
 
         // 2) 工具复用通道入站分发与终端核验/更新/文件入站泵。
         let mut tools_busy = self.dispatch_incoming_tools();

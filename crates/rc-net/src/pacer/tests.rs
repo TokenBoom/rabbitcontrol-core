@@ -308,29 +308,29 @@ fn pacer_overflow_self_eviction_counts_incoming_packet_in_dropped_packets() {
 fn pacer_rate_proportional_byte_cap_bounds_backlog_and_evicts_p_frames_atomically() {
     // 1) 公式与上下限夹紧验证（25ms 稳态队列预算，下限 64 KiB、稳态上限 288 KiB）：
     //    - rate == 0 不限字节（None）；
-    //    - 8 Mbps / 16 Mbps -> 钳制到 64 KiB (65_536 B) 下限；
-    //    - 24 Mbps -> 25ms = 75_000 B；
-    //    - 40 Mbps -> 25ms = 125_000 B；
-    //    - 60 Mbps -> 25ms = 187_500 B；
-    //    - 200 Mbps -> 25ms = 625_000 B → 钳制到 288 KiB (294_912 B) 稳态上限（完整容纳 256 KiB BwProbe 突发）。
+    //    - 8 Mbps / 16 Mbps (< 24M 窄带/弱网) -> 64 KiB 下限 / 80_000 B (40ms)，避免 WAN 缓冲膨胀；
+    //    - 24 Mbps (>= 24M 高速) -> 钳制到 192 KiB (196_608 B) 保护 3-deep 硬件编码突发；
+    //    - 40 Mbps -> 40ms = 200_000 B；
+    //    - 60 Mbps -> 40ms = 300_000 B；
+    //    - 200 Mbps -> 40ms = 1_000_000 B → 钳制到 384 KiB (393_216 B) 稳态上限。
     assert_eq!(Pacer::new(0).max_queued_bytes(), None);
     assert_eq!(Pacer::new(8_000_000).max_queued_bytes(), Some(64 * 1024));
-    assert_eq!(Pacer::new(16_000_000).max_queued_bytes(), Some(64 * 1024));
-    assert_eq!(Pacer::new(24_000_000).max_queued_bytes(), Some(75_000));
-    assert_eq!(Pacer::new(40_000_000).max_queued_bytes(), Some(125_000));
-    assert_eq!(Pacer::new(60_000_000).max_queued_bytes(), Some(187_500));
-    assert_eq!(Pacer::new(200_000_000).max_queued_bytes(), Some(288 * 1024));
+    assert_eq!(Pacer::new(16_000_000).max_queued_bytes(), Some(80_000));
+    assert_eq!(Pacer::new(24_000_000).max_queued_bytes(), Some(192 * 1024));
+    assert_eq!(Pacer::new(40_000_000).max_queued_bytes(), Some(200_000));
+    assert_eq!(Pacer::new(60_000_000).max_queued_bytes(), Some(300_000));
+    assert_eq!(Pacer::new(200_000_000).max_queued_bytes(), Some(384 * 1024));
 
-    // 2) 60 Mbps（稳态上限 187_500 B，有 120 KB IDR 在途时有效上限 max(187_500, 120_000 + 90_000) = 210_000 B）：
-    //    先入队 1 帧 120 KB IDR (seq=1，100×1200B)，再入队 3 帧 30 KB P 帧 (seq=2, 3, 4，各 25×1200B) 合计 210_000 B <= 210_000 B；
-    //    继续入队 P 帧 seq=5（30 KB）触及字节上限时，必须整帧原子淘汰最旧非 IDR 帧 seq=2，
+    // 2) 60 Mbps（稳态上限 300_000 B，有 120 KB IDR 在途时有效上限 max(300_000, 120_000 + 90_000) = 300_000 B）：
+    //    先入队 1 帧 120 KB IDR (seq=1，100×1200B)，再入队 6 帧 30 KB P 帧 (seq=2..=7，各 25×1200B) 合计 300_000 B <= 300_000 B；
+    //    继续入队 P 帧 seq=8（30 KB）触及字节上限时，必须整帧原子淘汰最旧非 IDR 帧 seq=2，
     //    保护在途 IDR (seq=1) 且零残帧尾片！
     let pkt_payload = 1200 - rc_proto::HEADER_LEN;
     let mut p = Pacer::new(60_000_000);
     for idx in 0..100u16 {
         p.enqueue(make_media_pkt_with_payload(1, idx, 100, true, pkt_payload));
     }
-    for seq in [2u64, 3, 4] {
+    for seq in 2u64..=7 {
         for idx in 0..25u16 {
             p.enqueue(make_media_pkt_with_payload(
                 seq,
@@ -341,16 +341,16 @@ fn pacer_rate_proportional_byte_cap_bounds_backlog_and_evicts_p_frames_atomicall
             ));
         }
     }
-    assert_eq!(p.queued_bytes(), 210_000);
+    assert_eq!(p.queued_bytes(), 300_000);
     assert_eq!(p.queued_idr_bytes, 120_000);
     assert_eq!(p.dropped_packets(), 0);
 
     for idx in 0..25u16 {
-        p.enqueue(make_media_pkt_with_payload(5, idx, 25, false, pkt_payload));
+        p.enqueue(make_media_pkt_with_payload(8, idx, 25, false, pkt_payload));
     }
     assert!(
-        p.queued_bytes() <= 210_000,
-        "queued_bytes={} must stay within 210_000 B IDR-drain cap",
+        p.queued_bytes() <= 300_000,
+        "queued_bytes={} must stay within 300_000 B steady cap",
         p.queued_bytes()
     );
     assert_eq!(
@@ -397,9 +397,9 @@ fn pacer_rate_proportional_byte_cap_bounds_backlog_and_evicts_p_frames_atomicall
         .iter()
         .all(|pkt| MediaHeader::parse(&pkt.data).is_ok_and(|h| h.frame_seq == FrameSeq(10))));
 
-    // 4) 稳态纯 P 帧队列（无在途 IDR）在 24 Mbps 下严格受 75_000 B（25ms）封顶，不膨胀到 384 KiB。
+    // 4) 稳态纯 P 帧队列（无在途 IDR）在 24 Mbps 下严格受 192 KiB（196_608 B）封顶，不膨胀到 384 KiB。
     let mut steady = Pacer::new(24_000_000);
-    for seq in 1..=10u64 {
+    for seq in 1..=16u64 {
         for idx in 0..20u16 {
             steady.enqueue(make_media_pkt_with_payload(
                 seq,
@@ -412,8 +412,8 @@ fn pacer_rate_proportional_byte_cap_bounds_backlog_and_evicts_p_frames_atomicall
     }
     assert_eq!(steady.queued_idr_bytes, 0);
     assert!(
-        steady.queued_bytes() <= 75_000,
-        "steady-state P-frame backlog={} must stay within 25ms (75_000 B)",
+        steady.queued_bytes() <= 192 * 1024,
+        "steady-state P-frame backlog={} must stay within 192 KiB (196_608 B)",
         steady.queued_bytes()
     );
 }
@@ -528,7 +528,7 @@ fn pacer_single_large_idr_exceeding_byte_cap_never_self_evicts() {
     //    必须原子清掉该 P 帧已入队的 163 个头片并拒收剩余尾片——IDR 完好、P 帧 0 残留、
     //    queued_bytes == 300_000、dropped_packets == 180！
     let mut partial_p = Pacer::new(28_000_000);
-    assert_eq!(partial_p.max_queued_bytes(), Some(87_500));
+    assert_eq!(partial_p.max_queued_bytes(), Some(192 * 1024));
     for idx in 0..250u16 {
         partial_p.enqueue(make_media_pkt_with_payload(1, idx, 250, true, pkt_payload));
     }
@@ -551,23 +551,23 @@ fn pacer_single_large_idr_exceeding_byte_cap_never_self_evicts() {
 
 #[test]
 fn pacer_cwnd_rate_cap_throttles_effective_rate_and_queue_budget() {
-    assert_eq!(PACER_MAX_QUEUE_MS, 25);
-    assert_eq!(MIN_PACER_QUEUE_BYTES, 64 * 1024);
-    assert_eq!(MAX_STEADY_PACER_QUEUE_BYTES, 288 * 1024);
+    assert_eq!(PACER_MAX_QUEUE_MS, 40);
+    assert_eq!(MIN_PACER_QUEUE_BYTES, 192 * 1024);
+    assert_eq!(MAX_STEADY_PACER_QUEUE_BYTES, 384 * 1024);
     assert_eq!(MAX_PACER_QUEUE_BYTES, 512 * 1024);
 
     let mut p = Pacer::new(68_000_000);
     assert_eq!(p.effective_rate_bps(), 68_000_000);
-    assert_eq!(p.max_queued_bytes(), Some(212_500));
+    assert_eq!(p.max_queued_bytes(), Some(340_000));
 
     p.set_cwnd_rate_cap(Some(56_000_000));
     assert_eq!(p.effective_rate_bps(), 56_000_000);
-    assert_eq!(p.max_queued_bytes(), Some(175_000));
+    assert_eq!(p.max_queued_bytes(), Some(280_000));
 
     // When target rate is lower than cwnd cap, target rate wins.
     p.set_cwnd_rate_cap(Some(80_000_000));
     assert_eq!(p.effective_rate_bps(), 68_000_000);
-    assert_eq!(p.max_queued_bytes(), Some(212_500));
+    assert_eq!(p.max_queued_bytes(), Some(340_000));
 
     // Clearing cap restores target rate.
     p.set_cwnd_rate_cap(None);
@@ -654,8 +654,8 @@ fn pacer_idr_arriving_behind_started_frame_preserves_started_frame() {
 #[test]
 fn pacer_16mbps_pacing_fits_220kib_idr_and_following_p_frames_without_drops() {
     let pkt_payload = 1200 - rc_proto::HEADER_LEN;
-    let mut p = Pacer::new(16_000_000); // 稳态上限 64 KiB，但在途 IDR 动态叠加 64 KiB 余量保护 P1/P2
-    assert_eq!(p.max_queued_bytes(), Some(64 * 1024));
+    let mut p = Pacer::new(16_000_000); // 16 Mbps -> 40ms = 80_000 B，但在途 IDR 动态叠加余量保护 P1/P2
+    assert_eq!(p.max_queued_bytes(), Some(80_000));
 
     // 188 * 1200 = 225_600 B (>= 220 KiB IDR)
     for idx in 0..188u16 {

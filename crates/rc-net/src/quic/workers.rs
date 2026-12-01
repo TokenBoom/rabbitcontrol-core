@@ -293,9 +293,10 @@ pub(super) fn urgent_writer(
 /// `pacer_worker` 前瞻合并窗口：允许将 250µs 内即将到期的包合批发送，消除 per-packet `wait_timeout(20us)` 抖动。
 pub(super) const PACER_COALESCE_HORIZON: Duration = Duration::from_micros(250);
 
-/// 低中速路径（< 60 Mbps）关闭前瞻合并，避免 P2P/WAN 产生多包微突发；高速 LAN 保留 250µs 合并消除定时器抖动。
+/// 极低速路径（< 12 Mbps）关闭前瞻合并，避免窄带产生微突发；中高速（>= 12 Mbps，含 14–45 Mbps LAN/P2P）
+/// 开启 250µs 合并消除每包 200–600µs OS 定时器唤醒抖动。
 pub(super) fn effective_coalesce_horizon(rate_bps: u64) -> Duration {
-    if rate_bps > 0 && rate_bps < 60_000_000 {
+    if rate_bps > 0 && rate_bps < 12_000_000 {
         Duration::ZERO
     } else {
         PACER_COALESCE_HORIZON

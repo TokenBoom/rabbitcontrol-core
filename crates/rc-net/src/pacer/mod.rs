@@ -83,14 +83,19 @@ pub struct Pacer {
 /// pacer 排队包数上限，避免带宽骤降时排队延迟无界膨胀（按 MTU≈1200B 约 ≤2.4 MiB）。
 pub const MAX_PACER_QUEUE_PACKETS: usize = 2048;
 
-/// pacer 稳态按速率推导队列字节上限的目标排队时长（25ms，严格限制稳态 P 帧 bufferbloat）。
-const PACER_MAX_QUEUE_MS: u128 = 25;
-/// pacer 稳态队列字节上限下限（64 KiB，保障 2–3 帧常规 P 帧完整入队，避免旧 384 KiB 固定底限在 6–12 Mbps 下积压 256ms 延迟）。
-const MIN_PACER_QUEUE_BYTES: usize = 64 * 1024;
-/// pacer 稳态队列字节上限封顶（288 KiB，既高于 256 KiB `BwProbeRequest` 整批线长 `264,448 B` 防启动自淘汰，又将 200 Mbps 排队封顶在 ≤11.8ms）。
-const MAX_STEADY_PACER_QUEUE_BYTES: usize = 288 * 1024;
+/// pacer 稳态按速率推导队列字节上限的目标排队时长（40ms，在编码前背压保护下完整吸收 3-deep 硬件编码在途突发而不破参考链）。
+const PACER_MAX_QUEUE_MS: u128 = 40;
+/// 窄带/拥塞限流（`< 24 Mbps`）下的稳态队列字节下限（64 KiB），避免 WAN/P2P 弱网下产生数百毫秒缓冲膨胀。
+const MIN_LOW_RATE_PACER_QUEUE_BYTES: usize = 64 * 1024;
+/// 启用高刷 192 KiB 稳态保护下限的最低有效速率门槛（24 Mbps）。
+const HIGH_RATE_MIN_QUEUE_THRESHOLD_BPS: u64 = 24_000_000;
+/// 高速路径（`>= 24 Mbps`）稳态队列字节上限下限（192 KiB），确保 3 帧硬件在途 3K@120fps 拖动突发（~96–135 KiB）完整入队排空，
+/// 杜绝 Pacer 自淘汰已编码 P 帧导致的参考链断裂与 IDR 级联风暴；稳态排队由 HostSession 编码前 12ms 背压控制在 48–96 KiB。
+const MIN_PACER_QUEUE_BYTES: usize = 192 * 1024;
+/// pacer 稳态队列字节上限封顶（384 KiB，高于 256 KiB `BwProbeRequest` 整批线长并吸收高码率 3-deep 突发，同时限制高速排队延迟）。
+const MAX_STEADY_PACER_QUEUE_BYTES: usize = 384 * 1024;
 /// 队列中存在在途 IDR 时额外预留给后续 P 帧的动态字节余量上下限（`64–192 KiB`，按 `queued_idr_bytes * 3 / 4` 伸缩），
-/// 保障 220–300 KiB HiDPI 120fps IDR 排空（~40ms，期间约 4–5 帧 P 帧）完整入队不引发断链重传，IDR 排空后立即恢复稳态 25ms 上限。
+/// 保障 220–300 KiB HiDPI 120fps IDR 排空（~40ms，期间约 4–5 帧 P 帧）完整入队不引发断链重传，IDR 排空后立即恢复稳态 40ms 上限。
 const MIN_IDR_HEADROOM_BYTES: usize = 64 * 1024;
 const MAX_IDR_HEADROOM_BYTES: usize = 192 * 1024;
 /// pacer 绝对硬天花板（512 KiB，保护超大单帧 HiDPI IDR 完整入队且防 OOM）。
@@ -143,18 +148,20 @@ impl Pacer {
         if rate == 0 {
             return None;
         }
+        let min_bytes = if rate >= HIGH_RATE_MIN_QUEUE_THRESHOLD_BPS {
+            MIN_PACER_QUEUE_BYTES
+        } else {
+            MIN_LOW_RATE_PACER_QUEUE_BYTES
+        };
         let target_bytes = u128::from(rate).saturating_mul(PACER_MAX_QUEUE_MS) / 8_000;
-        let clamped = target_bytes.clamp(
-            MIN_PACER_QUEUE_BYTES as u128,
-            MAX_STEADY_PACER_QUEUE_BYTES as u128,
-        );
+        let clamped = target_bytes.clamp(min_bytes as u128, MAX_STEADY_PACER_QUEUE_BYTES as u128);
         Some(clamped as usize)
     }
 
     /// 结合在途 IDR 字节的实时队列字节上限：
     /// - 新入队帧是 IDR 或队内无 IDR 时：使用稳态上限 [`Self::max_queued_bytes`]（确保新 IDR 立即淘汰前方陈旧 P 帧）；
     /// - 新入队帧是非 IDR 且队内存在在途 IDR 时：临时放宽至 `queued_idr_bytes + clamp(queued_idr_bytes * 3 / 4, 64 KiB, 192 KiB)`
-    ///   （封顶 [`MAX_PACER_QUEUE_BYTES`]），保护紧随大 IDR 之后的 P 帧免遭断链重传，IDR 排空后立即恢复稳态 25ms 上限。
+    ///   （封顶 [`MAX_PACER_QUEUE_BYTES`]），保护紧随大 IDR 之后的 P 帧免遭断链重传，IDR 排空后立即恢复稳态 40ms 上限。
     fn effective_byte_cap(&self, base_cap: Option<usize>, incoming_is_idr: bool) -> Option<usize> {
         base_cap.map(|cap| {
             if !incoming_is_idr && self.queued_idr_bytes > 0 {

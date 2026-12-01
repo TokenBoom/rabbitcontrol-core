@@ -756,8 +756,11 @@ fn accept_with_handshake_timeout_distinguishes_stopped_endpoint_from_bad_client(
 #[test]
 fn quic_pacer_coalesce_horizon_scales_by_rate_and_wake_handle_interrupts_poll() {
     assert_eq!(effective_coalesce_horizon(8_000_000), Duration::ZERO);
-    assert_eq!(effective_coalesce_horizon(14_000_000), Duration::ZERO);
-    assert_eq!(effective_coalesce_horizon(59_999_999), Duration::ZERO);
+    assert_eq!(effective_coalesce_horizon(11_999_999), Duration::ZERO);
+    assert_eq!(
+        effective_coalesce_horizon(12_000_000),
+        PACER_COALESCE_HORIZON
+    );
     assert_eq!(
         effective_coalesce_horizon(60_000_000),
         PACER_COALESCE_HORIZON
@@ -1111,4 +1114,80 @@ fn wire_seq_wraparound_and_pipeline_rebuild_reset_do_not_inject_false_loss() {
         0.0,
         "管线重建导致 wire_seq 大跳变归零时应重锚定，不得灌入假丢包"
     );
+}
+
+#[test]
+fn fec_recovered_packet_clears_arrival_tracker_without_phantom_nack() {
+    use crate::fec_adapter::FecSender;
+    use crate::reassemble::FrameAssembler;
+    use rc_fec::FecConfig;
+    use rc_proto::{split_frame_with_flags, HeaderFlags, MediaHeader};
+    use rc_types::{FrameKind, FrameSeq, Timestamp};
+
+    let mut sender = FecSender::new(FecConfig::default());
+    let payload: Vec<u8> = (0..6000u32).map(|i| (i % 251) as u8).collect();
+    let pkts = split_frame_with_flags(
+        FrameSeq(7),
+        FrameKind::P,
+        HeaderFlags(HeaderFlags::HAS_WIRE_SEQ),
+        Timestamp(10_000),
+        Timestamp(11_000),
+        42,
+        &payload,
+        1088,
+    );
+    let wire = sender.wrap_frame(FrameSeq(7), pkts, 0.03);
+    assert!(wire.len() >= 6, "expected data + parity packets");
+
+    let mut tracker = ArrivalTracker::new();
+    let mut loss = LossEstimator::new();
+    let mut assembler = FrameAssembler::with_fec(4, true);
+
+    // 丢弃分片 idx=2，其余数据片与冗余片正常到达；冗余片应恢复 idx=2 并回填 ArrivalTracker。
+    let mut recovered_frame = None;
+    for (i, pkt) in wire.iter().enumerate() {
+        if i == 2 {
+            continue;
+        }
+        let (h, body) = MediaHeader::parse_datagram(pkt).expect("valid datagram");
+        if !h.flags.is_parity() {
+            tracker.observe(&h, 10_000, &mut loss);
+        }
+        let (assembled, _) = assembler.push_evicting(&h, body).expect("push");
+        if let Some(frame) = assembled {
+            recovered_frame = Some(frame);
+        } else if h.flags.is_parity() {
+            let (rec, _) = assembler.try_fec_recover_evicting(h.fec_group);
+            if let Some(frame) = rec {
+                recovered_frame = Some(frame);
+            }
+        }
+    }
+    assert!(
+        recovered_frame.is_some(),
+        "FEC must recover single dropped fragment"
+    );
+    let recovered_headers = assembler.drain_fec_recovered_headers();
+    assert_eq!(recovered_headers.len(), 1);
+    assert_eq!(recovered_headers[0].packet_idx, 2);
+    for h in &recovered_headers {
+        tracker.observe(h, 10_500, &mut loss);
+    }
+
+    // 600ms 后结算：FEC 恢复后的帧已完整退表，绝不产生假 NACK / 假丢包。
+    tracker.settle(610_500, &mut loss);
+    assert_eq!(
+        loss.nacks(),
+        0,
+        "FEC-recovered packet must not expire as phantom NACK"
+    );
+    assert_eq!(loss.loss_rate(), 0.0);
+    assert_eq!(tracker.tracked_frames(), 0);
+}
+
+#[test]
+fn asymmetric_transport_config_builds_cleanly_for_both_roles() {
+    let host_cfg = super::endpoint::transport_config_for_role(Role::Host);
+    let ctrl_cfg = super::endpoint::transport_config_for_role(Role::Controller);
+    assert!(!Arc::ptr_eq(&host_cfg, &ctrl_cfg));
 }

@@ -93,12 +93,17 @@ pub struct FrameAssembler {
     ready_pending: BTreeMap<u64, (AssembledFrame, u32)>,
     /// FEC 恢复（数据与冗余分片都在 push 里喂给它）
     fec: FecReceiver,
+    /// 最近经 XOR FEC 恢复出来的媒体包头，供上层同步通知传输层 `ArrivalTracker` 避免过期误记 NACK。
+    fec_recovered_headers: Vec<MediaHeader>,
     /// 最近一次 gc 注入的时钟（也用作包到达时刻的采样）
     last_now_us: u32,
     /// 已结案（交付或 gc 判丢）的最大帧序号：更老帧的迟到分片直接拒收，
     /// 否则被判丢的帧会被残余分片「复活」，占用并发名额。
     highest_retired: Option<u64>,
 }
+
+/// 单次 FEC 恢复记录队列容量上限，防止未消费 `drain_fec_recovered_headers()` 的调用方无限堆积。
+const MAX_FEC_RECOVERED_HEADERS: usize = 256;
 
 impl FrameAssembler {
     /// 构造。`max_concurrent_frames` 默认传 [`DEFAULT_MAX_CONCURRENT_FRAMES`]。
@@ -116,6 +121,7 @@ impl FrameAssembler {
             frames: HashMap::new(),
             ready_pending: BTreeMap::new(),
             fec: FecReceiver::new(),
+            fec_recovered_headers: Vec::new(),
             last_now_us: 0,
             highest_retired: None,
         }
@@ -149,9 +155,21 @@ impl FrameAssembler {
             return (None, Vec::new());
         };
         match MediaHeader::parse_datagram(&wire) {
-            Ok((h, payload)) => self.insert_packet_evicting(&h, payload),
+            Ok((h, payload)) => {
+                if self.fec_recovered_headers.len() >= MAX_FEC_RECOVERED_HEADERS {
+                    let drop_cnt = self.fec_recovered_headers.len() + 1 - MAX_FEC_RECOVERED_HEADERS;
+                    self.fec_recovered_headers.drain(..drop_cnt);
+                }
+                self.fec_recovered_headers.push(h);
+                self.insert_packet_evicting(&h, payload)
+            }
             Err(_) => (None, Vec::new()),
         }
+    }
+
+    /// 取出最近经 XOR FEC 恢复出来的媒体包头列表（供上层消除传输层丢包追踪误计 NACK）。
+    pub fn drain_fec_recovered_headers(&mut self) -> Vec<MediaHeader> {
+        std::mem::take(&mut self.fec_recovered_headers)
     }
 
     /// 请求 FEC 恢复（与 [`Self::push`] 配对的非淘汰立即交付语义）。
@@ -361,6 +379,7 @@ impl FrameAssembler {
 
     /// 清空全部在途残帧（停机兜底用），返回按帧序号升序排列的 `(FrameSeq, capture_ts)`。
     pub fn drain_in_flight(&mut self) -> Vec<(FrameSeq, Timestamp)> {
+        self.fec_recovered_headers.clear();
         let mut keys: Vec<u64> = self.frames.keys().copied().collect();
         keys.sort_unstable();
         let mut out = Vec::with_capacity(keys.len() + self.ready_pending.len());

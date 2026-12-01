@@ -68,6 +68,9 @@ pub const CLIENT_PEER_IDLE_TIMEOUT_US: u64 = 6_000_000;
 /// 立即发出 `ProbePing` 后 2s 内未收到任何对端数据包即判为断链。
 pub const CLIENT_FAST_PROBE_TIMEOUT_US: u64 = 2_000_000;
 
+/// `transport.stats()` 缓存刷新间隔（10ms）：避免 120Hz 高频 tick 每拍多次争抢 `quinn` 连接全局锁。
+const NET_STATS_CACHE_INTERVAL: Duration = Duration::from_millis(10);
+
 /// 控制端会话配置。
 pub struct ClientSessionConfig {
     /// 对端（被控端）地址。
@@ -172,6 +175,8 @@ pub struct ClientSession {
     max_reassembly_depth: u32,
     /// 最近一拍的 NetStats 快照（停机后 transport 丢弃，报告取缓存）。
     net_stats_cache: rc_net::NetStats,
+    /// 最近一次刷新 `net_stats_cache` 的单调时刻（10ms 节流，避免高频锁争用）。
+    last_net_stats_at: Option<Instant>,
     /// 每帧媒体包头 `(capture_ts, encode_done_ts)`（host 域；报告换算用，
     /// 容量上限 `FRAME_HEADER_CAP`，超出淘汰最旧）。
     frame_headers: std::collections::BTreeMap<u64, (u32, u32)>,
@@ -428,6 +433,7 @@ impl ClientSession {
             input_one_way_samples: Vec::new(),
             max_reassembly_depth: 0,
             net_stats_cache: rc_net::NetStats::default(),
+            last_net_stats_at: None,
             frame_headers: std::collections::BTreeMap::new(),
             recovery_pending_since_us: None,
             recovery_ms: None,
@@ -574,6 +580,12 @@ impl ClientSession {
         // ② poll 分发。修复卡 B-1：poll 错误不再 `?` 裸上抛（会卡死在
         // Streaming、绕过 S6/S8「先完整停机再返回 Err」的纪律）——置脏
         // 跳出分发，尾部 stop_with 完整停机序列后才返回 Err。
+        // 若输入合批器仍有未冲刷移动事件，将本拍 poll 上限收紧至 1ms 以便及时发包、消除拖动滞后。
+        let effective_poll_budget = if self.input.has_pending() {
+            poll_budget.min(Duration::from_millis(1))
+        } else {
+            poll_budget
+        };
         let mut bye: Option<ByeReason> = None;
         let mut disconnected = false;
         let mut first_err: Option<Error> = None;
@@ -582,7 +594,7 @@ impl ClientSession {
             .transport
             .as_mut()
             .expect("Streaming implies transport")
-            .poll(poll_budget)
+            .poll(effective_poll_budget)
         {
             Ok(events) => events,
             Err(e) => {
@@ -652,12 +664,18 @@ impl ClientSession {
         }
 
         // T18：重组表深度峰值采样（gc 之前的瞬时在途数才是真实峰值）与
-        // NetStats 快照（停机后 transport 丢弃，报告读缓存）。
+        // NetStats 快照（停机后 transport 丢弃，报告读缓存；10ms 节流避免高刷每拍抢 quinn 锁）。
         self.max_reassembly_depth = self
             .max_reassembly_depth
             .max(self.tracker.in_flight() as u32);
-        if let Some(t) = self.transport.as_ref() {
-            self.net_stats_cache = t.stats();
+        let refresh_stats = self.last_net_stats_at.map_or(true, |last| {
+            now.saturating_duration_since(last) >= NET_STATS_CACHE_INTERVAL
+        });
+        if refresh_stats {
+            if let Some(t) = self.transport.as_ref() {
+                self.net_stats_cache = t.stats();
+                self.last_net_stats_at = Some(now);
+            }
         }
 
         // ③ 拍末（T16 接线，顺序按任务卡 W 节）：解码器/看门狗触发 →

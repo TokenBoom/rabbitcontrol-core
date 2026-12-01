@@ -194,6 +194,12 @@ pub trait Transport: Send {
     fn max_media_payload_hint(&self) -> Option<usize> {
         None
     }
+
+    /// 通知传输层接收端丢包追踪器：指定媒体分片已由应用层 XOR FEC 无损恢复。
+    ///
+    /// [`quic::QuicTransport`] 将其记入 `ArrivalTracker` 已到达槽位，避免已恢复分片
+    /// 在 500ms 后过期仍被记为 NACK，进而虚高 HUD 丢包率并触发 `DirectBweController` 误降码率。
+    fn notify_fec_recovered(&mut self, _header: &rc_proto::MediaHeader) {}
 }
 
 /// 从传输层收到的事件。

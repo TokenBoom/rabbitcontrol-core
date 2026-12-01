@@ -118,6 +118,7 @@ impl ClientSession {
         }
         self.rstats.disconnects += 1;
         self.transport = None; // 死连接即弃；重连开新连接
+        self.last_net_stats_at = None;
         self.auth_phase = AuthPhase::Idle;
         self.tool_rx.clear();
         self.audio_ctrl_rx = None;
@@ -233,6 +234,7 @@ impl ClientSession {
             // 状态机的自愈轮次（默认 5 次）就是为这种瞬态准备的。
             let attempt = self.open_connection().and_then(|t| {
                 self.transport = Some(t);
+                self.last_net_stats_at = None;
                 match self.reconnect_phase {
                     ReconnectPhase::FreshPending => self.send_fresh_hello(now_us),
                     _ => self.send_reconnect_request(),
@@ -289,6 +291,7 @@ impl ClientSession {
             p.shutdown();
         }
         self.transport = None; // host 已关：丢弃残余连接
+        self.last_net_stats_at = None;
         self.auth_phase = AuthPhase::Idle;
         self.tool_rx.clear();
         self.audio_ctrl_rx = None;
@@ -535,6 +538,8 @@ impl ClientSession {
                         self.audio_ctrl_rx = None;
                         self.tool_rx_overflow_dropped = 0;
                         self.audio_rx.clear();
+                        self.net_stats_cache = rc_net::NetStats::default();
+                        self.last_net_stats_at = None;
                         self.note_peer_rx(now_us);
                         if let Err(e) = self.maybe_send_controller_meta() {
                             let stop = StopReason::Disconnected(format!(
@@ -757,6 +762,10 @@ impl ClientSession {
         self.audio_ctrl_rx = None;
         self.audio_rx.clear();
         self.clear_peer_liveness();
+        if let Some(t) = self.transport.as_ref() {
+            self.net_stats_cache = t.stats();
+        }
+        self.last_net_stats_at = None;
         self.closed_reason = Some(reason);
         self.state = SessionState::Closed;
         self.transport = None;

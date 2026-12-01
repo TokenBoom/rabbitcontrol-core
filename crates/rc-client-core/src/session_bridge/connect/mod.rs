@@ -180,7 +180,8 @@ impl ConnectEnv<'_> {
                 queue: Arc::clone(&self.input_rx),
                 watch_only: Arc::clone(&self.live_watch_only),
             }),
-            input_window: rc_input::DEFAULT_WINDOW,
+            // 控制端前端已做指针合批，Rust 侧收紧至 1ms 消除双重 4ms 合批相位拍频与拖动滞后。
+            input_window: Duration::from_millis(1),
             auth: ClientAuthConfig {
                 password: self.cfg.password.clone(),
                 owner_signer: self.cfg.owner_signer.clone(),

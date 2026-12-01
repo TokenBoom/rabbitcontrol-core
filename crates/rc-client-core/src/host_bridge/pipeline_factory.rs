@@ -459,6 +459,10 @@ impl Transport for CancellableHostTransport {
         self.inner.rx_loss_counters()
     }
 
+    fn notify_fec_recovered(&mut self, header: &rc_proto::MediaHeader) {
+        self.inner.notify_fec_recovered(header);
+    }
+
     fn tx_loss_rate(&self) -> f32 {
         self.inner.tx_loss_rate()
     }

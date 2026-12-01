@@ -42,7 +42,7 @@
 //! quinn 里 datagram 的「接收开关」与「尺寸协商」是同一个旋钮：
 //! `TransportConfig::datagram_receive_buffer_size(Some(n))`——非 0 才会收
 //! datagram，同时把 `max_datagram_frame_size = min(n, u16::MAX)` 协商给对端。
-//! 两端的 [`endpoint::transport_config`] 都设置了它。应用层的尺寸纪律由
+//! 两端的 [`endpoint::transport_config_for_role`] 都设置了它。应用层的尺寸纪律由
 //! [`QUIC_OVERHEAD`] 预算强制：单个数据报（含 `rc-proto` 包头）≤ `mtu - 48`。
 
 mod cc;
@@ -819,6 +819,15 @@ impl Transport for QuicTransport {
     fn rx_loss_counters(&self) -> Option<(u64, u64)> {
         let loss = self.loss.lock().expect("loss");
         Some((loss.arrivals(), loss.nacks()))
+    }
+
+    fn notify_fec_recovered(&mut self, header: &MediaHeader) {
+        if header.flags.is_parity() {
+            return;
+        }
+        let now_us = self.now_us();
+        let mut loss = self.loss.lock().expect("loss");
+        self.recv_track.observe(header, now_us, &mut loss);
     }
 
     fn tx_loss_rate(&self) -> f32 {

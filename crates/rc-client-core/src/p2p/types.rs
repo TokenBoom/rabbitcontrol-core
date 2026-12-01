@@ -322,6 +322,10 @@ impl Transport for P2pQuicConnection {
         self.transport.rx_loss_counters()
     }
 
+    fn notify_fec_recovered(&mut self, header: &rc_proto::MediaHeader) {
+        self.transport.notify_fec_recovered(header);
+    }
+
     fn tx_loss_rate(&self) -> f32 {
         self.transport.tx_loss_rate()
     }

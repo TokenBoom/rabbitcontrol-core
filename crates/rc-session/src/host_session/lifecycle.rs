@@ -84,7 +84,8 @@ impl HostSession {
                     }
                     if !r.busy && self.pipeline_alive {
                         if let Some(p) = self.pipeline.as_ref() {
-                            p.wait_event(Duration::from_millis(10));
+                            // 将独立 run() 空闲等待收敛至 1ms（原 10ms 对传输层入站鼠标拖拽失明），避免拖拽首包卡顿。
+                            p.wait_event(Duration::from_millis(1));
                         }
                     }
                 }
