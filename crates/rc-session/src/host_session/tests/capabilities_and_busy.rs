@@ -632,13 +632,13 @@ fn host_fec_loss_hysteresis_zero_overhead_and_deadband() {
     .expect("with_parts");
     host.handshake().expect("handshake");
 
-    // 1) 洁净链路（0.0% / 0.4% <= 0.5%）：fec_active=false，发出零个 PARITY 包。
-    loss_bits.store(0.004f32.to_bits(), Ordering::Relaxed);
+    // 1) 洁净链路（0.0% <= 0.05%）：fec_active=false，发出零个 PARITY 包。
+    loss_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
     for _ in 0..8 {
         host.tick(Duration::ZERO).expect("tick clean");
         host.pipeline().wait_event(Duration::from_millis(5));
     }
-    assert!(!host.fec_active(), "0.4% <= 0.5% 不得激活 FEC");
+    assert!(!host.fec_active(), "0.0% 洁净链路不得激活 FEC");
     assert_eq!(host.pipeline().fec_loss_rate(), 0.0);
     assert!(
         handle
@@ -651,14 +651,14 @@ fn host_fec_loss_hysteresis_zero_overhead_and_deadband() {
         "fec_active=false 时绝不得发送任何 PARITY 包"
     );
 
-    // 2) 升至 3% 丢包：平滑越过 1.0% 后开启 FEC，随后发出 PARITY 包。
-    loss_bits.store(0.03f32.to_bits(), Ordering::Relaxed);
+    // 2) 升至 0.4% 无线稳态微丢包：平滑越过 0.20% 后主动开启轻度 FEC，随后发出 PARITY 包。
+    loss_bits.store(0.004f32.to_bits(), Ordering::Relaxed);
     for _ in 0..10 {
-        host.tick(Duration::ZERO).expect("tick 3%");
+        host.tick(Duration::ZERO).expect("tick 0.4%");
         host.pipeline().wait_event(Duration::from_millis(5));
     }
-    assert!(host.fec_active(), "3% 丢包必须激活 FEC");
-    assert!(host.pipeline().fec_loss_rate() >= 0.01);
+    assert!(host.fec_active(), "0.4% 无线微丢包必须激活轻度 FEC");
+    assert!(host.pipeline().fec_loss_rate() >= 0.002);
     let sent_before_deadband = handle.datagrams_sent().len();
     assert!(
         handle.datagrams_sent()[..]
@@ -670,22 +670,22 @@ fn host_fec_loss_hysteresis_zero_overhead_and_deadband() {
         "FEC 开启后对 >=4 片帧应发出 PARITY 包"
     );
 
-    // 3) 跌入死区（0.7%，介于 0.5% 与 1.0% 之间）：保持激活不抖动。
-    loss_bits.store(0.007f32.to_bits(), Ordering::Relaxed);
+    // 3) 跌入死区（0.10%，介于 0.05% 与 0.20% 之间）：保持激活不抖动。
+    loss_bits.store(0.001f32.to_bits(), Ordering::Relaxed);
     for _ in 0..30 {
         host.tick(Duration::ZERO).expect("tick deadband");
     }
     assert!(
         host.fec_active(),
-        "死区 0.7% 内应维持开启，防止来回切换抖动"
+        "死区 0.10% 内应维持开启，防止来回切换抖动"
     );
 
-    // 4) 恢复洁净（0.0%）：平滑回落至 <= 0.5% 后关闭 FEC，后续帧零冗余。
+    // 4) 恢复洁净（0.0%）：平滑回落至 <= 0.05% 后关闭 FEC，后续帧零冗余。
     loss_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
     for _ in 0..30 {
         host.tick(Duration::ZERO).expect("tick recover");
     }
-    assert!(!host.fec_active(), "回落至 <= 0.5% 后应关闭 FEC");
+    assert!(!host.fec_active(), "回落至 <= 0.05% 后应关闭 FEC");
     assert_eq!(host.pipeline().fec_loss_rate(), 0.0);
     let idx_after_off = handle.datagrams_sent().len().max(sent_before_deadband);
     for _ in 0..5 {

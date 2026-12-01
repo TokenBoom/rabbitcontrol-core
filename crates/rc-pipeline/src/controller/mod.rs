@@ -195,7 +195,7 @@ impl ControllerPipeline {
         let stream_resolution = Arc::new(AtomicU64::new(pack_resolution(cfg.resolution)));
         let active_codec = cfg.codec;
         let async_queue_cap = if cfg.fps >= 90 {
-            3
+            4
         } else {
             ASYNC_DECODE_QUEUE_CAP
         };
@@ -255,7 +255,8 @@ impl ControllerPipeline {
             }
         };
 
-        // 高刷（>=90fps）重组并发窗口与异步解码排队上限对齐为 3 帧，确保 IDR + 2 帧 P 帧同拍凑齐时不会溢出解码队列触发假断链。
+        // 高刷（>=90fps）重组并发窗口保持 3 帧（25ms @ 120fps，配合 20ms 无线乱序宽限），
+        // 异步解码队列留出 4 槽余量（总深 6），确保即使已有 1 帧驻留解码队列，3 帧 `drain_ready()` 同拍交付也绝不溢链。
         let max_concurrent_frames = if cfg.fps >= 90 {
             3
         } else {
@@ -310,6 +311,20 @@ impl ControllerPipeline {
         self.cfg.resolution = resolution;
         self.stream_resolution
             .store(pack_resolution(resolution), Ordering::Release);
+    }
+
+    /// 同步最新接收流目标帧率（供会话中途 60→120fps 切换时同步放大 `FrameAssembler` 并发槽位与解码队深）。
+    pub fn update_stream_fps(&mut self, fps: u32) {
+        if fps == 0 {
+            return;
+        }
+        self.cfg.fps = fps;
+        let max_concurrent = if fps >= 90 {
+            3
+        } else {
+            DEFAULT_MAX_CONCURRENT_FRAMES
+        };
+        self.assembler.set_max_concurrent_frames(max_concurrent);
     }
 
     /// 取出最近经 XOR FEC 恢复出的媒体分片包头（供会话层同步更新传输层丢包追踪，避免已恢复分片过期误记 NACK）。
@@ -557,15 +572,21 @@ impl ControllerPipeline {
                 recovered
             }
         };
+        let mut delivered_idr_this_call = false;
         if let Some(frame) = assembled {
+            delivered_idr_this_call |= frame.kind == FrameKind::Idr;
             if self.deliver_assembled_frame(frame, now_us)? {
                 presented_now = true;
             }
         }
         for ready in self.assembler.drain_ready() {
+            delivered_idr_this_call |= ready.kind == FrameKind::Idr;
             if self.deliver_assembled_frame(ready, now_us)? {
                 presented_now = true;
             }
+        }
+        if delivered_idr_this_call {
+            self.highest_delivered_is_idr = true;
         }
         Ok(presented_now)
     }
@@ -713,7 +734,7 @@ impl ControllerPipeline {
                     codec,
                 };
                 let (async_queue_cap, async_total_cap) = if self.cfg.fps >= 90 {
-                    (3usize, 5usize)
+                    (4usize, 6usize)
                 } else {
                     (ASYNC_DECODE_QUEUE_CAP, ASYNC_DECODE_TOTAL_CAP)
                 };

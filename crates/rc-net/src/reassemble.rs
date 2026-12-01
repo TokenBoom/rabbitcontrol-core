@@ -35,12 +35,16 @@ pub const DEFAULT_MAX_CONCURRENT_FRAMES: usize = 2;
 /// 超过该时长仍未凑齐的帧被 gc 丢弃（N6）。
 pub const FRAME_STALE_US: u32 = 500_000;
 
-/// 当更新的 P 帧先于更老的在途残帧收齐时的短乱序宽限窗口（微秒，8 ms）。
+/// 当更新的 P 帧先于更老的在途残帧收齐时的短乱序宽限窗口（微秒，20 ms）。
 ///
-/// 120 fps 下单帧周期 8.33 ms；在局域网/Wi-Fi/QUIC 微乱序场景中，单包 P 帧可能比前序多包 IDR
-/// 尾包早到 0.1–3 ms。若立刻淘汰旧 IDR 并交付 P 帧，会造成「旧 IDR 被杀 + 新 P 帧缺参考被丢」的双杀。
-/// 保留 ≤8 ms 的有界保序宽限，可让轻微乱序下两帧完整按序上屏；若旧帧确实丢包，8 ms 后迅速淘汰恢复。
-pub const REORDER_GRACE_US: u32 = 8_000;
+/// 在 7–15 ms RTT Wi-Fi LAN 下，单包无线重传/抖动常在 10–18 ms，原 8 ms 宽限会在剩余分片与
+/// FEC 校验包仍在途时提前腰斩残帧（表现为 `ev_stale=1 + late_ev>0`）进而触发 250 ms IDR 黑窗。
+/// 正常无丢包帧 `ready_pending` 为空，本宽限零额外延迟；仅在确实缺片且新帧到达时最多宽限 20 ms。
+pub const REORDER_GRACE_US: u32 = 20_000;
+
+/// 活跃在途 IDR 关键帧的乱序/突发宽限窗口（微秒，30 ms）：
+/// 单张 3K IDR 跨 150–250 个数据报且丢失代价高达 250 ms 重传黑窗，宽限适度放宽至 30 ms。
+pub const IDR_REORDER_GRACE_US: u32 = 30_000;
 
 /// 凑齐后交付的完整帧。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,6 +129,11 @@ impl FrameAssembler {
             last_now_us: 0,
             highest_retired: None,
         }
+    }
+
+    /// 运行期调整重组表并发帧槽位上限（供会话中途 60→120fps 切换时同步放大，不丢弃已在途残帧）。
+    pub fn set_max_concurrent_frames(&mut self, max_concurrent_frames: usize) {
+        self.max_concurrent_frames = max_concurrent_frames.max(1);
     }
 
     /// 投入一个已解析的包。返回 `Some(完整帧)` 表示该帧已齐。
@@ -271,7 +280,7 @@ impl FrameAssembler {
                 && victim_from_frames.is_some_and(|oldest| {
                     self.frames.get(&oldest).is_some_and(|p| {
                         p.kind == FrameKind::Idr
-                            && self.last_now_us.wrapping_sub(p.last_seen_us) <= REORDER_GRACE_US
+                            && self.last_now_us.wrapping_sub(p.last_seen_us) <= IDR_REORDER_GRACE_US
                     })
                 });
             if protect_oldest_idr {
@@ -403,25 +412,29 @@ impl FrameAssembler {
     /// 同 [`Self::gc`]，但同时返回每条超时帧的 `capture_ts` 供 trace 记账。
     ///
     /// 除常规 [`FRAME_STALE_US`]（500 ms）超时外，若已有更新的完整 P 帧在 `ready_pending` 中
-    /// 等待更老残帧超过 [`REORDER_GRACE_US`]（8 ms），也会立刻淘汰被阻塞的更老残帧，
-    /// 避免真丢包场景下无谓等待 500 ms。
+    /// 等待更老残帧，直接按该更老残帧自身停滞时长（`last_seen_us` 超过 [`IDR_REORDER_GRACE_US`]
+    /// / [`REORDER_GRACE_US`]）或暂存帧等待超宽限即刻淘汰，杜绝死残帧多滞留一个宽限周期。
     pub fn gc_with_capture_ts(&mut self, now_us: u32) -> Vec<(FrameSeq, Timestamp)> {
         self.last_now_us = now_us;
-        let reorder_cutoff = self
+        let first_ready = self
             .ready_pending
             .iter()
             .next()
-            .and_then(|(&r_seq, &(_, r_at))| {
-                (now_us.wrapping_sub(r_at) > REORDER_GRACE_US).then_some(r_seq)
-            });
+            .map(|(&r_seq, &(_, r_at))| (r_seq, r_at));
         let mut dropped: Vec<(FrameSeq, Timestamp)> = Vec::new();
         self.frames.retain(|seq, f| {
             let stale_500ms = now_us.wrapping_sub(f.first_seen_us) > FRAME_STALE_US;
-            // 若旧帧是正在持续收包的活跃 IDR（距上次收包仍在 8ms 宽限内），不因更晚 P 帧等待而腰斩；
-            // 一旦真丢包停滞超过 8ms（`last_seen_us` 超宽限），立即淘汰解除阻塞。
-            let active_idr =
-                f.kind == FrameKind::Idr && now_us.wrapping_sub(f.last_seen_us) <= REORDER_GRACE_US;
-            let stale_reorder = reorder_cutoff.is_some_and(|cut| *seq < cut) && !active_idr;
+            let stale_reorder = first_ready.is_some_and(|(r_seq, r_at)| {
+                if *seq >= r_seq {
+                    return false;
+                }
+                if f.kind == FrameKind::Idr {
+                    now_us.wrapping_sub(f.last_seen_us) > IDR_REORDER_GRACE_US
+                } else {
+                    now_us.wrapping_sub(f.last_seen_us) > REORDER_GRACE_US
+                        || now_us.wrapping_sub(r_at) > REORDER_GRACE_US
+                }
+            });
             let stale = stale_500ms || stale_reorder;
             if stale {
                 dropped.push((FrameSeq(*seq), f.capture_ts));
@@ -493,12 +506,19 @@ impl FrameAssembler {
             self.retire(seq);
             return Some(frame);
         }
-        // 先清理已经超过乱序宽限窗口（> 8ms 无新包到达）的更老残帧：真实丢包不再无谓等待。
+        // 先清理已经超过乱序宽限窗口（P 帧 20ms / 活跃 IDR 30ms 无新包到达）的更老残帧：真实丢包不再无谓等待。
         let now_us = self.last_now_us;
         let mut expired_older: Vec<u64> = self
             .frames
             .iter()
-            .filter(|(&k, p)| k < seq && now_us.wrapping_sub(p.last_seen_us) > REORDER_GRACE_US)
+            .filter(|(&k, p)| {
+                let grace = if p.kind == FrameKind::Idr {
+                    IDR_REORDER_GRACE_US
+                } else {
+                    REORDER_GRACE_US
+                };
+                k < seq && now_us.wrapping_sub(p.last_seen_us) > grace
+            })
             .map(|(&k, _)| k)
             .collect();
         expired_older.sort_unstable();

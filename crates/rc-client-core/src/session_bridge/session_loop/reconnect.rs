@@ -141,20 +141,25 @@ impl SessionLoopState<'_> {
                 );
             }
         }
-        if let Some(n) = self.client.negotiated() {
-            self.hud_width = n.width;
-            self.hud_height = n.height;
-            if n.fps > 0 {
-                self.current_fps = n.fps;
-                self.sync_renderer_pacing_disabled();
+        let is_rebuilt = matches!(outcome, ReconnectOutcome::Rebuilt);
+        if is_rebuilt || self.current_fps == 0 {
+            if let Some(n) = self.client.negotiated() {
+                self.hud_width = n.width;
+                self.hud_height = n.height;
+                if n.fps > 0 {
+                    self.current_fps = n.fps;
+                    self.sync_renderer_pacing_disabled();
+                }
             }
         }
-        let is_rebuilt = matches!(outcome, ReconnectOutcome::Rebuilt);
         if is_rebuilt {
             let now = Instant::now();
             if self.hud_width > 0 && self.hud_height > 0 {
                 self.client
                     .update_stream_resolution(self.hud_width, self.hud_height);
+            }
+            if self.current_fps > 0 {
+                self.client.update_stream_fps(self.current_fps);
             }
             if let Some(manual_bps) = self.last_manual_bitrate_bps {
                 self.client.set_manual_bitrate_cap(manual_bps);

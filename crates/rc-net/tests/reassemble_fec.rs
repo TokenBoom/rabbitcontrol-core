@@ -96,17 +96,42 @@ fn zero_and_half_percent_loss_emit_no_parity_and_120_pkt_idr_recovers_three_subg
         sender.wrap_frame(FrameSeq(5), pkts_p_low, 0.015).len(),
         120 + 15
     );
+    // 0.5% low-loss Wi-Fi tier (< 1%): P-frame uses light 12-pkt sub-groups (10 parities, ~8% overhead).
+    let pkts_p_micro = split_frame_with_flags(
+        FrameSeq(6),
+        FrameKind::P,
+        flags,
+        Timestamp(11_000),
+        Timestamp(12_000),
+        0,
+        &payload,
+        1088,
+    );
+    assert_eq!(
+        sender.wrap_frame(FrameSeq(6), pkts_p_micro, 0.005).len(),
+        120 + 10
+    );
+
+    // Parity packets are interleaved right after each 4-packet sub-group (index 4, 9, 14, ...).
+    assert!(
+        parse(&wire[4]).0.flags.is_parity(),
+        "parity of block 0 must be interleaved immediately after its 4 data packets"
+    );
+    assert!(
+        parse(&wire[9]).0.flags.is_parity(),
+        "parity of block 1 must be interleaved immediately after its 4 data packets"
+    );
 
     // Drop 3 data packets in 3 distinct 4-packet sub-groups: idx 1 (group 0), idx 33 (group 8), idx 119 (group 29).
-    let drop_indices = [1usize, 33, 119];
+    let drop_indices = [1u16, 33, 119];
     let mut asm = FrameAssembler::with_fec(DEFAULT_MAX_CONCURRENT_FRAMES, true);
     asm.gc(0);
     let mut recovered_frame = None;
-    for (i, pkt) in wire.iter().enumerate() {
-        if i < 120 && drop_indices.contains(&i) {
+    for pkt in &wire {
+        let (h, p) = parse(pkt);
+        if !h.flags.is_parity() && drop_indices.contains(&h.packet_idx) {
             continue;
         }
-        let (h, p) = parse(pkt);
         let (direct, _) = asm.push_evicting(&h, p).expect("push ok");
         assert!(
             direct.is_none(),

@@ -251,6 +251,13 @@ impl ClientSession {
         }
     }
 
+    /// 同步最新接收流目标帧率到解码管线，确保中途 60→120fps 切换时同步放大重组并发槽位与解码队深。
+    pub fn update_stream_fps(&mut self, fps: u32) {
+        if let Some(ref mut pipe) = self.pipeline {
+            pipe.update_stream_fps(fps);
+        }
+    }
+
     /// 在不断开会话的前提下原地替换控制端渲染/解码管线（仅 [`SessionState::Streaming`] 允许）。
     ///
     /// 对旧管线执行 `finish_in_flight()` + `shutdown()` 并累加已上屏帧数后替换为新 `pipeline`

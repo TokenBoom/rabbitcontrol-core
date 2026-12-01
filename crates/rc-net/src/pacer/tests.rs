@@ -963,3 +963,39 @@ fn pacer_retry_idr_behind_started_idr_never_self_abandons() {
         .all(|pkt| pkt.frame_seq == Some(FrameSeq(101))));
     assert_eq!(p.abandoned_frame_seq, None);
 }
+
+#[test]
+fn pacer_disables_coalescing_for_idr_packets_to_prevent_wifi_ap_bursts() {
+    let pkt_payload = 1200 - rc_proto::HEADER_LEN;
+    let mut p = Pacer::new(45_000_000); // 1200 B 间隔 = 214µs (< 250µs 合批窗)
+    for idx in 0..4u16 {
+        p.enqueue(make_media_pkt_with_payload(1, idx, 4, true, pkt_payload));
+    }
+    let t0 = Instant::now();
+    let mut out = Vec::new();
+    p.poll_coalesced_into(t0, Duration::from_micros(250), &mut out);
+    assert_eq!(
+        out.len(),
+        1,
+        "IDR 首拍必须禁用 250µs 合批微突发，仅放行 1 包"
+    );
+
+    // 对比：普通 P 帧保持 250µs 合批（214µs 间隔下首拍放行 2 包）。
+    let mut p_norm = Pacer::new(45_000_000);
+    for idx in 0..4u16 {
+        p_norm.enqueue(make_media_pkt_with_payload(2, idx, 4, false, pkt_payload));
+    }
+    out.clear();
+    p_norm.poll_coalesced_into(t0, Duration::from_micros(250), &mut out);
+    assert_eq!(out.len(), 2, "普通 P 帧仍保持 250µs 合批消除定时抖动");
+
+    // 边界：P 帧之后紧跟 IDR 包时，P 帧合批绝不得提前把未到期的 IDR 首包一并拽出。
+    let mut p_mix = Pacer::new(45_000_000);
+    p_mix.enqueue(make_media_pkt_with_payload(3, 0, 1, false, pkt_payload));
+    p_mix.enqueue(make_media_pkt_with_payload(4, 0, 2, true, pkt_payload));
+    p_mix.enqueue(make_media_pkt_with_payload(4, 1, 2, true, pkt_payload));
+    out.clear();
+    p_mix.poll_coalesced_into(t0, Duration::from_micros(250), &mut out);
+    assert_eq!(out.len(), 1, "P 帧后紧随的 IDR 不得被前瞻合批提前拽出");
+    assert!(!out[0].is_idr);
+}

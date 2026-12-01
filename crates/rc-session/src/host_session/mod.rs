@@ -898,10 +898,14 @@ impl HostSession {
         }
     }
 
-    /// 采样底层传输丢包率并按滞回死区（`<= 0.5%` 置 0、`>= 1.0%` 开启）输出生效 FEC 丢包率。
+    /// 采样底层传输丢包率并按滞回死区（`<= 0.05%` 置 0、`>= 0.20%` 开启）输出生效 FEC 丢包率。
+    ///
+    /// 实测家庭/办公 Wi-Fi LAN 稳态存在 `0.2%–0.9%` 随机微丢包：原 `1.0%` 门槛使 FEC 长期关闭，
+    /// 任一随机单包丢失即破链触发 200–300 KB IDR 突发；降至 `0.20%` 后配 `FecSender` 12 包轻冗余（~8% 开销），
+    /// 彻底吸收无线随机单包丢弃，同时 `0.00%` 洁净有线链路仍保持零 FEC 开销。
     pub(super) fn update_fec_loss_rate(&mut self) -> f32 {
-        const FEC_DISABLE_THRESHOLD: f32 = 0.005;
-        const FEC_ENABLE_THRESHOLD: f32 = 0.01;
+        const FEC_DISABLE_THRESHOLD: f32 = 0.0005;
+        const FEC_ENABLE_THRESHOLD: f32 = 0.002;
         const LOSS_EMA_ALPHA: f32 = 0.25;
 
         let raw = self.transport.as_ref().map_or(0.0, |t| t.tx_loss_rate());

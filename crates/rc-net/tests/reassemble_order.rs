@@ -1,6 +1,8 @@
 //! `FrameAssembler` 在线保序宽限、2 槽在途 IDR 保护与淘汰语义回归测试。
 
-use rc_net::reassemble::{FrameAssembler, DEFAULT_MAX_CONCURRENT_FRAMES, REORDER_GRACE_US};
+use rc_net::reassemble::{
+    FrameAssembler, DEFAULT_MAX_CONCURRENT_FRAMES, IDR_REORDER_GRACE_US, REORDER_GRACE_US,
+};
 use rc_proto::{split_frame, MediaHeader};
 use rc_types::{FrameKind, FrameSeq, Timestamp};
 
@@ -224,15 +226,48 @@ fn out_of_order_p_frame_evicts_truly_lost_older_frame_after_reorder_grace() {
     let (hp, bp) = parse(&p_pkts[0]);
     assert!(a.push_evicting(&hp, bp).unwrap().0.is_none());
 
-    assert!(a.gc_with_capture_ts(2_000 + REORDER_GRACE_US).is_empty());
+    // 活跃 IDR 使用 IDR_REORDER_GRACE_US (30ms) 宽限，宽限内不误杀，越过即刻淘汰解除阻塞。
+    assert!(a
+        .gc_with_capture_ts(1_000 + IDR_REORDER_GRACE_US)
+        .is_empty());
     assert!(a.drain_ready().is_empty());
 
-    let dropped = a.gc_with_capture_ts(2_000 + REORDER_GRACE_US + 1);
+    let dropped = a.gc_with_capture_ts(1_000 + IDR_REORDER_GRACE_US + 1);
     assert_eq!(dropped, vec![(FrameSeq(1), Timestamp(1_000))]);
     let unblocked = a.drain_ready();
     assert_eq!(unblocked.len(), 1);
     assert_eq!(unblocked[0].seq, FrameSeq(2));
     assert_eq!(a.in_flight_frames(), 0);
+
+    // 普通 P 帧残帧则按 REORDER_GRACE_US (20ms) 宽限淘汰。
+    let p_old = split_frame(
+        FrameSeq(3),
+        FrameKind::P,
+        Timestamp(100_000),
+        Timestamp(100_100),
+        0,
+        &[0xCC; 1000],
+        500,
+    );
+    let p_new = split_frame(
+        FrameSeq(4),
+        FrameKind::P,
+        Timestamp(108_333),
+        Timestamp(108_400),
+        0,
+        &[0xDD; 100],
+        500,
+    );
+    a.gc(100_000);
+    let (h3, b3) = parse(&p_old[0]);
+    assert!(a.push_evicting(&h3, b3).unwrap().0.is_none());
+    a.gc(101_000);
+    let (h4, b4) = parse(&p_new[0]);
+    assert!(a.push_evicting(&h4, b4).unwrap().0.is_none());
+    assert!(a.gc_with_capture_ts(100_000 + REORDER_GRACE_US).is_empty());
+    let dropped_p = a.gc_with_capture_ts(100_000 + REORDER_GRACE_US + 1);
+    assert_eq!(dropped_p, vec![(FrameSeq(3), Timestamp(100_000))]);
+    assert_eq!(a.drain_ready().len(), 1);
 }
 
 #[test]

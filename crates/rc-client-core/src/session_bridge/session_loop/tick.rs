@@ -568,6 +568,7 @@ impl SessionLoopState<'_> {
             if fps > 0 {
                 let changed = fps != self.current_fps;
                 self.current_fps = fps;
+                self.client.update_stream_fps(fps);
                 if changed {
                     self.sync_renderer_pacing_disabled();
                 }

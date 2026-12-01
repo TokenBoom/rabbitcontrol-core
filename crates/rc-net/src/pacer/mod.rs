@@ -344,6 +344,7 @@ impl Pacer {
     fn poll_into_limited(
         &mut self,
         now: Instant,
+        horizon: Instant,
         max_bytes: Option<usize>,
         out: &mut Vec<QueuedPacket>,
         emitted_bytes: &mut usize,
@@ -354,7 +355,9 @@ impl Pacer {
                 // 队列刚由空闲转忙：首包立即放行，不叠加人为启动延迟。
                 None => now,
             };
-            if release > now {
+            // 对 IDR 包严禁通过前瞻合批提前放行（即便前面刚弹出一个 P 帧），仅在 `release <= now` 时逐包平滑放行。
+            let deadline = if front.is_idr { now } else { horizon };
+            if release > deadline {
                 break;
             }
             if let Some(cap) = max_bytes {
@@ -390,7 +393,7 @@ impl Pacer {
 
     fn poll_into(&mut self, now: Instant, out: &mut Vec<QueuedPacket>) {
         let mut emitted = 0usize;
-        self.poll_into_limited(now, None, out, &mut emitted);
+        self.poll_into_limited(now, now, None, out, &mut emitted);
     }
 
     /// 取出当前时刻允许发送的包（可能 0 个或多个）。
@@ -436,17 +439,15 @@ impl Pacer {
         max_bytes: Option<usize>,
         out: &mut Vec<QueuedPacket>,
     ) {
+        let horizon = now.checked_add(coalesce_horizon).unwrap_or(now);
         let mut emitted = 0usize;
         if self.next_release.is_none() && !self.queue.is_empty() {
-            self.poll_into_limited(now, max_bytes, out, &mut emitted);
+            self.poll_into_limited(now, now, max_bytes, out, &mut emitted);
             if !coalesce_horizon.is_zero() {
-                if let Some(horizon) = now.checked_add(coalesce_horizon) {
-                    self.poll_into_limited(horizon, max_bytes, out, &mut emitted);
-                }
+                self.poll_into_limited(now, horizon, max_bytes, out, &mut emitted);
             }
         } else {
-            let horizon = now.checked_add(coalesce_horizon).unwrap_or(now);
-            self.poll_into_limited(horizon, max_bytes, out, &mut emitted);
+            self.poll_into_limited(now, horizon, max_bytes, out, &mut emitted);
         }
     }
 

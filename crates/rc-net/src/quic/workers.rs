@@ -305,43 +305,137 @@ pub(super) fn effective_coalesce_horizon(rate_bps: u64) -> Duration {
     }
 }
 
-/// `quinn` 内部 `datagram_send_buffer` 的背压高水位（48 KiB）：
-/// 底层未发数据报超过此水位时暂停从应用层 `Pacer` 出队，确保排队与帧级原子淘汰始终留在
-/// `Pacer` 内完成，在 45 Mbps Pacer 速率下对应 ~8.5ms（完整吸收 5.3ms LAN RTT + Wi-Fi 抖动避免假背压停顿），
-/// 在 24 Mbps 下对应 ≤16ms，兼顾低延迟与高速 3K@120fps 吞吐。
-const QUINN_DATAGRAM_BACKPRESSURE_HIGH_WATER: usize = 48 * 1024;
+/// `quinn` 内部 `datagram_send_buffer` 的背压高水位下限与上限（`48–128 KiB`，按 `effective_rate_bps` 20ms 动态缩放）：
+/// - 4–19 Mbps 窄带 WAN 回落至 `48 KiB`，避免 `quinn` 内部不可淘汰 FIFO 产生 200ms+ 积压；
+/// - 36–64+ Mbps 局域网/高刷路径放宽至 `90–128 KiB`（距 512 KiB 缓冲仍留 >=384 KiB 余量，绝不触发 `make_space_for()` 删头），
+///   完整吸收 7–15ms Wi-Fi 往返与 A-MPDU 抖动，消除 `q_bp` 假停顿。
+const QUINN_DATAGRAM_BACKPRESSURE_MIN_WATER: usize = 48 * 1024;
+const QUINN_DATAGRAM_BACKPRESSURE_MAX_WATER: usize = 128 * 1024;
 const _: () =
-    assert!(DATAGRAM_SEND_BUFFER_BYTES >= QUINN_DATAGRAM_BACKPRESSURE_HIGH_WATER + 64 * 1024);
+    assert!(DATAGRAM_SEND_BUFFER_BYTES >= QUINN_DATAGRAM_BACKPRESSURE_MAX_WATER + 64 * 1024);
 /// 底层 `quinn` 缓冲触发背压高水位时的短等待间隔（250µs，不持 `pacer` 锁以免阻塞入队）。
 const QUINN_BACKPRESSURE_WAIT: Duration = Duration::from_micros(250);
 /// 从 `quinn::Connection::stats()` 刷新拥塞窗口速率上限的最小间隔（10ms，消除每包争抢 `quinn` 全局连接锁）。
 const PACER_STATS_REFRESH_INTERVAL: Duration = Duration::from_millis(10);
+/// 单拍 Wi-Fi RTT 尖峰钳制的最小有效 RTT 上界（25 ms）。
+const CWND_CAP_MIN_SPIKE_CLAMP_RTT: Duration = Duration::from_millis(25);
+/// `min_rtt` 滑动刷新窗口（15 s）：避免路径变化后旧低 RTT 永久滞留。
+const CWND_CAP_MIN_RTT_WINDOW: Duration = Duration::from_secs(15);
+/// 单拍 RTT 尖峰钳制的最大持续宽限（1 s）：若高 RTT 持续超过 1 s 则视为真实拥塞或路由切换，放开限速按真实 RTT 推导 BDP。
+const CWND_CAP_SPIKE_GRACE: Duration = Duration::from_secs(1);
 
-fn compute_cwnd_rate_cap(conn: &quinn::Connection) -> Option<u64> {
-    let path = conn.stats().path;
-    if path.rtt >= Duration::from_millis(2) {
-        let rtt_us = u64::try_from(path.rtt.as_micros())
+pub(super) fn quinn_backpressure_high_water(rate_bps: u64) -> usize {
+    if rate_bps == 0 {
+        return QUINN_DATAGRAM_BACKPRESSURE_MAX_WATER;
+    }
+    let bytes = ((u128::from(rate_bps) / 8).saturating_mul(20) / 1000) as usize;
+    bytes.clamp(
+        QUINN_DATAGRAM_BACKPRESSURE_MIN_WATER,
+        QUINN_DATAGRAM_BACKPRESSURE_MAX_WATER,
+    )
+}
+
+/// 抗单拍 Wi-Fi RTT 尖峰、同时支持路径迁移重置与持续拥塞放开的 `cwnd_rate_cap` 状态机。
+pub(super) struct CwndCapTracker {
+    min_rtt: Option<Duration>,
+    min_rtt_at: Option<Instant>,
+    window_min_rtt: Option<Duration>,
+    elevated_since: Option<Instant>,
+    last_remote: Option<std::net::SocketAddr>,
+}
+
+impl CwndCapTracker {
+    pub(super) fn new() -> Self {
+        Self {
+            min_rtt: None,
+            min_rtt_at: None,
+            window_min_rtt: None,
+            elevated_since: None,
+            last_remote: None,
+        }
+    }
+
+    pub(super) fn update(
+        &mut self,
+        now: Instant,
+        remote: std::net::SocketAddr,
+        cwnd_bytes: u64,
+        rtt: Duration,
+    ) -> Option<u64> {
+        if self.last_remote.is_some_and(|prev| prev != remote) {
+            // QUIC 连接迁移（如 LAN -> WAN）：立即清空旧路径基准 RTT，绝不用旧 7ms 钳制新 120ms 链路。
+            self.min_rtt = None;
+            self.min_rtt_at = None;
+            self.window_min_rtt = None;
+            self.elevated_since = None;
+        }
+        self.last_remote = Some(remote);
+
+        if rtt < Duration::from_millis(2) {
+            self.elevated_since = None;
+            return None;
+        }
+
+        let base_rtt = match (self.min_rtt, self.min_rtt_at) {
+            (Some(m), Some(at)) => {
+                if rtt <= m {
+                    self.min_rtt = Some(rtt);
+                    self.min_rtt_at = Some(now);
+                    self.window_min_rtt = None;
+                    rtt
+                } else {
+                    let cand = self.window_min_rtt.map_or(rtt, |w| w.min(rtt));
+                    if now.saturating_duration_since(at) >= CWND_CAP_MIN_RTT_WINDOW {
+                        self.min_rtt = Some(cand);
+                        self.min_rtt_at = Some(now);
+                        self.window_min_rtt = None;
+                        cand
+                    } else {
+                        self.window_min_rtt = Some(cand);
+                        m
+                    }
+                }
+            }
+            _ => {
+                self.min_rtt = Some(rtt);
+                self.min_rtt_at = Some(now);
+                self.window_min_rtt = None;
+                rtt
+            }
+        };
+
+        let clamp_rtt = base_rtt.saturating_mul(3).max(CWND_CAP_MIN_SPIKE_CLAMP_RTT);
+        let effective_rtt = if rtt > clamp_rtt {
+            let since = *self.elevated_since.get_or_insert(now);
+            if now.saturating_duration_since(since) < CWND_CAP_SPIKE_GRACE {
+                clamp_rtt
+            } else {
+                // 持续高 RTT >= 1s：视为真实拥塞或链路恶化，按真实 RTT 限速。
+                rtt
+            }
+        } else {
+            self.elevated_since = None;
+            rtt
+        };
+
+        let rtt_us = u64::try_from(effective_rtt.as_micros())
             .unwrap_or(u64::MAX)
             .max(1);
-        let bdp_bps = path
-            .cwnd
+        let bdp_bps = cwnd_bytes
             .saturating_mul(8_000_000)
             .saturating_div(rtt_us)
             .saturating_mul(95)
             / 100;
         Some(bdp_bps.max(4_000_000))
-    } else {
-        None
     }
 }
 
 /// 发送线程：按 pacing 速率把数据报写进 QUIC（N3）。
 pub(super) fn pacer_worker(shared: Arc<Shared>) {
     let mut due = Vec::with_capacity(64);
-    let min_quinn_free_space =
-        DATAGRAM_SEND_BUFFER_BYTES.saturating_sub(QUINN_DATAGRAM_BACKPRESSURE_HIGH_WATER);
     let mut last_stats_at: Option<Instant> = None;
     let mut cached_cwnd_cap: Option<u64> = None;
+    let mut cwnd_tracker = CwndCapTracker::new();
     let mut was_backpressured = false;
 
     loop {
@@ -352,7 +446,7 @@ pub(super) fn pacer_worker(shared: Arc<Shared>) {
         due.clear();
 
         // 若 Pacer 为空直接进入条件变量休眠，避免空闲期触摸 `quinn::Connection` 全局锁。
-        {
+        let cached_rate_bps = {
             let p = shared.pacer.lock().expect("pacer");
             if shared.stop.load(Ordering::Acquire) {
                 return;
@@ -366,7 +460,8 @@ pub(super) fn pacer_worker(shared: Arc<Shared>) {
                 );
                 continue;
             }
-        }
+            p.effective_rate_bps()
+        };
 
         // 限频刷新 `conn.stats().path`（≤100 Hz），消除每包唤醒与 `smol-1` 争抢 `quinn` 连接锁；
         // 背压期同样保持刷新，使 `Pacer::max_queued_bytes()` 及时跟踪最新拥塞窗口速率。
@@ -374,12 +469,16 @@ pub(super) fn pacer_worker(shared: Arc<Shared>) {
             now.saturating_duration_since(prev) >= PACER_STATS_REFRESH_INTERVAL
         });
         if should_refresh_stats {
-            cached_cwnd_cap = compute_cwnd_rate_cap(&shared.conn);
+            let path = shared.conn.stats().path;
+            cached_cwnd_cap =
+                cwnd_tracker.update(now, shared.conn.remote_address(), path.cwnd, path.rtt);
             last_stats_at = Some(now);
         }
 
-        // 先检查 `quinn` 内部 datagram 发送缓冲剩余空间：超过高水位（48 KiB）时暂缓出队，
-        // 杜绝 `make_space_for()` 静默销毁最旧在途帧头。
+        // 先检查 `quinn` 内部 datagram 发送缓冲剩余空间：超过按速率缩放的动态高水位（48–128 KiB）时暂缓出队，
+        // 杜绝 `make_space_for()` 静默销毁最旧在途帧头，同时避免窄带 WAN 在 quinn 内积累过深不可淘汰 FIFO。
+        let high_water = quinn_backpressure_high_water(cached_rate_bps);
+        let min_quinn_free_space = DATAGRAM_SEND_BUFFER_BYTES.saturating_sub(high_water);
         let free_space = shared.conn.datagram_send_buffer_space();
         let quinn_budget = free_space.saturating_sub(min_quinn_free_space);
         if quinn_budget == 0 {

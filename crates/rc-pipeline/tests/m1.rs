@@ -839,14 +839,14 @@ fn async_decode_gates_broken_p_frames_until_idr() {
     assert_eq!(controller.displayed(), 1, "先导 IDR 应上屏");
     let _ = controller.take_keyframe_request();
 
-    // seq=1 拆成多个分片但故意缺包，超过乱序宽限（>8ms）后 seq=2 完整 P 帧到达触发 LostInNetwork + 断链门控。
+    // seq=1 拆成多个分片但故意缺包，超过乱序宽限（>20ms）后 seq=2 完整 P 帧到达触发 LostInNetwork + 断链门控。
     let p1 = make_pkts(1, false, 16);
     assert!(p1.len() >= 2, "P 帧需至少拆出 2 包用于丢包模拟");
     let _ = controller
         .push_datagram(&p1[0], 2_200)
         .expect("seq 1 part 0");
     for p in make_pkts(2, false, rc_proto::MAX_PAYLOAD) {
-        let _ = controller.push_datagram(&p, 12_200).expect("seq 2");
+        let _ = controller.push_datagram(&p, 24_200).expect("seq 2");
     }
     assert!(
         controller.take_keyframe_request(),

@@ -72,16 +72,22 @@ impl FecSender {
             .first()
             .and_then(|p| MediaHeader::parse(p).ok())
             .is_some_and(|h| h.flags.is_idr());
-        // IDR 帧跨 150–250 包且一旦丢失触发 60–600ms 黑窗恢复，采用更强子组保护（6/5/4）；
-        // P 帧在 1–2% Wi-Fi 丢包下由 16 收紧至 8，将 30 包 3K@120 P 帧不可恢复概率降低 ~4×。
+        // IDR 帧跨 150–250 包且一旦丢失触发 60–300ms 黑窗恢复，按丢包梯度保护（<1% 用 8 减压，1–2% 用 6，2–4% 用 5，>=4% 用 4）；
+        // P 帧按丢包梯度分级：
+        // - 0.2%–1% 无线稳态微丢包：12 包子组（~8% 轻开销，吸收随机单包丢弃、杜绝前台稳态触发 200KB IDR）；
+        // - 1%–2%：8 包子组；2%–4%：6 包子组；>=4%：4 包子组。
         let dynamic_block = if is_idr {
-            if loss_rate < 0.02 {
+            if loss_rate < 0.01 {
+                8usize
+            } else if loss_rate < 0.02 {
                 6usize
             } else if loss_rate < 0.04 {
                 5usize
             } else {
                 4usize
             }
+        } else if loss_rate < 0.01 {
+            12usize
         } else if loss_rate < 0.02 {
             8usize
         } else if loss_rate < 0.04 {
@@ -92,60 +98,67 @@ impl FecSender {
         let block_size = dynamic_block.min(max_g).max(min_g);
         let ranges = partition_fec_chunks(n, block_size, min_g);
 
-        let mut parities = Vec::with_capacity(ranges.len());
+        // 按子块即时交织输出：`data[start..end]` 紧跟本子块 `parity`，
+        // 使大 IDR 首段丢包在 ~1ms 内即刻恢复而不必干等 40ms 至帧尾，同时防止尾突发一锅端全部校验包。
+        let mut interleaved = Vec::with_capacity(n.saturating_add(ranges.len()));
+        let mut drain_iter = out.into_iter();
         for (start, end) in ranges {
+            let chunk_len = end - start;
             let group = self.next_group;
             self.next_group = self.next_group.wrapping_add(1);
-            stamp_fec_group(&mut out[start..end], group);
+            let mut chunk: Vec<Vec<u8>> = drain_iter.by_ref().take(chunk_len).collect();
+            stamp_fec_group(&mut chunk, group);
 
-            let chunk_len = end - start;
-            if self.cfg.parity_count(chunk_len, ratio) == 0 {
-                continue;
-            }
-            let mut grp = FecGroup::new(group);
-            for p in &out[start..end] {
-                if p.len() >= HEADER_LEN && p[0..4] == MAGIC.to_le_bytes() {
-                    grp.push(p);
+            let parity_pkt = if self.cfg.parity_count(chunk_len, ratio) > 0 {
+                let mut grp = FecGroup::new(group);
+                for p in &chunk {
+                    if p.len() >= HEADER_LEN && p[0..4] == MAGIC.to_le_bytes() {
+                        grp.push(p);
+                    }
                 }
-            }
-            let Some(parity) = grp.build_parity() else {
-                continue;
+                grp.build_parity().and_then(|parity| {
+                    if parity.len() > MAX_PAYLOAD {
+                        // 组内最长数据报已经装不进一个合法数据报 → 这组分片本身
+                        // 违反 N2，放弃冗余（数据包照发，交给上层诊断）。
+                        return None;
+                    }
+                    let hdr = MediaHeader {
+                        frame_seq: seq,
+                        // 兼容单组语义（start=0），并让接收端据此定位子组全局分片起点。
+                        capture_ts: Timestamp(start as u32),
+                        encode_done_ts: Timestamp(0),
+                        packet_idx: 0,
+                        // 保持与 `stamp_and_track_datagrams` 的 `packet_cnt % 2 == 1` 奇偶异或校验一致。
+                        packet_cnt: chunk_len as u16,
+                        fec_group: group,
+                        flags: {
+                            let mut f = HeaderFlags::empty();
+                            f.set(HF::PARITY);
+                            f
+                        },
+                        layer_id: 0,
+                        payload_len: parity.len() as u16,
+                        wire_seq: 0,
+                    };
+                    let mut pkt = vec![0u8; HEADER_LEN + parity.len()];
+                    {
+                        let (head, body) = pkt.split_at_mut(HEADER_LEN);
+                        let head_arr: &mut [u8; HEADER_LEN] = head.try_into().expect("exact split");
+                        hdr.write(head_arr);
+                        body.copy_from_slice(&parity);
+                    }
+                    Some(pkt)
+                })
+            } else {
+                None
             };
-            if parity.len() > MAX_PAYLOAD {
-                // 组内最长数据报已经装不进一个合法数据报 → 这组分片本身
-                // 违反 N2，放弃冗余（数据包照发，交给上层诊断）。
-                continue;
+            interleaved.extend(chunk);
+            if let Some(pkt) = parity_pkt {
+                interleaved.push(pkt);
             }
-
-            let hdr = MediaHeader {
-                frame_seq: seq,
-                // 兼容单组语义（start=0），并让接收端据此定位子组全局分片起点。
-                capture_ts: Timestamp(start as u32),
-                encode_done_ts: Timestamp(0),
-                packet_idx: 0,
-                // 保持与 `stamp_and_track_datagrams` 的 `packet_cnt % 2 == 1` 奇偶异或校验一致。
-                packet_cnt: chunk_len as u16,
-                fec_group: group,
-                flags: {
-                    let mut f = HeaderFlags::empty();
-                    f.set(HF::PARITY);
-                    f
-                },
-                layer_id: 0,
-                payload_len: parity.len() as u16,
-                wire_seq: 0,
-            };
-            let mut pkt = vec![0u8; HEADER_LEN + parity.len()];
-            {
-                let (head, body) = pkt.split_at_mut(HEADER_LEN);
-                let head_arr: &mut [u8; HEADER_LEN] = head.try_into().expect("exact split");
-                hdr.write(head_arr);
-                body.copy_from_slice(&parity);
-            }
-            parities.push(pkt);
         }
-        out.extend(parities);
-        out
+        interleaved.extend(drain_iter);
+        interleaved
     }
 }
 

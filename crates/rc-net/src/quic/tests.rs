@@ -907,7 +907,7 @@ fn realtime_cc_keeps_min_window_and_respects_queue_delay_guard() {
     let post_loss = cc_aimd.window();
     let packets_in_win = post_loss.div_ceil(1200);
     for _ in 0..packets_in_win {
-        cc_aimd.apply_ack_growth(1200, false);
+        cc_aimd.apply_ack_growth(1200, false, true);
     }
     let gained = cc_aimd.window() - post_loss;
     assert!(
@@ -920,17 +920,109 @@ fn realtime_cc_keeps_min_window_and_respects_queue_delay_guard() {
     cc_app.on_congestion_event(loss_t, loss_t, false, 1200);
     let cap = cc_app.initial_window();
     for _ in 0..8000 {
-        cc_app.apply_ack_growth(1200, true);
+        cc_app.apply_ack_growth(1200, true, true);
     }
     assert_eq!(cc_app.window(), cap);
 
-    // 连续丢包后最小拥塞窗口不得跌破 96 * current_mtu（支撑 120fps 高分高刷吞吐地板）。
-    let mut cc_floor = super::cc::RealtimeCc::new(Arc::new(RealtimeCcConfig::default()), 1200);
+    // 无排队延迟的无线随机丢包底限保持 200 * current_mtu（支撑 3K@120fps 单张 IDR + FEC 不堵死）；
+    // 持续拥塞或排队延迟守卫触发后，底限回落至 96 * current_mtu 防止窄带 WAN 缓冲膨胀。
+    let mut cc_clean_floor =
+        super::cc::RealtimeCc::new(Arc::new(RealtimeCcConfig::default()), 1200);
     for i in 0..40u64 {
         let t = now + Duration::from_millis(200 * (i + 1));
-        cc_floor.on_congestion_event(t, t, false, 1200);
+        cc_clean_floor.on_congestion_event(t, t, false, 1200);
     }
-    assert_eq!(cc_floor.window(), 96 * 1200);
+    assert_eq!(cc_clean_floor.window(), 200 * 1200);
+
+    let mut cc_wan_floor = super::cc::RealtimeCc::new(Arc::new(RealtimeCcConfig::default()), 1200);
+    assert!(cc_wan_floor.apply_queue_delay_guard(
+        now + Duration::from_millis(25),
+        Duration::from_millis(100),
+        Duration::from_millis(10),
+    ));
+    for i in 0..40u64 {
+        let t = now + Duration::from_millis(200 * (i + 1));
+        cc_wan_floor.on_congestion_event(t, t, false, 1200);
+    }
+    assert_eq!(cc_wan_floor.window(), 96 * 1200);
+}
+
+#[test]
+fn realtime_cc_app_limited_recovers_only_on_clean_queue_and_cwnd_tracker_handles_migration_and_sustained_rtt(
+) {
+    use super::cc::RealtimeCcConfig;
+    use super::workers::{quinn_backpressure_high_water, CwndCapTracker};
+    use quinn::congestion::Controller as _;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    // 1) 无线轻载随机丢包后：无排队（clean_queue=true）按 bytes/8 平滑恢复至 512 KiB；
+    //    有排队积压（clean_queue=false）则禁止快速恢复，严防 WAN 拥塞退避被抹平。
+    let now = Instant::now();
+    let mut cc = super::cc::RealtimeCc::new(Arc::new(RealtimeCcConfig::default()), 1452);
+    let init = cc.initial_window();
+    assert_eq!(init, 512 * 1024);
+    let t1 = now + Duration::from_millis(50);
+    cc.on_congestion_event(t1, t1, false, 1452);
+    let after_drop = cc.window();
+    assert!(after_drop < init);
+    let mut cc_queued = cc.clone();
+    for _ in 0..360 {
+        cc.apply_ack_growth(1200, true, true);
+        cc_queued.apply_ack_growth(1200, true, false);
+    }
+    assert_eq!(cc.window(), init, "无排队无线轻载应迅速恢复至 512 KiB");
+    assert!(
+        cc_queued.window() < after_drop + 4 * 1452,
+        "存在排队延迟时绝不可快速扩窗，实际 gained={}",
+        cc_queued.window() - after_drop
+    );
+
+    // 2) CwndCapTracker：7ms LAN 单拍 138ms 尖峰 (<1s) 被 25ms 钳制，持续 >=1s 放开真实限速，
+    //    QUIC 路径迁移立即重置旧 min_rtt。
+    let lan_addr: std::net::SocketAddr = "172.16.99.7:21116".parse().unwrap();
+    let wan_addr: std::net::SocketAddr = "203.0.113.10:21116".parse().unwrap();
+    let mut tracker = CwndCapTracker::new();
+    let _ = tracker.update(now, lan_addr, 290 * 1024, Duration::from_millis(7));
+    let spike_cap = tracker
+        .update(
+            now + Duration::from_millis(100),
+            lan_addr,
+            290 * 1024,
+            Duration::from_micros(137_900),
+        )
+        .expect("spike cap");
+    assert!(
+        spike_cap >= 80_000_000,
+        "单拍 138ms Wi-Fi 尖峰 (<1s) 不得砍崩 LAN 速率，实际 {spike_cap}"
+    );
+    let sustained_cap = tracker
+        .update(
+            now + Duration::from_millis(1_200),
+            lan_addr,
+            290 * 1024,
+            Duration::from_micros(137_900),
+        )
+        .expect("sustained cap");
+    assert!(
+        sustained_cap < 20_000_000,
+        "高 RTT 持续 >=1s 后必须按真实 RTT 限速，实际 {sustained_cap}"
+    );
+    // 迁移至新地址 120ms WAN：立刻按新路径 120ms 推导，不被旧 7ms 污染。
+    let migrated_cap = tracker
+        .update(
+            now + Duration::from_millis(1_300),
+            wan_addr,
+            240 * 1024,
+            Duration::from_millis(120),
+        )
+        .expect("migrated cap");
+    let expected_wan = (240 * 1024u64 * 8_000_000 / 120_000) * 95 / 100;
+    assert_eq!(migrated_cap, expected_wan);
+
+    // 3) quinn 动态背压高水位：窄带 WAN 收紧至 48 KiB，高速 LAN 扩至 112–128 KiB。
+    assert_eq!(quinn_backpressure_high_water(8_000_000), 48 * 1024);
+    assert_eq!(quinn_backpressure_high_water(64_000_000), 128 * 1024);
 }
 
 #[test]

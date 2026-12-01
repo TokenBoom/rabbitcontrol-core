@@ -712,8 +712,19 @@ fn async_codec_swap_failure_recovers_after_downgrade_idr_packet_loss() {
     // 仅送达第 0 片，第 1 片模拟 UDP 丢包
     ctrl.push_datagram(&lost_idr_pkts[0], 3 * 16_000 + 200)
         .expect("partial lost idr pkt0");
-    // 后续降级 H.264 P 帧抵达，淘汰残帧 seq=3 置 async_chain_broken=true
-    push_frame_with_flags(&mut ctrl, 4, FrameKind::P, h264_flags).expect("downgraded h264 p");
+    // 越过活跃 IDR 乱序宽限（>30ms）后，后续降级 H.264 P 帧抵达，淘汰残帧 seq=3 置 async_chain_broken=true
+    let p4 = split_frame_with_flags(
+        FrameSeq(4),
+        FrameKind::P,
+        h264_flags,
+        Timestamp(3 * 16_000 + 35_000),
+        Timestamp(3 * 16_000 + 35_100),
+        4,
+        &[0x41u8; 64],
+        1200,
+    );
+    ctrl.push_datagram(&p4[0], 3 * 16_000 + 35_200)
+        .expect("downgraded h264 p");
     assert!(
         ctrl.take_keyframe_request(),
         "降级回 H.264 后即便首 IDR 丢包断链，也必须解除抑制并立刻触发关键帧请求"
@@ -1230,11 +1241,51 @@ fn controller_tick_unblocks_parked_p_frame_and_tracks_hard_errors_vs_decoded_idr
     assert!(!ctrl.push_datagram(&p4[0], 10_300).unwrap());
     assert_eq!(ctrl.displayed(), 1);
 
-    // 宽限内 tick 不提前淘汰。
-    assert!(!ctrl.tick(18_000).unwrap());
+    // 宽限内（20ms）tick 不提前淘汰。
+    assert!(!ctrl.tick(30_000).unwrap());
     assert_eq!(ctrl.displayed(), 1);
 
-    // 越过 8ms 乱序宽限（无需任何新数据报到达）：tick 淘汰残帧 P(3) 并交付 P(4)！
-    assert!(ctrl.tick(18_500).unwrap());
+    // 越过 20ms 乱序宽限（无需任何新数据报到达）：tick 淘汰残帧 P(3) 并交付 P(4)！
+    assert!(ctrl.tick(30_500).unwrap());
     assert_eq!(ctrl.displayed(), 2);
+}
+
+#[test]
+fn update_stream_fps_expands_assembler_concurrency_across_90fps_threshold() {
+    use rc_decode::{FakeDecoder, FakeDecoderConfig};
+    use rc_render::{FakeRenderer, FakeRendererConfig};
+
+    let cfg = PipelineConfig {
+        fps: 60,
+        async_decode: false,
+        ..PipelineConfig::default()
+    };
+    let dec = FakeDecoder::new(FakeDecoderConfig::default()).expect("fake decoder");
+    let ren = FakeRenderer::new(FakeRendererConfig::default()).expect("fake renderer");
+    let mut ctrl = ControllerPipeline::with_backends(cfg, Box::new(dec), Box::new(ren))
+        .expect("controller init");
+
+    // 中途升至 120fps 后，重组器应能同时容纳 3 帧在途残帧（0 淘汰），避免 120fps 无线乱序误杀。
+    ctrl.update_stream_fps(120);
+    assert_eq!(ctrl.config().fps, 120);
+    for seq in 1u64..=3 {
+        let pkts = rc_proto::split_frame(
+            FrameSeq(seq),
+            FrameKind::P,
+            Timestamp(seq as u32 * 8_000),
+            Timestamp(seq as u32 * 8_000 + 100),
+            0,
+            &vec![0x41u8; 1500],
+            1200,
+        );
+        assert!(!ctrl
+            .push_datagram(&pkts[0], seq as u32 * 8_000 + 200)
+            .unwrap());
+    }
+    assert_eq!(
+        ctrl.diag_snapshot().asm_evict_cap,
+        0,
+        "120fps 下 3 帧在途不得触发容量淘汰"
+    );
+    ctrl.shutdown();
 }
