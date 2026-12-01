@@ -325,7 +325,7 @@ fn pipelined_stalled_decoder_with_queued_slot_shuts_down_within_budget() {
     let mut ctrl = ControllerPipeline::with_backends(cfg, Box::new(dec), Box::new(ren))
         .expect("controller init");
 
-    // 塞满 2 帧在途 + 1 帧排队（总深度受 ASYNC_DECODE_TOTAL_CAP=3 约束）+ 第 4 帧被拒
+    // 塞满 2 帧在途 + 2 帧排队（总深度受 ASYNC_DECODE_TOTAL_CAP=4 约束）+ 溢出帧被拒
     push_test_frame(&mut ctrl, 1, FrameKind::Idr);
     push_test_frame(&mut ctrl, 2, FrameKind::P);
     std::thread::sleep(Duration::from_millis(20));

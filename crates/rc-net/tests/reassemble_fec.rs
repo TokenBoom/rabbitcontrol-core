@@ -33,7 +33,7 @@ fn zero_and_half_percent_loss_emit_no_parity_and_120_pkt_idr_recovers_three_subg
     assert_eq!(wire.len(), 120, "loss=0.0 (0%) must emit 0 parity");
     assert!(wire.iter().all(|p| !parse(p).0.flags.is_parity()));
 
-    // 5% loss (>=4%): block_size=6 -> 120 / 6 = 20 sub-groups => 20 parity packets.
+    // 5% loss (>=4%) on IDR: block_size=4 -> 120 / 4 = 30 sub-groups => 30 parity packets.
     let pkts = split_frame_with_flags(
         FrameSeq(2),
         FrameKind::Idr,
@@ -46,9 +46,14 @@ fn zero_and_half_percent_loss_emit_no_parity_and_120_pkt_idr_recovers_three_subg
     );
     assert_eq!(pkts.len(), 120);
     let wire = sender.wrap_frame(FrameSeq(2), pkts, 0.05);
-    assert_eq!(wire.len(), 140, "120 data + 20 sub-group parity packets");
+    assert_eq!(
+        wire.len(),
+        150,
+        "120 data + 30 IDR sub-group parity packets"
+    );
 
-    // Verify sub-group partitioning at 2.5% (block=10 -> 12 parity) and 1.5% (block=16 -> 8 balanced sub-groups).
+    // Verify IDR sub-group partitioning at 2.5% (block=5 -> 24 parity) and 1.5% (block=6 -> 20 parity),
+    // and P-frame sub-group partitioning at 1.5% (block=8 -> 15 parity).
     let pkts_mid = split_frame_with_flags(
         FrameSeq(3),
         FrameKind::Idr,
@@ -61,7 +66,7 @@ fn zero_and_half_percent_loss_emit_no_parity_and_120_pkt_idr_recovers_three_subg
     );
     assert_eq!(
         sender.wrap_frame(FrameSeq(3), pkts_mid, 0.025).len(),
-        120 + 12
+        120 + 24
     );
     let pkts_low = split_frame_with_flags(
         FrameSeq(4),
@@ -75,10 +80,24 @@ fn zero_and_half_percent_loss_emit_no_parity_and_120_pkt_idr_recovers_three_subg
     );
     assert_eq!(
         sender.wrap_frame(FrameSeq(4), pkts_low, 0.015).len(),
-        120 + 8
+        120 + 20
+    );
+    let pkts_p_low = split_frame_with_flags(
+        FrameSeq(5),
+        FrameKind::P,
+        flags,
+        Timestamp(9_000),
+        Timestamp(10_000),
+        0,
+        &payload,
+        1088,
+    );
+    assert_eq!(
+        sender.wrap_frame(FrameSeq(5), pkts_p_low, 0.015).len(),
+        120 + 15
     );
 
-    // Drop 3 data packets in 3 distinct 6-packet sub-groups: idx 1 (group 0), idx 33 (group 5), idx 119 (group 19).
+    // Drop 3 data packets in 3 distinct 4-packet sub-groups: idx 1 (group 0), idx 33 (group 8), idx 119 (group 29).
     let drop_indices = [1usize, 33, 119];
     let mut asm = FrameAssembler::with_fec(DEFAULT_MAX_CONCURRENT_FRAMES, true);
     asm.gc(0);

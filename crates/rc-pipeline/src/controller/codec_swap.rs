@@ -149,6 +149,7 @@ pub(super) fn maybe_swap_async_decoder_for_codec(
     clock_w: &ClockSlot,
     shared_w: &Mutex<AsyncSharedState>,
     need_kf_w: &AtomicBool,
+    waiting_kf_w: &AtomicBool,
     disp_w: &AtomicU64,
     target: rc_encode::Codec,
 ) -> SwapStatus {
@@ -189,6 +190,7 @@ pub(super) fn maybe_swap_async_decoder_for_codec(
             clock_w,
             shared_w,
             need_kf_w,
+            waiting_kf_w,
             disp_w,
         )
     {

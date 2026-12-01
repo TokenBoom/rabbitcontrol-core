@@ -110,34 +110,49 @@ impl SessionLoopCtx<'_> {
                 .still_window_sent_dgrams
                 .saturating_add(r.datagrams_sent as u64);
         }
+        let cur_idr_requests = self.host.idr_requests_forwarded();
+        if cur_idr_requests != self.still_last_idr_requests {
+            self.still_last_idr_requests = cur_idr_requests;
+            // 仅在真正下发编码管线生成关键帧时抢占清空待发静止补帧并暂停 500ms
+            //（静屏合法抑制的 500ms `WatchdogStall` 探活不递增此计数，杜绝误打断静止补帧）。
+            self.still_refine.on_input_event_at(now_ms);
+            self.still_snapshot_retry_after = None;
+            self.still_idr_pause_until = Some(Instant::now() + Duration::from_millis(500));
+        }
         let cur_dropped_total = self.host.transport_tx_dropped_datagrams();
         let dropped_delta = cur_dropped_total.saturating_sub(self.still_last_dropped_total);
         self.still_last_dropped_total = cur_dropped_total;
         self.still_window_dropped_dgrams = self
             .still_window_dropped_dgrams
             .saturating_add(dropped_delta);
+        let net_tx_loss = self
+            .host
+            .transport_tx_loss_rate()
+            .max(self.host.fec_smoothed_loss());
         if self.still_loss_window_at.elapsed() >= Duration::from_secs(1) {
             let total = self
                 .still_window_sent_dgrams
                 .saturating_add(self.still_window_dropped_dgrams);
-            let loss_rate = if total > 0 {
+            let local_loss = if total > 0 {
                 self.still_window_dropped_dgrams as f32 / total as f32
             } else {
                 0.0
             };
             self.still_refine
-                .update_network(self.host.current_bitrate_bps(), loss_rate);
+                .update_network(self.host.current_bitrate_bps(), local_loss.max(net_tx_loss));
             self.still_window_sent_dgrams = 0;
             self.still_window_dropped_dgrams = 0;
             self.still_loss_window_at = Instant::now();
-        } else if dropped_delta > 0 {
+        } else if dropped_delta > 0
+            || net_tx_loss >= crate::still_refine::STILL_REFINE_MAX_LOSS_RATE
+        {
             let total = self
                 .still_window_sent_dgrams
                 .saturating_add(self.still_window_dropped_dgrams)
                 .max(1);
-            let loss_rate = self.still_window_dropped_dgrams as f32 / total as f32;
+            let local_loss = self.still_window_dropped_dgrams as f32 / total as f32;
             self.still_refine
-                .update_network(self.host.current_bitrate_bps(), loss_rate);
+                .update_network(self.host.current_bitrate_bps(), local_loss.max(net_tx_loss));
         }
     }
 
@@ -525,8 +540,16 @@ impl SessionLoopCtx<'_> {
             || !self.pending_update_tx.is_empty()
             || self.host.transport_reliable_tx_queued_len() >= 16;
 
-        // 3.5) 静止无损 Tile 补帧：零运动开销门控，仅在双端激活且静止窗口已就绪时抓帧编码并限速出队。
-        if !self.host.is_media_paused() && !stream_a_congested && self.pending_display_tx.is_empty()
+        // 3.5) 静止无损 Tile 补帧：零运动开销门控，在 IDR 恢复冷静期、Pacer 积压或 Stream A 有待发帧时严格让渡，
+        // 仅在双端激活且静止窗口已就绪、网络低丢包时抓帧编码并限速出队。
+        let still_idr_paused = self
+            .still_idr_pause_until
+            .is_some_and(|deadline| Instant::now() < deadline);
+        let still_stream_busy = stream_a_congested
+            || still_idr_paused
+            || self.host.transport_reliable_tx_queued_len() >= 2
+            || self.host.transport_tx_queued_bytes() > 32 * 1024;
+        if !self.host.is_media_paused() && !still_stream_busy && self.pending_display_tx.is_empty()
         {
             let now_ms =
                 u64::try_from(self.session_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);

@@ -68,12 +68,26 @@ impl FecSender {
             return out;
         }
 
-        let dynamic_block = if loss_rate < 0.02 {
-            16usize
+        let is_idr = out
+            .first()
+            .and_then(|p| MediaHeader::parse(p).ok())
+            .is_some_and(|h| h.flags.is_idr());
+        // IDR 帧跨 150–250 包且一旦丢失触发 60–600ms 黑窗恢复，采用更强子组保护（6/5/4）；
+        // P 帧在 1–2% Wi-Fi 丢包下由 16 收紧至 8，将 30 包 3K@120 P 帧不可恢复概率降低 ~4×。
+        let dynamic_block = if is_idr {
+            if loss_rate < 0.02 {
+                6usize
+            } else if loss_rate < 0.04 {
+                5usize
+            } else {
+                4usize
+            }
+        } else if loss_rate < 0.02 {
+            8usize
         } else if loss_rate < 0.04 {
-            10usize
-        } else {
             6usize
+        } else {
+            4usize
         };
         let block_size = dynamic_block.min(max_g).max(min_g);
         let ranges = partition_fec_chunks(n, block_size, min_g);

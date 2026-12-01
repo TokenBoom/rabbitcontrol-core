@@ -6,7 +6,7 @@
 //! - **Tile 级局部状态机（修正 #2）**：按 `128×128` 网格独立追踪每个 Tile 的脏区与静止时长，
 //!   终端 500ms 闪烁光标仅失效相交的 1 个 Tile，周围 95% 静止代码区稳定保持无损锐利态；
 //! - **输入优先毫秒级抢占与令牌桶限速（修正 #5）**：单片载荷上限 `<= 24 KiB`（超限自动细分子块或跳过），
-//!   按估算带宽 10%–30%（默认 15%，带 384 KiB/s 硬上限）限速发送，收到任意输入事件或新动态帧立刻清空队列并递增
+//!   按估算带宽 10%–30%（默认 15%，带 192 KiB/s 硬上限与单片突发上限）限速发送，收到任意输入事件或新动态帧立刻清空队列并递增
 //!   `cancel_generation`，弱网（丢包 `>= 1%` 或带宽 `< 2 Mbps`）或「极速低延迟」模式自动暂停；
 //! - **接收端时序一致性守卫**：严格校验 `stream_epoch` 与单 Tile `tile_last_dynamic_seq`，
 //!   拦截过期/乱序补丁防止画面倒退，并提供可观测 [`StillRefineMetrics`]。
@@ -67,11 +67,11 @@ pub const DEFAULT_BANDWIDTH_SHARE_PCT: u8 = 15;
 /// 令牌桶允许占用估算可用带宽的最大比例（30%）。
 pub const MAX_BANDWIDTH_SHARE_PCT: u8 = 30;
 
-/// 令牌桶绝对发送速率硬上限（384 KiB/s ≈ 3.1 Mbps，防止 Stream A 补帧尖峰挤占媒体流）。
-pub const HARD_MAX_PACING_BYTES_PER_SEC: usize = 384 * 1024;
+/// 令牌桶绝对发送速率硬上限（192 KiB/s 原始 QOI ≈ 2.1 Mbps 线上 Base64+JSON，防止 Stream A 补帧尖峰挤占媒体流与拥塞窗口）。
+pub const HARD_MAX_PACING_BYTES_PER_SEC: usize = 192 * 1024;
 
-/// 令牌桶最大突发深度硬上限（48 KiB = 2 片最大 Tile）。
-pub const HARD_MAX_BURST_BYTES: usize = MAX_STILL_TILE_PAYLOAD_BYTES * 2;
+/// 令牌桶最大突发深度硬上限（24 KiB = 1 片最大 Tile ≈ 33 KiB 线上帧，杜绝两片连发 66 KiB 突发打爆 Wi-Fi AP / Stream A 队头阻塞）。
+pub const HARD_MAX_BURST_BYTES: usize = MAX_STILL_TILE_PAYLOAD_BYTES;
 
 /// 待发补帧队列有界容量上限（铁律 1：杜绝无界堆积）。
 pub const MAX_PENDING_STILL_TILES: usize = 256;

@@ -15,10 +15,14 @@ use super::{HostSession, PipelineFactoryFor};
 /// 高 RTT 窄链路（约 RTT ≥ 37ms，受 `RealtimeCc` 96-MTU 最小窗口约束）另由 `cwnd_rate_cap`（0.95× BDP）兜底限速。
 const MIN_PACING_RATE_BPS: u64 = 24_000_000;
 
-/// 按当前目标编码码率推导 Pacer 发送速率（3.0× 突发余量，严格高于编码器 1.35× DataRateLimits，最低 24 Mbps）。
+/// 按当前目标编码码率推导 Pacer 发送速率（1.5× 平滑突发余量、最低 24 Mbps）：
+/// - 低中码率（6–14 Mbps）由 24 Mbps 地板提供 1.7×–4.0× 加速，确保低延迟排空 IDR；
+/// - 高码率（24–30 Mbps）按 1.5× 对应 36–45 Mbps，既高于编码器 1.35× DataRateLimits，
+///   又彻底避免 3.0×（72–90 Mbps）超高突发打爆 Wi-Fi AP / 网卡发送队列导致尾丢与多秒 0 fps。
 pub(super) fn compute_pacing_rate_bps(bitrate_bps: u32) -> u64 {
     u64::from(bitrate_bps)
         .saturating_mul(3)
+        .saturating_div(2)
         .max(MIN_PACING_RATE_BPS)
 }
 
@@ -500,6 +504,13 @@ impl HostSession {
     /// 成功时会话侧记账（[`HostSession::current_bitrate_bps`]）。
     pub fn on_set_bitrate(&mut self, bps: u32, reason: u8) -> Result<()> {
         let is_manual = reason == crate::proto::BitrateReason::Manual as u8;
+        if !is_manual
+            && (self.pipeline.is_some() || self.media_paused)
+            && self.current_bitrate == Some(bps)
+            && !self.bw_probe_pacing_boost
+        {
+            return Ok(());
+        }
         if let Some(pipeline) = self.pipeline.as_mut() {
             if is_manual {
                 pipeline.set_bitrate_manual(bps)?;

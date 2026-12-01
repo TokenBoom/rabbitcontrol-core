@@ -100,6 +100,11 @@ pub struct HostPipeline {
     last_dirty_rects: Vec<rc_types::Rect>,
     /// 实际编码产出并送上网络的连续 16 位线缆帧序号（静屏重复帧与编码前调度丢帧不递增）。
     next_wire_seq: u16,
+    /// 传输层待发队列背压标志（由会话层每拍按 `Pacer` 排队字节刷新）：
+    /// 为 `true` 时在编码前直接丢弃非 IDR 普通 P 帧，避免已编码 P 帧进 Pacer 后被淘汰导致参考链断裂与 IDR 级联风暴。
+    tx_queue_congested: bool,
+    /// 因传输层队列背压在编码前丢弃的非 IDR 帧数（并入 [`Self::sched_stats`]，保持与 `trace.summary()` 口径一致）。
+    tx_backpressure_drops: u64,
 }
 
 /// 高分物理像素流（`> 2.6M px`，如 `3024×1964` / `3456×2234` / `3840×2160`）在硬件 3-deep 流水线下
@@ -441,6 +446,8 @@ impl HostPipeline {
             consecutive_encode_overloads: 0,
             last_dirty_rects: Vec::new(),
             next_wire_seq: 0,
+            tx_queue_congested: false,
+            tx_backpressure_drops: 0,
         })
     }
 
@@ -722,6 +729,12 @@ impl HostPipeline {
         self.cfg.fps
     }
 
+    /// 更新传输层待发队列背压状态（供会话层在 `Pacer` 排队超出稳态预算时于编码前让路非 IDR 帧，
+    /// 保持 H.264/HEVC 参考链 100% 完整，杜绝编码后 Pacer 淘汰引发的级联 IDR 风暴）。
+    pub fn set_tx_queue_congested(&mut self, congested: bool) {
+        self.tx_queue_congested = congested;
+    }
+
     /// 动态更新自适应 FEC 观测丢包率（`0.0..=1.0`，非有限值按 `0.0` 处理）。
     ///
     /// 零丢包（或经平滑死区回落为 `0.0`）时不产生任何冗余包与分片头预留开销。
@@ -760,9 +773,12 @@ impl HostPipeline {
         &self.trace
     }
 
-    /// 调度器统计。
+    /// 调度器统计（含编码前传输队列背压丢帧，与 `trace.summary()` 口径严格对齐）。
     pub fn sched_stats(&self) -> SchedulerStats {
-        self.sched.stats()
+        let mut s = self.sched.stats();
+        s.captured = s.captured.saturating_add(self.tx_backpressure_drops);
+        s.dropped_budget = s.dropped_budget.saturating_add(self.tx_backpressure_drops);
+        s
     }
 
     /// 当前在途帧数（Q3/L9 观测用：会话层逐 tick 采样取最大值）。
@@ -837,6 +853,18 @@ impl HostPipeline {
         if self.first_capture.is_none() {
             self.first_capture = Some(std::time::Instant::now());
         }
+        let submit_idr = (self.no_idr_yet && self.idr_in_flight.is_none()) || self.pending_idr;
+        // 传输层待发队列背压（如大 IDR 正在 Pacer 排空）：在 `TileDiff` 与编码提交之前直接丢弃非 IDR 帧，
+        // 既不污染 `TileDiff` 参考帧，也不送入硬件编码器破坏解码端参考链（零级联 IDR、零 Pacer 自淘汰）。
+        if !submit_idr && !frame.is_repeat && self.tx_queue_congested {
+            self.tx_backpressure_drops = self.tx_backpressure_drops.saturating_add(1);
+            let seq = self.sched.alloc_seq();
+            let f = self.trace.begin(seq);
+            f.mark(Mark::Captured, frame.timestamp);
+            f.mark(Mark::Diffed, Timestamp(now_us));
+            f.finish(Outcome::DroppedBudget);
+            return Ok(None);
+        }
         let is_repeat = self.judge_repeat(&frame);
         let seq = self.sched.alloc_seq();
         {
@@ -846,7 +874,6 @@ impl HostPipeline {
             f.mark(Mark::Diffed, Timestamp(now_us));
         }
 
-        let submit_idr = (self.no_idr_yet && self.idr_in_flight.is_none()) || self.pending_idr;
         let kind = if submit_idr {
             FrameKind::Idr
         } else {

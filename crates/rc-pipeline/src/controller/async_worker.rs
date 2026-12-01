@@ -19,8 +19,9 @@ use std::time::{Duration, Instant};
 pub(super) const ASYNC_DECODE_QUEUE_CAP: usize = 2;
 /// 硬件异步流水线解码的最大在途帧数（严格遵守铁律 1：≤ 2）。
 pub(super) const MAX_PIPELINED_DECODE_IN_FLIGHT: usize = 2;
-/// 解码段总深度硬上限（`slot` 待解 + 硬件在途 ≤ 3，避免 2+2=4 帧堆积违背低延迟红线）。
-pub(super) const ASYNC_DECODE_TOTAL_CAP: usize = 3;
+/// 解码段总深度硬上限（`slot` 待解 ≤ 2 + 硬件在途 ≤ 2 = 4，保持铁律 1 队列 ≤ 2 的同时
+/// 避免 120fps Wi-Fi 3 帧微突发误触断链并引发无谓 IDR 风暴）。
+pub(super) const ASYNC_DECODE_TOTAL_CAP: usize = 4;
 /// 停机 / 切码时排空异步在途帧的最长墙钟等待。
 pub(super) const PIPELINED_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -144,12 +145,14 @@ fn handle_async_decode_result(
     clock_w: &ClockSlot,
     shared_w: &Mutex<AsyncSharedState>,
     need_kf_w: &AtomicBool,
+    waiting_kf_w: &AtomicBool,
     disp_w: &AtomicU64,
 ) -> bool {
     let is_idr = kind == FrameKind::Idr;
     match res {
         Ok(DecodeOutput::NeedKeyframe) => {
             need_kf_w.store(true, Ordering::Release);
+            waiting_kf_w.store(true, Ordering::Release);
             let mut s = shared_w.lock().unwrap_or_else(|e| e.into_inner());
             s.completed.push_back(AsyncFrameOutcome::Finished {
                 seq,
@@ -186,6 +189,9 @@ fn handle_async_decode_result(
                     disp_w.fetch_add(1, Ordering::Relaxed);
                     if decoder.needs_keyframe() {
                         need_kf_w.store(true, Ordering::Release);
+                        waiting_kf_w.store(true, Ordering::Release);
+                    } else if is_idr {
+                        waiting_kf_w.store(false, Ordering::Release);
                     }
                     let mut s = shared_w.lock().unwrap_or_else(|e| e.into_inner());
                     s.completed.push_back(AsyncFrameOutcome::Finished {
@@ -225,6 +231,7 @@ fn handle_async_decode_result(
             let fatal = e.is_fatal();
             if decoder.needs_keyframe() {
                 need_kf_w.store(true, Ordering::Release);
+                waiting_kf_w.store(true, Ordering::Release);
             }
             let mut s = shared_w.lock().unwrap_or_else(|e| e.into_inner());
             s.completed.push_back(AsyncFrameOutcome::Finished {
@@ -258,6 +265,7 @@ fn poll_pipelined_decode_once(
     clock_w: &ClockSlot,
     shared_w: &Mutex<AsyncSharedState>,
     need_kf_w: &AtomicBool,
+    waiting_kf_w: &AtomicBool,
     disp_w: &AtomicU64,
 ) -> Option<bool> {
     match decoder.recv_decoded(timeout) {
@@ -266,6 +274,7 @@ fn poll_pipelined_decode_once(
                 // 底层解码器已无任何在途帧但上层仍记录在途：回收孤儿项防止 100% CPU 空转与永久死锁。
                 fail_remaining_in_flight(in_flight, in_flight_len_w, held_frames, shared_w);
                 need_kf_w.store(true, Ordering::Release);
+                waiting_kf_w.store(true, Ordering::Release);
                 return Some(false);
             }
             None
@@ -289,6 +298,7 @@ fn poll_pipelined_decode_once(
                 clock_w,
                 shared_w,
                 need_kf_w,
+                waiting_kf_w,
                 disp_w,
             ))
         }
@@ -297,6 +307,7 @@ fn poll_pipelined_decode_once(
             let _ = decoder.flush();
             fail_remaining_in_flight(in_flight, in_flight_len_w, held_frames, shared_w);
             need_kf_w.store(true, Ordering::Release);
+            waiting_kf_w.store(true, Ordering::Release);
             if e.is_fatal() {
                 let mut s = shared_w.lock().unwrap_or_else(|e| e.into_inner());
                 s.fatal_error = Some(e);
@@ -319,6 +330,7 @@ pub(super) fn drain_pipelined_in_flight(
     clock_w: &ClockSlot,
     shared_w: &Mutex<AsyncSharedState>,
     need_kf_w: &AtomicBool,
+    waiting_kf_w: &AtomicBool,
     disp_w: &AtomicU64,
 ) -> bool {
     let deadline = Instant::now() + timeout;
@@ -328,6 +340,7 @@ pub(super) fn drain_pipelined_in_flight(
             let _ = decoder.flush();
             fail_remaining_in_flight(in_flight, in_flight_len_w, held_frames, shared_w);
             need_kf_w.store(true, Ordering::Release);
+            waiting_kf_w.store(true, Ordering::Release);
             break;
         }
         if let Some(fatal) = poll_pipelined_decode_once(
@@ -340,6 +353,7 @@ pub(super) fn drain_pipelined_in_flight(
             clock_w,
             shared_w,
             need_kf_w,
+            waiting_kf_w,
             disp_w,
         ) {
             if fatal {
@@ -372,6 +386,7 @@ pub(super) fn spawn_decode_worker(
     worker_alive_w: Arc<AtomicBool>,
     shared_w: Arc<Mutex<AsyncSharedState>>,
     need_kf_w: Arc<AtomicBool>,
+    waiting_kf_w: Arc<AtomicBool>,
     failed_codec_code_w: Arc<AtomicU8>,
     disp_w: Arc<AtomicU64>,
     in_flight_len_w: Arc<AtomicUsize>,
@@ -417,6 +432,7 @@ pub(super) fn spawn_decode_worker(
                         &clock_w,
                         &shared_w,
                         &need_kf_w,
+                        &waiting_kf_w,
                         &disp_w,
                     ) else {
                         break;
@@ -440,7 +456,7 @@ pub(super) fn spawn_decode_worker(
                         let popped = guard.pop_front();
                         if popped.is_some() {
                             // 在 slot 锁内即计入本帧在途占位，消除 pop_front 与 submit_decode 间的 TOCTOU 窗口，
-                            // 严格维持待解 + 在途 ≤ ASYNC_DECODE_TOTAL_CAP (3)。
+                            // 严格维持待解 + 在途 ≤ ASYNC_DECODE_TOTAL_CAP (4)。
                             in_flight_len_w.store(in_flight.len() + 1, Ordering::Release);
                         }
                         popped
@@ -468,6 +484,7 @@ pub(super) fn spawn_decode_worker(
                         &clock_w,
                         &shared_w,
                         &need_kf_w,
+                        &waiting_kf_w,
                         &disp_w,
                         frame.codec,
                     ) {
@@ -535,6 +552,7 @@ pub(super) fn spawn_decode_worker(
                                     &clock_w,
                                     &shared_w,
                                     &need_kf_w,
+                                    &waiting_kf_w,
                                     &disp_w,
                                 ) {
                                     fail_remaining_in_flight(
@@ -561,6 +579,7 @@ pub(super) fn spawn_decode_worker(
                                     &clock_w,
                                     &shared_w,
                                     &need_kf_w,
+                                    &waiting_kf_w,
                                     &disp_w,
                                 ) {
                                     fail_remaining_in_flight(
@@ -589,6 +608,7 @@ pub(super) fn spawn_decode_worker(
                             &clock_w,
                             &shared_w,
                             &need_kf_w,
+                            &waiting_kf_w,
                             &disp_w,
                         ) {
                             fail_remaining_in_flight(
@@ -621,6 +641,7 @@ pub(super) fn spawn_decode_worker(
                             &clock_w,
                             &shared_w,
                             &need_kf_w,
+                            &waiting_kf_w,
                             &disp_w,
                         ) {
                             fail_remaining_in_flight(
@@ -676,6 +697,7 @@ pub(super) fn spawn_decode_worker(
                 &clock_w,
                 &shared_w,
                 &need_kf_w,
+                &waiting_kf_w,
                 &disp_w,
             );
             let _ = decoder.flush();

@@ -350,8 +350,21 @@ impl HostSession {
                             && current_tx_dropped == self.last_frame_sent_tx_dropped
                     });
                 if !suppress_static_watchdog {
+                    self.idr_requests_forwarded_total += 1;
                     if let Some(p) = self.pipeline.as_mut() {
                         p.request_idr();
+                    }
+                } else if let Some(last_seq) = self.last_sent_frame_seq {
+                    // 静屏合法抑制：回发最近一次已发出帧序号的 `IdrAck`，让已完整收到该帧且未断链的控制端
+                    // 立即关闭 `WatchdogStall` 循环（消除静屏期每 150ms 重试风暴与恢复运动瞬间的多张无谓 IDR）；
+                    // 若控制端实际丢了该尾帧（`completed(last_seq)` 为空），控制端会自动进入 `AwaitFrame` 继续重试。
+                    let mut ack_buf = Vec::new();
+                    ControlMessage::IdrAck {
+                        frame_seq: last_seq,
+                    }
+                    .encode(&mut ack_buf);
+                    if let Some(t) = self.transport.as_mut() {
+                        let _ = t.send_reliable(&ack_buf);
                     }
                 }
                 Ok(ControlFlow::Handled)

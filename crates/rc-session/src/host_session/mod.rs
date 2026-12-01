@@ -178,6 +178,8 @@ pub struct HostSession {
     key_batches_total: u64,
     /// 收到的 IdrRequest 条数（client 侧请求强度的观测点）。
     idr_requests_received_total: u64,
+    /// 实际下发至编码管线生成关键帧的 IdrRequest 条数（不含静屏合法抑制的 `WatchdogStall` 探活）。
+    idr_requests_forwarded_total: u64,
     /// 调度器在途队列深度峰值（铁律 1：≤2 打 stderr 摘要）。
     in_flight_peak: u32,
     // ── T17：断线重连（Detached / 保持窗口 / 饱和守卫）──
@@ -289,6 +291,8 @@ pub struct HostSession {
     encoded_frames_offset: u64,
     /// 自适应 XOR FEC 平滑观测丢包率（EMA，`0.0..=1.0`）。
     fec_smoothed_loss: f32,
+    /// 最近一拍从传输层采样的即时丢包率缓存（避免同拍内重复获取 Quinn 全局连接锁）。
+    last_tx_loss_rate: f32,
     /// 自适应 XOR FEC 死区滞回状态（`true` 时允许发冗余包，`<= 0.5%` 退出，`>= 1.0%` 开启）。
     fec_active: bool,
 }
@@ -357,6 +361,7 @@ impl HostSession {
             sent_unresolved: 0,
             key_batches_total: 0,
             idr_requests_received_total: 0,
+            idr_requests_forwarded_total: 0,
             in_flight_peak: 0,
             reconnect: ReconnectConfig::default(),
             resume_window: ResumeWindow::new(DEFAULT_RESUME_TTL),
@@ -401,6 +406,7 @@ impl HostSession {
             bw_probe_pacing_boost: false,
             encoded_frames_offset: 0,
             fec_smoothed_loss: 0.0,
+            last_tx_loss_rate: 0.0,
             fec_active: false,
         })
     }
@@ -451,6 +457,7 @@ impl HostSession {
             sent_unresolved: 0,
             key_batches_total: 0,
             idr_requests_received_total: 0,
+            idr_requests_forwarded_total: 0,
             in_flight_peak: 0,
             reconnect: ReconnectConfig::default(),
             resume_window: ResumeWindow::new(DEFAULT_RESUME_TTL),
@@ -495,6 +502,7 @@ impl HostSession {
             bw_probe_pacing_boost: false,
             encoded_frames_offset: 0,
             fec_smoothed_loss: 0.0,
+            last_tx_loss_rate: 0.0,
             fec_active: false,
         })
     }
@@ -614,10 +622,20 @@ impl HostSession {
             if !self.media_paused {
                 let effective_fec_loss = self.update_fec_loss_rate();
                 let effective_payload = self.effective_max_packet_payload();
+                let pacing_bps = compute_pacing_rate_bps(self.current_bitrate_bps());
+                // 仅在具备实时 RTT 与 Pacer 的传输（QUIC）上启用编码前 15ms 排队背压；
+                // TCP 中继（`has_live_rtt() == false`）由 `RelayBitrateController` 独立观察 256 KiB 水位执行 AIMD 降速，不在此截流。
+                let tx_backpressure_threshold = ((pacing_bps / 8).saturating_mul(15) / 1000)
+                    .clamp(48 * 1024, 128 * 1024)
+                    as usize;
+                let tx_congested = self.transport.as_ref().is_some_and(|t| {
+                    t.has_live_rtt() && t.tx_queued_bytes() >= tx_backpressure_threshold
+                });
                 let produced = match self.pipeline.as_mut() {
                     Some(p) => {
                         p.set_max_packet_payload(effective_payload);
                         p.set_fec_loss_rate(effective_fec_loss);
+                        p.set_tx_queue_congested(tx_congested);
                         p.tick((self.clock)())?
                     }
                     None => None,
@@ -771,6 +789,11 @@ impl HostSession {
         self.idr_requests_received_total
     }
 
+    /// 累计实际转发到编码管线触发关键帧编码的 IdrRequest 条数（排除静屏合法抑制的 `WatchdogStall`）。
+    pub fn idr_requests_forwarded(&self) -> u64 {
+        self.idr_requests_forwarded_total
+    }
+
     /// T18：调度器在途队列深度峰值（铁律 1：恒 ≤ 2）。
     pub fn in_flight_peak(&self) -> u32 {
         self.in_flight_peak
@@ -861,6 +884,19 @@ impl HostSession {
         self.fec_smoothed_loss
     }
 
+    /// 底层传输层即时观测发送丢包率（`0.0..=1.0`；常规流式态直接返回本拍缓存采样，避免重复获取 Quinn 全局锁）。
+    pub fn transport_tx_loss_rate(&self) -> f32 {
+        if !self.media_paused && self.pipeline.is_some() {
+            return self.last_tx_loss_rate;
+        }
+        let raw = self.transport.as_ref().map_or(0.0, |t| t.tx_loss_rate());
+        if raw.is_finite() {
+            raw.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
     /// 采样底层传输丢包率并按滞回死区（`<= 0.5%` 置 0、`>= 1.0%` 开启）输出生效 FEC 丢包率。
     pub(super) fn update_fec_loss_rate(&mut self) -> f32 {
         const FEC_DISABLE_THRESHOLD: f32 = 0.005;
@@ -873,6 +909,7 @@ impl HostSession {
         } else {
             0.0
         };
+        self.last_tx_loss_rate = sample;
         self.fec_smoothed_loss =
             LOSS_EMA_ALPHA * sample + (1.0 - LOSS_EMA_ALPHA) * self.fec_smoothed_loss;
         if self.fec_active {

@@ -610,3 +610,41 @@ fn single_frame_loss_does_not_fire_watchdog() {
         return;
     }
 }
+
+/// 静屏期间看门狗触发 `WatchdogStall`：当被控端确认静屏无丢帧并回发最新已发 `frame_seq` 的 `IdrAck`，
+/// 且控制端 `static_tail_completed == true` 时，`IdrController` 必须立刻闭环（零 150ms 重试风暴）；
+/// 反之当 `static_tail_completed == false`（该尾帧未完整收齐或仍在等关键帧）时，必须继续等 IDR 到达并保留超时重试。
+#[test]
+fn idr_ack_with_static_tail_completed_closes_without_retry_storm() {
+    let mut ctrl = IdrController::new(IdrControllerConfig::default());
+    // 1) 静屏尾帧已完整收齐：收到静屏抑制 IdrAck 后立即闭环，后续不再触发 150ms 重试。
+    ctrl.request(IdrReason::WatchdogStall, 1_000_000);
+    let first = ctrl.poll(1_000_000, 5_000).expect("首次请求必须立即发出");
+    assert_eq!(first.reason, IdrReason::WatchdogStall);
+
+    ctrl.on_ack_with_delivery(FrameSeq(42), 1_010_000, true);
+    assert_eq!(
+        ctrl.stats().resolved_by_idr,
+        1,
+        "静屏尾帧已收齐且无在途/等关键帧状态时，IdrAck 必须立刻闭环"
+    );
+    assert_eq!(
+        ctrl.poll(1_500_000, 5_000),
+        None,
+        "闭环后不得再发 150ms 周期重试请求"
+    );
+
+    // 2) 静屏尾帧未完整收齐（static_tail_completed == false）：不可提前闭环，超时后必须继续重试。
+    ctrl.request(IdrReason::WatchdogStall, 2_000_000);
+    assert!(ctrl.poll(2_000_000, 5_000).is_some());
+    ctrl.on_ack_with_delivery(FrameSeq(42), 2_010_000, false);
+    assert_eq!(
+        ctrl.stats().resolved_by_idr,
+        1,
+        "尾帧未收齐时必须继续等待关键帧到达，不得误闭环"
+    );
+    assert!(
+        ctrl.poll(2_300_000, 5_000).is_some(),
+        "等待超期后必须按既有机制重试 IDR 请求"
+    );
+}

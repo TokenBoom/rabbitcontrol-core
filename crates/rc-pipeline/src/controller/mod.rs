@@ -62,6 +62,9 @@ enum ControllerExecMode {
         worker_alive: Arc<AtomicBool>,
         shared: Arc<Mutex<AsyncSharedState>>,
         need_keyframe: Arc<AtomicBool>,
+        /// 电平触发的异步解码端“等待关键帧恢复”状态：触发 `NeedKeyframe`/解码错误/孤儿回收时置 `true`，
+        /// 仅当新 IDR 真正解码上屏（`Outcome::Displayed`）后才清零，不受 `take_keyframe_request()` 消费影响。
+        decoder_waiting_keyframe: Arc<AtomicBool>,
         /// 当前被抑制的失败编解码器编码（`0=None, 1=H264, 2=Hevc, 3=Av1`）。
         /// 主线程收到任意 `codec != failed_codec` 的降级帧（含首 IDR 丢包后的 P 帧）时立即清零，
         /// 解除对 [`ControllerPipeline::take_keyframe_request`] 的抑制，杜绝断链死锁黑屏。
@@ -153,6 +156,7 @@ impl ControllerPipeline {
             let worker_alive = Arc::new(AtomicBool::new(true));
             let shared = Arc::new(Mutex::new(AsyncSharedState::default()));
             let need_keyframe = Arc::new(AtomicBool::new(false));
+            let decoder_waiting_keyframe = Arc::new(AtomicBool::new(false));
             let failed_codec_code = Arc::new(AtomicU8::new(0));
             let displayed = Arc::new(AtomicU64::new(0));
             let in_flight_len = Arc::new(AtomicUsize::new(0));
@@ -168,6 +172,7 @@ impl ControllerPipeline {
                 Arc::clone(&worker_alive),
                 Arc::clone(&shared),
                 Arc::clone(&need_keyframe),
+                Arc::clone(&decoder_waiting_keyframe),
                 Arc::clone(&failed_codec_code),
                 Arc::clone(&displayed),
                 Arc::clone(&in_flight_len),
@@ -181,6 +186,7 @@ impl ControllerPipeline {
                 worker_alive,
                 shared,
                 need_keyframe,
+                decoder_waiting_keyframe,
                 failed_codec_code,
                 displayed,
                 in_flight_len,
@@ -547,6 +553,7 @@ impl ControllerPipeline {
             }
             ControllerExecMode::Async {
                 slot,
+                decoder_waiting_keyframe,
                 failed_codec_code,
                 in_flight_len,
                 ..
@@ -614,6 +621,7 @@ impl ControllerPipeline {
                     if kind != FrameKind::Idr {
                         self.async_chain_broken = true;
                         self.need_keyframe = true;
+                        decoder_waiting_keyframe.store(true, Ordering::Release);
                     }
                 }
                 if self.drain_async_completions()? {
@@ -659,6 +667,25 @@ impl ControllerPipeline {
                 let kf = self.need_keyframe || async_kf;
                 self.need_keyframe = false;
                 kf
+            }
+        }
+    }
+
+    /// 当前管线是否处于参考链断裂/等待关键帧恢复态（供上层在 IDR 恢复期让渡非关键静止补帧，零阻塞恢复链路）。
+    pub fn is_waiting_for_keyframe(&self) -> bool {
+        match &self.mode {
+            ControllerExecMode::Sync { decoder, .. } => {
+                self.need_keyframe || decoder.needs_keyframe()
+            }
+            ControllerExecMode::Async {
+                need_keyframe,
+                decoder_waiting_keyframe,
+                ..
+            } => {
+                self.async_chain_broken
+                    || self.need_keyframe
+                    || need_keyframe.load(Ordering::Acquire)
+                    || decoder_waiting_keyframe.load(Ordering::Acquire)
             }
         }
     }
@@ -741,9 +768,14 @@ impl ControllerPipeline {
     /// 淘汰残帧：更新已淘汰水位线，并幂等记录 `LostInNetwork`（同一 `seq` 不重复 `begin`）。
     fn mark_lost(&mut self, seq: FrameSeq, capture_ts: Timestamp) {
         self.highest_evicted = Some(self.highest_evicted.map_or(seq, |prev| prev.max(seq)));
-        if matches!(self.mode, ControllerExecMode::Async { .. }) {
+        if let ControllerExecMode::Async {
+            decoder_waiting_keyframe,
+            ..
+        } = &self.mode
+        {
             self.async_chain_broken = true;
             self.need_keyframe = true;
+            decoder_waiting_keyframe.store(true, Ordering::Release);
         }
         if let Some(f) = self.trace.get_mut(seq) {
             f.mark(Mark::Captured, capture_ts);

@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rc_audio::{NullAudioPlayer, PcmFrame};
 use rc_session::proto::{BitrateReason, ByeReason, ControlMessage};
@@ -215,11 +215,25 @@ impl SessionLoopState<'_> {
         let mut tools_busy = !incoming_tools.is_empty();
         let mut non_file_incoming: Vec<(u8, Vec<u8>)> = Vec::new();
 
+        const MAX_STILL_TILES_PER_TICK: usize = 2;
+        const MAX_STILL_TICK_BUDGET: Duration = Duration::from_micros(1_500);
+        let mut still_tiles_processed = 0usize;
+        let still_budget_start = Instant::now();
+
         for (channel, payload) in incoming_tools {
             if channel == TOOL_CHANNEL_FILE {
                 self.pending_file_in.push_back(payload);
             } else if channel == TOOL_CHANNEL_DISPLAY_CTRL {
-                self.handle_incoming_display_ctrl(&payload, &mut tools_busy);
+                self.handle_incoming_display_ctrl_budgeted(
+                    &payload,
+                    &mut tools_busy,
+                    Some((
+                        &mut still_tiles_processed,
+                        MAX_STILL_TILES_PER_TICK,
+                        still_budget_start,
+                        MAX_STILL_TICK_BUDGET,
+                    )),
+                );
             } else {
                 non_file_incoming.push((channel, payload));
             }
@@ -231,10 +245,20 @@ impl SessionLoopState<'_> {
         (tools_busy, decode_failure_busy)
     }
 
+    #[cfg(test)]
     pub(in crate::session_bridge) fn handle_incoming_display_ctrl(
         &mut self,
         payload: &[u8],
         tools_busy: &mut bool,
+    ) {
+        self.handle_incoming_display_ctrl_budgeted(payload, tools_busy, None);
+    }
+
+    fn handle_incoming_display_ctrl_budgeted(
+        &mut self,
+        payload: &[u8],
+        tools_busy: &mut bool,
+        still_budget: Option<(&mut usize, usize, Instant, Duration)>,
     ) {
         let Some(msg) = display_ctrl::decode_display_ctrl(payload) else {
             return;
@@ -302,14 +326,29 @@ impl SessionLoopState<'_> {
                         &mut self.pending_still_clear,
                     );
                 }
+                let media_paused = self.client.is_media_paused();
+                let waiting_for_idr = !media_paused
+                    && self.client.pipeline().displayed() > 0
+                    && self.client.pipeline().is_waiting_for_keyframe();
+                let budget_exhausted =
+                    still_budget
+                        .as_ref()
+                        .is_some_and(|(count, max_tiles, started, max_dur)| {
+                            **count >= *max_tiles || started.elapsed() >= *max_dur
+                        });
                 if self.pending_still_clear
                     || !self.still_refinement_enabled
-                    || self.client.is_media_paused()
+                    || media_paused
+                    || waiting_for_idr
+                    || budget_exhausted
                 {
                     self.still_receiver.record_dropped();
                 } else if let Ok((patch, raw_len)) =
                     self.still_receiver.decode_msg_without_commit(&msg)
                 {
+                    if let Some((count, _, _, _)) = still_budget {
+                        *count = count.saturating_add(1);
+                    }
                     // 绝不在持有渲染器锁期间做 QOI 解码，且以 `try_lock` 非阻塞叠加，
                     // 若异步解码线程正在呈现新动态帧则直接让路记丢弃，零阻塞视频主循环。
                     let applied = self

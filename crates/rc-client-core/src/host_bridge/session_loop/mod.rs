@@ -157,6 +157,8 @@ pub(super) struct SessionLoopCtx<'a> {
     pub(super) still_last_dropped_total: u64,
     pub(super) still_last_encoded_frame_count: u64,
     pub(super) still_snapshot_retry_after: Option<Instant>,
+    pub(super) still_last_idr_requests: u64,
+    pub(super) still_idr_pause_until: Option<Instant>,
     pub(super) hevc_runtime_failed: bool,
     pub(super) base_hevc_supported: bool,
 
@@ -478,6 +480,7 @@ impl<'a> SessionLoopCtx<'a> {
         let relay_bitrate_ctrl = (transport_kind == HostTransportKind::Relay).then(|| {
             RelayBitrateController::new(host.current_bitrate_bps().max(1), Instant::now())
         });
+        let still_last_idr_requests = host.idr_requests_forwarded();
 
         let mut ctx = Self {
             host,
@@ -556,6 +559,8 @@ impl<'a> SessionLoopCtx<'a> {
             still_last_dropped_total,
             still_last_encoded_frame_count,
             still_snapshot_retry_after: None,
+            still_last_idr_requests,
+            still_idr_pause_until: None,
             hevc_runtime_failed: false,
             base_hevc_supported,
             last_reported_screen_state: None,

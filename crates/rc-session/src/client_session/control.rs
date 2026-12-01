@@ -365,10 +365,25 @@ impl ClientSession {
                 self.on_pong(&msg, u64::from((self.clock)()));
                 Ok(ControlFlow::Handled)
             }
-            // T16（0x04）：IdrAck → IdrController 关联确认（帧先到时立即
+            // T16（0x04）：IdrAck → IdrController 关联确认（帧先到或静屏尾帧确认一致时立即
             // 闭环；否则转等该 IDR 帧完整到达）。
             ControlMessage::IdrAck { frame_seq } => {
-                self.idr.on_ack(FrameSeq(frame_seq), (self.clock)());
+                // 仅当无在途残帧、解码管线未等关键帧、且最近收齐的尾帧恰好是该非 IDR `frame_seq` 时
+                // 才按静屏尾帧一致直接闭环（真恢复 IDR 仍须等本地解码完成后由 `last_completed_idr` 闭环）。
+                let static_tail_completed = self.tracker.in_flight() == 0
+                    && !self
+                        .pipeline
+                        .as_ref()
+                        .is_some_and(rc_pipeline::ControllerPipeline::is_waiting_for_keyframe)
+                    && self
+                        .tracker
+                        .last_complete()
+                        .is_some_and(|f| f.seq == FrameSeq(frame_seq) && !f.is_idr);
+                self.idr.on_ack_with_delivery(
+                    FrameSeq(frame_seq),
+                    (self.clock)(),
+                    static_tail_completed,
+                );
                 Ok(ControlFlow::Handled)
             }
             // T18（0x0A）：InputAck → 输入单向延迟采样。换算：host 注入完成

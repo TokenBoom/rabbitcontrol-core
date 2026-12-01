@@ -528,11 +528,28 @@ impl IdrController {
     /// 无副作用。InFlight 时若该帧已完整到达（两通道无序，帧先到）则
     /// 立即闭环，否则转入 AwaitFrame 等帧。
     pub fn on_ack(&mut self, frame_seq: FrameSeq, now_us: u32) {
+        self.on_ack_with_delivery(frame_seq, now_us, false);
+    }
+
+    /// 携带本地完整交付状态处理 `IdrAck`：
+    /// - 常规路径：仅当 `last_completed_idr` 匹配 `frame_seq` 时提前闭环；
+    /// - 静屏看门狗抑制路径：若当前原因仅为 `WatchdogStall` 且控制端已完整收到 `frame_seq`
+    ///   （`static_tail_completed == true`，且管线无残帧、无断链），立即闭环停止无谓 150ms 重试。
+    pub fn on_ack_with_delivery(
+        &mut self,
+        frame_seq: FrameSeq,
+        now_us: u32,
+        static_tail_completed: bool,
+    ) {
         match self.state {
             IdrState::InFlight { attempt, sent_at } => {
                 self.stats.acks_received += 1;
-                if self.last_completed_idr.is_some_and(|f| f.seq == frame_seq) {
-                    // 帧先到（IDR 数据报早于 ack 抵达）：立即闭环。
+                let idr_already_arrived =
+                    self.last_completed_idr.is_some_and(|f| f.seq == frame_seq);
+                let static_watchdog_confirmed =
+                    self.reason == Some(IdrReason::WatchdogStall) && static_tail_completed;
+                if idr_already_arrived || static_watchdog_confirmed {
+                    // 帧先到（IDR 数据报早于 ack 抵达）或静屏尾帧已被双方确认一致：立即闭环。
                     self.close_loop();
                 } else {
                     self.state = IdrState::AwaitFrame {

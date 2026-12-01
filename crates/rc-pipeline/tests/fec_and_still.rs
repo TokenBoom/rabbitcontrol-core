@@ -284,3 +284,58 @@ fn multiblock_idr_120_packets_recovers_three_distinct_subgroup_losses_in_control
     ctrl.shutdown();
     host.shutdown();
 }
+
+#[test]
+fn tx_queue_congested_skips_p_frames_pre_encode_while_allowing_idr() {
+    let mut host = HostPipeline::with_backends_paced(
+        pipeline_cfg(false),
+        dynamic_capture(),
+        large_fake_encoder(256),
+        true,
+    )
+    .expect("host pipeline");
+
+    // 1) 首帧 IDR 即使在 tx_queue_congested == true 时也必须正常编码放行。
+    host.set_tx_queue_congested(true);
+    let idr_dgs = next_frame_datagrams(&mut host);
+    assert!(
+        idr_dgs
+            .iter()
+            .any(|d| datagram_header(d).expect("hdr").flags.is_idr()),
+        "首帧 IDR 不得被 tx_queue_congested 拦截"
+    );
+    let encoded_after_idr = host.encoded_frame_count();
+
+    // 2) 持续背压期间后续普通 P 帧必须在编码前直接丢弃（encoded_frame_count 不递增，保护参考链）。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(120);
+    let mut now = 20_000u32;
+    while std::time::Instant::now() < deadline {
+        if let Some(dgs) = host.tick(now).expect("tick under backpressure") {
+            assert!(
+                dgs.is_empty(),
+                "背压期间普通 P 帧不得提交编码产出数据报，实际收到 {} 包",
+                dgs.len()
+            );
+        }
+        now = now.wrapping_add(5_000);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(
+        host.encoded_frame_count(),
+        encoded_after_idr,
+        "背压期间普通 P 帧不得送入编码器"
+    );
+
+    // 3) 显式 request_idr 在背压下依然放行；解除背压后普通 P 帧立即恢复编码。
+    host.request_idr();
+    let idr2 = next_frame_datagrams(&mut host);
+    assert!(idr2
+        .iter()
+        .any(|d| datagram_header(d).expect("hdr").flags.is_idr()));
+
+    host.set_tx_queue_congested(false);
+    let p_dgs = next_frame_datagrams(&mut host);
+    assert!(!p_dgs.is_empty(), "解除背压后普通 P 帧必须立即恢复编码");
+
+    host.shutdown();
+}

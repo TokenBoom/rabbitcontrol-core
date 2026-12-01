@@ -89,10 +89,10 @@ const PACER_MAX_QUEUE_MS: u128 = 25;
 const MIN_PACER_QUEUE_BYTES: usize = 64 * 1024;
 /// pacer 稳态队列字节上限封顶（288 KiB，既高于 256 KiB `BwProbeRequest` 整批线长 `264,448 B` 防启动自淘汰，又将 200 Mbps 排队封顶在 ≤11.8ms）。
 const MAX_STEADY_PACER_QUEUE_BYTES: usize = 288 * 1024;
-/// 队列中存在在途 IDR 时额外预留给后续 P1/P2 帧的动态字节余量上下限（`64–128 KiB`，按 `queued_idr_bytes / 2` 伸缩），
-/// 保障 220–300 KiB HiDPI IDR 排空期间后续 P 帧完整入队不引发关键帧风暴，IDR 排空后立即恢复稳态 25ms 上限。
+/// 队列中存在在途 IDR 时额外预留给后续 P 帧的动态字节余量上下限（`64–192 KiB`，按 `queued_idr_bytes * 3 / 4` 伸缩），
+/// 保障 220–300 KiB HiDPI 120fps IDR 排空（~40ms，期间约 4–5 帧 P 帧）完整入队不引发断链重传，IDR 排空后立即恢复稳态 25ms 上限。
 const MIN_IDR_HEADROOM_BYTES: usize = 64 * 1024;
-const MAX_IDR_HEADROOM_BYTES: usize = 128 * 1024;
+const MAX_IDR_HEADROOM_BYTES: usize = 192 * 1024;
 /// pacer 绝对硬天花板（512 KiB，保护超大单帧 HiDPI IDR 完整入队且防 OOM）。
 const MAX_PACER_QUEUE_BYTES: usize = 512 * 1024;
 
@@ -153,12 +153,12 @@ impl Pacer {
 
     /// 结合在途 IDR 字节的实时队列字节上限：
     /// - 新入队帧是 IDR 或队内无 IDR 时：使用稳态上限 [`Self::max_queued_bytes`]（确保新 IDR 立即淘汰前方陈旧 P 帧）；
-    /// - 新入队帧是非 IDR 且队内存在在途 IDR 时：临时放宽至 `queued_idr_bytes + clamp(queued_idr_bytes / 2, 64 KiB, 128 KiB)`
+    /// - 新入队帧是非 IDR 且队内存在在途 IDR 时：临时放宽至 `queued_idr_bytes + clamp(queued_idr_bytes * 3 / 4, 64 KiB, 192 KiB)`
     ///   （封顶 [`MAX_PACER_QUEUE_BYTES`]），保护紧随大 IDR 之后的 P 帧免遭断链重传，IDR 排空后立即恢复稳态 25ms 上限。
     fn effective_byte_cap(&self, base_cap: Option<usize>, incoming_is_idr: bool) -> Option<usize> {
         base_cap.map(|cap| {
             if !incoming_is_idr && self.queued_idr_bytes > 0 {
-                let headroom = (self.queued_idr_bytes / 2)
+                let headroom = (self.queued_idr_bytes.saturating_mul(3) / 4)
                     .clamp(MIN_IDR_HEADROOM_BYTES, MAX_IDR_HEADROOM_BYTES);
                 cap.max(self.queued_idr_bytes.saturating_add(headroom))
                     .min(MAX_PACER_QUEUE_BYTES)
@@ -255,16 +255,19 @@ impl Pacer {
                     }
                     self.dropped_packets = self.dropped_packets.saturating_add(1);
                     return;
-                } else if let Some(i) = self
-                    .queue
-                    .iter()
-                    .position(|queued| !self.is_started(queued.frame_seq))
-                {
+                } else if let Some(i) = self.queue.iter().position(|queued| {
+                    !self.is_started(queued.frame_seq)
+                        && !is_same_media_frame(queued.frame_seq, incoming_seq)
+                }) {
                     i
-                } else if self.queue.len() >= MAX_PACER_QUEUE_PACKETS {
-                    0
                 } else {
-                    break;
+                    // 新重试 IDR 触及 512 KiB 硬天花板且队内仅剩已开传的旧 IDR/P 帧：
+                    // 优先淘汰已被新 IDR 取代的旧帧，绝不自毁正在入队的重试 IDR（避免发出幽灵 IdrAck）；
+                    // 仅当整条队列全为当前入站单帧且本身突破 512 KiB 硬天花板时回退 `0` 自淘汰防 OOM。
+                    self.queue
+                        .iter()
+                        .position(|queued| !is_same_media_frame(queued.frame_seq, incoming_seq))
+                        .unwrap_or(0)
                 }
             } else {
                 // 仅触及字节上限：绝不淘汰已开传帧（started_frame_seq），也不自毁正在入队的唯一单帧。

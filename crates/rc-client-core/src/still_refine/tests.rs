@@ -932,3 +932,33 @@ fn host_still_refine_global_motion_quiet_gate_blocks_high_fps_partial_dirty_whil
     assert!(enq.unwrap_or(0) > 0);
     assert_eq!(fetch_calls, 1);
 }
+
+#[test]
+fn still_refine_pacer_enforces_tight_rate_and_single_tile_burst_cap() {
+    let mut pacer = StillRefinePacer::new(StillRefineConfig::default());
+    pacer.update_network(100_000_000, 0.0);
+    assert!(
+        pacer.effective_rate_bytes_per_sec() <= 192 * 1024,
+        "max rate must stay <= 192 KiB/s (~2.1 Mbps wire), got {}",
+        pacer.effective_rate_bytes_per_sec()
+    );
+    let tile = |x: u32| EncodedStillTile {
+        stream_epoch: 1,
+        base_frame_seq: 1,
+        rect: Rect::new(x * 128, 0, 128, 128),
+        format: PixelFormat::Bgra8,
+        encoded_bytes: vec![0xAB; MAX_STILL_TILE_PAYLOAD_BYTES],
+    };
+    assert!(pacer.enqueue(tile(0)));
+    assert!(pacer.enqueue(tile(1)));
+    // 先初始化时钟再经过 10 秒充分充能：单毫秒内最多发出 1 片满载 Tile，禁止连发多片突发。
+    assert!(pacer.poll_send(0).is_none());
+    assert!(pacer.poll_send(10_000).is_some());
+    assert!(
+        pacer.poll_send(10_000).is_none(),
+        "single-tile burst cap must reject back-to-back tile in the same millisecond"
+    );
+    // 丢包 >= 1.0%（STILL_REFINE_MAX_LOSS_RATE）时立即停发。
+    pacer.update_network(100_000_000, 0.015);
+    assert!(!pacer.can_send());
+}
