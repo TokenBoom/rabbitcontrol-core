@@ -153,6 +153,10 @@ impl SessionLoopState<'_> {
             None
         };
         if let Some(next_bps) = next_bps {
+            crate::debug_log::log_client_event(&format!(
+                "bwe_set_bitrate bps={} path={} rtt_us={:?}",
+                next_bps, self.transport_label, rtt_us
+            ));
             let mut buf = Vec::new();
             ControlMessage::SetBitrate {
                 bps: next_bps,
@@ -1054,7 +1058,33 @@ impl SessionLoopState<'_> {
             let prev_displayed = self.prev_hud.displayed;
             let prev_bytes_recv = self.prev_hud.bytes_recv;
             let cur_bytes_recv = cur.bytes_recv;
-            self.update_tx.push(SessionUpdate::Hud(snap));
+            self.update_tx.push(SessionUpdate::Hud(snap.clone()));
+            if crate::debug_log::is_debug_log_enabled() {
+                if let Some(pipe_diag) = self.client.pipeline_diag_snapshot() {
+                    let bwe_target_bps = self
+                        .direct_bwe_ctrl
+                        .as_ref()
+                        .map(|c| c.current_bps)
+                        .or_else(|| self.relay_rtt_ctrl.as_ref().map(|c| c.current_bps))
+                        .unwrap_or(self.negotiated.bitrate_bps);
+                    let dbg_sample = crate::debug_log::ClientDebugSample {
+                        pipe: pipe_diag,
+                        rx: self.client.transport_rx_diag(),
+                        idr_req_sent: self.client.idr_requests_sent(),
+                        hud_fps: snap.fps as f32,
+                        hud_bitrate_kbps: snap.bitrate_kbps.round().max(0.0) as u32,
+                        hud_loss_rate: (snap.loss_pct / 100.0) as f32,
+                        rtt_ms: snap.rtt_ms.unwrap_or(0.0) as f32,
+                        frm_p50_ms: snap.frame_ms.unwrap_or(0.0) as f32,
+                        bwe_target_bps,
+                        path_label: self.transport_label,
+                        width: cur.width,
+                        height: cur.height,
+                        fps_cfg: self.current_fps,
+                    };
+                    let _ = self.debug_tracker.record_sample(Instant::now(), dbg_sample);
+                }
+            }
             self.prev_hud = cur;
             self.last_hud_at = Instant::now();
 

@@ -30,7 +30,10 @@ use encode_loop::{
     apply_enc_cmd, run_capture_rebuild, run_pipelined_encode_loop, send_cap_ctrl_msg, signal_wake,
     CapCmd, CapMailbox, CapMsg, EncCmd, EncodeDone, EncodeReq,
 };
-use rc_capture::{CaptureBackend, CapturedFrame, FrameTexture, StillSnapshotSource};
+use rc_capture::{
+    CaptureBackend, CaptureDiagCounters, CaptureDiagSnapshot, CapturedFrame, FrameTexture,
+    StillSnapshotSource,
+};
 use rc_diff::{DiffResult, TileDiff};
 use rc_fec::FecConfig;
 use rc_net::fec_adapter::FecSender;
@@ -38,7 +41,7 @@ use rc_proto::{split_frame_with_wire_seq, HeaderFlags, MediaHeader, HEADER_LEN};
 use rc_sched::{Decision, DropReason, Scheduler, SchedulerConfig, SchedulerStats};
 use rc_trace::{Mark, Outcome, TraceCollector};
 use rc_types::{Error, FrameKind, Result, Timestamp};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -105,6 +108,51 @@ pub struct HostPipeline {
     tx_queue_congested: bool,
     /// 因传输层队列背压在编码前丢弃的非 IDR 帧数（并入 [`Self::sched_stats`]，保持与 `trace.summary()` 口径一致）。
     tx_backpressure_drops: u64,
+    /// 采集层跨线程无锁诊断计数器（构造期捕获，运动热路径零锁开销）。
+    capture_diag: Option<Arc<CaptureDiagCounters>>,
+    /// 编码完成并成功封包帧数（累计）。
+    enc_done_ok: u64,
+    /// 编码完成但被 `sched.on_encoded` 判定失效的帧数（累计）。
+    enc_done_dropped_post: u64,
+    /// 编码失败/超时/过载丢帧数（累计）。
+    enc_done_err: u64,
+    /// `enc_req.try_send` 意外拒绝次数（累计）。
+    enc_req_rejected: u64,
+    /// 实际编码并封包发出的 IDR 关键帧数（累计）。
+    idr_sent: u64,
+    /// 累计编码输出字节数。
+    enc_bytes_sum: u64,
+    /// 本诊断窗口内观测到的最大单帧编码字节数（`diag_snapshot` 读取时清零）。
+    enc_frame_bytes_max: AtomicU64,
+}
+
+/// 被控端管线 1Hz 帧级对账诊断快照。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HostPipelineDiagSnapshot {
+    /// 采集层诊断计数（SCK 回调 / 过滤 / 邮箱覆盖 / 交付）。
+    pub capture: CaptureDiagSnapshot,
+    /// `CapMailbox` 交接单槽覆盖帧数。
+    pub cap_mailbox_overwrites: u64,
+    /// 传输层队列背压导致的编码前跳过帧数。
+    pub tx_backpressure_drops: u64,
+    /// 调度器核心统计（不含 `tx_backpressure_drops`，各项互不重叠）。
+    pub sched_raw: SchedulerStats,
+    /// 编码请求通道拒绝次数。
+    pub enc_req_rejected: u64,
+    /// 编码成功并封包交付发送的帧数。
+    pub enc_done_ok: u64,
+    /// 编码完成后被调度器判定无效丢弃的帧数。
+    pub enc_done_dropped_post: u64,
+    /// 编码器报错/超时/丢帧次数。
+    pub enc_done_err: u64,
+    /// 实际编码并封包发出的 IDR 关键帧数。
+    pub idr_sent: u64,
+    /// 累计编码输出总字节数。
+    pub enc_bytes_sum: u64,
+    /// 自上次快照以来观测到的最大单帧编码字节数。
+    pub enc_frame_bytes_max_window: u64,
+    /// 当前在途编码帧数。
+    pub in_flight_len: usize,
 }
 
 /// 高分物理像素流（`> 2.6M px`，如 `3024×1964` / `3456×2234` / `3840×2160`）在硬件 3-deep 流水线下
@@ -164,6 +212,7 @@ impl HostPipeline {
     ) -> Result<Self> {
         cfg.validate()?;
         let still_source = capture.still_snapshot_source();
+        let capture_diag = capture.diag_counters();
         let max_in_flight = if cfg.fps > 240 {
             4usize
         } else if cfg.fps >= 120 {
@@ -448,6 +497,14 @@ impl HostPipeline {
             next_wire_seq: 0,
             tx_queue_congested: false,
             tx_backpressure_drops: 0,
+            capture_diag,
+            enc_done_ok: 0,
+            enc_done_dropped_post: 0,
+            enc_done_err: 0,
+            enc_req_rejected: 0,
+            idr_sent: 0,
+            enc_bytes_sum: 0,
+            enc_frame_bytes_max: AtomicU64::new(0),
         })
     }
 
@@ -496,6 +553,7 @@ impl HostPipeline {
                     // 产出不得进入发送路径——否则「调度器已丢弃的帧被偷偷
                     // 上屏」，Q3 的丢帧语义就名存实亡。
                     if !self.sched.on_encoded(seq, now_us) {
+                        self.enc_done_dropped_post = self.enc_done_dropped_post.saturating_add(1);
                         if self.idr_in_flight == Some(seq) {
                             self.idr_in_flight = None;
                             self.pending_idr = true;
@@ -506,8 +564,14 @@ impl HostPipeline {
                         continue;
                     }
                     let encode_done_ts = self.now(now_us);
+                    self.enc_done_ok = self.enc_done_ok.saturating_add(1);
+                    let frame_len = frame.data.len() as u64;
+                    self.enc_bytes_sum = self.enc_bytes_sum.saturating_add(frame_len);
+                    self.enc_frame_bytes_max
+                        .fetch_max(frame_len, Ordering::Relaxed);
                     if frame.is_keyframe {
                         self.no_idr_yet = false;
+                        self.idr_sent = self.idr_sent.saturating_add(1);
                     }
                     if self.idr_in_flight == Some(seq) {
                         self.idr_in_flight = None;
@@ -554,6 +618,7 @@ impl HostPipeline {
                 }
                 EncodeDone::Err { seq, err } => {
                     // P2：Err 路径同样先释放槽位（P7：不终止管线）。
+                    self.enc_done_err = self.enc_done_err.saturating_add(1);
                     self.sched.on_encoded(seq, now_us);
                     if self.idr_in_flight == Some(seq) {
                         self.idr_in_flight = None;
@@ -781,6 +846,32 @@ impl HostPipeline {
         s
     }
 
+    /// 当前管线配置只读引用（分辨率、帧率与编解码器）。
+    pub fn config(&self) -> &PipelineConfig {
+        &self.cfg
+    }
+
+    /// 采集→调度→编码 1Hz 帧级对账诊断快照（窗口峰值字节在读取后自动归零）。
+    pub fn diag_snapshot(&self) -> HostPipelineDiagSnapshot {
+        HostPipelineDiagSnapshot {
+            capture: self
+                .capture_diag
+                .as_ref()
+                .map_or_else(CaptureDiagSnapshot::default, |c| c.snapshot()),
+            cap_mailbox_overwrites: self.cap_mailbox.overwritten_frames(),
+            tx_backpressure_drops: self.tx_backpressure_drops,
+            sched_raw: self.sched.stats(),
+            enc_req_rejected: self.enc_req_rejected,
+            enc_done_ok: self.enc_done_ok,
+            enc_done_dropped_post: self.enc_done_dropped_post,
+            enc_done_err: self.enc_done_err,
+            idr_sent: self.idr_sent,
+            enc_bytes_sum: self.enc_bytes_sum,
+            enc_frame_bytes_max_window: self.enc_frame_bytes_max.swap(0, Ordering::Relaxed),
+            in_flight_len: self.sched.in_flight_len(),
+        }
+    }
+
     /// 当前在途帧数（Q3/L9 观测用：会话层逐 tick 采样取最大值）。
     pub fn in_flight_len(&self) -> usize {
         self.sched.in_flight_len()
@@ -911,6 +1002,7 @@ impl HostPipeline {
                 // 提交（通道容量 2 == 在途上限；满了说明调度器算错了）。
                 let slot = Mutex::new(Some(req));
                 if let Err(e) = self.enc_req.try_send(slot) {
+                    self.enc_req_rejected = self.enc_req_rejected.saturating_add(1);
                     // 不该发生（容量 = 在途上限 + 孤儿余量）。防御性释放并
                     // 记 Budget 结局；留 stderr 痕迹便于发现账目回归。
                     // Full/Disconnected 分别指向容量计算错误与编码线程

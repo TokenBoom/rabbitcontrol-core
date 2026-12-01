@@ -162,6 +162,14 @@ impl Transport for SwitchableTransport {
         self.active.notify_fec_recovered(header);
     }
 
+    fn tx_diag_snapshot(&self) -> rc_net::TransportTxDiag {
+        self.active.tx_diag_snapshot()
+    }
+
+    fn rx_diag_snapshot(&self) -> rc_net::TransportRxDiag {
+        self.active.rx_diag_snapshot()
+    }
+
     fn tx_loss_rate(&self) -> f32 {
         self.active.tx_loss_rate()
     }

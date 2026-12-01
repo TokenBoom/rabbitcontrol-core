@@ -200,6 +200,65 @@ pub trait Transport: Send {
     /// [`quic::QuicTransport`] 将其记入 `ArrivalTracker` 已到达槽位，避免已恢复分片
     /// 在 500ms 后过期仍被记为 NACK，进而虚高 HUD 丢包率并触发 `DirectBweController` 误降码率。
     fn notify_fec_recovered(&mut self, _header: &rc_proto::MediaHeader) {}
+
+    /// 发送侧诊断快照（仅在 1Hz 调试日志开启时调用，避免热路径额外开销）。
+    fn tx_diag_snapshot(&self) -> TransportTxDiag {
+        TransportTxDiag {
+            pacer_dropped_packets: self.tx_dropped_datagrams(),
+            pacer_queued_bytes: self.tx_queued_bytes(),
+            ..TransportTxDiag::default()
+        }
+    }
+
+    /// 接收侧诊断快照（区分部分缺片与整帧 `wire_seq` 空洞，仅 1Hz 调试日志开启时调用）。
+    fn rx_diag_snapshot(&self) -> TransportRxDiag {
+        let (arrivals, nacks) = self.rx_loss_counters().unwrap_or((0, 0));
+        TransportRxDiag {
+            arrivals,
+            nacks_total: nacks,
+            ..TransportRxDiag::default()
+        }
+    }
+}
+
+/// 传输层发送侧 1Hz 对账诊断快照。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TransportTxDiag {
+    /// Pacer 累计淘汰的数据报数。
+    pub pacer_dropped_packets: u64,
+    /// Pacer 累计整帧淘汰/放弃的帧数。
+    pub pacer_dropped_frames: u64,
+    /// 当前 Pacer 排队字节数。
+    pub pacer_queued_bytes: usize,
+    /// 底层 QUIC 发送缓冲背压高水位等待次数（`quinn_budget == 0`）。
+    pub quic_backpressure_waits: u64,
+    /// 底层 QUIC 路径累计发送包数。
+    pub quic_sent_packets: u64,
+    /// 底层 QUIC 路径累计丢包数。
+    pub quic_lost_packets: u64,
+    /// 底层 QUIC 拥塞窗口（字节）。
+    pub cwnd_bytes: u64,
+    /// 底层 QUIC 平滑 RTT（微秒）。
+    pub rtt_us: u32,
+    /// 生效发送速率（bps）。
+    pub pacing_rate_bps: u64,
+}
+
+/// 传输层接收侧 1Hz 对账诊断快照。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TransportRxDiag {
+    /// 累计到达媒体分片数。
+    pub arrivals: u64,
+    /// 累计 NACK 总数（部分缺片 + 整帧空洞折算包数）。
+    pub nacks_total: u64,
+    /// 因单帧收齐不全而结算的缺片 NACK 数（真实无线丢包/乱序）。
+    pub nacks_partial: u64,
+    /// 因 `wire_seq` 整帧缺失空洞而折算计入的 NACK 数（如发端 Pacer 整帧淘汰）。
+    pub nacks_wire_hole: u64,
+    /// 已结算的整帧 `wire_seq` 空洞帧数。
+    pub wire_holes_settled: u64,
+    /// 累计接收字节数。
+    pub bytes_recv: u64,
 }
 
 /// 从传输层收到的事件。

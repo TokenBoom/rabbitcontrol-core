@@ -326,6 +326,14 @@ impl Transport for P2pQuicConnection {
         self.transport.notify_fec_recovered(header);
     }
 
+    fn tx_diag_snapshot(&self) -> rc_net::TransportTxDiag {
+        self.transport.tx_diag_snapshot()
+    }
+
+    fn rx_diag_snapshot(&self) -> rc_net::TransportRxDiag {
+        self.transport.rx_diag_snapshot()
+    }
+
     fn tx_loss_rate(&self) -> f32 {
         self.transport.tx_loss_rate()
     }

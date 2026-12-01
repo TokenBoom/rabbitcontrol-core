@@ -105,6 +105,55 @@ pub trait CaptureBackend: Send {
     fn is_realtime_source(&self) -> bool {
         false
     }
+
+    /// 可选的采集层无锁诊断计数器句柄（用于 1Hz 帧级对账日志，默认返回 `None`，零热路径锁开销）。
+    fn diag_counters(&self) -> Option<Arc<CaptureDiagCounters>> {
+        None
+    }
+}
+
+/// 采集层跨线程无锁诊断计数器（由平台后端写入、管线 1Hz 只读快照）。
+#[derive(Debug, Default)]
+pub struct CaptureDiagCounters {
+    /// 平台视频回调总触发次数（如 SCK `SCStreamOutputType::Screen` 回调总数）。
+    pub callbacks_total: std::sync::atomic::AtomicU64,
+    /// 非 `Complete` 状态过滤样本数（如 `Idle`/`Blank`/`Started`/`Stopped`）。
+    pub filtered_non_complete: std::sync::atomic::AtomicU64,
+    /// `Complete` 但脏区为空或零面积而被过滤的样本数。
+    pub filtered_empty_dirty: std::sync::atomic::AtomicU64,
+    /// 采集单槽邮箱因消费端来不及取帧而发生的旧帧覆盖次数。
+    pub mailbox_overwrites: std::sync::atomic::AtomicU64,
+    /// 通过 `next_frame` 实际交付给管线的帧数。
+    pub delivered_frames: std::sync::atomic::AtomicU64,
+}
+
+impl CaptureDiagCounters {
+    /// 读取当前累计计数快照（`Relaxed` 无锁）。
+    pub fn snapshot(&self) -> CaptureDiagSnapshot {
+        use std::sync::atomic::Ordering::Relaxed;
+        CaptureDiagSnapshot {
+            callbacks_total: self.callbacks_total.load(Relaxed),
+            filtered_non_complete: self.filtered_non_complete.load(Relaxed),
+            filtered_empty_dirty: self.filtered_empty_dirty.load(Relaxed),
+            mailbox_overwrites: self.mailbox_overwrites.load(Relaxed),
+            delivered_frames: self.delivered_frames.load(Relaxed),
+        }
+    }
+}
+
+/// 采集层诊断计数只读快照。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CaptureDiagSnapshot {
+    /// 平台视频回调总触发次数。
+    pub callbacks_total: u64,
+    /// 非 `Complete` 状态过滤样本数。
+    pub filtered_non_complete: u64,
+    /// `Complete` 但脏区为空/零面积过滤样本数。
+    pub filtered_empty_dirty: u64,
+    /// 采集邮箱旧帧覆盖次数。
+    pub mailbox_overwrites: u64,
+    /// 交付给管线的帧数。
+    pub delivered_frames: u64,
 }
 
 /// 采集到的一帧。

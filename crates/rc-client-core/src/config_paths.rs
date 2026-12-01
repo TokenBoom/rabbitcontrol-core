@@ -88,6 +88,11 @@ pub fn run_dir() -> PathBuf {
     config_dir().join("run")
 }
 
+/// 返回日志目录（系统服务模式为 `/Library/Application Support/RabbitControl/logs`，独立模式为 `<config_dir>/logs`）。
+pub fn logs_dir() -> PathBuf {
+    config_dir().join("logs")
+}
+
 /// 返回 `rc-host-agent` 暴露给控制端 GUI 的 IPC Unix Socket 路径。
 pub fn agent_socket_path() -> PathBuf {
     run_dir().join("agent.sock")

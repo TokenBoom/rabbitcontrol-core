@@ -609,6 +609,18 @@ impl ClientSession {
     pub fn rx_loss_counters(&self) -> Option<(u64, u64)> {
         self.transport.as_ref().and_then(|t| t.rx_loss_counters())
     }
+
+    /// 底层传输层接收侧 1Hz 对账诊断快照（区分部分缺片与 `wire_seq` 整帧空洞）。
+    pub fn transport_rx_diag(&self) -> rc_net::TransportRxDiag {
+        self.transport
+            .as_ref()
+            .map_or_else(rc_net::TransportRxDiag::default, |t| t.rx_diag_snapshot())
+    }
+
+    /// 活跃媒体管线的 1Hz 帧级对账诊断快照（无活跃管线时返回 `None`）。
+    pub fn pipeline_diag_snapshot(&self) -> Option<rc_pipeline::ControllerDiagSnapshot> {
+        self.pipeline.as_ref().map(|p| p.diag_snapshot())
+    }
 }
 
 /// 具备传输层逐包实时 RTT（QUIC）时优先使用 `transport_rtt_us`；

@@ -243,6 +243,14 @@ impl Transport for P2pHeldTransport {
         self.conn.notify_fec_recovered(header);
     }
 
+    fn tx_diag_snapshot(&self) -> rc_net::TransportTxDiag {
+        self.conn.tx_diag_snapshot()
+    }
+
+    fn rx_diag_snapshot(&self) -> rc_net::TransportRxDiag {
+        self.conn.rx_diag_snapshot()
+    }
+
     fn tx_loss_rate(&self) -> f32 {
         self.conn.tx_loss_rate()
     }

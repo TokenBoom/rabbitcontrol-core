@@ -463,6 +463,14 @@ impl Transport for CancellableHostTransport {
         self.inner.notify_fec_recovered(header);
     }
 
+    fn tx_diag_snapshot(&self) -> rc_net::TransportTxDiag {
+        self.inner.tx_diag_snapshot()
+    }
+
+    fn rx_diag_snapshot(&self) -> rc_net::TransportRxDiag {
+        self.inner.rx_diag_snapshot()
+    }
+
     fn tx_loss_rate(&self) -> f32 {
         self.inner.tx_loss_rate()
     }

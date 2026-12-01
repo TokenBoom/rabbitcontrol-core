@@ -181,6 +181,7 @@ pub(super) struct SessionLoopCtx<'a> {
     pub(super) negotiated_initial_bitrate_bps: u32,
     pub(super) relay_bitrate_ctrl: Option<RelayBitrateController>,
     pub(super) last_relay_bwe_at: Instant,
+    pub(super) debug_tracker: crate::debug_log::HostDebugTracker,
 
     #[cfg(test)]
     pub(super) media_override: Option<TestHostMediaOverride>,
@@ -580,6 +581,7 @@ impl<'a> SessionLoopCtx<'a> {
             negotiated_initial_bitrate_bps,
             relay_bitrate_ctrl,
             last_relay_bwe_at: Instant::now(),
+            debug_tracker: crate::debug_log::HostDebugTracker::new(),
             #[cfg(test)]
             media_override,
             #[cfg(test)]
@@ -708,6 +710,7 @@ impl<'a> SessionLoopCtx<'a> {
         }
 
         self.poll_path_switch_runtime();
+        self.poll_debug_log_1s();
 
         if self.check_preempt_and_force_disconnect(false) {
             return LoopControl::Break;
@@ -734,6 +737,47 @@ impl<'a> SessionLoopCtx<'a> {
             }
         }
         LoopControl::Continue
+    }
+
+    fn poll_debug_log_1s(&mut self) {
+        if !crate::debug_log::is_debug_log_enabled() {
+            return;
+        }
+        self.debug_tracker
+            .observe_tx_queued_bytes(self.host.transport_tx_queued_bytes());
+        let now = Instant::now();
+        if !self.debug_tracker.should_sample(now) {
+            return;
+        }
+        let Some(pipe) = self.host.pipeline_diag_snapshot() else {
+            return;
+        };
+        let (width, height, fps_cfg) = if self.host.has_pipeline() {
+            let pcfg = self.host.pipeline().config();
+            (pcfg.resolution.width, pcfg.resolution.height, pcfg.fps)
+        } else {
+            (0, 0, 0)
+        };
+        let path_label = match self.transport_kind {
+            HostTransportKind::Lan => "UDP_LAN",
+            HostTransportKind::MtlsLan => "UDP_LAN_MTLS",
+            HostTransportKind::P2p => "UDP_P2P",
+            HostTransportKind::Relay => "TCP_RELAY",
+        };
+        let sample = crate::debug_log::HostDebugSample {
+            pipe,
+            tx: self.host.transport_tx_diag(),
+            idr_req_rx: self.host.idr_requests_received(),
+            idr_req_fwd: self.host.idr_requests_forwarded(),
+            bitrate_bps: self.host.current_bitrate_bps(),
+            fec_active: self.host.fec_active(),
+            fec_smoothed_loss: self.host.fec_smoothed_loss(),
+            width,
+            height,
+            fps_cfg,
+            path_label,
+        };
+        let _ = self.debug_tracker.record_sample(now, sample);
     }
 
     fn finish(mut self, busy_lan_worker: Option<BusyLanRejectWorker>) -> DriveSessionOutcome {

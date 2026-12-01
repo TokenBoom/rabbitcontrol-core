@@ -946,6 +946,21 @@ impl HostSession {
             .map_or(0, |t| t.reliable_tx_queued_len())
     }
 
+    /// 底层传输层发送侧 1Hz 对账诊断快照（仅在调试日志启用时按 1Hz 调用）。
+    pub fn transport_tx_diag(&self) -> rc_net::TransportTxDiag {
+        self.transport
+            .as_ref()
+            .map_or_else(rc_net::TransportTxDiag::default, |t| t.tx_diag_snapshot())
+    }
+
+    /// 活跃媒体管线的 1Hz 帧级对账诊断快照（无活跃管线时返回 `None`）。
+    pub fn pipeline_diag_snapshot(&self) -> Option<rc_pipeline::HostPipelineDiagSnapshot> {
+        self.pipeline
+            .as_ref()
+            .filter(|_| self.pipeline_alive)
+            .map(HostPipeline::diag_snapshot)
+    }
+
     /// 逐帧批量发送数据报（尽力，零拷贝移交所有权）：单锁入队整帧并合并唤醒；连接已断时停止（S7）。
     /// 返回成功发出的条数。
     fn send_datagrams_owned_best_effort(&mut self, datagrams: Vec<Vec<u8>>) -> usize {

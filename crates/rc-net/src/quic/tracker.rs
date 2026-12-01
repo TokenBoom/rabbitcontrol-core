@@ -59,6 +59,12 @@ pub(super) struct ArrivalTracker {
     /// 最近完整到达帧的分片数 Q4 定点 EMA（用于将整帧丢失按真实包数折算进 `LossEstimator`，
     /// 避免 3K@120 单帧 50 包整帧消失仅记 1 包导致丢包率被低估 50 倍）。
     avg_pkts_per_frame_q4: u32,
+    /// 累计因部分缺片而结算的 NACK 数（区别于整帧 `wire_seq` 空洞）。
+    nacks_partial: u64,
+    /// 累计因整帧 `wire_seq` 空洞折算计入的 NACK 数。
+    nacks_wire_hole: u64,
+    /// 累计已结算的整帧 `wire_seq` 空洞帧数。
+    wire_holes_settled: u64,
 }
 
 impl ArrivalTracker {
@@ -69,7 +75,18 @@ impl ArrivalTracker {
             highest_wire_seq: None,
             missing_wire: HashMap::new(),
             avg_pkts_per_frame_q4: 0,
+            nacks_partial: 0,
+            nacks_wire_hole: 0,
+            wire_holes_settled: 0,
         }
+    }
+
+    pub(super) fn nacks_breakdown(&self) -> (u64, u64, u64) {
+        (
+            self.nacks_partial,
+            self.nacks_wire_hole,
+            self.wire_holes_settled,
+        )
     }
 
     fn record_frame_packets(&mut self, packet_cnt: u16) {
@@ -226,6 +243,8 @@ impl ArrivalTracker {
             });
             if settled_missing > 0 {
                 let weighted = settled_missing.saturating_mul(self.estimated_pkts_per_frame());
+                self.wire_holes_settled = self.wire_holes_settled.saturating_add(settled_missing);
+                self.nacks_wire_hole = self.nacks_wire_hole.saturating_add(weighted);
                 loss.observe_nack(weighted);
             }
         }
@@ -237,7 +256,9 @@ impl ArrivalTracker {
             let arrived = f.seen.len() as u64;
             loss.observe_arrival(arrived);
             // 饱和防御：恶意的不一致包头（同帧不同 cnt）不得让缺失数为负。
-            loss.observe_nack((f.expected as u64).saturating_sub(arrived));
+            let missing = (f.expected as u64).saturating_sub(arrived);
+            self.nacks_partial = self.nacks_partial.saturating_add(missing);
+            loss.observe_nack(missing);
             self.note_retired(seq);
         }
     }

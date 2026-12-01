@@ -336,6 +336,13 @@ impl Renderer for SharedRenderer {
             .unwrap_or_else(|e| e.into_inner())
             .clear_still_tiles();
     }
+
+    fn diag_counters(&self) -> Option<Arc<rc_render::RenderDiagCounters>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .diag_counters()
+    }
 }
 
 /// 按平台与硬件偏好构造剪贴板后端：仅 `prefer_hardware == true` 时挂接本机真实系统剪贴板，
@@ -484,6 +491,14 @@ impl Transport for BridgeTransport {
         self.inner.notify_fec_recovered(header);
     }
 
+    fn tx_diag_snapshot(&self) -> rc_net::TransportTxDiag {
+        self.inner.tx_diag_snapshot()
+    }
+
+    fn rx_diag_snapshot(&self) -> rc_net::TransportRxDiag {
+        self.inner.rx_diag_snapshot()
+    }
+
     fn tx_loss_rate(&self) -> f32 {
         self.inner.tx_loss_rate()
     }
@@ -557,6 +572,14 @@ impl Transport for LanQuicTransport {
 
     fn notify_fec_recovered(&mut self, header: &rc_proto::MediaHeader) {
         self.transport.notify_fec_recovered(header);
+    }
+
+    fn tx_diag_snapshot(&self) -> rc_net::TransportTxDiag {
+        self.transport.tx_diag_snapshot()
+    }
+
+    fn rx_diag_snapshot(&self) -> rc_net::TransportRxDiag {
+        self.transport.rx_diag_snapshot()
     }
 
     fn tx_loss_rate(&self) -> f32 {

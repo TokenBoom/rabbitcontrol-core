@@ -167,7 +167,6 @@ impl CapMailbox {
         (None, false)
     }
 
-    #[cfg(test)]
     pub(super) fn overwritten_frames(&self) -> u64 {
         self.inner.lock().map(|g| g.overwritten_frames).unwrap_or(0)
     }

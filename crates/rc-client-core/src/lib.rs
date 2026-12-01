@@ -13,6 +13,7 @@ pub(crate) mod bridge_shared;
 pub mod cert_manager;
 pub mod codec_selector;
 pub mod config_paths;
+pub mod debug_log;
 pub mod display_ctrl;
 pub mod generated;
 pub mod host_bridge;

@@ -214,6 +214,7 @@ pub(in crate::session_bridge) struct SessionLoopState<'a> {
     pub(super) active_update_request_id: u64,
     pub(super) peer_tool_perms: ToolPermissions,
     pub(super) last_local_tool_denied: [Option<Instant>; 8],
+    pub(super) debug_tracker: crate::debug_log::ClientDebugTracker,
 }
 
 pub(in crate::session_bridge) fn run_session_thread(
@@ -624,6 +625,7 @@ impl<'a> SessionLoopState<'a> {
             active_update_request_id: 0,
             peer_tool_perms: ToolPermissions::all_allowed(),
             last_local_tool_denied: [None; 8],
+            debug_tracker: crate::debug_log::ClientDebugTracker::new(),
         }
     }
 

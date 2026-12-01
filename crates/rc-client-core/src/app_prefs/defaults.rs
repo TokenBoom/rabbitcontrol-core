@@ -258,6 +258,9 @@ pub struct AppPrefs {
     /// 被控端空闲保持唤醒模式（`"never"` | `"10m"` | `"30m"` | `"1h"`，默认 `"never"`）。
     #[serde(default = "default_keep_awake_mode")]
     pub keep_awake_mode: String,
+    /// 是否开启 1 秒帧级对账与网络调试日志输出（默认 `false`，关闭时零文件 I/O 开销）。
+    #[serde(default)]
+    pub debug_log_enabled: bool,
 }
 
 fn default_upnp_enabled() -> bool {
@@ -370,6 +373,7 @@ impl Default for AppPrefs {
             allow_wol: false,
             autostart: false,
             keep_awake_mode: default_keep_awake_mode(),
+            debug_log_enabled: false,
         }
     }
 }

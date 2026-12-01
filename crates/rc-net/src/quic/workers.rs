@@ -42,6 +42,8 @@ pub(super) struct Shared {
     pub(super) sent_bytes: AtomicU64,
     pub(super) recv_bytes: AtomicU64,
     pub(super) datagram_send_errors: AtomicU64,
+    /// `pacer_worker` 命中底层 `quinn` 发送缓冲背压高水位（`quinn_budget == 0`）的等待次数。
+    pub(super) quic_backpressure_waits: AtomicU64,
     /// Stream A 发送队列深度（含已入队等待 `reliable_writer` 写出的消息数）。
     pub(super) reliable_tx_queued: AtomicUsize,
     /// `reliable_writer` 正常排空后通知 `Drop`，确保收尾 `Bye` 在关闭连接前尽量发出。
@@ -389,6 +391,9 @@ pub(super) fn pacer_worker(shared: Arc<Shared>) {
                 p.set_cwnd_rate_cap(cached_cwnd_cap);
             }
             was_backpressured = true;
+            shared
+                .quic_backpressure_waits
+                .fetch_add(1, Ordering::Relaxed);
             std::thread::sleep(QUINN_BACKPRESSURE_WAIT);
             continue;
         }

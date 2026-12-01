@@ -22,8 +22,8 @@
 pub mod controller;
 pub mod host;
 
-pub use controller::{CodecDecodeFailure, ControllerPipeline};
-pub use host::HostPipeline;
+pub use controller::{CodecDecodeFailure, ControllerDiagSnapshot, ControllerPipeline};
+pub use host::{HostPipeline, HostPipelineDiagSnapshot};
 
 use rc_capture::{CaptureBackend, FakeBackend, FakeBackendConfig, FakeContent};
 use rc_decode::{Decoder, FakeDecoder, FakeDecoderConfig};

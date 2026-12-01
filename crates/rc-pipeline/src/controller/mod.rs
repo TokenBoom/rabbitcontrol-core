@@ -22,13 +22,14 @@ use codec_swap::{
 use rc_decode::{DecodeOutput, Decoder};
 use rc_net::reassemble::{AssembledFrame, FrameAssembler, DEFAULT_MAX_CONCURRENT_FRAMES};
 use rc_proto::{MediaHeader, HEADER_LEN};
-use rc_render::Renderer;
+use rc_render::{RenderDiagCounters, RenderDiagSnapshot, Renderer};
 use rc_trace::{Mark, Outcome, TraceCollector};
 use rc_types::{Error, FrameKind, FrameSeq, Resolution, Result, Timestamp};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 /// 控制端热切解码器失败或收到无法解码的编解码器时向上层上报的结构化诊断事件。
 ///
@@ -115,6 +116,53 @@ pub struct ControllerPipeline {
     latched_fatal_error: Option<String>,
     /// 可选自定义解码器热切工厂（离线测试注入；生产路径默认为 `None`，走平台严格硬件解码器工厂）。
     swap_factory: DecoderSwapSlot,
+    /// 渲染层跨线程无锁诊断计数器（构造期捕获，热路径零锁开销）。
+    render_diag: Option<Arc<RenderDiagCounters>>,
+    /// `FrameAssembler` 因容量上限淘汰的残帧数（累计）。
+    asm_evict_cap: u64,
+    /// `FrameAssembler` 因超宽限/超时淘汰的残帧数（累计）。
+    asm_evict_stale: u64,
+    /// 命中已淘汰水位线（`seq <= highest_evicted`）的迟到非冗余分片数（累计）。
+    late_evicted_pkts: u64,
+    /// 通过 XOR FEC 恢复出的分片包头数（累计）。
+    fec_recovered_pkts: u64,
+    /// 收到完整并交付解码的 IDR 帧数（累计）。
+    idr_delivered: u64,
+    /// 因 `async_chain_broken == true` 直接丢弃的完整 P 帧数（累计）。
+    chain_broken_dropped_p: u64,
+    /// 因异步解码队列满（`async_queue_cap` / `async_total_cap`）丢弃的 P 帧数（累计）。
+    async_queue_dropped_p: u64,
+    /// 累计处于 `async_chain_broken == true` 等待关键帧恢复的微秒数。
+    chain_broken_us_total: u64,
+    /// 当前断链开始时刻（非断链时为 `None`）。
+    chain_broken_since: Option<Instant>,
+}
+
+/// 控制端管线 1Hz 帧级对账诊断快照。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ControllerDiagSnapshot {
+    /// 重组器容量淘汰残帧数。
+    pub asm_evict_cap: u64,
+    /// 重组器超时/宽限淘汰残帧数。
+    pub asm_evict_stale: u64,
+    /// 命中已淘汰水位线的迟到非冗余分片数。
+    pub late_evicted_pkts: u64,
+    /// XOR FEC 恢复分片数。
+    pub fec_recovered_pkts: u64,
+    /// 完整交付解码的 IDR 帧数。
+    pub idr_delivered: u64,
+    /// 断链等待 IDR 期间直接跳过的完整 P 帧数。
+    pub chain_broken_dropped_p: u64,
+    /// 异步解码队列满丢弃的 P 帧数。
+    pub async_queue_dropped_p: u64,
+    /// 累计等待关键帧恢复时长（微秒，含当前仍在进行中的断链时长）。
+    pub chain_broken_us: u64,
+    /// 已送入呈现（`displayed`）的帧数。
+    pub displayed: u64,
+    /// 解码/呈现硬错误数。
+    pub hard_decode_errors: u64,
+    /// 底层平台渲染器实际呈现/覆盖统计。
+    pub render: RenderDiagSnapshot,
 }
 
 impl ControllerPipeline {
@@ -140,6 +188,7 @@ impl ControllerPipeline {
         renderer: Box<dyn Renderer>,
     ) -> Result<Self> {
         cfg.validate()?;
+        let render_diag = renderer.diag_counters();
         let trace = TraceCollector::new(cfg.trace_capacity);
         let clock: ClockSlot = Arc::new(Mutex::new(None));
         let swap_factory: DecoderSwapSlot = Arc::new(Mutex::new(None));
@@ -230,6 +279,16 @@ impl ControllerPipeline {
             pending_decode_failures: VecDeque::new(),
             latched_fatal_error: None,
             swap_factory,
+            render_diag,
+            asm_evict_cap: 0,
+            asm_evict_stale: 0,
+            late_evicted_pkts: 0,
+            fec_recovered_pkts: 0,
+            idr_delivered: 0,
+            chain_broken_dropped_p: 0,
+            async_queue_dropped_p: 0,
+            chain_broken_us_total: 0,
+            chain_broken_since: None,
         })
     }
 
@@ -255,7 +314,41 @@ impl ControllerPipeline {
 
     /// 取出最近经 XOR FEC 恢复出的媒体分片包头（供会话层同步更新传输层丢包追踪，避免已恢复分片过期误记 NACK）。
     pub fn drain_fec_recovered_headers(&mut self) -> Vec<MediaHeader> {
-        self.assembler.drain_fec_recovered_headers()
+        let headers = self.assembler.drain_fec_recovered_headers();
+        self.fec_recovered_pkts = self.fec_recovered_pkts.saturating_add(headers.len() as u64);
+        headers
+    }
+
+    /// 1Hz 帧级对账诊断快照。
+    pub fn diag_snapshot(&self) -> ControllerDiagSnapshot {
+        let active_broken_us = self.chain_broken_since.map_or(0, |t| {
+            u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX)
+        });
+        ControllerDiagSnapshot {
+            asm_evict_cap: self.asm_evict_cap,
+            asm_evict_stale: self.asm_evict_stale,
+            late_evicted_pkts: self.late_evicted_pkts,
+            fec_recovered_pkts: self.fec_recovered_pkts,
+            idr_delivered: self.idr_delivered,
+            chain_broken_dropped_p: self.chain_broken_dropped_p,
+            async_queue_dropped_p: self.async_queue_dropped_p,
+            chain_broken_us: self.chain_broken_us_total.saturating_add(active_broken_us),
+            displayed: self.displayed(),
+            hard_decode_errors: self.hard_decode_errors,
+            render: self
+                .render_diag
+                .as_ref()
+                .map_or_else(RenderDiagSnapshot::default, |r| r.snapshot()),
+        }
+    }
+
+    fn set_chain_broken(&mut self, broken: bool) {
+        update_chain_broken_state(
+            &mut self.async_chain_broken,
+            &mut self.chain_broken_since,
+            &mut self.chain_broken_us_total,
+            broken,
+        );
     }
 
     /// 取出最近一次待上报的编解码切换/解码失败事件（供上层发送 `CodecDecodeFailed` 触发被控端熔断降级）。
@@ -392,6 +485,7 @@ impl ControllerPipeline {
     pub fn tick(&mut self, now_us: u32) -> Result<bool> {
         let mut presented_now = self.drain_async_completions()?;
         for (stale_seq, stale_ts) in self.assembler.gc_with_capture_ts(now_us) {
+            self.asm_evict_stale = self.asm_evict_stale.saturating_add(1);
             self.mark_lost(stale_seq, stale_ts);
         }
         for ready in self.assembler.drain_ready() {
@@ -428,6 +522,7 @@ impl ControllerPipeline {
             if let Some(ev) = self.highest_evicted {
                 if seq <= ev {
                     if !header.flags.is_parity() {
+                        self.late_evicted_pkts = self.late_evicted_pkts.saturating_add(1);
                         self.mark_lost(seq, header.capture_ts);
                     }
                     return Ok(presented_now);
@@ -436,6 +531,7 @@ impl ControllerPipeline {
         }
 
         for (stale_seq, stale_ts) in self.assembler.gc_with_capture_ts(now_us) {
+            self.asm_evict_stale = self.asm_evict_stale.saturating_add(1);
             self.mark_lost(stale_seq, stale_ts);
         }
         for ready in self.assembler.drain_ready() {
@@ -446,6 +542,7 @@ impl ControllerPipeline {
 
         let (direct_frame, evicted) = self.assembler.push_evicting(&header, payload)?;
         for (ev_seq, ev_ts) in evicted {
+            self.asm_evict_cap = self.asm_evict_cap.saturating_add(1);
             self.mark_lost(ev_seq, ev_ts);
         }
         let assembled = match direct_frame {
@@ -454,6 +551,7 @@ impl ControllerPipeline {
                 let (recovered, fec_evicted) =
                     self.assembler.try_fec_recover_evicting(header.fec_group);
                 for (ev_seq, ev_ts) in fec_evicted {
+                    self.asm_evict_cap = self.asm_evict_cap.saturating_add(1);
                     self.mark_lost(ev_seq, ev_ts);
                 }
                 recovered
@@ -481,6 +579,9 @@ impl ControllerPipeline {
         let codec = assembled.codec;
         self.highest_delivered = Some(seq);
         self.highest_delivered_is_idr = kind == FrameKind::Idr;
+        if kind == FrameKind::Idr {
+            self.idr_delivered = self.idr_delivered.saturating_add(1);
+        }
 
         match &mut self.mode {
             ControllerExecMode::Sync {
@@ -582,11 +683,17 @@ impl ControllerPipeline {
                     failed_codec_code.store(0, Ordering::Release);
                 }
                 if kind == FrameKind::Idr {
-                    self.async_chain_broken = false;
+                    update_chain_broken_state(
+                        &mut self.async_chain_broken,
+                        &mut self.chain_broken_since,
+                        &mut self.chain_broken_us_total,
+                        false,
+                    );
                     // 若刚抵达的是完整 IDR，覆盖本次 evict_older_than 因旧残帧而置位的关键帧请求，
                     // 避免在 IDR 刚入槽时发出多余关键帧请求。
                     self.need_keyframe = false;
                 } else if self.async_chain_broken {
+                    self.chain_broken_dropped_p = self.chain_broken_dropped_p.saturating_add(1);
                     let f = self.trace.begin(seq);
                     f.mark(Mark::Captured, capture_ts);
                     f.mark(Mark::Received, received_ts);
@@ -633,6 +740,7 @@ impl ControllerPipeline {
                     dropped
                 };
                 if !dropped_frames.is_empty() {
+                    let dropped_count = dropped_frames.len() as u64;
                     for (d_seq, d_cap, d_recv) in dropped_frames {
                         let f = self.trace.begin(d_seq);
                         f.mark(Mark::Captured, d_cap);
@@ -640,7 +748,14 @@ impl ControllerPipeline {
                         f.finish(Outcome::DroppedStale);
                     }
                     if kind != FrameKind::Idr {
-                        self.async_chain_broken = true;
+                        self.async_queue_dropped_p =
+                            self.async_queue_dropped_p.saturating_add(dropped_count);
+                        update_chain_broken_state(
+                            &mut self.async_chain_broken,
+                            &mut self.chain_broken_since,
+                            &mut self.chain_broken_us_total,
+                            true,
+                        );
                         self.need_keyframe = true;
                         decoder_waiting_keyframe.store(true, Ordering::Release);
                     }
@@ -789,14 +904,17 @@ impl ControllerPipeline {
     /// 淘汰残帧：更新已淘汰水位线，并幂等记录 `LostInNetwork`（同一 `seq` 不重复 `begin`）。
     fn mark_lost(&mut self, seq: FrameSeq, capture_ts: Timestamp) {
         self.highest_evicted = Some(self.highest_evicted.map_or(seq, |prev| prev.max(seq)));
+        let is_async = matches!(self.mode, ControllerExecMode::Async { .. });
         if let ControllerExecMode::Async {
             decoder_waiting_keyframe,
             ..
         } = &self.mode
         {
-            self.async_chain_broken = true;
-            self.need_keyframe = true;
             decoder_waiting_keyframe.store(true, Ordering::Release);
+        }
+        if is_async {
+            self.set_chain_broken(true);
+            self.need_keyframe = true;
         }
         if let Some(f) = self.trace.get_mut(seq) {
             f.mark(Mark::Captured, capture_ts);
@@ -835,6 +953,28 @@ impl Drop for ControllerPipeline {
 
 /// HEADER_LEN 再导出（诊断输出用）。
 pub const HEADER_BYTES: usize = HEADER_LEN;
+
+fn update_chain_broken_state(
+    async_chain_broken: &mut bool,
+    chain_broken_since: &mut Option<Instant>,
+    chain_broken_us_total: &mut u64,
+    broken: bool,
+) {
+    if broken {
+        if !*async_chain_broken {
+            *async_chain_broken = true;
+            *chain_broken_since = Some(Instant::now());
+        } else if chain_broken_since.is_none() {
+            *chain_broken_since = Some(Instant::now());
+        }
+    } else {
+        if let Some(since) = chain_broken_since.take() {
+            let dur = u64::try_from(since.elapsed().as_micros()).unwrap_or(u64::MAX);
+            *chain_broken_us_total = chain_broken_us_total.saturating_add(dur);
+        }
+        *async_chain_broken = false;
+    }
+}
 
 #[cfg(test)]
 mod tests;

@@ -71,6 +71,8 @@ pub struct Pacer {
     enqueue_seq: u64,
     /// 因队列满而淘汰/丢弃的包计数（供 `Transport::tx_dropped_datagrams` 上报）。
     dropped_packets: u64,
+    /// 因队列满而整帧淘汰/放弃的帧计数（供 1Hz 帧级对账日志区分整帧弃帧与散包）。
+    dropped_frames: u64,
     /// 最近在溢出淘汰中被整帧放弃的 `frame_seq`，用于拒收同一残帧的后续尾片。
     abandoned_frame_seq: Option<FrameSeq>,
     /// 已开始弹出发送、队列中尚有后续分片的在途帧序号（绝不可在中途被淘汰，否则必成残帧丢包）。
@@ -118,6 +120,7 @@ impl Pacer {
             next_release: None,
             enqueue_seq: 0,
             dropped_packets: 0,
+            dropped_frames: 0,
             abandoned_frame_seq: None,
             started_frame_seq: None,
             last_idr_frame_seq: None,
@@ -259,6 +262,7 @@ impl Pacer {
                     if let Some(seq) = incoming_seq {
                         self.purge_frame(seq);
                         self.abandoned_frame_seq = Some(seq);
+                        self.dropped_frames = self.dropped_frames.saturating_add(1);
                     }
                     self.dropped_packets = self.dropped_packets.saturating_add(1);
                     return;
@@ -302,6 +306,7 @@ impl Pacer {
                     if let Some(seq) = incoming_seq {
                         self.purge_frame(seq);
                         self.abandoned_frame_seq = Some(seq);
+                        self.dropped_frames = self.dropped_frames.saturating_add(1);
                     }
                     self.dropped_packets = self.dropped_packets.saturating_add(1);
                     return;
@@ -320,6 +325,7 @@ impl Pacer {
             self.dropped_packets = self.dropped_packets.saturating_add(1);
             if let Some(victim_seq) = victim.frame_seq {
                 self.purge_frame(victim_seq);
+                self.dropped_frames = self.dropped_frames.saturating_add(1);
                 if Some(victim_seq) == incoming_seq {
                     self.abandoned_frame_seq = Some(victim_seq);
                     self.dropped_packets = self.dropped_packets.saturating_add(1);
@@ -474,6 +480,11 @@ impl Pacer {
     /// 累计因溢出被淘汰/丢弃的包数。
     pub fn dropped_packets(&self) -> u64 {
         self.dropped_packets
+    }
+
+    /// 累计因溢出被整帧淘汰/放弃的帧数。
+    pub fn dropped_frames(&self) -> u64 {
+        self.dropped_frames
     }
 
     /// 单调入队序号。

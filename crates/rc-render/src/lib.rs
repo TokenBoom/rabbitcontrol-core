@@ -111,4 +111,43 @@ pub trait Renderer: Send {
 
     /// 清空全部静止无损 Tile 叠加层（切分辨率/切显示器/重连时调用，默认空操作）。
     fn clear_still_tiles(&mut self) {}
+
+    /// 可选的渲染层无锁诊断计数器句柄（用于 1Hz 帧级对账日志，默认返回 `None`）。
+    fn diag_counters(&self) -> Option<std::sync::Arc<RenderDiagCounters>> {
+        None
+    }
+}
+
+/// 渲染层跨线程无锁诊断计数器（由平台渲染器写入、控制端管线 1Hz 只读快照）。
+#[derive(Debug, Default)]
+pub struct RenderDiagCounters {
+    /// 渲染线程实际提交到显示器 `CAMetalLayer`/SwapChain 的呈现帧数。
+    pub presented_drawables: std::sync::atomic::AtomicU64,
+    /// 异步呈现单槽邮箱中被新帧顶替、尚未上屏即释放的帧数。
+    pub superseded_frames: std::sync::atomic::AtomicU64,
+    /// `nextDrawable` 等获取绘制目标失败或超时次数。
+    pub no_drawable_drops: std::sync::atomic::AtomicU64,
+}
+
+impl RenderDiagCounters {
+    /// 读取当前累计计数快照（`Relaxed` 无锁）。
+    pub fn snapshot(&self) -> RenderDiagSnapshot {
+        use std::sync::atomic::Ordering::Relaxed;
+        RenderDiagSnapshot {
+            presented_drawables: self.presented_drawables.load(Relaxed),
+            superseded_frames: self.superseded_frames.load(Relaxed),
+            no_drawable_drops: self.no_drawable_drops.load(Relaxed),
+        }
+    }
+}
+
+/// 渲染层诊断计数只读快照。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RenderDiagSnapshot {
+    /// 实际提交到显示器绘制目标的帧数。
+    pub presented_drawables: u64,
+    /// 异步邮箱被新帧覆盖而未上屏的帧数。
+    pub superseded_frames: u64,
+    /// 绘制目标不可用导致的丢帧数。
+    pub no_drawable_drops: u64,
 }

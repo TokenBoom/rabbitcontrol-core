@@ -68,7 +68,7 @@ pub use crate::mtls::{cert_sha256_hex, parse_rc_san_uri, MtlsConfig, PeerMtlsIde
 use crate::pacer::Pacer;
 use crate::reassemble::FRAME_STALE_US;
 use crate::stats::LossEstimator;
-use crate::{NetEvent, NetStats, Transport};
+use crate::{NetEvent, NetStats, Transport, TransportRxDiag, TransportTxDiag};
 
 pub use endpoint::QuicEndpoint;
 use endpoint::ReliableStream;
@@ -384,6 +384,7 @@ impl QuicTransport {
             sent_bytes: AtomicU64::new(0),
             recv_bytes: AtomicU64::new(0),
             datagram_send_errors: AtomicU64::new(0),
+            quic_backpressure_waits: AtomicU64::new(0),
             reliable_tx_queued: AtomicUsize::new(0),
             reliable_drained: (Mutex::new(false), Condvar::new()),
         });
@@ -861,6 +862,48 @@ impl Transport for QuicTransport {
                 .saturating_sub(HEADER_LEN)
                 .min(rc_proto::MAX_PAYLOAD),
         )
+    }
+
+    fn tx_diag_snapshot(&self) -> TransportTxDiag {
+        let qs = self.conn.stats().path;
+        let (pacer_dropped_packets, pacer_dropped_frames, pacer_queued_bytes, pacing_rate_bps) = {
+            let p = self.shared.pacer.lock().expect("pacer");
+            (
+                p.dropped_packets()
+                    .saturating_add(self.shared.datagram_send_errors.load(Ordering::Relaxed)),
+                p.dropped_frames(),
+                p.queued_bytes(),
+                p.effective_rate_bps(),
+            )
+        };
+        TransportTxDiag {
+            pacer_dropped_packets,
+            pacer_dropped_frames,
+            pacer_queued_bytes,
+            quic_backpressure_waits: self.shared.quic_backpressure_waits.load(Ordering::Relaxed),
+            quic_sent_packets: qs.sent_packets,
+            quic_lost_packets: qs.lost_packets,
+            cwnd_bytes: qs.cwnd,
+            rtt_us: u32::try_from(qs.rtt.as_micros()).unwrap_or(u32::MAX),
+            pacing_rate_bps,
+        }
+    }
+
+    fn rx_diag_snapshot(&self) -> TransportRxDiag {
+        let (arrivals, nacks_total) = {
+            let loss = self.loss.lock().expect("loss");
+            (loss.arrivals(), loss.nacks())
+        };
+        let (nacks_partial, nacks_wire_hole, wire_holes_settled) =
+            self.recv_track.nacks_breakdown();
+        TransportRxDiag {
+            arrivals,
+            nacks_total,
+            nacks_partial,
+            nacks_wire_hole,
+            wire_holes_settled,
+            bytes_recv: self.shared.recv_bytes.load(Ordering::Relaxed),
+        }
     }
 }
 
