@@ -3,6 +3,8 @@ use super::*;
 thread_local! {
     static TEST_OUTBOUND_INTERFACE_BINDER: std::cell::RefCell<Option<OutboundInterfaceBinder>> =
         const { std::cell::RefCell::new(None) };
+    static TEST_INTERFACE_DISCOVERER: std::cell::RefCell<Option<InterfaceDiscoverer>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 pub(crate) struct TestOutboundBinderGuard;
@@ -32,6 +34,32 @@ pub(super) fn try_invoke_test_outbound_interface_binder(
     TEST_OUTBOUND_INTERFACE_BINDER
         .with(|slot| slot.borrow().clone())
         .map(|binder| binder(sock, iface, is_ipv6))
+}
+
+pub(crate) struct TestInterfaceDiscovererGuard;
+
+impl Drop for TestInterfaceDiscovererGuard {
+    fn drop(&mut self) {
+        TEST_INTERFACE_DISCOVERER.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+pub(crate) fn set_test_interface_discoverer(
+    discoverer: InterfaceDiscoverer,
+) -> TestInterfaceDiscovererGuard {
+    TEST_INTERFACE_DISCOVERER.with(|slot| {
+        *slot.borrow_mut() = Some(discoverer);
+    });
+    TestInterfaceDiscovererGuard
+}
+
+pub(super) fn try_invoke_test_interface_discoverer(
+) -> Option<Vec<crate::net_iface::RawNetworkInterface>> {
+    TEST_INTERFACE_DISCOVERER
+        .with(|slot| slot.borrow().clone())
+        .map(|discoverer| discoverer())
 }
 
 static TEST_DEVICE_HARDWARE_INFO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

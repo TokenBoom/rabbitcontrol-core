@@ -97,6 +97,97 @@ impl InterfaceKind {
     }
 }
 
+/// 平台自定义网卡发现钩子返回的原始活跃非回环网卡信息。
+///
+/// 平台侧仅负责采集准确的 UTF-8 接口名称、操作系统 `ifIndex` 与单播 IP 列表；
+/// 地址过滤与四层分类（`198.18.0.0/15` Fake-IP TUN / 容器网桥 / VPN / 物理网卡）
+/// 统一由 [`normalize_raw_interfaces`] 完成，保证五端分类口径严格一致。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RawNetworkInterface {
+    /// 合法 UTF-8 接口名称（如 `en0`、`eth0`、`以太网`）。
+    pub name: String,
+    /// 操作系统接口索引（非零有效；`0` 会自动规范化为 `None`）。
+    pub index: Option<u32>,
+    /// 该接口上的 IPv4 地址列表（可含 `198.18.0.0/15` 供核心层识别 Fake-IP TUN；回环/链路本地会自动过滤）。
+    pub ipv4s: Vec<Ipv4Addr>,
+    /// 该接口上的 IPv6 地址列表（仅保留全球单播 `2000::/3`）。
+    pub global_ipv6s: Vec<Ipv6Addr>,
+    /// 可选的平台权威分类提示（如 Win32 `IF_TYPE_TUNNEL`、Android `TRANSPORT_VPN`、iOS `NWInterface.InterfaceType`）。
+    /// 若接口携带 `198.18.0.0/15` Fake-IP，核心层仍强制归类为 [`InterfaceKind::ProxyFakeTun`]。
+    pub kind_hint: Option<InterfaceKind>,
+}
+
+/// 将平台钩子采集的 [`RawNetworkInterface`] 列表规范化、去重合并并按统一四层规则分类。
+pub fn normalize_raw_interfaces(raw: Vec<RawNetworkInterface>) -> Vec<NetworkInterface> {
+    struct Acc {
+        name: String,
+        index: Option<u32>,
+        ipv4s: Vec<Ipv4Addr>,
+        global_ipv6s: Vec<Ipv6Addr>,
+        kind_hint: Option<InterfaceKind>,
+    }
+
+    let mut accs: Vec<Acc> = Vec::new();
+    let mut pos_by_name: HashMap<String, usize> = HashMap::new();
+
+    for item in raw {
+        let name = item.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let valid_index = item.index.filter(|&n| n != 0);
+        let entry_idx = if let Some(&idx) = pos_by_name.get(name) {
+            idx
+        } else {
+            let idx = accs.len();
+            accs.push(Acc {
+                name: name.to_string(),
+                index: valid_index,
+                ipv4s: Vec::new(),
+                global_ipv6s: Vec::new(),
+                kind_hint: item.kind_hint,
+            });
+            pos_by_name.insert(name.to_string(), idx);
+            idx
+        };
+
+        let acc = &mut accs[entry_idx];
+        if acc.index.is_none() {
+            acc.index = valid_index;
+        }
+        if acc.kind_hint.is_none() {
+            acc.kind_hint = item.kind_hint;
+        }
+        for v4 in item.ipv4s {
+            push_unique_v4_enumerable(&mut acc.ipv4s, v4);
+        }
+        for v6 in item.global_ipv6s {
+            if v6.to_ipv4_mapped().is_none() {
+                push_unique_global_v6(&mut acc.global_ipv6s, v6);
+            }
+        }
+    }
+
+    accs.into_iter()
+        .filter(|a| !a.ipv4s.is_empty() || !a.global_ipv6s.is_empty())
+        .map(|a| {
+            let auto_kind = classify_interface(&a.name, &a.ipv4s);
+            let kind = if auto_kind == InterfaceKind::ProxyFakeTun {
+                InterfaceKind::ProxyFakeTun
+            } else {
+                a.kind_hint.unwrap_or(auto_kind)
+            };
+            NetworkInterface {
+                name: a.name,
+                index: a.index,
+                kind,
+                ipv4s: a.ipv4s,
+                global_ipv6s: a.global_ipv6s,
+            }
+        })
+        .collect()
+}
+
 /// 单个活跃非回环网络接口的结构化描述。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkInterface {
@@ -602,7 +693,8 @@ pub fn parse_windows_ipconfig(stdout: &str) -> Vec<NetworkInterface> {
             skip_adapter = cleaned.is_empty()
                 || lower.contains("loopback")
                 || lower.contains("回环")
-                || lower == "windows ip configuration";
+                || lower == "windows ip configuration"
+                || lower == "windows ip 配置";
             if !skip_adapter {
                 current_name = Some(cleaned.to_string());
             }
@@ -618,7 +710,7 @@ pub fn parse_windows_ipconfig(stdout: &str) -> Vec<NetworkInterface> {
             continue;
         }
         let mut cand = value.trim();
-        if let Some((prefix, _)) = cand.split_once('(') {
+        if let Some((prefix, _)) = cand.split_once(['(', '（']) {
             cand = prefix.trim();
         }
         if let Some(v4) = parse_ipv4_token(cand) {
@@ -719,6 +811,13 @@ pub fn build_interface_snapshot(
 }
 
 fn discover_os_interfaces() -> Vec<NetworkInterface> {
+    if let Some(raw) = crate::platform::invoke_interface_discoverer() {
+        return normalize_raw_interfaces(raw);
+    }
+    discover_os_interfaces_builtin()
+}
+
+fn discover_os_interfaces_builtin() -> Vec<NetworkInterface> {
     #[cfg(target_os = "macos")]
     {
         if let Ok(output) = Command::new("ifconfig").arg("-v").output() {
@@ -749,7 +848,24 @@ fn discover_os_interfaces() -> Vec<NetworkInterface> {
     }
     #[cfg(target_os = "windows")]
     {
-        if let Ok(output) = Command::new("ipconfig").output() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // 非 UTF-8 OEM 代码页（如中文 Windows CP936/GBK）下先切 UTF-8 代码页再运行 ipconfig，
+        // 避免中文适配器名与标签被 from_utf8_lossy 解为乱码；同时设置 CREATE_NO_WINDOW 避免无控制台 GUI 闪黑窗。
+        if let Ok(output) = Command::new("cmd")
+            .args(["/C", "chcp 65001 >nul & ipconfig"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout);
+                return parse_windows_ipconfig(&text);
+            }
+        }
+        if let Ok(output) = Command::new("ipconfig")
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
             if output.status.success() {
                 let text = String::from_utf8_lossy(&output.stdout);
                 return parse_windows_ipconfig(&text);

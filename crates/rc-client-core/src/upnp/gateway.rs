@@ -792,8 +792,11 @@ pub(super) fn discover_ipv6_default_gateways() -> Vec<SocketAddrV6> {
     }
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         if let Ok(output) = Command::new("netsh")
             .args(["interface", "ipv6", "show", "route"])
+            .creation_flags(CREATE_NO_WINDOW)
             .output()
         {
             if output.status.success() {

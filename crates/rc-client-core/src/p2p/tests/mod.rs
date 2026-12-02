@@ -27,7 +27,9 @@ pub(super) use super::codec::{
     parse_candidate_addrs, parse_punch_secret, AckRateLimiter, PunchAuthMode,
 };
 pub(super) use super::punch::punch_udp_pair;
-pub(super) use super::punch_loop::{advance_punch_phase, init_punch_loop_state, PunchLoopCtx};
+pub(super) use super::punch_loop::{
+    advance_punch_phase, drain_aux_sockets_rx, init_punch_loop_state, PunchLoopCtx,
+};
 pub(super) use super::quic::{
     attempt_p2p_quic_client, attempt_p2p_quic_client_mtls, attempt_p2p_quic_host,
     attempt_p2p_quic_host_mtls,
@@ -41,16 +43,17 @@ pub(super) use super::socket::{
     PunchSetup,
 };
 pub(super) use super::strategy::{
-    build_predicted_targets, compute_p2b_swap_at, compute_wave2_at, select_punch_strategy,
-    should_use_aux_sockets, PunchStrategy,
+    build_predicted_targets, compute_p2b_swap_at, compute_wave2_at, compute_wave3_at,
+    compute_wave4_at, select_punch_strategy, should_use_aux_sockets, PunchStrategy,
 };
 pub(super) use super::types::{
     LocalUdpPortLease, P2pCandidates, P2pRole, PunchPacket, AUX_APDM_SEQ_DELTA1_COUNT,
     AUX_APDM_SEQ_DELTA2_4_COUNT, AUX_SEQ_TO_CONE_COUNT, CONE_SCAN_BUDGET_PER_WAVE,
-    DEFAULT_PUNCH_TIMEOUT, DEFAULT_QUIC_HANDSHAKE_TIMEOUT, IMMEDIATE_ACK_BURST,
-    MAX_AUX_SOCKETS_HARD_CAP, MAX_CONSECUTIVE_TRANSIENT_ERRORS, P2P_ONLY_PUNCH_TIMEOUT,
-    PHASE2A_END, PHASE2B_ROLE_SWAP_AFTER, PUNCH_MAGIC, PUNCH_PACKET_LEN, PUNCH_V2_FLAG_ACK,
-    PUNCH_V2_PACKET_LEN, PUNCH_VERSION, PUNCH_VERSION_V2, WAVE2_FIXED_SWITCH_ELAPSED,
+    CONE_SCAN_PREOPEN_DELAY, DEFAULT_PUNCH_TIMEOUT, DEFAULT_QUIC_HANDSHAKE_TIMEOUT,
+    IMMEDIATE_ACK_BURST, MAX_AUX_SOCKETS_HARD_CAP, MAX_CONSECUTIVE_TRANSIENT_ERRORS,
+    P2P_ONLY_PUNCH_TIMEOUT, PHASE2A_END, PHASE2B_ROLE_SWAP_AFTER, PUNCH_MAGIC, PUNCH_PACKET_LEN,
+    PUNCH_V2_FLAG_ACK, PUNCH_V2_PACKET_LEN, PUNCH_VERSION, PUNCH_VERSION_V2,
+    WAVE2_FIXED_SWITCH_ELAPSED, WAVE3_FIXED_SWITCH_ELAPSED, WAVE4_ROTATE_ELAPSED,
 };
 
 pub(super) static AUX_SOCKET_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

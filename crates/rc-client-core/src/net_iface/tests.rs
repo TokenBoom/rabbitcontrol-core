@@ -434,3 +434,128 @@ fn physical_bypass_candidates_returns_all_physical_ifaces_in_priority_order() {
         "IPv6-only interface must fail-fast without waiting full DNS timeout"
     );
 }
+
+#[test]
+fn custom_interface_discoverer_normalizes_utf8_ifindex_fake_ip_and_kind_hint() {
+    use std::sync::Arc;
+
+    let _guard = crate::platform::set_test_interface_discoverer(Arc::new(|| {
+        vec![
+            // 中文 Windows 网卡名 + 真实 ifIndex + 混入回环/链路本地/重复地址
+            RawNetworkInterface {
+                name: " 以太网 ".to_string(),
+                index: Some(12),
+                ipv4s: vec![
+                    Ipv4Addr::LOCALHOST,
+                    Ipv4Addr::new(169, 254, 1, 10),
+                    Ipv4Addr::new(192, 168, 50, 23),
+                    Ipv4Addr::new(192, 168, 50, 23),
+                ],
+                global_ipv6s: vec![
+                    "fe80::1".parse().unwrap(),
+                    "::ffff:192.168.50.23".parse().unwrap(),
+                    "240e:1234::1".parse().unwrap(),
+                ],
+                kind_hint: None,
+            },
+            // 同名网卡合并（例如双栈分条上报）
+            RawNetworkInterface {
+                name: "以太网".to_string(),
+                index: Some(0),
+                ipv4s: vec![Ipv4Addr::new(192, 168, 50, 24)],
+                global_ipv6s: Vec::new(),
+                kind_hint: None,
+            },
+            // 平台误标 Physical，但携带 198.18.0.1 Fake-IP：核心层必须强制归类为 ProxyFakeTun
+            RawNetworkInterface {
+                name: "Meta".to_string(),
+                index: Some(25),
+                ipv4s: vec![Ipv4Addr::new(198, 18, 0, 1)],
+                global_ipv6s: Vec::new(),
+                kind_hint: Some(InterfaceKind::Physical),
+            },
+            // 平台权威提示 OverlayVpn（如 Android TRANSPORT_VPN / Win32 IF_TYPE_TUNNEL），名称不含 vpn token 也能准确归类
+            RawNetworkInterface {
+                name: "公司专线".to_string(),
+                index: Some(30),
+                ipv4s: vec![Ipv4Addr::new(100, 64, 10, 5)],
+                global_ipv6s: Vec::new(),
+                kind_hint: Some(InterfaceKind::OverlayVpn),
+            },
+            // 零索引 + 无有效地址 + 空名必须自动丢弃
+            RawNetworkInterface {
+                name: "".to_string(),
+                index: Some(1),
+                ipv4s: vec![Ipv4Addr::new(10, 0, 0, 1)],
+                global_ipv6s: Vec::new(),
+                kind_hint: None,
+            },
+            RawNetworkInterface {
+                name: "仅链路本地".to_string(),
+                index: Some(0),
+                ipv4s: vec![Ipv4Addr::new(169, 254, 2, 2)],
+                global_ipv6s: vec!["fe80::2".parse().unwrap()],
+                kind_hint: None,
+            },
+        ]
+    }));
+
+    let snap = discover_interfaces();
+    assert_eq!(snap.interfaces.len(), 3);
+
+    let eth = &snap.interfaces[0];
+    assert_eq!(eth.name, "以太网");
+    assert_eq!(eth.index, Some(12));
+    assert_eq!(eth.kind, InterfaceKind::Physical);
+    assert_eq!(
+        eth.ipv4s,
+        vec![
+            Ipv4Addr::new(192, 168, 50, 23),
+            Ipv4Addr::new(192, 168, 50, 24),
+        ]
+    );
+    assert_eq!(
+        eth.global_ipv6s,
+        vec!["240e:1234::1".parse::<Ipv6Addr>().unwrap()]
+    );
+
+    let fake = &snap.interfaces[1];
+    assert_eq!(fake.name, "Meta");
+    assert_eq!(fake.index, Some(25));
+    assert_eq!(fake.kind, InterfaceKind::ProxyFakeTun);
+    assert!(snap
+        .dropped_fake_tun_ips
+        .contains(&Ipv4Addr::new(198, 18, 0, 1)));
+
+    let vpn = &snap.interfaces[2];
+    assert_eq!(vpn.name, "公司专线");
+    assert_eq!(vpn.index, Some(30));
+    assert_eq!(vpn.kind, InterfaceKind::OverlayVpn);
+}
+
+#[test]
+fn parse_windows_ipconfig_skips_chinese_banner_and_parses_utf8_adapters() {
+    let sample = concat!(
+        "Windows IP 配置\r\n",
+        "\r\n",
+        "以太网适配器 以太网:\r\n",
+        "   连接特定的 DNS 后缀 . . . . . . . : lan\r\n",
+        "   本地链接 IPv6 地址. . . . . . . . : fe80::1%12\r\n",
+        "   IPv4 地址 . . . . . . . . . . . . : 192.168.50.88(首选)\r\n",
+        "   子网掩码  . . . . . . . . . . . . : 255.255.255.0\r\n",
+        "   默认网关. . . . . . . . . . . . . : 192.168.50.1\r\n",
+        "\r\n",
+        "以太网适配器 VMware Network Adapter VMnet1:\r\n",
+        "   IPv4 地址 . . . . . . . . . . . . : 192.168.100.1(首选)\r\n",
+        "\r\n",
+        "未知适配器 Clash:\r\n",
+        "   IPv4 地址 . . . . . . . . . . . . : 198.18.0.1(首选)\r\n",
+    );
+    let parsed = parse_windows_ipconfig(sample);
+    assert_eq!(parsed.len(), 3);
+    assert_eq!(parsed[0].name, "以太网适配器 以太网");
+    assert_eq!(parsed[0].kind, InterfaceKind::Physical);
+    assert_eq!(parsed[0].ipv4s, vec![Ipv4Addr::new(192, 168, 50, 88)]);
+    assert_eq!(parsed[1].kind, InterfaceKind::ContainerBridge);
+    assert_eq!(parsed[2].kind, InterfaceKind::ProxyFakeTun);
+}

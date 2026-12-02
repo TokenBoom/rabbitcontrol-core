@@ -1057,10 +1057,10 @@ fn two_wave_cone_scan_gates_phase1_and_continues_wave1_tail_at_wave2() {
         &mut target_canons,
         PunchTelemetry::default(),
     );
-    // Phase 1（0..350ms）不空烧扫描端口
+    // t = 0 初始阶段（< CONE_SCAN_PREOPEN_DELAY）不空烧扫描端口
     assert!(state.scan_targets.is_empty());
 
-    // 进入 Phase 2a（>= 350ms）立即装入 Wave 1
+    // 进入 Phase 2a（>= 150ms 预开洞窗口）立即装入 Wave 1
     advance_punch_phase(&ctx, &mut state, punch_start + Duration::from_millis(400));
     assert_eq!(state.scan_targets, w1);
 
@@ -1173,4 +1173,568 @@ fn fake_tun_throttled_track_a_yields_packet_budget_and_recovers_on_track_b_exit(
     crate::p2p::punch_loop::send_probe_tick(&sock_a, &auth_a, &ctx_a, &mut state_a, now);
     // 1 base target + 2 throttled scan targets = 3 pkts（绝非 1 + 12 = 13 pkts）
     assert_eq!(state_a.telemetry.tx_pkts - tx_scan_before, 3);
+}
+
+#[test]
+fn two_wave_birthday_aux_long_window_staggered_waves_and_zero_toctou_wave4_rotation() {
+    let _lock = AUX_SOCKET_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    #[cfg(unix)]
+    let fd_before = open_fd_count();
+
+    let cfg = PunchBudgetConfig::birthday_asymmetric();
+    assert_eq!(cfg.phase2a_max_pps, 320);
+    let budget = Arc::new(SharedPunchRateBudget::new(cfg));
+    let cancel = AtomicBool::new(false);
+    let punch_start = Instant::now();
+    let target: SocketAddr = "127.0.0.1:45678".parse().unwrap();
+    let targets = [target];
+    let strategy = PunchStrategy::TwoWaveBirthdayAux {
+        aux_count: MAX_AUX_SOCKETS_HARD_CAP,
+    };
+    let candidates = P2pCandidates {
+        session_id: "sess-long-anti-poison".to_string(),
+        peer_public_addr: Some(target.to_string()),
+        ..Default::default()
+    };
+    let ctx = PunchLoopCtx {
+        role: P2pRole::Client,
+        expected_role: P2pRole::Host,
+        candidates: &candidates,
+        targets: &targets,
+        socket_is_ipv6: false,
+        has_ipv4: true,
+        strategy: &strategy,
+        timeout: P2P_ONLY_PUNCH_TIMEOUT,
+        punch_start,
+        deadline: punch_start + P2P_ONLY_PUNCH_TIMEOUT,
+        p2b_start_at: punch_start + PHASE2A_END,
+        p2b_swap_at: None,
+        budget: Arc::clone(&budget),
+        budget_cfg: cfg,
+        cancel: &cancel,
+    };
+    let mut target_canons = HashSet::from([target]);
+    let mut state = init_punch_loop_state(
+        &ctx,
+        P2P_ONLY_PUNCH_TIMEOUT,
+        &mut target_canons,
+        PunchTelemetry::default(),
+    );
+
+    assert_eq!(
+        state.wave2_at.unwrap().duration_since(punch_start),
+        WAVE2_FIXED_SWITCH_ELAPSED
+    );
+    assert_eq!(
+        state.wave3_at.unwrap().duration_since(punch_start),
+        WAVE3_FIXED_SWITCH_ELAPSED
+    );
+    assert_eq!(
+        state.wave4_at.unwrap().duration_since(punch_start),
+        WAVE4_ROTATE_ELAPSED
+    );
+    assert!(state.aux_sockets.is_empty());
+
+    // Wave 1 (0.35s): 16 辅口
+    advance_punch_phase(&ctx, &mut state, punch_start + Duration::from_millis(400));
+    assert_eq!(state.aux_sockets.len(), 16);
+    assert_eq!(budget.total_aux_reserved(), 16);
+    let w1_ports: Vec<u16> = state
+        .aux_sockets
+        .iter()
+        .map(|a| a.socket.local_addr().unwrap().port())
+        .collect();
+
+    // Wave 2 (2.50s): 扩至 40 辅口 (+24)，保留 Wave 1 且 aux_cursor 指向新辅口
+    advance_punch_phase(&ctx, &mut state, punch_start + Duration::from_millis(2_550));
+    assert!(state.wave2_done);
+    assert_eq!(state.aux_sockets.len(), 40);
+    assert_eq!(state.aux_cursor, 16);
+    assert_eq!(budget.total_aux_reserved(), 40);
+
+    // Wave 3 (4.50s): 扩至 72 辅口 (+32)
+    advance_punch_phase(&ctx, &mut state, punch_start + Duration::from_millis(4_550));
+    assert!(state.wave3_done);
+    assert_eq!(state.aux_sockets.len(), 72);
+    assert_eq!(state.aux_cursor, 40);
+    assert_eq!(budget.total_aux_reserved(), 72);
+    let pre_w4_ports: HashSet<u16> = state
+        .aux_sockets
+        .iter()
+        .map(|a| a.socket.local_addr().unwrap().port())
+        .collect();
+    for p in &w1_ports {
+        assert!(pre_w4_ports.contains(p));
+    }
+
+    // 模拟兄弟轨在 Wave 4 前占用 20 个共享配额（剩余 128 - 72 - 20 = 36）：
+    // Wave 4 零 TOCTOU 原位换新必须保有已有 72 槽 + 仅申领 36 差额 = 108 个全新辅口，总预留严格 128。
+    assert_eq!(budget.try_reserve_aux_sockets(20, 128), 20);
+    assert_eq!(budget.total_aux_reserved(), 92);
+
+    advance_punch_phase(&ctx, &mut state, punch_start + Duration::from_millis(6_550));
+    assert!(state.wave4_done);
+    assert!(state.telemetry.budget_capped);
+    assert_eq!(state.aux_sockets.len(), 108);
+    assert_eq!(budget.total_aux_reserved(), 128);
+    assert_eq!(state.telemetry.aux_used, 108);
+    assert_eq!(state.aux_cursor, 0);
+    assert_eq!(state.aux_dest_cursor, 0);
+    assert_eq!(state.aux_rx_cursor, 0);
+    assert!(state.aux_sockets.iter().all(|a| a.sent_probes == 0));
+
+    let w4_ports: HashSet<u16> = state
+        .aux_sockets
+        .iter()
+        .map(|a| a.socket.local_addr().unwrap().port())
+        .collect();
+    // 全新绑定的 108 个辅口中绝大多数（macOS/Linux ephemeral 顺序分配下几乎全部）不得复用旧端口
+    let reused = w4_ports.intersection(&pre_w4_ports).count();
+    assert!(
+        reused <= 8,
+        "Wave 4 rotation must bind fresh sockets, got {reused}/108 reused ports"
+    );
+
+    // 释放状态后确认零 FD 泄漏
+    drop(state);
+    #[cfg(unix)]
+    if let (Some(before), Some(after)) = (fd_before, open_fd_count()) {
+        assert!(
+            after <= before + 4,
+            "Wave 4 rotation must not leak FDs: before={before} after={after}"
+        );
+    }
+
+    // 额外校验：短超时（< 5.5s）不激活 Wave 3 / Wave 4，完全保持双波逻辑
+    assert!(compute_wave3_at(punch_start, Duration::from_secs(4)).is_none());
+    assert!(compute_wave4_at(punch_start, Duration::from_secs(6)).is_none());
+}
+
+#[test]
+fn two_wave_birthday_aux_pre_wave4_keepalive_preserves_packet_budget_for_wave4() {
+    let _lock = AUX_SOCKET_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let sink = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let dest = sink.local_addr().unwrap();
+    let targets = [dest];
+
+    let cfg = PunchBudgetConfig::birthday_asymmetric();
+    let budget = Arc::new(SharedPunchRateBudget::new(cfg));
+    let cancel = AtomicBool::new(false);
+    let punch_start = Instant::now();
+    let strategy = PunchStrategy::TwoWaveBirthdayAux {
+        aux_count: MAX_AUX_SOCKETS_HARD_CAP,
+    };
+    let candidates = P2pCandidates {
+        session_id: "sess-w4-budget-reserve".to_string(),
+        peer_public_addr: Some(dest.to_string()),
+        ..Default::default()
+    };
+    let ctx = PunchLoopCtx {
+        role: P2pRole::Client,
+        expected_role: P2pRole::Host,
+        candidates: &candidates,
+        targets: &targets,
+        socket_is_ipv6: false,
+        has_ipv4: true,
+        strategy: &strategy,
+        timeout: P2P_ONLY_PUNCH_TIMEOUT,
+        punch_start,
+        deadline: punch_start + P2P_ONLY_PUNCH_TIMEOUT,
+        p2b_start_at: punch_start + PHASE2A_END,
+        p2b_swap_at: None,
+        budget: Arc::clone(&budget),
+        budget_cfg: cfg,
+        cancel: &cancel,
+    };
+    let mut target_canons = HashSet::from([dest]);
+    let mut state = init_punch_loop_state(
+        &ctx,
+        P2P_ONLY_PUNCH_TIMEOUT,
+        &mut target_canons,
+        PunchTelemetry::default(),
+    );
+    let main_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    main_sock.set_nonblocking(true).unwrap();
+    let auth = PunchAuthMode::new(P2pRole::Client, &candidates.session_id, None);
+
+    // 模拟 0..6.45s（Wave 4 之前）：温和保活必须为 Wave 4 留足 > 1,000 包预算
+    let mut now = punch_start;
+    while now < punch_start + Duration::from_millis(6_480) {
+        advance_punch_phase(&ctx, &mut state, now);
+        crate::p2p::punch_loop::send_probe_tick(&main_sock, &auth, &ctx, &mut state, now);
+        now += Duration::from_millis(32);
+    }
+    let spent_before_w4 = budget.total_packets_taken();
+    assert!(
+        spent_before_w4 <= 1_250,
+        "pre-Wave4 keepalive must leave ample budget for Wave 4, spent={spent_before_w4}/2400"
+    );
+
+    // 推进至 6.50s..7.90s：Wave 4 原位换新为 128 个新辅口，且所有 128 个新辅口至少完成 2 轮发包
+    while now < punch_start + Duration::from_millis(7_900) {
+        advance_punch_phase(&ctx, &mut state, now);
+        crate::p2p::punch_loop::send_probe_tick(&main_sock, &auth, &ctx, &mut state, now);
+        now += Duration::from_millis(32);
+    }
+    assert!(state.wave4_done);
+    assert_eq!(state.aux_sockets.len(), 128);
+    let min_probes = state
+        .aux_sockets
+        .iter()
+        .map(|a| a.sent_probes)
+        .min()
+        .unwrap_or(0);
+    assert!(
+        min_probes >= 2,
+        "all 128 fresh Wave 4 sockets must send >= 2 probe rounds before 8s timeout, min={min_probes}"
+    );
+    assert!(budget.peak_pps() <= 320);
+    assert!(budget.total_packets_taken() <= 2_400);
+
+    // 额外校验多目标（dest_len = 4）场景下 pre_wave4_keepalive 仍按总包数封顶，不会烧光 Wave 4 预算
+    let sinks_multi: Vec<UdpSocket> = (0..4)
+        .map(|_| UdpSocket::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let multi_targets: Vec<SocketAddr> = sinks_multi
+        .iter()
+        .map(|s| s.local_addr().unwrap())
+        .collect();
+    let budget_multi = Arc::new(SharedPunchRateBudget::new(cfg));
+    let start_multi = Instant::now();
+    let cand_multi = P2pCandidates {
+        session_id: "sess-w4-budget-multi-dest".to_string(),
+        peer_public_addr: Some(multi_targets[0].to_string()),
+        ..Default::default()
+    };
+    let ctx_multi = PunchLoopCtx {
+        role: P2pRole::Client,
+        expected_role: P2pRole::Host,
+        candidates: &cand_multi,
+        targets: &multi_targets,
+        socket_is_ipv6: false,
+        has_ipv4: true,
+        strategy: &strategy,
+        timeout: P2P_ONLY_PUNCH_TIMEOUT,
+        punch_start: start_multi,
+        deadline: start_multi + P2P_ONLY_PUNCH_TIMEOUT,
+        p2b_start_at: start_multi + PHASE2A_END,
+        p2b_swap_at: None,
+        budget: Arc::clone(&budget_multi),
+        budget_cfg: cfg,
+        cancel: &cancel,
+    };
+    let mut canons_multi: HashSet<SocketAddr> = multi_targets.iter().copied().collect();
+    let mut state_multi = init_punch_loop_state(
+        &ctx_multi,
+        P2P_ONLY_PUNCH_TIMEOUT,
+        &mut canons_multi,
+        PunchTelemetry::default(),
+    );
+    let mut t_m = start_multi;
+    while t_m < start_multi + Duration::from_millis(6_480) {
+        advance_punch_phase(&ctx_multi, &mut state_multi, t_m);
+        crate::p2p::punch_loop::send_probe_tick(
+            &main_sock,
+            &auth,
+            &ctx_multi,
+            &mut state_multi,
+            t_m,
+        );
+        t_m += Duration::from_millis(32);
+    }
+    let multi_spent_before_w4 = budget_multi.total_packets_taken();
+    assert!(
+        multi_spent_before_w4 <= 1_450,
+        "multi-dest (dest_len=4) pre-Wave4 keepalive must stay packet-capped, spent={multi_spent_before_w4}/2400"
+    );
+    while t_m < start_multi + Duration::from_millis(7_900) {
+        advance_punch_phase(&ctx_multi, &mut state_multi, t_m);
+        crate::p2p::punch_loop::send_probe_tick(
+            &main_sock,
+            &auth,
+            &ctx_multi,
+            &mut state_multi,
+            t_m,
+        );
+        t_m += Duration::from_millis(32);
+    }
+    assert!(state_multi.wave4_done);
+    assert_eq!(state_multi.aux_sockets.len(), 128);
+    // 1.4s @ 320 pps 最多发 ~448 包，4 目标全扫 128 口需 512 包（1.6s），验证：
+    // 1) 未耗尽 2,400 总包上限（受 320 pps 速率限制而非总包饿死）；
+    // 2) 至少 100 个 Wave 4 新辅口完成完整 4 目标首轮扫描。
+    assert!(
+        budget_multi.total_packets_taken() < 2_300,
+        "Wave 4 under dest_len=4 must not be starved by total packet cap, total={}",
+        budget_multi.total_packets_taken()
+    );
+    let completed_full_sweep = state_multi
+        .aux_sockets
+        .iter()
+        .filter(|a| a.sent_probes >= 1)
+        .count();
+    assert!(
+        completed_full_sweep >= 95,
+        "at least 95/128 fresh Wave 4 sockets must complete full 4-dest sweep in 1.4s @ 320pps, got {completed_full_sweep}"
+    );
+}
+
+#[test]
+fn two_wave_cone_scan_preopens_at_150ms_and_throttles_base_keepalive() {
+    let sink_base_socks: Vec<UdpSocket> = (0..4)
+        .map(|_| {
+            let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+            s.set_nonblocking(true).unwrap();
+            s
+        })
+        .collect();
+    let sink_scan = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sink_scan.set_nonblocking(true).unwrap();
+    let base_addrs: Vec<SocketAddr> = sink_base_socks
+        .iter()
+        .map(|s| s.local_addr().unwrap())
+        .collect();
+    let scan_addr = sink_scan.local_addr().unwrap();
+
+    let w1 = vec![scan_addr; 64];
+    let w2 = vec![scan_addr; 64];
+    let strategy = PunchStrategy::TwoWaveConeScan {
+        wave1_targets: w1.clone(),
+        wave2_targets: w2,
+    };
+    let cfg = PunchBudgetConfig::birthday_asymmetric();
+    let budget = Arc::new(SharedPunchRateBudget::new(cfg));
+    let cancel = AtomicBool::new(false);
+    let punch_start = Instant::now();
+    let candidates = P2pCandidates {
+        session_id: "sess-cone-preopen".to_string(),
+        peer_public_addr: Some(base_addrs[0].to_string()),
+        ..Default::default()
+    };
+    let ctx = PunchLoopCtx {
+        role: P2pRole::Host,
+        expected_role: P2pRole::Client,
+        candidates: &candidates,
+        targets: &base_addrs,
+        socket_is_ipv6: false,
+        has_ipv4: true,
+        strategy: &strategy,
+        timeout: P2P_ONLY_PUNCH_TIMEOUT,
+        punch_start,
+        deadline: punch_start + P2P_ONLY_PUNCH_TIMEOUT,
+        p2b_start_at: punch_start + PHASE2A_END,
+        p2b_swap_at: None,
+        budget: Arc::clone(&budget),
+        budget_cfg: cfg,
+        cancel: &cancel,
+    };
+    let mut target_canons: HashSet<SocketAddr> = base_addrs.iter().copied().collect();
+    let mut state = init_punch_loop_state(
+        &ctx,
+        P2P_ONLY_PUNCH_TIMEOUT,
+        &mut target_canons,
+        PunchTelemetry::default(),
+    );
+    let main_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    main_sock.set_nonblocking(true).unwrap();
+    let auth = PunchAuthMode::new(P2pRole::Host, &candidates.session_id, None);
+    let mut buf = [0u8; 256];
+
+    // t = 0..149ms：尚未预开洞（留 5 拍给 4 个基线目标；故意消费掉接近 20 包 Phase 1 预算）
+    let mut now = punch_start;
+    for _ in 0..5 {
+        advance_punch_phase(&ctx, &mut state, now);
+        assert!(state.scan_targets.is_empty());
+        crate::p2p::punch_loop::send_probe_tick(&main_sock, &auth, &ctx, &mut state, now);
+        now += Duration::from_millis(31);
+    }
+    for s in &sink_base_socks {
+        while s.recv_from(&mut buf).is_ok() {}
+    }
+
+    // t = 155ms..340ms（仍在 PHASE1_DURATION=350ms 之前）：
+    // 即使 4 个基线目标已耗尽 Phase 1 原始 19 包预算，TwoWaveConeScan 必须切入 phase2a_max_pps=320 实际预开 >= 40 个洞口！
+    now = punch_start + CONE_SCAN_PREOPEN_DELAY + Duration::from_millis(5);
+    advance_punch_phase(&ctx, &mut state, now);
+    assert_eq!(state.scan_targets, w1);
+    assert_eq!(state.telemetry.phase_reached, "p2a");
+    for _ in 0..6 {
+        crate::p2p::punch_loop::send_probe_tick(&main_sock, &auth, &ctx, &mut state, now);
+        now += Duration::from_millis(31);
+    }
+    let mut preopen_scan_rx = 0usize;
+    while sink_scan.recv_from(&mut buf).is_ok() {
+        preopen_scan_rx += 1;
+    }
+    assert!(
+        preopen_scan_rx >= 40,
+        "TwoWaveConeScan must actively pre-open >= 40 pinholes during 150..350ms even with 4 base targets, got {preopen_scan_rx}"
+    );
+    for s in &sink_base_socks {
+        while s.recv_from(&mut buf).is_ok() {}
+    }
+
+    // 活跃扫描期内连续 16 拍仅触发 1 轮基线保活（4 目标 × 1 轮 = 4 包），其余预算全用于预开洞
+    state.send_tick_count = 0;
+    state.last_send = None;
+    now = punch_start + Duration::from_millis(400);
+    for _ in 0..16 {
+        crate::p2p::punch_loop::send_probe_tick(&main_sock, &auth, &ctx, &mut state, now);
+        now += Duration::from_millis(32);
+    }
+    let mut base_rx = 0usize;
+    for s in &sink_base_socks {
+        while s.recv_from(&mut buf).is_ok() {
+            base_rx += 1;
+        }
+    }
+    let mut scan_rx = 0usize;
+    while sink_scan.recv_from(&mut buf).is_ok() {
+        scan_rx += 1;
+    }
+    assert_eq!(
+        base_rx, 4,
+        "TwoWaveConeScan active scan must send 4 base targets only once per 16 ticks, got {base_rx}"
+    );
+    assert!(
+        scan_rx >= 100,
+        "Phase 2a @ 320 pps must drive fast Cone pre-opening, got scan_rx={scan_rx}"
+    );
+}
+
+#[test]
+fn simulated_nf_conntrack_inbound_poisoning_nat_recovers_via_wave4_fresh_rotation() {
+    // 复现 117.14.138.62 四层 NAT 实测根因：
+    // 凡在 Host 预开洞完成前（Wave 1..3）先发过包的 Client 端口，全部在 Host NAT 上被永久投毒丢弃；
+    // 只有 Wave 4 原位换新后从未发过包的全新辅口才能穿过 Host 已开好的洞口并完成 RCP2 v2 双向握手。
+    let _lock = AUX_SOCKET_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let host_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    host_sock.set_nonblocking(true).unwrap();
+    let host_addr = host_sock.local_addr().unwrap();
+
+    let session_id = "sess-nf-conntrack-poison-e2e";
+    let secret = "0123456789abcdef0123456789abcdef";
+    let cfg = PunchBudgetConfig::birthday_asymmetric();
+    let budget = Arc::new(SharedPunchRateBudget::new(cfg));
+    let cancel = AtomicBool::new(false);
+    let punch_start = Instant::now();
+    let targets = [host_addr];
+    let strategy = PunchStrategy::TwoWaveBirthdayAux {
+        aux_count: MAX_AUX_SOCKETS_HARD_CAP,
+    };
+    let candidates = P2pCandidates {
+        session_id: session_id.to_string(),
+        peer_public_addr: Some(host_addr.to_string()),
+        punch_secret: Some(secret.to_string()),
+        self_nat_type: NatType::ApdmRandom,
+        peer_nat_type: NatType::ConeUnverified,
+        ..Default::default()
+    };
+    let ctx = PunchLoopCtx {
+        role: P2pRole::Client,
+        expected_role: P2pRole::Host,
+        candidates: &candidates,
+        targets: &targets,
+        socket_is_ipv6: false,
+        has_ipv4: true,
+        strategy: &strategy,
+        timeout: P2P_ONLY_PUNCH_TIMEOUT,
+        punch_start,
+        deadline: punch_start + P2P_ONLY_PUNCH_TIMEOUT,
+        p2b_start_at: punch_start + PHASE2A_END,
+        p2b_swap_at: None,
+        budget: Arc::clone(&budget),
+        budget_cfg: cfg,
+        cancel: &cancel,
+    };
+    let mut target_canons = HashSet::from([host_addr]);
+    let mut state = init_punch_loop_state(
+        &ctx,
+        P2P_ONLY_PUNCH_TIMEOUT,
+        &mut target_canons,
+        PunchTelemetry::default(),
+    );
+    let client_main = UdpSocket::bind("127.0.0.1:0").unwrap();
+    client_main.set_nonblocking(true).unwrap();
+    let client_auth = PunchAuthMode::new(P2pRole::Client, session_id, Some(secret));
+    let host_auth = PunchAuthMode::new(P2pRole::Host, session_id, Some(secret));
+    let mut host_valid_rx = 0u32;
+
+    // 模拟 Host 端 nf_conntrack 投毒表：在 t < 6.40s（Host 尚未扫到洞口前）见过的任何源端口全部永久投毒。
+    let mut poisoned_ports: HashSet<u16> = HashSet::new();
+    let mut buf = [0u8; 256];
+    let mut now = punch_start;
+    let mut won: Option<(usize, SocketAddr)> = None;
+
+    while now < punch_start + Duration::from_millis(7_800) {
+        advance_punch_phase(&ctx, &mut state, now);
+        crate::p2p::punch_loop::send_probe_tick(&client_main, &client_auth, &ctx, &mut state, now);
+
+        let host_pinholes_ready = now >= punch_start + Duration::from_millis(6_400);
+        // Host 侧排空：未开洞前所有入站端口加入 poisoned_ports 并丢弃；开洞后仍拒绝已投毒端口，仅放行未投毒新端口。
+        while let Ok((n, from)) = host_sock.recv_from(&mut buf) {
+            if !host_pinholes_ready {
+                poisoned_ports.insert(from.port());
+                continue;
+            }
+            if poisoned_ports.contains(&from.port()) {
+                continue;
+            }
+            // 未投毒的新端口（来自 Wave 4）穿过已开好的 Host 洞口，Host 校验后立即回发 RCP2 v2 Ack！
+            if let PunchAuthMode::V2 {
+                secret: sec,
+                session_hash,
+                local_sender_nonce,
+                ..
+            } = &host_auth
+            {
+                if let Some(pkt) = decode_and_verify_punch_packet_v2(&buf[..n], sec) {
+                    if pkt.role == P2pRole::Client && pkt.session_hash == *session_hash {
+                        host_valid_rx += 1;
+                        let ack = encode_punch_packet_v2(
+                            P2pRole::Host,
+                            true,
+                            *session_hash,
+                            *local_sender_nonce,
+                            pkt.sender_nonce,
+                            sec,
+                        );
+                        let _ = host_sock.send_to(&ack, from);
+                    }
+                }
+            }
+        }
+
+        if let Some(hit) = drain_aux_sockets_rx(&mut buf, &ctx, &target_canons, &mut state) {
+            won = Some(hit);
+            break;
+        }
+        now += Duration::from_millis(32);
+    }
+
+    assert!(
+        poisoned_ports.len() >= 73,
+        "main + all 72 Wave 1..3 ports must have been poisoned before Host pinholes opened, got {}",
+        poisoned_ports.len()
+    );
+    assert!(
+        state.wave4_done,
+        "recovery under complete Wave 1..3 poisoning must happen after Wave 4 fresh rotation"
+    );
+    let (won_idx, won_peer) = won.expect("Wave 4 fresh socket must pierce poisoned NAT");
+    assert_eq!(won_peer, host_addr);
+    let won_local_port = state.aux_sockets[won_idx]
+        .socket
+        .local_addr()
+        .unwrap()
+        .port();
+    assert!(!poisoned_ports.contains(&won_local_port));
+    assert!(host_valid_rx >= 1);
+    assert!(state.telemetry.rx_ack >= 1);
 }

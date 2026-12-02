@@ -15,6 +15,7 @@ use super::types::{
     P2pCandidates, P2pRole, AUX_APDM_SEQ_DELTA1_COUNT, AUX_APDM_SEQ_DELTA2_4_COUNT,
     AUX_SEQ_TO_CONE_COUNT, CONE_SCAN_BUDGET_PER_WAVE, MAX_AUX_SOCKETS_HARD_CAP, PHASE2A_END,
     PHASE2B_MIN_TOTAL_TIMEOUT, PHASE2B_ROLE_SWAP_AFTER, WAVE2_FIXED_SWITCH_ELAPSED,
+    WAVE3_FIXED_SWITCH_ELAPSED, WAVE3_MIN_REMAINING, WAVE4_MIN_REMAINING, WAVE4_ROTATE_ELAPSED,
 };
 
 pub(super) fn should_use_aux_sockets(self_nat: NatType, peer_nat: NatType) -> bool {
@@ -547,6 +548,28 @@ pub(super) fn compute_wave2_at(
         Some(punch_start + WAVE2_FIXED_SWITCH_ELAPSED)
     } else if remaining_after_start >= Duration::from_millis(1_000) {
         Some(punch_start + remaining_after_start / 2)
+    } else {
+        None
+    }
+}
+
+pub(super) fn compute_wave3_at(
+    punch_start: Instant,
+    remaining_after_start: Duration,
+) -> Option<Instant> {
+    if remaining_after_start >= WAVE3_MIN_REMAINING {
+        Some(punch_start + WAVE3_FIXED_SWITCH_ELAPSED)
+    } else {
+        None
+    }
+}
+
+pub(super) fn compute_wave4_at(
+    punch_start: Instant,
+    remaining_after_start: Duration,
+) -> Option<Instant> {
+    if remaining_after_start >= WAVE4_MIN_REMAINING {
+        Some(punch_start + WAVE4_ROTATE_ELAPSED)
     } else {
         None
     }

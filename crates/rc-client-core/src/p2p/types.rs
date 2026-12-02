@@ -53,6 +53,11 @@ pub(super) const PROBE_INTERVAL: Duration = Duration::from_millis(30);
 /// Phase 1 主候选地址高速探测窗口时长（超时未收敛则切入后续阶段）。
 pub(super) const PHASE1_DURATION: Duration = Duration::from_millis(350);
 
+/// `TwoWaveConeScan`（对端已知为随机对称 NAT）提前启动端口预开洞的延迟：
+/// 先留 150ms（5 拍）给 LAN / IPv6 / 直连候选，随后立即开始预开洞，
+/// 抢在对端对称侧新波次辅口发包之前建好本端 Cone NAT 洞口，规避 `nf_conntrack` 先入站投毒。
+pub(super) const CONE_SCAN_PREOPEN_DELAY: Duration = Duration::from_millis(150);
+
 /// `ConeUnverified ↔ ConeUnverified` Phase 2a（窄邻域探测）结束时间点。
 pub(super) const PHASE2A_END: Duration = Duration::from_millis(1_200);
 
@@ -62,9 +67,23 @@ pub(super) const PHASE2B_MIN_TOTAL_TIMEOUT: Duration = Duration::from_secs(5);
 /// `ConeUnverified ↔ ConeUnverified` Phase 2b 角色互换的固定触发偏移（相对 `p2b_start_at`，即 `punch_start + 3.2s`）。
 pub(super) const PHASE2B_ROLE_SWAP_AFTER: Duration = Duration::from_secs(2);
 
-/// 多波次策略（`TwoWaveBirthdayAux` / `TwoWaveConeScan`）在长超时（`>= 4s`）下的固定切波偏移，
+/// 多波次策略（`TwoWaveBirthdayAux` / `TwoWaveConeScan`）在长超时（`>= 4s`）下的固定 Wave 2 切波偏移，
 /// 避免 Client（`8s`）与 Host（`14s`）因 `remaining_after_start / 2` 错开数秒。
 pub(super) const WAVE2_FIXED_SWITCH_ELAPSED: Duration = Duration::from_millis(2_500);
+
+/// `TwoWaveBirthdayAux` 长超时（`>= 5.5s`）下的抗投毒 Wave 3 扩容偏移（在 Cone 侧已预开 ~1,200+ 洞口时投放新鲜辅口）。
+pub(super) const WAVE3_FIXED_SWITCH_ELAPSED: Duration = Duration::from_millis(4_500);
+
+/// `TwoWaveBirthdayAux` 启用 Wave 3 错峰扩容所需的最小剩余打洞窗口。
+pub(super) const WAVE3_MIN_REMAINING: Duration = Duration::from_millis(5_500);
+
+/// `TwoWaveBirthdayAux` 长超时（`>= 7s`，如 `P2P_ONLY_PUNCH_TIMEOUT = 8s`）下的终波原位换新偏移：
+/// 此时 Cone 侧已完成接近全量（~1,800–2,048）Kronecker-Phi 预开洞，就地关闭前 3 波可能已被
+/// `nf_conntrack` 先入站投毒的旧辅口，原位替换为满额全新未投毒辅口（并发 FD 严格 `<= max_aux_sockets`）。
+pub(super) const WAVE4_ROTATE_ELAPSED: Duration = Duration::from_millis(6_500);
+
+/// `TwoWaveBirthdayAux` 启用 Wave 4 原位换新所需的最小剩余打洞窗口。
+pub(super) const WAVE4_MIN_REMAINING: Duration = Duration::from_millis(7_000);
 
 /// RTT 同步起跑最大允许延迟上限（毫秒）。
 pub(super) const MAX_START_AFTER_MS: u16 = 500;

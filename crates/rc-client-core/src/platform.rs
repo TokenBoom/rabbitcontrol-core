@@ -415,6 +415,7 @@ pub trait ClientPlatformHooks: Send + Sync {
 static PLATFORM_HOOKS: OnceLock<Arc<dyn ClientPlatformHooks>> = OnceLock::new();
 static UPDATE_HOOKS: OnceLock<Arc<dyn ClientUpdateHooks>> = OnceLock::new();
 static OUTBOUND_INTERFACE_BINDER: OnceLock<OutboundInterfaceBinder> = OnceLock::new();
+static INTERFACE_DISCOVERER: OnceLock<InterfaceDiscoverer> = OnceLock::new();
 
 /// 平台自定义的出向网卡绑定钩子（接收底层 `socket2::Socket`、目标网卡描述与是否为 IPv6 套接字）。
 ///
@@ -424,6 +425,13 @@ pub type OutboundInterfaceBinder = Arc<
         + Send
         + Sync,
 >;
+
+/// 平台自定义的网络接口发现钩子（每次按需动态采集活跃非回环网卡，返回准确 UTF-8 名称、`ifIndex` 与单播 IP）。
+///
+/// 采用独立可选注册口注入，不改动 [`ClientPlatformHooks`]，保持跨仓向后兼容；
+/// 未注册时自动回退至 `net_iface` 内置 OS 实现。
+pub type InterfaceDiscoverer =
+    Arc<dyn Fn() -> Vec<crate::net_iface::RawNetworkInterface> + Send + Sync>;
 
 /// 客户端自动更新与远程更新钩子接口（独立注册口，供宿主 App / 后台服务在不侵入硬件渲染钩子时注入）。
 ///
@@ -502,6 +510,13 @@ pub fn register_outbound_interface_binder(binder: OutboundInterfaceBinder) {
     let _ = OUTBOUND_INTERFACE_BINDER.set(binder);
 }
 
+/// 注册当前进程的网络接口发现钩子（仅首次调用生效；未注册时回退至 `net_iface` 内置 OS 实现）。
+///
+/// 钩子闭包应每次动态枚举当前系统接口（切勿在闭包外永久缓存网卡列表，以响应切网/VPN 变化）。
+pub fn register_interface_discoverer(discoverer: InterfaceDiscoverer) -> bool {
+    INTERFACE_DISCOVERER.set(discoverer).is_ok()
+}
+
 pub(crate) fn invoke_outbound_interface_binder(
     sock: &socket2::Socket,
     iface: &crate::net_iface::LocalInterface,
@@ -514,6 +529,14 @@ pub(crate) fn invoke_outbound_interface_binder(
     OUTBOUND_INTERFACE_BINDER
         .get()
         .map(|binder| binder(sock, iface, is_ipv6))
+}
+
+pub(crate) fn invoke_interface_discoverer() -> Option<Vec<crate::net_iface::RawNetworkInterface>> {
+    #[cfg(test)]
+    if let Some(raw) = tests::try_invoke_test_interface_discoverer() {
+        return Some(raw);
+    }
+    INTERFACE_DISCOVERER.get().map(|discoverer| discoverer())
 }
 
 /// 提升当前线程 QoS（未注册钩子时无操作）。
@@ -834,4 +857,7 @@ pub fn poll_host_cursor_shape() -> Option<HostCursorSnapshot> {
 mod tests;
 
 #[cfg(test)]
-pub(crate) use tests::{lock_test_device_hardware_info, set_test_outbound_interface_binder};
+pub(crate) use tests::{
+    lock_test_device_hardware_info, set_test_interface_discoverer,
+    set_test_outbound_interface_binder,
+};

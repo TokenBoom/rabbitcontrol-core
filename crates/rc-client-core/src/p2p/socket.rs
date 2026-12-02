@@ -194,6 +194,8 @@ pub(super) struct AuxPunchSocket {
     pub(super) confirmed_peer: Option<SocketAddr>,
     pub(super) peer_sender_nonce: Option<[u8; 8]>,
     pub(super) auth: PunchAuthMode,
+    /// 已向完整目标列表发送的主动探测轮次数（用于长窗口多波次下“新波次全速首包 + 旧辅口温和保活”，留足终波预算）。
+    pub(super) sent_probes: u8,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -221,6 +223,7 @@ pub(super) fn spawn_aux_punch_sockets_capped(
                 confirmed_peer: None,
                 peer_sender_nonce: None,
                 auth: PunchAuthMode::new(role, session_id, punch_secret),
+                sent_probes: 0,
             }),
             // 遇到 EMFILE / ENFILE / 系统端口或出向绑定上限立即停止扩张并保留已绑定 socket 安全探测，绝不 panic。
             Err(_) => break,
