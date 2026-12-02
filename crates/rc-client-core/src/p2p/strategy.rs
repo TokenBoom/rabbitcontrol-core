@@ -330,6 +330,25 @@ impl PunchStrategy {
             Self::LegacyPhase2 { .. } => "LegacyPhase2",
         }
     }
+
+    pub(super) fn planned_scan_count(&self) -> usize {
+        match self {
+            Self::DirectOnly | Self::TwoWaveBirthdayAux { .. } => 0,
+            Self::MainScanImmediate { scan_targets }
+            | Self::AuxPersistent { scan_targets, .. }
+            | Self::LegacyPhase2 { scan_targets, .. } => scan_targets.len(),
+            Self::DirectedRendezvous { aux_targets, .. } => aux_targets.len(),
+            Self::TwoWaveConeScan {
+                wave1_targets,
+                wave2_targets,
+            } => wave1_targets.len().saturating_add(wave2_targets.len()),
+            Self::ConeUnverifiedProgressive {
+                narrow_targets,
+                wide_targets,
+                ..
+            } => narrow_targets.len().saturating_add(wide_targets.len()),
+        }
+    }
 }
 
 pub(super) fn select_punch_strategy(

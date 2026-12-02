@@ -425,12 +425,15 @@ pub fn classify_nat_mapping(primary: SocketAddr, secondary: SocketAddr) -> (NatT
     (nat_type, delta)
 }
 
-/// 基于位反转 Van der Corput 低差异序列在 `[min_usize, min_usize + span)` 内无共振均匀采样：
-/// - 任意 `2^k` 前缀（如 `512` / `1024` / `2048`）均精确形成均匀分层网格（对 `64512` 分别保证
-///   最大间距严格为 `126` / `63` / `32`），彻底消除原固定 Weyl 步长（`39877 × 55 ≡ 28 mod 64512`）
-///   导致的 `145–173` 端口聚团盲区；
-/// - `phase_seed` 叠加在环形相位起点上，保证每次新会话重连自动平移网格，绝不反复踩中同一盲区。
-fn push_van_der_corput_ports(
+/// 64 位黄金分割无理数定点步长 `floor(2^64 / φ)`（Hurwitz 定理下最难被任意有理数逼近），
+/// 用于生成全端口段低差异 Kronecker 序列：
+/// - 彻底消除固定 Weyl 整数步长（`39877 × 55 ≡ 28 mod 64512`）导致的 `145–173` 端口盲区，
+/// - 同时彻底消除 Van der Corput 等距网格（`64512 / 2048 = 31.5`，与蜂窝 CGNAT 实测 PBA 块间距
+///   `378 = 12 × 31.5 = 6 × 63` 精确谐波共振）导致的多 PBA 块同相全空问题；
+/// - `N = 1024` 最大间距 `77`、`N = 2048` 最大间距 `48`，跨任意 CGNAT PBA 步长保持高命中率。
+const GOLDEN_RATIO_64: u64 = 0x9E37_79B9_7F4A_7C15;
+
+fn push_kronecker_phi_ports(
     min_usize: usize,
     span: usize,
     base_port: u16,
@@ -442,19 +445,37 @@ fn push_van_der_corput_ports(
     if span == 0 || out.len() >= max_ports {
         return;
     }
-    let start = ((u64::from(base_port)).wrapping_add(phase_seed) % (span as u64)) as usize;
-    let limit = span.next_power_of_two().min(65_536);
+    let start_frac = (u64::from(base_port))
+        .wrapping_add(phase_seed)
+        .wrapping_mul(GOLDEN_RATIO_64);
+    let limit = span.saturating_mul(4).clamp(16, 131_072);
     for i in 0..limit {
         if out.len() >= max_ports {
             break;
         }
-        let vdc_offset = ((u64::from((i as u32).reverse_bits()) * (span as u64)) >> 32) as usize;
-        let offset = (start + vdc_offset) % span;
+        let frac = start_frac.wrapping_add((i as u64).wrapping_mul(GOLDEN_RATIO_64));
+        let offset = (((frac >> 32) * (span as u64)) >> 32) as usize;
         let raw = min_usize + offset;
         if (1..=65_535).contains(&raw) {
             let port = raw as u16;
             if port != base_port && seen.insert(port) {
                 out.push(port);
+            }
+        }
+    }
+    // 极小自定义区间（例如 span <= max_ports + 2）在黄金分割采样后若有余槽，确定性补齐以保证全覆盖。
+    if out.len() < max_ports && span <= max_ports.saturating_add(2) {
+        let start_off = ((u64::from(base_port)).wrapping_add(phase_seed) % (span as u64)) as usize;
+        for step in 0..span {
+            if out.len() >= max_ports {
+                break;
+            }
+            let raw = min_usize + ((start_off + step) % span);
+            if (1..=65_535).contains(&raw) {
+                let port = raw as u16;
+                if port != base_port && seen.insert(port) {
+                    out.push(port);
+                }
             }
         }
     }
@@ -492,9 +513,9 @@ pub fn predict_symmetric_ports_in_range(
 ///   若存在 `range_hint` 且 `base` 在区间内，优先在区间边界回绕）生成步长序列，
 ///   再补充 `±1..±4` 小邻域，去重截断至 `max_ports`。
 /// - `Unknown`（或顺序对称缺少有效非零步长）：生成 `+1..=12` 与 `-1..=-6` 邻域并截断。
-/// - `AdmRandom` / `ApdmRandom`：若提供窄于 `Full` 的合法 `range_hint`，优先在该区间内以
-///   位反转 Van der Corput 均匀分层网格采样（无共振盲区），再按需扩展至 `1024..=65535` 全非系统端口段；
-///   `phase_seed` 用于在跨会话重试时平移网格相位。
+/// - `AdmRandom` / `ApdmRandom`：若提供窄于 `Full` 的合法 `range_hint`，在配额上限内优先以
+///   黄金比例 Kronecker-Phi 低差异序列采样，再保证至少 75%（小预算下 50%）覆盖 `1024..=65535` 全非系统端口段，
+///   消除任意整数步长（如 CGNAT PBA 块步长）共振盲区；`phase_seed` 用于在跨会话重试时平移相位。
 /// - `Public` / `ConeVerified` / `ConeUnverified` / `UdpBlocked`：无需猜测端口，返回空列表。
 pub fn predict_symmetric_ports_in_range_seeded(
     base_port: u16,
@@ -574,13 +595,21 @@ pub fn predict_symmetric_ports_in_range_seeded(
                 let min_usize = usize::from(min_p);
                 let span = usize::from(max_p) - min_usize + 1;
                 if min_usize != RANDOM_PORT_MIN || span != RANDOM_PORT_SPAN {
-                    push_van_der_corput_ports(
-                        min_usize, span, base_port, phase_seed, max_ports, &mut out, &mut seen,
+                    // 仅凭 4 样本推断的窄 PortRangeHint（如 IanaDynamic / LinuxEphemeral）
+                    // 面对多 PBA 块跳跃 CGNAT 可能误收窄，故最多分配 1/4（小预算下 1/2）名额给窄区间，
+                    // 确保至少 75%（大扫描下 >= 1536 端口）始终覆盖完整 1024..=65535 端口空间。
+                    let hint_quota = if max_ports > 64 {
+                        (max_ports / 4).max(1)
+                    } else {
+                        (max_ports / 2).max(1)
+                    };
+                    push_kronecker_phi_ports(
+                        min_usize, span, base_port, phase_seed, hint_quota, &mut out, &mut seen,
                     );
                 }
             }
 
-            push_van_der_corput_ports(
+            push_kronecker_phi_ports(
                 RANDOM_PORT_MIN,
                 RANDOM_PORT_SPAN,
                 base_port,

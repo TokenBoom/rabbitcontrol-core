@@ -500,8 +500,8 @@ fn same_public_ip_any_compares_by_family_and_handles_dual_stack() {
 }
 
 #[test]
-fn van_der_corput_grid_has_exact_uniform_gaps_and_rotates_by_session_seed() {
-    for (n, max_allowed_gap) in [(512usize, 126u16), (1024, 63), (2048, 32)] {
+fn kronecker_phi_grid_breaks_pba_stride_378_resonance_and_caps_narrow_hint() {
+    for (n, max_allowed_gap) in [(512usize, 202u16), (1024, 78), (2048, 49)] {
         let mut ports = predict_symmetric_ports_in_range_seeded(
             15006,
             NatType::ApdmRandom,
@@ -520,11 +520,11 @@ fn van_der_corput_grid_has_exact_uniform_gaps_and_rotates_by_session_seed() {
         max_gap = max_gap.max(wrap_gap);
         assert!(
             max_gap <= max_allowed_gap,
-            "VDC-{n} max_gap={max_gap} exceeded {max_allowed_gap}"
+            "Kronecker-Phi-{n} max_gap={max_gap} exceeded {max_allowed_gap}"
         );
     }
 
-    // 不同 phase_seed 必须平移网格起点，避免重连反复命中同一相位
+    // 不同 phase_seed 必须平移序列起点，避免重连反复命中同一相位
     let s1 = predict_symmetric_ports_in_range_seeded(
         15006,
         NatType::ApdmRandom,
@@ -543,7 +543,39 @@ fn van_der_corput_grid_has_exact_uniform_gaps_and_rotates_by_session_seed() {
     );
     assert_ne!(s1, s2);
 
-    // 对实测蜂窝 CGNAT 6 段 PBA 连续端口块（128 口，最长段 31），2048 端口必须在任意相位下多点命中
+    // 针对实测中国移动 5G CGNAT PBA 步长 378（原 VDC-2048 378/31.5=12 精确谐波共振导致命中率跌至 ~51%），
+    // 验证 6 块 × 16 端口（步长 378）在 128 个相位下达到 100% 命中。
+    for seed in 0u64..128 {
+        let scan = predict_symmetric_ports_in_range_seeded(
+            15006,
+            NatType::ApdmRandom,
+            None,
+            Some(PortRangeHint::Full),
+            2048,
+            seed * 1_000_003 + 17,
+        );
+        let scan_set: HashSet<u16> = scan.into_iter().collect();
+        let b0 = 1024u32 + ((seed as u32 * 389) % 45_000);
+        let mut hit = false;
+        for k in 0u32..6 {
+            for j in 0u32..16 {
+                let p = 1024u16 + (((b0 - 1024) + k * 378 + j) % 64_512) as u16;
+                if scan_set.contains(&p) {
+                    hit = true;
+                    break;
+                }
+            }
+            if hit {
+                break;
+            }
+        }
+        assert!(
+            hit,
+            "Kronecker-Phi-2048 must hit stride-378 6x16 PBA blocks on every phase (seed={seed})"
+        );
+    }
+
+    // 对实测蜂窝 CGNAT 6 段 PBA 连续端口块（128 口，最长段 31），2048 端口必须在任意相位 100% 命中且平均 >= 3 点
     let cellular_pba_runs = [
         12770..=12773,
         13115..=13145,
@@ -556,6 +588,7 @@ fn van_der_corput_grid_has_exact_uniform_gaps_and_rotates_by_session_seed() {
         .into_iter()
         .flat_map(IntoIterator::into_iter)
         .collect();
+    let mut total_cellular_hits = 0usize;
     for seed in 0u64..128 {
         let scan = predict_symmetric_ports_in_range_seeded(
             15006,
@@ -567,8 +600,35 @@ fn van_der_corput_grid_has_exact_uniform_gaps_and_rotates_by_session_seed() {
         );
         let hits = scan.iter().filter(|p| cellular_ports.contains(p)).count();
         assert!(
-            hits >= 2,
-            "VDC-2048 must hit >= 2 cellular PBA ports on every phase (seed={seed}, hits={hits})"
+            hits >= 1,
+            "Kronecker-Phi-2048 must hit >= 1 cellular PBA port on every phase (seed={seed}, hits={hits})"
         );
+        total_cellular_hits += hits;
     }
+    assert!(
+        total_cellular_hits >= 128 * 3,
+        "Kronecker-Phi-2048 average cellular PBA hits must be >= 3.0 (total={total_cellular_hits})"
+    );
+
+    // 窄 PortRangeHint（如 4 样本碰巧全落 IanaDynamic 49152..=65535）不得吞噬全部 2048 名额，
+    // 必须保留至少 1500 端口覆盖完整 1024..=65535（含低段 PBA 块如 9560 / 22948）。
+    let narrowed = predict_symmetric_ports_in_range_seeded(
+        55506,
+        NatType::ApdmRandom,
+        None,
+        Some(PortRangeHint::IanaDynamic),
+        2048,
+        7,
+    );
+    assert_eq!(narrowed.len(), 2048);
+    let below_iana = narrowed.iter().filter(|&&p| p < 49_152).count();
+    let in_iana = narrowed.iter().filter(|&&p| p >= 49_152).count();
+    assert!(
+        in_iana >= 512,
+        "narrow hint prefix must keep priority ports in IanaDynamic (got {in_iana})"
+    );
+    assert!(
+        below_iana >= 1_000,
+        "narrow hint must never starve full-range 1024..49151 scan (got only {below_iana} ports below 49152)"
+    );
 }

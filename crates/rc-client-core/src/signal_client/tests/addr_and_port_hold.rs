@@ -800,3 +800,247 @@ fn external_udp_port_hold_hook_respects_local_slot_priority_and_drops_guard() {
     assert!(!miss_guard.is_holding_local_slot());
     assert!(!miss_guard.is_holding());
 }
+
+#[test]
+fn slot_port_hold_drop_sends_rcsp_refresh_after_rebinding_probe_socket() {
+    let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+    srv.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let srv_addr = srv.local_addr().unwrap();
+
+    let token = [0xA5u8; 16];
+    let probe = PersistentUdpProbe::bind_with_options(
+        srv_addr,
+        "782103177".to_string(),
+        Some(token),
+        None,
+        None,
+        None,
+        Vec::new(),
+    )
+    .expect("bind probe");
+    let local_port = probe.local_port();
+
+    let hold = acquire_local_udp_port_for_p2p(Some(local_port));
+    assert!(hold.is_holding_local_slot());
+    drop(hold);
+
+    let mut buf = [0u8; 128];
+    let (n, from) = srv
+        .recv_from(&mut buf)
+        .expect("SlotPortHold::drop must send an RCSP refresh after rebinding");
+    assert_eq!(from.port(), local_port);
+    assert_eq!(n, UDP_PROBE_V2_LEN);
+    assert_eq!(&buf[0..4], b"RCSP");
+    assert_eq!(buf[4], 2);
+    assert_eq!(&buf[5..14], b"782103177");
+    assert_eq!(&buf[22..38], &token);
+
+    // 服务端回发 RCSA 时，SlotPortHold::drop 记录的 nonce 必须能被后续轻量刷新识别并更新 nat_profile
+    let refresh_nonce: [u8; 8] = buf[14..22].try_into().unwrap();
+    let obs: SocketAddr = "117.14.138.62:4295".parse().unwrap();
+    let ans = build_test_rcsa(obs, refresh_nonce);
+    srv.send_to(&ans, from).unwrap();
+    thread::sleep(Duration::from_millis(20));
+
+    let nat_profile = Mutex::new(NatProfile {
+        nat_type: NatType::UdpBlocked,
+        ..Default::default()
+    });
+    let recovered = probe.send_lightweight_refresh(&nat_profile);
+    assert!(
+        recovered,
+        "RCSA reply to SlotPortHold::drop refresh must match recent_nonces and recover UdpBlocked"
+    );
+    assert_eq!(nat_profile.lock().unwrap().public_v4, Some(obs));
+    drop(probe);
+}
+
+#[test]
+fn aux_pair_burst_uses_anonymous_device_id_to_avoid_overwriting_primary_mapping() {
+    let primary_srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let alt_srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+    primary_srv
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    alt_srv
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let primary_addr = primary_srv.local_addr().unwrap();
+    let alt_addr = alt_srv.local_addr().unwrap();
+
+    let p_echo = primary_srv.try_clone().unwrap();
+    let a_echo = alt_srv.try_clone().unwrap();
+    let echo_srv = thread::spawn(move || {
+        let mut p_seen: Vec<Vec<u8>> = Vec::new();
+        let mut buf = [0u8; 128];
+        // 1) m1 on primary
+        if let Ok((n, from)) = p_echo.recv_from(&mut buf) {
+            p_seen.push(buf[..n].to_vec());
+            let nonce: [u8; 8] = buf[14..22].try_into().unwrap();
+            let ans = build_test_rcsa(SocketAddr::from(([223, 160, 134, 187], 62679)), nonce);
+            let _ = p_echo.send_to(&ans, from);
+        }
+        // 2) m2 on alt (different port -> triggers probe_aux_pair_burst)
+        if let Ok((n, from)) = a_echo.recv_from(&mut buf) {
+            let _ = n;
+            let nonce: [u8; 8] = buf[14..22].try_into().unwrap();
+            let ans = build_test_rcsa(SocketAddr::from(([223, 160, 134, 187], 20980)), nonce);
+            let _ = a_echo.send_to(&ans, from);
+        }
+        // 3) m3 on primary + m4 on alt from temporary aux socket
+        if let Ok((n, from)) = p_echo.recv_from(&mut buf) {
+            p_seen.push(buf[..n].to_vec());
+            let nonce: [u8; 8] = buf[14..22].try_into().unwrap();
+            let ans = build_test_rcsa(SocketAddr::from(([223, 160, 134, 187], 62680)), nonce);
+            let _ = p_echo.send_to(&ans, from);
+        }
+        if let Ok((_n, from)) = a_echo.recv_from(&mut buf) {
+            let nonce: [u8; 8] = buf[14..22].try_into().unwrap();
+            let ans = build_test_rcsa(SocketAddr::from(([223, 160, 134, 187], 20981)), nonce);
+            let _ = a_echo.send_to(&ans, from);
+        }
+        p_seen
+    });
+
+    let probe = PersistentUdpProbe::bind_with_options(
+        primary_addr,
+        "774686516".to_string(),
+        Some([0x11u8; 16]),
+        Some(alt_addr),
+        None,
+        None,
+        Vec::new(),
+    )
+    .expect("bind probe");
+    let nat_profile = Mutex::new(NatProfile::default());
+    let rtt_ms = Mutex::new(None);
+    let stop_flag = AtomicBool::new(false);
+    probe.run_initial_probe_round(&nat_profile, &rtt_ms, &stop_flag);
+
+    let p_seen = echo_srv.join().unwrap();
+    assert_eq!(p_seen.len(), 2, "primary must receive m1 and m3");
+    assert_eq!(
+        &p_seen[0][5..14],
+        b"774686516",
+        "m1 must use real device_id"
+    );
+    assert_eq!(
+        &p_seen[1][5..14],
+        b"000000000",
+        "m3 throwaway aux socket must use anonymous 000000000 so server never overwrites primary public_udp"
+    );
+    assert_eq!(
+        p_seen[1].len(),
+        UDP_PROBE_LEN,
+        "m3 must use echo-only RCSP v1 without leaking device token"
+    );
+    assert_eq!(nat_profile.lock().unwrap().nat_type, NatType::ApdmRandom);
+    drop(probe);
+}
+
+#[test]
+fn port_hold_preempts_inflight_probes_synchronously_and_lightweight_refresh_self_heals() {
+    let silent_srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+    silent_srv
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let srv_addr = silent_srv.local_addr().unwrap();
+
+    let probe = Arc::new(
+        PersistentUdpProbe::bind_with_options(
+            srv_addr,
+            "782103177".to_string(),
+            Some([0x33u8; 16]),
+            None,
+            None,
+            None,
+            Vec::new(),
+        )
+        .expect("bind probe"),
+    );
+    let local_port = probe.local_port();
+    let nat_profile = Arc::new(Mutex::new(NatProfile {
+        nat_type: NatType::ConeVerified,
+        public_v4: Some("117.14.138.62:4295".parse().unwrap()),
+        ..Default::default()
+    }));
+    let rtt_ms = Arc::new(Mutex::new(None));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+
+    // 1) 在 run_initial_probe_round 阻塞等待静默服务端期间，抢占 acquire_local_udp_port_for_p2p：
+    //    必须同步关闭全部 FD（绝无 try_clone 游离 FD 残留导致 EADDRINUSE），且不得把 nat_profile 误覆盖为 UdpBlocked。
+    let probe_bg = Arc::clone(&probe);
+    let nat_bg = Arc::clone(&nat_profile);
+    let rtt_bg = Arc::clone(&rtt_ms);
+    let stop_bg = Arc::clone(&stop_flag);
+    let reprobe_thr = thread::spawn(move || {
+        probe_bg.run_initial_probe_round(&nat_bg, &rtt_bg, &stop_bg);
+    });
+    // 等待首包发出，确认 run_initial_probe_round 已进入等待循环。
+    let mut first_pkt = [0u8; 64];
+    let _ = silent_srv
+        .recv_from(&mut first_pkt)
+        .expect("initial probe packet");
+
+    let hold = acquire_local_udp_port_for_p2p(Some(local_port));
+    assert!(hold.is_holding_local_slot());
+    // 不启用 SO_REUSEPORT 直接独占绑定同一端口：若存在任何未关 try_clone FD 此处必然 EADDRINUSE。
+    let exclusive_p2p = UdpSocket::bind(SocketAddr::from(([0u8; 4], local_port)))
+        .or_else(|_| UdpSocket::bind(SocketAddr::from(([0u16; 8], local_port))))
+        .expect("acquire_local_udp_port_for_p2p must synchronously close all probe FDs");
+
+    reprobe_thr.join().expect("reprobe thread join");
+    assert_eq!(
+        nat_profile.lock().unwrap().nat_type,
+        NatType::ConeVerified,
+        "preempted run_initial_probe_round must abort without clobbering nat_profile to UdpBlocked"
+    );
+
+    // 2) 在槽位暂停期间，verify_external_mapping_reachability 必须快速返回 Skipped，不得死锁或超时。
+    let check_start = Instant::now();
+    let check_res = probe.verify_external_mapping_reachability(
+        "117.14.138.62:4295".parse().unwrap(),
+        &nat_profile,
+        &stop_flag,
+    );
+    assert_eq!(check_res, ExternalMappingCheck::Skipped);
+    assert!(check_start.elapsed() < Duration::from_millis(100));
+
+    // 3) 模拟异步 QUIC 端点尚未关闭 FD 时提前 Drop SlotPortHold（重绑短暂 EADDRINUSE），
+    //    随后释放独占端口并调用 send_lightweight_refresh：必须自动自愈重绑并恢复发送 RCSP。
+    drop(hold);
+    drop(exclusive_p2p);
+
+    let _ = probe.send_lightweight_refresh(&nat_profile);
+    let mut healed_buf = [0u8; 128];
+    let (n, from) = silent_srv
+        .recv_from(&mut healed_buf)
+        .expect("send_lightweight_refresh must self-heal rebind and send RCSP");
+    assert_eq!(from.port(), local_port);
+    assert_eq!(n, UDP_PROBE_V2_LEN);
+    assert_eq!(&healed_buf[0..4], b"RCSP");
+}
+
+#[test]
+fn udp_probe_refresh_and_verify_remain_bounded_under_junk_udp_flood() {
+    let silent_srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let srv_addr = silent_srv.local_addr().unwrap();
+    let probe = PersistentUdpProbe::bind(srv_addr).expect("bind probe");
+    let local_port = probe.local_port();
+    let nat_profile = Mutex::new(NatProfile::default());
+
+    let flooder = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let target = SocketAddr::from(([127, 0, 0, 1], local_port));
+    for _ in 0..256 {
+        let _ = flooder.send_to(b"JUNK_FLOOD_PACKET", target);
+    }
+
+    let start = Instant::now();
+    let recovered = probe.send_lightweight_refresh(&nat_profile);
+    assert!(!recovered);
+    assert!(
+        start.elapsed() < Duration::from_millis(200),
+        "send_lightweight_refresh must cap RX drain and never stall under UDP flood"
+    );
+    drop(probe);
+}

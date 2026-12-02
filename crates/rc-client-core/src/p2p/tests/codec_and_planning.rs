@@ -351,6 +351,91 @@ fn start_after_delay_clamps_to_500ms_and_aborts_immediately_on_cancel() {
 }
 
 #[test]
+fn punch_binds_local_port_before_waiting_start_after_ms() {
+    let host_port = reserve_ephemeral_udp_port();
+    let client_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let client_port = client_sock.local_addr().unwrap().port();
+    let session_id = "bind-before-start-after";
+    let secret_hex = "0123456789abcdef0123456789abcdef";
+    let secret = parse_punch_secret(Some(secret_hex)).unwrap();
+
+    let host_cand = P2pCandidates {
+        session_id: session_id.to_string(),
+        peer_public_addr: Some(format!("127.0.0.1:{client_port}")),
+        local_udp_port: Some(host_port),
+        self_nat_type: NatType::ConeVerified,
+        peer_nat_type: NatType::ConeVerified,
+        punch_secret: Some(secret_hex.to_string()),
+        start_after_ms: Some(120),
+        ..Default::default()
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_h = Arc::clone(&cancel);
+    let jh = thread::spawn(move || {
+        crate::p2p::punch_udp_pair_diagnosed(
+            P2pRole::Host,
+            &host_cand,
+            Duration::from_millis(800),
+            &cancel_h,
+        )
+    });
+
+    // 在 start_after_ms (120ms) 窗口中段提前发包：Host 必须已先绑定 host_port 并缓存该包，
+    // 绝不在空窗期拒收或触发 ICMP Port Unreachable。
+    thread::sleep(Duration::from_millis(45));
+    let sess_hash = derive_session_hash_v2(session_id);
+    let client_nonce = [0x5Au8; 8];
+    let probe = encode_punch_packet_v2(
+        P2pRole::Client,
+        false,
+        sess_hash,
+        client_nonce,
+        [0u8; 8],
+        &secret,
+    );
+    client_sock
+        .send_to(&probe, SocketAddr::from(([127, 0, 0, 1], host_port)))
+        .unwrap();
+
+    // 收到 Host 回复的 Ack（跳过 Host 起跑首拍发出的 Probe）后回发 Ack 收敛
+    client_sock
+        .set_read_timeout(Some(Duration::from_millis(600)))
+        .unwrap();
+    let mut buf = [0u8; 128];
+    let host_ack = loop {
+        let (n, from) = client_sock
+            .recv_from(&mut buf)
+            .expect("Host must receive the packet buffered during start_after_ms and reply Ack");
+        assert_eq!(from.port(), host_port);
+        let pkt = decode_and_verify_punch_packet_v2(&buf[..n], &secret).expect("valid v2 pkt");
+        assert_eq!(pkt.role, P2pRole::Host);
+        if (pkt.flags & PUNCH_V2_FLAG_ACK) != 0 {
+            break pkt;
+        }
+    };
+    assert_eq!(host_ack.echo_nonce, client_nonce);
+
+    let client_ack = encode_punch_packet_v2(
+        P2pRole::Client,
+        true,
+        sess_hash,
+        client_nonce,
+        host_ack.sender_nonce,
+        &secret,
+    );
+    client_sock
+        .send_to(&client_ack, SocketAddr::from(([127, 0, 0, 1], host_port)))
+        .unwrap();
+
+    let out = jh
+        .join()
+        .unwrap()
+        .expect("Host must complete punch after buffering early packet");
+    assert_eq!(out.telemetry.actual_port, host_port);
+    assert!(out.telemetry.rx_req >= 1);
+}
+
+#[test]
 fn select_punch_strategy_matrix_matches_item3_design() {
     let base_target: SocketAddr = "198.51.100.10:40000".parse().unwrap();
     let targets = vec![base_target];

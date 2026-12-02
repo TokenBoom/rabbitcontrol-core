@@ -1,12 +1,16 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
+use rand::rngs::OsRng;
+use rand::RngCore;
 use rc_net::{NetEvent, NetStats, Transport};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 use crate::p2p::P2pQuicConnection;
+
+use super::udp_probe::RECENT_LIGHTWEIGHT_NONCE_CAP;
 
 static ACTIVE_UDP_PROBE_SLOTS: OnceLock<Mutex<HashMap<u16, Arc<UdpProbeSlot>>>> = OnceLock::new();
 
@@ -16,15 +20,27 @@ pub(super) fn active_udp_probe_slots() -> &'static Mutex<HashMap<u16, Arc<UdpPro
 
 pub(super) struct UdpProbeSlotState {
     pub(super) sock: Option<UdpSocket>,
+    pub(super) socket_is_ipv6: bool,
+    pub(super) recent_nonces: VecDeque<[u8; 8]>,
     pub(super) pause_count: usize,
     pub(super) closed: bool,
+}
+
+impl UdpProbeSlotState {
+    pub(super) fn push_recent_nonce(&mut self, nonce: [u8; 8]) {
+        while self.recent_nonces.len() >= RECENT_LIGHTWEIGHT_NONCE_CAP {
+            self.recent_nonces.pop_front();
+        }
+        self.recent_nonces.push_back(nonce);
+    }
 }
 
 pub(super) struct UdpProbeSlot {
     pub(super) port: u16,
     pub(super) primary_is_ipv6: bool,
-    pub(super) socket_is_ipv6: bool,
     pub(super) target: SocketAddr,
+    pub(super) device_id: String,
+    pub(super) token: Option<[u8; 16]>,
     pub(super) state: Mutex<UdpProbeSlotState>,
 }
 
@@ -48,7 +64,7 @@ impl UdpProbeSlot {
             raw.bind(&SockAddr::from(SocketAddr::from(([0u16; 8], port))))
                 .ok()?;
             let sock: UdpSocket = raw.into();
-            let _ = sock.set_nonblocking(true);
+            sock.set_nonblocking(true).ok()?;
             Some((sock, true))
         };
 
@@ -63,7 +79,7 @@ impl UdpProbeSlot {
             raw.bind(&SockAddr::from(SocketAddr::from(([0u8; 4], port))))
                 .ok()?;
             let sock: UdpSocket = raw.into();
-            let _ = sock.set_nonblocking(true);
+            sock.set_nonblocking(true).ok()?;
             return Some((sock, false));
         }
 
@@ -90,12 +106,34 @@ pub(super) struct SlotPortHold {
 
 impl Drop for SlotPortHold {
     fn drop(&mut self) {
+        // 预先在锁外构造 RCSP 保活包；真正持锁重绑后直接对非阻塞新套接字发包并同步更新
+        // `socket_is_ipv6` 与 `recent_nonces`，绝不把 `try_clone()` 游离 FD 带出锁外与并发 `acquire_port_hold` 竞争。
+        let mut nonce = [0u8; 8];
+        OsRng.fill_bytes(&mut nonce);
+        let refresh_pkt = super::udp_probe::build_probe_bytes_for_mode(
+            &self.slot.device_id,
+            nonce,
+            self.slot.token,
+        );
+
         let mut guard = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.pause_count = guard.pause_count.saturating_sub(1);
         if guard.pause_count == 0 && !guard.closed && guard.sock.is_none() {
-            guard.sock =
+            if let Some((sock, actual_is_ipv6)) =
                 UdpProbeSlot::bind_unconnected_probe_socket(self.slot.port, self.slot.target)
-                    .map(|(s, _)| s);
+            {
+                if let Some(ref pkt) = refresh_pkt {
+                    let dest = super::udp_probe::normalize_probe_addr_for_socket(
+                        self.slot.target,
+                        actual_is_ipv6,
+                    );
+                    if sock.send_to(pkt, dest).is_ok() {
+                        guard.push_recent_nonce(nonce);
+                    }
+                }
+                guard.socket_is_ipv6 = actual_is_ipv6;
+                guard.sock = Some(sock);
+            }
         }
     }
 }

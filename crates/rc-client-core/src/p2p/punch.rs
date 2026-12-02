@@ -19,7 +19,7 @@ use super::rx::{drain_punch_rx_with_telemetry, DrainOutcome};
 pub(super) use super::socket::{debug_role, PunchedSocket};
 use super::socket::{
     emit_udp_done_log, emit_udp_start_log, format_punch_timeout_error,
-    prepare_punch_socket_and_targets_inner, wait_start_after_delay, BindPunchError, PunchSetup,
+    prepare_punch_socket_and_targets_inner, wait_start_after_delay, BindPunchError,
 };
 use super::strategy::{compute_p2b_swap_at, select_punch_strategy, should_fast_fail_udp_blocked};
 use super::types::{P2pCandidates, P2pRole, PHASE2A_END, POLL_STEP};
@@ -198,29 +198,10 @@ pub(super) fn punch_udp_pair_with_lease_diagnosed(
     };
     let deadline = start + effective_timeout;
 
-    if let Err(msg) = wait_start_after_delay(candidates.start_after_ms, deadline, cancel) {
-        let cause = P2pFailCause::CancelledByUser;
-        emit_udp_done_log(
-            role,
-            candidates,
-            cause,
-            start.elapsed(),
-            &pre_telemetry,
-            None,
-        );
-        return Err(Box::new(PunchFailure {
-            message: msg,
-            telemetry: pre_telemetry,
-            cause,
-        }));
-    }
-
-    let PunchSetup {
-        socket,
-        port_lease,
-        targets,
-        socket_is_ipv6,
-    } = match prepare_punch_socket_and_targets_inner(candidates, &all_targets) {
+    // 必须在 wait_start_after_delay 之前先绑定本地打洞套接字：
+    // 上层已通过 acquire_local_udp_port_for_p2p 释放了持久化探测套接字，若先 sleep 15–500ms 再绑定，
+    // 空窗期内到达的 RCSA 或对端先发打洞包会触发内核回发 ICMP Port Unreachable，导致严格 NAT 拆毁映射。
+    let setup = match prepare_punch_socket_and_targets_inner(candidates, &all_targets) {
         Ok(setup) => setup,
         Err(bind_err) => {
             let is_outbound_fail = matches!(bind_err, BindPunchError::OutboundInterfaceBind { .. });
@@ -243,11 +224,36 @@ pub(super) fn punch_udp_pair_with_lease_diagnosed(
             }));
         }
     };
+    // 严格先声明 `port_lease` 再声明 `socket`，借 Rust 逆序 Drop 保证所有提前返回（取消/超时/错误/unwind）
+    // 都必然先关闭本地套接字 FD，再归还 `LOCAL_UDP_PORT_LEASES` 租约，彻底消除端口释放乱序。
+    let port_lease = setup.port_lease;
+    let socket = setup.socket;
+    let targets = setup.targets;
+    let socket_is_ipv6 = setup.socket_is_ipv6;
 
     let actual_local_port = socket.local_addr().map(|a| a.port()).unwrap_or(0);
     let lease_held = port_lease.is_some();
     pre_telemetry.actual_port = actual_local_port;
     pre_telemetry.lease_held = lease_held;
+
+    if let Err(msg) = wait_start_after_delay(candidates.start_after_ms, deadline, cancel) {
+        drop(socket);
+        drop(port_lease);
+        let cause = P2pFailCause::CancelledByUser;
+        emit_udp_done_log(
+            role,
+            candidates,
+            cause,
+            start.elapsed(),
+            &pre_telemetry,
+            None,
+        );
+        return Err(Box::new(PunchFailure {
+            message: msg,
+            telemetry: pre_telemetry,
+            cause,
+        }));
+    }
 
     let has_ipv4 = all_targets.iter().any(SocketAddr::is_ipv4);
     let strategy = select_punch_strategy(role, candidates, &targets, socket_is_ipv6);
@@ -269,6 +275,7 @@ pub(super) fn punch_udp_pair_with_lease_diagnosed(
         &strategy,
         &auth,
         &targets,
+        socket_is_ipv6,
         &pre_telemetry,
         &budget_cfg,
     );

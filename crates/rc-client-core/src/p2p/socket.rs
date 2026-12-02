@@ -494,6 +494,7 @@ pub(super) fn emit_udp_start_log(
     strategy: &PunchStrategy,
     auth: &PunchAuthMode,
     targets: &[SocketAddr],
+    socket_is_ipv6: bool,
     telemetry: &PunchTelemetry,
     budget_cfg: &PunchBudgetConfig,
 ) {
@@ -508,13 +509,35 @@ pub(super) fn emit_udp_start_log(
         .as_ref()
         .map(|i| i.name.as_str())
         .unwrap_or("default");
+    let peer_range = candidates
+        .peer_nat_port_range
+        .and_then(crate::nat::PortRangeHint::validated)
+        .map(crate::nat::PortRangeHint::to_wire_pair)
+        .map(|[lo, hi]| format!("{lo}-{hi}"))
+        .unwrap_or_else(|| "-".to_string());
+    let targets_sample = if targets.is_empty() {
+        "-".to_string()
+    } else {
+        let mut listed = targets
+            .iter()
+            .take(4)
+            .map(|a| crate::nat::canonicalize_socket_addr(*a).to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        if targets.len() > 4 {
+            listed.push_str(&format!(",+{}", targets.len() - 4));
+        }
+        listed
+    };
     let fields = format!(
-        "track={track} peer={peer} auth={} secret_fp={secret_fp} self_nat={} peer_nat={} strategy={} targets={} want_port={} actual_port={} lease={} iface={iface} budget_pkts={} budget_aux={}",
+        "track={track} peer={peer} auth={} secret_fp={secret_fp} self_nat={} peer_nat={} peer_range={peer_range} strategy={} v6={} targets={} targets_sample={targets_sample} scan_cnt={} want_port={} actual_port={} lease={} iface={iface} budget_pkts={} budget_aux={}",
         auth.label(),
         candidates.self_nat_type.as_str(),
         candidates.peer_nat_type.as_str(),
         strategy.label(),
+        u8::from(socket_is_ipv6),
         targets.len(),
+        strategy.planned_scan_count(),
         telemetry.want_port,
         telemetry.actual_port,
         u8::from(telemetry.lease_held),
