@@ -3,6 +3,7 @@
 mod addr_and_port_hold;
 mod connect_and_dispatch;
 mod nat_classification;
+mod physical_bypass;
 mod policy_and_wol;
 mod reconnect_and_tls;
 mod repro_audit;
@@ -56,12 +57,19 @@ pub(super) use super::types::{
 };
 pub(super) use super::udp_probe::{
     build_udp_probe_packet, build_udp_probe_packet_v2, parse_udp_answer_packet,
-    ExternalMappingCheck, PersistentUdpProbe, RECENT_LIGHTWEIGHT_NONCE_CAP, SELF_CHECK_RETRY_WAITS,
-    UDP_ANSWER_MAGIC, UDP_ANSWER_VERSION, UDP_PROBE_LEN, UDP_PROBE_MAGIC, UDP_PROBE_RETRY_WAITS,
-    UDP_PROBE_V2_LEN, UDP_PROTO_VERSION, UDP_PROTO_VERSION_V2,
+    probe_interface_udp_reachability, ExternalMappingCheck, PersistentUdpProbe,
+    RECENT_LIGHTWEIGHT_NONCE_CAP, SELF_CHECK_RETRY_WAITS, UDP_ANSWER_MAGIC, UDP_ANSWER_VERSION,
+    UDP_PROBE_LEN, UDP_PROBE_MAGIC, UDP_PROBE_RETRY_WAITS, UDP_PROBE_V2_LEN, UDP_PROTO_VERSION,
+    UDP_PROTO_VERSION_V2,
 };
 pub(super) use super::upnp::{
     apply_upnp_map_result, UPNP_LEASE_SECS, UPNP_MAP_TIMEOUT, UPNP_RENEW_INTERVAL,
+};
+pub(super) use super::worker::{
+    is_overlay_upgrade_trigger_nat, is_strictly_better_nat, nat_upgrade_rank,
+    resolve_single_addr_on_interface, select_proxy_fake_tun_physical_bypass,
+    try_overlay_vpn_physical_upgrade_with, OverlayUpgradeOutcome, OverlayUpgradeResult,
+    ResolvedProbeTargets, OVERLAY_UPGRADE_TOTAL_BUDGET, PHYSICAL_BYPASS_PROBE_TOTAL_BUDGET,
 };
 
 pub(super) fn read_test_frame(stream: &mut TcpStream) -> serde_json::Value {

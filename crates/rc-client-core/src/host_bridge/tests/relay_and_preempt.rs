@@ -442,6 +442,29 @@ fn build_host_p2p_candidates_filters_cross_site_private_lan_addrs() {
 }
 
 #[test]
+fn build_host_p2p_candidates_propagates_local_udp_outbound_interface() {
+    let en0 = crate::net_iface::LocalInterface {
+        name: "en0".to_string(),
+        index: Some(17),
+        ipv4: Some(std::net::Ipv4Addr::new(192, 168, 50, 10)),
+        ipv6: None,
+    };
+    let incoming = RelayIncoming {
+        session_id: "host-iface-prop".to_string(),
+        peer_id: "111222333".to_string(),
+        local_udp_port: Some(54321),
+        local_udp_outbound_interface: Some(en0.clone()),
+        ..RelayIncoming::default()
+    };
+    let cands = build_host_p2p_candidates(&incoming);
+    assert_eq!(cands.local_udp_port, Some(54321));
+    assert_eq!(cands.outbound_interface, Some(en0));
+
+    let default_cands = build_host_p2p_candidates(&RelayIncoming::default());
+    assert_eq!(default_cands.outbound_interface, None);
+}
+
+#[test]
 fn dial_relay_for_incoming_extracts_real_mtls_peer_cert_fingerprint() {
     use crate::relay_transport::tests::mtls_test_certs::TestCa;
     use crate::relay_transport::tests::{

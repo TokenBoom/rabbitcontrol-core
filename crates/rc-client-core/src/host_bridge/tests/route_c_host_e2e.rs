@@ -194,6 +194,8 @@ fn host_tcp_p2p_responder_aborts_promptly_on_takeover_and_force_disconnect_witho
         "sess-abort-inflight".to_string(),
         "100000001".to_string(),
         true,
+        crate::nat::NatType::Unknown,
+        false,
         bundle.clone(),
         Arc::clone(&sig),
         Duration::from_secs(10),
@@ -231,6 +233,8 @@ fn host_tcp_p2p_responder_aborts_promptly_on_takeover_and_force_disconnect_witho
     let (rx2, jh2) = spawn_host_tcp_p2p_responder(
         "sess-abort-polling".to_string(),
         "100000001".to_string(),
+        false,
+        crate::nat::NatType::Unknown,
         false,
         bundle,
         Arc::clone(&sig),
@@ -744,4 +748,894 @@ fn relay_alloc_ready_before_signal_arrival_is_claimed_and_exempt_from_preempt() 
         PreemptDecision::None,
         "capacity eviction must purge orphaned RelayReady from queue immediately"
     );
+}
+
+#[test]
+fn host_dual_track_m1_bound_runs_single_track_without_track_b() {
+    use crate::nat::NatType;
+    use crate::net_iface::{InterfaceKind, InterfaceSnapshot, LocalInterface, NetworkInterface};
+    use crate::p2p::{
+        attempt_p2p_quic_client_mtls, P2pRole, PunchBudgetConfig, SharedPunchRateBudget,
+        DEFAULT_QUIC_HANDSHAKE_TIMEOUT,
+    };
+    use crate::session_bridge::{
+        dial_p2p_dual_track_with_snapshot, DualTrackUdpDialConfig, PreProbedTrackB,
+    };
+    use std::net::UdpSocket;
+
+    let fake_tun_snap = InterfaceSnapshot {
+        interfaces: vec![
+            NetworkInterface {
+                name: "utun9".to_string(),
+                index: Some(99),
+                kind: InterfaceKind::ProxyFakeTun,
+                ipv4s: vec![Ipv4Addr::new(198, 18, 0, 1)],
+                global_ipv6s: Vec::new(),
+            },
+            NetworkInterface {
+                name: "en99-should-not-bind".to_string(),
+                index: Some(999_999),
+                kind: InterfaceKind::Physical,
+                ipv4s: vec![Ipv4Addr::new(192, 168, 1, 20)],
+                global_ipv6s: Vec::new(),
+            },
+        ],
+        default_route_iface: Some("utun9".to_string()),
+        default_route_kind: Some(InterfaceKind::ProxyFakeTun),
+        dropped_fake_tun_ips: vec![Ipv4Addr::new(198, 18, 0, 1)],
+        dropped_bridge_ifaces: Vec::new(),
+    };
+
+    let m1_iface = LocalInterface {
+        name: "en0-m1-bound".to_string(),
+        index: Some(777_777),
+        ipv4: Some(Ipv4Addr::new(127, 0, 0, 1)),
+        ipv6: None,
+    };
+
+    // 1) M1 已绑定物理网卡时，Host 双轨原语走调用线程单轨快路径，直接保留 M1 网卡、绝不拉起 Track B，
+    //    并能与对端 Client 完成真实 QUIC 服务端握手。
+    let host_sock = UdpSocket::bind("127.0.0.1:0").expect("reserve host port");
+    let host_port = host_sock.local_addr().unwrap().port();
+    drop(host_sock);
+    let client_sock = UdpSocket::bind("127.0.0.1:0").expect("reserve client port");
+    let client_port = client_sock.local_addr().unwrap().port();
+    drop(client_sock);
+
+    let secret = "0123456789abcdef0123456789abcdef".to_string();
+    let client_cands = P2pCandidates {
+        session_id: "sess-host-m1-single-track".to_string(),
+        peer_public_addr: Some(format!("127.0.0.1:{host_port}")),
+        peer_public_addrs: vec![format!("127.0.0.1:{host_port}")],
+        local_udp_port: Some(client_port),
+        self_nat_type: NatType::ConeVerified,
+        peer_nat_type: NatType::ConeVerified,
+        punch_secret: Some(secret.clone()),
+        ..P2pCandidates::default()
+    };
+    let client_cancel = Arc::new(AtomicBool::new(false));
+    let client_cancel_t = Arc::clone(&client_cancel);
+    let client_thread = thread::spawn(move || {
+        attempt_p2p_quic_client_mtls(
+            &client_cands,
+            Duration::from_secs(3),
+            DEFAULT_QUIC_HANDSHAKE_TIMEOUT,
+            &client_cancel_t,
+            None,
+        )
+    });
+
+    let bound_ifaces: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let bound_ifaces_hook = Arc::clone(&bound_ifaces);
+    let _binder_guard = crate::platform::set_test_outbound_interface_binder(Arc::new(
+        move |_sock, iface, _is_v6| {
+            bound_ifaces_hook
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(iface.name.clone());
+            Ok(())
+        },
+    ));
+
+    let host_cands = P2pCandidates {
+        session_id: "sess-host-m1-single-track".to_string(),
+        peer_public_addr: Some(format!("127.0.0.1:{client_port}")),
+        peer_public_addrs: vec![format!("127.0.0.1:{client_port}")],
+        local_udp_port: Some(host_port),
+        outbound_interface: Some(m1_iface.clone()),
+        self_nat_type: NatType::ConeVerified,
+        peer_nat_type: NatType::ConeVerified,
+        punch_secret: Some(secret),
+        ..P2pCandidates::default()
+    };
+    let host_budget = Arc::new(SharedPunchRateBudget::new(PunchBudgetConfig::standard()));
+    let host_cancel = AtomicBool::new(false);
+    let host_res = dial_p2p_dual_track_with_snapshot(
+        DualTrackUdpDialConfig {
+            role: P2pRole::Host,
+            candidates: &host_cands,
+            quic_mtls: None,
+            encrypt_connection: false,
+            outer_cancel: &host_cancel,
+            punch_timeout: Duration::from_secs(3),
+            quic_timeout: DEFAULT_QUIC_HANDSHAKE_TIMEOUT,
+            signal_client: None,
+            budget_override: Some(Arc::clone(&host_budget)),
+            proxy_active: false,
+            pre_probed_track_b: PreProbedTrackB::NotProbed,
+        },
+        &fake_tun_snap,
+    );
+    let client_res = client_thread.join().expect("join client thread");
+    assert!(
+        host_res.is_ok(),
+        "M1-bound Host single-track QUIC accept must succeed: {:?}",
+        host_res.err()
+    );
+    assert!(
+        client_res.is_ok(),
+        "peer Client QUIC connect must succeed: {:?}",
+        client_res.err()
+    );
+    let recorded = bound_ifaces
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    assert!(
+        !recorded.is_empty() && recorded.iter().all(|name| name == "en0-m1-bound"),
+        "M1-bound fast-path must bind ONLY the M1 interface on calling thread without spawning Track B, got {recorded:?}"
+    );
+    drop(_binder_guard);
+
+    // 2) 当 M1 网卡绑定失败时直接单轨报错，错误中绝不含 Track B。
+    let _fail_binder =
+        crate::platform::set_test_outbound_interface_binder(Arc::new(|_sock, _iface, _is_v6| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                "injected m1 bind fail",
+            ))
+        }));
+    let fail_res = dial_p2p_dual_track_with_snapshot(
+        DualTrackUdpDialConfig {
+            role: P2pRole::Host,
+            candidates: &host_cands,
+            quic_mtls: None,
+            encrypt_connection: false,
+            outer_cancel: &host_cancel,
+            punch_timeout: Duration::from_millis(200),
+            quic_timeout: DEFAULT_QUIC_HANDSHAKE_TIMEOUT,
+            signal_client: None,
+            budget_override: None,
+            proxy_active: false,
+            pre_probed_track_b: PreProbedTrackB::NotProbed,
+        },
+        &fake_tun_snap,
+    );
+    let (err_msg, fatal) = fail_res.err().expect("injected m1 bind failure must err");
+    assert!(fatal.is_none());
+    assert!(
+        !err_msg.contains("Track B:"),
+        "M1-bound single-track error must never spawn Track B, got: {err_msg}"
+    );
+}
+
+#[test]
+fn host_dual_track_fake_tun_triggers_track_b_and_respects_proxy_active() {
+    use crate::nat::NatType;
+    use crate::net_iface::{InterfaceKind, InterfaceSnapshot, NetworkInterface};
+    use crate::p2p::{
+        attempt_p2p_quic_client_mtls, P2pRole, PunchBudgetConfig, SharedPunchRateBudget,
+        DEFAULT_QUIC_HANDSHAKE_TIMEOUT, P2P_ONLY_PUNCH_TIMEOUT,
+    };
+    use crate::session_bridge::{
+        dial_p2p_dual_track_with_snapshot, DualTrackUdpDialConfig, PreProbedTrackB,
+    };
+    use std::net::UdpSocket;
+
+    let fake_tun_bad_idx_snap = InterfaceSnapshot {
+        interfaces: vec![
+            NetworkInterface {
+                name: "utun9".to_string(),
+                index: Some(99),
+                kind: InterfaceKind::ProxyFakeTun,
+                ipv4s: vec![Ipv4Addr::new(198, 18, 0, 1)],
+                global_ipv6s: Vec::new(),
+            },
+            NetworkInterface {
+                name: "en0".to_string(),
+                index: Some(999_999),
+                kind: InterfaceKind::Physical,
+                ipv4s: vec![Ipv4Addr::new(192, 168, 1, 20)],
+                global_ipv6s: Vec::new(),
+            },
+        ],
+        default_route_iface: Some("utun9".to_string()),
+        default_route_kind: Some(InterfaceKind::ProxyFakeTun),
+        dropped_fake_tun_ips: vec![Ipv4Addr::new(198, 18, 0, 1)],
+        dropped_bridge_ifaces: Vec::new(),
+    };
+
+    let dead_sock = UdpSocket::bind("127.0.0.1:0").expect("bind dead peer");
+    let dead_port = dead_sock.local_addr().unwrap().port();
+    let base_cands = P2pCandidates {
+        session_id: "sess-host-mid-tun".to_string(),
+        peer_public_addr: Some(format!("127.0.0.1:{dead_port}")),
+        peer_public_addrs: vec![format!("127.0.0.1:{dead_port}")],
+        outbound_interface: None,
+        self_nat_type: NatType::ConeVerified,
+        peer_nat_type: NatType::ConeVerified,
+        ..P2pCandidates::default()
+    };
+    let cancel = AtomicBool::new(false);
+
+    // 1) 中途开启 Fake-IP TUN 且 proxy_active == false：必须拉起 Track B（双轨返回含 Track A 与 Track B）。
+    let dual_res = dial_p2p_dual_track_with_snapshot(
+        DualTrackUdpDialConfig {
+            role: P2pRole::Host,
+            candidates: &base_cands,
+            quic_mtls: None,
+            encrypt_connection: false,
+            outer_cancel: &cancel,
+            punch_timeout: Duration::from_millis(80),
+            quic_timeout: DEFAULT_QUIC_HANDSHAKE_TIMEOUT,
+            signal_client: None,
+            budget_override: Some(Arc::new(SharedPunchRateBudget::new(
+                PunchBudgetConfig::light_reprobe(),
+            ))),
+            proxy_active: false,
+            pre_probed_track_b: PreProbedTrackB::NotProbed,
+        },
+        &fake_tun_bad_idx_snap,
+    );
+    let (dual_err, _) = dual_res.err().expect("dead peer must fail");
+    assert!(
+        dual_err.contains("Track A:") && dual_err.contains("Track B:"),
+        "Host mid-session ProxyFakeTun must trigger Track B, got: {dual_err}"
+    );
+
+    // 2) 显式代理不变量：proxy_active == true 时绝不拉起 Track B。
+    let proxy_res = dial_p2p_dual_track_with_snapshot(
+        DualTrackUdpDialConfig {
+            role: P2pRole::Host,
+            candidates: &base_cands,
+            quic_mtls: None,
+            encrypt_connection: false,
+            outer_cancel: &cancel,
+            punch_timeout: Duration::from_millis(80),
+            quic_timeout: DEFAULT_QUIC_HANDSHAKE_TIMEOUT,
+            signal_client: None,
+            budget_override: Some(Arc::new(SharedPunchRateBudget::new(
+                PunchBudgetConfig::light_reprobe(),
+            ))),
+            proxy_active: true,
+            pre_probed_track_b: PreProbedTrackB::NotProbed,
+        },
+        &fake_tun_bad_idx_snap,
+    );
+    let (proxy_err, _) = proxy_res.err().expect("dead peer under proxy must fail");
+    assert!(
+        !proxy_err.contains("Track B:"),
+        "proxy_active == true must NEVER trigger Track B, got: {proxy_err}"
+    );
+
+    // 3) PreProbedTrackB::Unreachable（Kill-Switch 预探测确认不可达）：跳过 Track B 直接单轨 Track A。
+    let ks_res = dial_p2p_dual_track_with_snapshot(
+        DualTrackUdpDialConfig {
+            role: P2pRole::Host,
+            candidates: &base_cands,
+            quic_mtls: None,
+            encrypt_connection: false,
+            outer_cancel: &cancel,
+            punch_timeout: Duration::from_millis(80),
+            quic_timeout: DEFAULT_QUIC_HANDSHAKE_TIMEOUT,
+            signal_client: None,
+            budget_override: Some(Arc::new(SharedPunchRateBudget::new(
+                PunchBudgetConfig::light_reprobe(),
+            ))),
+            proxy_active: false,
+            pre_probed_track_b: PreProbedTrackB::Unreachable,
+        },
+        &fake_tun_bad_idx_snap,
+    );
+    let (ks_err, _) = ks_res
+        .err()
+        .expect("dead peer with Unreachable Track B must fail");
+    assert!(
+        !ks_err.contains("Track B:"),
+        "PreProbedTrackB::Unreachable must skip Track B, got: {ks_err}"
+    );
+
+    // 4) Host 侧双端随机对称 NAT（纯公网 IPv4）同样在 < 100ms 零发包快速失败。
+    let rand_budget = Arc::new(SharedPunchRateBudget::new(PunchBudgetConfig::standard()));
+    let rand_cands = P2pCandidates {
+        session_id: "sess-host-double-rand-fast-fail".to_string(),
+        peer_public_addr: Some("203.0.113.10:50000".to_string()),
+        peer_public_addrs: vec!["203.0.113.10:50000".to_string()],
+        self_nat_type: NatType::ApdmRandom,
+        peer_nat_type: NatType::ApdmRandom,
+        ..P2pCandidates::default()
+    };
+    let t_fast = Instant::now();
+    let rand_res = dial_p2p_dual_track_with_snapshot(
+        DualTrackUdpDialConfig {
+            role: P2pRole::Host,
+            candidates: &rand_cands,
+            quic_mtls: None,
+            encrypt_connection: false,
+            outer_cancel: &cancel,
+            punch_timeout: P2P_ONLY_PUNCH_TIMEOUT,
+            quic_timeout: DEFAULT_QUIC_HANDSHAKE_TIMEOUT,
+            signal_client: None,
+            budget_override: Some(Arc::clone(&rand_budget)),
+            proxy_active: false,
+            pre_probed_track_b: PreProbedTrackB::NotProbed,
+        },
+        &fake_tun_bad_idx_snap,
+    );
+    assert!(rand_res.is_err());
+    assert!(
+        t_fast.elapsed() < Duration::from_millis(100),
+        "Host double-ApdmRandom must fast-fail in < 100ms, took {:?}",
+        t_fast.elapsed()
+    );
+    assert_eq!(rand_budget.total_packets_taken(), 0);
+    assert_eq!(rand_budget.total_aux_reserved(), 0);
+
+    // 5) 真实双轨 Host + Client QUIC 握手胜出后立刻取消落败轨、共享预算不超限。
+    let host_sock = UdpSocket::bind("127.0.0.1:0").expect("reserve host port");
+    let host_port = host_sock.local_addr().unwrap().port();
+    drop(host_sock);
+    let client_sock = UdpSocket::bind("127.0.0.1:0").expect("reserve client port");
+    let client_port = client_sock.local_addr().unwrap().port();
+    drop(client_sock);
+
+    let secret = "fedcba9876543210fedcba9876543210".to_string();
+    let client_cands = P2pCandidates {
+        session_id: "sess-host-dual-track-win".to_string(),
+        peer_public_addr: Some(format!("127.0.0.1:{host_port}")),
+        peer_public_addrs: vec![format!("127.0.0.1:{host_port}")],
+        local_udp_port: Some(client_port),
+        self_nat_type: NatType::ConeVerified,
+        peer_nat_type: NatType::ConeVerified,
+        punch_secret: Some(secret.clone()),
+        ..P2pCandidates::default()
+    };
+    let client_cancel = Arc::new(AtomicBool::new(false));
+    let client_cancel_t = Arc::clone(&client_cancel);
+    let client_thread = thread::spawn(move || {
+        attempt_p2p_quic_client_mtls(
+            &client_cands,
+            Duration::from_secs(4),
+            DEFAULT_QUIC_HANDSHAKE_TIMEOUT,
+            &client_cancel_t,
+            None,
+        )
+    });
+
+    let fake_tun_ok_snap = InterfaceSnapshot {
+        interfaces: vec![
+            NetworkInterface {
+                name: "utun9".to_string(),
+                index: Some(99),
+                kind: InterfaceKind::ProxyFakeTun,
+                ipv4s: vec![Ipv4Addr::new(198, 18, 0, 1)],
+                global_ipv6s: Vec::new(),
+            },
+            NetworkInterface {
+                name: "en0".to_string(),
+                index: None,
+                kind: InterfaceKind::Physical,
+                ipv4s: vec![Ipv4Addr::new(192, 168, 1, 20)],
+                global_ipv6s: Vec::new(),
+            },
+        ],
+        default_route_iface: Some("utun9".to_string()),
+        default_route_kind: Some(InterfaceKind::ProxyFakeTun),
+        dropped_fake_tun_ips: vec![Ipv4Addr::new(198, 18, 0, 1)],
+        dropped_bridge_ifaces: Vec::new(),
+    };
+    let host_cands = P2pCandidates {
+        session_id: "sess-host-dual-track-win".to_string(),
+        peer_public_addr: Some(format!("127.0.0.1:{client_port}")),
+        peer_public_addrs: vec![format!("127.0.0.1:{client_port}")],
+        local_udp_port: Some(host_port),
+        outbound_interface: None,
+        self_nat_type: NatType::ConeVerified,
+        peer_nat_type: NatType::ConeVerified,
+        punch_secret: Some(secret),
+        ..P2pCandidates::default()
+    };
+    let shared_budget = Arc::new(SharedPunchRateBudget::new(PunchBudgetConfig::standard()));
+    let win_start = Instant::now();
+    let host_win = dial_p2p_dual_track_with_snapshot(
+        DualTrackUdpDialConfig {
+            role: P2pRole::Host,
+            candidates: &host_cands,
+            quic_mtls: None,
+            encrypt_connection: false,
+            outer_cancel: &cancel,
+            punch_timeout: Duration::from_secs(4),
+            quic_timeout: DEFAULT_QUIC_HANDSHAKE_TIMEOUT,
+            signal_client: None,
+            budget_override: Some(Arc::clone(&shared_budget)),
+            proxy_active: false,
+            pre_probed_track_b: PreProbedTrackB::NotProbed,
+        },
+        &fake_tun_ok_snap,
+    );
+    let win_elapsed = win_start.elapsed();
+    let client_win = client_thread.join().expect("join client thread");
+    assert!(
+        host_win.is_ok(),
+        "Host dual-track QUIC accept must succeed: {:?}",
+        host_win.err()
+    );
+    assert!(
+        client_win.is_ok(),
+        "Client QUIC connect must succeed: {:?}",
+        client_win.err()
+    );
+    assert!(
+        win_elapsed < Duration::from_secs(4),
+        "Host dual-track winner must cancel losing track promptly, elapsed={win_elapsed:?}"
+    );
+    assert!(shared_budget.total_packets_taken() <= 600);
+    assert!(shared_budget.total_aux_reserved() <= 48);
+}
+
+#[test]
+fn host_tcp_p2p_selection_under_fake_tun_physical_first_kill_switch_and_proxy() {
+    use crate::debug_log::P2pFailCause;
+    use crate::nat::NatType;
+    use crate::net_iface::{InterfaceKind, InterfaceSnapshot, NetworkInterface};
+    use crate::session_bridge::probe_tcp_p2p_with_physical_policy_using;
+    use crate::tcp_p2p::{TcpProbeError, TcpProbeOutcome};
+
+    let fake_tun_snap = InterfaceSnapshot {
+        interfaces: vec![
+            NetworkInterface {
+                name: "utun9".to_string(),
+                index: Some(99),
+                kind: InterfaceKind::ProxyFakeTun,
+                ipv4s: vec![Ipv4Addr::new(198, 18, 0, 1)],
+                global_ipv6s: Vec::new(),
+            },
+            NetworkInterface {
+                name: "en0".to_string(),
+                index: Some(4),
+                kind: InterfaceKind::Physical,
+                ipv4s: vec![Ipv4Addr::new(192, 168, 1, 20)],
+                global_ipv6s: Vec::new(),
+            },
+        ],
+        default_route_iface: Some("utun9".to_string()),
+        default_route_kind: Some(InterfaceKind::ProxyFakeTun),
+        dropped_fake_tun_ips: vec![Ipv4Addr::new(198, 18, 0, 1)],
+        dropped_bridge_ifaces: Vec::new(),
+    };
+    let cancel = AtomicBool::new(false);
+
+    // 1) Fake-IP TUN 下默认路由返回 0ms 假阳性 Ok(proxy_ip:port) 时，Host 必须先探物理网卡 en0 而不被 0ms 假建连欺骗。
+    let mut probe_order = Vec::new();
+    let sel = probe_tcp_p2p_with_physical_policy_using(
+        &fake_tun_snap,
+        Some(NatType::Unknown),
+        false,
+        Duration::from_millis(2_000),
+        &cancel,
+        |iface, _timeout, _c| {
+            probe_order.push(iface.map(|i| i.name.clone()));
+            match iface {
+                None => Ok(TcpProbeOutcome {
+                    local_tcp_port: 30001,
+                    observed_tcp_addr: "198.51.100.7:30001".parse::<SocketAddr>().unwrap(),
+                    rtt_ms: 0,
+                }),
+                Some(_) => Ok(TcpProbeOutcome {
+                    local_tcp_port: 40001,
+                    observed_tcp_addr: "203.0.113.77:40001".parse::<SocketAddr>().unwrap(),
+                    rtt_ms: 9,
+                }),
+            }
+        },
+    )
+    .expect("Host TCP P2P physical-first selection must succeed on en0");
+    assert_eq!(probe_order, vec![Some("en0".to_string())]);
+    assert_eq!(
+        sel.outbound_interface.as_ref().map(|i| i.name.as_str()),
+        Some("en0")
+    );
+    assert_eq!(
+        sel.probe.observed_tcp_addr,
+        "203.0.113.77:40001".parse::<SocketAddr>().unwrap()
+    );
+
+    // 2) Kill-Switch 阻断所有物理网卡时干净回退默认路由。
+    let mut ks_order = Vec::new();
+    let ks_sel = probe_tcp_p2p_with_physical_policy_using(
+        &fake_tun_snap,
+        Some(NatType::Unknown),
+        false,
+        Duration::from_millis(2_000),
+        &cancel,
+        |iface, _timeout, _c| {
+            ks_order.push(iface.map(|i| i.name.clone()));
+            match iface {
+                Some(_) => Err(TcpProbeError {
+                    cause: P2pFailCause::TcpProbeFailed,
+                    message: "kill-switch blocked physical nic".to_string(),
+                }),
+                None => Ok(TcpProbeOutcome {
+                    local_tcp_port: 30001,
+                    observed_tcp_addr: "198.51.100.7:30001".parse::<SocketAddr>().unwrap(),
+                    rtt_ms: 0,
+                }),
+            }
+        },
+    )
+    .expect("Host TCP P2P Kill-Switch fallback to default route must succeed");
+    assert_eq!(ks_order, vec![Some("en0".to_string()), None]);
+    assert!(ks_sel.outbound_interface.is_none());
+
+    // 3) proxy_active == true 时严格禁止物理探测，仅走默认路由。
+    let mut proxy_order = Vec::new();
+    let proxy_sel = probe_tcp_p2p_with_physical_policy_using(
+        &fake_tun_snap,
+        Some(NatType::Unknown),
+        true,
+        Duration::from_millis(2_000),
+        &cancel,
+        |iface, _timeout, _c| {
+            proxy_order.push(iface.map(|i| i.name.clone()));
+            Ok(TcpProbeOutcome {
+                local_tcp_port: 30001,
+                observed_tcp_addr: "198.51.100.7:30001".parse::<SocketAddr>().unwrap(),
+                rtt_ms: 0,
+            })
+        },
+    )
+    .expect("Host TCP P2P under proxy_active must use default route");
+    assert_eq!(proxy_order, vec![None]);
+    assert!(proxy_sel.outbound_interface.is_none());
+}
+
+#[test]
+fn host_dual_track_pre_probed_track_b_reuses_port_drops_parked_socket_without_redundant_probe() {
+    use crate::nat::NatType;
+    use crate::net_iface::{InterfaceKind, InterfaceSnapshot, LocalInterface, NetworkInterface};
+    use crate::p2p::{
+        attempt_p2p_quic_client_mtls, P2pRole, PunchBudgetConfig, SharedPunchRateBudget,
+        DEFAULT_QUIC_HANDSHAKE_TIMEOUT,
+    };
+    use crate::session_bridge::{
+        dial_p2p_dual_track_with_snapshot, DualTrackUdpDialConfig, PreProbedTrackB,
+    };
+    use std::net::UdpSocket;
+
+    // 搭建最小本地信令 + UDP 探测计数端：若 Track B 违规发起冗余 RCSP 探测，probe_udp_sock 立即捕获。
+    let probe_udp_sock = UdpSocket::bind("127.0.0.1:0").expect("bind mock udp probe listener");
+    probe_udp_sock
+        .set_nonblocking(true)
+        .expect("nonblocking udp probe listener");
+    let probe_udp_addr = probe_udp_sock.local_addr().unwrap();
+
+    let sig_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock signal");
+    let sig_addr = sig_listener.local_addr().unwrap();
+    let (reg_tx, reg_rx) = mpsc::sync_channel::<()>(1);
+    let srv_stop = Arc::new(AtomicBool::new(false));
+    let srv_stop_c = Arc::clone(&srv_stop);
+    let srv_thread = thread::spawn(move || {
+        let Ok((mut stream, _)) = sig_listener.accept() else {
+            return;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(20)));
+        while !srv_stop_c.load(Ordering::Acquire) {
+            let mut len_buf = [0u8; 4];
+            match stream.read_exact(&mut len_buf) {
+                Ok(()) => {}
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    continue;
+                }
+                Err(_) => break,
+            }
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len];
+            if stream.read_exact(&mut body).is_err() {
+                break;
+            }
+            let Ok(msg) = serde_json::from_slice::<serde_json::Value>(&body) else {
+                break;
+            };
+            match msg["type"].as_str().unwrap_or("") {
+                "register" => {
+                    let _ = write_sig_frame(
+                        &mut stream,
+                        &serde_json::json!({
+                            "type": "registered",
+                            "device_id": "200000099",
+                            "udp_probe_addr": probe_udp_addr.to_string(),
+                            "udp_probe_token": "0123456789abcdef0123456789abcdef",
+                        }),
+                    );
+                    let _ = reg_tx.try_send(());
+                }
+                "heartbeat" => {
+                    let _ = write_sig_frame(
+                        &mut stream,
+                        &serde_json::json!({ "type": "heartbeat_ack" }),
+                    );
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let sig_cfg = ServerConfig {
+        enabled: true,
+        server_host: "127.0.0.1".to_string(),
+        signal_port: sig_addr.port(),
+        relay_port: 21117,
+        use_https: false,
+        device_key: crate::server_config::generate_device_key(),
+        cached_device_id: Some("200000099".to_string()),
+        ..ServerConfig::default()
+    };
+    let sig = SignalClientHandle::spawn(sig_cfg, "pre-probed-test".to_string(), Vec::new());
+    reg_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("mock signal must register");
+    assert!(!sig.is_proxy_active());
+
+    // 排空注册期可能到达的初始探测包，之后仅检测 Track B 是否发起任何冗余匿名探测。
+    let mut drain_buf = [0u8; 128];
+    while probe_udp_sock.recv_from(&mut drain_buf).is_ok() {}
+
+    // 1) 使用不带 SO_REUSEPORT 的真实独占 UDP 套接字作为 parked_socket：
+    //    若 Track B 未在绑定打洞套接字前释放 parked_socket，绑定 parked_port 将直接 EADDRINUSE 失败！
+    let parked_sock = UdpSocket::bind("127.0.0.1:0").expect("bind exclusive parked socket");
+    let parked_port = parked_sock.local_addr().unwrap().port();
+    let track_a_reserved = UdpSocket::bind("127.0.0.1:0").expect("reserve distinct track A port");
+    let track_a_port = track_a_reserved.local_addr().unwrap().port();
+    drop(track_a_reserved);
+    let client_reserved = UdpSocket::bind("127.0.0.1:0").expect("reserve client port");
+    let client_port = client_reserved.local_addr().unwrap().port();
+    drop(client_reserved);
+
+    // 安装跨线程作用域出向网卡绑定钩子（仅拦截本测试专属网卡 "en0-preprobed-b"，互不干扰并行测试），
+    // 让 Track B 后台线程在 "en0-preprobed-b" 上真实绑定成功并记录调用次数。
+    let track_b_bind_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let track_b_bind_count_hook = Arc::clone(&track_b_bind_count);
+    let _global_binder_guard = crate::platform::set_global_test_outbound_interface_binder(
+        Arc::new(move |_sock, iface, _is_v6| {
+            if iface.name == "en0-preprobed-b" {
+                track_b_bind_count_hook.fetch_add(1, Ordering::AcqRel);
+                Some(Ok(()))
+            } else {
+                None
+            }
+        }),
+    );
+
+    // 本地 UDP 黑洞转发器：忠实模拟 Fake-IP TUN 黑洞——仅放行源端口严格等于 `parked_port` 的 Track B
+    // 报文往返 `client_port`，丢弃 Track A（含 `track_a_port` 与任意辅口）的所有数据报，
+    // 数学上杜绝 Track A 静默胜出，强制证明必须由 Track B 释放 `parked_socket` 并复用 `parked_port` 胜出！
+    let filter_sock = UdpSocket::bind("127.0.0.1:0").expect("bind blackhole udp filter");
+    filter_sock
+        .set_read_timeout(Some(Duration::from_millis(15)))
+        .expect("set filter read timeout");
+    let filter_addr = filter_sock.local_addr().unwrap();
+    let client_addr: SocketAddr = format!("127.0.0.1:{client_port}").parse().unwrap();
+    let parked_addr: SocketAddr = format!("127.0.0.1:{parked_port}").parse().unwrap();
+    let filter_stop = Arc::new(AtomicBool::new(false));
+    let filter_stop_c = Arc::clone(&filter_stop);
+    let forwarded_from_parked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let forwarded_from_parked_c = Arc::clone(&forwarded_from_parked);
+    let filter_thread = thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        while !filter_stop_c.load(Ordering::Acquire) {
+            match filter_sock.recv_from(&mut buf) {
+                Ok((n, src)) => {
+                    if src.port() == parked_port {
+                        forwarded_from_parked_c.fetch_add(1, Ordering::AcqRel);
+                        let _ = filter_sock.send_to(&buf[..n], client_addr);
+                    } else if src.port() == client_port {
+                        let _ = filter_sock.send_to(&buf[..n], parked_addr);
+                    }
+                    // 其他源端口（Track A / 辅口）一律静默丢弃（模拟 Fake-IP TUN 黑洞）
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let secret = "11223344556677889900aabbccddeeff".to_string();
+    let client_cands = P2pCandidates {
+        session_id: "sess-host-preprobed-b".to_string(),
+        peer_public_addr: Some(filter_addr.to_string()),
+        peer_public_addrs: vec![filter_addr.to_string()],
+        local_udp_port: Some(client_port),
+        self_nat_type: NatType::ConeVerified,
+        peer_nat_type: NatType::ConeVerified,
+        punch_secret: Some(secret.clone()),
+        ..P2pCandidates::default()
+    };
+    let client_cancel = Arc::new(AtomicBool::new(false));
+    let client_cancel_t = Arc::clone(&client_cancel);
+    let client_thread = thread::spawn(move || {
+        attempt_p2p_quic_client_mtls(
+            &client_cands,
+            Duration::from_secs(4),
+            DEFAULT_QUIC_HANDSHAKE_TIMEOUT,
+            &client_cancel_t,
+            None,
+        )
+    });
+
+    let phys_iface = LocalInterface {
+        name: "en0-preprobed-b".to_string(),
+        index: Some(4242),
+        ipv4: Some(Ipv4Addr::new(192, 168, 1, 20)),
+        ipv6: None,
+    };
+    let fake_tun_snap = InterfaceSnapshot {
+        interfaces: vec![
+            NetworkInterface {
+                name: "utun9".to_string(),
+                index: Some(99),
+                kind: InterfaceKind::ProxyFakeTun,
+                ipv4s: vec![Ipv4Addr::new(198, 18, 0, 1)],
+                global_ipv6s: Vec::new(),
+            },
+            NetworkInterface {
+                name: "en0-preprobed-b".to_string(),
+                index: Some(4242),
+                kind: InterfaceKind::Physical,
+                ipv4s: vec![Ipv4Addr::new(192, 168, 1, 20)],
+                global_ipv6s: Vec::new(),
+            },
+        ],
+        default_route_iface: Some("utun9".to_string()),
+        default_route_kind: Some(InterfaceKind::ProxyFakeTun),
+        dropped_fake_tun_ips: vec![Ipv4Addr::new(198, 18, 0, 1)],
+        dropped_bridge_ifaces: Vec::new(),
+    };
+    let host_cands = P2pCandidates {
+        session_id: "sess-host-preprobed-b".to_string(),
+        peer_public_addr: Some(filter_addr.to_string()),
+        peer_public_addrs: vec![filter_addr.to_string()],
+        local_udp_port: Some(track_a_port),
+        outbound_interface: None,
+        self_nat_type: NatType::ConeVerified,
+        peer_nat_type: NatType::ConeVerified,
+        punch_secret: Some(secret),
+        ..P2pCandidates::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let host_win = dial_p2p_dual_track_with_snapshot(
+        DualTrackUdpDialConfig {
+            role: P2pRole::Host,
+            candidates: &host_cands,
+            quic_mtls: None,
+            encrypt_connection: false,
+            outer_cancel: &cancel,
+            punch_timeout: Duration::from_secs(4),
+            quic_timeout: DEFAULT_QUIC_HANDSHAKE_TIMEOUT,
+            signal_client: Some(&sig),
+            budget_override: Some(Arc::new(SharedPunchRateBudget::new(
+                PunchBudgetConfig::standard(),
+            ))),
+            proxy_active: false,
+            pre_probed_track_b: PreProbedTrackB::Reachable {
+                iface: phys_iface.clone(),
+                local_port: parked_port,
+                parked_socket: Some(parked_sock),
+            },
+        },
+        &fake_tun_snap,
+    );
+    let client_win = client_thread.join().expect("join client thread");
+    filter_stop.store(true, Ordering::Release);
+    let _ = filter_thread.join();
+
+    assert!(
+        host_win.is_ok(),
+        "PreProbedTrackB::Reachable must drop parked_socket cleanly and win on parked_port via Track B: {:?}",
+        host_win.err()
+    );
+    assert!(
+        client_win.is_ok(),
+        "Client communicating strictly through parked_port filter must succeed: {:?}",
+        client_win.err()
+    );
+    assert!(
+        track_b_bind_count.load(Ordering::Acquire) >= 1,
+        "Track B must invoke outbound-interface binder on en0-preprobed-b at least once"
+    );
+    assert!(
+        forwarded_from_parked.load(Ordering::Acquire) >= 1,
+        "winning Host datagrams must originate from exact parked_port (proving Track B won, not Track A)"
+    );
+
+    // 验证未向信令探测口发送任何匿名 "000000000" 冗余 RCSP 包（RCSP 报头：[0..4]=b"RCSP", [4]=ver, [5..14]=device_id）
+    let mut redundant_anon_probes = 0usize;
+    while let Ok((n, _)) = probe_udp_sock.recv_from(&mut drain_buf) {
+        if n >= 14 && &drain_buf[0..4] == b"RCSP" && &drain_buf[5..14] == b"000000000" {
+            redundant_anon_probes += 1;
+        }
+    }
+    assert_eq!(
+        redundant_anon_probes, 0,
+        "PreProbedTrackB::Reachable must make ZERO redundant anonymous RCSP probes"
+    );
+
+    // 胜出的 host_win QUIC 端点当前正持有 parked_port（独占绑定必报 AddrInUse，双重证实 Track B 接管了 parked_port）
+    assert!(
+        UdpSocket::bind(("127.0.0.1", parked_port)).is_err(),
+        "live Track B QUIC endpoint must own parked_port"
+    );
+
+    // 释放双端传输后，等待 quinn 异步运行时关闭底层套接字，parked_port 必须在短窗内可重新独占绑定（零 FD 泄漏）
+    drop(host_win);
+    drop(client_win);
+    let release_deadline = Instant::now() + Duration::from_millis(500);
+    let rebind = loop {
+        match UdpSocket::bind(("127.0.0.1", parked_port)) {
+            Ok(s) => break Ok(s),
+            Err(e) if Instant::now() < release_deadline => {
+                let _ = e;
+                thread::yield_now();
+            }
+            Err(e) => break Err(e),
+        }
+    };
+    assert!(
+        rebind.is_ok(),
+        "parked_port must be cleanly released after QUIC teardown with zero FD leak: {:?}",
+        rebind.err()
+    );
+    drop(rebind);
+
+    // 2) 早退取消时 parked_socket 随 Drop 自动释放，同样零 FD 泄漏。
+    let early_sock = UdpSocket::bind("127.0.0.1:0").expect("bind early-cancel parked socket");
+    let early_port = early_sock.local_addr().unwrap().port();
+    let cancelled = AtomicBool::new(true);
+    let early_res = dial_p2p_dual_track_with_snapshot(
+        DualTrackUdpDialConfig {
+            role: P2pRole::Host,
+            candidates: &host_cands,
+            quic_mtls: None,
+            encrypt_connection: false,
+            outer_cancel: &cancelled,
+            punch_timeout: Duration::from_secs(1),
+            quic_timeout: DEFAULT_QUIC_HANDSHAKE_TIMEOUT,
+            signal_client: Some(&sig),
+            budget_override: None,
+            proxy_active: false,
+            pre_probed_track_b: PreProbedTrackB::Reachable {
+                iface: phys_iface,
+                local_port: early_port,
+                parked_socket: Some(early_sock),
+            },
+        },
+        &fake_tun_snap,
+    );
+    assert!(early_res.is_err());
+    let early_rebind = UdpSocket::bind(("127.0.0.1", early_port));
+    assert!(
+        early_rebind.is_ok(),
+        "early-cancelled PreProbedTrackB must drop parked_socket immediately without FD leak: {:?}",
+        early_rebind.err()
+    );
+
+    srv_stop.store(true, Ordering::Release);
+    drop(sig);
+    let _ = srv_thread.join();
 }

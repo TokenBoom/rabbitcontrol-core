@@ -94,6 +94,8 @@ pub(super) struct SharedState {
     pub(super) local_udp_port: AtomicU16,
     /// 持久化 UDP `RCSP` 探测套接字是否绑定在 IPv6 地址族（仅在 `local_udp_port != 0` 时有效）。
     pub(super) local_udp_is_ipv6: AtomicBool,
+    /// 持久化 UDP `RCSP` 探测套接字绑定的物理出向网卡（`None` 表示跟随系统默认路由）。
+    pub(super) local_udp_outbound_interface: Mutex<Option<crate::net_iface::LocalInterface>>,
     /// 本端经 `RCSP`/`RCSA` 探测分类出的 NAT 画像与双栈观测公网端点。
     pub(super) nat_profile: Mutex<NatProfile>,
     /// 客户端测量到的信令/UDP EWMA RTT 估算（毫秒，范围 `0..=10_000`）。
@@ -262,6 +264,7 @@ impl SharedState {
             last_timeout_reconnect: Mutex::new(None),
             local_udp_port: AtomicU16::new(0),
             local_udp_is_ipv6: AtomicBool::new(false),
+            local_udp_outbound_interface: Mutex::new(None),
             nat_profile: Mutex::new(NatProfile::default()),
             rtt_ms: Mutex::new(None),
             last_heartbeat_sent_at: Mutex::new(None),
@@ -607,8 +610,11 @@ impl SharedState {
 
     pub(super) fn clear_active_writer(&self) {
         self.clear_last_server_activity();
-        // 先关闭并摘除旧 UDP 探针（释锁后再调用 close 防嵌套锁），再清空 nat_profile / rtt_ms；
-        // 配合写入侧在 nat_profile / rtt_ms 锁内复查 slot.is_closed()，彻底消除被动断线时的 TOCTOU 回写污染。
+        // 先归零局部端口/网卡回退字段，再摘除并关闭旧 UDP 探针（释锁后再调用 close 防嵌套锁），
+        // 确保并发 `snapshot_local_udp_binding()` 在探针关闭瞬间绝不会回落读取到陈旧的 `(port, iface)`。
+        self.local_udp_port.store(0, Ordering::Release);
+        self.local_udp_is_ipv6.store(false, Ordering::Release);
+        self.set_local_udp_outbound_interface(None);
         let old_probe = self
             .active_probe
             .lock()
@@ -617,8 +623,6 @@ impl SharedState {
         if let Some(old_probe) = old_probe {
             old_probe.close();
         }
-        self.local_udp_port.store(0, Ordering::Release);
-        self.local_udp_is_ipv6.store(false, Ordering::Release);
         *self.nat_profile.lock().unwrap_or_else(|e| e.into_inner()) = NatProfile::default();
         *self.rtt_ms.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self
@@ -678,6 +682,55 @@ impl SharedState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    pub(super) fn current_local_udp_outbound_interface(
+        &self,
+    ) -> Option<crate::net_iface::LocalInterface> {
+        self.local_udp_outbound_interface
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(super) fn set_local_udp_outbound_interface(
+        &self,
+        iface: Option<crate::net_iface::LocalInterface>,
+    ) {
+        *self
+            .local_udp_outbound_interface
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = iface;
+    }
+
+    /// 原子快照当前持久化 UDP 探测套接字的 `(local_udp_port, outbound_interface)`：
+    /// 优先从同一活跃 `UdpProbeSlot` 一次性读取，避免切网或 `OverlayVpn` 升级时出现端口与网卡撕裂。
+    pub(super) fn snapshot_local_udp_binding(
+        &self,
+    ) -> (Option<u16>, Option<crate::net_iface::LocalInterface>) {
+        let probe = self
+            .active_probe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(p) = probe {
+            if !p.slot.is_closed() {
+                let port = p.local_port();
+                if port != 0 {
+                    return (Some(port), p.outbound_interface().cloned());
+                }
+                return (None, None);
+            }
+        }
+        let local_port = self.local_udp_port.load(Ordering::Acquire);
+        if local_port != 0 {
+            (
+                Some(local_port),
+                self.current_local_udp_outbound_interface(),
+            )
+        } else {
+            (None, None)
+        }
     }
 
     pub(super) fn current_nat_wire_fields(

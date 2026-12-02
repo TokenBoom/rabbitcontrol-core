@@ -9,6 +9,7 @@ use rand::RngCore;
 use rc_net::{NetEvent, NetStats, Transport};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
+use crate::net_iface::LocalInterface;
 use crate::p2p::P2pQuicConnection;
 
 use super::udp_probe::RECENT_LIGHTWEIGHT_NONCE_CAP;
@@ -40,6 +41,7 @@ pub(super) struct UdpProbeSlot {
     pub(super) port: u16,
     pub(super) primary_is_ipv6: bool,
     pub(super) target: SocketAddr,
+    pub(super) outbound_interface: Option<LocalInterface>,
     pub(super) device_id: String,
     pub(super) token: Option<[u8; 16]>,
     pub(super) closed: AtomicBool,
@@ -50,14 +52,48 @@ impl UdpProbeSlot {
     pub(super) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
-    /// 绑定单一未连接（unconnected）双栈 UDP 探测套接字（三平台零 `SO_REUSEPORT` 冲突）。
+
+    /// 绑定单一未连接（unconnected）UDP 探测套接字（三平台零 `SO_REUSEPORT` 冲突）。
     ///
-    /// 优先绑定 `AF_INET6`（`[::]:port`，`IPV6_V6ONLY = false`）以在单套接字上同时承载
-    /// IPv4（`::ffff:a.b.c.d`）与 IPv6 探测包；若双栈不可用且主目标为 IPv4 则回退纯 `AF_INET`。
+    /// - 指定 `outbound_interface = Some(iface)` 时：
+    ///   - 主目标为 IPv4 时强制绑定纯 `AF_INET` 套接字并施加 `apply_outbound_interface(..., false)`
+    ///     （macOS / iOS `IP_BOUND_IF`、Linux / Android `SO_BINDTODEVICE`），杜绝 Darwin 双栈 `AF_INET6`
+    ///     向 `::ffff:a.b.c.d` 发包回落默认路由（`utun`）；
+    ///   - 主目标为 IPv6 时绑定 `AF_INET6` 套接字并施加 `apply_outbound_interface(..., true)`；
+    ///   - 网卡绑定失败时严格 fail-closed 返回 `None`，绝不静默回落默认路由或 TUN。
+    /// - `outbound_interface = None` 时：
+    ///   优先绑定 `AF_INET6`（`[::]:port`，`IPV6_V6ONLY = false`）以在单套接字上同时承载
+    ///   IPv4（`::ffff:a.b.c.d`）与 IPv6 探测包；若双栈不可用且主目标为 IPv4 则回退纯 `AF_INET`。
     pub(super) fn bind_unconnected_probe_socket(
         port: u16,
         primary_target: SocketAddr,
+        outbound_interface: Option<&LocalInterface>,
     ) -> Option<(UdpSocket, bool)> {
+        if let Some(iface) = outbound_interface {
+            if primary_target.is_ipv4() {
+                let raw = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).ok()?;
+                // 严格 fail-closed：物理出向网卡绑定失败绝不静默回落默认路由/TUN。
+                crate::net_iface::apply_outbound_interface(&raw, iface, false).ok()?;
+                #[cfg(unix)]
+                let _ = raw.set_reuse_address(true);
+                raw.bind(&SockAddr::from(SocketAddr::from(([0u8; 4], port))))
+                    .ok()?;
+                let sock: UdpSocket = raw.into();
+                sock.set_nonblocking(true).ok()?;
+                return Some((sock, false));
+            }
+            let raw = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).ok()?;
+            let _ = raw.set_only_v6(iface.ipv4.is_none());
+            crate::net_iface::apply_outbound_interface(&raw, iface, true).ok()?;
+            #[cfg(unix)]
+            let _ = raw.set_reuse_address(true);
+            raw.bind(&SockAddr::from(SocketAddr::from(([0u16; 8], port))))
+                .ok()?;
+            let sock: UdpSocket = raw.into();
+            sock.set_nonblocking(true).ok()?;
+            return Some((sock, true));
+        }
+
         let try_v6_dual = || -> Option<(UdpSocket, bool)> {
             let raw = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).ok()?;
             let dual_ok = raw.set_only_v6(false).is_ok();
@@ -113,6 +149,7 @@ impl Drop for SlotPortHold {
     fn drop(&mut self) {
         // 预先在锁外构造 RCSP 保活包；真正持锁重绑后直接对非阻塞新套接字发包并同步更新
         // `socket_is_ipv6` 与 `recent_nonces`，绝不把 `try_clone()` 游离 FD 带出锁外与并发 `acquire_port_hold` 竞争。
+        // 仅持有单一叶锁 `slot.state`，不调用阻塞网络 I/O、不访问 `ACTIVE_UDP_PROBE_SLOTS` 或其他锁。
         let mut nonce = [0u8; 8];
         OsRng.fill_bytes(&mut nonce);
         let refresh_pkt = super::udp_probe::build_probe_bytes_for_mode(
@@ -124,9 +161,11 @@ impl Drop for SlotPortHold {
         let mut guard = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.pause_count = guard.pause_count.saturating_sub(1);
         if guard.pause_count == 0 && !guard.closed && guard.sock.is_none() {
-            if let Some((sock, actual_is_ipv6)) =
-                UdpProbeSlot::bind_unconnected_probe_socket(self.slot.port, self.slot.target)
-            {
+            if let Some((sock, actual_is_ipv6)) = UdpProbeSlot::bind_unconnected_probe_socket(
+                self.slot.port,
+                self.slot.target,
+                self.slot.outbound_interface.as_ref(),
+            ) {
                 if let Some(ref pkt) = refresh_pkt {
                     let dest = super::udp_probe::normalize_probe_addr_for_socket(
                         self.slot.target,

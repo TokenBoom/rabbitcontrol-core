@@ -24,7 +24,7 @@ use crate::nat::{is_global_unicast_ipv6, NatType};
 mod dns_bypass;
 pub use dns_bypass::{
     clear_dns_bypass_cache, encode_dns_a_query, parse_dns_a_response,
-    parse_dns_a_response_with_ttl, resolve_ipv4_on_interface,
+    parse_dns_a_response_with_ttl, resolve_ipv4_on_interface, resolve_ipv4_on_interface_cancelable,
 };
 
 /// 默认路由零发包 UDP `connect` 探测目标（依次覆盖全球公共 DNS 与国内公共 DNS）。
@@ -1125,7 +1125,11 @@ pub fn rank_candidate_ips(
 ///
 /// 执行顺序：
 /// 1. 若宿主平台已通过 [`crate::platform::register_outbound_interface_binder`] 注册自定义绑定器，优先调用；
-/// 2. macOS / iOS 使用 `bind_device_by_index_v6` / `bind_device_by_index_v4`（`IPV6_BOUND_IF` / `IP_BOUND_IF`）；
+///    自定义绑定器全权负责目标地址族（含双栈 `AF_INET6` 套接字上的 IPv4/IPv6 绑定语义）；
+/// 2. Apple（macOS / iOS，`target_vendor = "apple"`）使用 `bind_device_by_index_v6` / `bind_device_by_index_v4`
+///    （`IPV6_BOUND_IF` / `IP_BOUND_IF`）；当 `is_ipv6 == true` 且套接字为双栈模式
+///    （`!sock.only_v6().unwrap_or(true)`）时，同时施加 `IPV6_BOUND_IF` 与 `IP_BOUND_IF`，防止经
+///    `::ffff:a.b.c.d` 发出的 IPv4 数据包泄漏回默认路由（如 `utun`）；
 /// 3. Linux / Android 使用 `bind_device`（`SO_BINDTODEVICE`）；
 /// 4. 其余平台（如未注册平台钩子的 Windows）返回 [`io::ErrorKind::Unsupported`]。
 pub fn apply_outbound_interface(
@@ -1137,7 +1141,7 @@ pub fn apply_outbound_interface(
         return res;
     }
 
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(target_vendor = "apple")]
     {
         let raw_idx = iface.index.ok_or_else(|| {
             io::Error::new(
@@ -1152,7 +1156,23 @@ pub fn apply_outbound_interface(
             )
         })?;
         if is_ipv6 {
-            sock.bind_device_by_index_v6(Some(idx))
+            sock.bind_device_by_index_v6(Some(idx))?;
+            if !sock.only_v6().unwrap_or(true) {
+                // 在双栈 AF_INET6 套接字上尽力同步施加 IP_BOUND_IF；部分 Darwin XNU 内核对
+                // AF_INET6 套接字上的 IPPROTO_IP/IP_BOUND_IF 返回 EINVAL/EOPNOTSUPP（由
+                // IPV6_BOUND_IF 统一写入 inpcb.inp_boundifp，且纯 IPv4 物理旁路已强制采用纯 AF_INET），
+                // 仅忽略 InvalidInput/Unsupported，其余内核错误严格向上传播。
+                match sock.bind_device_by_index_v4(Some(idx)) {
+                    Ok(()) => {}
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+                        ) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(())
         } else {
             sock.bind_device_by_index_v4(Some(idx))
         }
@@ -1170,12 +1190,7 @@ pub fn apply_outbound_interface(
         sock.bind_device(Some(iface.name.as_bytes()))
     }
 
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "linux",
-        target_os = "android"
-    )))]
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
     {
         let _ = (sock, iface, is_ipv6);
         Err(io::Error::new(

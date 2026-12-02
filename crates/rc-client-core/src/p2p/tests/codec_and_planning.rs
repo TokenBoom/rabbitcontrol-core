@@ -719,3 +719,46 @@ fn punch_timeout_error_includes_diagnostic_details_and_p2p_only_constant() {
     assert!(!limiter.allow_reply(ep1_v6_mapped, now));
     assert!(limiter.allow_reply(ep2, now));
 }
+
+#[test]
+fn prepare_punch_socket_uses_pure_ipv4_for_v4_only_outbound_interface_with_mixed_targets() {
+    use std::net::Ipv4Addr;
+    use std::sync::Mutex;
+
+    let calls: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let calls_c = Arc::clone(&calls);
+    let _binder_guard = crate::platform::set_test_outbound_interface_binder(Arc::new(
+        move |_sock, iface, is_v6| {
+            calls_c.lock().unwrap().push((iface.name.clone(), is_v6));
+            Ok(())
+        },
+    ));
+
+    let v4_only_iface = crate::net_iface::LocalInterface {
+        name: "en0".to_string(),
+        index: Some(17),
+        ipv4: Some(Ipv4Addr::new(192, 168, 50, 10)),
+        ipv6: None,
+    };
+    let cands = P2pCandidates {
+        session_id: "p2p-v4-only-iface".to_string(),
+        outbound_interface: Some(v4_only_iface),
+        ..Default::default()
+    };
+    let mixed_targets: Vec<SocketAddr> = vec![
+        "[2001:db8::20]:50000".parse().unwrap(),
+        "198.51.100.20:50000".parse().unwrap(),
+    ];
+
+    let setup = prepare_punch_socket_and_targets(&cands, &mixed_targets)
+        .expect("v4-only physical outbound_interface with mixed targets must bind pure AF_INET");
+    assert!(
+        !setup.socket_is_ipv6,
+        "v4-only physical outbound_interface must bind pure AF_INET (not dual-stack AF_INET6)"
+    );
+    assert_eq!(
+        setup.targets,
+        vec!["198.51.100.20:50000".parse::<SocketAddr>().unwrap()]
+    );
+    assert_eq!(*calls.lock().unwrap(), vec![("en0".to_string(), false)]);
+}

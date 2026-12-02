@@ -35,6 +35,7 @@ fn dial_tcp_p2p_client_with_probe(
     sig: &SignalClientHandle,
     bundle: &SessionMtlsBundle,
     outbound_iface: Option<&LocalInterface>,
+    default_route_kind: Option<InterfaceKind>,
     probe: crate::tcp_p2p::TcpProbeOutcome,
     cancel: &Arc<AtomicBool>,
     overall_deadline: Instant,
@@ -90,12 +91,13 @@ fn dial_tcp_p2p_client_with_probe(
     if is_debug_log_enabled() {
         let secret_fp = secret_fingerprint_hex4(&coord.punch_secret);
         let iface_name = outbound_iface.map_or("default", |i| i.name.as_str());
+        let default_kind = default_route_kind.map_or("-", InterfaceKind::as_str);
         log_p2p_event(
             DebugLogRole::Client,
             &grant.session_id,
             "COORD",
             &format!(
-                "tier=tcp_p2p role={} peer={} iface={iface_name} pub_cnt={} lan_cnt={} start_after_ms={} secret_fp={secret_fp}",
+                "tier=tcp_p2p role={} peer={} iface={iface_name} probe_iface={iface_name} default_kind={default_kind} pub_cnt={} lan_cnt={} start_after_ms={} secret_fp={secret_fp}",
                 coord.role,
                 coord.peer_id,
                 coord.peer_public_tcp_addrs.len(),
@@ -143,11 +145,13 @@ fn dial_tcp_p2p_client_with_probe(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dial_tcp_p2p_client_once(
     grant: &ConnectGrant,
     sig: &SignalClientHandle,
     bundle: &SessionMtlsBundle,
     outbound_iface: Option<&LocalInterface>,
+    default_route_kind: Option<InterfaceKind>,
     cancel: &Arc<AtomicBool>,
     overall_deadline: Instant,
     punch_timeout: Duration,
@@ -171,6 +175,7 @@ fn dial_tcp_p2p_client_once(
         sig,
         bundle,
         outbound_iface,
+        default_route_kind,
         probe,
         cancel,
         overall_deadline,
@@ -178,14 +183,30 @@ fn dial_tcp_p2p_client_once(
     )
 }
 
-/// 两阶段探活选口：在不发送任何 `tcp_punch_offer` 的前提下，以紧凑共享探测预算找出首个外网可达的物理网卡，
-/// 杜绝多死网卡反复发送 `tcp_punch_offer` 拖死 Host 响应器或触发 `(N+1) × 9s` 串行阻塞风暴。
-fn probe_first_reachable_physical_tcp(
-    sig: &SignalClientHandle,
+/// TCP P2P 外网探测选口结果（携带命中的物理出向网卡及默认路由类型用于观测日志）。
+#[derive(Clone, Debug)]
+pub(crate) struct TcpP2pProbeSelection {
+    pub(crate) probe: crate::tcp_p2p::TcpProbeOutcome,
+    pub(crate) outbound_interface: Option<LocalInterface>,
+    pub(crate) default_route_kind: Option<InterfaceKind>,
+}
+
+/// 两阶段探活选口核心（支持探测回调注入）：在不发送任何 `tcp_punch_offer` 的前提下，
+/// 以紧凑共享探测预算找出首个外网可达的物理网卡，杜绝多死网卡反复发送 `tcp_punch_offer`
+/// 拖死 Host 响应器或触发 `(N+1) × 9s` 串行阻塞风暴。
+fn probe_first_reachable_physical_tcp_with<F>(
     candidates: &[LocalInterface],
     probe_deadline: Instant,
     cancel: &AtomicBool,
-) -> Result<(LocalInterface, crate::tcp_p2p::TcpProbeOutcome), Vec<String>> {
+    mut probe_fn: F,
+) -> Result<(LocalInterface, crate::tcp_p2p::TcpProbeOutcome), Vec<String>>
+where
+    F: FnMut(
+        Option<&LocalInterface>,
+        Duration,
+        &AtomicBool,
+    ) -> Result<crate::tcp_p2p::TcpProbeOutcome, crate::tcp_p2p::TcpProbeError>,
+{
     let mut errs = Vec::new();
     let total_cands = candidates.len().max(1);
     for (cand_idx, phys_iface) in candidates.iter().enumerate() {
@@ -199,9 +220,9 @@ fn probe_first_reachable_physical_tcp(
             break;
         }
         let remaining_cands = (total_cands - cand_idx) as u32;
-        let fair_slice = (rem / remaining_cands).max(Duration::from_millis(500));
+        let fair_slice = (rem / remaining_cands).max(Duration::from_millis(350));
         let per_iface = rem.min(fair_slice).min(Duration::from_millis(1_000));
-        match sig.probe_tcp_external_addr(Some(phys_iface), per_iface, cancel) {
+        match probe_fn(Some(phys_iface), per_iface, cancel) {
             Ok(probe) => return Ok((phys_iface.clone(), probe)),
             Err(e) => {
                 errs.push(format!(
@@ -212,6 +233,217 @@ fn probe_first_reachable_physical_tcp(
         }
     }
     Err(errs)
+}
+
+fn probe_first_reachable_physical_tcp(
+    sig: &SignalClientHandle,
+    candidates: &[LocalInterface],
+    probe_deadline: Instant,
+    cancel: &AtomicBool,
+) -> Result<(LocalInterface, crate::tcp_p2p::TcpProbeOutcome), Vec<String>> {
+    probe_first_reachable_physical_tcp_with(
+        candidates,
+        probe_deadline,
+        cancel,
+        |iface, timeout, c| sig.probe_tcp_external_addr(iface, timeout, c),
+    )
+}
+
+/// 按网卡策略执行 TCP P2P 两阶段外网探测选口（支持测试注入探测回调）：
+/// - `proxy_active == true`：严格仅走默认路由，零物理网卡探测/旁路；
+/// - `ProxyFakeTun`（Fake-IP TUN）：优先在有界预算内探测物理旁路候选网卡（内部由 `probe_tcp_external_addr`
+///   通过物理网卡直连公共 DNS 还原真实 IP 并遵守 `cancel`），仅当全部物理候选失败（如 Kill-Switch）
+///   且未取消时才回退默认路由（防止 Fake-IP TUN 0ms 假建连 `Ok(proxy_ip:port)` 掩蔽物理网卡）；
+/// - 非 Fake-IP（如 `Physical` / `OverlayVpn`）：优先探测默认路由，仅当默认路由失败且命中物理旁路策略时再探测物理候选。
+pub(crate) fn probe_tcp_p2p_with_physical_policy_using<F>(
+    iface_snap: &InterfaceSnapshot,
+    self_nat_type: Option<crate::nat::NatType>,
+    proxy_active: bool,
+    total_timeout: Duration,
+    cancel: &AtomicBool,
+    mut probe_fn: F,
+) -> Result<TcpP2pProbeSelection, Vec<String>>
+where
+    F: FnMut(
+        Option<&LocalInterface>,
+        Duration,
+        &AtomicBool,
+    ) -> Result<crate::tcp_p2p::TcpProbeOutcome, crate::tcp_p2p::TcpProbeError>,
+{
+    if cancel.load(Ordering::Acquire) {
+        return Err(vec!["TCP P2P 探测已取消".to_string()]);
+    }
+    if total_timeout.is_zero() {
+        return Err(vec!["TCP P2P 探测预算耗尽".to_string()]);
+    }
+
+    let deadline = Instant::now() + total_timeout;
+    let default_route_kind = iface_snap.default_route_kind;
+
+    // 显式代理不变量：`proxy_active == true` 时严格只走默认路由，零物理网卡旁路。
+    if proxy_active {
+        return probe_fn(None, total_timeout, cancel)
+            .map(|probe| TcpP2pProbeSelection {
+                probe,
+                outbound_interface: None,
+                default_route_kind,
+            })
+            .map_err(|e| vec![format!("TCP P2P 外网探测失败: {e}")]);
+    }
+
+    let bypass_candidates = physical_bypass_candidates(iface_snap, self_nat_type);
+    let is_fake_tun = default_route_kind == Some(InterfaceKind::ProxyFakeTun);
+
+    if is_fake_tun && !bypass_candidates.is_empty() {
+        // Fake-IP TUN 下物理网卡优先：为 Kill-Switch 兜底保留合理默认路由探测切片。
+        let phys_budget = if total_timeout >= Duration::from_millis(900) {
+            total_timeout
+                .mul_f32(0.75)
+                .min(Duration::from_millis(1_800))
+                .max(Duration::from_millis(500))
+        } else {
+            total_timeout / 2
+        };
+        let phys_deadline = (Instant::now() + phys_budget).min(deadline);
+        let mut errs = Vec::new();
+        match probe_first_reachable_physical_tcp_with(
+            &bypass_candidates,
+            phys_deadline,
+            cancel,
+            &mut probe_fn,
+        ) {
+            Ok((phys_iface, probe)) => {
+                return Ok(TcpP2pProbeSelection {
+                    probe,
+                    outbound_interface: Some(phys_iface),
+                    default_route_kind,
+                });
+            }
+            Err(probe_errs) => errs.extend(probe_errs),
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(errs);
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(errs);
+        }
+        return match probe_fn(None, rem, cancel) {
+            Ok(probe) => Ok(TcpP2pProbeSelection {
+                probe,
+                outbound_interface: None,
+                default_route_kind,
+            }),
+            Err(e) => {
+                errs.push(format!("TCP P2P 默认路由外网探测失败: {e}"));
+                Err(errs)
+            }
+        };
+    }
+
+    // 非 Fake-IP（Physical / OverlayVpn / Unknown）：优先默认路由；失败且命中物理旁路策略时再探测物理候选。
+    let default_budget = if !bypass_candidates.is_empty() {
+        if total_timeout >= Duration::from_millis(800) {
+            (total_timeout / 2).max(Duration::from_millis(500))
+        } else {
+            total_timeout / 2
+        }
+    } else {
+        total_timeout
+    };
+    let rem_default = deadline
+        .saturating_duration_since(Instant::now())
+        .min(default_budget);
+    match probe_fn(None, rem_default, cancel) {
+        Ok(probe) => Ok(TcpP2pProbeSelection {
+            probe,
+            outbound_interface: None,
+            default_route_kind,
+        }),
+        Err(err_a) => {
+            let mut errs = vec![format!("TCP P2P 默认路由外网探测失败: {err_a}")];
+            if cancel.load(Ordering::Acquire) || bypass_candidates.is_empty() {
+                return Err(errs);
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(errs);
+            }
+            let phys_deadline =
+                (Instant::now() + rem.min(Duration::from_millis(1_800))).min(deadline);
+            match probe_first_reachable_physical_tcp_with(
+                &bypass_candidates,
+                phys_deadline,
+                cancel,
+                &mut probe_fn,
+            ) {
+                Ok((phys_iface, probe)) => Ok(TcpP2pProbeSelection {
+                    probe,
+                    outbound_interface: Some(phys_iface),
+                    default_route_kind,
+                }),
+                Err(probe_errs) => {
+                    errs.extend(probe_errs);
+                    Err(errs)
+                }
+            }
+        }
+    }
+}
+
+/// 按网卡策略执行 TCP P2P 外网探测选口（复用调用方已获取的接口快照，避免重复 `discover_interfaces()`）。
+pub(crate) fn probe_tcp_p2p_with_physical_policy_with_snapshot(
+    sig: &SignalClientHandle,
+    iface_snap: &InterfaceSnapshot,
+    self_nat_type: Option<crate::nat::NatType>,
+    proxy_active: bool,
+    total_timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<TcpP2pProbeSelection, Vec<String>> {
+    probe_tcp_p2p_with_physical_policy_using(
+        iface_snap,
+        self_nat_type,
+        proxy_active || sig.is_proxy_active(),
+        total_timeout,
+        cancel,
+        |iface, timeout, c| sig.probe_tcp_external_addr(iface, timeout, c),
+    )
+}
+
+/// 按实时接口快照与网卡策略执行 TCP P2P 外网探测选口（取消/超时或 `proxy_active == true` 时不调用 `discover_interfaces()`）。
+pub(crate) fn probe_tcp_p2p_with_physical_policy(
+    sig: &SignalClientHandle,
+    self_nat_type: Option<crate::nat::NatType>,
+    proxy_active: bool,
+    total_timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<TcpP2pProbeSelection, Vec<String>> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(vec!["TCP P2P 探测已取消".to_string()]);
+    }
+    if total_timeout.is_zero() {
+        return Err(vec!["TCP P2P 探测预算耗尽".to_string()]);
+    }
+    if proxy_active || sig.is_proxy_active() {
+        let empty = InterfaceSnapshot::default();
+        return probe_tcp_p2p_with_physical_policy_with_snapshot(
+            sig,
+            &empty,
+            self_nat_type,
+            true,
+            total_timeout,
+            cancel,
+        );
+    }
+    let iface_snap = discover_interfaces();
+    probe_tcp_p2p_with_physical_policy_with_snapshot(
+        sig,
+        &iface_snap,
+        self_nat_type,
+        false,
+        total_timeout,
+        cancel,
+    )
 }
 
 /// 控制端 Tier 2b TCP P2P 直连拨号（强制双向 mTLS，支持默认路由与物理网卡旁路 Track B 兜底）。
@@ -288,6 +520,7 @@ pub(in crate::session_bridge) fn dial_tcp_p2p_client_with_snapshot(
                     sig,
                     bundle,
                     Some(&phys_iface),
+                    iface_snap.default_route_kind,
                     probe,
                     &cancel,
                     overall_deadline,
@@ -312,6 +545,7 @@ pub(in crate::session_bridge) fn dial_tcp_p2p_client_with_snapshot(
             sig,
             bundle,
             None,
+            iface_snap.default_route_kind,
             &cancel,
             overall_deadline,
             timeout,
@@ -324,7 +558,16 @@ pub(in crate::session_bridge) fn dial_tcp_p2p_client_with_snapshot(
         };
     }
 
-    match dial_tcp_p2p_client_once(grant, sig, bundle, None, &cancel, overall_deadline, timeout) {
+    match dial_tcp_p2p_client_once(
+        grant,
+        sig,
+        bundle,
+        None,
+        iface_snap.default_route_kind,
+        &cancel,
+        overall_deadline,
+        timeout,
+    ) {
         Ok(win) => Ok(win),
         Err((err_a, Some(fatal))) => Err((err_a, Some(fatal))),
         Err((err_a, None)) => {
@@ -348,6 +591,7 @@ pub(in crate::session_bridge) fn dial_tcp_p2p_client_with_snapshot(
                         sig,
                         bundle,
                         Some(&phys_iface),
+                        iface_snap.default_route_kind,
                         probe,
                         &cancel,
                         overall_deadline,

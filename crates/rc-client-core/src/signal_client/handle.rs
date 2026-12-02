@@ -25,9 +25,18 @@ use super::types::{
     SignalTiming, TcpPunchCoordIncoming, TcpPunchRequestIncoming, WolAckResult, ASSIST_FALSE,
     ASSIST_TRUE, REMOTE_CTRL_FALSE, REMOTE_CTRL_TRUE, WOL_FALSE, WOL_TRUE,
 };
-use super::udp_probe::probe_udp_external_addr_on_interface_inner;
+use super::udp_probe::probe_udp_external_addr_on_interface_keep_socket_inner;
 use super::upnp::spawn_upnp_map_task;
 use super::worker::worker_loop;
+
+pub(crate) type P2pReprobeSnapshotWithIface = (
+    Option<u16>,
+    Option<crate::net_iface::LocalInterface>,
+    Vec<String>,
+    NatType,
+    Option<i16>,
+    Option<PortRangeHint>,
+);
 
 /// 持久化信令客户端句柄（后台维护 TCP/TLS 1.3 长连接、注册、心跳、UDP 探测与会话协调）。
 ///
@@ -743,14 +752,22 @@ impl SignalClientHandle {
         Option<i16>,
         Option<PortRangeHint>,
     ) {
+        let (port, _outbound_iface, addrs, nat_type, nat_delta, nat_range) =
+            self.snapshot_p2p_reprobe_info_with_iface();
+        (port, addrs, nat_type, nat_delta, nat_range)
+    }
+
+    /// 轻量触发 `RCSP` 探测刷新并原子快照当前本地 UDP `(port, outbound_interface)`、公网/LAN 候选与 NAT 画像。
+    pub(crate) fn snapshot_p2p_reprobe_info_with_iface(&self) -> P2pReprobeSnapshotWithIface {
         if self.shared.proxy_active.load(Ordering::Acquire) {
-            return (None, Vec::new(), NatType::Unknown, None, None);
+            return (None, None, Vec::new(), NatType::Unknown, None, None);
         }
         self.shared.trigger_lightweight_probe_refresh();
         thread::sleep(Duration::from_millis(20));
         self.shared.trigger_lightweight_probe_refresh();
 
-        let port = self.shared.local_udp_port.load(Ordering::Acquire);
+        let (port_opt, outbound_iface) = self.shared.snapshot_local_udp_binding();
+        let port = port_opt.unwrap_or(0);
         let is_v6 = self.shared.local_udp_is_ipv6.load(Ordering::Acquire);
         let profile = self
             .shared
@@ -777,12 +794,23 @@ impl SignalClientHandle {
             }
         }
         (
-            (port != 0).then_some(port),
+            port_opt,
+            outbound_iface,
             addrs,
             nat_type,
             nat_delta,
             nat_range,
         )
+    }
+
+    /// 原子返回当前持久化 UDP 探测套接字的 `(local_udp_port, outbound_interface)` 绑定快照。
+    pub fn local_udp_binding(&self) -> (Option<u16>, Option<crate::net_iface::LocalInterface>) {
+        self.shared.snapshot_local_udp_binding()
+    }
+
+    /// 返回当前持久化 UDP 探测套接字绑定的物理出向网卡（`None` 表示跟随默认路由或未绑定）。
+    pub fn local_udp_outbound_interface(&self) -> Option<crate::net_iface::LocalInterface> {
+        self.local_udp_binding().1
     }
 
     /// 返回当前信令与 NAT 探测单调网络代际号（每次重连或 `public_v4` / `public_v6` / `nat_type` 变化时递增）。
@@ -1105,15 +1133,22 @@ impl SignalClientHandle {
         )
     }
 
-    /// 绑定指定物理出向网卡的临时 UDP 套接字并向主 `udp_probe_addr` 执行按需 `RCSP` 探测（供 Track B 使用）。
+    /// 无锁观测当前信令连接是否处于显式网络代理模式（`Acquire` 语义）。
+    pub fn is_proxy_active(&self) -> bool {
+        self.shared.proxy_active.load(Ordering::Acquire)
+    }
+
+    /// 绑定指定物理出向网卡的临时 UDP 套接字并向主 `udp_probe_addr` 执行按需 `RCSP` 探测（供 Track B 使用），
+    /// 并保留已绑定（含 `SO_REUSEADDR` / Unix `SO_REUSEPORT` / `apply_outbound_interface`）的临时套接字
+    /// 返回给调用方，以在重探 `Offer`/`Answer` 与 TCP 探测期间维持端口开启并防止 NAT 映射被 ICMP 拆除或端口被抢占。
     ///
-    /// 网卡绑定失败时严格 fail-closed 返回 `None`；成功时返回 `(local_udp_port, observed_public_udp_addr)`。
-    pub fn probe_udp_external_addr_on_interface(
+    /// 网卡绑定失败时严格 fail-closed 返回 `None`；成功时返回 `(local_udp_port, observed_public_udp_addr, parked_socket)`。
+    pub fn probe_udp_external_addr_on_interface_keep_socket(
         &self,
         iface: &crate::net_iface::LocalInterface,
         timeout: Duration,
         cancel: &AtomicBool,
-    ) -> Option<(u16, SocketAddr)> {
+    ) -> Option<(u16, SocketAddr, std::net::UdpSocket)> {
         if !self.shared.enabled
             || timeout.is_zero()
             || cancel.load(Ordering::Acquire)
@@ -1193,7 +1228,7 @@ impl SignalClientHandle {
             .udp_probe_token
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        probe_udp_external_addr_on_interface_inner(
+        probe_udp_external_addr_on_interface_keep_socket_inner(
             target,
             &device_id,
             token,
@@ -1202,6 +1237,19 @@ impl SignalClientHandle {
             cancel,
             &self.shared.stop_flag,
         )
+    }
+
+    /// 绑定指定物理出向网卡的临时 UDP 套接字并向主 `udp_probe_addr` 执行按需 `RCSP` 探测（供 Track B 使用）。
+    ///
+    /// 网卡绑定失败时严格 fail-closed 返回 `None`；成功时返回 `(local_udp_port, observed_public_udp_addr)`。
+    pub fn probe_udp_external_addr_on_interface(
+        &self,
+        iface: &crate::net_iface::LocalInterface,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Option<(u16, SocketAddr)> {
+        self.probe_udp_external_addr_on_interface_keep_socket(iface, timeout, cancel)
+            .map(|(port, obs, _sock)| (port, obs))
     }
 
     /// 按指定本地端口与地址族格式化本机有效局域网候选地址列表（不含 Track A UDP UPnP 外网地址，供 TCP P2P 与 Track B 复用）。

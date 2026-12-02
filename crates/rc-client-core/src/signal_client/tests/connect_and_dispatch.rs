@@ -357,6 +357,7 @@ fn dispatch_coord_and_peer_offline_enforce_strict_role_and_session_matching() {
         last_timeout_reconnect: Mutex::new(None),
         local_udp_port: AtomicU16::new(45678),
         local_udp_is_ipv6: AtomicBool::new(false),
+        local_udp_outbound_interface: Mutex::new(None),
         nat_profile: Mutex::new(NatProfile::default()),
         rtt_ms: Mutex::new(None),
         last_heartbeat_sent_at: Mutex::new(None),

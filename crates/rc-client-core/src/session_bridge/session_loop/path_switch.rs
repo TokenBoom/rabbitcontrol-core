@@ -12,7 +12,8 @@ use crate::debug_log::{
 };
 use crate::hud::HudSnapshot;
 use crate::nat::NatType;
-use crate::p2p::{self, P2pCandidates, P2pRole, PunchBudgetConfig, SharedPunchRateBudget};
+use crate::net_iface::{discover_interfaces, InterfaceKind, InterfaceSnapshot, LocalInterface};
+use crate::p2p::{P2pCandidates, P2pRole, PunchBudgetConfig, SharedPunchRateBudget};
 use crate::relay_transport::{E2eeRelayTransport, RelayE2eeMode, RelayRole, TcpRelayTransport};
 use crate::signal_client::ConnectGrant;
 use crate::switchable_transport::{
@@ -23,10 +24,13 @@ use crate::tcp_p2p::{self, TcpP2pCandidates, DEFAULT_TCP_MTLS_TIMEOUT, DEFAULT_T
 
 use super::super::display_ctrl::sample_hud_with_loss_window;
 use super::super::routing::{
-    is_wan_p2p_switch_from_tcp, prepare_peer_mtls_bundle, resolve_switch_rtt_us,
+    dial_p2p_dual_track_with_snapshot, is_wan_p2p_switch_from_tcp, prepare_peer_mtls_bundle,
+    prepare_reprobe_physical_udp, resolve_reprobe_local_udp_binding, resolve_switch_rtt_us,
     sync_direct_bwe_ctrl_on_path_switch_seeded, sync_relay_rtt_ctrl_for_path, DirectBweSwitchSeed,
-    P2P_SWITCH_BW_PROBE_HOLD, WAN_P2P_SWITCH_STARTUP_CAP_BPS,
+    DualTrackUdpDialConfig, PreProbedTrackB, ReprobePhysicalUdpPrep, P2P_SWITCH_BW_PROBE_HOLD,
+    WAN_P2P_SWITCH_STARTUP_CAP_BPS,
 };
+use super::super::tcp_routing::probe_tcp_p2p_with_physical_policy_with_snapshot;
 use super::super::types::SessionUpdate;
 use super::SessionLoopState;
 
@@ -607,6 +611,7 @@ impl SessionLoopState<'_> {
         let initial_nat_delta = grant.self_nat_port_delta;
         let initial_nat_range = grant.self_nat_port_range;
         let initial_local_port = grant.local_udp_port;
+        let initial_local_outbound_iface = grant.local_udp_outbound_interface.clone();
         let initial_self_pub = grant.self_public_addr.clone();
         let initial_peer_pubs = grant.peer_public_addrs.clone();
         let grant_sid = grant.session_id.clone();
@@ -617,6 +622,7 @@ impl SessionLoopState<'_> {
         };
         let sc_opt = self.cfg.signal_client.clone();
         let encrypt_c = self.cfg.encrypt_connection;
+        let proxy_active = self.proxy_active_runtime;
         let peer_bundle = prepare_peer_mtls_bundle(&self.cfg, grant);
         let q_mtls = if encrypt_c {
             peer_bundle
@@ -629,22 +635,39 @@ impl SessionLoopState<'_> {
         let _ = thread::Builder::new()
             .name("rc-runtime-p2p-reprobe".to_string())
             .spawn(move || {
-                let sc_snap = sc_opt.as_ref().map(|sc| sc.snapshot_p2p_reprobe_info());
-                let (sc_port, sc_addrs, sc_nat, sc_delta, sc_range) = match sc_snap {
-                    Some((p, addrs, nat, d, r)) => (p, addrs, Some(nat), d, r),
-                    None => (None, Vec::new(), None, None, None),
+                let signal_proxy_active = sc_opt.as_ref().is_some_and(|sc| sc.is_proxy_active());
+                let sc_snap = sc_opt
+                    .as_ref()
+                    .map(|sc| sc.snapshot_p2p_reprobe_info_with_iface());
+                let (sc_port, sc_outbound_iface, sc_addrs, sc_nat, sc_delta, sc_range) =
+                    match sc_snap {
+                        Some((p, iface, addrs, nat, d, r)) => (p, iface, addrs, Some(nat), d, r),
+                        None => (None, None, Vec::new(), None, None, None),
+                    };
+                let (effective_proxy_active, resolved_port, local_outbound_iface) =
+                    resolve_reprobe_local_udp_binding(
+                        proxy_active,
+                        signal_proxy_active,
+                        sc_opt.is_some(),
+                        sc_port,
+                        sc_outbound_iface,
+                        initial_local_port,
+                        initial_local_outbound_iface,
+                    );
+                if effective_proxy_active {
+                    let _ = rtx.send(Err("proxy_active".into()));
+                    return;
+                }
+                let local_port = if let Some(p) = resolved_port {
+                    p
+                } else {
+                    std::net::UdpSocket::bind("0.0.0.0:0")
+                        .ok()
+                        .and_then(|s| s.local_addr().ok())
+                        .map(|a| a.port())
+                        .filter(|&p| p != 0)
+                        .unwrap_or(0)
                 };
-                let local_port = sc_port
-                    .or(initial_local_port)
-                    .filter(|&p| p != 0)
-                    .or_else(|| {
-                        std::net::UdpSocket::bind("0.0.0.0:0")
-                            .ok()
-                            .and_then(|s| s.local_addr().ok())
-                            .map(|a| a.port())
-                            .filter(|&p| p != 0)
-                    })
-                    .unwrap_or(0);
                 if local_port == 0 {
                     let _ = rtx.send(Err("port 0".into()));
                     return;
@@ -686,17 +709,50 @@ impl SessionLoopState<'_> {
                 }
 
                 let prefer_tcp = !udp_upgrade_only && self_nat_type == NatType::UdpBlocked;
+                let want_tcp_probe = !udp_upgrade_only && peer_bundle.is_some();
+                let reprobe_iface_snap = if !effective_proxy_active
+                    && !disc_c.load(Ordering::Acquire)
+                    && (local_outbound_iface.is_none() || want_tcp_probe)
+                {
+                    discover_interfaces()
+                } else {
+                    InterfaceSnapshot::default()
+                };
+                let phys_udp_prep = if !prefer_tcp {
+                    prepare_reprobe_physical_udp(
+                        &mut self_addrs,
+                        local_outbound_iface.as_ref(),
+                        effective_proxy_active,
+                        self_nat_type,
+                        &reprobe_iface_snap,
+                        sc_opt.as_deref(),
+                        &disc_c,
+                    )
+                } else {
+                    ReprobePhysicalUdpPrep {
+                        observed_public_addr: None,
+                        pre_probed_track_b: PreProbedTrackB::NotProbed,
+                    }
+                };
                 let mut self_tcp_addrs: Vec<String> = Vec::new();
                 let mut self_tcp_pub_addrs: Vec<String> = Vec::new();
                 let mut local_tcp_port: Option<u16> = None;
                 let mut obs_tcp_pub: Option<SocketAddr> = None;
                 let mut tcp_probe_ms: Option<u32> = None;
+                let mut tcp_outbound_iface: Option<LocalInterface> = None;
 
-                if !udp_upgrade_only && peer_bundle.is_some() && !disc_c.load(Ordering::Acquire) {
+                if want_tcp_probe && !disc_c.load(Ordering::Acquire) {
                     if let Some(ref sc) = sc_opt {
-                        if let Ok(outcome) =
-                            sc.probe_tcp_external_addr(None, Duration::from_millis(1_200), &disc_c)
-                        {
+                        if let Ok(sel) = probe_tcp_p2p_with_physical_policy_with_snapshot(
+                            sc,
+                            &reprobe_iface_snap,
+                            Some(self_nat_type),
+                            effective_proxy_active,
+                            Duration::from_millis(1_500),
+                            &disc_c,
+                        ) {
+                            let outcome = sel.probe;
+                            tcp_outbound_iface = sel.outbound_interface;
                             local_tcp_port = Some(outcome.local_tcp_port);
                             obs_tcp_pub = Some(outcome.observed_tcp_addr);
                             tcp_probe_ms = Some(outcome.rtt_ms);
@@ -713,7 +769,7 @@ impl SessionLoopState<'_> {
                             }
                         }
                     }
-                    if local_tcp_port.is_none() {
+                    if local_tcp_port.is_none() && !disc_c.load(Ordering::Acquire) {
                         if let Ok(listener) = TcpListener::bind("0.0.0.0:0") {
                             if let Ok(addr) = listener.local_addr() {
                                 if addr.port() != 0 {
@@ -733,12 +789,21 @@ impl SessionLoopState<'_> {
 
                 if is_debug_log_enabled() {
                     let secret_fp = secret_fingerprint_hex4(&secret_hex);
+                    let probe_iface = local_outbound_iface
+                        .as_ref()
+                        .map_or("default", |i| i.name.as_str());
+                    let default_kind = reprobe_iface_snap
+                        .default_route_kind
+                        .map_or("-", InterfaceKind::as_str);
+                    let phys_obs = phys_udp_prep
+                        .observed_public_addr
+                        .map_or_else(|| "-".to_string(), |a| a.to_string());
                     log_p2p_event(
                         DebugLogRole::Client,
                         &grant_sid,
                         "COORD",
                         &format!(
-                            "reprobe_id={probe_id} udp_upgrade={} net_change={} prefer_tcp={} max_pkts={} max_aux={} tcp_cands={} secret_fp={secret_fp}",
+                            "reprobe_id={probe_id} udp_upgrade={} net_change={} prefer_tcp={} max_pkts={} max_aux={} tcp_cands={} probe_iface={probe_iface} default_kind={default_kind} phys_obs_pub={phys_obs} secret_fp={secret_fp}",
                             u8::from(udp_upgrade_only),
                             u8::from(use_net_change_budget),
                             u8::from(prefer_tcp),
@@ -873,6 +938,7 @@ impl SessionLoopState<'_> {
                         peer_public_addrs,
                         peer_lan_addrs,
                         local_udp_port: Some(local_port),
+                        outbound_interface: local_outbound_iface.clone(),
                         self_nat_type,
                         self_nat_port_delta: self_nat_delta,
                         self_nat_port_range: self_nat_range,
@@ -887,31 +953,36 @@ impl SessionLoopState<'_> {
                         peer_device_id: (!target_id.trim().is_empty()).then(|| target_id.clone()),
                         ..P2pCandidates::default()
                     };
-                    let port_hold =
-                        crate::signal_client::acquire_local_udp_port_for_p2p(Some(local_port));
-                    match p2p::attempt_p2p_quic_client_mtls(
-                        &cands,
-                        punch_timeout,
-                        quic_timeout,
-                        &disc_c,
-                        q_mtls.as_ref(),
+                    match dial_p2p_dual_track_with_snapshot(
+                        DualTrackUdpDialConfig {
+                            role: P2pRole::Client,
+                            candidates: &cands,
+                            quic_mtls: q_mtls.as_ref(),
+                            encrypt_connection: encrypt_c,
+                            outer_cancel: &disc_c,
+                            punch_timeout,
+                            quic_timeout,
+                            signal_client: sc_opt.as_deref(),
+                            budget_override: Some(shared_budget),
+                            proxy_active: effective_proxy_active,
+                            pre_probed_track_b: phys_udp_prep.pre_probed_track_b,
+                        },
+                        &reprobe_iface_snap,
                     ) {
-                        Ok(p2p_conn) => {
-                            let fp = p2p_conn
-                                .peer_mtls_identity()
-                                .map(|i| i.cert_fingerprint_sha256);
-                            let held =
-                                crate::signal_client::P2pHeldTransport::new(p2p_conn, port_hold);
+                        Ok((transport, fp)) => {
                             let _ = rtx.send(Ok(CandidateTransport {
-                                transport: Box::new(held),
+                                transport,
                                 kind: TransportPathKind::P2p,
                                 mtls_verified: !encrypt_c || fp.is_some(),
                                 peer_cert_fingerprint: fp,
                             }));
                             return;
                         }
-                        Err(e) => {
-                            drop(port_hold);
+                        Err((_, Some(fatal))) => {
+                            let _ = rtx.send(Err(fatal));
+                            return;
+                        }
+                        Err((e, None)) => {
                             udp_err = Some(e);
                             if let Some(phase_end) = udp_phase_end {
                                 if !crate::bridge_shared::wait_until_reprobe_udp_phase_end(
@@ -939,7 +1010,7 @@ impl SessionLoopState<'_> {
                             observed_public_tcp_addr: obs_tcp_pub,
                             probe_ms: tcp_probe_ms,
                             start_after_ms: None,
-                            outbound_interface: None,
+                            outbound_interface: tcp_outbound_iface,
                             peer_device_id: (!target_id.trim().is_empty()).then_some(target_id),
                         };
                         match tcp_p2p::attempt_tcp_p2p_mtls(

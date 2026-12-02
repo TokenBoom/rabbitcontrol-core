@@ -50,6 +50,7 @@ pub use budget::{
     MAX_PEER_COOLDOWN_ENTRIES, PEER_PUNCH_COOLDOWN,
 };
 
+pub(crate) use codec::filter_double_random_direct_targets;
 pub use codec::{
     decode_and_verify_punch_packet_v2, decode_punch_packet, derive_session_hash,
     derive_session_hash_v2, encode_punch_packet, encode_punch_packet_v2,
@@ -60,6 +61,7 @@ pub use quic::{
     attempt_p2p_quic_client, attempt_p2p_quic_client_mtls, attempt_p2p_quic_host,
     attempt_p2p_quic_host_mtls,
 };
+pub(crate) use strategy::clamp_punch_timeout;
 pub use types::{
     P2pCandidates, P2pQuicConnection, P2pRole, PunchPacket, PunchPacketV2, DEFAULT_PUNCH_TIMEOUT,
     DEFAULT_QUIC_HANDSHAKE_TIMEOUT, P2P_ONLY_PUNCH_TIMEOUT, PUNCH_MAGIC, PUNCH_PACKET_LEN,

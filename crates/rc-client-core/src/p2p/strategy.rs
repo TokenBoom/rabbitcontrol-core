@@ -13,9 +13,10 @@ use crate::nat::{
 use super::codec::{normalize_addr_for_socket, parse_valid_candidate_addr};
 use super::types::{
     P2pCandidates, P2pRole, AUX_APDM_SEQ_DELTA1_COUNT, AUX_APDM_SEQ_DELTA2_4_COUNT,
-    AUX_SEQ_TO_CONE_COUNT, CONE_SCAN_BUDGET_PER_WAVE, MAX_AUX_SOCKETS_HARD_CAP, PHASE2A_END,
-    PHASE2B_MIN_TOTAL_TIMEOUT, PHASE2B_ROLE_SWAP_AFTER, WAVE2_FIXED_SWITCH_ELAPSED,
-    WAVE3_FIXED_SWITCH_ELAPSED, WAVE3_MIN_REMAINING, WAVE4_MIN_REMAINING, WAVE4_ROTATE_ELAPSED,
+    AUX_SEQ_TO_CONE_COUNT, CONE_SCAN_BUDGET_PER_WAVE, DOUBLE_SYMMETRIC_RANDOM_DIRECT_TIMEOUT,
+    MAX_AUX_SOCKETS_HARD_CAP, PHASE2A_END, PHASE2B_MIN_TOTAL_TIMEOUT, PHASE2B_ROLE_SWAP_AFTER,
+    WAVE2_FIXED_SWITCH_ELAPSED, WAVE3_FIXED_SWITCH_ELAPSED, WAVE3_MIN_REMAINING,
+    WAVE4_MIN_REMAINING, WAVE4_ROTATE_ELAPSED,
 };
 
 pub(super) fn should_use_aux_sockets(self_nat: NatType, peer_nat: NatType) -> bool {
@@ -364,6 +365,7 @@ pub(super) fn select_punch_strategy(
     if self_nat == NatType::Public
         || peer_nat == NatType::Public
         || (self_nat == NatType::ConeVerified && peer_nat == NatType::ConeVerified)
+        || (self_nat.is_symmetric_random() && peer_nat.is_symmetric_random())
     {
         return PunchStrategy::DirectOnly;
     }
@@ -497,17 +499,50 @@ pub(super) fn select_punch_strategy(
     }
 
     let want_aux = should_use_aux_sockets(self_nat, peer_nat);
-    let aux_count = if self_nat.is_symmetric_random() {
-        MAX_AUX_SOCKETS_HARD_CAP
-    } else if want_aux {
-        AUX_SEQ_TO_CONE_COUNT
-    } else {
+    let aux_count = if !want_aux {
         0
+    } else if self_nat.is_symmetric_random() {
+        MAX_AUX_SOCKETS_HARD_CAP
+    } else {
+        AUX_SEQ_TO_CONE_COUNT
     };
     PunchStrategy::LegacyPhase2 {
         want_aux,
         aux_count,
         scan_targets: build_predicted_targets(candidates, targets, socket_is_ipv6),
+    }
+}
+
+/// 结合预算最大时长与 NAT 组合计算本次 UDP 打洞生效超时：
+/// 双端均为随机对称 NAT 且进入短窗直连探测（仅全球 IPv6 或 LAN/私网兜底）时，
+/// 强制将超时收口在 [`DOUBLE_SYMMETRIC_RANDOM_DIRECT_TIMEOUT`]（700ms）以内。
+pub(crate) fn clamp_punch_timeout(
+    candidates: &P2pCandidates,
+    timeout: Duration,
+    budget_max_duration: Option<Duration>,
+) -> Duration {
+    let mut effective = match budget_max_duration {
+        Some(max_dur) => timeout.min(max_dur),
+        None => timeout,
+    };
+    if candidates.self_nat_type.is_symmetric_random()
+        && candidates.peer_nat_type.is_symmetric_random()
+    {
+        effective = effective.min(DOUBLE_SYMMETRIC_RANDOM_DIRECT_TIMEOUT);
+    }
+    effective
+}
+
+/// 计算生效的起跑同步延迟（`start_after_ms`）：
+/// 双端随机对称 NAT 短窗直连探测仅面向全球 IPv6 与 LAN/私网兜底候选（`DirectOnly`），
+/// 无需对称 NAT 洞口对齐，跳过 `start_after_ms` 以避免 500ms 延迟挤占 700ms 短窗。
+pub(super) fn effective_start_after_ms(candidates: &P2pCandidates) -> Option<u16> {
+    if candidates.self_nat_type.is_symmetric_random()
+        && candidates.peer_nat_type.is_symmetric_random()
+    {
+        None
+    } else {
+        candidates.start_after_ms
     }
 }
 

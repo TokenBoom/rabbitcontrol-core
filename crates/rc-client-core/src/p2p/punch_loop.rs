@@ -1251,6 +1251,56 @@ pub(super) fn send_probe_tick(
     state.last_send = Some(now);
 }
 
+/// 判断是否已彻底失去所有可继续发送有效探测包的目标：
+/// - 尚未收到对端确认（`confirmed_peer.is_none()`），且 Happy Eyeballs IPv4 延迟窗口已解除；
+/// - 全部活跃直连目标（`ctx.targets` 非空）均已被 `UnreachableTracker` 熔断剪枝；
+/// - 当前活跃 `scan_targets` 与 `aux_sockets` 均为空，且策略后续阶段不会再激活任何未熔断目标。
+///
+/// 满足时主循环立即提前退出（`< 100ms`），避免白等剩余超时，把剩余建连窗口交给 Tier 2b TCP P2P。
+pub(super) fn all_targets_unreachable(ctx: &PunchLoopCtx<'_>, state: &PunchLoopState) -> bool {
+    let all_dead = |addrs: &[SocketAddr]| addrs.iter().all(|&t| state.unreach.is_dead(t));
+    if state.confirmed_peer.is_some()
+        || state.he_v4_release_at.is_some()
+        || ctx.targets.is_empty()
+        || !state.aux_sockets.is_empty()
+        || !all_dead(ctx.targets)
+        || !all_dead(&state.scan_targets)
+    {
+        return false;
+    }
+    let aux_can_still_spawn = ctx.budget_cfg.max_aux_sockets > 0 && !state.aux_spawn_failed;
+    match ctx.strategy {
+        PunchStrategy::DirectOnly
+        | PunchStrategy::MainScanImmediate { .. }
+        | PunchStrategy::TwoWaveBirthdayAux { .. } => true,
+        PunchStrategy::AuxPersistent { aux_targets, .. }
+        | PunchStrategy::DirectedRendezvous { aux_targets, .. } => {
+            !aux_can_still_spawn || all_dead(aux_targets)
+        }
+        PunchStrategy::TwoWaveConeScan {
+            wave1_targets,
+            wave2_targets,
+        } => {
+            !allows_phase2_scan(&ctx.budget_cfg)
+                || (all_dead(wave1_targets) && all_dead(wave2_targets))
+        }
+        PunchStrategy::ConeUnverifiedProgressive {
+            narrow_targets,
+            wide_targets,
+            ..
+        } => {
+            let narrow_live = !state.p2a_done && !all_dead(narrow_targets);
+            let wide_live = ctx.timeout >= PHASE2B_MIN_TOTAL_TIMEOUT
+                && (!state.p2b_r1_done || !state.p2b_r2_done)
+                && !all_dead(wide_targets);
+            !narrow_live && !wide_live
+        }
+        PunchStrategy::LegacyPhase2 { scan_targets, .. } => {
+            state.legacy_p2_done || all_dead(scan_targets)
+        }
+    }
+}
+
 pub(super) fn drain_aux_sockets_rx(
     recv_buf: &mut [u8],
     ctx: &PunchLoopCtx<'_>,

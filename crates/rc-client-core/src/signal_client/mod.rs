@@ -12,6 +12,7 @@
 mod addr;
 mod dispatch;
 mod handle;
+mod physical_bypass;
 mod port_hold;
 mod shared_state;
 mod transport;

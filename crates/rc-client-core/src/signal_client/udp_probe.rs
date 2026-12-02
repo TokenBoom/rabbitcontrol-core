@@ -14,6 +14,7 @@ use crate::nat::{
     canonicalize_socket_addr, classify_nat_samples, NatProbeSamples, NatProfile, NatType,
     PortRangeHint,
 };
+use crate::net_iface::{is_proxy_fake_tun_ipv4, LocalInterface};
 
 use super::addr::canonicalize_ip;
 use super::port_hold::{active_udp_probe_slots, UdpProbeSlot, UdpProbeSlotState};
@@ -230,16 +231,25 @@ fn probe_once_on_slot(
     target: SocketAddr,
     device_id: &str,
     token: Option<[u8; 16]>,
+    retry_waits: &[Duration],
+    overall_deadline: Option<Instant>,
     is_aborted: &dyn Fn() -> bool,
 ) -> SlotProbeOutcome {
+    let capped_attempts = retry_waits.len().min(UDP_PROBE_RETRY_WAITS.len());
     let mut sent_nonces = [[0u8; 8]; 3];
     let mut sent_times = [Instant::now(); 3];
     let mut buf = [0u8; 128];
     let expected_peer = canonicalize_socket_addr(target);
 
-    for (attempt, &wait_budget) in UDP_PROBE_RETRY_WAITS.iter().enumerate() {
+    for (attempt, &wait_budget) in retry_waits.iter().take(capped_attempts).enumerate() {
         if is_aborted() {
             return SlotProbeOutcome::Aborted;
+        }
+        let now = Instant::now();
+        if let Some(cap) = overall_deadline {
+            if now >= cap {
+                return SlotProbeOutcome::Timeout;
+            }
         }
         let mut nonce = [0u8; 8];
         OsRng.fill_bytes(&mut nonce);
@@ -247,7 +257,7 @@ fn probe_once_on_slot(
         let Some(pkt) = build_probe_bytes_for_mode(device_id, nonce, token) else {
             return SlotProbeOutcome::Timeout;
         };
-        sent_times[attempt] = Instant::now();
+        sent_times[attempt] = now;
         // 严禁 `try_clone()` 持游离 FD 跨 `sleep`：仅在微秒级非阻塞发包时短暂持锁，
         // 一旦 P2P `acquire_port_hold` 释放主槽位或探针关闭，底层 FD 同步归零且本轮立即中止。
         {
@@ -265,7 +275,10 @@ fn probe_once_on_slot(
             let _ = sock.send_to(&pkt, send_target);
         }
 
-        let deadline = Instant::now() + wait_budget;
+        let mut deadline = Instant::now() + wait_budget;
+        if let Some(cap) = overall_deadline {
+            deadline = deadline.min(cap);
+        }
         loop {
             if is_aborted() {
                 return SlotProbeOutcome::Aborted;
@@ -353,22 +366,25 @@ fn probe_once_on_slot(
 fn probe_aux_pair_burst(
     primary_target: SocketAddr,
     alt_target: SocketAddr,
+    outbound_interface: Option<&LocalInterface>,
+    overall_deadline: Option<Instant>,
     is_aborted: &dyn Fn() -> bool,
 ) -> (Option<SocketAddr>, Option<SocketAddr>) {
-    if is_aborted() {
+    if is_aborted() || overall_deadline.is_some_and(|cap| Instant::now() >= cap) {
         return (None, None);
     }
+    let primary_canon = canonicalize_socket_addr(primary_target);
+    let alt_canon = canonicalize_socket_addr(alt_target);
+    // 严格 fail-closed：当绑定了物理出向网卡时，临时辅套接字必须绑定同一物理接口；
+    // 绑定失败时跳过该辅套接字并返回 (None, None)，绝不静默回落入默认路由/TUN。
     let Some((temp_sock, temp_is_ipv6)) =
-        UdpProbeSlot::bind_unconnected_probe_socket(0, primary_target)
+        UdpProbeSlot::bind_unconnected_probe_socket(0, primary_canon, outbound_interface)
     else {
         return (None, None);
     };
-    if !temp_is_ipv6 && alt_target.is_ipv6() {
+    if !temp_is_ipv6 && alt_canon.is_ipv6() {
         return (None, None);
     }
-
-    let primary_canon = canonicalize_socket_addr(primary_target);
-    let alt_canon = canonicalize_socket_addr(alt_target);
     let mut nonce3 = [0u8; 8];
     let mut nonce4 = [0u8; 8];
     OsRng.fill_bytes(&mut nonce3);
@@ -392,7 +408,10 @@ fn probe_aux_pair_burst(
     let mut m3 = None;
     let mut m4 = None;
     let mut buf = [0u8; 128];
-    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut deadline = Instant::now() + Duration::from_millis(500);
+    if let Some(cap) = overall_deadline {
+        deadline = deadline.min(cap);
+    }
 
     while m3.is_none() || m4.is_none() {
         if is_aborted() || Instant::now() >= deadline {
@@ -499,12 +518,46 @@ impl PersistentUdpProbe {
         dual_stack_target: Option<SocketAddr>,
         local_public_ips: Vec<IpAddr>,
     ) -> Option<Self> {
+        Self::bind_with_outbound_interface(
+            target,
+            device_id,
+            token,
+            alt_target,
+            alt_ip_target,
+            dual_stack_target,
+            local_public_ips,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn bind_with_outbound_interface(
+        target: SocketAddr,
+        device_id: String,
+        token: Option<[u8; 16]>,
+        alt_target: Option<SocketAddr>,
+        alt_ip_target: Option<SocketAddr>,
+        dual_stack_target: Option<SocketAddr>,
+        local_public_ips: Vec<IpAddr>,
+        outbound_interface: Option<LocalInterface>,
+    ) -> Option<Self> {
         if target.port() == 0 || target.ip().is_unspecified() {
             return None;
         }
         let primary_canon = canonicalize_socket_addr(target);
+        if outbound_interface.is_some() {
+            if let IpAddr::V4(v4) = primary_canon.ip() {
+                if is_proxy_fake_tun_ipv4(v4) {
+                    return None;
+                }
+            }
+        }
         let primary_is_ipv6 = primary_canon.is_ipv6();
-        let (sock, socket_is_ipv6) = UdpProbeSlot::bind_unconnected_probe_socket(0, primary_canon)?;
+        let (sock, socket_is_ipv6) = UdpProbeSlot::bind_unconnected_probe_socket(
+            0,
+            primary_canon,
+            outbound_interface.as_ref(),
+        )?;
         let port = sock.local_addr().ok()?.port();
         if port == 0 {
             return None;
@@ -513,6 +566,7 @@ impl PersistentUdpProbe {
             port,
             primary_is_ipv6,
             target: primary_canon,
+            outbound_interface,
             device_id: device_id.clone(),
             token,
             closed: AtomicBool::new(false),
@@ -548,6 +602,10 @@ impl PersistentUdpProbe {
 
     pub(super) fn is_ipv6(&self) -> bool {
         self.slot.primary_is_ipv6
+    }
+
+    pub(super) fn outbound_interface(&self) -> Option<&LocalInterface> {
+        self.slot.outbound_interface.as_ref()
     }
 
     fn is_allowed_source(&self, canon_from: SocketAddr) -> bool {
@@ -591,9 +649,11 @@ impl PersistentUdpProbe {
             // 若前一次 `SlotPortHold::drop` 与异步 QUIC 端点释放竞态导致重绑短暂返回 EADDRINUSE，
             // 在后续周期性轻量刷新时自动自愈重绑，避免主探测套接字永久失活。
             if guard.sock.is_none() {
-                let Some((sock, actual_is_ipv6)) =
-                    UdpProbeSlot::bind_unconnected_probe_socket(self.slot.port, self.slot.target)
-                else {
+                let Some((sock, actual_is_ipv6)) = UdpProbeSlot::bind_unconnected_probe_socket(
+                    self.slot.port,
+                    self.slot.target,
+                    self.slot.outbound_interface.as_ref(),
+                ) else {
                     return false;
                 };
                 guard.socket_is_ipv6 = actual_is_ipv6;
@@ -860,6 +920,26 @@ impl PersistentUdpProbe {
         stop_flag: &AtomicBool,
         reconnect_epoch: Option<(&AtomicU64, u64)>,
     ) {
+        self.run_probe_round_bounded(
+            nat_profile,
+            rtt_ms,
+            stop_flag,
+            reconnect_epoch,
+            &UDP_PROBE_RETRY_WAITS,
+            None,
+        );
+    }
+
+    /// 执行有界退避与硬截止时间的 NAT 分类探测轮次（供 `OverlayVpn` 匿名候选分类使用，防建连前长时间阻塞）。
+    pub(super) fn run_probe_round_bounded(
+        &self,
+        nat_profile: &Mutex<NatProfile>,
+        rtt_ms: &Mutex<Option<u32>>,
+        stop_flag: &AtomicBool,
+        reconnect_epoch: Option<(&AtomicU64, u64)>,
+        retry_waits: &[Duration],
+        overall_deadline: Option<Instant>,
+    ) {
         let is_aborted = || {
             stop_flag.load(Ordering::Acquire)
                 || self.slot.is_closed()
@@ -879,6 +959,8 @@ impl PersistentUdpProbe {
             self.slot.target,
             &self.device_id,
             self.token,
+            retry_waits,
+            overall_deadline,
             &is_aborted,
         ) {
             SlotProbeOutcome::Hit(obs, sample_rtt) => {
@@ -909,6 +991,8 @@ impl PersistentUdpProbe {
                     alt_target,
                     &self.device_id,
                     self.token,
+                    retry_waits,
+                    overall_deadline,
                     &is_aborted,
                 ) {
                     SlotProbeOutcome::Hit(obs, _) => Some(obs),
@@ -928,6 +1012,8 @@ impl PersistentUdpProbe {
                                     alt_ip_target,
                                     &self.device_id,
                                     self.token,
+                                    retry_waits,
+                                    overall_deadline,
                                     &is_aborted,
                                 ) {
                                     SlotProbeOutcome::Hit(obs, _) => Some(obs),
@@ -937,8 +1023,13 @@ impl PersistentUdpProbe {
                             }
                         }
                     } else {
-                        let (aux_p, aux_s) =
-                            probe_aux_pair_burst(self.slot.target, alt_target, &is_aborted);
+                        let (aux_p, aux_s) = probe_aux_pair_burst(
+                            self.slot.target,
+                            alt_target,
+                            self.slot.outbound_interface.as_ref(),
+                            overall_deadline,
+                            &is_aborted,
+                        );
                         m3 = aux_p;
                         m4 = aux_s;
                     }
@@ -981,8 +1072,13 @@ impl PersistentUdpProbe {
                 .map(PortRangeHint::to_wire_pair)
                 .map(|[lo, hi]| format!("{lo}-{hi}"))
                 .unwrap_or_else(|| "-".to_string());
+            let iface_name = self
+                .slot
+                .outbound_interface
+                .as_ref()
+                .map_or("default", |i| i.name.as_str());
             let fields = format!(
-                "track=A local_port={} m1={} m2={} m3={} m4={} m_alt={} nat={} delta={} range={}",
+                "track=A iface={iface_name} local_port={} m1={} m2={} m3={} m4={} m_alt={} nat={} delta={} range={}",
                 self.slot.port,
                 fmt_addr(m1),
                 fmt_addr(m2),
@@ -1008,11 +1104,49 @@ impl PersistentUdpProbe {
                     ds_target,
                     &self.device_id,
                     self.token,
+                    retry_waits,
+                    overall_deadline,
                     &is_aborted,
                 ) {
                     update_nat_profile_observed_if(nat_profile, ds_obs, is_aborted);
                 }
             }
+        }
+    }
+
+    /// 向主探测端点发送单次有界认证 `RCSP` 以将胜出的物理探针公网映射注册至服务端 `EphemeralStore`，
+    /// 并返回该新绑定套接字的真实观测 `(observed_public_addr, rtt_ms)`。
+    pub(super) fn register_public_mapping_bounded(
+        &self,
+        stop_flag: &AtomicBool,
+        reconnect_epoch: Option<(&AtomicU64, u64)>,
+        retry_waits: &[Duration],
+        overall_deadline: Instant,
+    ) -> Option<(SocketAddr, u32)> {
+        let is_aborted = || {
+            stop_flag.load(Ordering::Acquire)
+                || self.slot.is_closed()
+                || reconnect_epoch
+                    .is_some_and(|(atom, expected)| atom.load(Ordering::Acquire) != expected)
+        };
+        if is_aborted() || Instant::now() >= overall_deadline {
+            return None;
+        }
+        let _rx_guard = self.probe_rx_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if is_aborted() || Instant::now() >= overall_deadline {
+            return None;
+        }
+        match probe_once_on_slot(
+            &self.slot,
+            self.slot.target,
+            &self.device_id,
+            self.token,
+            retry_waits,
+            Some(overall_deadline),
+            &is_aborted,
+        ) {
+            SlotProbeOutcome::Hit(obs, rtt) if !is_aborted() => Some((obs, rtt)),
+            _ => None,
         }
     }
 }
@@ -1023,11 +1157,124 @@ impl Drop for PersistentUdpProbe {
     }
 }
 
+/// 在指定物理出向网卡上执行短超时匿名 `RCSP` v1 连通性探测（严格 fail-closed，绝不覆盖服务端 `EphemeralStore`）。
+///
+/// - 对 IPv4 目标强制绑定纯 `AF_INET` + `apply_outbound_interface(..., false)`，杜绝 Darwin 双栈泄漏；
+/// - 拒绝 `198.18.0.0/15` Fake-IP 目标，网卡绑定失败或超时立即返回 `None`；
+/// - 以不超过 `25ms` 的读超时切片轮询并实时响应 `is_aborted()`，确保 Kill-Switch 下无阻塞挂起。
+pub(super) fn probe_interface_udp_reachability(
+    target: SocketAddr,
+    iface: &LocalInterface,
+    timeout: Duration,
+    is_aborted: &dyn Fn() -> bool,
+) -> Option<SocketAddr> {
+    const CANCEL_SLICE: Duration = Duration::from_millis(25);
+    const RESEND_INTERVAL: Duration = Duration::from_millis(200);
+    const MAX_SENDS: usize = 2;
+
+    if is_aborted() || timeout.is_zero() {
+        return None;
+    }
+    let canon_target = canonicalize_socket_addr(target);
+    if canon_target.port() == 0 || canon_target.ip().is_unspecified() {
+        return None;
+    }
+    if let IpAddr::V4(v4) = canon_target.ip() {
+        if is_proxy_fake_tun_ipv4(v4) {
+            return None;
+        }
+    }
+    let is_ipv6 = canon_target.is_ipv6();
+    let domain = if is_ipv6 { Domain::IPV6 } else { Domain::IPV4 };
+    let raw = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP)).ok()?;
+    if is_ipv6 {
+        let _ = raw.set_only_v6(true);
+    }
+    // 严格 fail-closed：物理网卡绑定失败绝不静默回落默认路由/TUN。
+    crate::net_iface::apply_outbound_interface(&raw, iface, is_ipv6).ok()?;
+    let bind_addr = if is_ipv6 {
+        SocketAddr::from(([0u16; 8], 0))
+    } else {
+        SocketAddr::from(([0u8; 4], 0))
+    };
+    raw.bind(&SockAddr::from(bind_addr)).ok()?;
+
+    let sock: UdpSocket = raw.into();
+    let deadline = Instant::now() + timeout;
+    let mut sent_nonces: Vec<[u8; 8]> = Vec::with_capacity(MAX_SENDS);
+    let mut next_send_at = Instant::now();
+    let mut buf = [0u8; 128];
+
+    loop {
+        if is_aborted() {
+            return None;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        if sent_nonces.len() < MAX_SENDS && now >= next_send_at {
+            let mut nonce = [0u8; 8];
+            OsRng.fill_bytes(&mut nonce);
+            let pkt = build_probe_bytes_for_mode(ANONYMOUS_UDP_PROBE_DEVICE_ID, nonce, None)?;
+            if sock.send_to(&pkt, canon_target).is_err() && sent_nonces.is_empty() {
+                return None;
+            }
+            sent_nonces.push(nonce);
+            next_send_at = now + RESEND_INTERVAL;
+        }
+
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return None;
+        }
+        let until_resend = if sent_nonces.len() < MAX_SENDS {
+            next_send_at.saturating_duration_since(Instant::now())
+        } else {
+            rem
+        };
+        let slice = rem
+            .min(CANCEL_SLICE)
+            .min(until_resend.max(Duration::from_millis(1)));
+        if sock.set_read_timeout(Some(slice)).is_err() {
+            return None;
+        }
+        match sock.recv_from(&mut buf) {
+            Ok((n, raw_from)) => {
+                if canonicalize_socket_addr(raw_from) != canon_target {
+                    continue;
+                }
+                if let Some((observed, ans_nonce)) = parse_udp_answer_packet(&buf[..n]) {
+                    if sent_nonces.contains(&ans_nonce) {
+                        let canon_obs = canonicalize_socket_addr(observed);
+                        if canon_obs.port() != 0 && !canon_obs.ip().is_unspecified() {
+                            return Some(canon_obs);
+                        }
+                    }
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 /// 绑定临时出向网卡 UDP 套接字（`SO_REUSEADDR` + Unix `SO_REUSEPORT` + `apply_outbound_interface`，
 /// 网卡绑定失败严格 fail-closed 返回 `None`），向主 `udp_probe_addr` 发送匿名 `RCSP` 回显探测
 /// （不覆盖服务端 `EphemeralStore` 中 Track A 主套接字的已注册公网端口）并以不超过 `25ms` 的取消切片
-/// 等待匹配 `RCSA` 响应，返回 `(local_udp_port, observed_public_udp_addr)`。
-pub(super) fn probe_udp_external_addr_on_interface_inner(
+/// 等待匹配 `RCSA` 响应，返回 `(local_udp_port, observed_public_udp_addr, parked_socket)`。
+///
+/// 调用方可在 `P2pReprobeOffer`/`Answer` 交换与 TCP 探测期间保持 `parked_socket` 开启以防
+/// 内核回发 `ICMP Port Unreachable` 拆毁刚建立的 NAT 映射或被 OS 复用抢占端口，并在 Track B
+/// 绑定打洞套接字前立即释放。
+pub(super) fn probe_udp_external_addr_on_interface_keep_socket_inner(
     target: SocketAddr,
     _device_id: &str,
     _token: Option<[u8; 16]>,
@@ -1035,7 +1282,7 @@ pub(super) fn probe_udp_external_addr_on_interface_inner(
     timeout: Duration,
     cancel: &AtomicBool,
     stop_flag: &AtomicBool,
-) -> Option<(u16, SocketAddr)> {
+) -> Option<(u16, SocketAddr, UdpSocket)> {
     const CANCEL_SLICE: Duration = Duration::from_millis(25);
     const RESEND_INTERVAL: Duration = Duration::from_millis(250);
     const MAX_SENDS: usize = 3;
@@ -1118,7 +1365,7 @@ pub(super) fn probe_udp_external_addr_on_interface_inner(
                     if sent_nonces.contains(&ans_nonce) {
                         let canon_obs = canonicalize_socket_addr(observed);
                         if canon_obs.port() != 0 && !canon_obs.ip().is_unspecified() {
-                            return Some((local_port, canon_obs));
+                            return Some((local_port, canon_obs, sock));
                         }
                     }
                 }

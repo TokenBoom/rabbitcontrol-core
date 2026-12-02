@@ -590,6 +590,8 @@ pub struct PunchTelemetry {
     pub os_err_perm: u32,
     /// 是否触发过反风暴速率/总量/辅 socket 上限截断。
     pub budget_capped: bool,
+    /// 是否因全部活跃直连目标均被本机内核硬不可达熔断且无扫描/辅口可发包而提前中止。
+    pub all_unreach: bool,
     /// 最高到达的打洞阶段（`"p1"` / `"p2a"` / `"p2b"`）。
     pub phase_reached: &'static str,
     /// 期望复用的本地 UDP 端口（0 表示未指定）。
@@ -617,6 +619,7 @@ impl Default for PunchTelemetry {
             os_err_host_unreach: 0,
             os_err_perm: 0,
             budget_capped: false,
+            all_unreach: false,
             phase_reached: "p1",
             want_port: 0,
             actual_port: 0,

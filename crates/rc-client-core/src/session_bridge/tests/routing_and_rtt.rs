@@ -1159,6 +1159,29 @@ fn build_client_p2p_candidates_filters_cross_site_rfc1918_only() {
 }
 
 #[test]
+fn build_client_p2p_candidates_propagates_local_udp_outbound_interface() {
+    let en0 = crate::net_iface::LocalInterface {
+        name: "en0".to_string(),
+        index: Some(17),
+        ipv4: Some(std::net::Ipv4Addr::new(192, 168, 50, 10)),
+        ipv6: None,
+    };
+    let grant = ConnectGrant {
+        session_id: "client-iface-prop".to_string(),
+        target_id: "111222333".to_string(),
+        local_udp_port: Some(54322),
+        local_udp_outbound_interface: Some(en0.clone()),
+        ..ConnectGrant::default()
+    };
+    let cands = build_client_p2p_candidates(&grant);
+    assert_eq!(cands.local_udp_port, Some(54322));
+    assert_eq!(cands.outbound_interface, Some(en0));
+
+    let default_cands = build_client_p2p_candidates(&ConnectGrant::default());
+    assert_eq!(default_cands.outbound_interface, None);
+}
+
+#[test]
 fn race_lan_and_p2p_cancels_loser_prefers_first_ok_and_fails_closed_on_mtls() {
     struct DropTrackTransport {
         dropped: Arc<AtomicBool>,
@@ -1695,4 +1718,682 @@ fn direct_bwe_does_not_ramp_bitrate_without_media_packet_delivery() {
         );
     }
     assert_eq!(ctrl.current_bps, 24_000_000);
+}
+
+#[test]
+fn dual_track_double_apdm_random_short_circuits_and_clamps_timeout() {
+    use super::super::routing::dial_p2p_dual_track_client_with_snapshot;
+    use crate::nat::NatType;
+    use crate::net_iface::{InterfaceKind, InterfaceSnapshot, NetworkInterface};
+    use crate::p2p::{
+        P2pCandidates, PunchBudgetConfig, SharedPunchRateBudget, P2P_ONLY_PUNCH_TIMEOUT,
+    };
+    use std::net::{Ipv4Addr, UdpSocket};
+
+    let fake_tun_snap = InterfaceSnapshot {
+        interfaces: vec![
+            NetworkInterface {
+                name: "utun9".to_string(),
+                index: Some(99),
+                kind: InterfaceKind::ProxyFakeTun,
+                ipv4s: vec![Ipv4Addr::new(198, 18, 0, 1)],
+                global_ipv6s: Vec::new(),
+            },
+            NetworkInterface {
+                name: "en0".to_string(),
+                index: None,
+                kind: InterfaceKind::Physical,
+                ipv4s: vec![Ipv4Addr::new(192, 168, 1, 20)],
+                global_ipv6s: Vec::new(),
+            },
+        ],
+        default_route_iface: Some("utun9".to_string()),
+        default_route_kind: Some(InterfaceKind::ProxyFakeTun),
+        dropped_fake_tun_ips: vec![Ipv4Addr::new(198, 18, 0, 1)],
+        dropped_bridge_ifaces: Vec::new(),
+    };
+
+    // 1. Public-IPv4-only double-ApdmRandom under Fake-IP TUN must short-circuit Track B
+    //    and fast-fail immediately (< 100ms) with 0 packets and 0 aux sockets.
+    let pub_only_budget = Arc::new(SharedPunchRateBudget::new(PunchBudgetConfig::standard()));
+    let pub_only_cands = P2pCandidates {
+        session_id: "dual-track-double-rand-fast-fail".to_string(),
+        peer_public_addr: Some("203.0.113.10:50000".to_string()),
+        peer_public_addrs: vec!["203.0.113.10:50000".to_string()],
+        peer_lan_addrs: Vec::new(),
+        self_nat_type: NatType::ApdmRandom,
+        peer_nat_type: NatType::ApdmRandom,
+        ..P2pCandidates::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let t0 = Instant::now();
+    let res = dial_p2p_dual_track_client_with_snapshot(
+        &pub_only_cands,
+        &fake_tun_snap,
+        None,
+        false,
+        &cancel,
+        P2P_ONLY_PUNCH_TIMEOUT, // 8s requested
+        None,
+        Some(Arc::clone(&pub_only_budget)),
+    );
+    let elapsed_fast = t0.elapsed();
+    assert!(res.is_err());
+    assert!(
+        elapsed_fast < Duration::from_millis(100),
+        "dual-track public-IPv4-only double-ApdmRandom must fast-fail in < 100ms, took {elapsed_fast:?}"
+    );
+    assert_eq!(pub_only_budget.total_packets_taken(), 0);
+    assert_eq!(pub_only_budget.total_aux_reserved(), 0);
+
+    // 2. Double-ApdmRandom with unresponsive private LAN fallback under Fake-IP TUN must clamp
+    //    dual_deadline to <= 700ms (well below 8s), open 0 aux sockets, and avoid 594-pkt scanning.
+    let silent_peer = UdpSocket::bind("127.0.0.1:0").expect("bind silent peer");
+    let silent_port = silent_peer.local_addr().unwrap().port();
+    let lan_budget = Arc::new(SharedPunchRateBudget::new(PunchBudgetConfig::standard()));
+    let lan_cands = P2pCandidates {
+        session_id: "dual-track-double-rand-short-clamp".to_string(),
+        peer_public_addr: Some("203.0.113.10:50000".to_string()),
+        peer_public_addrs: vec!["203.0.113.10:50000".to_string()],
+        peer_lan_addrs: vec![format!("127.0.0.1:{silent_port}")],
+        self_nat_type: NatType::ApdmRandom,
+        peer_nat_type: NatType::ApdmRandom,
+        ..P2pCandidates::default()
+    };
+    let t1 = Instant::now();
+    let res_lan = dial_p2p_dual_track_client_with_snapshot(
+        &lan_cands,
+        &fake_tun_snap,
+        None,
+        false,
+        &cancel,
+        P2P_ONLY_PUNCH_TIMEOUT, // 8s requested; must clamp to 700ms!
+        None,
+        Some(Arc::clone(&lan_budget)),
+    );
+    let elapsed_lan = t1.elapsed();
+    assert!(res_lan.is_err());
+    assert!(
+        elapsed_lan < Duration::from_millis(1_200),
+        "dual-track double-ApdmRandom with LAN fallback must clamp well below 8s (target ~700ms), took {elapsed_lan:?}"
+    );
+    assert_eq!(lan_budget.total_aux_reserved(), 0);
+    assert!(
+        lan_budget.total_packets_taken() <= 80,
+        "dual-track double-ApdmRandom must stay bounded and never scan 594 ports, got {}",
+        lan_budget.total_packets_taken()
+    );
+}
+
+#[test]
+fn reprobe_physical_udp_obs_pub_appends_deduped_and_respects_proxy_and_m1_bound() {
+    use super::super::routing::{
+        prepare_reprobe_physical_udp_with, PreProbedTrackB, REPROBE_PHYSICAL_UDP_PROBE_TIMEOUT,
+    };
+    use crate::nat::NatType;
+    use crate::net_iface::{InterfaceKind, InterfaceSnapshot, LocalInterface, NetworkInterface};
+    use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+
+    let fake_tun_snap = InterfaceSnapshot {
+        interfaces: vec![
+            NetworkInterface {
+                name: "utun9".to_string(),
+                index: Some(99),
+                kind: InterfaceKind::ProxyFakeTun,
+                ipv4s: vec![Ipv4Addr::new(198, 18, 0, 1)],
+                global_ipv6s: Vec::new(),
+            },
+            NetworkInterface {
+                name: "en0".to_string(),
+                index: Some(4),
+                kind: InterfaceKind::Physical,
+                ipv4s: vec![Ipv4Addr::new(192, 168, 1, 20)],
+                global_ipv6s: Vec::new(),
+            },
+            NetworkInterface {
+                name: "en1".to_string(),
+                index: Some(5),
+                kind: InterfaceKind::Physical,
+                ipv4s: vec![Ipv4Addr::new(192, 168, 1, 21)],
+                global_ipv6s: Vec::new(),
+            },
+        ],
+        default_route_iface: Some("utun9".to_string()),
+        default_route_kind: Some(InterfaceKind::ProxyFakeTun),
+        dropped_fake_tun_ips: vec![Ipv4Addr::new(198, 18, 0, 1)],
+        dropped_bridge_ifaces: Vec::new(),
+    };
+    let cancel = AtomicBool::new(false);
+
+    // 1. Fake-IP TUN + outbound_interface=None + !proxy_active:
+    //    appends distinct physical obs_pub to self_addrs and keeps parked_socket open inside PreProbedTrackB::Reachable.
+    let parked_probe_sock = UdpSocket::bind("127.0.0.1:0").expect("bind parked probe sock");
+    let parked_port = parked_probe_sock.local_addr().unwrap().port();
+    let mut parked_slot = Some(parked_probe_sock);
+    let mut addrs = vec![
+        "198.51.100.1:40000".to_string(),
+        "192.168.1.20:40000".to_string(),
+    ];
+    let mut probed_ifaces = Vec::new();
+    let prep = prepare_reprobe_physical_udp_with(
+        &mut addrs,
+        None,
+        false,
+        NatType::ConeVerified,
+        &fake_tun_snap,
+        Duration::from_secs(5), // intentionally larger than cap to verify <= 600ms clamp
+        &cancel,
+        |iface, timeout, _c| {
+            assert!(
+                timeout <= REPROBE_PHYSICAL_UDP_PROBE_TIMEOUT,
+                "per-iface timeout must be clamped <= 600ms, got {timeout:?}"
+            );
+            probed_ifaces.push(iface.name.clone());
+            Some((
+                parked_port,
+                format!("203.0.113.55:{parked_port}")
+                    .parse::<SocketAddr>()
+                    .unwrap(),
+                parked_slot.take(),
+            ))
+        },
+    );
+    assert_eq!(probed_ifaces, vec!["en0".to_string()]);
+    assert_eq!(
+        prep.observed_public_addr,
+        Some(format!("203.0.113.55:{parked_port}").parse().unwrap())
+    );
+    assert_eq!(
+        addrs,
+        vec![
+            "198.51.100.1:40000".to_string(),
+            "192.168.1.20:40000".to_string(),
+            format!("203.0.113.55:{parked_port}"),
+        ]
+    );
+    match prep.pre_probed_track_b {
+        PreProbedTrackB::Reachable {
+            iface,
+            local_port,
+            parked_socket,
+        } => {
+            assert_eq!(iface.name, "en0");
+            assert_eq!(local_port, parked_port);
+            let sock = parked_socket.expect("parked_socket must stay open inside Reachable");
+            assert_eq!(sock.local_addr().unwrap().port(), parked_port);
+            drop(sock);
+        }
+        other => panic!("expected PreProbedTrackB::Reachable, got {other:?}"),
+    }
+
+    // 2. Dedup: if physical obs_pub equals existing default-route public addr (even IPv4-mapped IPv6),
+    //    do NOT duplicate it in self_addrs.
+    let mut dedup_addrs = vec!["198.51.100.1:40000".to_string()];
+    let prep_dedup = prepare_reprobe_physical_udp_with(
+        &mut dedup_addrs,
+        None,
+        false,
+        NatType::ConeVerified,
+        &fake_tun_snap,
+        REPROBE_PHYSICAL_UDP_PROBE_TIMEOUT,
+        &cancel,
+        |_iface, _timeout, _c| {
+            Some((
+                40000,
+                "[::ffff:198.51.100.1]:40000".parse::<SocketAddr>().unwrap(),
+                None,
+            ))
+        },
+    );
+    assert_eq!(dedup_addrs, vec!["198.51.100.1:40000".to_string()]);
+    assert_eq!(
+        prep_dedup.observed_public_addr,
+        Some("198.51.100.1:40000".parse().unwrap())
+    );
+    assert!(matches!(
+        prep_dedup.pre_probed_track_b,
+        PreProbedTrackB::Reachable {
+            local_port: 40000,
+            ..
+        }
+    ));
+
+    // 3. Explicit proxy invariant: proxy_active == true must NEVER invoke physical probe.
+    let mut proxy_addrs = vec!["198.51.100.1:40000".to_string()];
+    let mut proxy_calls = 0usize;
+    let prep_proxy = prepare_reprobe_physical_udp_with(
+        &mut proxy_addrs,
+        None,
+        true,
+        NatType::ConeVerified,
+        &fake_tun_snap,
+        REPROBE_PHYSICAL_UDP_PROBE_TIMEOUT,
+        &cancel,
+        |_iface, _timeout, _c| {
+            proxy_calls += 1;
+            Some((
+                54321,
+                "203.0.113.55:54321".parse::<SocketAddr>().unwrap(),
+                None,
+            ))
+        },
+    );
+    assert_eq!(proxy_calls, 0);
+    assert_eq!(proxy_addrs, vec!["198.51.100.1:40000".to_string()]);
+    assert_eq!(prep_proxy.observed_public_addr, None);
+    assert!(matches!(
+        prep_proxy.pre_probed_track_b,
+        PreProbedTrackB::NotProbed
+    ));
+
+    // 4. M1 already bound: outbound_interface = Some(...) skips redundant physical probe.
+    let m1_iface = LocalInterface {
+        name: "en0".to_string(),
+        index: Some(4),
+        ipv4: Some(Ipv4Addr::new(192, 168, 1, 20)),
+        ipv6: None,
+    };
+    let mut m1_addrs = vec!["203.0.113.55:54321".to_string()];
+    let mut m1_calls = 0usize;
+    let prep_m1 = prepare_reprobe_physical_udp_with(
+        &mut m1_addrs,
+        Some(&m1_iface),
+        false,
+        NatType::ConeVerified,
+        &fake_tun_snap,
+        REPROBE_PHYSICAL_UDP_PROBE_TIMEOUT,
+        &cancel,
+        |_iface, _timeout, _c| {
+            m1_calls += 1;
+            None
+        },
+    );
+    assert_eq!(m1_calls, 0);
+    assert!(matches!(
+        prep_m1.pre_probed_track_b,
+        PreProbedTrackB::NotProbed
+    ));
+
+    // 5. Kill-Switch: all physical candidates fail -> returns Unreachable so dual-track skips Track B.
+    let mut ks_addrs = vec!["198.51.100.1:40000".to_string()];
+    let mut ks_probed = Vec::new();
+    let prep_ks = prepare_reprobe_physical_udp_with(
+        &mut ks_addrs,
+        None,
+        false,
+        NatType::ConeVerified,
+        &fake_tun_snap,
+        REPROBE_PHYSICAL_UDP_PROBE_TIMEOUT,
+        &cancel,
+        |iface, _timeout, _c| {
+            ks_probed.push(iface.name.clone());
+            None
+        },
+    );
+    assert_eq!(ks_probed, vec!["en0".to_string(), "en1".to_string()]);
+    assert_eq!(ks_addrs, vec!["198.51.100.1:40000".to_string()]);
+    assert_eq!(prep_ks.observed_public_addr, None);
+    assert!(matches!(
+        prep_ks.pre_probed_track_b,
+        PreProbedTrackB::Unreachable
+    ));
+
+    // 6. Cancelled immediately -> zero probes.
+    let cancelled = AtomicBool::new(true);
+    let mut cancel_calls = 0usize;
+    let prep_cancel = prepare_reprobe_physical_udp_with(
+        &mut ks_addrs,
+        None,
+        false,
+        NatType::ConeVerified,
+        &fake_tun_snap,
+        REPROBE_PHYSICAL_UDP_PROBE_TIMEOUT,
+        &cancelled,
+        |_iface, _timeout, _c| {
+            cancel_calls += 1;
+            None
+        },
+    );
+    assert_eq!(cancel_calls, 0);
+    assert!(matches!(
+        prep_cancel.pre_probed_track_b,
+        PreProbedTrackB::NotProbed
+    ));
+}
+
+#[test]
+fn reprobe_local_udp_binding_drops_stale_initial_iface_and_honors_signal_proxy_active() {
+    use super::super::routing::resolve_reprobe_local_udp_binding;
+    use crate::net_iface::LocalInterface;
+    use crate::signal_client::SignalClientHandle;
+    use std::net::Ipv4Addr;
+
+    let stale_iface = LocalInterface {
+        name: "en0-old".to_string(),
+        index: Some(4),
+        ipv4: Some(Ipv4Addr::new(192, 168, 1, 20)),
+        ipv6: None,
+    };
+    let live_iface = LocalInterface {
+        name: "en1-live".to_string(),
+        index: Some(5),
+        ipv4: Some(Ipv4Addr::new(10, 0, 0, 2)),
+        ipv6: None,
+    };
+
+    // 1. Live SignalClient with no active UDP port (e.g. post-network-switch or proxy toggle):
+    //    must NEVER reuse stale initial_local_outbound_interface!
+    let (eff_proxy, port, iface) = resolve_reprobe_local_udp_binding(
+        false,
+        false,
+        true,
+        None,
+        None,
+        Some(40000),
+        Some(stale_iface.clone()),
+    );
+    assert!(!eff_proxy);
+    assert_eq!(port, Some(40000));
+    assert!(
+        iface.is_none(),
+        "must not fall back to stale initial_local_outbound_interface when SignalClient has no active port"
+    );
+
+    // 2. Live SignalClient with active port & outbound interface uses live binding.
+    let (eff_proxy, port, iface) = resolve_reprobe_local_udp_binding(
+        false,
+        false,
+        true,
+        Some(41111),
+        Some(live_iface.clone()),
+        Some(40000),
+        Some(stale_iface.clone()),
+    );
+    assert!(!eff_proxy);
+    assert_eq!(port, Some(41111));
+    assert_eq!(iface.as_ref().map(|i| i.name.as_str()), Some("en1-live"));
+
+    // 3. Mid-session proxy enabled on SignalClient (`signal_proxy_active == true`, even when
+    //    initial session `proxy_active == false`): effective_proxy_active must be true & iface None!
+    let (eff_proxy, _port, iface) = resolve_reprobe_local_udp_binding(
+        false,
+        true,
+        true,
+        Some(41111),
+        Some(live_iface),
+        Some(40000),
+        Some(stale_iface.clone()),
+    );
+    assert!(eff_proxy);
+    assert!(
+        iface.is_none(),
+        "mid-session proxy_active must clear outbound_interface"
+    );
+
+    // 4. Without SignalClient (`has_signal_client == false`), non-proxy retains initial binding.
+    let (eff_proxy, port, iface) = resolve_reprobe_local_udp_binding(
+        false,
+        false,
+        false,
+        None,
+        None,
+        Some(40000),
+        Some(stale_iface),
+    );
+    assert!(!eff_proxy);
+    assert_eq!(port, Some(40000));
+    assert_eq!(iface.as_ref().map(|i| i.name.as_str()), Some("en0-old"));
+
+    // 5. SignalClientHandle::is_proxy_active lock-free getter smoke check.
+    let disabled = SignalClientHandle::spawn(
+        crate::server_config::ServerConfig {
+            enabled: false,
+            ..crate::server_config::ServerConfig::default()
+        },
+        "proxy-flag-smoke".to_string(),
+        Vec::new(),
+    );
+    assert!(!disabled.is_proxy_active());
+}
+
+#[test]
+fn tcp_p2p_physical_policy_fake_tun_prefers_physical_and_falls_back_on_kill_switch_and_respects_proxy(
+) {
+    use super::super::tcp_routing::probe_tcp_p2p_with_physical_policy_using;
+    use crate::debug_log::P2pFailCause;
+    use crate::nat::NatType;
+    use crate::net_iface::{InterfaceKind, InterfaceSnapshot, NetworkInterface};
+    use crate::tcp_p2p::{TcpProbeError, TcpProbeOutcome};
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    let fake_tun_snap = InterfaceSnapshot {
+        interfaces: vec![
+            NetworkInterface {
+                name: "utun9".to_string(),
+                index: Some(99),
+                kind: InterfaceKind::ProxyFakeTun,
+                ipv4s: vec![Ipv4Addr::new(198, 18, 0, 1)],
+                global_ipv6s: Vec::new(),
+            },
+            NetworkInterface {
+                name: "en0".to_string(),
+                index: Some(4),
+                kind: InterfaceKind::Physical,
+                ipv4s: vec![Ipv4Addr::new(192, 168, 1, 20)],
+                global_ipv6s: Vec::new(),
+            },
+            NetworkInterface {
+                name: "en1".to_string(),
+                index: Some(5),
+                kind: InterfaceKind::Physical,
+                ipv4s: vec![Ipv4Addr::new(192, 168, 1, 21)],
+                global_ipv6s: Vec::new(),
+            },
+        ],
+        default_route_iface: Some("utun9".to_string()),
+        default_route_kind: Some(InterfaceKind::ProxyFakeTun),
+        dropped_fake_tun_ips: vec![Ipv4Addr::new(198, 18, 0, 1)],
+        dropped_bridge_ifaces: Vec::new(),
+    };
+    let cancel = AtomicBool::new(false);
+
+    // 1. Fake-IP TUN: default route would return 0ms proxy fake success, but physical en0 must be probed FIRST.
+    let mut calls = Vec::new();
+    let sel = probe_tcp_p2p_with_physical_policy_using(
+        &fake_tun_snap,
+        Some(NatType::ConeVerified),
+        false,
+        Duration::from_millis(1_500),
+        &cancel,
+        |iface, _timeout, _c| {
+            calls.push(iface.map(|i| i.name.clone()));
+            match iface {
+                None => Ok(TcpProbeOutcome {
+                    local_tcp_port: 4444,
+                    observed_tcp_addr: "198.51.100.9:4444".parse::<SocketAddr>().unwrap(),
+                    rtt_ms: 0,
+                }),
+                Some(i) if i.name == "en0" => Ok(TcpProbeOutcome {
+                    local_tcp_port: 5555,
+                    observed_tcp_addr: "203.0.113.88:5555".parse::<SocketAddr>().unwrap(),
+                    rtt_ms: 12,
+                }),
+                Some(_) => Err(TcpProbeError {
+                    cause: P2pFailCause::TcpProbeFailed,
+                    message: "unreachable".to_string(),
+                }),
+            }
+        },
+    )
+    .expect("Fake-IP TUN physical-first probe must succeed on en0");
+    assert_eq!(calls, vec![Some("en0".to_string())]);
+    assert_eq!(
+        sel.outbound_interface.as_ref().map(|i| i.name.as_str()),
+        Some("en0")
+    );
+    assert_eq!(
+        sel.probe.observed_tcp_addr,
+        "203.0.113.88:5555".parse::<SocketAddr>().unwrap()
+    );
+    assert_eq!(sel.default_route_kind, Some(InterfaceKind::ProxyFakeTun));
+
+    // 2. Fake-IP TUN Kill-Switch: all physical candidates fail -> cleanly falls back to default route.
+    let mut ks_calls = Vec::new();
+    let ks_sel = probe_tcp_p2p_with_physical_policy_using(
+        &fake_tun_snap,
+        Some(NatType::ConeVerified),
+        false,
+        Duration::from_millis(1_500),
+        &cancel,
+        |iface, _timeout, _c| {
+            ks_calls.push(iface.map(|i| i.name.clone()));
+            match iface {
+                None => Ok(TcpProbeOutcome {
+                    local_tcp_port: 4444,
+                    observed_tcp_addr: "198.51.100.9:4444".parse::<SocketAddr>().unwrap(),
+                    rtt_ms: 1,
+                }),
+                Some(_) => Err(TcpProbeError {
+                    cause: P2pFailCause::TcpProbeFailed,
+                    message: "kill-switch blocked".to_string(),
+                }),
+            }
+        },
+    )
+    .expect("Kill-Switch fallback to default route must succeed");
+    assert_eq!(
+        ks_calls,
+        vec![Some("en0".to_string()), Some("en1".to_string()), None]
+    );
+    assert!(ks_sel.outbound_interface.is_none());
+    assert_eq!(
+        ks_sel.probe.observed_tcp_addr,
+        "198.51.100.9:4444".parse::<SocketAddr>().unwrap()
+    );
+
+    // 3. Explicit proxy invariant: proxy_active == true must probe default route ONLY, zero physical bypass.
+    let mut proxy_calls = Vec::new();
+    let proxy_sel = probe_tcp_p2p_with_physical_policy_using(
+        &fake_tun_snap,
+        Some(NatType::ConeVerified),
+        true,
+        Duration::from_millis(1_500),
+        &cancel,
+        |iface, _timeout, _c| {
+            proxy_calls.push(iface.map(|i| i.name.clone()));
+            Ok(TcpProbeOutcome {
+                local_tcp_port: 4444,
+                observed_tcp_addr: "198.51.100.9:4444".parse::<SocketAddr>().unwrap(),
+                rtt_ms: 1,
+            })
+        },
+    )
+    .expect("proxy_active default-only probe must succeed");
+    assert_eq!(proxy_calls, vec![None]);
+    assert!(proxy_sel.outbound_interface.is_none());
+
+    // 4. Non-Fake-IP (OverlayVpn + ApdmRandom): default route tried FIRST, falls back to physical on failure.
+    let overlay_snap = InterfaceSnapshot {
+        interfaces: vec![
+            NetworkInterface {
+                name: "utun5".to_string(),
+                index: Some(55),
+                kind: InterfaceKind::OverlayVpn,
+                ipv4s: vec![Ipv4Addr::new(100, 64, 0, 2)],
+                global_ipv6s: Vec::new(),
+            },
+            NetworkInterface {
+                name: "en0".to_string(),
+                index: Some(4),
+                kind: InterfaceKind::Physical,
+                ipv4s: vec![Ipv4Addr::new(192, 168, 1, 20)],
+                global_ipv6s: Vec::new(),
+            },
+        ],
+        default_route_iface: Some("utun5".to_string()),
+        default_route_kind: Some(InterfaceKind::OverlayVpn),
+        dropped_fake_tun_ips: Vec::new(),
+        dropped_bridge_ifaces: Vec::new(),
+    };
+    let mut vpn_calls = Vec::new();
+    let vpn_sel = probe_tcp_p2p_with_physical_policy_using(
+        &overlay_snap,
+        Some(NatType::ApdmRandom),
+        false,
+        Duration::from_millis(1_500),
+        &cancel,
+        |iface, _timeout, _c| {
+            vpn_calls.push(iface.map(|i| i.name.clone()));
+            match iface {
+                None => Err(TcpProbeError {
+                    cause: P2pFailCause::TcpProbeFailed,
+                    message: "vpn default failed".to_string(),
+                }),
+                Some(i) if i.name == "en0" => Ok(TcpProbeOutcome {
+                    local_tcp_port: 6666,
+                    observed_tcp_addr: "203.0.113.99:6666".parse::<SocketAddr>().unwrap(),
+                    rtt_ms: 15,
+                }),
+                Some(_) => Err(TcpProbeError {
+                    cause: P2pFailCause::TcpProbeFailed,
+                    message: "unreachable".to_string(),
+                }),
+            }
+        },
+    )
+    .expect("OverlayVpn fallback to physical en0 must succeed");
+    assert_eq!(vpn_calls, vec![None, Some("en0".to_string())]);
+    assert_eq!(
+        vpn_sel.outbound_interface.as_ref().map(|i| i.name.as_str()),
+        Some("en0")
+    );
+
+    // 5. Non-Fake-IP (OverlayVpn + ApdmRandom) with short total_timeout (< 800ms):
+    //    must split default_budget = total_timeout / 2 so physical fallback is never starved to 0ms.
+    let mut short_calls: Vec<(Option<String>, Duration)> = Vec::new();
+    let short_sel = probe_tcp_p2p_with_physical_policy_using(
+        &overlay_snap,
+        Some(NatType::ApdmRandom),
+        false,
+        Duration::from_millis(400),
+        &cancel,
+        |iface, timeout, _c| {
+            short_calls.push((iface.map(|i| i.name.clone()), timeout));
+            match iface {
+                None => Err(TcpProbeError {
+                    cause: P2pFailCause::TcpProbeFailed,
+                    message: "vpn default timed out".to_string(),
+                }),
+                Some(i) if i.name == "en0" => Ok(TcpProbeOutcome {
+                    local_tcp_port: 6667,
+                    observed_tcp_addr: "203.0.113.99:6667".parse::<SocketAddr>().unwrap(),
+                    rtt_ms: 8,
+                }),
+                Some(_) => Err(TcpProbeError {
+                    cause: P2pFailCause::TcpProbeFailed,
+                    message: "unreachable".to_string(),
+                }),
+            }
+        },
+    )
+    .expect("short-budget OverlayVpn must leave budget for physical fallback");
+    assert_eq!(short_calls.len(), 2);
+    assert_eq!(short_calls[0].0, None);
+    assert!(
+        short_calls[0].1 <= Duration::from_millis(200),
+        "short-budget OverlayVpn default slice must be capped to <= 200ms, got {:?}",
+        short_calls[0].1
+    );
+    assert_eq!(short_calls[1].0.as_deref(), Some("en0"));
+    assert!(
+        short_calls[1].1 > Duration::ZERO,
+        "physical fallback must receive non-zero budget"
+    );
+    assert_eq!(
+        short_sel
+            .outbound_interface
+            .as_ref()
+            .map(|i| i.name.as_str()),
+        Some("en0")
+    );
 }

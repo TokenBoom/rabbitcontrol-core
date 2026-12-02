@@ -857,6 +857,7 @@ pub(super) fn make_test_relay_incoming(
         relay_fallback_after_ms: None,
         peer_lan_addrs: vec!["127.0.0.1:21115".to_string()],
         local_udp_port: None,
+        local_udp_outbound_interface: None,
         owner_grant: None,
         is_owner_connection,
         takeover,

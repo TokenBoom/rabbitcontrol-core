@@ -21,6 +21,7 @@ mod adapters;
 mod classify;
 mod connect;
 mod display_ctrl;
+mod dual_track;
 mod handle;
 mod queues;
 mod routing;
@@ -37,7 +38,18 @@ pub use adapters::LayerLease;
 pub use classify::classify_relay_connect_error;
 #[allow(unused_imports)]
 pub(crate) use classify::is_mtls_cert_or_config_error;
+#[allow(unused_imports)]
+pub(crate) use dual_track::{
+    dial_p2p_dual_track, dial_p2p_dual_track_with_snapshot, prepare_reprobe_physical_udp,
+    prepare_reprobe_physical_udp_with, resolve_reprobe_local_udp_binding, DualTrackUdpDialConfig,
+    PreProbedTrackB, ReprobePhysicalUdpPrep, REPROBE_PHYSICAL_UDP_PROBE_TIMEOUT,
+};
 pub use handle::{SessionHandle, SessionInputHandle};
+#[allow(unused_imports)]
+pub(crate) use tcp_routing::{
+    probe_tcp_p2p_with_physical_policy, probe_tcp_p2p_with_physical_policy_using,
+    probe_tcp_p2p_with_physical_policy_with_snapshot, TcpP2pProbeSelection,
+};
 pub use tools::ToolClientHandle;
 pub use types::{
     ConnectPhase, SessionCommand, SessionUpdate, UiSessionConfig, COMMAND_CHANNEL_CAP,

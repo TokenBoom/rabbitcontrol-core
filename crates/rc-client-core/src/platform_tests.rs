@@ -26,14 +26,58 @@ pub(crate) fn set_test_outbound_interface_binder(
     TestOutboundBinderGuard
 }
 
+pub(crate) type ScopedOutboundInterfaceBinder = Arc<
+    dyn Fn(&socket2::Socket, &crate::net_iface::LocalInterface, bool) -> Option<std::io::Result<()>>
+        + Send
+        + Sync,
+>;
+
+static GLOBAL_TEST_OUTBOUND_BINDER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static GLOBAL_TEST_OUTBOUND_BINDER: std::sync::Mutex<Option<ScopedOutboundInterfaceBinder>> =
+    std::sync::Mutex::new(None);
+
+pub(crate) struct GlobalTestOutboundBinderGuard {
+    _serial_guard: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for GlobalTestOutboundBinderGuard {
+    fn drop(&mut self) {
+        *GLOBAL_TEST_OUTBOUND_BINDER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+pub(crate) fn set_global_test_outbound_interface_binder(
+    binder: ScopedOutboundInterfaceBinder,
+) -> GlobalTestOutboundBinderGuard {
+    let serial_guard = GLOBAL_TEST_OUTBOUND_BINDER_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *GLOBAL_TEST_OUTBOUND_BINDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(binder);
+    GlobalTestOutboundBinderGuard {
+        _serial_guard: serial_guard,
+    }
+}
+
 pub(super) fn try_invoke_test_outbound_interface_binder(
     sock: &socket2::Socket,
     iface: &crate::net_iface::LocalInterface,
     is_ipv6: bool,
 ) -> Option<std::io::Result<()>> {
-    TEST_OUTBOUND_INTERFACE_BINDER
+    if let Some(res) = TEST_OUTBOUND_INTERFACE_BINDER
         .with(|slot| slot.borrow().clone())
         .map(|binder| binder(sock, iface, is_ipv6))
+    {
+        return Some(res);
+    }
+    let global = GLOBAL_TEST_OUTBOUND_BINDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    global.and_then(|binder| binder(sock, iface, is_ipv6))
 }
 
 pub(crate) struct TestInterfaceDiscovererGuard;

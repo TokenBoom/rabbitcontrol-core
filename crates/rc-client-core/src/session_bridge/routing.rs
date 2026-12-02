@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use rc_net::quic::{Identity, QuicEndpoint};
@@ -8,19 +8,22 @@ use rc_net::{NetConfig, Role, Transport};
 use rc_session::dev_cert::{dev_server_cert_pem, DEV_CERT_PEM, DEV_KEY_PEM, DEV_SERVER_NAME};
 
 use crate::app_prefs::ConnectionMode;
-use crate::debug_log::{is_debug_log_enabled, log_p2p_event, DebugLogRole};
 use crate::lan_discovery;
-use crate::net_iface::{
-    discover_interfaces, format_iface_debug_fields, physical_bypass_candidates, InterfaceKind,
-    InterfaceSnapshot, LocalInterface,
-};
-use crate::p2p::{
-    self, P2pCandidates, PeerPunchCooldown, PunchBudgetConfig, SharedPunchRateBudget,
-};
+use crate::p2p::{self, P2pCandidates};
 use crate::relay_transport::{RelayShutdownHandle, SessionMtlsBundle};
-use crate::signal_client::{ConnectGrant, SignalClientHandle};
+use crate::signal_client::ConnectGrant;
 use crate::switchable_transport::TransportPathKind;
 
+#[allow(unused_imports)]
+pub(crate) use super::dual_track::{
+    dial_p2p_dual_track, dial_p2p_dual_track_with_snapshot, prepare_reprobe_physical_udp,
+    prepare_reprobe_physical_udp_with, resolve_reprobe_local_udp_binding, DualTrackUdpDialConfig,
+    PreProbedTrackB, ReprobePhysicalUdpPrep, REPROBE_PHYSICAL_UDP_PROBE_TIMEOUT,
+};
+#[allow(unused_imports)]
+pub(in crate::session_bridge) use super::dual_track::{
+    dial_p2p_dual_track_client, dial_p2p_dual_track_client_with_snapshot,
+};
 pub(in crate::session_bridge) use super::tcp_routing::dial_tcp_p2p_client;
 
 use super::adapters::LanQuicTransport;
@@ -951,6 +954,7 @@ pub(in crate::session_bridge) fn build_client_p2p_candidates(
         peer_public_addrs: grant.peer_public_addrs.clone(),
         peer_lan_addrs: filtered_peer_lan_addrs,
         local_udp_port: grant.local_udp_port,
+        outbound_interface: grant.local_udp_outbound_interface.clone(),
         self_nat_type: grant.self_nat_type,
         self_nat_port_delta: grant.self_nat_port_delta,
         self_nat_port_range: grant.self_nat_port_range,
@@ -971,301 +975,6 @@ pub(in crate::session_bridge) fn punch_timeout_for_mode(mode: ConnectionMode) ->
         ConnectionMode::P2pOnly => p2p::P2P_ONLY_PUNCH_TIMEOUT,
         ConnectionMode::Auto | ConnectionMode::TcpRelay => p2p::DEFAULT_PUNCH_TIMEOUT,
     }
-}
-
-pub(in crate::session_bridge) fn dial_p2p_held_transport(
-    candidates: &P2pCandidates,
-    quic_mtls: Option<&rc_net::mtls::MtlsConfig>,
-    encrypt_connection: bool,
-    cancel: &AtomicBool,
-    punch_timeout: Duration,
-) -> P2pDialResult {
-    let port_hold = if candidates.outbound_interface.is_none() {
-        crate::signal_client::acquire_local_udp_port_for_p2p(candidates.local_udp_port)
-    } else {
-        crate::signal_client::acquire_local_udp_port_for_p2p(None)
-    };
-    match p2p::attempt_p2p_quic_client_mtls(
-        candidates,
-        punch_timeout,
-        p2p::DEFAULT_QUIC_HANDSHAKE_TIMEOUT,
-        cancel,
-        quic_mtls,
-    ) {
-        Ok(p2p_conn) => {
-            let held = crate::signal_client::P2pHeldTransport::new(p2p_conn, port_hold);
-            let fp = held
-                .peer_mtls_identity()
-                .map(|id| id.cert_fingerprint_sha256);
-            Ok((Box::new(held) as Box<dyn Transport>, fp))
-        }
-        Err(err) => {
-            drop(port_hold);
-            let fatal_mtls = (encrypt_connection && is_mtls_cert_or_config_error(&err))
-                .then(|| format!("P2P mTLS 证书校验失败（严禁静默降级）: {err}"));
-            Err((err, fatal_mtls))
-        }
-    }
-}
-
-/// 控制端双轨 UDP P2P 拨号（Track A 默认路由 + 可选 Track B 物理网卡直出旁路）。
-///
-/// 双轨强制共享同一 [`SharedPunchRateBudget`] 与同一取消原子量：
-/// 任一轨率先完成 QUIC/mTLS 建连后立即置位取消并干净 `join` 落败轨（`<= 50ms` 收敛），
-/// 确保合并发包与辅助套接字严格不翻倍。
-struct AtomicBoolResetGuard(Arc<AtomicBool>);
-
-impl Drop for AtomicBoolResetGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(in crate::session_bridge) fn dial_p2p_dual_track_client(
-    candidates: &P2pCandidates,
-    quic_mtls: Option<&rc_net::mtls::MtlsConfig>,
-    encrypt_connection: bool,
-    outer_cancel: &AtomicBool,
-    punch_timeout: Duration,
-    signal_client: Option<&SignalClientHandle>,
-    budget_override: Option<Arc<SharedPunchRateBudget>>,
-) -> P2pDialResult {
-    if outer_cancel.load(Ordering::Acquire) {
-        return Err(("UDP P2P 双轨拨号已取消".to_string(), None));
-    }
-    let iface_snap = discover_interfaces();
-    dial_p2p_dual_track_client_with_snapshot(
-        candidates,
-        &iface_snap,
-        quic_mtls,
-        encrypt_connection,
-        outer_cancel,
-        punch_timeout,
-        signal_client,
-        budget_override,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(in crate::session_bridge) fn dial_p2p_dual_track_client_with_snapshot(
-    candidates: &P2pCandidates,
-    iface_snap: &InterfaceSnapshot,
-    quic_mtls: Option<&rc_net::mtls::MtlsConfig>,
-    encrypt_connection: bool,
-    outer_cancel: &AtomicBool,
-    punch_timeout: Duration,
-    signal_client: Option<&SignalClientHandle>,
-    budget_override: Option<Arc<SharedPunchRateBudget>>,
-) -> P2pDialResult {
-    let bypass_candidates = physical_bypass_candidates(iface_snap, Some(candidates.self_nat_type));
-    let bypass_iface = bypass_candidates.first().cloned();
-    if is_debug_log_enabled() {
-        let fields = format_iface_debug_fields(iface_snap, bypass_iface.as_ref());
-        log_p2p_event(
-            DebugLogRole::Client,
-            &candidates.session_id,
-            "IFACE",
-            &fields,
-        );
-    }
-
-    let shared_budget = budget_override
-        .or_else(|| candidates.budget.clone())
-        .unwrap_or_else(|| {
-            let base =
-                PunchBudgetConfig::for_nat_pair(candidates.self_nat_type, candidates.peer_nat_type);
-            let cfg = PeerPunchCooldown::global().select_budget_for_peer_session(
-                candidates.peer_device_id.as_deref(),
-                Some(&candidates.session_id),
-                base,
-                Instant::now(),
-            );
-            Arc::new(SharedPunchRateBudget::new(cfg))
-        });
-
-    let is_fake_tun = iface_snap.default_route_kind == Some(InterfaceKind::ProxyFakeTun);
-    let mut track_a = candidates.clone();
-    track_a.outbound_interface = None;
-    track_a.track_label = Some("A");
-    track_a.budget = Some(Arc::clone(&shared_budget));
-
-    let Some(primary_phys_iface) = bypass_iface else {
-        return dial_p2p_held_transport(
-            &track_a,
-            quic_mtls,
-            encrypt_connection,
-            outer_cancel,
-            punch_timeout,
-        );
-    };
-
-    let track_cancel = Arc::new(AtomicBool::new(outer_cancel.load(Ordering::Acquire)));
-    if track_cancel.load(Ordering::Acquire) {
-        return Err(("UDP P2P 双轨拨号已取消".to_string(), None));
-    }
-    let track_b_alive = Arc::new(AtomicBool::new(true));
-
-    // Fake-IP TUN 场景下限制 Track A（走代理 TUN 虚拟口）最多占用 1/8 辅 socket（phase1_only 下为 0），
-    // 且按 1/4 节拍低频保底，防止 Track A 抢占物理直出 Track B 的辅口与共享发包预算（含冷却期的 19 个主动包）；
-    // OverlayVpn 双轨场景下给 Track A 设 50% 公平配额（不降频），防止其在 Phase 2a 抢光全部 64 辅口；
-    // 均绑定 track_b_alive 动态守卫：若 Track B 早退，Track A 立即恢复 100% 额度与速率。
-    if track_a.max_aux_override.is_none() {
-        let max_aux = shared_budget.config().max_aux_sockets;
-        if is_fake_tun {
-            track_a.max_aux_override = Some(if max_aux > 0 { (max_aux / 8).max(1) } else { 0 });
-            track_a.aux_override_active = Some(Arc::clone(&track_b_alive));
-        } else if max_aux > 0 {
-            track_a.max_aux_override = Some((max_aux / 2).max(1));
-            track_a.aux_override_active = Some(Arc::clone(&track_b_alive));
-        }
-    }
-
-    let dual_deadline = Instant::now() + punch_timeout;
-
-    let mut track_b = candidates.clone();
-    track_b.outbound_interface = Some(primary_phys_iface);
-    track_b.track_label = Some("B");
-    track_b.budget = Some(Arc::clone(&shared_budget));
-    track_b.local_udp_port = None;
-    track_b.max_aux_override = None;
-    track_b.aux_override_active = None;
-
-    let (tx, rx) = mpsc::sync_channel::<(&'static str, P2pDialResult)>(2);
-    std::thread::scope(|scope| {
-        let tx_a = tx.clone();
-        let cancel_a = Arc::clone(&track_cancel);
-        let track_a_ref = &track_a;
-        scope.spawn(move || {
-            let res = dial_p2p_held_transport(
-                track_a_ref,
-                quic_mtls,
-                encrypt_connection,
-                &cancel_a,
-                punch_timeout,
-            );
-            let _ = tx_a.send(("A", res));
-        });
-
-        let tx_b = tx;
-        let cancel_b = Arc::clone(&track_cancel);
-        let track_b_alive_guard_flag = Arc::clone(&track_b_alive);
-        let track_a_port = track_a.local_udp_port;
-        scope.spawn(move || {
-            let _alive_guard = AtomicBoolResetGuard(track_b_alive_guard_flag);
-            let mut b_cands = track_b;
-            if let Some(sc) = signal_client {
-                let probe_budget = Duration::from_millis(1_500).min(punch_timeout / 2);
-                let probe_deadline = (Instant::now() + probe_budget).min(dual_deadline);
-                let mut probed_hit: Option<(LocalInterface, u16)> = None;
-                let total_cands = bypass_candidates.len().max(1);
-                for (cand_idx, cand_iface) in bypass_candidates.iter().enumerate() {
-                    if cancel_b.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let rem = probe_deadline.saturating_duration_since(Instant::now());
-                    if rem.is_zero() {
-                        break;
-                    }
-                    let remaining_cands = (total_cands - cand_idx) as u32;
-                    let fair_slice = (rem / remaining_cands).max(Duration::from_millis(400));
-                    let per_iface_timeout = rem.min(fair_slice).min(Duration::from_millis(750));
-                    if let Some((probed_port, _obs_pub)) = sc.probe_udp_external_addr_on_interface(
-                        cand_iface,
-                        per_iface_timeout,
-                        &cancel_b,
-                    ) {
-                        probed_hit = Some((cand_iface.clone(), probed_port));
-                        break;
-                    }
-                }
-                if let Some((active_iface, probed_port)) = probed_hit {
-                    b_cands.outbound_interface = Some(active_iface);
-                    if Some(probed_port) != track_a_port {
-                        b_cands.local_udp_port = Some(probed_port);
-                    }
-                } else {
-                    // 所有物理网卡直出探测均不可达（如系统 Kill-Switch 拦截非 TUN 流量），
-                    // 立即退出 Track B（Drop 释放 track_b_alive），禁止在死网卡上空转 8s。
-                    let _ = tx_b.send((
-                        "B",
-                        Err((
-                            "Track B 物理网卡直出 UDP 外网探测失败，跳过无效旁路".to_string(),
-                            None,
-                        )),
-                    ));
-                    return;
-                }
-            }
-            if cancel_b.load(Ordering::Acquire) {
-                let _ = tx_b.send(("B", Err(("Track B 已取消".to_string(), None))));
-                return;
-            }
-            let remaining_punch = dual_deadline.saturating_duration_since(Instant::now());
-            if remaining_punch.is_zero() {
-                let _ = tx_b.send(("B", Err(("Track B 探测耗时耗尽预算".to_string(), None))));
-                return;
-            }
-            let res = dial_p2p_held_transport(
-                &b_cands,
-                quic_mtls,
-                encrypt_connection,
-                &cancel_b,
-                remaining_punch,
-            );
-            let _ = tx_b.send(("B", res));
-        });
-
-        let mut received = 0usize;
-        let mut errors: Vec<String> = Vec::with_capacity(2);
-        let mut fatal_mtls: Option<String> = None;
-        let mut winner: Option<(Box<dyn Transport>, Option<String>)> = None;
-
-        while received < 2 {
-            if outer_cancel.load(Ordering::Acquire) {
-                track_cancel.store(true, Ordering::Release);
-            }
-            match rx.recv_timeout(Duration::from_millis(5)) {
-                Ok((track, Ok((transport, fp)))) => {
-                    received += 1;
-                    track_cancel.store(true, Ordering::Release);
-                    if winner.is_none() {
-                        if is_debug_log_enabled() {
-                            log_p2p_event(
-                                DebugLogRole::Client,
-                                &candidates.session_id,
-                                "SUMMARY",
-                                &format!(
-                                    "tier=udp_p2p ok=1 winner_track={track} total_pkts={} aux_reserved={}",
-                                    shared_budget.total_packets_taken(),
-                                    shared_budget.total_aux_reserved(),
-                                ),
-                            );
-                        }
-                        winner = Some((transport, fp));
-                    }
-                }
-                Ok((track, Err((err, fatal)))) => {
-                    received += 1;
-                    if fatal_mtls.is_none() && fatal.is_some() {
-                        fatal_mtls = fatal;
-                        track_cancel.store(true, Ordering::Release);
-                    }
-                    errors.push(format!("Track {track}: {err}"));
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
-
-        if let Some(win) = winner {
-            return Ok(win);
-        }
-        if let Some(fatal) = fatal_mtls {
-            return Err((errors.join("；"), Some(fatal)));
-        }
-        Err((errors.join("；"), None))
-    })
 }
 
 pub(in crate::session_bridge) fn dial_lan_direct_quic(

@@ -44,6 +44,10 @@ pub const DEFAULT_PUNCH_TIMEOUT: Duration = Duration::from_millis(2_400);
 /// 纯 P2P 模式（`P2pOnly`）下的单次 UDP 打洞超时（与双端波次调度及信令协调对齐）。
 pub const P2P_ONLY_PUNCH_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// 双端随机对称 NAT（`ApdmRandom`/`AdmRandom`）存在全球单播 IPv6 或 LAN/私网兜底候选时的
+/// 短窗直连探测上限（700ms，不执行随机端口扫描与辅口扩张，尽快将剩余预算移交 Tier 2b TCP P2P / 中继）。
+pub(super) const DOUBLE_SYMMETRIC_RANDOM_DIRECT_TIMEOUT: Duration = Duration::from_millis(700);
+
 /// 打洞成功后默认的 QUIC 握手超时。
 pub const DEFAULT_QUIC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 

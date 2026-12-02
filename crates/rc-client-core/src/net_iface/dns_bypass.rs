@@ -308,7 +308,20 @@ pub fn resolve_ipv4_on_interface(
     cancel: &AtomicBool,
     stop_flag: Option<&AtomicBool>,
 ) -> Option<Ipv4Addr> {
-    if is_cancelled(cancel, stop_flag) || timeout.is_zero() {
+    resolve_ipv4_on_interface_cancelable(host, iface, timeout, &|| is_cancelled(cancel, stop_flag))
+}
+
+/// 强制绑定指定物理出向网卡解析域名对应的真实 IPv4 地址，并以不超过 `25ms` 的读超时切片响应任意取消谓词
+/// （例如同时观测 `stop_flag` 与 `reconnect_epoch`）。
+///
+/// 网卡绑定失败、无 IPv4 路由、被取消或超时均严格 fail-closed 返回 `None`。
+pub fn resolve_ipv4_on_interface_cancelable(
+    host: &str,
+    iface: &LocalInterface,
+    timeout: Duration,
+    check_cancelled: &dyn Fn() -> bool,
+) -> Option<Ipv4Addr> {
+    if check_cancelled() || timeout.is_zero() {
         return None;
     }
     // 纯 IPv6 物理网卡无法发送 IPv4 UDP:53 DNS 查询，直接快速失败避免空等。
@@ -375,7 +388,7 @@ pub fn resolve_ipv4_on_interface(
             }
         }
         if wave2_ok == 0 {
-            if !is_cancelled(cancel, stop_flag) {
+            if !check_cancelled() {
                 cache_dns_bypass_entry(
                     cache_key,
                     None,
@@ -390,7 +403,7 @@ pub fn resolve_ipv4_on_interface(
 
     let mut buf = [0u8; 512];
     loop {
-        if is_cancelled(cancel, stop_flag) {
+        if check_cancelled() {
             return None;
         }
         let now = Instant::now();
@@ -452,7 +465,7 @@ pub fn resolve_ipv4_on_interface(
                 continue;
             }
             Err(_) => {
-                if !is_cancelled(cancel, stop_flag) && wave2_sent {
+                if !check_cancelled() && wave2_sent {
                     cache_dns_bypass_entry(
                         cache_key,
                         None,

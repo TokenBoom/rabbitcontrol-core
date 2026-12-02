@@ -567,8 +567,7 @@ pub(super) fn dispatch_coord(shared: &SharedState, coord: CoordPayload) {
     let punch_secret = punch_secret
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let local_port = shared.local_udp_port.load(Ordering::Acquire);
-    let local_udp_port = (local_port != 0).then_some(local_port);
+    let (local_udp_port, local_udp_outbound_interface) = shared.snapshot_local_udp_binding();
 
     let is_host_role = role.eq_ignore_ascii_case("host");
     if is_host_role {
@@ -591,6 +590,7 @@ pub(super) fn dispatch_coord(shared: &SharedState, coord: CoordPayload) {
             peer_nat_port_range,
             peer_lan_addrs,
             local_udp_port,
+            local_udp_outbound_interface,
             punch_secret,
             start_after_ms,
             relay_fallback_after_ms,
@@ -639,6 +639,7 @@ pub(super) fn dispatch_coord(shared: &SharedState, coord: CoordPayload) {
             peer_nat_port_range,
             peer_lan_addrs,
             local_udp_port,
+            local_udp_outbound_interface,
             punch_secret,
             start_after_ms,
             relay_fallback_after_ms,

@@ -11,9 +11,9 @@ use crate::debug_log::{
     is_debug_log_enabled, log_p2p_event, secret_fingerprint_hex4, DebugLogRole,
 };
 use crate::nat::NatType;
-use crate::p2p::{self, P2pCandidates};
+use crate::p2p::{self, P2pCandidates, P2pRole};
 use crate::relay_transport::SessionMtlsBundle;
-use crate::signal_client::RelayIncoming;
+use crate::signal_client::{RelayIncoming, SignalClientHandle};
 use crate::switchable_transport::{
     CandidateTransport, SwitchHandle, SwitchableTransport, TransportPathKind,
 };
@@ -134,6 +134,8 @@ fn spawn_initial_p2p_dial(
     require_mtls: bool,
     peer_id: String,
     is_owner_connection: bool,
+    signal_client: Option<Arc<SignalClientHandle>>,
+    proxy_active: bool,
     session_cancel: Arc<AtomicBool>,
     bg_cancel: Arc<AtomicBool>,
     udp_cancel: Arc<AtomicBool>,
@@ -154,8 +156,6 @@ fn spawn_initial_p2p_dial(
             // `_worker_guard` 位于最外层，保证在 `dial_res`/`port_hold` 与 `LocalUdpPortLease`
             // 完全释放后才唤醒退出等待方。
             let _worker_guard = worker_guard;
-            let port_hold =
-                crate::signal_client::acquire_local_udp_port_for_p2p(candidates.local_udp_port);
             let combined_cancel = Arc::new(AtomicBool::new(false));
             let watch_stop = Arc::new(AtomicBool::new(false));
             let comb_w = Arc::clone(&combined_cancel);
@@ -175,33 +175,32 @@ fn spawn_initial_p2p_dial(
                     thread::sleep(Duration::from_millis(5));
                 }
             });
-            let dial_res = p2p::attempt_p2p_quic_host_mtls(
-                &candidates,
-                punch_timeout,
-                p2p::DEFAULT_QUIC_HANDSHAKE_TIMEOUT,
-                &combined_cancel,
-                p2p_mtls_c.as_ref(),
+            let dial_res = crate::session_bridge::dial_p2p_dual_track(
+                crate::session_bridge::DualTrackUdpDialConfig {
+                    role: P2pRole::Host,
+                    candidates: &candidates,
+                    quic_mtls: p2p_mtls_c.as_ref(),
+                    encrypt_connection: require_mtls,
+                    outer_cancel: &combined_cancel,
+                    punch_timeout,
+                    quic_timeout: p2p::DEFAULT_QUIC_HANDSHAKE_TIMEOUT,
+                    signal_client: signal_client.as_deref(),
+                    budget_override: None,
+                    proxy_active,
+                    pre_probed_track_b: crate::session_bridge::PreProbedTrackB::NotProbed,
+                },
             );
             watch_stop.store(true, Ordering::Release);
             let _ = watcher.join();
 
             let out = match dial_res {
-                Ok(p2p_conn) => {
-                    let fp = p2p_conn
-                        .peer_mtls_identity()
-                        .map(|id| id.cert_fingerprint_sha256);
-                    let held_p2p = crate::signal_client::P2pHeldTransport::new(p2p_conn, port_hold);
-                    Some(PendingP2pTransport {
-                        transport: Box::new(held_p2p) as Box<dyn Transport>,
-                        kind: TransportPathKind::P2p,
-                        peer_label: TransportPathKind::P2p.host_label(&peer_id),
-                        peer_cert_fingerprint: fp,
-                    })
-                }
-                Err(_) => {
-                    drop(port_hold);
-                    None
-                }
+                Ok((transport, fp)) => Some(PendingP2pTransport {
+                    transport,
+                    kind: TransportPathKind::P2p,
+                    peer_label: TransportPathKind::P2p.host_label(&peer_id),
+                    peer_cert_fingerprint: fp,
+                }),
+                Err(_) => None,
             };
             let _ = tx.send(out);
         });
@@ -773,6 +772,15 @@ pub(super) fn serve_relay_incoming(
             Ok(Some(_))
         ),
     };
+    let signal_client_opt = opts
+        .signal_client
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let skip_p2p_for_proxy = skip_p2p_for_proxy
+        || signal_client_opt
+            .as_ref()
+            .is_some_and(|sc| sc.is_proxy_active());
     let candidates = build_host_p2p_candidates(&incoming);
     let udp_blocked = incoming.self_nat_type == NatType::UdpBlocked
         || incoming.peer_nat_type == NatType::UdpBlocked;
@@ -780,11 +788,6 @@ pub(super) fn serve_relay_incoming(
         && !incoming.is_relay_alloc
         && !udp_blocked
         && !p2p::parse_candidate_addrs(&candidates).is_empty();
-    let signal_client_opt = opts
-        .signal_client
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
     let can_try_tcp_p2p = !skip_p2p_for_proxy
         && !incoming.is_relay_alloc
         && mtls_bundle.is_some()
@@ -812,12 +815,16 @@ pub(super) fn serve_relay_incoming(
             .as_deref()
             .map(secret_fingerprint_hex4)
             .unwrap_or_else(|| "-".to_string());
+        let probe_iface = candidates
+            .outbound_interface
+            .as_ref()
+            .map_or("default", |i| i.name.as_str());
         log_p2p_event(
             DebugLogRole::Host,
             &incoming.session_id,
             "COORD",
             &format!(
-                "peer={} self_nat={} peer_nat={} udp_blocked={} udp_eligible={} tcp_eligible={} proxy_skip={} has_relay={} secret_fp={secret_fp}",
+                "peer={} self_nat={} peer_nat={} udp_blocked={} udp_eligible={} tcp_eligible={} proxy_skip={} has_relay={} probe_iface={probe_iface} default_kind=- secret_fp={secret_fp}",
                 incoming.peer_id,
                 incoming.self_nat_type.as_str(),
                 incoming.peer_nat_type.as_str(),
@@ -841,6 +848,8 @@ pub(super) fn serve_relay_incoming(
             auth_snapshot.accept_mtls_lan,
             incoming.peer_id.clone(),
             incoming.is_owner_connection,
+            signal_client_opt.clone(),
+            skip_p2p_for_proxy,
             Arc::clone(&session_cancel),
             Arc::clone(&bg_cancel),
             Arc::clone(&udp_cancel),
@@ -860,6 +869,8 @@ pub(super) fn serve_relay_incoming(
                     incoming.session_id.clone(),
                     incoming.peer_id.clone(),
                     incoming.is_owner_connection,
+                    incoming.self_nat_type,
+                    skip_p2p_for_proxy,
                     bundle.clone(),
                     Arc::clone(sc),
                     BACKGROUND_P2P_UPGRADE_WINDOW,

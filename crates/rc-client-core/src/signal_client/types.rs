@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cert_manager::OwnerGrantPayload;
 use crate::nat::{NatType, PortRangeHint};
+use crate::net_iface::LocalInterface;
 
 /// 单条 TCP 信令 JSON 帧的最大字节数（对齐服务端 `MAX_SIGNAL_FRAME_LEN`）。
 pub const MAX_SIGNAL_FRAME_LEN: usize = 65_536;
@@ -174,6 +175,8 @@ pub struct RelayIncoming {
     pub peer_lan_addrs: Vec<String>,
     /// 本端持久化 UDP `RCSP` 探测套接字绑定的本地端口（供 P2P 同端口复用以对齐 NAT 映射）。
     pub local_udp_port: Option<u16>,
+    /// 本端持久化 UDP `RCSP` 探测套接字绑定的物理出向网卡（纯本地运行时字段，不参与任何服务端协议交互）。
+    pub local_udp_outbound_interface: Option<LocalInterface>,
     /// 可选同账号自控一次性免密票据载荷（一般仅控制端下发，被控端通常为 `None`）。
     pub owner_grant: Option<OwnerGrantPayload>,
     /// 本次连接是否为同一登录账号的自控连接。
@@ -234,6 +237,9 @@ pub struct ConnectGrant {
     pub peer_lan_addrs: Vec<String>,
     /// 本端持久化 UDP `RCSP` 探测套接字绑定的本地端口（供 P2P 同端口复用以对齐 NAT 映射）。
     pub local_udp_port: Option<u16>,
+    /// 本端持久化 UDP `RCSP` 探测套接字绑定的物理出向网卡（纯本地运行时字段，不参与 JSON/线缆序列化）。
+    #[serde(skip)]
+    pub local_udp_outbound_interface: Option<LocalInterface>,
     /// 同账号自控时由服务端签发的一次性 `OwnerGrant` 票据载荷。
     pub owner_grant: Option<OwnerGrantPayload>,
     /// 本次连接是否为同一登录账号的自控连接。

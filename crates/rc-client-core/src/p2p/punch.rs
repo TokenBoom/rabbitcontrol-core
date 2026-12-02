@@ -11,18 +11,25 @@ use crate::debug_log::P2pFailCause;
 use crate::nat::{canonicalize_socket_addr, NatType};
 
 use super::budget::{PeerPunchCooldown, PunchBudgetConfig, PunchTelemetry, SharedPunchRateBudget};
-use super::codec::{has_global_v6_or_explicit_lan, parse_candidate_addrs, PunchAuthMode};
+use super::codec::{
+    filter_double_random_direct_targets, has_global_v6_or_explicit_lan, parse_candidate_addrs,
+    PunchAuthMode,
+};
 use super::punch_loop::{
-    advance_punch_phase, drain_aux_sockets_rx, drain_aux_sockets_rx_with_slice,
-    init_punch_loop_state, send_probe_tick, PunchLoopCtx,
+    advance_punch_phase, all_targets_unreachable, drain_aux_sockets_rx,
+    drain_aux_sockets_rx_with_slice, init_punch_loop_state, send_probe_tick, PunchLoopCtx,
 };
 use super::rx::{drain_punch_rx_with_telemetry, DrainOutcome};
 pub(super) use super::socket::{debug_role, PunchedSocket};
 use super::socket::{
-    emit_udp_done_log, emit_udp_start_log, format_punch_timeout_error,
-    prepare_punch_socket_and_targets_inner, wait_start_after_delay, BindPunchError,
+    emit_udp_done_log, emit_udp_start_log, format_punch_all_unreachable_error,
+    format_punch_timeout_error, prepare_punch_socket_and_targets_inner, wait_start_after_delay,
+    BindPunchError,
 };
-use super::strategy::{compute_p2b_swap_at, select_punch_strategy, should_fast_fail_udp_blocked};
+use super::strategy::{
+    clamp_punch_timeout, compute_p2b_swap_at, effective_start_after_ms, select_punch_strategy,
+    should_fast_fail_udp_blocked,
+};
 use super::types::{P2pCandidates, P2pRole, PHASE2A_END, POLL_STEP};
 
 /// 带结构化遥测快照的 UDP 打洞成功输出。
@@ -119,7 +126,7 @@ pub(super) fn punch_udp_pair_with_lease_diagnosed(
         }));
     }
 
-    let all_targets = parse_candidate_addrs(candidates);
+    let mut all_targets = parse_candidate_addrs(candidates);
     if all_targets.is_empty() {
         let cause = P2pFailCause::NoCandidates;
         emit_udp_done_log(
@@ -158,24 +165,29 @@ pub(super) fn punch_udp_pair_with_lease_diagnosed(
             cause,
         }));
     }
-    if candidates.self_nat_type.is_symmetric_random()
-        && candidates.peer_nat_type.is_symmetric_random()
-        && !has_v6_or_lan
-    {
-        let cause = P2pFailCause::NoRxBlackhole;
-        emit_udp_done_log(
-            role,
-            candidates,
-            cause,
-            start.elapsed(),
-            &pre_telemetry,
-            None,
-        );
-        return Err(Box::new(PunchFailure {
-            message: "双端均为随机对称 NAT，跳过 UDP 打洞直接回退中继".to_string(),
-            telemetry: pre_telemetry,
-            cause,
-        }));
+    let both_symmetric_random = candidates.self_nat_type.is_symmetric_random()
+        && candidates.peer_nat_type.is_symmetric_random();
+    if both_symmetric_random {
+        let direct_targets = filter_double_random_direct_targets(candidates, &all_targets);
+        if direct_targets.is_empty() {
+            let cause = P2pFailCause::NoRxBlackhole;
+            emit_udp_done_log(
+                role,
+                candidates,
+                cause,
+                start.elapsed(),
+                &pre_telemetry,
+                None,
+            );
+            return Err(Box::new(PunchFailure {
+                message: "双端均为随机对称 NAT，跳过 UDP 打洞直接回退中继".to_string(),
+                telemetry: pre_telemetry,
+                cause,
+            }));
+        }
+        // 双随机对称 NAT 仅保留全球单播 IPv6 与非公网 IPv4 LAN/私网兜底候选做短窗直连探测，
+        // 剔除无望公网 IPv4，彻底消除 594 包无效端口扫描。
+        all_targets = direct_targets;
     }
 
     let budget = match candidates.budget {
@@ -193,10 +205,7 @@ pub(super) fn punch_udp_pair_with_lease_diagnosed(
         }
     };
     let budget_cfg = budget.config();
-    let effective_timeout = match budget_cfg.max_duration {
-        Some(max_dur) => timeout.min(max_dur),
-        None => timeout,
-    };
+    let effective_timeout = clamp_punch_timeout(candidates, timeout, budget_cfg.max_duration);
     let deadline = start + effective_timeout;
 
     // 必须在 wait_start_after_delay 之前先绑定本地打洞套接字：
@@ -237,7 +246,8 @@ pub(super) fn punch_udp_pair_with_lease_diagnosed(
     pre_telemetry.actual_port = actual_local_port;
     pre_telemetry.lease_held = lease_held;
 
-    if let Err(msg) = wait_start_after_delay(candidates.start_after_ms, deadline, cancel) {
+    let start_after_ms = effective_start_after_ms(candidates);
+    if let Err(msg) = wait_start_after_delay(start_after_ms, deadline, cancel) {
         drop(socket);
         drop(port_lease);
         let cause = P2pFailCause::CancelledByUser;
@@ -465,6 +475,31 @@ pub(super) fn punch_udp_pair_with_lease_diagnosed(
                 },
                 state.telemetry.clone(),
             ));
+        }
+
+        if all_targets_unreachable(&ctx, &state) {
+            state.telemetry.all_unreach = true;
+            state.telemetry.tx_peak_pps = budget.peak_pps();
+            state.telemetry.budget_capped |= budget.was_capped();
+            let elapsed = start.elapsed();
+            let cause = state.telemetry.derive_fail_cause(false, false, false);
+            emit_udp_done_log(role, candidates, cause, elapsed, &state.telemetry, None);
+            let msg = format_punch_all_unreachable_error(
+                elapsed,
+                candidates,
+                &strategy,
+                &auth,
+                &targets,
+                actual_local_port,
+                wanted_local_port,
+                state.valid_rx_count,
+                cause,
+            );
+            return Err(Box::new(PunchFailure {
+                message: msg,
+                telemetry: state.telemetry.clone(),
+                cause,
+            }));
         }
 
         let now_after = Instant::now();

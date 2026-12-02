@@ -144,10 +144,13 @@ pub(super) fn prepare_punch_socket_and_targets_inner(
     let has_ipv6 = all_targets.iter().any(SocketAddr::is_ipv6);
     let has_ipv4 = all_targets.iter().any(SocketAddr::is_ipv4);
     let outbound_iface = candidates.outbound_interface.as_ref();
+    let iface_v4_only = outbound_iface.is_some_and(|i| i.ipv6.is_none() && i.ipv4.is_some());
 
-    if has_ipv6 {
-        // 只要存在 IPv6 候选（纯 IPv6 或 IPv4+IPv6 混合），优先创建双栈 AF_INET6 套接字，
-        // 保留全部 IPv6 候选并将 IPv4 候选映射为 ::ffff:a.b.c.d，绝不因存在 IPv4 LAN 地址而丢弃 IPv6 公网候选。
+    if has_ipv6 && !(has_ipv4 && iface_v4_only) {
+        // 只要存在 IPv6 候选（纯 IPv6 或 IPv4+IPv6 混合，且未绑定纯 IPv4 物理出向网卡），
+        // 优先创建双栈 AF_INET6 套接字，保留全部 IPv6 候选并将 IPv4 候选映射为 ::ffff:a.b.c.d；
+        // 当指定纯 IPv4 物理出向网卡且存在 IPv4 目标时，强制走下方纯 AF_INET + IP_BOUND_IF，
+        // 防止 Darwin 双栈 AF_INET6 向 ::ffff:a.b.c.d 发包泄漏回默认路由（utun）。
         match bind_punch_socket_with_iface(
             candidates.local_udp_port,
             true,
@@ -438,19 +441,8 @@ pub(super) fn send_paced_scan_batch(
     wrapped
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn format_punch_timeout_error(
-    timeout: Duration,
-    candidates: &P2pCandidates,
-    strategy: &PunchStrategy,
-    auth: &PunchAuthMode,
-    targets: &[SocketAddr],
-    actual_local_port: u16,
-    wanted_local_port: u16,
-    valid_rx_count: u32,
-    cause: P2pFailCause,
-) -> String {
-    let targets_diag = if targets.is_empty() {
+fn format_targets_diag(targets: &[SocketAddr]) -> String {
+    if targets.is_empty() {
         "0([])".to_string()
     } else {
         let listed = targets
@@ -465,9 +457,47 @@ pub(super) fn format_punch_timeout_error(
             String::new()
         };
         format!("{}({listed}{suffix})", targets.len())
-    };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn format_punch_timeout_error(
+    timeout: Duration,
+    candidates: &P2pCandidates,
+    strategy: &PunchStrategy,
+    auth: &PunchAuthMode,
+    targets: &[SocketAddr],
+    actual_local_port: u16,
+    wanted_local_port: u16,
+    valid_rx_count: u32,
+    cause: P2pFailCause,
+) -> String {
+    let targets_diag = format_targets_diag(targets);
     format!(
         "P2P UDP 打洞超时（{timeout:?} | cause={} self_nat={:?} peer_nat={:?} strategy={} auth={} targets={targets_diag} local={actual_local_port}(want={wanted_local_port}) rx={valid_rx_count}）",
+        cause.as_str(),
+        candidates.self_nat_type,
+        candidates.peer_nat_type,
+        strategy.label(),
+        auth.label(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn format_punch_all_unreachable_error(
+    elapsed: Duration,
+    candidates: &P2pCandidates,
+    strategy: &PunchStrategy,
+    auth: &PunchAuthMode,
+    targets: &[SocketAddr],
+    actual_local_port: u16,
+    wanted_local_port: u16,
+    valid_rx_count: u32,
+    cause: P2pFailCause,
+) -> String {
+    let targets_diag = format_targets_diag(targets);
+    format!(
+        "P2P UDP 打洞提前中止：全部目标不可达（{elapsed:?} | cause={} self_nat={:?} peer_nat={:?} strategy={} auth={} targets={targets_diag} local={actual_local_port}(want={wanted_local_port}) rx={valid_rx_count}）",
         cause.as_str(),
         candidates.self_nat_type,
         candidates.peer_nat_type,
@@ -569,17 +599,13 @@ pub(super) fn emit_udp_start_log(
     );
 }
 
-pub(super) fn emit_udp_done_log(
-    role: P2pRole,
+pub(super) fn format_udp_done_fields(
     candidates: &P2pCandidates,
     cause: P2pFailCause,
     elapsed: Duration,
     telemetry: &PunchTelemetry,
     peer_addr: Option<SocketAddr>,
-) {
-    if !is_debug_log_enabled() {
-        return;
-    }
+) -> String {
     let track = candidates.track_label.unwrap_or("A");
     let peer = candidates.peer_device_id.as_deref().unwrap_or("-");
     let secret_fp = secret_fingerprint_hex4(candidates.punch_secret.as_deref().unwrap_or(""));
@@ -596,8 +622,8 @@ pub(super) fn emit_udp_done_log(
     let won = peer_addr
         .map(|a| a.to_string())
         .unwrap_or_else(|| "-".to_string());
-    let fields = format!(
-        "track={track} peer={peer} secret_fp={secret_fp} cause={} elapsed_ms={} won={won} tx={} peak_pps={} aux={} rx_req={} rx_ack={} bad_hmac={} bad_sess={} bad_role={} bad_nonce={} err_refused={} err_unreach={} err_perm={} capped={} phase={} want_port={} actual_port={} lease={} rx_from={rx_from}",
+    format!(
+        "track={track} peer={peer} secret_fp={secret_fp} cause={} elapsed_ms={} won={won} tx={} peak_pps={} aux={} rx_req={} rx_ack={} bad_hmac={} bad_sess={} bad_role={} bad_nonce={} err_refused={} err_unreach={} err_perm={} capped={} all_unreach={} phase={} want_port={} actual_port={} lease={} rx_from={rx_from}",
         cause.as_str(),
         elapsed.as_millis(),
         telemetry.tx_pkts,
@@ -613,11 +639,26 @@ pub(super) fn emit_udp_done_log(
         telemetry.os_err_host_unreach,
         telemetry.os_err_perm,
         u8::from(telemetry.budget_capped),
+        u8::from(telemetry.all_unreach),
         telemetry.phase_reached,
         telemetry.want_port,
         telemetry.actual_port,
         u8::from(telemetry.lease_held),
-    );
+    )
+}
+
+pub(super) fn emit_udp_done_log(
+    role: P2pRole,
+    candidates: &P2pCandidates,
+    cause: P2pFailCause,
+    elapsed: Duration,
+    telemetry: &PunchTelemetry,
+    peer_addr: Option<SocketAddr>,
+) {
+    if !is_debug_log_enabled() {
+        return;
+    }
+    let fields = format_udp_done_fields(candidates, cause, elapsed, telemetry, peer_addr);
     log_p2p_event(
         debug_role(role),
         &candidates.session_id,

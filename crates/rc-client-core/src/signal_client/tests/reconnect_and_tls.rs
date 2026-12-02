@@ -294,6 +294,7 @@ fn dial_tcp_and_signal_stop_interrupt_promptly_without_waiting_on_writer_lock() 
         last_timeout_reconnect: Mutex::new(None),
         local_udp_port: AtomicU16::new(0),
         local_udp_is_ipv6: AtomicBool::new(false),
+        local_udp_outbound_interface: Mutex::new(None),
         nat_profile: Mutex::new(NatProfile::default()),
         rtt_ms: Mutex::new(None),
         last_heartbeat_sent_at: Mutex::new(None),

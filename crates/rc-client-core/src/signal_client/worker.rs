@@ -1,9 +1,10 @@
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
 use crate::nat::canonicalize_socket_addr;
+use crate::net_iface::{discover_interfaces, is_proxy_fake_tun_ipv4};
 use crate::server_config::{
     format_device_id, format_host_port, ServerConfig, ServerConnectionState, ServerStatusSnapshot,
 };
@@ -15,6 +16,17 @@ use super::addr::{
     sanitize_hostname, sanitize_lan_addrs,
 };
 use super::dispatch::{classify_kicked_reason, handle_incoming_message, send_heartbeat_frame};
+use super::physical_bypass::{
+    collect_local_public_ips_for_iface, maybe_apply_proxy_fake_tun_bypass,
+    maybe_upgrade_overlay_vpn_probe, UdpProbeTargetSelection,
+};
+#[allow(unused_imports)]
+pub(super) use super::physical_bypass::{
+    is_overlay_upgrade_trigger_nat, is_strictly_better_nat, nat_upgrade_rank,
+    resolve_single_addr_on_interface, select_proxy_fake_tun_physical_bypass,
+    try_overlay_vpn_physical_upgrade_with, OverlayUpgradeOutcome, OverlayUpgradeResult,
+    ResolvedProbeTargets, OVERLAY_UPGRADE_TOTAL_BUDGET, PHYSICAL_BYPASS_PROBE_TOTAL_BUDGET,
+};
 use super::shared_state::SharedState;
 use super::transport::{
     establish_connection_transport, should_reset_backoff, write_signal_frame_plain,
@@ -532,12 +544,12 @@ fn setup_udp_probe_and_upnp(
     shared.proxy_active.store(proxy_active, Ordering::Release);
 
     let (
-        udp_probe_target,
-        udp_probe_v4,
-        udp_probe_v6,
-        udp_alt_target,
-        udp_alt_ip_target,
-        udp_dual_stack_target,
+        default_udp_probe_target,
+        default_udp_probe_v4,
+        default_udp_probe_v6,
+        default_udp_alt_target,
+        default_udp_alt_ip_target,
+        default_udp_dual_stack_target,
         server_is_loopback,
     ) = if proxy_active {
         (
@@ -609,6 +621,46 @@ fn setup_udp_probe_and_upnp(
                 .is_some_and(|addr| canonicalize_ip(addr.ip()).is_loopback()),
         )
     };
+
+    // 显式代理不变量：`proxy_active == true` 时严禁执行任何网卡发现、物理 DNS 解析或物理 UDP 旁路。
+    let iface_snap = if proxy_active {
+        None
+    } else {
+        Some(discover_interfaces())
+    };
+
+    let mut probe_selection = UdpProbeTargetSelection {
+        target: default_udp_probe_target,
+        v4: default_udp_probe_v4,
+        v6: default_udp_probe_v6,
+        alt: default_udp_alt_target,
+        alt_ip: default_udp_alt_ip_target,
+        dual_stack: default_udp_dual_stack_target,
+        outbound_iface: None,
+    };
+    maybe_apply_proxy_fake_tun_bypass(
+        shared,
+        cfg,
+        proxy_active,
+        server_is_loopback,
+        conn_reconnect_epoch,
+        connected_at,
+        iface_snap.as_ref(),
+        &reg.effective_udp_probe_addr,
+        reg.effective_udp_alt_addr.as_deref(),
+        reg.effective_udp_alt_ip_addr.as_deref(),
+        &mut probe_selection,
+    )?;
+    let UdpProbeTargetSelection {
+        target: udp_probe_target,
+        v4: udp_probe_v4,
+        v6: udp_probe_v6,
+        alt: udp_alt_target,
+        alt_ip: udp_alt_ip_target,
+        dual_stack: udp_dual_stack_target,
+        outbound_iface: chosen_outbound_iface,
+    } = probe_selection;
+
     shared
         .server_is_loopback
         .store(server_is_loopback, Ordering::Release);
@@ -689,22 +741,33 @@ fn setup_udp_probe_and_upnp(
         targets.clear();
         if !proxy_active {
             for cand in [udp_probe_target, reg.peer_addr].into_iter().flatten() {
-                if !targets.contains(&cand) {
-                    targets.push(cand);
+                let canon = canonicalize_socket_addr(cand);
+                if chosen_outbound_iface.is_some()
+                    && matches!(canon.ip(), IpAddr::V4(v4) if is_proxy_fake_tun_ipv4(v4))
+                {
+                    continue;
+                }
+                if !targets.contains(&canon) {
+                    targets.push(canon);
                 }
             }
         }
     }
 
-    // 注册成功后绑定单一未连接双栈持久化 UDP 探测套接字（三平台零 SO_REUSEPORT 冲突），
+    // 注册成功后绑定单一未连接持久化 UDP 探测套接字（三平台零 SO_REUSEPORT 冲突），
+    // `ProxyFakeTun` 场景下优先直接绑定已验证可达的物理网卡（纯 `AF_INET` + `IP_BOUND_IF`/`SO_BINDTODEVICE`），
     // 执行首轮 `RCSP`（v2 优先 / v1 回退）+ 纯私有 4 样本 / 副公网 IP NAT 分类 + 跨族双栈探测，
     // 随后发送携带改写后 `lan_addrs`、细化 NAT 画像与 RTT 估算的 `Heartbeat`。
-    let udp_probe = if proxy_active {
+    let mut udp_probe = if proxy_active {
         None
     } else {
-        udp_probe_target.and_then(|target| {
-            let local_public_ips = collect_local_public_ips(clean_lan_addrs, target);
-            PersistentUdpProbe::bind_with_options(
+        let bound_phys = udp_probe_target.and_then(|target| {
+            let local_public_ips = collect_local_public_ips_for_iface(
+                clean_lan_addrs,
+                target,
+                chosen_outbound_iface.as_ref(),
+            );
+            PersistentUdpProbe::bind_with_outbound_interface(
                 target,
                 reg.assigned_id.clone(),
                 reg.udp_probe_token,
@@ -712,23 +775,60 @@ fn setup_udp_probe_and_upnp(
                 udp_alt_ip_target,
                 udp_dual_stack_target,
                 local_public_ips,
+                chosen_outbound_iface.clone(),
             )
             .map(Arc::new)
-        })
+        });
+        if bound_phys.is_none() && chosen_outbound_iface.is_some() {
+            // 物理网卡在连通性探测后瞬间掉线导致绑定失败：显式回落默认路由并还原目标地址。
+            *shared
+                .udp_probe_addr
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) =
+                default_udp_probe_target.map(canonicalize_socket_addr);
+            *shared
+                .udp_probe_addr_v4
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = default_udp_probe_v4;
+            *shared
+                .udp_probe_addr_v6
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = default_udp_probe_v6;
+            default_udp_probe_target.and_then(|target| {
+                let local_public_ips = collect_local_public_ips(clean_lan_addrs, target);
+                PersistentUdpProbe::bind_with_options(
+                    target,
+                    reg.assigned_id.clone(),
+                    reg.udp_probe_token,
+                    default_udp_alt_target,
+                    default_udp_alt_ip_target,
+                    default_udp_dual_stack_target,
+                    local_public_ips,
+                )
+                .map(Arc::new)
+            })
+        } else {
+            bound_phys
+        }
     };
     *shared
         .active_probe
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = udp_probe.clone();
-    let bound_udp_port = udp_probe.as_ref().map_or(0, |p| p.local_port());
-    let bound_udp_is_ipv6 = udp_probe.as_ref().is_some_and(|p| p.is_ipv6());
+    let mut bound_udp_port = udp_probe.as_ref().map_or(0, |p| p.local_port());
+    let mut bound_udp_is_ipv6 = udp_probe.as_ref().is_some_and(|p| p.is_ipv6());
+    let mut bound_outbound_iface = udp_probe
+        .as_ref()
+        .and_then(|p| p.outbound_interface().cloned());
+    shared.set_local_udp_outbound_interface(bound_outbound_iface.clone());
     shared
         .local_udp_is_ipv6
         .store(bound_udp_is_ipv6, Ordering::Release);
     shared
         .local_udp_port
         .store(bound_udp_port, Ordering::Release);
-    if let Some(ref probe) = udp_probe {
+    let initial_probe = udp_probe.clone();
+    if let Some(probe) = initial_probe {
         probe.run_initial_probe_round_cancelable(
             &shared.nat_profile,
             &shared.rtt_ms,
@@ -746,6 +846,28 @@ fn setup_udp_probe_and_upnp(
                 kicked: false,
             });
         }
+
+        maybe_upgrade_overlay_vpn_probe(
+            shared,
+            cfg,
+            clean_lan_addrs,
+            proxy_active,
+            server_is_loopback,
+            conn_reconnect_epoch,
+            connected_at,
+            iface_snap.as_ref(),
+            &reg.effective_udp_probe_addr,
+            reg.effective_udp_alt_addr.as_deref(),
+            reg.effective_udp_alt_ip_addr.as_deref(),
+            &reg.assigned_id,
+            reg.udp_probe_token,
+            &probe,
+            &mut udp_probe,
+            &mut bound_udp_port,
+            &mut bound_udp_is_ipv6,
+            &mut bound_outbound_iface,
+        )?;
+
         if let Err(err) = send_heartbeat_frame(
             shared,
             shared.current_effective_lan_addrs(clean_lan_addrs, bound_udp_port, bound_udp_is_ipv6),
@@ -770,16 +892,19 @@ fn setup_udp_probe_and_upnp(
     }
 
     if !proxy_active && crate::debug_log::is_debug_log_enabled() {
-        let iface_snap = crate::net_iface::discover_interfaces();
-        let nat_type = shared.current_nat_profile().nat_type;
-        let bypass = crate::net_iface::should_enable_physical_bypass(&iface_snap, Some(nat_type));
-        let fields = crate::net_iface::format_iface_debug_fields(&iface_snap, bypass.as_ref());
-        crate::debug_log::log_p2p_event(
-            crate::debug_log::DebugLogRole::Host,
-            "-",
-            "IFACE",
-            &fields,
-        );
+        if let Some(ref snap) = iface_snap {
+            let nat_type = shared.current_nat_profile().nat_type;
+            let fallback_bypass =
+                crate::net_iface::should_enable_physical_bypass(snap, Some(nat_type));
+            let active_or_planned = bound_outbound_iface.as_ref().or(fallback_bypass.as_ref());
+            let fields = crate::net_iface::format_iface_debug_fields(snap, active_or_planned);
+            crate::debug_log::log_p2p_event(
+                crate::debug_log::DebugLogRole::Host,
+                "-",
+                "IFACE",
+                &fields,
+            );
+        }
     }
 
     // 异步非阻塞启动 UPnP / NAT-PMP 端口映射（绝不阻塞注册、心跳与 Connected 宣告）；代理激活时跳过。

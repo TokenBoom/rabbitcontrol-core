@@ -136,12 +136,16 @@ pub(super) fn connect_signaling_session(
                 .as_deref()
                 .map(secret_fingerprint_hex4)
                 .unwrap_or_else(|| "-".to_string());
+            let probe_iface = p2p_candidates
+                .outbound_interface
+                .as_ref()
+                .map_or("default", |i| i.name.as_str());
             log_p2p_event(
                 DebugLogRole::Client,
                 &grant.session_id,
                 "COORD",
                 &format!(
-                    "mode={:?} self_nat={} peer_nat={} udp_blocked={} lan_cnt={} udp_cand={} tcp_eligible={} has_relay={} secret_fp={secret_fp}",
+                    "mode={:?} self_nat={} peer_nat={} udp_blocked={} lan_cnt={} udp_cand={} tcp_eligible={} has_relay={} probe_iface={probe_iface} default_kind=- secret_fp={secret_fp}",
                     effective_mode,
                     grant.self_nat_type.as_str(),
                     grant.peer_nat_type.as_str(),

@@ -372,6 +372,7 @@ fn upnp_external_addr_injected_into_effective_lan_addrs_with_dedup_cap_and_heart
         last_timeout_reconnect: Mutex::new(None),
         local_udp_port: AtomicU16::new(50000),
         local_udp_is_ipv6: AtomicBool::new(false),
+        local_udp_outbound_interface: Mutex::new(None),
         nat_profile: Mutex::new(NatProfile::default()),
         rtt_ms: Mutex::new(None),
         last_heartbeat_sent_at: Mutex::new(None),

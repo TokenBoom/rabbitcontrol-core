@@ -657,3 +657,133 @@ fn parse_raw_interfaces_json_handles_explicit_nulls_java_leading_slash_and_zones
     );
     assert!(parse_raw_interfaces_json("not-json").is_err());
 }
+
+#[test]
+fn apply_outbound_interface_platform_binder_takes_precedence_on_dual_stack_v6() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = Arc::clone(&calls);
+    let _guard = crate::platform::set_test_outbound_interface_binder(Arc::new(
+        move |_sock, iface, is_v6| {
+            assert_eq!(iface.name, "en0");
+            assert!(is_v6);
+            calls_c.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        },
+    ));
+
+    let sock = socket2::Socket::new(
+        socket2::Domain::IPV6,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )
+    .unwrap();
+    let _ = sock.set_only_v6(false);
+    // Intentionally omit iface.index: platform binder hook must run first without hitting OS index check.
+    let iface = LocalInterface {
+        name: "en0".to_string(),
+        index: None,
+        ipv4: Some(Ipv4Addr::new(192, 168, 1, 10)),
+        ipv6: None,
+    };
+    apply_outbound_interface(&sock, &iface, true).expect("platform binder hook must take priority");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(target_vendor = "apple")]
+#[test]
+fn apply_outbound_interface_darwin_dual_stack_binds_both_v6_and_v4() {
+    let valid_idx = discover_interfaces()
+        .interfaces
+        .into_iter()
+        .find_map(|i| i.index)
+        .unwrap_or(1);
+    let expected_nz = std::num::NonZeroU32::new(valid_idx).expect("non-zero ifindex");
+    let iface = LocalInterface {
+        name: "lo0".to_string(),
+        index: Some(valid_idx),
+        ipv4: Some(Ipv4Addr::new(192, 168, 1, 10)),
+        ipv6: None,
+    };
+
+    // 1) Pure AF_INET socket applies IP_BOUND_IF.
+    let v4_sock = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )
+    .unwrap();
+    apply_outbound_interface(&v4_sock, &iface, false)
+        .expect("pure AF_INET socket must bind via IP_BOUND_IF");
+    assert_eq!(v4_sock.device_index_v4().unwrap(), Some(expected_nz));
+
+    // 2) Dual-stack AF_INET6 (IPV6_V6ONLY = false) binds IPV6_BOUND_IF and attempts IP_BOUND_IF
+    //    without failing on XNU kernels that reject IPPROTO_IP/IP_BOUND_IF on AF_INET6 with EINVAL.
+    let dual_sock = socket2::Socket::new(
+        socket2::Domain::IPV6,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )
+    .unwrap();
+    dual_sock
+        .set_only_v6(false)
+        .expect("darwin supports dual-stack IPV6_V6ONLY=false");
+    apply_outbound_interface(&dual_sock, &iface, true)
+        .expect("dual-stack AF_INET6 must bind IPV6_BOUND_IF cleanly on Darwin");
+    assert_eq!(dual_sock.device_index_v6().unwrap(), Some(expected_nz));
+    if let Ok(v4_bound) = dual_sock.device_index_v4() {
+        assert_eq!(v4_bound, Some(expected_nz));
+    }
+
+    // 3) Pure v6-only AF_INET6 (IPV6_V6ONLY = true) binds IPV6_BOUND_IF cleanly.
+    let v6_only_sock = socket2::Socket::new(
+        socket2::Domain::IPV6,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )
+    .unwrap();
+    v6_only_sock
+        .set_only_v6(true)
+        .expect("darwin supports IPV6_V6ONLY=true");
+    apply_outbound_interface(&v6_only_sock, &iface, true)
+        .expect("v6-only AF_INET6 must bind IPV6_BOUND_IF");
+    assert_eq!(v6_only_sock.device_index_v6().unwrap(), Some(expected_nz));
+
+    // 4) Missing or zero ifindex fails closed with InvalidInput.
+    let bad_iface = LocalInterface {
+        name: "bad0".to_string(),
+        index: Some(0),
+        ipv4: Some(Ipv4Addr::new(192, 168, 1, 11)),
+        ipv6: None,
+    };
+    let err = apply_outbound_interface(&v4_sock, &bad_iface, false).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn resolve_ipv4_on_interface_cancelable_aborts_immediately_on_predicate() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let epoch = AtomicU64::new(2);
+    let expected = 1u64;
+    let iface = LocalInterface {
+        name: "en0".to_string(),
+        index: Some(11),
+        ipv4: Some(Ipv4Addr::new(192, 168, 50, 10)),
+        ipv6: None,
+    };
+    let t0 = std::time::Instant::now();
+    let res = resolve_ipv4_on_interface_cancelable(
+        "signal.example.invalid",
+        &iface,
+        std::time::Duration::from_millis(500),
+        &|| epoch.load(Ordering::Acquire) != expected,
+    );
+    assert_eq!(res, None);
+    assert!(
+        t0.elapsed() < std::time::Duration::from_millis(50),
+        "cancel predicate mismatch must abort immediately without network I/O"
+    );
+}

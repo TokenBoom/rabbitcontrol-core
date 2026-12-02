@@ -858,6 +858,6 @@ mod tests;
 
 #[cfg(test)]
 pub(crate) use tests::{
-    lock_test_device_hardware_info, set_test_interface_discoverer,
-    set_test_outbound_interface_binder,
+    lock_test_device_hardware_info, set_global_test_outbound_interface_binder,
+    set_test_interface_discoverer, set_test_outbound_interface_binder,
 };
