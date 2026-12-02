@@ -622,12 +622,15 @@ fn setup_udp_probe_and_upnp(
         )
     };
 
-    // 显式代理不变量：`proxy_active == true` 时严禁执行任何网卡发现、物理 DNS 解析或物理 UDP 旁路。
-    let iface_snap = if proxy_active {
-        None
-    } else {
-        Some(discover_interfaces())
-    };
+    // 显式代理不变量：`proxy_active == true` 时严禁执行任何网卡发现、物理 DNS 解析或物理 UDP 旁路；
+    // 回环测试/本地自连（`server_is_loopback == true`）且未开启 debug log 时同样跳过无意义的
+    // `discover_interfaces()` 子进程派生，避免在 Linux 上因 `fork/exec` 窗口或子进程开销拖慢建连。
+    let iface_snap =
+        if proxy_active || (server_is_loopback && !crate::debug_log::is_debug_log_enabled()) {
+            None
+        } else {
+            Some(discover_interfaces())
+        };
 
     let mut probe_selection = UdpProbeTargetSelection {
         target: default_udp_probe_target,

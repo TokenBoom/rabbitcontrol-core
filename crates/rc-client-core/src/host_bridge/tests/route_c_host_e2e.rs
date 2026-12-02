@@ -1390,14 +1390,14 @@ fn host_dual_track_pre_probed_track_b_reuses_port_drops_parked_socket_without_re
     let mut drain_buf = [0u8; 128];
     while probe_udp_sock.recv_from(&mut drain_buf).is_ok() {}
 
-    // 1) 使用不带 SO_REUSEPORT 的真实独占 UDP 套接字作为 parked_socket：
-    //    若 Track B 未在绑定打洞套接字前释放 parked_socket，绑定 parked_port 将直接 EADDRINUSE 失败！
-    let parked_sock = UdpSocket::bind("127.0.0.1:0").expect("bind exclusive parked socket");
+    // 1) 使用不带 SO_REUSEPORT 的真实独占通配 UDP 套接字（0.0.0.0:0，对齐生产端 wildcard 绑定语义）作为 parked_socket：
+    //    既保证 Linux 下不会选到其他接口已占用的端口，又能确保若 Track B 未先释放 parked_socket 绑定将直接 EADDRINUSE 失败。
+    let parked_sock = UdpSocket::bind("0.0.0.0:0").expect("bind exclusive parked socket");
     let parked_port = parked_sock.local_addr().unwrap().port();
-    let track_a_reserved = UdpSocket::bind("127.0.0.1:0").expect("reserve distinct track A port");
+    let track_a_reserved = UdpSocket::bind("0.0.0.0:0").expect("reserve distinct track A port");
     let track_a_port = track_a_reserved.local_addr().unwrap().port();
     drop(track_a_reserved);
-    let client_reserved = UdpSocket::bind("127.0.0.1:0").expect("reserve client port");
+    let client_reserved = UdpSocket::bind("0.0.0.0:0").expect("reserve client port");
     let client_port = client_reserved.local_addr().unwrap().port();
     drop(client_reserved);
 
@@ -1578,7 +1578,7 @@ fn host_dual_track_pre_probed_track_b_reuses_port_drops_parked_socket_without_re
 
     // 胜出的 host_win QUIC 端点当前正持有 parked_port（独占绑定必报 AddrInUse，双重证实 Track B 接管了 parked_port）
     assert!(
-        UdpSocket::bind(("127.0.0.1", parked_port)).is_err(),
+        UdpSocket::bind(("0.0.0.0", parked_port)).is_err(),
         "live Track B QUIC endpoint must own parked_port"
     );
 
@@ -1587,7 +1587,7 @@ fn host_dual_track_pre_probed_track_b_reuses_port_drops_parked_socket_without_re
     drop(client_win);
     let release_deadline = Instant::now() + Duration::from_millis(500);
     let rebind = loop {
-        match UdpSocket::bind(("127.0.0.1", parked_port)) {
+        match UdpSocket::bind(("0.0.0.0", parked_port)) {
             Ok(s) => break Ok(s),
             Err(e) if Instant::now() < release_deadline => {
                 let _ = e;
@@ -1604,7 +1604,7 @@ fn host_dual_track_pre_probed_track_b_reuses_port_drops_parked_socket_without_re
     drop(rebind);
 
     // 2) 早退取消时 parked_socket 随 Drop 自动释放，同样零 FD 泄漏。
-    let early_sock = UdpSocket::bind("127.0.0.1:0").expect("bind early-cancel parked socket");
+    let early_sock = UdpSocket::bind("0.0.0.0:0").expect("bind early-cancel parked socket");
     let early_port = early_sock.local_addr().unwrap().port();
     let cancelled = AtomicBool::new(true);
     let early_res = dial_p2p_dual_track_with_snapshot(
@@ -1628,7 +1628,7 @@ fn host_dual_track_pre_probed_track_b_reuses_port_drops_parked_socket_without_re
         &fake_tun_snap,
     );
     assert!(early_res.is_err());
-    let early_rebind = UdpSocket::bind(("127.0.0.1", early_port));
+    let early_rebind = UdpSocket::bind(("0.0.0.0", early_port));
     assert!(
         early_rebind.is_ok(),
         "early-cancelled PreProbedTrackB must drop parked_socket immediately without FD leak: {:?}",
