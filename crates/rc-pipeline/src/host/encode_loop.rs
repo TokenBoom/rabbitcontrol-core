@@ -1,7 +1,7 @@
 use rc_capture::{CaptureBackend, CapturedFrame};
 use rc_types::{Error, Result, Timestamp};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -20,7 +20,6 @@ pub(super) enum CapMsg {
 struct CapMailboxInner {
     ctrl: VecDeque<CapMsg>,
     latest_frame: Option<(Box<CapturedFrame>, Vec<rc_types::Rect>)>,
-    overwritten_frames: u64,
 }
 
 /// 采集交接邮箱：
@@ -30,6 +29,8 @@ struct CapMailboxInner {
 /// - 逻辑时钟假后端（`overwrite_stale == false`）保持原有单槽背压语义，确保确定性单测零空转。
 pub(super) struct CapMailbox {
     inner: Mutex<CapMailboxInner>,
+    /// 单槽覆盖累计计数（无锁原子维护，供控制面纯只读快照零锁争用采样）。
+    overwritten_frames: AtomicU64,
 }
 
 impl CapMailbox {
@@ -38,8 +39,8 @@ impl CapMailbox {
             inner: Mutex::new(CapMailboxInner {
                 ctrl: VecDeque::new(),
                 latest_frame: None,
-                overwritten_frames: 0,
             }),
+            overwritten_frames: AtomicU64::new(0),
         }
     }
 
@@ -87,7 +88,7 @@ impl CapMailbox {
                             }
                         }
                     }
-                    guard.overwritten_frames = guard.overwritten_frames.saturating_add(1);
+                    self.overwritten_frames.fetch_add(1, Ordering::Relaxed);
                     guard.latest_frame = Some((frame, dirty_rects));
                     Some(old_frame)
                 } else {
@@ -168,7 +169,7 @@ impl CapMailbox {
     }
 
     pub(super) fn overwritten_frames(&self) -> u64 {
-        self.inner.lock().map(|g| g.overwritten_frames).unwrap_or(0)
+        self.overwritten_frames.load(Ordering::Relaxed)
     }
 }
 

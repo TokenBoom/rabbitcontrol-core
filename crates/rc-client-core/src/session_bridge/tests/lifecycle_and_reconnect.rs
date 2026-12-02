@@ -1045,6 +1045,10 @@ fn session_loop_auth_phase_isolation_bitrate_cache_rebuilt_replay_path_switch_an
         display_width: 2560,
         display_height: 1440,
         display_hidpi: false,
+        adaptive_reason: None,
+        requested_width: None,
+        requested_height: None,
+        requested_fps: None,
     };
 
     // 1) Set custom stream params + bitrate while Streaming, then trigger path switch and check Negotiated.
@@ -1386,5 +1390,579 @@ fn session_command_request_idr_sends_idr_when_streaming_and_ignores_otherwise() 
     assert!(
         sent_reliable.lock().unwrap().is_empty(),
         "RequestIdr outside Streaming must be ignored cleanly"
+    );
+}
+
+#[test]
+fn capabilities_adaptive_overload_converges_existing_fps_without_synthesizing_physical_size() {
+    use crate::app_prefs::ConnectionMode;
+    use crate::display_ctrl::{self, DisplayControlMsg};
+    use crate::host_bridge::compute_bwe::{
+        ADAPTIVE_REASON_ENCODE_OVERLOAD_FPS, ADAPTIVE_REASON_ENCODE_OVERLOAD_RES,
+    };
+    use crate::session_bridge::connect::{reanchorable_clock, EstablishedSession};
+    use crate::session_bridge::handle::ScrollDispatchState;
+    use crate::session_bridge::queues::{BoundedInputQueue, BoundedQueue, BoundedUpdateQueue};
+    use crate::session_bridge::session_loop::{SessionLoopState, SessionThreadArgs};
+    use crate::session_bridge::tools::{FileClientWorker, ToolClientHub};
+    use crate::session_bridge::UiSessionConfig;
+    use rc_decode::{FakeDecoder, FakeDecoderConfig};
+    use rc_input::{InputCapture, InputEvent};
+    use rc_net::{NetEvent, NetStats, Transport};
+    use rc_render::{FakeRenderer, FakeRendererConfig};
+    use rc_session::proto::{
+        AuthStatus, ControlMessage, ControllerMeta, HostFlags, SessionParams, Welcome,
+    };
+    use rc_session::{ClientSession, ClientSessionConfig, SessionState, ToolPermissions};
+    use std::collections::VecDeque;
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct MemTransport(Arc<Mutex<VecDeque<NetEvent>>>);
+    impl Transport for MemTransport {
+        fn send_datagram(&mut self, _data: &[u8]) -> rc_types::Result<()> {
+            Ok(())
+        }
+        fn send_reliable(&mut self, _data: &[u8]) -> rc_types::Result<()> {
+            Ok(())
+        }
+        fn poll(&mut self, _timeout: Duration) -> rc_types::Result<Vec<NetEvent>> {
+            Ok(self.0.lock().unwrap().drain(..).collect())
+        }
+        fn stats(&self) -> NetStats {
+            NetStats::default()
+        }
+    }
+
+    struct NoopCapture;
+    impl InputCapture for NoopCapture {
+        fn next_events(&mut self, _timeout: Duration) -> rc_types::Result<Vec<InputEvent>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let events = Arc::new(Mutex::new(VecDeque::new()));
+    let negotiated = SessionParams {
+        width: 1512,
+        height: 982,
+        fps: 120,
+        bitrate_bps: 30_000_000,
+    };
+    let mut welcome_bytes = Vec::new();
+    ControlMessage::Welcome(Welcome {
+        session_id: 1,
+        granted: negotiated,
+        auth_status: AuthStatus::Ok,
+        host_flags: HostFlags(0),
+    })
+    .encode(&mut welcome_bytes);
+    events
+        .lock()
+        .unwrap()
+        .push_back(NetEvent::Reliable(welcome_bytes));
+
+    let t0 = Instant::now();
+    let (clock_reader, clock_anchor) = reanchorable_clock(t0);
+    let mut client = ClientSession::with_parts(
+        ClientSessionConfig::new(
+            SocketAddr::from(([127, 0, 0, 1], 9901)),
+            negotiated,
+            1,
+            Box::new(NoopCapture),
+        ),
+        Box::new(MemTransport(Arc::clone(&events))),
+        Box::new(FakeDecoder::new(FakeDecoderConfig::default()).unwrap()),
+        Box::new(FakeRenderer::new(FakeRendererConfig::default()).unwrap()),
+        clock_reader.clone(),
+    )
+    .unwrap();
+    client.handshake().unwrap();
+    assert_eq!(client.state(), SessionState::Streaming);
+
+    let cmd_rx = Arc::new(BoundedQueue::new(16));
+    let display_ctrl_rx = Arc::new(BoundedQueue::new(16));
+    let input_rx = Arc::new(BoundedInputQueue::new(16));
+    let update_tx = Arc::new(BoundedUpdateQueue::new(32));
+    let (file_worker, _file_handle) = FileClientWorker::spawn(Arc::new(BoundedQueue::new(16)));
+
+    let args = SessionThreadArgs {
+        cfg: UiSessionConfig {
+            prefer_hardware: false,
+            prefer_hardware_decode: false,
+            ..UiSessionConfig::default()
+        },
+        render_surface: Arc::new(Mutex::new(None)),
+        cmd_rx: Arc::clone(&cmd_rx),
+        display_ctrl_rx: Arc::clone(&display_ctrl_rx),
+        input_rx: Arc::clone(&input_rx),
+        update_tx: Arc::clone(&update_tx),
+        layer_lease: Arc::new(Mutex::new(None)),
+        disconnect_flag: Arc::new(AtomicBool::new(false)),
+        lock_on_disconnect: Arc::new(AtomicBool::new(false)),
+        relay_interrupt: Arc::new(Mutex::new(None)),
+        tools_hub: Arc::new(Mutex::new(ToolClientHub::new())),
+        file_worker: &file_worker,
+        terminal_events: Arc::new(BoundedQueue::new(16)),
+        portmap_latest: Arc::new(Mutex::new(None)),
+        watch_only: Arc::new(AtomicBool::new(false)),
+        tool_permissions: Arc::new(Mutex::new(ToolPermissions::default())),
+        still_refine_metrics: Arc::new(Mutex::new(
+            crate::still_refine::StillRefineMetrics::default(),
+        )),
+        scroll_state: Arc::new(ScrollDispatchState::new()),
+        external_network_gen: Arc::new(AtomicU64::new(0)),
+    };
+    let est = EstablishedSession {
+        client,
+        negotiated,
+        transport_label: "UDP LAN",
+        active_backend_suffix: None,
+        mtls_active: false,
+        peer_cert_fingerprint: None,
+        switch_handle: None,
+        bg_p2p_upgrade_rx: None,
+        bg_p2p_cancel_slot: None,
+        grant_obtained_at: t0,
+        initial_relay_token_consumed: false,
+        proxy_active_runtime: false,
+        runtime_mode: ConnectionMode::Auto,
+    };
+    let mut state = SessionLoopState::from_established(
+        args,
+        est,
+        t0,
+        clock_anchor,
+        clock_reader,
+        ControllerMeta {
+            device_id: "dev-1".to_string(),
+            device_name: "Mac".to_string(),
+            os: "macos".to_string(),
+            mode: 0,
+        },
+        0,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(Mutex::new(VecDeque::new())),
+        Arc::new(Mutex::new("Fake".to_string())),
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(Arc::new(AtomicU64::new(0)))),
+        false,
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    let make_caps = |cur_w: u32,
+                     cur_h: u32,
+                     cur_fps: u32,
+                     max_fps: u32,
+                     display_hidpi: bool,
+                     reason: Option<&str>| {
+        display_ctrl::encode_display_ctrl(&DisplayControlMsg::Capabilities {
+            current_width: cur_w,
+            current_height: cur_h,
+            current_fps: cur_fps,
+            native_width: 1512,
+            native_height: 982,
+            max_width: 3024,
+            max_height: 1964,
+            max_fps,
+            presets: Vec::new(),
+            current_codec: Some("hevc".to_string()),
+            supported_codecs: vec!["hevc".to_string(), "h264".to_string()],
+            encode_caps: Vec::new(),
+            decode_caps: Vec::new(),
+            refinement_caps: None,
+            supports_ext_codec_flags: true,
+            codec_generation: 1,
+            still_stream_epoch: 1,
+            supports_pixel_scroll: true,
+            supports_controller_meta: true,
+            display_width: 1512,
+            display_height: 982,
+            display_hidpi,
+            adaptive_reason: reason.map(str::to_string),
+            requested_width: reason.map(|_| 3024),
+            requested_height: reason.map(|_| 1964),
+            requested_fps: reason.map(|_| 120),
+        })
+        .unwrap()
+    };
+
+    let mut tools_busy = false;
+    // 1) 未曾手动设置 desired_stream_fps / desired_stream_size 时收到 encode_overload_res：
+    //    两者必须保持 None（绝不从 None 合成 Some(fps) 或写入物理降采样尺寸）。
+    assert_eq!(state.desired_stream_fps, None);
+    assert_eq!(state.desired_stream_size, None);
+    state.handle_incoming_display_ctrl(
+        &make_caps(
+            2048,
+            1328,
+            60,
+            120,
+            true,
+            Some(ADAPTIVE_REASON_ENCODE_OVERLOAD_RES),
+        ),
+        &mut tools_busy,
+    );
+    assert_eq!(state.desired_stream_fps, None);
+    assert_eq!(state.desired_stream_size, None);
+
+    // 2) 已记录逻辑分辨率 Some((1512, 982)) 与 120fps，收到 encode_overload_fps(3024×1964@60, hidpi=true)：
+    //    仅夹紧 desired_stream_fps 至 Some(60)，保留逻辑 desired_stream_size = Some((1512, 982))。
+    state.desired_stream_fps = Some(120);
+    state.desired_stream_size = Some((1512, 982));
+    state.handle_incoming_display_ctrl(
+        &make_caps(
+            3024,
+            1964,
+            60,
+            120,
+            true,
+            Some(ADAPTIVE_REASON_ENCODE_OVERLOAD_FPS),
+        ),
+        &mut tools_busy,
+    );
+    assert_eq!(state.desired_stream_fps, Some(60));
+    assert_eq!(state.desired_stream_size, Some((1512, 982)));
+
+    // 3) 随后收到 encode_overload_res(2048×1328@60)：必须清空 desired_stream_size 为 None，
+    //    绝不写入物理尺寸 (2048, 1328) 导致重连触发 display_mode_session.switch_to()。
+    state.handle_incoming_display_ctrl(
+        &make_caps(
+            2048,
+            1328,
+            60,
+            120,
+            true,
+            Some(ADAPTIVE_REASON_ENCODE_OVERLOAD_RES),
+        ),
+        &mut tools_busy,
+    );
+    assert_eq!(state.desired_stream_fps, Some(60));
+    assert_eq!(state.desired_stream_size, None);
+
+    // 4) 切屏导致 max_fps 降至 60Hz（无 adaptive_reason）时，夹紧既有 desired_stream_fps = Some(120) -> Some(60)。
+    state.desired_stream_fps = Some(120);
+    state
+        .handle_incoming_display_ctrl(&make_caps(1920, 1080, 60, 60, false, None), &mut tools_busy);
+    assert_eq!(state.desired_stream_fps, Some(60));
+}
+
+#[test]
+fn t8_controller_reconnect_does_not_replay_stale_higher_fps_or_physical_resolution() {
+    use crate::app_prefs::ConnectionMode;
+    use crate::display_ctrl::{self, DisplayControlMsg};
+    use crate::host_bridge::compute_bwe::ADAPTIVE_REASON_ENCODE_OVERLOAD_RES;
+    use crate::session_bridge::connect::{reanchorable_clock, EstablishedSession};
+    use crate::session_bridge::handle::ScrollDispatchState;
+    use crate::session_bridge::queues::{BoundedInputQueue, BoundedQueue, BoundedUpdateQueue};
+    use crate::session_bridge::session_loop::{SessionLoopState, SessionThreadArgs};
+    use crate::session_bridge::tools::{FileClientWorker, ToolClientHub};
+    use crate::session_bridge::{SessionCommand, UiSessionConfig};
+    use rc_decode::{FakeDecoder, FakeDecoderConfig};
+    use rc_input::{InputCapture, InputEvent};
+    use rc_net::{NetEvent, NetStats, Transport};
+    use rc_render::{FakeRenderer, FakeRendererConfig};
+    use rc_session::proto::{
+        AuthStatus, ControlMessage, ControllerMeta, HostFlags, SessionParams, Welcome,
+    };
+    use rc_session::{
+        ClientSession, ClientSessionConfig, ReconnectOutcome, SessionState, ToolPermissions,
+    };
+    use std::collections::VecDeque;
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct MemTransport(Arc<Mutex<VecDeque<NetEvent>>>);
+    impl Transport for MemTransport {
+        fn send_datagram(&mut self, _data: &[u8]) -> rc_types::Result<()> {
+            Ok(())
+        }
+        fn send_reliable(&mut self, _data: &[u8]) -> rc_types::Result<()> {
+            Ok(())
+        }
+        fn poll(&mut self, _timeout: Duration) -> rc_types::Result<Vec<NetEvent>> {
+            Ok(self.0.lock().unwrap().drain(..).collect())
+        }
+        fn stats(&self) -> NetStats {
+            NetStats::default()
+        }
+    }
+
+    struct NoopCapture;
+    impl InputCapture for NoopCapture {
+        fn next_events(&mut self, _timeout: Duration) -> rc_types::Result<Vec<InputEvent>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let events = Arc::new(Mutex::new(VecDeque::new()));
+    let negotiated = SessionParams {
+        width: 1512,
+        height: 982,
+        fps: 144,
+        bitrate_bps: 30_000_000,
+    };
+    let mut welcome_bytes = Vec::new();
+    ControlMessage::Welcome(Welcome {
+        session_id: 1,
+        granted: negotiated,
+        auth_status: AuthStatus::Ok,
+        host_flags: HostFlags(0),
+    })
+    .encode(&mut welcome_bytes);
+    events
+        .lock()
+        .unwrap()
+        .push_back(NetEvent::Reliable(welcome_bytes));
+
+    let t0 = Instant::now();
+    let (clock_reader, clock_anchor) = reanchorable_clock(t0);
+    let mut client = ClientSession::with_parts(
+        ClientSessionConfig::new(
+            SocketAddr::from(([127, 0, 0, 1], 9901)),
+            negotiated,
+            1,
+            Box::new(NoopCapture),
+        ),
+        Box::new(MemTransport(Arc::clone(&events))),
+        Box::new(FakeDecoder::new(FakeDecoderConfig::default()).unwrap()),
+        Box::new(FakeRenderer::new(FakeRendererConfig::default()).unwrap()),
+        clock_reader.clone(),
+    )
+    .unwrap();
+    client.handshake().unwrap();
+    assert_eq!(client.state(), SessionState::Streaming);
+
+    let cmd_rx = Arc::new(BoundedQueue::new(16));
+    let display_ctrl_rx = Arc::new(BoundedQueue::new(16));
+    let input_rx = Arc::new(BoundedInputQueue::new(16));
+    let update_tx = Arc::new(BoundedUpdateQueue::new(32));
+    let (file_worker, _file_handle) = FileClientWorker::spawn(Arc::new(BoundedQueue::new(16)));
+
+    let args = SessionThreadArgs {
+        cfg: UiSessionConfig {
+            prefer_hardware: false,
+            prefer_hardware_decode: false,
+            ..UiSessionConfig::default()
+        },
+        render_surface: Arc::new(Mutex::new(None)),
+        cmd_rx: Arc::clone(&cmd_rx),
+        display_ctrl_rx: Arc::clone(&display_ctrl_rx),
+        input_rx: Arc::clone(&input_rx),
+        update_tx: Arc::clone(&update_tx),
+        layer_lease: Arc::new(Mutex::new(None)),
+        disconnect_flag: Arc::new(AtomicBool::new(false)),
+        lock_on_disconnect: Arc::new(AtomicBool::new(false)),
+        relay_interrupt: Arc::new(Mutex::new(None)),
+        tools_hub: Arc::new(Mutex::new(ToolClientHub::new())),
+        file_worker: &file_worker,
+        terminal_events: Arc::new(BoundedQueue::new(16)),
+        portmap_latest: Arc::new(Mutex::new(None)),
+        watch_only: Arc::new(AtomicBool::new(false)),
+        tool_permissions: Arc::new(Mutex::new(ToolPermissions::default())),
+        still_refine_metrics: Arc::new(Mutex::new(
+            crate::still_refine::StillRefineMetrics::default(),
+        )),
+        scroll_state: Arc::new(ScrollDispatchState::new()),
+        external_network_gen: Arc::new(AtomicU64::new(0)),
+    };
+    let est = EstablishedSession {
+        client,
+        negotiated,
+        transport_label: "UDP LAN",
+        active_backend_suffix: None,
+        mtls_active: false,
+        peer_cert_fingerprint: None,
+        switch_handle: None,
+        bg_p2p_upgrade_rx: None,
+        bg_p2p_cancel_slot: None,
+        grant_obtained_at: t0,
+        initial_relay_token_consumed: false,
+        proxy_active_runtime: false,
+        runtime_mode: ConnectionMode::Auto,
+    };
+    let mut state = SessionLoopState::from_established(
+        args,
+        est,
+        t0,
+        clock_anchor,
+        clock_reader,
+        ControllerMeta {
+            device_id: "dev-1".to_string(),
+            device_name: "Mac".to_string(),
+            os: "macos".to_string(),
+            mode: 0,
+        },
+        0,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(Mutex::new(VecDeque::new())),
+        Arc::new(Mutex::new("Fake".to_string())),
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(Arc::new(AtomicU64::new(0)))),
+        false,
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    let make_caps = |cur_w: u32,
+                     cur_h: u32,
+                     cur_fps: u32,
+                     max_fps: u32,
+                     display_hidpi: bool,
+                     reason: Option<&str>| {
+        display_ctrl::encode_display_ctrl(&DisplayControlMsg::Capabilities {
+            current_width: cur_w,
+            current_height: cur_h,
+            current_fps: cur_fps,
+            native_width: 1512,
+            native_height: 982,
+            max_width: 3024,
+            max_height: 1964,
+            max_fps,
+            presets: Vec::new(),
+            current_codec: Some("hevc".to_string()),
+            supported_codecs: vec!["hevc".to_string(), "h264".to_string()],
+            encode_caps: Vec::new(),
+            decode_caps: Vec::new(),
+            refinement_caps: None,
+            supports_ext_codec_flags: true,
+            codec_generation: 1,
+            still_stream_epoch: 1,
+            supports_pixel_scroll: true,
+            supports_controller_meta: true,
+            display_width: 1512,
+            display_height: 982,
+            display_hidpi,
+            adaptive_reason: reason.map(str::to_string),
+            requested_width: reason.map(|_| 3024),
+            requested_height: reason.map(|_| 1964),
+            requested_fps: reason.map(|_| 120),
+        })
+        .unwrap()
+    };
+
+    let mut tools_busy = false;
+
+    // 1) 用户曾在 144Hz 副屏选择 144fps；切回 60Hz 主屏后重连不得重放陈旧的 144fps。
+    cmd_rx.push_drop_oldest(SessionCommand::SetStreamParams {
+        width: 1512,
+        height: 982,
+        fps: 144,
+    });
+    state.process_ui_commands();
+    state.pending_display_tx.clear();
+
+    state.handle_incoming_display_ctrl(&make_caps(1512, 982, 60, 60, true, None), &mut tools_busy);
+    state.pending_display_tx.clear();
+    state.handle_reconnect_restored(ReconnectOutcome::Rebuilt);
+    let replayed_after_switch: Vec<DisplayControlMsg> = state
+        .pending_display_tx
+        .drain(..)
+        .filter_map(|raw| display_ctrl::decode_display_ctrl(&raw))
+        .collect();
+    assert!(
+        replayed_after_switch.iter().any(|m| matches!(
+            m,
+            DisplayControlMsg::SetStream {
+                width: 1512,
+                height: 982,
+                fps: 60,
+                ..
+            }
+        )),
+        "reconnect after 144Hz->60Hz switch must replay clamped 60fps: {replayed_after_switch:?}"
+    );
+    assert!(
+        replayed_after_switch
+            .iter()
+            .all(|m| !matches!(m, DisplayControlMsg::SetStream { fps, .. } if *fps > 60)),
+        "reconnect must NEVER replay stale >60fps after switching to 60Hz display: {replayed_after_switch:?}"
+    );
+
+    // 2) HiDPI 120fps 发生算力降分辨率（encode_overload_res: 2048×1328@60）后重连：
+    //    仅重放已收敛的 fps=60 且 width/height=0，绝不重放陈旧 120fps 或物理降采样尺寸 2048×1328 / 3024×1964。
+    cmd_rx.push_drop_oldest(SessionCommand::SetStreamParams {
+        width: 1512,
+        height: 982,
+        fps: 120,
+    });
+    state.process_ui_commands();
+    state.pending_display_tx.clear();
+
+    state.handle_incoming_display_ctrl(
+        &make_caps(
+            2048,
+            1328,
+            60,
+            120,
+            true,
+            Some(ADAPTIVE_REASON_ENCODE_OVERLOAD_RES),
+        ),
+        &mut tools_busy,
+    );
+    state.pending_display_tx.clear();
+    state.handle_reconnect_restored(ReconnectOutcome::Rebuilt);
+    let replayed_after_bwe: Vec<DisplayControlMsg> = state
+        .pending_display_tx
+        .drain(..)
+        .filter_map(|raw| display_ctrl::decode_display_ctrl(&raw))
+        .collect();
+    assert!(
+        replayed_after_bwe.iter().any(|m| matches!(
+            m,
+            DisplayControlMsg::SetStream {
+                width: 0,
+                height: 0,
+                fps: 60,
+                ..
+            }
+        )),
+        "reconnect after encode_overload_res must replay width=0, height=0, fps=60: {replayed_after_bwe:?}"
+    );
+    assert!(
+        replayed_after_bwe.iter().all(|m| !matches!(
+            m,
+            DisplayControlMsg::SetStream { width, height, fps, .. }
+                if *width > 0 || *height > 0 || *fps > 60
+        )),
+        "reconnect after encode_overload_res must NEVER replay physical resolution or stale higher fps: {replayed_after_bwe:?}"
+    );
+
+    // 3) 未手动设置过任何流参数时收到算力降档，重连后绝不凭空合成 SetStream 重放。
+    state.desired_stream_fps = None;
+    state.desired_stream_size = None;
+    state.handle_incoming_display_ctrl(
+        &make_caps(
+            2048,
+            1328,
+            60,
+            120,
+            true,
+            Some(ADAPTIVE_REASON_ENCODE_OVERLOAD_RES),
+        ),
+        &mut tools_busy,
+    );
+    state.pending_display_tx.clear();
+    state.handle_reconnect_restored(ReconnectOutcome::Rebuilt);
+    let replayed_none: Vec<DisplayControlMsg> = state
+        .pending_display_tx
+        .drain(..)
+        .filter_map(|raw| display_ctrl::decode_display_ctrl(&raw))
+        .collect();
+    assert!(
+        replayed_none
+            .iter()
+            .all(|m| !matches!(m, DisplayControlMsg::SetStream { .. })),
+        "reconnect with no prior manual target must NOT synthesize SetStream: {replayed_none:?}"
     );
 }

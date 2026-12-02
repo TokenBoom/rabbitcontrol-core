@@ -12,7 +12,7 @@ use super::approver::UiApprover;
 use super::media_aux::replace_wake_guard;
 use super::pipeline_factory::{
     bind_mtls_lan_endpoint, build_host_session, format_display_addr, host_hardware_display_caps,
-    BuiltUiHost, HostListener,
+    host_hardware_display_max_fps, BuiltUiHost, HostListener,
 };
 use super::queues::{
     drain_matching_force_disconnect, emit_peer_connected, lan_stale_signal_cutoff,
@@ -295,11 +295,12 @@ impl HostWorkerCtx {
                 self.pending_listening_notify = true;
                 break false;
             }
-            // 每轮 accept 分片前重锚 Pending 墙钟并刷新当前显示器分辨率能力，避免外接屏/分辨率切换后使用陈旧 caps。
+            // 每轮 accept 分片前重锚 Pending 墙钟并刷新当前显示器分辨率与物理最高刷新率能力，避免外接屏/分辨率切换后使用陈旧 caps。
             if self.opts.prefer_hardware && consecutive_accept_errors == 0 {
                 if let Some(live_res) = host_hardware_display_caps(true) {
                     host.update_caps_resolution(live_res.width, live_res.height);
                 }
+                host.update_caps_fps(host_hardware_display_max_fps(true, None).unwrap_or(380));
             }
             clock_anchor.reset_pending();
 

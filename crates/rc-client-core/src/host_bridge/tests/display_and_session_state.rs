@@ -65,7 +65,7 @@ fn hidpi_set_stream_nonzero_clamps_6k_and_toggles_auto_hidpi() {
         60,
         rc_encode::Codec::Hevc,
     );
-    assert_eq!(expected_60, Resolution::new(3840, 2160));
+    assert_eq!(expected_60, Resolution::new(5120, 2880));
     let switch_ok_msgs = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
         matches!(
             m,
@@ -1539,6 +1539,362 @@ fn host_bridge_media_resume_resets_cursor_and_emits_mouse_mode_state() {
             }
         )),
         "resuming media must re-emit CursorShapeUpdate with bitmap: {resumed:?}"
+    );
+
+    stop_flag.store(true, Ordering::Release);
+    let _ = driver.join();
+}
+
+#[test]
+fn detached_replace_clamps_caps_fps_to_main_display() {
+    use rc_session::{ClientSession, ClientSessionConfig};
+
+    struct EmptyInput;
+    impl rc_input::InputCapture for EmptyInput {
+        fn next_events(
+            &mut self,
+            _timeout: Duration,
+        ) -> rc_types::Result<Vec<rc_input::InputEvent>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let updates = Arc::new(BoundedHostUpdateQueue::new(HOST_UPDATE_CHANNEL_CAP));
+    let owner_replay = Arc::new(Mutex::new(rc_session::OwnerReplayCache::new()));
+    let BuiltUiHost {
+        mut host,
+        clock,
+        clock_anchor,
+        ..
+    } = build_host_session(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        None,
+        rc_session::auth::DEFAULT_AUTH_TIMEOUT_US,
+        false,
+        false,
+        true,
+        true,
+        None,
+        owner_replay,
+        Box::new(AutoApprover),
+        Arc::clone(&updates),
+    )
+    .expect("build_host_session");
+    host.update_caps_resolution(1512, 982);
+    host.update_caps_fps(60);
+    let addr = host.local_addr().expect("local_addr");
+
+    let platform_mock = TestHostPlatformMock::new(
+        Resolution::new(1512, 982),
+        Resolution::new(3024, 1964),
+        vec![crate::platform::PlatformDisplayInfo {
+            id: 2,
+            name: "External 120Hz".to_string(),
+            width: 1920,
+            height: 1080,
+            origin_x: 1512.0,
+            origin_y: 0.0,
+            is_main: false,
+            is_virtual: false,
+        }],
+    );
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let main_hz_calls = Arc::new(AtomicU64::new(0));
+    let t_stop = Arc::clone(&stop_flag);
+    let t_updates = Arc::clone(&updates);
+    let t_anchor = clock_anchor.clone();
+    let t_main_hz_calls = Arc::clone(&main_hz_calls);
+    let host_thread = thread::spawn(move || {
+        // 主屏 60Hz，副屏 (display_id=2) 120Hz；统计主屏刷新率钩子调用次数以防 Detached 500Hz 轮询风暴。
+        let _hz_guard =
+            crate::platform::set_test_display_max_refresh_hz_fn(Arc::new(move |id| match id {
+                None => {
+                    t_main_hz_calls.fetch_add(1, Ordering::AcqRel);
+                    Some(60)
+                }
+                Some(2) => Some(120),
+                _ => None,
+            }));
+        t_anchor.reset_pending();
+        host.accept_and_handshake(Duration::from_secs(5))
+            .expect("accept_and_handshake");
+        drive_ui_host_session_with_media_override(
+            &mut host,
+            &clock,
+            Some(&t_anchor),
+            &t_updates,
+            &AtomicU64::new(0),
+            0,
+            &AtomicU64::new(0),
+            0,
+            &AtomicBool::new(false),
+            &t_stop,
+            &AtomicU8::new(ByeReason::Normal as u8),
+            HostTransportKind::Lan,
+            false,
+            false,
+            &AtomicU64::new(0),
+            None,
+            &mut PersistentOwnerTerminals::new(),
+            Arc::new(Mutex::new(None)),
+            Arc::new(RwLock::new(None)),
+            &AtomicBool::new(true),
+            None,
+            None,
+            Instant::now(),
+            TestHostMediaOverride {
+                native_res: Resolution::new(1512, 982),
+                max_res: Resolution::new(3024, 1964),
+                auto_hidpi: true,
+                hevc_available: true,
+                encode_caps: rc_pipeline::default_codec_capabilities(true),
+                platform: Some(platform_mock),
+            },
+        )
+    });
+
+    let make_client = |sid: u64, req_fps: u32| {
+        let mut ccfg = ClientSessionConfig::new(
+            addr,
+            SessionParams {
+                width: 0,
+                height: 0,
+                fps: req_fps,
+                bitrate_bps: 30_000_000,
+            },
+            sid,
+            Box::new(EmptyInput),
+        );
+        ccfg.handshake_timeout = Duration::from_secs(3);
+        ccfg.connect_timeout = Duration::from_secs(3);
+        ccfg.auth = rc_session::auth::ClientAuthConfig::default();
+        let cclock: SessionClock = Arc::new(|| 0);
+        ClientSession::new(
+            ccfg,
+            DEV_CERT_PEM,
+            DEV_KEY_PEM,
+            DEV_CERT_PEM,
+            "rabbitcontrol",
+            cclock,
+        )
+        .expect("client new")
+    };
+
+    // 1) Client 1 切到 120Hz 副屏并升帧至 120fps，使 host.caps.fps 升为 120。
+    let mut client1 = make_client(8801, 60);
+    client1.connect_and_handshake().expect("client1 handshake");
+    client1
+        .send_tool_message(
+            TOOL_CHANNEL_DISPLAY_CTRL,
+            display_ctrl::encode_display_ctrl(&DisplayControlMsg::SwitchDisplay { display_id: 2 })
+                .unwrap(),
+        )
+        .expect("send SwitchDisplay(2)");
+    client1
+        .send_tool_message(
+            TOOL_CHANNEL_DISPLAY_CTRL,
+            display_ctrl::encode_display_ctrl(&DisplayControlMsg::SetStream {
+                width: 0,
+                height: 0,
+                fps: 120,
+                codec: None,
+            })
+            .unwrap(),
+        )
+        .expect("send SetStream(120fps)");
+
+    let mut saw_sec_120 = false;
+    let dl1 = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < dl1 && !saw_sec_120 {
+        let _ = client1.tick(Duration::from_millis(10), Instant::now());
+        for (ch, payload) in client1.drain_tool_messages() {
+            if ch == TOOL_CHANNEL_DISPLAY_CTRL {
+                if let Some(DisplayControlMsg::Capabilities {
+                    current_fps: 120,
+                    max_fps: 120,
+                    display_width: 1920,
+                    ..
+                }) = display_ctrl::decode_display_ctrl(&payload)
+                {
+                    saw_sec_120 = true;
+                }
+            }
+        }
+    }
+    assert!(saw_sec_120, "client1 must run on 120Hz secondary display");
+    drop(client1);
+
+    // 2) Client 2 以全新 session_id 请求 120fps 顶替会话（零 sleep 重试连接直到 host 进入 Detached）：
+    //    主屏真实刷新率为 60Hz，必须立即夹紧为 60fps 且通告 max_fps == 60。
+    let mut sid = 8802u64;
+    let dl2 = Instant::now() + Duration::from_secs(4);
+    let mut client2 = loop {
+        let mut cand = make_client(sid, 120);
+        sid += 1;
+        match cand.connect_and_handshake() {
+            Ok(_) => break cand,
+            Err(_) if Instant::now() < dl2 => continue,
+            Err(e) => panic!("client2 failed to replace detached session: {e}"),
+        }
+    };
+    let mut saw_main_60 = false;
+    let dl3 = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < dl3 && !saw_main_60 {
+        let _ = client2.tick(Duration::from_millis(10), Instant::now());
+        for (ch, payload) in client2.drain_tool_messages() {
+            if ch == TOOL_CHANNEL_DISPLAY_CTRL {
+                if let Some(DisplayControlMsg::Capabilities {
+                    current_fps,
+                    max_fps,
+                    display_width: 1512,
+                    ..
+                }) = display_ctrl::decode_display_ctrl(&payload)
+                {
+                    assert_eq!(
+                        max_fps, 60,
+                        "Replaced must cap max_fps to main display 60Hz"
+                    );
+                    assert_eq!(
+                        current_fps, 60,
+                        "Replaced must clamp Client 2 stream fps to main display 60Hz"
+                    );
+                    saw_main_60 = true;
+                }
+            }
+        }
+    }
+    assert!(
+        saw_main_60,
+        "Client 2 replacing detached secondary-display session must receive 60Hz main caps"
+    );
+    assert_eq!(
+        main_hz_calls.load(Ordering::Acquire),
+        2,
+        "Detached loop must calibrate main display Hz once on entry + once on Replaced (never per 2ms tick)"
+    );
+
+    let _ = client2.close(ByeReason::Normal);
+    stop_flag.store(true, Ordering::Release);
+    let _ = host_thread.join();
+}
+
+#[test]
+fn client_media_caps_emits_adaptive_caps_when_ceiling_matches_cur_and_clamped_set_stream_is_idempotent(
+) {
+    use super::super::compute_bwe::{
+        process_compute_ceiling_memory, process_monotonic_ms, ComputeCeilingKey,
+        ADAPTIVE_REASON_ENCODE_OVERLOAD_RES,
+    };
+
+    struct CeilingCleanupGuard(ComputeCeilingKey);
+    impl Drop for CeilingCleanupGuard {
+        fn drop(&mut self) {
+            let mut mem = process_compute_ceiling_memory()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            mem.clear_key(&self.0);
+        }
+    }
+
+    // 预写入 H.264 60Hz 算力上限（1512×982@60），与握手初态完全一致（跳过 reconfigure）。
+    let key = ComputeCeilingKey {
+        backing_w: 3024,
+        backing_h: 1964,
+        display_max_hz: 60,
+        codec: rc_encode::Codec::H264,
+    };
+    let _cleanup = CeilingCleanupGuard(key);
+    {
+        let mut mem = process_compute_ceiling_memory()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        mem.record(key, 1512, 982, 60, process_monotonic_ms());
+    }
+
+    let clock: SessionClock = Arc::new(|| 10_000);
+    let fail_hevc = Arc::new(AtomicBool::new(false));
+    let (host, in_tx, out_rx) =
+        build_hidpi_channel_host(Arc::clone(&clock), 1512, 982, 60, 60, fail_hevc);
+    let (stop_flag, driver) = spawn_hidpi_channel_driver(
+        host,
+        clock,
+        TestHostMediaOverride {
+            native_res: Resolution::new(1512, 982),
+            max_res: Resolution::new(3024, 1964),
+            auto_hidpi: true,
+            hevc_available: false,
+            encode_caps: rc_pipeline::default_codec_capabilities(false),
+            platform: None,
+        },
+    );
+
+    let _init = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
+        matches!(m, DisplayControlMsg::Capabilities { .. })
+    });
+
+    // 1) H.264 ClientMediaCaps：unclipped 为 3024×1964@60，被上限夹紧至 1512×982@60（与 cur 一致跳过重建），
+    //    仍必须下发 adaptive_reason="encode_overload_res" + requested_*=3024×1964@60。
+    send_display_ctrl_event(
+        &in_tx,
+        &DisplayControlMsg::ClientMediaCaps {
+            decode_caps: rc_pipeline::default_codec_capabilities(false),
+            refinement_caps: None,
+            pref: crate::codec_selector::CodecSelectionPref::Auto,
+            supports_ext_codec_flags: true,
+        },
+    );
+    let caps1 = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
+        matches!(
+            m,
+            DisplayControlMsg::Capabilities {
+                adaptive_reason: Some(_),
+                ..
+            }
+        )
+    });
+    assert!(
+        caps1.iter().any(|m| matches!(
+            m,
+            DisplayControlMsg::Capabilities {
+                current_width: 1512,
+                current_height: 982,
+                current_fps: 60,
+                adaptive_reason: Some(r),
+                requested_width: Some(3024),
+                requested_height: Some(1964),
+                requested_fps: Some(60),
+                ..
+            } if r == ADAPTIVE_REASON_ENCODE_OVERLOAD_RES
+        )),
+        "capped reconnect matching cur must still emit adaptive_caps: {caps1:?}"
+    );
+
+    // 2) 发送超出 caps.fps=60 的 SetStream(0, 0, 120)：先按 caps.fps 夹紧为 60 == cur.fps，
+    //    命中幂等回放守卫，不得擦除 adaptive_reason 或将流拉回 3024×1964！
+    send_display_ctrl_event(
+        &in_tx,
+        &DisplayControlMsg::SetStream {
+            width: 0,
+            height: 0,
+            fps: 120,
+            codec: None,
+        },
+    );
+    let caps2 = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
+        matches!(m, DisplayControlMsg::Capabilities { .. })
+    });
+    assert!(
+        caps2.iter().any(|m| matches!(
+            m,
+            DisplayControlMsg::Capabilities {
+                current_width: 1512,
+                current_height: 982,
+                current_fps: 60,
+                adaptive_reason: Some(r),
+                ..
+            } if r == ADAPTIVE_REASON_ENCODE_OVERLOAD_RES
+        )),
+        "clamped SetStream(0,0,120) on 60Hz caps must be idempotent and preserve adaptive_caps: {caps2:?}"
     );
 
     stop_flag.store(true, Ordering::Release);

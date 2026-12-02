@@ -884,3 +884,140 @@ pub(super) fn write_mock_signal_frame(stream: &mut std::net::TcpStream, val: &se
     stream.write_all(&frame).expect("write signal frame");
     stream.flush().expect("flush signal frame");
 }
+
+thread_local! {
+    static TEST_COMPUTE_CEILING: std::cell::RefCell<Option<super::super::compute_bwe::ComputeCeilingMemory>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(in crate::host_bridge) fn try_with_test_compute_ceiling<F, R>(f: F) -> Result<R, F>
+where
+    F: FnOnce(&mut super::super::compute_bwe::ComputeCeilingMemory) -> R,
+{
+    let mut f = Some(f);
+    if let Some(res) = TEST_COMPUTE_CEILING.with(|slot| {
+        slot.borrow_mut()
+            .as_mut()
+            .map(|mem| (f.take().expect("closure invoked once"))(mem))
+    }) {
+        Ok(res)
+    } else {
+        Err(f.take().expect("closure not consumed"))
+    }
+}
+
+/// 线程局部算力上限缓存 RAII 隔离守卫：单测在独立 `ComputeCeilingMemory` 中执行，绝不读写进程全局表。
+pub(super) struct CeilingCleanupGuard {
+    prev: Option<super::super::compute_bwe::ComputeCeilingMemory>,
+}
+
+impl CeilingCleanupGuard {
+    pub(super) fn new(
+        _keys: impl IntoIterator<Item = super::super::compute_bwe::ComputeCeilingKey>,
+    ) -> Self {
+        let prev = TEST_COMPUTE_CEILING.with(|slot| {
+            slot.borrow_mut()
+                .replace(super::super::compute_bwe::ComputeCeilingMemory::new())
+        });
+        Self { prev }
+    }
+}
+
+impl Drop for CeilingCleanupGuard {
+    fn drop(&mut self) {
+        TEST_COMPUTE_CEILING.with(|slot| *slot.borrow_mut() = self.prev.take());
+    }
+}
+
+/// 同步构造 [`SessionLoopCtx`] 所需的借用状态容器（零后台驱动线程、零 `thread::sleep`）。
+pub(super) struct TestSessionLoopDeps {
+    pub(super) clock: SessionClock,
+    pub(super) updates: BoundedHostUpdateQueue,
+    pub(super) password_version: AtomicU64,
+    pub(super) config_version: AtomicU64,
+    pub(super) disconnect_flag: AtomicBool,
+    pub(super) stop_flag: AtomicBool,
+    pub(super) close_reason: AtomicU8,
+    pub(super) lock_screen_count: AtomicU64,
+    pub(super) owner_terminals: PersistentOwnerTerminals,
+    pub(super) wake_guard: SharedWakeGuard,
+    pub(super) file_transfer_dir: SharedFileTransferDir,
+    pub(super) allow_assist_file_transfer: AtomicBool,
+}
+
+impl TestSessionLoopDeps {
+    pub(super) fn new(clock: SessionClock) -> Self {
+        Self {
+            clock,
+            updates: BoundedHostUpdateQueue::new(HOST_UPDATE_CHANNEL_CAP),
+            password_version: AtomicU64::new(0),
+            config_version: AtomicU64::new(0),
+            disconnect_flag: AtomicBool::new(false),
+            stop_flag: AtomicBool::new(false),
+            close_reason: AtomicU8::new(ByeReason::Normal as u8),
+            lock_screen_count: AtomicU64::new(0),
+            owner_terminals: PersistentOwnerTerminals::new(),
+            wake_guard: Arc::new(Mutex::new(None)),
+            file_transfer_dir: Arc::new(RwLock::new(None)),
+            allow_assist_file_transfer: AtomicBool::new(true),
+        }
+    }
+
+    pub(super) fn make_ctx<'a>(
+        &'a mut self,
+        host: &'a mut HostSession,
+        media_override: TestHostMediaOverride,
+    ) -> SessionLoopCtx<'a> {
+        SessionLoopCtx::new(
+            host,
+            &self.clock,
+            None,
+            &self.updates,
+            &self.password_version,
+            0,
+            &self.config_version,
+            0,
+            &self.disconnect_flag,
+            &self.stop_flag,
+            &self.close_reason,
+            HostTransportKind::Lan,
+            false,
+            false,
+            &self.lock_screen_count,
+            None,
+            &mut self.owner_terminals,
+            Arc::clone(&self.wake_guard),
+            Arc::clone(&self.file_transfer_dir),
+            &self.allow_assist_file_transfer,
+            None,
+            None,
+            Instant::now(),
+            HostAudioManager::new(false),
+            None,
+            None,
+            Some(media_override),
+        )
+    }
+}
+
+/// 同步刷新 `SessionLoopCtx` 出站显示控制通道并非阻塞取出全部已发送的 [`DisplayControlMsg`]。
+pub(super) fn flush_and_drain_display_ctrl(
+    ctx: &mut SessionLoopCtx<'_>,
+    out_rx: &mpsc::Receiver<Vec<u8>>,
+) -> Vec<DisplayControlMsg> {
+    let mut tools_busy = false;
+    let _ = ctx.flush_outgoing_tools_and_media(&mut tools_busy);
+    let mut msgs = Vec::new();
+    while let Ok(raw) = out_rx.try_recv() {
+        if let Ok(rc_session::proto::ControlMessage::ToolChannel {
+            channel: TOOL_CHANNEL_DISPLAY_CTRL,
+            payload,
+        }) = rc_session::proto::ControlMessage::decode(&raw)
+        {
+            if let Some(msg) = display_ctrl::decode_display_ctrl(&payload) {
+                msgs.push(msg);
+            }
+        }
+    }
+    msgs
+}

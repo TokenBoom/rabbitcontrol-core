@@ -11,7 +11,8 @@ use crate::codec_selector::{self, HostCodecNegotiator, ResolutionTier};
 use crate::display_ctrl::{self, DisplayControlMsg, DisplayDescriptor, DisplayPreset};
 
 use super::pipeline_factory::{
-    compute_hidpi_stream_target_with_cap, host_hardware_display_backing, host_hardware_display_caps,
+    compute_hidpi_stream_target_with_dims, host_hardware_display_backing,
+    host_hardware_display_caps,
 };
 #[cfg(test)]
 use super::tests::mock::TestHostPlatformMock;
@@ -256,7 +257,16 @@ fn host_supported_codecs(
     out
 }
 
-/// 编码当前被控端 `DisplayControlMsg::Capabilities` 载荷（含非对称能力明细、扩展标志位声明、权威编解码代次与静止补帧流纪元）。
+/// 随 `DisplayControlMsg::Capabilities` 下发的算力自适应降档元数据快照。
+#[derive(Debug, Clone, Default)]
+pub(super) struct AdaptiveCapsMeta {
+    pub(super) adaptive_reason: Option<String>,
+    pub(super) requested_width: Option<u32>,
+    pub(super) requested_height: Option<u32>,
+    pub(super) requested_fps: Option<u32>,
+}
+
+/// 编码当前被控端 `DisplayControlMsg::Capabilities` 载荷（含非对称能力明细、扩展标志位声明、权威编解码代次、静止补帧流纪元与算力自适应状态）。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn encode_host_display_caps(
     host: &HostSession,
@@ -269,6 +279,7 @@ pub(super) fn encode_host_display_caps(
     negotiator: &HostCodecNegotiator,
     hardware_media_active: bool,
     still_stream_epoch: u64,
+    adaptive: &AdaptiveCapsMeta,
 ) -> Option<Vec<u8>> {
     let cur = host.negotiated()?;
     let tier = ResolutionTier::from_dimensions(cur.width, cur.height);
@@ -303,6 +314,10 @@ pub(super) fn encode_host_display_caps(
         display_width: active_display_logical.width,
         display_height: active_display_logical.height,
         display_hidpi,
+        adaptive_reason: adaptive.adaptive_reason.clone(),
+        requested_width: adaptive.requested_width,
+        requested_height: adaptive.requested_height,
+        requested_fps: adaptive.requested_fps,
     })
 }
 
@@ -359,13 +374,13 @@ pub(super) fn handle_codec_fallback_hidpi(
     }
     if auto_hidpi_active {
         if let Some(cur) = host.negotiated() {
-            let negotiated_cap = codec_negotiator.negotiated_max_pixel_rate(actual_codec);
-            let fb_res = compute_hidpi_stream_target_with_cap(
+            let negotiated_dims = codec_negotiator.negotiated_max_dimensions(actual_codec);
+            let fb_res = compute_hidpi_stream_target_with_dims(
                 session_native_res,
                 Some(session_max_res),
                 cur.fps,
                 actual_codec,
-                negotiated_cap,
+                negotiated_dims,
             );
             if (fb_res.width, fb_res.height) != (cur.width, cur.height) {
                 let _ = host.reconfigure_stream_with_codec(

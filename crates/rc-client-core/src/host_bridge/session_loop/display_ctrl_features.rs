@@ -14,7 +14,7 @@ use super::super::types::MAX_VIRTUAL_DISPLAYS_PER_SESSION;
 use super::{HostMouseMode, SessionLoopCtx};
 
 impl SessionLoopCtx<'_> {
-    pub(super) fn dispatch_display_ctrl_msg(&mut self, mut payload: Vec<u8>) {
+    pub(in crate::host_bridge) fn dispatch_display_ctrl_msg(&mut self, mut payload: Vec<u8>) {
         let decoded = display_ctrl::decode_display_ctrl(&payload);
         if matches!(
             &decoded,
@@ -261,6 +261,7 @@ impl SessionLoopCtx<'_> {
             self.pending_display_tx.push_transient(p);
         }
         if hevc_fell_back {
+            self.reset_compute_bwe_for_change(None, true);
             if let Some(n) = self.host.negotiated() {
                 self.still_refine.on_stream_reset(n.width, n.height);
             }
@@ -343,6 +344,7 @@ impl SessionLoopCtx<'_> {
             self.pending_display_tx.push_transient(p);
         }
         if hevc_fell_back {
+            self.reset_compute_bwe_for_change(None, true);
             if let Some(n) = self.host.negotiated() {
                 self.still_refine.on_stream_reset(n.width, n.height);
             }
@@ -361,11 +363,14 @@ impl SessionLoopCtx<'_> {
             let prev_max = self.session_max_res;
             let prev_auto_hidpi = self.auto_hidpi_active;
             let prev_display_hidpi = self.session_display_hidpi;
+            let prev_caps_fps = self.host.caps().fps;
+            let prev_ceiling_key = self.current_compute_ceiling_key(self.host.active_codec());
             let next_active = if target.is_main {
                 None
             } else {
                 Some(target.id)
             };
+            let next_max_fps = self.query_display_max_fps(next_active);
             let disp_res = Resolution::new(target.width, target.height).to_even();
             let (next_max, next_auto_hidpi, next_display_hidpi) = if target.is_main {
                 #[cfg(test)]
@@ -441,10 +446,17 @@ impl SessionLoopCtx<'_> {
             };
             self.host
                 .set_capture_options(next_active, self.shows_cursor);
+            self.host.update_caps_fps(next_max_fps);
             let prev_codec = self.host.active_codec();
             let reconfig_ok = if let Some(cur) = self.host.negotiated() {
+                let target_fps = cur.fps.min(next_max_fps);
                 let target_stream_res = if next_auto_hidpi {
-                    self.compute_session_hidpi_target(disp_res, Some(next_max), cur.fps, prev_codec)
+                    self.compute_session_hidpi_target(
+                        disp_res,
+                        Some(next_max),
+                        target_fps,
+                        prev_codec,
+                    )
                 } else {
                     disp_res
                 };
@@ -452,7 +464,7 @@ impl SessionLoopCtx<'_> {
                     .force_reconfigure_stream(
                         target_stream_res.width,
                         target_stream_res.height,
-                        Some(cur.fps),
+                        Some(target_fps),
                         Some(next_max),
                         None,
                     )
@@ -477,6 +489,7 @@ impl SessionLoopCtx<'_> {
                     &mut self.hevc_runtime_failed,
                     &mut self.codec_negotiator,
                 );
+                self.reset_compute_bwe_for_change(Some(prev_ceiling_key), true);
                 self.host.set_injector_screen_bounds(
                     target.origin_x,
                     target.origin_y,
@@ -518,6 +531,7 @@ impl SessionLoopCtx<'_> {
                     &self.codec_negotiator,
                     self.hardware_media_active,
                     self.still_refine.stream_epoch(),
+                    &self.adaptive_caps,
                 ) {
                     self.pending_display_tx.set_caps(cp);
                 }
@@ -527,6 +541,7 @@ impl SessionLoopCtx<'_> {
                 self.session_max_res = prev_max;
                 self.auto_hidpi_active = prev_auto_hidpi;
                 self.session_display_hidpi = prev_display_hidpi;
+                self.host.update_caps_fps(prev_caps_fps);
                 self.host
                     .set_capture_options(prev_active, self.shows_cursor);
             }
@@ -597,6 +612,9 @@ impl SessionLoopCtx<'_> {
                 let prev_native = self.session_native_res;
                 let prev_max = self.session_max_res;
                 let prev_display_hidpi = self.session_display_hidpi;
+                let prev_caps_fps = self.host.caps().fps;
+                let prev_ceiling_key = self.current_compute_ceiling_key(self.host.active_codec());
+                let next_max_fps = self.query_display_max_fps(Some(resolved.id));
                 let vres = Resolution::new(resolved.width, resolved.height).to_even();
                 let next_max = if hidpi {
                     Resolution::new(
@@ -617,13 +635,15 @@ impl SessionLoopCtx<'_> {
                     hidpi && next_max.width > vres.width && next_max.height > vres.height;
                 self.host
                     .set_capture_options(Some(resolved.id), self.shows_cursor);
+                self.host.update_caps_fps(next_max_fps);
                 let prev_codec = self.host.active_codec();
                 let switch_res = if let Some(cur) = self.host.negotiated() {
+                    let target_fps = cur.fps.min(next_max_fps);
                     self.host
                         .force_reconfigure_stream(
                             vres.width,
                             vres.height,
-                            Some(cur.fps),
+                            Some(target_fps),
                             Some(next_max),
                             None,
                         )
@@ -649,6 +669,7 @@ impl SessionLoopCtx<'_> {
                             &mut self.hevc_runtime_failed,
                             &mut self.codec_negotiator,
                         );
+                        self.reset_compute_bwe_for_change(Some(prev_ceiling_key), true);
                         self.host.set_injector_screen_bounds(
                             resolved.origin_x,
                             resolved.origin_y,
@@ -675,6 +696,7 @@ impl SessionLoopCtx<'_> {
                             &self.codec_negotiator,
                             self.hardware_media_active,
                             self.still_refine.stream_epoch(),
+                            &self.adaptive_caps,
                         ) {
                             self.pending_display_tx.set_caps(cp);
                         }
@@ -685,6 +707,7 @@ impl SessionLoopCtx<'_> {
                         self.session_native_res = prev_native;
                         self.session_max_res = prev_max;
                         self.session_display_hidpi = prev_display_hidpi;
+                        self.host.update_caps_fps(prev_caps_fps);
                         self.host
                             .set_capture_options(prev_active, self.shows_cursor);
                         if let Some(ep) = display_ctrl::encode_display_ctrl(
@@ -730,8 +753,11 @@ impl SessionLoopCtx<'_> {
                 self.hw_cleanup.virtual_display_count.saturating_sub(1);
         }
         if removed && was_active {
+            let prev_ceiling_key = self.current_compute_ceiling_key(self.host.active_codec());
+            let next_max_fps = self.query_display_max_fps(None);
             self.active_display_id = None;
             self.host.set_capture_options(None, self.shows_cursor);
+            self.host.update_caps_fps(next_max_fps);
             #[cfg(test)]
             let ((main_native, main_max), next_auto_hidpi) = match self.media_override {
                 Some(ref ov) => (
@@ -780,11 +806,12 @@ impl SessionLoopCtx<'_> {
             );
             if let Some(cur) = self.host.negotiated() {
                 let prev_codec = self.host.active_codec();
+                let target_fps = cur.fps.min(next_max_fps);
                 let target_stream_res = if next_auto_hidpi {
                     self.compute_session_hidpi_target(
                         main_native,
                         Some(self.session_max_res),
-                        cur.fps,
+                        target_fps,
                         prev_codec,
                     )
                 } else {
@@ -793,7 +820,7 @@ impl SessionLoopCtx<'_> {
                 let _ = self.host.force_reconfigure_stream(
                     target_stream_res.width,
                     target_stream_res.height,
-                    Some(cur.fps),
+                    Some(target_fps),
                     Some(self.session_max_res),
                     None,
                 );
@@ -807,6 +834,7 @@ impl SessionLoopCtx<'_> {
                     &mut self.codec_negotiator,
                 );
             }
+            self.reset_compute_bwe_for_change(Some(prev_ceiling_key), true);
             let presets = build_hardware_display_presets(
                 self.prefer_hardware,
                 self.hardware_video_active,
@@ -826,6 +854,7 @@ impl SessionLoopCtx<'_> {
                 &self.codec_negotiator,
                 self.hardware_media_active,
                 self.still_refine.stream_epoch(),
+                &self.adaptive_caps,
             ) {
                 self.pending_display_tx.set_caps(cp);
             }

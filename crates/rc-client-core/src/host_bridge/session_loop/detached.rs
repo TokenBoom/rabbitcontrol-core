@@ -8,9 +8,10 @@ use rc_tools::{PortMapHostEngine, TerminalHostEngine};
 use crate::codec_selector::HostCodecNegotiator;
 use crate::display_ctrl::{self, DisplayControlMsg};
 
+use super::super::compute_bwe::{process_monotonic_ms, ComputeBweController, HostResolutionPolicy};
 use super::super::media_aux::{
     build_hardware_display_presets, compute_host_display_bounds, encode_host_display_caps,
-    spawn_wallpaper_fetcher,
+    spawn_wallpaper_fetcher, AdaptiveCapsMeta,
 };
 use super::super::queues::{
     build_active_controller_session, emit_peer_connected, publish_active_controller, unix_now_ms,
@@ -85,6 +86,15 @@ impl SessionLoopCtx<'_> {
         if let Some(anchor) = self.clock_anchor {
             anchor.reanchor_next_build.store(true, Ordering::Release);
         }
+        // 进入 Detached 接受潜在新会话顶替前仅执行一次主屏刷新率校准（禁止在 2ms/500Hz Detached 循环内反复跨 IPC 查屏），
+        // 避免旧会话切过副屏/虚拟屏导致新控制端 Hello 握手用陈旧 caps.fps 协商。
+        if !self.detached_caps_calibrated {
+            let main_max_fps = self.query_display_max_fps(None);
+            if self.host.caps().fps != main_max_fps {
+                self.host.update_caps_fps(main_max_fps);
+            }
+            self.detached_caps_calibrated = true;
+        }
         let now_us = u64::from((self.clock)());
         let detach_res = self.host.tick_detached(now_us);
         let factory_consumed_reanchor = self
@@ -120,16 +130,24 @@ impl SessionLoopCtx<'_> {
 
     fn on_detached_resumed(&mut self) {
         self.epoch_reanchored_in_detached = false;
+        self.detached_caps_calibrated = false;
         self.host.reset_clipboard_epoch();
         self.last_busy = true;
         self.pending_display_tx.clear();
         self.still_refine.on_input_event();
+        self.compute_bwe
+            .reset_for_stream_change(process_monotonic_ms(), false);
         self.last_cursor_visible = None;
         self.last_cursor_shape_id = None;
         self.last_cursor_scale_pct = None;
         self.sent_cursor_shape_ids.clear();
         self.sent_cursor_shape_order.clear();
         self.last_cursor_poll_at = Instant::now() - std::time::Duration::from_millis(50);
+        // 原会话恢复（Resumed）仍停留在既有 active_display_id，同步恢复对应显示器的 caps.fps。
+        if self.active_display_id.is_some() {
+            let active_max_fps = self.query_display_max_fps(self.active_display_id);
+            self.host.update_caps_fps(active_max_fps);
+        }
         self.push_session_display_caps();
         if let Some(mmp) = display_ctrl::encode_display_ctrl(&DisplayControlMsg::MouseModeState {
             mode: self.mouse_mode.as_str().to_string(),
@@ -197,6 +215,7 @@ impl SessionLoopCtx<'_> {
         // 新会话落成（含 70 分钟 Bye(Refresh) 跨纪元重建）：确保时钟原点已重锚
         // 且被控端 8s 失活看门狗与刷新基准以新纪元零点起算。
         self.epoch_reanchored_in_detached = false;
+        self.detached_caps_calibrated = false;
         self.session_started_at = Instant::now();
         if !factory_consumed_reanchor {
             if let Some(anchor) = self.clock_anchor {
@@ -221,6 +240,11 @@ impl SessionLoopCtx<'_> {
         self.sent_cursor_shape_order.clear();
         self.last_cursor_poll_at = Instant::now() - std::time::Duration::from_millis(50);
         self.host.set_capture_options(None, false);
+        let main_max_fps = self.query_display_max_fps(None);
+        self.host.update_caps_fps(main_max_fps);
+        self.resolution_policy = HostResolutionPolicy::NativeExact;
+        self.adaptive_caps = AdaptiveCapsMeta::default();
+        self.compute_bwe = ComputeBweController::new();
         self.display_mode_session.restore();
         let main_origin = if self.hw_display_ops_active {
             self.list_session_displays()
@@ -315,12 +339,13 @@ impl SessionLoopCtx<'_> {
                 && self.session_max_res.width > self.session_native_res.width
                 && self.session_max_res.height > self.session_native_res.height;
         }
-        if had_privacy_curtain {
+        let exceeds_main_fps = self.host.negotiated().is_some_and(|c| c.fps > main_max_fps);
+        if had_privacy_curtain || exceeds_main_fps {
             if let Some(cur) = self.host.negotiated() {
                 let _ = self.host.force_reconfigure_stream(
                     cur.width,
                     cur.height,
-                    Some(cur.fps),
+                    Some(cur.fps.min(main_max_fps)),
                     Some(self.session_max_res),
                     None,
                 );
@@ -342,6 +367,7 @@ impl SessionLoopCtx<'_> {
             &self.codec_negotiator,
             self.hardware_media_active,
             self.still_refine.stream_epoch(),
+            &self.adaptive_caps,
         ) {
             self.pending_display_tx.set_caps(payload);
         }

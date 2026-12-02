@@ -23,12 +23,18 @@ use crate::codec_selector::{self, HostCodecNegotiator, NetworkHint};
 use crate::display_ctrl::{self, DisplayControlMsg};
 
 use super::audio_bwe::{HostAudioManager, RelayBitrateController};
+use super::compute_bwe::{
+    process_monotonic_ms, with_compute_ceiling_memory, ComputeBweController,
+    ComputeBweStreamContext, ComputeCeilingKey, HostResolutionPolicy,
+};
 use super::media_aux::{
     build_hardware_display_presets, build_session_display_caps_params, compute_host_display_bounds,
-    encode_host_display_caps, encode_host_displays_state, HostDisplayModeSession,
+    encode_host_display_caps, encode_host_displays_state, AdaptiveCapsMeta, HostDisplayModeSession,
     HostHardwareCleanupGuard, MidSessionWakeDriver, WakeGuardReleaser,
 };
-use super::pipeline_factory::{host_hardware_display_backing, HostClockAnchor};
+use super::pipeline_factory::{
+    host_hardware_display_backing, host_hardware_display_max_fps, HostClockAnchor,
+};
 use super::queues::{
     build_active_controller_session, clear_active_controllers, publish_active_controller,
     unix_now_ms, BoundedHostUpdateQueue, BoundedRelayIncomingQueue, BusyLanRejectWorker,
@@ -128,6 +134,7 @@ pub(super) struct SessionLoopCtx<'a> {
     pub(super) force_disconnected: bool,
     pub(super) last_preempt_check: Instant,
     pub(super) epoch_reanchored_in_detached: bool,
+    pub(super) detached_caps_calibrated: bool,
 
     pub(super) file_worker: FileHostWorker,
     pub(super) guest_term_host: TerminalHostEngine,
@@ -148,6 +155,9 @@ pub(super) struct SessionLoopCtx<'a> {
     pub(super) original_native_res: Option<Resolution>,
     pub(super) wallpaper_rx: Option<mpsc::Receiver<Vec<u8>>>,
     pub(super) auto_hidpi_active: bool,
+    pub(super) resolution_policy: HostResolutionPolicy,
+    pub(super) compute_bwe: ComputeBweController,
+    pub(super) adaptive_caps: AdaptiveCapsMeta,
     pub(super) host_encode_caps: Vec<rc_pipeline::CodecCapability>,
     pub(super) codec_negotiator: HostCodecNegotiator,
     pub(super) host_refinement_supported: bool,
@@ -202,13 +212,152 @@ impl<'a> SessionLoopCtx<'a> {
         fps: u32,
         codec: rc_encode::Codec,
     ) -> Resolution {
-        super::pipeline_factory::compute_hidpi_stream_target_with_cap(
+        super::pipeline_factory::compute_hidpi_stream_target_with_dims(
             logical,
             backing,
             fps,
             codec,
-            self.codec_negotiator.negotiated_max_pixel_rate(codec),
+            self.codec_negotiator.negotiated_max_dimensions(codec),
         )
+    }
+
+    pub(super) fn query_display_max_fps(&self, display_id: Option<u32>) -> u32 {
+        if let Some(hz) = host_hardware_display_max_fps(self.prefer_hardware, display_id) {
+            return hz;
+        }
+        #[cfg(test)]
+        if self.test_platform.is_some() {
+            if let Some(hz) = crate::platform::display_max_refresh_hz(display_id) {
+                return hz.clamp(1, 380);
+            }
+        }
+        if self.prefer_hardware {
+            380
+        } else {
+            self.host.caps().fps.max(1)
+        }
+    }
+
+    pub(super) fn current_compute_ceiling_key(&self, codec: rc_encode::Codec) -> ComputeCeilingKey {
+        ComputeCeilingKey {
+            backing_w: self.session_max_res.width,
+            backing_h: self.session_max_res.height,
+            display_max_hz: self.host.caps().fps.max(1),
+            codec,
+        }
+    }
+
+    pub(super) fn reset_compute_bwe_for_change(
+        &mut self,
+        extra_clear_key: Option<ComputeCeilingKey>,
+        clear_cooldown: bool,
+    ) {
+        let now_ms = process_monotonic_ms();
+        self.compute_bwe
+            .reset_for_stream_change(now_ms, clear_cooldown);
+        if clear_cooldown {
+            self.adaptive_caps = AdaptiveCapsMeta::default();
+            let cur_key = self.current_compute_ceiling_key(self.host.active_codec());
+            with_compute_ceiling_memory(|mem| {
+                mem.clear_key(&cur_key);
+                if let Some(other) = extra_clear_key {
+                    if other != cur_key {
+                        mem.clear_key(&other);
+                    }
+                }
+            });
+        }
+    }
+
+    pub(super) fn poll_compute_bwe(&mut self) {
+        if self.host.is_media_paused() || !self.host.has_pipeline() {
+            return;
+        }
+        let Some((pipeline_gen, snap)) = self.host.compute_bwe_snapshot() else {
+            return;
+        };
+        self.poll_compute_bwe_with_sample(pipeline_gen, snap, process_monotonic_ms());
+    }
+
+    pub(super) fn poll_compute_bwe_with_sample(
+        &mut self,
+        pipeline_gen: u64,
+        snap: rc_pipeline::HostComputeBweSnapshot,
+        now_ms: u64,
+    ) {
+        let Some(cur) = self.host.negotiated() else {
+            return;
+        };
+        let stream_ctx = ComputeBweStreamContext {
+            cur_width: cur.width,
+            cur_height: cur.height,
+            cur_fps: cur.fps,
+            native_logical_width: self.session_native_res.width,
+            native_logical_height: self.session_native_res.height,
+            is_hidpi: self.session_display_hidpi,
+            policy: self.resolution_policy,
+        };
+        let Some(step) = self
+            .compute_bwe
+            .poll(pipeline_gen, snap, now_ms, stream_ctx)
+        else {
+            return;
+        };
+        let prev_codec = self.host.active_codec();
+        let prev_ceiling_key = self.current_compute_ceiling_key(prev_codec);
+        let req_w = self.adaptive_caps.requested_width.unwrap_or(cur.width);
+        let req_h = self.adaptive_caps.requested_height.unwrap_or(cur.height);
+        let req_fps = self.adaptive_caps.requested_fps.unwrap_or(cur.fps);
+        match self.host.reconfigure_stream(
+            step.target_width,
+            step.target_height,
+            Some(step.target_fps),
+            Some(self.session_max_res),
+        ) {
+            Ok(actual) => {
+                let actual_codec = self.host.active_codec();
+                if actual_codec != prev_codec {
+                    let fail_target = crate::codec_selector::StreamTarget {
+                        width: step.target_width,
+                        height: step.target_height,
+                        fps: step.target_fps,
+                    };
+                    let net_hint = self.current_net_hint();
+                    let _ = self.codec_negotiator.on_encode_failure(
+                        prev_codec,
+                        "compute bwe step-down encoder fallback",
+                        actual_codec,
+                        fail_target,
+                        net_hint,
+                    );
+                    if prev_codec == rc_encode::Codec::Hevc {
+                        self.hevc_runtime_failed = true;
+                    }
+                    self.codec_negotiator.bump_generation();
+                    self.reset_compute_bwe_for_change(Some(prev_ceiling_key), true);
+                } else {
+                    self.adaptive_caps = AdaptiveCapsMeta {
+                        adaptive_reason: Some(step.reason.to_string()),
+                        requested_width: Some(req_w),
+                        requested_height: Some(req_h),
+                        requested_fps: Some(req_fps),
+                    };
+                    let key = self.current_compute_ceiling_key(actual_codec);
+                    with_compute_ceiling_memory(|mem| {
+                        mem.record(key, actual.width, actual.height, actual.fps, now_ms);
+                    });
+                }
+                self.still_refine
+                    .on_stream_reset(actual.width, actual.height);
+                self.push_session_display_caps();
+            }
+            Err(err) => {
+                eprintln!(
+                    "[rc-ui-host] 算力自适应降档 ({}x{}@{}fps, {}) 失败: {err}",
+                    step.target_width, step.target_height, step.target_fps, step.reason
+                );
+            }
+        }
     }
 
     pub(super) fn current_net_hint(&self) -> NetworkHint {
@@ -275,13 +424,14 @@ impl<'a> SessionLoopCtx<'a> {
             &self.codec_negotiator,
             self.hardware_media_active,
             self.still_refine.stream_epoch(),
+            &self.adaptive_caps,
         ) {
             self.pending_display_tx.set_caps(caps_payload);
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn new(
+    pub(super) fn new(
         host: &'a mut HostSession,
         clock: &'a SessionClock,
         clock_anchor: Option<&'a HostClockAnchor>,
@@ -536,6 +686,7 @@ impl<'a> SessionLoopCtx<'a> {
             force_disconnected: false,
             last_preempt_check: Instant::now(),
             epoch_reanchored_in_detached: false,
+            detached_caps_calibrated: false,
             file_worker,
             guest_term_host,
             use_owner_terminals,
@@ -554,6 +705,9 @@ impl<'a> SessionLoopCtx<'a> {
             original_native_res,
             wallpaper_rx,
             auto_hidpi_active,
+            resolution_policy: HostResolutionPolicy::NativeExact,
+            compute_bwe: ComputeBweController::new(),
+            adaptive_caps: AdaptiveCapsMeta::default(),
             host_encode_caps,
             codec_negotiator,
             host_refinement_supported,
@@ -623,6 +777,7 @@ impl<'a> SessionLoopCtx<'a> {
             &self.codec_negotiator,
             self.hardware_media_active,
             self.still_refine.stream_epoch(),
+            &self.adaptive_caps,
         ) {
             self.pending_display_tx.set_caps(payload);
         }
@@ -693,6 +848,7 @@ impl<'a> SessionLoopCtx<'a> {
         self.sync_controller_meta();
         self.update_still_refine_on_tick(&r);
         self.check_encode_overload_fallback();
+        self.poll_compute_bwe();
         self.poll_relay_bitrate();
         self.poll_audio_and_wallpaper();
 

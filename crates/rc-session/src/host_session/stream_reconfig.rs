@@ -107,7 +107,7 @@ impl HostSession {
         let target_bitrate = self.current_bitrate.unwrap_or(cur.bitrate_bps);
         let mut pcfg = self.cfg.pipeline.clone();
         pcfg.resolution = rc_types::Resolution::new(cur.width, cur.height);
-        pcfg.fps = cur.fps;
+        pcfg.fps = cur.fps.clamp(1, self.cfg.caps.fps.max(1));
         pcfg.bitrate_bps = target_bitrate;
         pcfg.codec = self.active_codec;
         pcfg.display_id = self.target_display_id;
@@ -211,7 +211,7 @@ impl HostSession {
         }
         self.pipeline = Some(pipeline);
         self.pipeline_alive = true;
-        self.pipeline_generation += 1;
+        self.pipeline_generation = self.pipeline_generation.saturating_add(1);
         self.media_paused = false;
         self.last_frame_sent_at = None;
         self.last_frame_sent_tx_dropped = 0;
@@ -418,6 +418,7 @@ impl HostSession {
                     }
                     session.pipeline = Some(restored);
                     session.pipeline_alive = true;
+                    session.pipeline_generation = session.pipeline_generation.saturating_add(1);
                     session.active_codec = prev_codec;
                     session.target_display_id = prev_pcfg.display_id;
                     session.target_shows_cursor = prev_pcfg.shows_cursor;
@@ -516,7 +517,7 @@ impl HostSession {
         };
         self.pipeline = Some(pipeline);
         self.pipeline_alive = true;
-        self.pipeline_generation += 1;
+        self.pipeline_generation = self.pipeline_generation.saturating_add(1);
         self.negotiated = Some(new_params);
         self.last_frame_sent_at = None;
         self.last_frame_sent_tx_dropped = 0;

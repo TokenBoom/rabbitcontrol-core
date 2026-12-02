@@ -191,9 +191,9 @@ pub struct HostSession {
     resume_window: ResumeWindow,
     /// 断线/重连统计。
     rstats: ReconnectStats,
-    /// 管线代数：每建一次管线 +1（窗口内 resume 不变；「管线不拆」的
-    /// 可观测判据）。
-    pipeline_generation: u32,
+    /// 管线代数：每创建/替换/重建一次管线严格递增 +1（窗口内 resume 不变；
+    /// 供重连复用判定及算力自适应跨代重置检测使用）。
+    pipeline_generation: u64,
     /// 管线存活标记：build 后 true、按红线拆除后 false（管线引用本身
     /// 保留供停机账目查询，不能用 `pipeline.is_some()` 当存活判据）。
     pipeline_alive: bool,
@@ -1034,6 +1034,17 @@ impl HostSession {
             .as_ref()
             .filter(|_| self.pipeline_alive)
             .map(HostPipeline::diag_snapshot)
+    }
+
+    /// 活跃媒体管线的算力自适应（Compute-BWE）纯只读快照与当前管线代次（无活跃管线时返回 `None`）。
+    ///
+    /// 严格零副作用，绝不影响 [`Self::pipeline_diag_snapshot`] 的 1Hz 窗口峰值统计；
+    /// 调用方通过比对返回的 `generation` 识别管线重建，防止跨代差值倒退或误判。
+    pub fn compute_bwe_snapshot(&self) -> Option<(u64, rc_pipeline::HostComputeBweSnapshot)> {
+        self.pipeline
+            .as_ref()
+            .filter(|_| self.pipeline_alive)
+            .map(|p| (self.pipeline_generation(), p.compute_bwe_snapshot()))
     }
 
     /// 逐帧批量发送数据报（尽力，零拷贝移交所有权）：单锁入队整帧并合并唤醒；连接已断时停止（S7）。

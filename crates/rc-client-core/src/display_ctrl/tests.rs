@@ -142,11 +142,15 @@ fn encode_decode_roundtrip_and_size_limit() {
         display_width: 1512,
         display_height: 982,
         display_hidpi: true,
+        adaptive_reason: Some("encode_overload_fps".to_string()),
+        requested_width: Some(3024),
+        requested_height: Some(1964),
+        requested_fps: Some(120),
     };
     let encoded_caps = encode_display_ctrl(&caps).expect("encode capabilities");
     assert_eq!(decode_display_ctrl(&encoded_caps), Some(caps));
 
-    // 兼容旧版缺少 `presets` / `current_codec` / `supported_codecs` 及非对称能力扩展字段的 JSON
+    // 兼容旧版缺少 `presets` / `current_codec` / `supported_codecs` 及非对称能力/算力自适应扩展字段的 JSON
     let legacy_json = serde_json::json!({
         "kind": "capabilities",
         "current_width": 1920,
@@ -185,6 +189,10 @@ fn encode_decode_roundtrip_and_size_limit() {
             display_width: 0,
             display_height: 0,
             display_hidpi: false,
+            adaptive_reason: None,
+            requested_width: None,
+            requested_height: None,
+            requested_fps: None,
         }
     );
 
@@ -447,18 +455,18 @@ fn high_refresh_advisory_matches_m1_pro_sweet_spots() {
         (Some(1920), Some(1200))
     );
 
-    // 3840×2160@120（995.3M > 750M）：已是 HEVC → HevcOverBudget + 推荐 3024×1964
+    // 3840×2160@120 HEVC：不再触发静态 750M 假高载告警（真实过载由 Compute-BWE 动态上报）。
     let uhd_hevc =
         evaluate_high_refresh_advisory(3840, 2160, 120, StreamCodec::Hevc, true, true, &mbp_modes);
-    assert_eq!(uhd_hevc.level, HighRefreshLevel::AboveSweetSpot);
-    assert_eq!(uhd_hevc.reason, HighRefreshReason::HevcOverBudget);
+    assert_eq!(uhd_hevc.level, HighRefreshLevel::Optimal);
+    assert_eq!(uhd_hevc.reason, HighRefreshReason::Optimal);
     assert!(!uhd_hevc.can_enable_hevc);
     assert_eq!(
         (uhd_hevc.recommended_width, uhd_hevc.recommended_height),
-        (Some(3024), Some(1964))
+        (None, None)
     );
 
-    // 跨端协商上限为 600M（如移动端 600M HEVC 解码能力）时，3024×1964@120 (712.7M > 600M) 应标为 AboveSweetSpot
+    // 传入旧版 600M HEVC 像素率上限时同样不再产生静态假高载提示。
     let mobile_capped = evaluate_high_refresh_advisory_with_cap(
         3024,
         1964,
@@ -469,14 +477,14 @@ fn high_refresh_advisory_matches_m1_pro_sweet_spots() {
         &mbp_modes,
         Some(600_000_000),
     );
-    assert_eq!(mobile_capped.level, HighRefreshLevel::AboveSweetSpot);
-    assert_eq!(mobile_capped.reason, HighRefreshReason::HevcOverBudget);
+    assert_eq!(mobile_capped.level, HighRefreshLevel::Optimal);
+    assert_eq!(mobile_capped.reason, HighRefreshReason::Optimal);
     assert_eq!(
         (
             mobile_capped.recommended_width,
             mobile_capped.recommended_height
         ),
-        (Some(2560), Some(1600))
+        (None, None)
     );
 }
 

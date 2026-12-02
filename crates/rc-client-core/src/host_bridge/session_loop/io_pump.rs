@@ -496,7 +496,10 @@ impl SessionLoopCtx<'_> {
         }
     }
 
-    pub(super) fn flush_outgoing_tools_and_media(&mut self, tools_busy: &mut bool) -> bool {
+    pub(in crate::host_bridge) fn flush_outgoing_tools_and_media(
+        &mut self,
+        tools_busy: &mut bool,
+    ) -> bool {
         // 3) 工具复用通道出站节流泵（每引擎单拍最多 8 帧 + 背压重试队列，零丢块且不饿死视频/输入）。
         if self.current_tool_perms.allow_file_transfer {
             if flush_tool_channel_with_retry(

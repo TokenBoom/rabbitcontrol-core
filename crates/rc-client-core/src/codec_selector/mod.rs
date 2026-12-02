@@ -492,7 +492,6 @@ struct CandidatePair {
     both_hardware: bool,
     max_width: u32,
     max_height: u32,
-    max_pixel_rate: u64,
     screen_content_tools: bool,
     chroma: ChromaSubsampling,
     worst_latency: LatencyTier,
@@ -558,6 +557,26 @@ pub(crate) fn negotiate_codec_max_pixel_rate(
     }
 }
 
+/// 按双方最优匹配档计算指定编解码器的硬件最大编码/解码宽高上限（`min(host_enc, client_dec)`）。
+pub(crate) fn negotiate_codec_max_dimensions(
+    host_encode_caps: &[CodecCapability],
+    client_decode_caps: &[CodecCapability],
+    codec: Codec,
+) -> Option<(u32, u32)> {
+    let h_dims = best_cap_for_codec(host_encode_caps, codec)
+        .filter(|c| c.max_width >= 2 && c.max_height >= 2)
+        .map(|c| (c.max_width, c.max_height));
+    let c_dims = best_cap_for_codec(client_decode_caps, codec)
+        .filter(|c| c.max_width >= 2 && c.max_height >= 2)
+        .map(|c| (c.max_width, c.max_height));
+    match (h_dims, c_dims) {
+        (Some((hw, hh)), Some((cw, ch))) => Some((hw.min(cw), hh.min(ch))),
+        (Some(h), None) => Some(h),
+        (None, Some(c)) => Some(c),
+        (None, None) => None,
+    }
+}
+
 fn compression_rank(c: &CandidatePair) -> u8 {
     match c.codec {
         Codec::Av1 if c.screen_content_tools => 4,
@@ -580,44 +599,55 @@ fn score_candidate(
     target: StreamTarget,
     net: NetworkHint,
     pref: CodecSelectionPref,
-) -> (u8, u8, u8, u8, u8, u64, u8) {
+) -> (u8, u8, u8, u8, u8, u8, u8) {
     let is_high_refresh = target.fps >= HIGH_REFRESH_FPS_THRESHOLD;
-    let meets_sweet_spot = !is_high_refresh || target.pixel_rate() <= c.max_pixel_rate;
     let manual_hit = match pref {
         CodecSelectionPref::Manual(pinned) if pinned == c.codec => 1u8,
         _ => 0u8,
     };
-    // ① 高刷甜点达标性（>= 90fps 时满足双端像素吞吐上限绝对优先）
-    let high_refresh_score = if is_high_refresh {
-        u8::from(meets_sweet_spot)
-    } else {
-        1u8
-    };
+    let hw = u8::from(c.both_hardware);
     let lat = latency_rank(c.worst_latency);
+    let gen = codec_fallback_rank(c.codec);
     let comp = compression_rank(c);
-    // ② 用户偏好模式得分
+
+    if is_high_refresh {
+        // 高刷模式（>= 90fps）：不再基于静态 750M/500M 像素率上限拒绝 HEVC/AV1，
+        // 严格按 `hardware_accel > latency_tier > generation (HEVC/AV1 > H.264)` 排序。
+        let pref_tie = match pref {
+            CodecSelectionPref::OfficeClear => comp,
+            CodecSelectionPref::UltraLowLatency => lat,
+            CodecSelectionPref::Auto | CodecSelectionPref::Manual(_) => {
+                if net.is_constrained() {
+                    comp
+                } else {
+                    gen
+                }
+            }
+        };
+        return (manual_hit, hw, lat, gen, pref_tie, comp, 0);
+    }
+
+    // 非高刷模式（< 90fps）：按用户偏好模式 → 链路/带宽策略 → 现代编码器优先。
     let mode_score = match pref {
         CodecSelectionPref::OfficeClear => comp,
         CodecSelectionPref::UltraLowLatency => lat,
         CodecSelectionPref::Auto | CodecSelectionPref::Manual(_) => 0,
     };
-    // ③ 链路与带宽倾向得分：中继/弱网偏向 AV1(SCC) > HEVC > H264；高带宽 LAN 偏向低延迟满帧
     let (net_primary, net_secondary) = if net.is_constrained() {
         (comp, lat)
-    } else if net.is_lan || is_high_refresh {
-        (lat, codec_fallback_rank(c.codec))
+    } else if net.is_lan {
+        (lat, gen)
     } else {
         (lat, comp)
     };
-    // ④ H.264 最后兜底（高像素吞吐与现代编码器优先）
     (
         manual_hit,
-        high_refresh_score,
+        hw,
         mode_score,
         net_primary,
         net_secondary,
-        c.max_pixel_rate,
-        codec_fallback_rank(c.codec),
+        gen,
+        comp,
     )
 }
 
@@ -653,7 +683,6 @@ pub fn select_codec_plan(
                 both_hardware: h.hardware && c.hardware,
                 max_width: h.max_width.min(c.max_width),
                 max_height: h.max_height.min(c.max_height),
-                max_pixel_rate: h.max_pixel_rate.min(c.max_pixel_rate),
                 screen_content_tools: h.screen_content_tools,
                 chroma: h.chroma,
                 worst_latency: worst_latency_tier(h.latency_tier, c.latency_tier),
@@ -741,7 +770,7 @@ pub fn select_codec_plan(
         && pre_breaker_top.is_some_and(|top| top != winner.codec && breaker.is_tripped(top, tier))
     {
         CodecSelectReason::CircuitBreakerFallback
-    } else if is_high_refresh && target.pixel_rate() <= winner.max_pixel_rate {
+    } else if is_high_refresh && (winner.both_hardware || winner.codec != Codec::H264) {
         CodecSelectReason::HighRefreshSweetSpot
     } else if matches!(pref, CodecSelectionPref::OfficeClear) {
         CodecSelectReason::OfficeClarityPreferred
@@ -850,6 +879,12 @@ impl HostCodecNegotiator {
     pub fn negotiated_max_pixel_rate(&self, codec: Codec) -> Option<u64> {
         let client_caps = self.client_decode_caps.as_deref().unwrap_or(&[]);
         negotiate_codec_max_pixel_rate(&self.host_encode_caps, client_caps, codec)
+    }
+
+    /// 计算指定编解码器在双端声明最优匹配能力下的硬件最大编码/解码宽高上限（`min(host_enc, client_dec)`）。
+    pub fn negotiated_max_dimensions(&self, codec: Codec) -> Option<(u32, u32)> {
+        let client_caps = self.client_decode_caps.as_deref().unwrap_or(&[]);
+        negotiate_codec_max_dimensions(&self.host_encode_caps, client_caps, codec)
     }
 
     /// 判断当前分辨率档位下指定编解码器是否可由本端编码（满足能力存在、未熔断、且 AV1 需双端确认扩展标志位）。

@@ -89,6 +89,11 @@ impl HostSession {
         }
     }
 
+    /// 在握手前或运行期刷新被控端当前显示器的帧率能力上界（自动夹紧至 `1..=380`）。
+    pub fn update_caps_fps(&mut self, fps: u32) {
+        self.cfg.caps.fps = fps.clamp(1, 380);
+    }
+
     /// 阻塞 accept 一个连接，随后完成 Hello/Welcome（Init→Connected→Streaming）。
     /// 返回裁定参数。Hello 违规（version≠1 等）返回 Err 且连接关闭。
     ///
@@ -673,7 +678,7 @@ impl HostSession {
         self.negotiated_bitrate_cap = Some(granted.bitrate_bps);
         self.state = SessionState::Streaming;
         // T17：新管线落成——代数 +1、存活标记置位；新会话允许重新发 Bye。
-        self.pipeline_generation += 1;
+        self.pipeline_generation = self.pipeline_generation.saturating_add(1);
         self.pipeline_alive = true;
         self.bye_sent = false;
         // 发现 4：新会话落成即重锚刷新基准——第二纪元的会话钟由驱动器

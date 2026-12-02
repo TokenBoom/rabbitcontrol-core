@@ -6,8 +6,8 @@ fn compute_hidpi_stream_target_covers_retina_4k_5k_and_non_hidpi() {
     // 14" MBP (1512×982 logical / 3024×1964 backing)
     let mbp14_log = Resolution::new(1512, 982);
     let mbp14_back = Some(Resolution::new(3024, 1964));
-    // @60fps / @90fps / @120fps HEVC -> 750M px/s 预算覆盖 3024×1964@120 (712.7M)，1:1 Retina 直出
-    for fps in [60u32, 90, 120] {
+    // HEVC / AV1 不再受静态 750M/500M 预算缩放，全刷新率保持 1:1 物理像素直出
+    for fps in [60u32, 90, 120, 144] {
         assert_eq!(
             compute_hidpi_stream_target(mbp14_log, mbp14_back, fps, rc_encode::Codec::Hevc),
             Resolution::new(3024, 1964),
@@ -15,75 +15,72 @@ fn compute_hidpi_stream_target_covers_retina_4k_5k_and_non_hidpi() {
         );
     }
 
-    // 16" MBP (1728×1117 / 3456×2234) @120fps HEVC (926.5M > 750M) 仍收敛在 750M 预算内且高于逻辑分辨率
-    let mbp16_hevc_120 = compute_hidpi_stream_target(
-        Resolution::new(1728, 1117),
-        Some(Resolution::new(3456, 2234)),
-        120,
-        rc_encode::Codec::Hevc,
-    );
-    assert!(mbp16_hevc_120.width > 1728 && mbp16_hevc_120.width < 3456);
-    assert!(
-        u64::from(mbp16_hevc_120.width) * u64::from(mbp16_hevc_120.height)
-            <= display_ctrl::HEVC_HIGH_REFRESH_MAX_PIXEL_RATE / 120
-    );
-
-    // 4K (1920×1080 / 3840×2160) @120fps HEVC (995.3M > 750M) 同样受控在 750M 预算内
-    let uhd4k_hevc_120 = compute_hidpi_stream_target(
-        Resolution::new(1920, 1080),
-        Some(Resolution::new(3840, 2160)),
-        120,
-        rc_encode::Codec::Hevc,
-    );
-    assert!(uhd4k_hevc_120.width > 1920 && uhd4k_hevc_120.width < 3840);
-    assert!(
-        u64::from(uhd4k_hevc_120.width) * u64::from(uhd4k_hevc_120.height)
-            <= display_ctrl::HEVC_HIGH_REFRESH_MAX_PIXEL_RATE / 120
-    );
-    // @60/90/120fps H.264 -> 按 280M px/s 预算适配
-    for fps in [60u32, 90, 120] {
-        let res = compute_hidpi_stream_target(mbp14_log, mbp14_back, fps, rc_encode::Codec::H264);
-        assert_eq!(res.width % 2, 0);
-        assert_eq!(res.height % 2, 0);
-        assert!(res.width >= 1512 && res.height >= 982);
-        assert!(
-            u64::from(res.width) * u64::from(res.height) <= 280_000_000 / u64::from(fps),
-            "H.264@{fps}fps 应满足 280M px/s 预算: {res:?}"
-        );
-    }
-
-    // 16" MBP (1728×1117 logical / 3456×2234 backing) @60fps HEVC -> 1:1 物理像素直出
+    // 16" MBP (1728×1117 / 3456×2234) @120fps HEVC：撤销 750M 静态缩放，保持 1:1 物理像素
     assert_eq!(
         compute_hidpi_stream_target(
             Resolution::new(1728, 1117),
             Some(Resolution::new(3456, 2234)),
-            60,
+            120,
             rc_encode::Codec::Hevc,
         ),
         Resolution::new(3456, 2234)
     );
 
-    // 4K HiDPI (1920×1080 logical / 3840×2160 backing) @60fps HEVC -> 1:1 物理像素直出
+    // 4K (1920×1080 / 3840×2160) @120fps HEVC：撤销 750M 静态缩放，保持 1:1 物理像素
     assert_eq!(
         compute_hidpi_stream_target(
             Resolution::new(1920, 1080),
             Some(Resolution::new(3840, 2160)),
-            60,
+            120,
             rc_encode::Codec::Hevc,
         ),
         Resolution::new(3840, 2160)
     );
 
-    // 5K Studio Display (2560×1440 logical / 5120×2880 backing) @60fps HEVC -> 封顶 3840×2400 -> 3840×2160
-    let display_5k = compute_hidpi_stream_target(
-        Resolution::new(2560, 1440),
-        Some(Resolution::new(5120, 2880)),
+    // 纯 H.264 首连高刷保护：>= 90fps 时自动落回 1× 逻辑分辨率；60fps 保持 1:1（受 4096×2304 硬尺寸限制）
+    assert_eq!(
+        compute_hidpi_stream_target(mbp14_log, mbp14_back, 60, rc_encode::Codec::H264),
+        Resolution::new(3024, 1964)
+    );
+    for fps in [90u32, 120] {
+        assert_eq!(
+            compute_hidpi_stream_target(mbp14_log, mbp14_back, fps, rc_encode::Codec::H264),
+            mbp14_log,
+            "H.264@{fps}fps HiDPI 应触发首连保护回退 1× 逻辑分辨率"
+        );
+    }
+
+    // 5K Studio Display (2560×1440 logical / 5120×2880 backing)：
+    // HEVC 硬尺寸上限 5120×2880 -> 1:1 直出；H.264@60 硬尺寸上限 4096×2304 -> 等比 16px 对齐至 4096×2304
+    assert_eq!(
+        compute_hidpi_stream_target(
+            Resolution::new(2560, 1440),
+            Some(Resolution::new(5120, 2880)),
+            60,
+            rc_encode::Codec::Hevc,
+        ),
+        Resolution::new(5120, 2880)
+    );
+    assert_eq!(
+        compute_hidpi_stream_target(
+            Resolution::new(2560, 1440),
+            Some(Resolution::new(5120, 2880)),
+            60,
+            rc_encode::Codec::H264,
+        ),
+        Resolution::new(4096, 2304)
+    );
+
+    // 6K Pro Display XDR (3008×1692 logical / 6016×3384 backing) @60fps HEVC -> 钳制至硬上限 5120×2880 且 16px 对齐
+    let display_6k = compute_hidpi_stream_target(
+        Resolution::new(3008, 1692),
+        Some(Resolution::new(6016, 3384)),
         60,
         rc_encode::Codec::Hevc,
     );
-    assert!(display_5k.width <= DEFAULT_HIDPI_STREAM_MAX_WIDTH);
-    assert!(display_5k.height <= DEFAULT_HIDPI_STREAM_MAX_HEIGHT);
-    assert_eq!(display_5k, Resolution::new(3840, 2160));
+    assert_eq!(display_6k, Resolution::new(5120, 2880));
+    assert_eq!(display_6k.width % 16, 0);
+    assert_eq!(display_6k.height % 16, 0);
 
     // 非 HiDPI (1920×1080 / 1920×1080)、无 backing 与退化输入原样返回
     assert_eq!(
@@ -394,16 +391,13 @@ fn client_media_caps_and_fps_change_adapt_hidpi_physical_resolution_within_codec
 
 #[test]
 fn hidpi_set_privacy_mode_mouse_mode_and_media_resume_rescale_on_hevc_fallback() {
-    let expected_h264_60 = compute_hidpi_stream_target(
+    let expected_h264_90 = compute_hidpi_stream_target(
         Resolution::new(1512, 982),
         Some(Resolution::new(3024, 1964)),
-        60,
+        90,
         rc_encode::Codec::H264,
     );
-    assert!(expected_h264_60.width < 3024 && expected_h264_60.height < 1964);
-    assert!(
-        u64::from(expected_h264_60.width) * u64::from(expected_h264_60.height) <= 280_000_000 / 60
-    );
+    assert_eq!(expected_h264_90, Resolution::new(1512, 982));
 
     let send_client_hevc_caps =
         |in_tx: &mpsc::Sender<NetEvent>, out_rx: &mpsc::Receiver<Vec<u8>>| -> u64 {
@@ -441,7 +435,7 @@ fn hidpi_set_privacy_mode_mouse_mode_and_media_resume_rescale_on_hevc_fallback()
                 .expect("expected HEVC 3024x1964 Capabilities")
         };
 
-    // 1) SetPrivacyMode (on + off) HEVC -> H.264 运行时回退必须按 280M px/s 预算缩流
+    // 1) SetPrivacyMode (on + off) HEVC -> H.264@90fps 运行时回退必须落回 1× 逻辑分辨率保护
     {
         let clock: SessionClock = Arc::new(|| 10_000);
         let fail_hevc = Arc::new(AtomicBool::new(false));
@@ -449,7 +443,7 @@ fn hidpi_set_privacy_mode_mouse_mode_and_media_resume_rescale_on_hevc_fallback()
             Arc::clone(&clock),
             1512,
             982,
-            60,
+            90,
             144,
             Arc::clone(&fail_hevc),
         );
@@ -505,11 +499,11 @@ fn hidpi_set_privacy_mode_mouse_mode_and_media_resume_rescale_on_hevc_fallback()
                     codec_generation,
                     ..
                 } if c == "h264"
-                    && (*current_width, *current_height) == (expected_h264_60.width, expected_h264_60.height)
+                    && (*current_width, *current_height) == (expected_h264_90.width, expected_h264_90.height)
                     && !supported_codecs.iter().any(|s| s == "hevc")
                     && *codec_generation > gen_hevc
             )),
-            "SetPrivacyMode(on) HEVC fallback must rescale into H.264 280M px/s budget: {msgs_on:?}"
+            "SetPrivacyMode(on) HEVC fallback at 90fps must apply H.264 1x logical guard: {msgs_on:?}"
         );
 
         // 恢复 HEVC 3024x1964 后再测试 SetPrivacyMode(off) 时触发 HEVC 回退
@@ -559,16 +553,16 @@ fn hidpi_set_privacy_mode_mouse_mode_and_media_resume_rescale_on_hevc_fallback()
                     current_codec: Some(c),
                     ..
                 } if c == "h264"
-                    && (*current_width, *current_height) == (expected_h264_60.width, expected_h264_60.height)
+                    && (*current_width, *current_height) == (expected_h264_90.width, expected_h264_90.height)
             )),
-            "SetPrivacyMode(off) HEVC fallback must rescale into H.264 280M px/s budget: {msgs_off:?}"
+            "SetPrivacyMode(off) HEVC fallback at 90fps must apply H.264 1x logical guard: {msgs_off:?}"
         );
 
         stop_flag.store(true, Ordering::Release);
         let _ = driver.join();
     }
 
-    // 2) SetMouseMode HEVC -> H.264 运行时回退必须按 280M px/s 预算缩流
+    // 2) SetMouseMode HEVC -> H.264@90fps 运行时回退必须落回 1× 逻辑分辨率保护
     {
         let clock: SessionClock = Arc::new(|| 10_000);
         let fail_hevc = Arc::new(AtomicBool::new(false));
@@ -576,7 +570,7 @@ fn hidpi_set_privacy_mode_mouse_mode_and_media_resume_rescale_on_hevc_fallback()
             Arc::clone(&clock),
             1512,
             982,
-            60,
+            90,
             144,
             Arc::clone(&fail_hevc),
         );
@@ -618,17 +612,17 @@ fn hidpi_set_privacy_mode_mouse_mode_and_media_resume_rescale_on_hevc_fallback()
                     codec_generation,
                     ..
                 } if c == "h264"
-                    && (*current_width, *current_height) == (expected_h264_60.width, expected_h264_60.height)
+                    && (*current_width, *current_height) == (expected_h264_90.width, expected_h264_90.height)
                     && *codec_generation > gen_hevc
             )),
-            "SetMouseMode HEVC fallback must rescale into H.264 280M px/s budget: {msgs:?}"
+            "SetMouseMode HEVC fallback at 90fps must apply H.264 1x logical guard: {msgs:?}"
         );
 
         stop_flag.store(true, Ordering::Release);
         let _ = driver.join();
     }
 
-    // 3) SetMediaPaused(false) 恢复流时 HEVC -> H.264 运行时回退必须按 280M px/s 预算缩流
+    // 3) SetMediaPaused(false) 恢复流时 HEVC -> H.264@90fps 运行时回退必须落回 1× 逻辑分辨率保护
     {
         let clock: SessionClock = Arc::new(|| 10_000);
         let fail_hevc = Arc::new(AtomicBool::new(false));
@@ -636,7 +630,7 @@ fn hidpi_set_privacy_mode_mouse_mode_and_media_resume_rescale_on_hevc_fallback()
             Arc::clone(&clock),
             1512,
             982,
-            60,
+            90,
             144,
             Arc::clone(&fail_hevc),
         );
@@ -678,11 +672,11 @@ fn hidpi_set_privacy_mode_mouse_mode_and_media_resume_rescale_on_hevc_fallback()
                     codec_generation,
                     ..
                 } if c == "h264"
-                    && (*current_width, *current_height) == (expected_h264_60.width, expected_h264_60.height)
+                    && (*current_width, *current_height) == (expected_h264_90.width, expected_h264_90.height)
                     && !supported_codecs.iter().any(|s| s == "hevc")
                     && *codec_generation > gen_hevc
             )),
-            "SetMediaPaused(false) HEVC fallback must rescale into H.264 280M px/s budget: {resumed_msgs:?}"
+            "SetMediaPaused(false) HEVC fallback at 90fps must apply H.264 1x logical guard: {resumed_msgs:?}"
         );
 
         stop_flag.store(true, Ordering::Release);
@@ -982,7 +976,7 @@ fn host_bridge_client_media_caps_and_codec_decode_failed_generation_handling() {
 }
 
 #[test]
-fn hidpi_120fps_clamps_to_negotiated_mobile_client_hevc_max_pixel_rate() {
+fn hidpi_120fps_clamps_to_negotiated_codec_hard_dimensions_only() {
     let clock: SessionClock = Arc::new(|| 10_000);
     let fail_hevc = Arc::new(AtomicBool::new(false));
     let (host, in_tx, out_rx) =
@@ -1003,49 +997,45 @@ fn hidpi_120fps_clamps_to_negotiated_mobile_client_hevc_max_pixel_rate() {
         matches!(m, DisplayControlMsg::Capabilities { .. })
     });
 
-    let mut mobile_caps = rc_pipeline::default_codec_capabilities(true);
-    for cap in &mut mobile_caps {
+    // 即使对端声明 max_pixel_rate = 600M，只要硬尺寸上限覆盖 3024×1964，HEVC@120 也不再静态降采样；
+    // 仅当对端声明更低的编码/解码硬尺寸上限（如 2560×1600）时才按比例缩放到 16px 对齐。
+    let mut dim_capped_caps = rc_pipeline::default_codec_capabilities(true);
+    for cap in &mut dim_capped_caps {
         if cap.codec == rc_encode::Codec::Hevc {
+            cap.max_width = 2560;
+            cap.max_height = 1600;
             cap.max_pixel_rate = 600_000_000;
         }
     }
     send_display_ctrl_event(
         &in_tx,
         &DisplayControlMsg::ClientMediaCaps {
-            decode_caps: mobile_caps,
+            decode_caps: dim_capped_caps,
             refinement_caps: None,
             pref: crate::codec_selector::CodecSelectionPref::Auto,
             supports_ext_codec_flags: true,
         },
     );
 
-    let expected_capped = super::super::pipeline_factory::compute_hidpi_stream_target_with_cap(
+    let expected_capped = super::super::pipeline_factory::compute_hidpi_stream_target_with_dims(
         Resolution::new(1512, 982),
         Some(Resolution::new(3024, 1964)),
         120,
         rc_encode::Codec::Hevc,
-        Some(600_000_000),
-    );
-    assert_eq!(
-        expected_capped,
-        Resolution::new(2768, 1792),
-        "14\" MBP HiDPI 600M@120fps 降采样目标必须 16 像素对齐至 2768×1792"
+        Some((2560, 1600)),
     );
     assert_eq!(expected_capped.width % 16, 0);
     assert_eq!(expected_capped.height % 16, 0);
-    assert!(
-        u64::from(expected_capped.width) * u64::from(expected_capped.height) <= 600_000_000 / 120
-    );
-    let expected_144 = super::super::pipeline_factory::compute_hidpi_stream_target(
-        Resolution::new(1512, 982),
-        Some(Resolution::new(3024, 1964)),
-        144,
-        rc_encode::Codec::Hevc,
-    );
+    assert!(expected_capped.width <= 2560 && expected_capped.height <= 1600);
     assert_eq!(
-        expected_144,
-        Resolution::new(2816, 1824),
-        "14\" MBP HiDPI 144fps 降采样目标必须 16 像素对齐至 2816×1824（消除 VideoToolbox 串行转码开销）"
+        super::super::pipeline_factory::compute_hidpi_stream_target(
+            Resolution::new(1512, 982),
+            Some(Resolution::new(3024, 1964)),
+            144,
+            rc_encode::Codec::Hevc,
+        ),
+        Resolution::new(3024, 1964),
+        "14\" MBP HiDPI 144fps HEVC 不再受 750M 静态预算降采样，保持 1:1 物理像素直出"
     );
 
     let msgs = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
@@ -1072,9 +1062,245 @@ fn hidpi_120fps_clamps_to_negotiated_mobile_client_hevc_max_pixel_rate() {
             } if c == "hevc"
                 && (*current_width, *current_height) == (expected_capped.width, expected_capped.height)
         )),
-        "600M 对端声明应将 14\" MBP HEVC@120 钳制至 <= 600M/120: {msgs:?}"
+        "对端硬尺寸上限 2560×1600 应将 14\" MBP HEVC@120 等比 16px 对齐钳制至 {expected_capped:?}: {msgs:?}"
     );
 
     stop_flag.store(true, Ordering::Release);
     let _ = driver.join().expect("join host driver");
+}
+
+#[test]
+fn t1_120hz_fps_clamp_hevc_native_hidpi_hard_dim_cap_and_h264_first_connect_guard() {
+    let _ceiling_guard = CeilingCleanupGuard::new([]);
+    // 1) 120Hz 显示器在配置与会话热切路径面对 144 / 240 / 380 FPS 请求均严格钳制为 120fps。
+    {
+        let _hz_guard = crate::platform::set_test_display_max_refresh_hz(Some(120));
+        let owner_replay = Arc::new(Mutex::new(rc_session::OwnerReplayCache::new()));
+        let (cfg, _) = default_host_session_config(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            None,
+            rc_session::auth::DEFAULT_AUTH_TIMEOUT_US,
+            true,
+            true,
+            true,
+            None,
+            owner_replay,
+            Box::new(AutoApprover),
+        );
+        assert_eq!(
+            cfg.caps.fps, 120,
+            "120Hz display must cap HostSessionConfig.caps.fps to 120"
+        );
+        assert_eq!(cfg.pipeline.fps, 120);
+    }
+    {
+        let _hz_guard = crate::platform::set_test_display_max_refresh_hz(Some(120));
+        let clock: SessionClock = Arc::new(|| 10_000);
+        let fail_hevc = Arc::new(AtomicBool::new(false));
+        let (mut host, _in_tx, out_rx) =
+            build_hidpi_channel_host(Arc::clone(&clock), 1512, 982, 60, 120, fail_hevc);
+        let mut deps = TestSessionLoopDeps::new(clock);
+        let platform_mock = TestHostPlatformMock::new(
+            Resolution::new(1512, 982),
+            Resolution::new(3024, 1964),
+            Vec::new(),
+        );
+        let mut ctx = deps.make_ctx(
+            &mut host,
+            TestHostMediaOverride {
+                native_res: Resolution::new(1512, 982),
+                max_res: Resolution::new(3024, 1964),
+                auto_hidpi: true,
+                hevc_available: true,
+                encode_caps: rc_pipeline::default_codec_capabilities(true),
+                platform: Some(platform_mock),
+            },
+        );
+        let _ = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
+
+        for req_fps in [144u32, 240, 380] {
+            let payload = display_ctrl::encode_display_ctrl(&DisplayControlMsg::SetStream {
+                width: 0,
+                height: 0,
+                fps: req_fps,
+                codec: None,
+            })
+            .expect("encode SetStream");
+            ctx.dispatch_display_ctrl_msg(payload);
+            let msgs = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
+            assert!(
+                msgs.iter().any(|m| matches!(
+                    m,
+                    DisplayControlMsg::Capabilities {
+                        current_fps: 120,
+                        max_fps: 120,
+                        ..
+                    }
+                )),
+                "120Hz display facing SetStream(fps={req_fps}) must strictly clamp to 120fps: {msgs:?}"
+            );
+            assert_eq!(
+                ctx.host.negotiated().map(|n| n.fps),
+                Some(120),
+                "negotiated fps must remain clamped to 120 for req_fps={req_fps}"
+            );
+        }
+    }
+
+    // 2) HEVC 对 14"/16" MBP、4K@120 与 5K@60 全程保持 1:1 物理像素直出，不再受 750M 静态像素率降采样。
+    let hevc_1_to_1_cases = [
+        (
+            "14\" MBP 3024x1964@120",
+            Resolution::new(1512, 982),
+            Resolution::new(3024, 1964),
+            120u32,
+        ),
+        (
+            "16\" MBP 3456x2234@120",
+            Resolution::new(1728, 1117),
+            Resolution::new(3456, 2234),
+            120u32,
+        ),
+        (
+            "4K 3840x2160@120",
+            Resolution::new(1920, 1080),
+            Resolution::new(3840, 2160),
+            120u32,
+        ),
+        (
+            "5K Studio Display 5120x2880@60",
+            Resolution::new(2560, 1440),
+            Resolution::new(5120, 2880),
+            60u32,
+        ),
+    ];
+    for (label, logical, backing, fps) in hevc_1_to_1_cases {
+        let out = compute_hidpi_stream_target(logical, Some(backing), fps, rc_encode::Codec::Hevc);
+        assert_eq!(
+            out, backing,
+            "{label}: HEVC must output 1:1 physical pixels without 750M downscaling"
+        );
+    }
+
+    // 3) 超出编码器硬尺寸上限（HEVC > 5120×2880、H.264 > 4096×2304）时仍等比缩放并向下对齐至 16px 倍数。
+    let hard_cap_cases = [
+        (
+            "HEVC 6K 6016x3384",
+            Resolution::new(3008, 1692),
+            Resolution::new(6016, 3384),
+            60u32,
+            rc_encode::Codec::Hevc,
+            (5120u32, 2880u32),
+        ),
+        (
+            "HEVC non-16:9 5600x3200",
+            Resolution::new(2800, 1600),
+            Resolution::new(5600, 3200),
+            60u32,
+            rc_encode::Codec::Hevc,
+            (5120u32, 2880u32),
+        ),
+        (
+            "H.264 5K 5120x2880",
+            Resolution::new(2560, 1440),
+            Resolution::new(5120, 2880),
+            60u32,
+            rc_encode::Codec::H264,
+            (4096u32, 2304u32),
+        ),
+        (
+            "H.264 non-exact 4600x2500",
+            Resolution::new(2300, 1250),
+            Resolution::new(4600, 2500),
+            60u32,
+            rc_encode::Codec::H264,
+            (4096u32, 2304u32),
+        ),
+    ];
+    for (label, logical, backing, fps, codec, (cap_w, cap_h)) in hard_cap_cases {
+        let out = compute_hidpi_stream_target(logical, Some(backing), fps, codec);
+        assert!(
+            out.width <= cap_w && out.height <= cap_h,
+            "{label}: output {out:?} exceeds codec hard cap ({cap_w}x{cap_h})"
+        );
+        assert_eq!(
+            out.width % 16,
+            0,
+            "{label}: width must be 16px-aligned: {out:?}"
+        );
+        assert_eq!(
+            out.height % 16,
+            0,
+            "{label}: height must be 16px-aligned: {out:?}"
+        );
+        let orig_ratio = f64::from(backing.width) / f64::from(backing.height);
+        let out_ratio = f64::from(out.width) / f64::from(out.height);
+        assert!(
+            (orig_ratio - out_ratio).abs() < 0.03,
+            "{label}: aspect ratio drifted from {orig_ratio:.4} to {out_ratio:.4} ({out:?})"
+        );
+    }
+
+    // 4) 纯 H.264 对端在 HiDPI >= 90fps 首连时仍触发 1× 逻辑分辨率保护（单测 + SessionLoopCtx 端到端）。
+    for fps in [90u32, 120, 144] {
+        assert_eq!(
+            compute_hidpi_stream_target(
+                Resolution::new(1512, 982),
+                Some(Resolution::new(3024, 1964)),
+                fps,
+                rc_encode::Codec::H264,
+            ),
+            Resolution::new(1512, 982),
+            "pure H.264 at {fps}fps on HiDPI must start at 1x logical resolution"
+        );
+    }
+    {
+        let clock: SessionClock = Arc::new(|| 10_000);
+        let fail_hevc = Arc::new(AtomicBool::new(false));
+        let (mut host, _in_tx, out_rx) =
+            build_hidpi_channel_host(Arc::clone(&clock), 1512, 982, 120, 120, fail_hevc);
+        let mut deps = TestSessionLoopDeps::new(clock);
+        let platform_mock = TestHostPlatformMock::new(
+            Resolution::new(1512, 982),
+            Resolution::new(3024, 1964),
+            Vec::new(),
+        );
+        let mut ctx = deps.make_ctx(
+            &mut host,
+            TestHostMediaOverride {
+                native_res: Resolution::new(1512, 982),
+                max_res: Resolution::new(3024, 1964),
+                auto_hidpi: true,
+                hevc_available: true,
+                encode_caps: rc_pipeline::default_codec_capabilities(true),
+                platform: Some(platform_mock),
+            },
+        );
+        let _ = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
+
+        let h264_only_caps =
+            display_ctrl::encode_display_ctrl(&DisplayControlMsg::ClientMediaCaps {
+                decode_caps: rc_pipeline::default_codec_capabilities(false),
+                refinement_caps: None,
+                pref: crate::codec_selector::CodecSelectionPref::Auto,
+                supports_ext_codec_flags: true,
+            })
+            .expect("encode h264-only ClientMediaCaps");
+        ctx.dispatch_display_ctrl_msg(h264_only_caps);
+        let msgs = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                DisplayControlMsg::Capabilities {
+                    current_width: 1512,
+                    current_height: 982,
+                    current_fps: 120,
+                    current_codec: Some(c),
+                    display_hidpi: true,
+                    ..
+                } if c == "h264"
+            )),
+            "pure H.264 peer on HiDPI@120fps must stay at 1x logical 1512x982: {msgs:?}"
+        );
+    }
 }

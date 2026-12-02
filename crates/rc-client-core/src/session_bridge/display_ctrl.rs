@@ -479,6 +479,10 @@ pub(in crate::session_bridge) fn handle_display_ctrl_msg(
             display_width,
             display_height,
             display_hidpi,
+            adaptive_reason,
+            requested_width,
+            requested_height,
+            requested_fps,
         } => {
             if current_width > 0 && current_height > 0 {
                 *hud_width = current_width;
@@ -538,6 +542,10 @@ pub(in crate::session_bridge) fn handle_display_ctrl_msg(
                 display_width: eff_display_width,
                 display_height: eff_display_height,
                 display_hidpi: eff_display_hidpi,
+                adaptive_reason,
+                requested_width,
+                requested_height,
+                requested_fps,
             })
         }
         DisplayControlMsg::Wallpaper { mime, data_base64 } => {

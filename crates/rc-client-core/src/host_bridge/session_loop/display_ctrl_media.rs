@@ -2,16 +2,22 @@ use std::time::{Duration, Instant};
 
 use rc_types::Resolution;
 
-use crate::codec_selector::{ResolutionTier, StreamTarget};
+use crate::codec_selector::{CodecSelectionPref, ResolutionTier, StreamTarget};
 use crate::display_ctrl::{self, DisplayControlMsg};
 
-use super::super::media_aux::{clamp_display_max_res, handle_codec_fallback_hidpi};
+use super::super::compute_bwe::{
+    process_monotonic_ms, with_compute_ceiling_memory, HostResolutionPolicy,
+    ADAPTIVE_REASON_ENCODE_OVERLOAD_FPS, ADAPTIVE_REASON_ENCODE_OVERLOAD_RES,
+};
+use super::super::media_aux::{
+    clamp_display_max_res, handle_codec_fallback_hidpi, AdaptiveCapsMeta,
+};
 use super::super::queues::{build_active_controller_session, publish_active_controller};
 use super::super::types::HOST_ENCODE_OVERLOAD_TRIP_LIMIT;
 use super::SessionLoopCtx;
 
 impl SessionLoopCtx<'_> {
-    pub(super) fn check_encode_overload_fallback(&mut self) {
+    pub(in crate::host_bridge) fn check_encode_overload_fallback(&mut self) {
         // 编码侧连续过载熔断：当前非 H.264 且连续编码过载达到阈值时，立即熔断并顺延下一档。
         if self.host.active_codec() == rc_encode::Codec::H264
             || self.host.consecutive_encode_overloads() < HOST_ENCODE_OVERLOAD_TRIP_LIMIT
@@ -49,6 +55,7 @@ impl SessionLoopCtx<'_> {
             Resolution::new(cur.width, cur.height)
         };
         let prev_codec = self.host.active_codec();
+        let prev_ceiling_key = self.current_compute_ceiling_key(prev_codec);
         let _ = self.host.reconfigure_stream_with_codec(
             fb_res.width,
             fb_res.height,
@@ -79,6 +86,7 @@ impl SessionLoopCtx<'_> {
         if self.host.active_codec() != prev_codec {
             self.codec_negotiator.bump_generation();
         }
+        self.reset_compute_bwe_for_change(Some(prev_ceiling_key), true);
         if let Some(n) = self.host.negotiated() {
             self.still_refine.on_stream_reset(n.width, n.height);
         }
@@ -95,13 +103,10 @@ impl SessionLoopCtx<'_> {
         let Some(cur) = self.host.negotiated() else {
             return;
         };
-        let target_fps = (fps > 0).then_some(fps);
+        let max_caps_fps = self.host.caps().fps.max(1);
+        let target_fps = (fps > 0).then(|| fps.min(max_caps_fps));
         let prev_codec = self.host.active_codec();
-        if width > 0 && height > 0 {
-            self.codec_negotiator
-                .reset_breaker_on_manual_or_res_change();
-            self.hevc_runtime_failed = false;
-        }
+        let prev_ceiling_key = self.current_compute_ceiling_key(prev_codec);
         let cur_tier = ResolutionTier::from_dimensions(
             if width > 0 { width } else { cur.width },
             if height > 0 { height } else { cur.height },
@@ -119,6 +124,22 @@ impl SessionLoopCtx<'_> {
                 }
                 display_ctrl::StreamCodec::H264 => Some(rc_encode::Codec::H264),
             });
+        // 若为与当前参数完全一致的幂等 SetStream 回放（如重连后控制端重放已收敛帧率），
+        // 绝不擦除算力自适应状态或把已降分辨率的流强行拉回高压配置。
+        if width == 0
+            && height == 0
+            && requested_codec.map_or(true, |c| c == prev_codec)
+            && target_fps.map_or(true, |f| f == cur.fps)
+        {
+            self.push_session_display_caps();
+            return;
+        }
+        if width > 0 && height > 0 {
+            self.codec_negotiator
+                .reset_breaker_on_manual_or_res_change();
+            self.hevc_runtime_failed = false;
+            self.resolution_policy = HostResolutionPolicy::NativeExact;
+        }
         let attempted_codec = requested_codec.unwrap_or_else(|| self.host.active_codec());
         if width > 0 && height > 0 {
             let switched_main = if self.active_display_id.is_none() {
@@ -253,6 +274,7 @@ impl SessionLoopCtx<'_> {
         if self.host.active_codec() != prev_codec {
             self.codec_negotiator.bump_generation();
         }
+        self.reset_compute_bwe_for_change(Some(prev_ceiling_key), true);
         if let Some(n) = self.host.negotiated() {
             self.still_refine.on_stream_reset(n.width, n.height);
         }
@@ -271,6 +293,7 @@ impl SessionLoopCtx<'_> {
         if let Some(cur) = self.host.negotiated() {
             let prev_codec = self.host.active_codec();
             let prev_dims = (cur.width, cur.height);
+            let prev_fps = cur.fps;
             let target = StreamTarget {
                 width: cur.width,
                 height: cur.height,
@@ -285,7 +308,7 @@ impl SessionLoopCtx<'_> {
                 target,
                 net_hint,
             );
-            let target_res = if self.auto_hidpi_active {
+            let unclipped_res = if self.auto_hidpi_active {
                 self.compute_session_hidpi_target(
                     self.session_native_res,
                     Some(self.session_max_res),
@@ -295,19 +318,62 @@ impl SessionLoopCtx<'_> {
             } else {
                 Resolution::new(cur.width, cur.height)
             };
-            if plan.codec != prev_codec || (target_res.width, target_res.height) != prev_dims {
-                if let Err(err) = self.host.reconfigure_stream_with_codec(
+            // 若进程内 30 分钟算力上限记忆存在未过期记录（且非用户手动锁定），新会话直接按稳定上限起步防复发抖动。
+            let now_ms = process_monotonic_ms();
+            let ceiling_entry = if matches!(pref, CodecSelectionPref::Manual(_)) {
+                None
+            } else {
+                let key = self.current_compute_ceiling_key(plan.codec);
+                with_compute_ceiling_memory(|mem| mem.get(&key, now_ms))
+            };
+            let (target_res, target_fps, ceiling_adaptive) = match ceiling_entry {
+                Some(ceil)
+                    if unclipped_res.width > ceil.max_width
+                        || unclipped_res.height > ceil.max_height
+                        || cur.fps > ceil.max_fps =>
+                {
+                    let clamped_w = unclipped_res.width.min(ceil.max_width).max(2) & !1;
+                    let clamped_h = unclipped_res.height.min(ceil.max_height).max(2) & !1;
+                    let clamped_fps = cur.fps.min(ceil.max_fps).max(1);
+                    let reason =
+                        if clamped_w < unclipped_res.width || clamped_h < unclipped_res.height {
+                            ADAPTIVE_REASON_ENCODE_OVERLOAD_RES
+                        } else {
+                            ADAPTIVE_REASON_ENCODE_OVERLOAD_FPS
+                        };
+                    (
+                        Resolution::new(clamped_w, clamped_h),
+                        clamped_fps,
+                        Some(AdaptiveCapsMeta {
+                            adaptive_reason: Some(reason.to_string()),
+                            requested_width: Some(unclipped_res.width),
+                            requested_height: Some(unclipped_res.height),
+                            requested_fps: Some(cur.fps),
+                        }),
+                    )
+                }
+                _ => (unclipped_res, cur.fps, None),
+            };
+            if plan.codec != prev_codec
+                || (target_res.width, target_res.height) != prev_dims
+                || target_fps != prev_fps
+            {
+                let reconfig_ok = match self.host.reconfigure_stream_with_codec(
                     target_res.width,
                     target_res.height,
-                    Some(cur.fps),
+                    Some(target_fps),
                     Some(self.session_max_res),
                     Some(plan.codec),
                 ) {
-                    eprintln!(
-                        "[rc-ui-host] ClientMediaCaps 自动选型切换 ({:?}, {}x{}) 失败: {err}",
-                        plan.codec, target_res.width, target_res.height
-                    );
-                }
+                    Ok(_) => true,
+                    Err(err) => {
+                        eprintln!(
+                            "[rc-ui-host] ClientMediaCaps 自动选型切换 ({:?}, {}x{}@{}fps) 失败: {err}",
+                            plan.codec, target_res.width, target_res.height, target_fps
+                        );
+                        false
+                    }
+                };
                 let actual_codec = self.host.active_codec();
                 if actual_codec != plan.codec {
                     let net_hint = self.current_net_hint();
@@ -325,7 +391,7 @@ impl SessionLoopCtx<'_> {
                         let fb_res = self.compute_session_hidpi_target(
                             self.session_native_res,
                             Some(self.session_max_res),
-                            cur.fps,
+                            target_fps,
                             actual_codec,
                         );
                         if let Some(n) = self.host.negotiated() {
@@ -333,7 +399,7 @@ impl SessionLoopCtx<'_> {
                                 let _ = self.host.reconfigure_stream_with_codec(
                                     fb_res.width,
                                     fb_res.height,
-                                    Some(cur.fps),
+                                    Some(target_fps),
                                     Some(self.session_max_res),
                                     Some(actual_codec),
                                 );
@@ -344,11 +410,38 @@ impl SessionLoopCtx<'_> {
                 if self.host.active_codec() != prev_codec {
                     self.codec_negotiator.bump_generation();
                 }
+                if let Some(adaptive_meta) = ceiling_adaptive {
+                    if reconfig_ok && self.host.active_codec() == plan.codec {
+                        self.adaptive_caps = adaptive_meta;
+                        self.compute_bwe.reset_for_stream_change(now_ms, false);
+                    } else if self.host.active_codec() != prev_codec {
+                        self.reset_compute_bwe_for_change(None, true);
+                    } else {
+                        self.adaptive_caps = AdaptiveCapsMeta::default();
+                        self.compute_bwe.reset_for_stream_change(now_ms, false);
+                    }
+                } else if self.host.active_codec() != prev_codec
+                    || (reconfig_ok && matches!(pref, CodecSelectionPref::Manual(_)))
+                {
+                    self.reset_compute_bwe_for_change(None, true);
+                } else if reconfig_ok {
+                    self.adaptive_caps = AdaptiveCapsMeta::default();
+                    self.compute_bwe.reset_for_stream_change(now_ms, false);
+                } else {
+                    self.compute_bwe.reset_for_stream_change(now_ms, false);
+                }
                 if let Some(n) = self.host.negotiated() {
-                    if self.host.active_codec() != prev_codec || (n.width, n.height) != prev_dims {
+                    if self.host.active_codec() != prev_codec
+                        || (n.width, n.height) != prev_dims
+                        || n.fps != prev_fps
+                    {
                         self.still_refine.on_stream_reset(n.width, n.height);
                     }
                 }
+            } else if let Some(adaptive_meta) = ceiling_adaptive {
+                // 即使封顶后的目标与当前生效参数一致（无需重建管线），仍须填充 adaptive_caps 通告控制端已按上限起步。
+                self.adaptive_caps = adaptive_meta;
+                self.compute_bwe.reset_for_stream_change(now_ms, false);
             }
         }
         self.push_session_display_caps();
@@ -372,6 +465,7 @@ impl SessionLoopCtx<'_> {
             fps: cur.fps,
         };
         let prev_codec = self.host.active_codec();
+        let prev_ceiling_key = self.current_compute_ceiling_key(prev_codec);
         let net_hint = self.current_net_hint();
         let Some(fallback_plan) = self.codec_negotiator.on_codec_decode_failed(
             failed_codec,
@@ -441,6 +535,7 @@ impl SessionLoopCtx<'_> {
         if self.host.active_codec() != prev_codec {
             self.codec_negotiator.bump_generation();
         }
+        self.reset_compute_bwe_for_change(Some(prev_ceiling_key), true);
         if let Some(n) = self.host.negotiated() {
             self.still_refine.on_stream_reset(n.width, n.height);
         }
@@ -448,6 +543,7 @@ impl SessionLoopCtx<'_> {
     }
 
     pub(super) fn handle_set_codec(&mut self, codec: String) {
+        let prev_ceiling_key = self.current_compute_ceiling_key(self.host.active_codec());
         self.codec_negotiator
             .reset_breaker_on_manual_or_res_change();
         self.hevc_runtime_failed = false;
@@ -528,6 +624,7 @@ impl SessionLoopCtx<'_> {
             if self.host.active_codec() != prev_codec {
                 self.codec_negotiator.bump_generation();
             }
+            self.reset_compute_bwe_for_change(Some(prev_ceiling_key), true);
             if let Some(n) = self.host.negotiated() {
                 if self.host.active_codec() != prev_codec || (n.width, n.height) != prev_dims {
                     self.still_refine.on_stream_reset(n.width, n.height);
@@ -553,7 +650,7 @@ impl SessionLoopCtx<'_> {
             let prev_codec = self.host.active_codec();
             match self.host.resume_media() {
                 Ok(()) => {
-                    let _ = handle_codec_fallback_hidpi(
+                    let fell_back = handle_codec_fallback_hidpi(
                         self.host,
                         prev_codec,
                         self.auto_hidpi_active,
@@ -562,6 +659,7 @@ impl SessionLoopCtx<'_> {
                         &mut self.hevc_runtime_failed,
                         &mut self.codec_negotiator,
                     );
+                    self.reset_compute_bwe_for_change(None, fell_back);
                     if let Some(n) = self.host.negotiated() {
                         self.still_refine.on_stream_reset(n.width, n.height);
                     }

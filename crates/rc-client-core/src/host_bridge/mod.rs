@@ -19,6 +19,7 @@
 
 mod approver;
 mod audio_bwe;
+pub mod compute_bwe;
 mod handle;
 mod media_aux;
 mod pipeline_factory;

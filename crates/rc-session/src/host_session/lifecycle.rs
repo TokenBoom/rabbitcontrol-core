@@ -867,9 +867,9 @@ impl HostSession {
         self.rstats
     }
 
-    /// 管线代数：每建一次管线 +1。窗口内 resume 不变；过期拆除后的下一个
-    /// 全新会话 +1。这是「管线不拆」的可观测判据（报告 / 测试用）。
-    pub fn pipeline_generation(&self) -> u32 {
+    /// 管线代数：每创建/替换/重建一次管线严格递增 +1。窗口内 resume 不变；过期拆除后的下一个
+    /// 全新会话或热重建 +1。这是「管线不拆」与算力自适应跨代重置检测的可观测判据。
+    pub fn pipeline_generation(&self) -> u64 {
         self.pipeline_generation
     }
 }

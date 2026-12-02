@@ -586,15 +586,46 @@ impl SessionLoopState<'_> {
             return;
         };
         if let SessionUpdate::DisplayConfig {
+            width,
+            height,
             fps,
+            max_fps,
             ref codec,
             ref supported_codecs,
             display_width,
             display_height,
             display_hidpi,
+            ref adaptive_reason,
             ..
         } = upd
         {
+            // 显示器切换导致 max_fps 下调时夹紧 desired_stream_fps，避免重连/升级重放超刷目标。
+            if max_fps > 0 {
+                if let Some(ref mut desired_fps) = self.desired_stream_fps {
+                    *desired_fps = (*desired_fps).min(max_fps);
+                }
+            }
+            // 被控端算力自适应降档后，仅夹紧已记录的 desired_stream_fps（不凭空从 None 合成 Some），
+            // 并在分辨率被算力降档时清空陈旧的 desired_stream_size（绝不回填物理降采样尺寸导致重连误切 OS 模式/清空上限记忆）。
+            if let Some(reason) = adaptive_reason.as_deref() {
+                if fps > 0 {
+                    if let Some(ref mut prev) = self.desired_stream_fps {
+                        *prev = (*prev).min(fps);
+                    }
+                }
+                if width > 0 && height > 0 {
+                    let should_clear_size = self.desired_stream_size.is_some_and(|(dw, dh)| {
+                        reason
+                            == crate::host_bridge::compute_bwe::ADAPTIVE_REASON_ENCODE_OVERLOAD_RES
+                            || (!display_hidpi
+                                && u64::from(dw).saturating_mul(u64::from(dh))
+                                    > u64::from(width).saturating_mul(u64::from(height)))
+                    });
+                    if should_clear_size {
+                        self.desired_stream_size = None;
+                    }
+                }
+            }
             self.hud_display_width = display_width;
             self.hud_display_height = display_height;
             self.hud_display_hidpi = display_hidpi;

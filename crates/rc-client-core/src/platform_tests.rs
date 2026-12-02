@@ -1,10 +1,43 @@
 use super::*;
 
+pub(crate) type DisplayMaxRefreshHzProvider = Arc<dyn Fn(Option<u32>) -> Option<u32> + Send + Sync>;
+
 thread_local! {
     static TEST_OUTBOUND_INTERFACE_BINDER: std::cell::RefCell<Option<OutboundInterfaceBinder>> =
         const { std::cell::RefCell::new(None) };
     static TEST_INTERFACE_DISCOVERER: std::cell::RefCell<Option<InterfaceDiscoverer>> =
         const { std::cell::RefCell::new(None) };
+    static TEST_DISPLAY_MAX_REFRESH_HZ: std::cell::RefCell<Option<DisplayMaxRefreshHzProvider>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) struct TestDisplayMaxRefreshHzGuard {
+    prev: Option<DisplayMaxRefreshHzProvider>,
+}
+
+impl Drop for TestDisplayMaxRefreshHzGuard {
+    fn drop(&mut self) {
+        TEST_DISPLAY_MAX_REFRESH_HZ.with(|slot| {
+            *slot.borrow_mut() = self.prev.take();
+        });
+    }
+}
+
+pub(crate) fn set_test_display_max_refresh_hz(hz: Option<u32>) -> TestDisplayMaxRefreshHzGuard {
+    set_test_display_max_refresh_hz_fn(Arc::new(move |_| hz))
+}
+
+pub(crate) fn set_test_display_max_refresh_hz_fn(
+    provider: DisplayMaxRefreshHzProvider,
+) -> TestDisplayMaxRefreshHzGuard {
+    let prev = TEST_DISPLAY_MAX_REFRESH_HZ.with(|slot| slot.borrow_mut().replace(provider));
+    TestDisplayMaxRefreshHzGuard { prev }
+}
+
+pub(super) fn try_get_test_display_max_refresh_hz(display_id: Option<u32>) -> Option<Option<u32>> {
+    TEST_DISPLAY_MAX_REFRESH_HZ
+        .with(|slot| slot.borrow().clone())
+        .map(|provider| provider(display_id))
 }
 
 pub(crate) struct TestOutboundBinderGuard;
@@ -164,6 +197,14 @@ impl ClientPlatformHooks for CustomHooks {
             gpu_model: "Apple M3 Max".to_string(),
         }
     }
+
+    fn display_max_refresh_hz(&self, display_id: Option<u32>) -> Option<u32> {
+        match display_id {
+            None => Some(120),
+            Some(2) => Some(240),
+            Some(_) => None,
+        }
+    }
 }
 
 #[test]
@@ -228,4 +269,53 @@ fn device_hardware_info_serde_and_default_hooks() {
     assert!(sanitized.gpu_model.len() <= MAX_GPU_MODEL_BYTES);
     guard.set(None);
     assert_eq!(device_hardware_info(), empty);
+}
+
+#[test]
+fn display_max_refresh_hz_default_and_scoped_thread_local_override() {
+    // 默认 trait 实现与未注册钩子均返回 None
+    assert_eq!(DefaultHooks.display_max_refresh_hz(None), None);
+    assert_eq!(DefaultHooks.display_max_refresh_hz(Some(42)), None);
+    assert_eq!(display_max_refresh_hz(None), None);
+    assert_eq!(display_max_refresh_hz(Some(1)), None);
+
+    // 自定义 trait 实现可按 display_id 返回真实物理刷新率
+    assert_eq!(CustomHooks.display_max_refresh_hz(None), Some(120));
+    assert_eq!(CustomHooks.display_max_refresh_hz(Some(2)), Some(240));
+    assert_eq!(CustomHooks.display_max_refresh_hz(Some(99)), None);
+
+    // 线程局部守卫：固定值覆写、嵌套恢复与 Drop 自动清零
+    {
+        let _outer = set_test_display_max_refresh_hz(Some(120));
+        assert_eq!(display_max_refresh_hz(None), Some(120));
+        assert_eq!(display_max_refresh_hz(Some(7)), Some(120));
+        {
+            let _inner = set_test_display_max_refresh_hz(Some(240));
+            assert_eq!(display_max_refresh_hz(None), Some(240));
+            assert_eq!(display_max_refresh_hz(Some(7)), Some(240));
+        }
+        assert_eq!(display_max_refresh_hz(None), Some(120));
+    }
+    assert_eq!(display_max_refresh_hz(None), None);
+
+    // 线程局部守卫：按显示器 ID 映射覆写，并支持显式覆写为 None 及非法 Some(0) 清洗为 None
+    {
+        let _zero_guard = set_test_display_max_refresh_hz(Some(0));
+        assert_eq!(display_max_refresh_hz(None), None);
+        assert_eq!(display_max_refresh_hz(Some(1)), None);
+    }
+    {
+        let _fn_guard = set_test_display_max_refresh_hz_fn(Arc::new(|id| match id {
+            None => Some(60),
+            Some(0) => Some(0),
+            Some(10) => Some(360),
+            Some(_) => None,
+        }));
+        assert_eq!(display_max_refresh_hz(None), Some(60));
+        assert_eq!(display_max_refresh_hz(Some(0)), None);
+        assert_eq!(display_max_refresh_hz(Some(10)), Some(360));
+        assert_eq!(display_max_refresh_hz(Some(11)), None);
+    }
+    assert_eq!(display_max_refresh_hz(None), None);
+    assert_eq!(display_max_refresh_hz(Some(10)), None);
 }

@@ -364,6 +364,10 @@ fn still_tile_refine_renders_expected_rgba8_and_clears_on_disable_and_reset() {
         display_width: 1920,
         display_height: 1080,
         display_hidpi: false,
+        adaptive_reason: None,
+        requested_width: None,
+        requested_height: None,
+        requested_fps: None,
     })
     .unwrap();
     state.handle_incoming_display_ctrl(&caps_reset, &mut tools_busy);

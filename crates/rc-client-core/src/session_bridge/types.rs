@@ -385,6 +385,18 @@ pub enum SessionUpdate {
         /// 当前生效显示器是否处于 HiDPI 模式（`backing > logical`）。
         #[serde(default)]
         display_hidpi: bool,
+        /// 算力自适应降档原因码（`"encode_overload_fps"` / `"encode_overload_res"`；未降档时为 `None`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        adaptive_reason: Option<String>,
+        /// 自适应降档前原始请求的视频宽度（像素；未降档时为 `None`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requested_width: Option<u32>,
+        /// 自适应降档前原始请求的视频高度（像素；未降档时为 `None`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requested_height: Option<u32>,
+        /// 自适应降档前原始请求的帧率（fps；未降档时为 `None`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requested_fps: Option<u32>,
     },
     /// 被控端推送的当前桌面壁纸缩略图（`data:image/jpeg;base64,...` / `data:image/png;base64,...`）。
     Wallpaper {

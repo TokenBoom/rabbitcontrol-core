@@ -114,15 +114,36 @@ pub(super) fn host_hardware_display_backing(prefer_hardware: bool) -> Option<Res
     crate::platform::main_display_backing_resolution()
 }
 
-/// HiDPI/Retina 物理像素采集默认最大宽度上限（覆盖 14" MBP `3024×1964`、16" MBP `3456×2234` 与 4K `3840×2160`）。
-pub(super) const DEFAULT_HIDPI_STREAM_MAX_WIDTH: u32 = 3840;
-/// HiDPI/Retina 物理像素采集默认最大高度上限（覆盖 16:10 16" MBP `3456×2234` 1:1 直出）。
-pub(super) const DEFAULT_HIDPI_STREAM_MAX_HEIGHT: u32 = 2400;
+/// 查询指定显示器（`None` 表示当前活动/主显示器）的真实物理最高刷新率（Hz，夹紧至 `1..=380`；
+/// `prefer_hardware == true` 且平台钩子已注册时生效）。
+pub(super) fn host_hardware_display_max_fps(
+    prefer_hardware: bool,
+    display_id: Option<u32>,
+) -> Option<u32> {
+    if !prefer_hardware {
+        return None;
+    }
+    crate::platform::display_max_refresh_hz(display_id).map(|hz| hz.clamp(1, 380))
+}
 
-/// 计算 HiDPI 显示器在不改动系统逻辑分辨率的前提下，满足编码像素率预算与上限封顶的流采集目标分辨率。
+/// 编解码器默认硬件最大宽高上限（当双端未显式声明更高或更低能力时的兜底硬限制）。
+const fn default_codec_max_dimensions(codec: rc_encode::Codec) -> (u32, u32) {
+    match codec {
+        rc_encode::Codec::H264 => (4096, 2304),
+        rc_encode::Codec::Hevc | rc_encode::Codec::Av1 => (
+            display_ctrl::MAX_STREAM_WIDTH,
+            display_ctrl::MAX_STREAM_HEIGHT,
+        ),
+    }
+}
+
+/// 计算 HiDPI 显示器在不改动系统逻辑分辨率的前提下，满足编码器硬尺寸上限的流采集目标分辨率。
 ///
-/// - 优先 1:1 物理 `backing` 像素直出（当宽高不超过 `3840×2400` 且像素率在当前编码器甜点预算内时零缩放）；
-/// - 超出封顶或高刷像素率预算时，在 `logical` 宽高比下向下偶数缩放；
+/// - HEVC / AV1 不再受静态 750M/500M 像素率预算缩放，默认 1:1 物理 `backing` 像素直出；
+/// - 仅在物理 `backing` 超出双端协商编码器硬尺寸上限（如 HEVC `5120×2880`、H.264 `4096×2304`）时，
+///   按原始宽高比缩放并向下对齐至 16px 倍数；
+/// - 纯 H.264 首连保护：仅当协商编码器为 H.264 且 `fps >= 90` 处于 HiDPI 自动模式时，
+///   起始使用 `1×` 逻辑分辨率，避免仅支持 H.264 的旧端在高刷首连时编码卡死；
 /// - 非 HiDPI 或退化输入保持 `logical.to_even()`。
 #[cfg(test)]
 pub(super) fn compute_hidpi_stream_target(
@@ -131,16 +152,16 @@ pub(super) fn compute_hidpi_stream_target(
     fps: u32,
     codec: rc_encode::Codec,
 ) -> Resolution {
-    compute_hidpi_stream_target_with_cap(logical, backing, fps, codec, None)
+    compute_hidpi_stream_target_with_dims(logical, backing, fps, codec, None)
 }
 
-/// 带双端协商像素率上限钳制的 [`compute_hidpi_stream_target`]。
-pub(super) fn compute_hidpi_stream_target_with_cap(
+/// 带双端协商硬尺寸上限（`max_width × max_height`）钳制的 HiDPI 流分辨率选择。
+pub(super) fn compute_hidpi_stream_target_with_dims(
     logical: Resolution,
     backing: Option<Resolution>,
     fps: u32,
     codec: rc_encode::Codec,
-    negotiated_max_pixel_rate: Option<u64>,
+    negotiated_max_dims: Option<(u32, u32)>,
 ) -> Resolution {
     let logical_even = logical.to_even();
     let Some(backing_even) = backing.map(|b| b.to_even()) else {
@@ -153,54 +174,30 @@ pub(super) fn compute_hidpi_stream_target_with_cap(
     {
         return logical_even;
     }
-    let default_rate = display_ctrl::StreamCodec::from(codec).hidpi_stream_max_pixel_rate(fps);
-    let budget_rate = match negotiated_max_pixel_rate {
-        Some(cap) if cap > 0 => default_rate.min(cap),
-        _ => default_rate,
-    };
-    let max_pixels = budget_rate / u64::from(fps.max(1));
-    let backing_pixels =
-        u64::from(backing_even.width).saturating_mul(u64::from(backing_even.height));
-    if backing_even.width <= DEFAULT_HIDPI_STREAM_MAX_WIDTH
-        && backing_even.height <= DEFAULT_HIDPI_STREAM_MAX_HEIGHT
-        && backing_pixels <= max_pixels
-    {
-        return backing_even;
-    }
-    let logical_pixels =
-        u64::from(logical_even.width).saturating_mul(u64::from(logical_even.height));
-    if max_pixels <= logical_pixels {
+    // 纯 H.264 首连保护：仅当对端不支持 HEVC（协商落入 H.264）且用户未手动指定物理超清分辨率、
+    // 处于 HiDPI 高刷（>= 90fps）时，起始使用 1× 逻辑分辨率防止 H.264 首连卡顿。
+    if codec == rc_encode::Codec::H264 && fps >= display_ctrl::HIGH_REFRESH_FPS_THRESHOLD {
         return logical_even;
     }
-    let cap_w = backing_even
-        .width
-        .min(DEFAULT_HIDPI_STREAM_MAX_WIDTH)
-        .max(logical_even.width);
-    let cap_h = backing_even
-        .height
-        .min(DEFAULT_HIDPI_STREAM_MAX_HEIGHT)
-        .max(logical_even.height);
-    let scale = (max_pixels as f64 / logical_pixels as f64).sqrt();
-    let budget_w = ((logical_even.width as f64 * scale).floor() as u32).max(logical_even.width);
-    let budget_h = ((logical_even.height as f64 * scale).floor() as u32).max(logical_even.height);
-    let (w, h) = display_ctrl::fit_within_cap(
-        cap_w.min(budget_w),
-        cap_h.min(budget_h),
-        logical_even.width,
-        logical_even.height,
-    );
-    // 降采样输出分辨率（非 1:1 物理直出）向下对齐至 16 像素宏块/CTU 边界：
-    // Apple Silicon 实测非 16 对齐分辨率（如 2830×1838）会迫使 VideoToolbox 每帧在串行
-    // `preparationQueue` 执行 `VTPixelTransferSessionTransferImage`（+3.15ms/帧、占墙钟 62.8%）；
-    // 对齐至 16 倍数（如 2816×1824）可彻底绕开该拷贝且严守像素预算与 >= logical_even 下限。
-    let mut out_w = w.max(logical_even.width);
-    let mut out_h = h.max(logical_even.height);
-    let aligned_w = out_w & !15;
-    let aligned_h = out_h & !15;
-    if aligned_w >= logical_even.width && aligned_h >= logical_even.height {
-        out_w = aligned_w;
-        out_h = aligned_h;
+
+    let (default_max_w, default_max_h) = default_codec_max_dimensions(codec);
+    let (cap_w, cap_h) = match negotiated_max_dims {
+        Some((nw, nh)) if nw >= 2 && nh >= 2 => (
+            nw.min(display_ctrl::MAX_STREAM_WIDTH) & !1,
+            nh.min(display_ctrl::MAX_STREAM_HEIGHT) & !1,
+        ),
+        _ => (default_max_w, default_max_h),
+    };
+    if backing_even.width <= cap_w && backing_even.height <= cap_h {
+        return backing_even;
     }
+    let (w, h) =
+        display_ctrl::fit_within_cap(cap_w, cap_h, backing_even.width, backing_even.height);
+    // 降采样输出向下对齐至 16px 宏块/CTU 边界，规避 VideoToolbox 串行转码拷贝开销。
+    let aligned_w = w & !15;
+    let aligned_h = h & !15;
+    let out_w = if aligned_w >= 16 { aligned_w } else { w };
+    let out_h = if aligned_h >= 16 { aligned_h } else { h };
     Resolution::new(out_w, out_h).to_even()
 }
 
@@ -218,22 +215,23 @@ pub(super) fn default_host_session_config(
 ) -> (HostSessionConfig, bool) {
     let injector: Box<dyn rc_input::InputInjector> = build_injector(prefer_hardware);
 
-    // 初始握手仍保持 1× 逻辑分辨率，保证不支持 HEVC 的对端与 H.264 路径严格留在 H.264 高刷甜点内；
-    // 双端确认切入 HEVC（SetCodec("hevc")）时再在同一次热重建中一步升至 HiDPI 2K 锐利甜点。
+    // 初始握手仍保持 1× 逻辑分辨率，保证不支持 HEVC 的对端与 H.264 路径首连稳定；
+    // 双端确认切入 HEVC/AV1 后再在热重建中一步升至 1:1 物理像素。
     let hw_display_res = host_hardware_display_caps(prefer_hardware);
     let (cap_w, cap_h, preserve_aspect) = match hw_display_res {
         Some(res) => (res.width, res.height, true),
         None => (3840, 2160, false),
     };
+    let caps_fps = host_hardware_display_max_fps(prefer_hardware, None).unwrap_or(380);
     let caps = SessionParams {
         width: cap_w,
         height: cap_h,
-        fps: 380,
+        fps: caps_fps,
         bitrate_bps: 150_000_000,
     };
     let pipeline = PipelineConfig {
         resolution: hw_display_res.unwrap_or_else(|| Resolution::new(1920, 1080)),
-        fps: 144,
+        fps: caps_fps.min(144),
         bitrate_bps: 40_000_000,
         prefer_hardware,
         target_latency_us: 22_000,

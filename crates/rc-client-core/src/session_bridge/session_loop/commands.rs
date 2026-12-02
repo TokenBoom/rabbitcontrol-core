@@ -96,18 +96,14 @@ impl SessionLoopState<'_> {
             (self.hud_width, self.hud_height)
         };
         let eff_fps = if fps > 0 { fps } else { self.current_fps };
-        // 当用户未手动锁定 H.264、切入超出 H.264 高刷甜点的分辨率/帧率组合且双端均支持 HEVC 时，
+        // 当用户未手动锁定 H.264、切入高刷（>= 90fps）或超 1080p（> 2.3M px）分辨率且双端均支持 HEVC 时，
         // 通过 SetStream 附带 codec="hevc" 原子升级，避免两次硬件管线重建与中间态 Capabilities 抖动。
+        let eff_pixels = u64::from(eff_w).saturating_mul(u64::from(eff_h));
         let auto_hevc = self.active_codec == StreamCodec::H264
             && self.user_pinned_codec != Some(StreamCodec::H264)
             && self.host_supports_hevc
             && self.client_supports_hevc
-            && !display_ctrl::is_within_high_refresh_sweet_spot(
-                eff_w,
-                eff_h,
-                eff_fps,
-                StreamCodec::H264,
-            );
+            && (eff_fps >= display_ctrl::HIGH_REFRESH_FPS_THRESHOLD || eff_pixels > 2_300_000);
         if let Some(payload) = display_ctrl::encode_display_ctrl(&DisplayControlMsg::SetStream {
             width,
             height,

@@ -4,8 +4,10 @@ pub(in crate::host_bridge) mod mock;
 
 mod approver_and_handle;
 mod audio_and_bitrate;
+mod compute_bwe;
 mod controller_tracking;
 mod display_and_session_state;
+mod display_refresh_and_bwe;
 mod hidpi_and_codec;
 mod preempt_and_busy_lan_e2e;
 mod relay_and_preempt;
@@ -80,8 +82,7 @@ pub(super) use super::pipeline_factory::{
     fake_stack_anchored, format_display_addr, format_host_lan_addrs_from_ips,
     host_hardware_display_backing, host_hardware_display_caps, make_host_pipeline_factory,
     make_session_clock, BuiltUiHost, CancellableHostTransport, ClockOrigin, HostClockAnchor,
-    HostListener, HostPipelineFactory, DEFAULT_HIDPI_STREAM_MAX_HEIGHT,
-    DEFAULT_HIDPI_STREAM_MAX_WIDTH,
+    HostListener, HostPipelineFactory,
 };
 pub(super) use super::queues::{
     build_active_controller_session, clear_active_controllers, drain_matching_force_disconnect,
@@ -91,7 +92,7 @@ pub(super) use super::queues::{
     BusyLanRejectWorker, HostDisplayCtrlOutbox, PersistentOwnerTerminals,
 };
 pub(super) use super::session_loop::{
-    drive_ui_host_session_core, drive_ui_host_session_with_switch_and_tracking,
+    drive_ui_host_session_core, drive_ui_host_session_with_switch_and_tracking, SessionLoopCtx,
 };
 pub(super) use super::tools_worker::{
     compute_effective_tool_permissions, encode_terminal_lock_state, encode_tool_permissions_state,

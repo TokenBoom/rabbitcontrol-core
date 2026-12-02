@@ -116,6 +116,8 @@ pub struct HostPipeline {
     enc_done_dropped_post: u64,
     /// 编码失败/超时/过载丢帧数（累计）。
     enc_done_err: u64,
+    /// 编码器实时过载主动丢帧数（`Error::EncoderDroppedFrame` 累计，独立于硬错误熔断计数）。
+    enc_done_dropped_overload: u64,
     /// `enc_req.try_send` 意外拒绝次数（累计）。
     enc_req_rejected: u64,
     /// 实际编码并封包发出的 IDR 关键帧数（累计）。
@@ -153,6 +155,35 @@ pub struct HostPipelineDiagSnapshot {
     pub enc_frame_bytes_max_window: u64,
     /// 当前在途编码帧数。
     pub in_flight_len: usize,
+}
+
+/// 被控端管线供算力自适应控制面（Compute-BWE）使用的纯只读单调计数快照。
+///
+/// 全部计数字段在单个 [`HostPipeline`] 生命周期内严格单调不减，且通过
+/// [`HostPipeline::compute_bwe_snapshot`] 读取时零副作用（绝不清零
+/// `enc_frame_bytes_max` 等 1Hz 调试日志窗口统计，且全程无锁）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HostComputeBweSnapshot {
+    /// 采集端（如 SCK）单槽邮箱旧帧覆盖累计计数（与 `CaptureDiagSnapshot::mailbox_overwrites` 同源）。
+    pub sck_overwritten: u64,
+    /// 管线 `CapMailbox` 单槽交接邮箱旧帧覆盖累计计数。
+    pub cap_mailbox_overwrites: u64,
+    /// 调度器原始接收帧总数（不含 `tx_backpressure_drops`，与 `diag_snapshot().sched_raw.captured` 同源）。
+    pub sched_captured: u64,
+    /// 调度器因重复帧丢弃累计计数（与 `diag_snapshot().sched_raw.dropped_repeat` 同源）。
+    pub sched_dropped_repeat: u64,
+    /// 调度器因编码在途预算满丢弃累计计数（仅算力侧背压，不含 `tx_backpressure_drops`）。
+    pub sched_dropped_budget: u64,
+    /// 调度器因超期丢弃累计计数（与 `diag_snapshot().sched_raw.dropped_stale` 同源）。
+    pub sched_dropped_stale: u64,
+    /// 编码完成并成功封包帧数（累计）。
+    pub enc_done_ok: u64,
+    /// 编码器实时过载主动丢帧数（`Error::EncoderDroppedFrame` 累计，独立于硬错误熔断计数）。
+    pub enc_done_dropped_overload: u64,
+    /// 传输层队列背压导致的编码前跳过非 IDR 帧数（仅网络侧背压，与 `sched_dropped_budget` 互斥）。
+    pub tx_backpressure_drops: u64,
+    /// 当前采集是否处于挂起/待恢复态（如锁屏、熄屏或重建退避期）。
+    pub is_capture_suspended: bool,
 }
 
 /// 高分物理像素流（`> 2.6M px`，如 `3024×1964` / `3456×2234` / `3840×2160`）在硬件 3-deep 流水线下
@@ -501,6 +532,7 @@ impl HostPipeline {
             enc_done_ok: 0,
             enc_done_dropped_post: 0,
             enc_done_err: 0,
+            enc_done_dropped_overload: 0,
             enc_req_rejected: 0,
             idr_sent: 0,
             enc_bytes_sum: 0,
@@ -637,12 +669,19 @@ impl HostPipeline {
                         };
                         f.finish(outcome);
                     }
-                    if matches!(
-                        err,
-                        Error::EncoderDroppedFrame { .. } | Error::Timeout(_) | Error::Encoder(_)
-                    ) {
-                        self.consecutive_encode_overloads =
-                            self.consecutive_encode_overloads.saturating_add(1);
+                    match &err {
+                        Error::EncoderDroppedFrame { .. } => {
+                            // 实时编码器过载主动丢帧交由上层算力自适应控制面按统计窗口平滑处理，
+                            // 不再累加硬错误熔断计数 `consecutive_encode_overloads`，避免 15 帧
+                            // （高刷下仅 ~0.125s）瞬间误触发 HEVC → 更慢 H.264 的降级熔断。
+                            self.enc_done_dropped_overload =
+                                self.enc_done_dropped_overload.saturating_add(1);
+                        }
+                        Error::Timeout(_) | Error::Encoder(_) => {
+                            self.consecutive_encode_overloads =
+                                self.consecutive_encode_overloads.saturating_add(1);
+                        }
+                        _ => {}
                     }
                     if err.is_fatal() {
                         return Err(err);
@@ -872,6 +911,28 @@ impl HostPipeline {
         }
     }
 
+    /// 供算力自适应控制面使用的纯只读单调计数快照（严格 `&self`、无锁、零副作用）。
+    ///
+    /// 与 [`Self::diag_snapshot`] 解耦：绝不修改或清零 `enc_frame_bytes_max` 等 1Hz 调试日志窗口统计。
+    pub fn compute_bwe_snapshot(&self) -> HostComputeBweSnapshot {
+        let sched = self.sched.stats();
+        HostComputeBweSnapshot {
+            sck_overwritten: self
+                .capture_diag
+                .as_ref()
+                .map_or(0, |c| c.mailbox_overwrites.load(Ordering::Relaxed)),
+            cap_mailbox_overwrites: self.cap_mailbox.overwritten_frames(),
+            sched_captured: sched.captured,
+            sched_dropped_repeat: sched.dropped_repeat,
+            sched_dropped_budget: sched.dropped_budget,
+            sched_dropped_stale: sched.dropped_stale,
+            enc_done_ok: self.enc_done_ok,
+            enc_done_dropped_overload: self.enc_done_dropped_overload,
+            tx_backpressure_drops: self.tx_backpressure_drops,
+            is_capture_suspended: self.is_capture_suspended(),
+        }
+    }
+
     /// 当前在途帧数（Q3/L9 观测用：会话层逐 tick 采样取最大值）。
     pub fn in_flight_len(&self) -> usize {
         self.sched.in_flight_len()
@@ -901,9 +962,15 @@ impl HostPipeline {
         self.capture_invalidation.is_some()
     }
 
-    /// 连续编码过载/失败次数（任一帧编码成功即清零，供上层触发编码侧熔断降级）。
+    /// 连续编码硬错误/超时次数（任一帧编码成功即清零，供上层触发编码侧熔断降级；
+    /// 实时过载主动丢帧 `Error::EncoderDroppedFrame` 单独记入 [`Self::enc_done_dropped_overload`]）。
     pub fn consecutive_encode_overloads(&self) -> u32 {
         self.consecutive_encode_overloads
+    }
+
+    /// 累计因编码器实时过载主动丢弃的帧数（`Error::EncoderDroppedFrame`）。
+    pub fn enc_done_dropped_overload(&self) -> u64 {
+        self.enc_done_dropped_overload
     }
 
     /// 最近一帧经 [`CaptureBackend::last_dirty_rects`] 上报的真实脏区矩形列表。

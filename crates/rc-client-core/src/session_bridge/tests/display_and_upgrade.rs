@@ -70,6 +70,10 @@ fn handle_display_ctrl_msg_supports_custom_presets_and_wallpaper_validation() {
             display_width: 1280,
             display_height: 800,
             display_hidpi: true,
+            adaptive_reason: None,
+            requested_width: None,
+            requested_height: None,
+            requested_fps: None,
         },
         &mut hud_w,
         &mut hud_h,
@@ -128,6 +132,10 @@ fn handle_display_ctrl_msg_supports_custom_presets_and_wallpaper_validation() {
             display_width: 0,
             display_height: 0,
             display_hidpi: true,
+            adaptive_reason: None,
+            requested_width: None,
+            requested_height: None,
+            requested_fps: None,
         },
         &mut hud_w,
         &mut hud_h,
@@ -997,6 +1005,10 @@ fn handle_display_ctrl_msg_advisory_uses_client_decode_caps_not_host_decode_caps
             display_width: 1512,
             display_height: 982,
             display_hidpi: true,
+            adaptive_reason: None,
+            requested_width: None,
+            requested_height: None,
+            requested_fps: None,
         },
         &mut hud_w,
         &mut hud_h,
@@ -1007,17 +1019,11 @@ fn handle_display_ctrl_msg_advisory_uses_client_decode_caps_not_host_decode_caps
 
     match upd {
         SessionUpdate::DisplayConfig { advisory, .. } => {
-            assert_eq!(
-                advisory.level,
-                display_ctrl::HighRefreshLevel::AboveSweetSpot
-            );
-            assert_eq!(
-                advisory.reason,
-                display_ctrl::HighRefreshReason::HevcOverBudget
-            );
+            assert_eq!(advisory.level, display_ctrl::HighRefreshLevel::Optimal);
+            assert_eq!(advisory.reason, display_ctrl::HighRefreshReason::Optimal);
             assert_eq!(
                 (advisory.recommended_width, advisory.recommended_height),
-                (Some(2218), Some(1440))
+                (None, None)
             );
         }
         other => panic!("expected DisplayConfig, got {other:?}"),

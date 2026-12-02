@@ -410,6 +410,12 @@ pub trait ClientPlatformHooks: Send + Sync {
     fn poll_host_cursor_shape(&self) -> Option<HostCursorSnapshot> {
         None
     }
+
+    /// 返回指定显示器（`None` 表示当前活动/主显示器）的真实物理最高刷新率（Hz）。
+    /// 未实现的平台返回 `None`，由上层回退默认上限。
+    fn display_max_refresh_hz(&self, _display_id: Option<u32>) -> Option<u32> {
+        None
+    }
 }
 
 static PLATFORM_HOOKS: OnceLock<Arc<dyn ClientPlatformHooks>> = OnceLock::new();
@@ -852,12 +858,27 @@ pub fn poll_host_cursor_shape() -> Option<HostCursorSnapshot> {
         .and_then(|h| h.poll_host_cursor_shape())
 }
 
+/// 返回指定显示器（`None` 表示当前活动/主显示器）的真实物理最高刷新率（Hz）。
+/// 未注册钩子、平台未实现或返回 `Some(0)` 时统一返回 `None`，由上层回退默认上限。
+pub fn display_max_refresh_hz(display_id: Option<u32>) -> Option<u32> {
+    #[cfg(test)]
+    if let Some(hz) = tests::try_get_test_display_max_refresh_hz(display_id) {
+        return hz.filter(|&v| v > 0);
+    }
+    PLATFORM_HOOKS
+        .get()
+        .and_then(|h| h.display_max_refresh_hz(display_id))
+        .filter(|&v| v > 0)
+}
+
 #[cfg(test)]
 #[path = "platform_tests.rs"]
 mod tests;
 
 #[cfg(test)]
+#[allow(unused_imports)]
 pub(crate) use tests::{
     lock_test_device_hardware_info, set_global_test_outbound_interface_binder,
+    set_test_display_max_refresh_hz, set_test_display_max_refresh_hz_fn,
     set_test_interface_discoverer, set_test_outbound_interface_binder,
 };
