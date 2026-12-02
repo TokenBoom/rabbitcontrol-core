@@ -752,6 +752,7 @@ impl SessionLoopCtx<'_> {
                             Arc::clone(&sw_rt.bg_cancel),
                             sw_rt.handle.clone(),
                             inflight_guard,
+                            Arc::clone(&sw_rt.active_udp_workers),
                         );
                     }
                 }

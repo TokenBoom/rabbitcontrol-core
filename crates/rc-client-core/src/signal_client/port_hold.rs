@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -41,10 +42,14 @@ pub(super) struct UdpProbeSlot {
     pub(super) target: SocketAddr,
     pub(super) device_id: String,
     pub(super) token: Option<[u8; 16]>,
+    pub(super) closed: AtomicBool,
     pub(super) state: Mutex<UdpProbeSlotState>,
 }
 
 impl UdpProbeSlot {
+    pub(super) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
     /// 绑定单一未连接（unconnected）双栈 UDP 探测套接字（三平台零 `SO_REUSEPORT` 冲突）。
     ///
     /// 优先绑定 `AF_INET6`（`[::]:port`，`IPV6_V6ONLY = false`）以在单套接字上同时承载
@@ -221,6 +226,16 @@ pub(crate) struct P2pHeldTransport {
 
 impl P2pHeldTransport {
     pub(crate) fn new(conn: P2pQuicConnection, port_hold: LocalUdpPortHoldGuard) -> Self {
+        let port_hold = if conn.holds_local_port_lease() {
+            port_hold
+        } else {
+            // 辅口或临时口胜出时未占用持久化本地打洞端口，立即归还 port_hold 恢复 10s NAT 续活。
+            drop(port_hold);
+            LocalUdpPortHoldGuard {
+                slot_hold: None,
+                _external_hold: None,
+            }
+        };
         Self {
             conn,
             _port_hold: port_hold,

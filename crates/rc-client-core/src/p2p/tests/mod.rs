@@ -4,6 +4,7 @@ mod budget_and_telemetry;
 mod codec_and_planning;
 mod nat_traversal;
 mod punch_and_quic;
+mod repro_audit;
 mod rx_and_auth;
 
 pub(super) use std::collections::{HashSet, VecDeque};

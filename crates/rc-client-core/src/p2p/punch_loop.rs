@@ -39,12 +39,28 @@ const AUX_KEEPALIVE_PROBES_PER_TICK: usize = 3;
 const AUX_FRESH_BURST_ROUNDS: u8 = 2;
 
 /// 单拍辅助套接字 RX 排空时间切片上限（防 128 辅口在 UDP 洪泛下拖慢主口排空与 `cancel`/`deadline` 响应）。
-const MAX_AUX_RX_DRAIN_SLICE: Duration = Duration::from_millis(3);
+pub(super) const MAX_AUX_RX_DRAIN_SLICE: Duration = Duration::from_millis(3);
 
 /// Fake-IP TUN 场景下物理旁路 Track B 活跃时，被劫持的 Track A 仅每 N 个探测 tick 发送一拍（120ms），
-/// 且单拍扫描端口与辅口均封顶 2 个（不篡改共享预算器 `phase_max_pps`/`burst_cap`，把 >90% 包配额让给物理直出 Track B）。
+/// 且单拍基线/扫描端口与辅口均封顶 2 个（不篡改共享预算器 `phase_max_pps`/`burst_cap`，把 >90% 包配额让给物理直出 Track B）。
 const THROTTLED_TRACK_TICK_DIVISOR: u32 = 4;
 const MAX_THROTTLED_PROBES_PER_TICK: usize = 2;
+
+fn allows_phase2_scan(cfg: &PunchBudgetConfig) -> bool {
+    cfg.max_total_pkts > cfg.max_phase1_pkts
+}
+
+fn is_track_throttled(ctx: &PunchLoopCtx<'_>) -> bool {
+    let Some(limit) = ctx.candidates.max_aux_override else {
+        return false;
+    };
+    if let Some(ref active) = ctx.candidates.aux_override_active {
+        if !active.load(Ordering::Acquire) {
+            return false;
+        }
+    }
+    limit == 0 || limit <= (ctx.budget_cfg.max_aux_sockets / 4).max(1)
+}
 
 fn effective_per_track_aux_limit(ctx: &PunchLoopCtx<'_>, phase_max_aux: usize) -> Option<usize> {
     let limit = ctx.candidates.max_aux_override?;
@@ -53,8 +69,16 @@ fn effective_per_track_aux_limit(ctx: &PunchLoopCtx<'_>, phase_max_aux: usize) -
             return None;
         }
     }
-    // 同步按当前阶段配额的 1/8 封顶（至少 1），防止 Fake-IP TUN Track A 抢占物理直出 Track B 的辅口与发包预算。
-    Some(limit.min((phase_max_aux / 8).max(1)))
+    if limit == 0 {
+        return Some(0);
+    }
+    // Fake-IP TUN 档按当前阶段配额 1/8 封顶，OverlayVpn 公平分摊档按 1/2 封顶，防止 Track A 抢光 Track B 的辅口。
+    let phase_share = if is_track_throttled(ctx) {
+        (phase_max_aux / 8).max(1)
+    } else {
+        (phase_max_aux / 2).max(1)
+    };
+    Some(limit.min(phase_share))
 }
 
 fn reserve_and_spawn_aux(
@@ -156,11 +180,50 @@ pub(super) struct PunchLoopState {
     pub(super) p2b_r1_done: bool,
     pub(super) p2b_r2_done: bool,
     pub(super) he_v4_release_at: Option<Instant>,
+    pub(super) base_probe_due: bool,
+    pub(super) wave1_wrapped: bool,
     pub(super) last_send: Option<Instant>,
     pub(super) confirmed_peer: Option<SocketAddr>,
     pub(super) peer_sender_nonce: Option<[u8; 8]>,
     pub(super) valid_rx_count: u32,
     pub(super) telemetry: PunchTelemetry,
+    budget: Arc<SharedPunchRateBudget>,
+}
+
+impl PunchLoopState {
+    /// 清空当前辅口集合并精确归还对应的共享预算预留槽位，杜绝双轨/Round-2 槽位泄漏。
+    pub(super) fn clear_aux_sockets(&mut self) {
+        let cleared = self.aux_sockets.len();
+        self.aux_sockets.clear();
+        if cleared > 0 {
+            self.budget.release_aux_sockets(cleared);
+        }
+    }
+
+    /// 取出胜出辅口并立即归还其 1 个共享预算槽位，再释放其余辅口。
+    pub(super) fn take_winning_aux_socket(&mut self, win_idx: usize) -> AuxPunchSocket {
+        let winner = self.aux_sockets.swap_remove(win_idx);
+        self.budget.release_aux_sockets(1);
+        self.clear_aux_sockets();
+        winner
+    }
+
+    /// 当 Happy Eyeballs 50ms IPv6 先行窗口到期时立即放开 IPv4/LAN 探测并强制首拍发送基线目标。
+    pub(super) fn maybe_release_happy_eyeballs_v4(&mut self, now: Instant) {
+        if let Some(release_at) = self.he_v4_release_at {
+            if now >= release_at {
+                self.he_v4_release_at = None;
+                self.last_send = None;
+                self.base_probe_due = true;
+            }
+        }
+    }
+}
+
+impl Drop for PunchLoopState {
+    fn drop(&mut self) {
+        self.clear_aux_sockets();
+    }
 }
 
 pub(super) fn init_punch_loop_state(
@@ -245,9 +308,11 @@ pub(super) fn init_punch_loop_state(
         }
         PunchStrategy::TwoWaveConeScan { wave1_targets, .. } => {
             wave1_scan_targets = wave1_targets.clone();
-            // 极短超时（<= 150ms）立即装入 Wave 1；常规建连留 150ms（5 拍）给 LAN / IPv6 / 直连，
-            // 随后在 CONE_SCAN_PREOPEN_DELAY 提前启动预开洞，抢在对端对称侧新波次辅口发包前建好洞口。
-            if remaining_after_start <= CONE_SCAN_PREOPEN_DELAY {
+            // 极短超时（<= 150ms）立即装入 Wave 1（冷却模式 phase1_only 严格禁止进入扫描）；
+            // 常规建连留 150ms（5 拍）给 LAN / IPv6 / 直连，随后在 CONE_SCAN_PREOPEN_DELAY 提前启动预开洞。
+            if remaining_after_start <= CONE_SCAN_PREOPEN_DELAY
+                && allows_phase2_scan(&ctx.budget_cfg)
+            {
                 scan_targets = wave1_targets.clone();
             }
             wave2_at = compute_wave2_at(ctx.punch_start, remaining_after_start);
@@ -266,7 +331,7 @@ pub(super) fn init_punch_loop_state(
         .any(|t| !matches!(t, SocketAddr::V6(v6) if is_global_unicast_ipv6(*v6.ip())));
     let he_v4_release_at = if has_global_v6_targets
         && has_v4_or_lan_targets
-        && remaining_after_start >= Duration::from_millis(150)
+        && remaining_after_start > CONE_SCAN_PREOPEN_DELAY
     {
         Some(ctx.punch_start + HAPPY_EYEBALLS_V6_HEAD_START)
     } else {
@@ -300,11 +365,14 @@ pub(super) fn init_punch_loop_state(
         p2b_r1_done: false,
         p2b_r2_done: false,
         he_v4_release_at,
+        base_probe_due: false,
+        wave1_wrapped: false,
         last_send: None,
         confirmed_peer: None,
         peer_sender_nonce: None,
         valid_rx_count: 0,
         telemetry,
+        budget: Arc::clone(&ctx.budget),
     }
 }
 
@@ -454,7 +522,7 @@ fn birthday_long_wave_targets(target_total: usize, has_wave4: bool) -> (usize, u
 fn effective_phase_elapsed(ctx: &PunchLoopCtx<'_>, elapsed: Duration) -> Duration {
     if matches!(ctx.strategy, PunchStrategy::TwoWaveConeScan { .. })
         && elapsed >= CONE_SCAN_PREOPEN_DELAY
-        && ctx.budget_cfg.max_total_pkts > ctx.budget_cfg.max_phase1_pkts
+        && allows_phase2_scan(&ctx.budget_cfg)
     {
         elapsed.max(PHASE1_DURATION)
     } else {
@@ -535,9 +603,12 @@ pub(super) fn advance_punch_phase(
             }
         }
         PunchStrategy::TwoWaveBirthdayAux { aux_count } => {
-            let target_total = (*aux_count)
-                .max(ctx.budget_cfg.max_aux_sockets)
-                .min(MAX_AUX_SOCKETS_BIRTHDAY_CAP);
+            let target_total = if *aux_count >= MAX_AUX_SOCKETS_HARD_CAP {
+                ctx.budget_cfg.max_aux_sockets
+            } else {
+                (*aux_count).min(ctx.budget_cfg.max_aux_sockets)
+            }
+            .min(MAX_AUX_SOCKETS_BIRTHDAY_CAP);
             let is_long_multiwave = state.wave3_at.is_some();
 
             if is_long_multiwave {
@@ -676,9 +747,9 @@ pub(super) fn advance_punch_phase(
                         state.aux_dest_cursor = 0;
                     }
                 }
-                if state.aux_sockets.len() >= desired
-                    || (state.wave2_done
-                        && effective_per_track_aux_limit(ctx, phase_max_aux).is_none())
+                if (state.wave2_done || state.wave2_at.is_none())
+                    && (state.aux_sockets.len() >= desired
+                        || effective_per_track_aux_limit(ctx, phase_max_aux).is_none())
                 {
                     state.p2b_aux_expanded = true;
                 }
@@ -688,31 +759,42 @@ pub(super) fn advance_punch_phase(
             if state.scan_targets.is_empty()
                 && !state.wave2_done
                 && elapsed >= CONE_SCAN_PREOPEN_DELAY
-                && ctx.budget_cfg.max_total_pkts > ctx.budget_cfg.max_phase1_pkts
+                && allows_phase2_scan(&ctx.budget_cfg)
             {
                 state.scan_targets = state.wave1_scan_targets.clone();
                 state.pred_cursor = 0;
+                state.wave1_wrapped = false;
             }
-            if !state.wave2_done && state.wave2_at.is_some_and(|t| now >= t) {
+            if !state.wave2_done
+                && state.wave2_at.is_some_and(|t| now >= t)
+                && allows_phase2_scan(&ctx.budget_cfg)
+            {
                 state.wave2_done = true;
-                // 无缝续扫：先扫完 Wave 1 尚未扫到的尾段（确保 1024 端口间距 63 全覆盖不跳段），
-                // 再紧接全量 1024 个 Wave 2 中点端口（将合并最大间距压缩至 31–32），
-                // 最后衔尾回扫早期 Wave 1 前段（覆盖对端 Wave 2 新扩容出来的全部辅 socket）。
+                // 无缝续扫：若 Wave 1 尚未回绕，先扫完 Wave 1 尾段再接全量 Wave 2 最后回扫 Wave 1 前段；
+                // 若 Wave 1 已完整回绕一轮，直接将 Wave 2 置最前避免重复扫已扫过的 Wave 1。
                 let w1_len = state.wave1_scan_targets.len();
-                let split = if state.scan_targets.is_empty() {
-                    0
-                } else {
-                    state.pred_cursor.min(w1_len)
-                };
                 let mut combined = Vec::with_capacity(w1_len + wave2_targets.len());
                 let mut seen = HashSet::with_capacity(w1_len + wave2_targets.len());
-                for &addr in state.wave1_scan_targets[split..]
-                    .iter()
-                    .chain(wave2_targets.iter())
-                    .chain(state.wave1_scan_targets[..split].iter())
-                {
-                    if seen.insert(addr) {
-                        combined.push(addr);
+                if state.wave1_wrapped {
+                    for &addr in wave2_targets.iter().chain(state.wave1_scan_targets.iter()) {
+                        if seen.insert(addr) {
+                            combined.push(addr);
+                        }
+                    }
+                } else {
+                    let split = if state.scan_targets.is_empty() {
+                        0
+                    } else {
+                        state.pred_cursor.min(w1_len)
+                    };
+                    for &addr in state.wave1_scan_targets[split..]
+                        .iter()
+                        .chain(wave2_targets.iter())
+                        .chain(state.wave1_scan_targets[..split].iter())
+                    {
+                        if seen.insert(addr) {
+                            combined.push(addr);
+                        }
                     }
                 }
                 state.scan_targets = combined;
@@ -732,25 +814,24 @@ pub(super) fn advance_punch_phase(
                 state.pred_cursor = 0;
             }
             if ctx.timeout >= PHASE2B_MIN_TOTAL_TIMEOUT {
+                let spawn_aux_r1 = if *self_verified && !*peer_verified {
+                    false
+                } else if !*self_verified && *peer_verified {
+                    true
+                } else {
+                    *self_role == P2pRole::Host
+                };
+                let r1_want = if !*self_verified && !*peer_verified && ctx.p2b_swap_at.is_some() {
+                    MAX_AUX_SOCKETS_HARD_CAP / 2
+                } else {
+                    MAX_AUX_SOCKETS_HARD_CAP
+                };
                 if !state.p2b_r1_done && now >= ctx.p2b_start_at {
                     state.p2b_r1_done = true;
-                    let spawn_aux_r1 = if *self_verified && !*peer_verified {
-                        false
-                    } else if !*self_verified && *peer_verified {
-                        true
-                    } else {
-                        *self_role == P2pRole::Host
-                    };
                     if spawn_aux_r1 {
                         state.scan_targets.clear();
-                        let want =
-                            if !*self_verified && !*peer_verified && ctx.p2b_swap_at.is_some() {
-                                MAX_AUX_SOCKETS_HARD_CAP / 2
-                            } else {
-                                MAX_AUX_SOCKETS_HARD_CAP
-                            };
                         let (spawned, failed) = reserve_and_spawn_aux(
-                            want,
+                            r1_want,
                             state.aux_sockets.len(),
                             phase_max_aux,
                             ctx,
@@ -768,8 +849,9 @@ pub(super) fn advance_punch_phase(
                 if !state.p2b_r2_done && ctx.p2b_swap_at.is_some_and(|t| now >= t) {
                     state.p2b_r2_done = true;
                     if !*self_verified && !*peer_verified {
-                        // 仅在双端未验证触发角色互换时释放 Round 1 辅口，避免 !self_verified && peer_verified 下误清辅口导致静默。
-                        state.aux_sockets.clear();
+                        // 仅在双端未验证触发角色互换时释放 Round 1 辅口并归还共享预算槽位，
+                        // 避免 !self_verified && peer_verified 下误清辅口导致静默。
+                        state.clear_aux_sockets();
                         state.aux_cursor = 0;
                         state.aux_dest_cursor = 0;
                         // 角色互换：Round 1 为 Host 喷洒/Client 扫描，Round 2 改为 Client 喷洒/Host 扫描
@@ -789,6 +871,38 @@ pub(super) fn advance_punch_phase(
                             state.pred_cursor = 0;
                         }
                     }
+                } else if state.p2b_r1_done
+                    && phase_max_aux > 0
+                    && effective_per_track_aux_limit(ctx, phase_max_aux).is_none()
+                {
+                    // Track B 提前退出解除限额后，补足当前活跃喷洒角色尚未建满的辅口配额。
+                    let active_aux_desired = if state.p2b_r2_done {
+                        if !*self_verified && !*peer_verified {
+                            if *self_role == P2pRole::Client {
+                                MAX_AUX_SOCKETS_HARD_CAP
+                            } else {
+                                0
+                            }
+                        } else if spawn_aux_r1 {
+                            r1_want
+                        } else {
+                            0
+                        }
+                    } else if spawn_aux_r1 {
+                        r1_want
+                    } else {
+                        0
+                    };
+                    let extra_want = active_aux_desired.saturating_sub(state.aux_sockets.len());
+                    if extra_want > 0 {
+                        let extra = try_expand_aux_gated(extra_want, phase_max_aux, ctx, state);
+                        if !extra.is_empty() {
+                            let old_len = state.aux_sockets.len();
+                            state.aux_sockets.extend(extra);
+                            state.aux_cursor = old_len;
+                            state.aux_dest_cursor = 0;
+                        }
+                    }
                 }
             }
         }
@@ -796,22 +910,37 @@ pub(super) fn advance_punch_phase(
             want_aux,
             aux_count,
             scan_targets: s,
-        } if !state.legacy_p2_done && elapsed >= PHASE1_DURATION => {
-            state.legacy_p2_done = true;
-            state.scan_targets = s.clone();
-            state.pred_cursor = 0;
-            if *want_aux && *aux_count > 0 && phase_max_aux > 0 {
-                let (spawned, failed) = reserve_and_spawn_aux(
-                    *aux_count,
-                    state.aux_sockets.len(),
-                    phase_max_aux,
-                    ctx,
-                    &mut state.telemetry,
-                );
-                state.aux_spawn_failed |= failed;
-                state.aux_sockets = spawned;
-                state.aux_cursor = 0;
-                state.aux_dest_cursor = 0;
+        } if elapsed >= PHASE1_DURATION => {
+            if !state.legacy_p2_done {
+                state.legacy_p2_done = true;
+                state.scan_targets = s.clone();
+                state.pred_cursor = 0;
+                if *want_aux && *aux_count > 0 && phase_max_aux > 0 {
+                    let (spawned, failed) = reserve_and_spawn_aux(
+                        *aux_count,
+                        state.aux_sockets.len(),
+                        phase_max_aux,
+                        ctx,
+                        &mut state.telemetry,
+                    );
+                    state.aux_spawn_failed |= failed;
+                    state.aux_sockets = spawned;
+                    state.aux_cursor = 0;
+                    state.aux_dest_cursor = 0;
+                }
+            } else if *want_aux
+                && *aux_count > state.aux_sockets.len()
+                && phase_max_aux > 0
+                && effective_per_track_aux_limit(ctx, phase_max_aux).is_none()
+            {
+                let extra_want = aux_count.saturating_sub(state.aux_sockets.len());
+                let extra = try_expand_aux_gated(extra_want, phase_max_aux, ctx, state);
+                if !extra.is_empty() {
+                    let old_len = state.aux_sockets.len();
+                    state.aux_sockets.extend(extra);
+                    state.aux_cursor = old_len;
+                    state.aux_dest_cursor = 0;
+                }
             }
         }
         _ => {}
@@ -834,13 +963,13 @@ pub(super) fn send_probe_tick(
 
     let raw_elapsed = ctx.budget.shared_elapsed_since_start(ctx.punch_start, now);
     let elapsed = effective_phase_elapsed(ctx, raw_elapsed);
-    let (_, phase_max_pps, phase_max_aux, phase_max_total) =
+    let (_, phase_max_pps, _phase_max_aux, phase_max_total) =
         current_phase_limits(elapsed, &ctx.budget_cfg);
     let proactive_total_cap = proactive_packet_cap(phase_max_total);
     let ack_total_cap = ctx.budget_cfg.max_total_pkts;
     let budget = &ctx.budget;
     let targets = ctx.targets;
-    let track_throttled = effective_per_track_aux_limit(ctx, phase_max_aux).is_some();
+    let track_throttled = is_track_throttled(ctx);
 
     state.send_tick_count = state.send_tick_count.wrapping_add(1);
     let probe_bytes = auth.probe_bytes();
@@ -944,6 +1073,7 @@ pub(super) fn send_probe_tick(
             if !any_v6_sent_ok && !v6_budget_exhausted {
                 // 若所有全球单播 IPv6 发送立即报本地不可达，0 阻塞立即放开 IPv4/LAN 并发探测
                 state.he_v4_release_at = None;
+                state.base_probe_due = true;
             }
         }
         if state.he_v4_release_at.is_none() {
@@ -958,12 +1088,18 @@ pub(super) fn send_probe_tick(
             } else {
                 BASE_TARGET_KEEPALIVE_TICKS
             };
-            let send_base_targets =
-                !active_phase2_expansion || (state.send_tick_count % keepalive_ticks == 1);
+            let send_base_targets = state.base_probe_due
+                || !active_phase2_expansion
+                || (state.send_tick_count % keepalive_ticks == 1);
             if send_base_targets && !targets.is_empty() {
                 let len = targets.len();
+                let base_limit = if track_throttled {
+                    len.min(MAX_THROTTLED_PROBES_PER_TICK)
+                } else {
+                    len
+                };
                 state.target_cursor %= len;
-                for _ in 0..len {
+                for _ in 0..base_limit {
                     let target = targets[state.target_cursor];
                     if state.unreach.is_dead(target) {
                         state.target_cursor = (state.target_cursor + 1) % len;
@@ -993,6 +1129,9 @@ pub(super) fn send_probe_tick(
                         }
                     }
                 }
+                if budget_open {
+                    state.base_probe_due = false;
+                }
             }
             if budget_open && !state.scan_targets.is_empty() {
                 let scan_budget = if track_throttled {
@@ -1000,7 +1139,7 @@ pub(super) fn send_probe_tick(
                 } else {
                     MAX_PREDICTED_PORTS_PER_TICK
                 };
-                send_paced_scan_batch(
+                let wrapped = send_paced_scan_batch(
                     socket,
                     &state.scan_targets,
                     &mut state.unreach,
@@ -1013,6 +1152,12 @@ pub(super) fn send_probe_tick(
                     now,
                     &mut state.telemetry,
                 );
+                if wrapped
+                    && matches!(ctx.strategy, PunchStrategy::TwoWaveConeScan { .. })
+                    && !state.wave2_done
+                {
+                    state.wave1_wrapped = true;
+                }
             }
         }
     }
@@ -1026,12 +1171,13 @@ pub(super) fn send_probe_tick(
             if state.aux_dest_cursor >= dest_len {
                 state.aux_dest_cursor = 0;
             }
-            let pre_wave4_keepalive = state.wave4_at.is_some()
-                && !state.wave4_done
-                && !state
-                    .aux_sockets
-                    .iter()
-                    .any(|a| a.confirmed_peer.is_none() && a.sent_probes < AUX_FRESH_BURST_ROUNDS);
+            let is_long_pre_wave4 = state.wave4_at.is_some() && !state.wave4_done;
+            let has_fresh_unburst_aux = state
+                .aux_sockets
+                .iter()
+                .any(|a| a.confirmed_peer.is_none() && a.sent_probes < AUX_FRESH_BURST_ROUNDS);
+            let pre_wave4_keepalive = is_long_pre_wave4 && !has_fresh_unburst_aux;
+            let fresh_burst_only = is_long_pre_wave4 && has_fresh_unburst_aux;
             let per_tick_aux_cap = if track_throttled {
                 MAX_THROTTLED_PROBES_PER_TICK
             } else if pre_wave4_keepalive {
@@ -1042,7 +1188,7 @@ pub(super) fn send_probe_tick(
             // pre_wave4_keepalive 直接按“每拍总包数”封顶（配合二维 (aux_cursor, aux_dest_cursor) 精确断点续发），
             // 防止多目标（如 IPv4+IPv6 双栈或多私网回退 dest_len>=2..4）下按 socket 数乘 dest_len 失控烧光 Wave 4 预算。
             let max_aux_attempts = if pre_wave4_keepalive {
-                AUX_KEEPALIVE_PROBES_PER_TICK
+                per_tick_aux_cap.min(AUX_KEEPALIVE_PROBES_PER_TICK)
             } else {
                 per_tick_aux_cap.saturating_mul(dest_len)
             };
@@ -1053,7 +1199,9 @@ pub(super) fn send_probe_tick(
                     break;
                 }
                 let aux = &mut state.aux_sockets[state.aux_cursor];
-                if aux.confirmed_peer.is_none() {
+                if aux.confirmed_peer.is_none()
+                    && (!fresh_burst_only || aux.sent_probes < AUX_FRESH_BURST_ROUNDS)
+                {
                     let aux_probe = aux.auth.probe_bytes();
                     let mut sent_any = false;
                     // 二维游标 (aux_cursor, aux_dest_cursor) 精确续发：单拍令牌 < dest_len 时
@@ -1109,11 +1257,32 @@ pub(super) fn drain_aux_sockets_rx(
     target_canons: &HashSet<SocketAddr>,
     state: &mut PunchLoopState,
 ) -> Option<(usize, SocketAddr)> {
+    drain_aux_sockets_rx_with_slice(
+        recv_buf,
+        ctx,
+        target_canons,
+        state,
+        Some(MAX_AUX_RX_DRAIN_SLICE),
+    )
+}
+
+/// 辅助套接字 RX 排空：`time_slice = Some(3ms)` 用于常规拍防洪泛拖慢主口；
+/// `time_slice = None` 用于 Wave 4 清空前的终局一次性收割，确保全部 72 口均被完整排空后再销毁。
+pub(super) fn drain_aux_sockets_rx_with_slice(
+    recv_buf: &mut [u8],
+    ctx: &PunchLoopCtx<'_>,
+    target_canons: &HashSet<SocketAddr>,
+    state: &mut PunchLoopState,
+    time_slice: Option<Duration>,
+) -> Option<(usize, SocketAddr)> {
     let total = state.aux_sockets.len();
     if total == 0 {
         return None;
     }
-    let drain_deadline = (Instant::now() + MAX_AUX_RX_DRAIN_SLICE).min(ctx.deadline);
+    let drain_deadline = match time_slice {
+        Some(slice) => (Instant::now() + slice).min(ctx.deadline),
+        None => ctx.deadline,
+    };
     state.aux_rx_cursor %= total;
     let mut visited = 0usize;
     while visited < total && !state.aux_sockets.is_empty() {

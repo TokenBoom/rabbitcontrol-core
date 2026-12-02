@@ -137,6 +137,7 @@ fn spawn_initial_p2p_dial(
     session_cancel: Arc<AtomicBool>,
     bg_cancel: Arc<AtomicBool>,
     udp_cancel: Arc<AtomicBool>,
+    active_udp_workers: Arc<super::types::ActiveUdpWorkerTracker>,
 ) -> mpsc::Receiver<Option<PendingP2pTransport>> {
     let (tx, rx) = mpsc::channel();
     let punch_timeout = if has_relay {
@@ -146,9 +147,13 @@ fn spawn_initial_p2p_dial(
     };
     let p2p_mtls_c =
         rebuild_host_p2p_mtls(mtls_bundle, require_mtls, &peer_id, is_owner_connection);
+    let worker_guard = active_udp_workers.enter();
     let _ = thread::Builder::new()
         .name("rc-host-p2p-dial".to_string())
         .spawn(move || {
+            // `_worker_guard` 位于最外层，保证在 `dial_res`/`port_hold` 与 `LocalUdpPortLease`
+            // 完全释放后才唤醒退出等待方。
+            let _worker_guard = worker_guard;
             let port_hold =
                 crate::signal_client::acquire_local_udp_port_for_p2p(candidates.local_udp_port);
             let combined_cancel = Arc::new(AtomicBool::new(false));
@@ -261,8 +266,8 @@ fn spawn_initial_relay_dial(
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_bg_p2p_upgrade_bridge(
-    mut udp_rx: Option<mpsc::Receiver<Option<PendingP2pTransport>>>,
-    mut tcp_rx: Option<mpsc::Receiver<Option<PendingP2pTransport>>>,
+    udp_rx: Option<mpsc::Receiver<Option<PendingP2pTransport>>>,
+    tcp_rx: Option<mpsc::Receiver<Option<PendingP2pTransport>>>,
     udp_cancel: Arc<AtomicBool>,
     tcp_cancel: Arc<AtomicBool>,
     sw_handle: SwitchHandle,
@@ -271,10 +276,18 @@ fn spawn_bg_p2p_upgrade_bridge(
     session_cancel: Arc<AtomicBool>,
     disconnect_flag: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
+    active_udp_workers: Arc<super::types::ActiveUdpWorkerTracker>,
 ) {
+    let worker_guard = active_udp_workers.enter();
     let _ = thread::Builder::new()
         .name("rc-host-bg-p2p-upgrade".to_string())
         .spawn(move || {
+            // `_worker_guard` 声明于最外层，保证 `udp_rx` / `tcp_rx` / `sw_handle`（及其内部可能排队的
+            // `PendingP2pTransport` / `LocalUdpPortLease`）严格先于 `_worker_guard` 析构后再唤醒退出等待方。
+            let _worker_guard = worker_guard;
+            let mut udp_rx = udp_rx;
+            let mut tcp_rx = tcp_rx;
+            let sw_handle = sw_handle;
             while (udp_rx.is_some() || tcp_rx.is_some())
                 && !bg_cancel.load(Ordering::Acquire)
                 && !session_cancel.load(Ordering::Acquire)
@@ -346,6 +359,7 @@ fn race_incoming_hello(
     tcp_cancel: &Arc<AtomicBool>,
     disconnect_flag: &Arc<AtomicBool>,
     stop_flag: &Arc<AtomicBool>,
+    active_udp_workers: &Arc<super::types::ActiveUdpWorkerTracker>,
 ) -> Option<(EstablishedIncomingHost, Option<SwitchHandle>)> {
     let race_start = Instant::now();
     let mut relay_rx: Option<RelayDialRx> = if !can_try_direct_p2p && has_relay {
@@ -602,6 +616,7 @@ fn race_incoming_hello(
                                 Arc::clone(session_cancel),
                                 Arc::clone(disconnect_flag),
                                 Arc::clone(stop_flag),
+                                Arc::clone(active_udp_workers),
                             );
                         }
                     }
@@ -789,6 +804,7 @@ pub(super) fn serve_relay_incoming(
     let udp_cancel = Arc::new(AtomicBool::new(false));
     let tcp_cancel = Arc::new(AtomicBool::new(false));
     let relay_cancel = Arc::new(AtomicBool::new(false));
+    let active_udp_workers = super::types::ActiveUdpWorkerTracker::new();
 
     if is_debug_log_enabled() {
         let secret_fp = incoming
@@ -828,6 +844,7 @@ pub(super) fn serve_relay_incoming(
             Arc::clone(&session_cancel),
             Arc::clone(&bg_cancel),
             Arc::clone(&udp_cancel),
+            Arc::clone(&active_udp_workers),
         ))
     } else {
         None
@@ -895,8 +912,14 @@ pub(super) fn serve_relay_incoming(
         &tcp_cancel,
         disconnect_flag,
         stop_flag,
+        &active_udp_workers,
     )
     else {
+        session_cancel.store(true, Ordering::Release);
+        bg_cancel.store(true, Ordering::Release);
+        udp_cancel.store(true, Ordering::Release);
+        tcp_cancel.store(true, Ordering::Release);
+        active_udp_workers.wait_drained(Duration::from_millis(150));
         return;
     };
 
@@ -927,6 +950,7 @@ pub(super) fn serve_relay_incoming(
         signal_client: Arc::clone(&opts.signal_client),
         reprobe_inflight: Arc::new(AtomicBool::new(false)),
         relay_switch_inflight: Arc::new(AtomicBool::new(false)),
+        active_udp_workers: Arc::clone(&active_udp_workers),
         initial_relay_used: transport_kind == HostTransportKind::Relay,
         last_reprobe_started_at: None,
     });
@@ -974,6 +998,7 @@ pub(super) fn serve_relay_incoming(
         }),
         busy_lan_endpoint,
     );
+    session_cancel.store(true, Ordering::Release);
     bg_cancel.store(true, Ordering::Release);
     udp_cancel.store(true, Ordering::Release);
     tcp_cancel.store(true, Ordering::Release);
@@ -984,6 +1009,9 @@ pub(super) fn serve_relay_incoming(
         .clone();
     disconnect_flag.store(false, Ordering::Release);
     drop(host);
+    // 释放宿主会话传输后，有界等待仍在途的 `rc-host-p2p-dial` / `rc-host-reprobe-p2p`
+    // 归还 `LocalUdpPortLease`（正常 <= 10ms，上限 150ms），避免新抢占会话落入 `lease=0`。
+    active_udp_workers.wait_drained(Duration::from_millis(150));
 
     // M7：先于 ClientDisconnected 与下一次连接原子轮换临时密码。
     maybe_rotate_password_after_session(password_state, password_version, updates, stop_flag);

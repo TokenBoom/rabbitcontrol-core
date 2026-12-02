@@ -533,12 +533,22 @@ fn setup_udp_probe_and_upnp(
 
     let (
         udp_probe_target,
+        udp_probe_v4,
+        udp_probe_v6,
         udp_alt_target,
         udp_alt_ip_target,
         udp_dual_stack_target,
         server_is_loopback,
     ) = if proxy_active {
-        (None, None, None, None, is_loopback_host(&cfg.server_host))
+        (
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            is_loopback_host(&cfg.server_host),
+        )
     } else {
         // 在 Registered 时一次性解析 UDP 探测目标（主目标、副端口、副私有 IP 与跨地址族双栈目标），避免每 10s 阻塞 DNS。
         let resolved_primary_list: Vec<SocketAddr> = reg
@@ -574,8 +584,24 @@ fn setup_udp_probe_and_upnp(
         } else {
             None
         };
+        let mut probe_v4: Option<SocketAddr> = None;
+        let mut probe_v6: Option<SocketAddr> = None;
+        for cand in primary
+            .into_iter()
+            .chain(dual_stack)
+            .chain(resolved_primary_list.iter().copied())
+            .map(canonicalize_socket_addr)
+        {
+            if cand.is_ipv4() && probe_v4.is_none() {
+                probe_v4 = Some(cand);
+            } else if cand.is_ipv6() && probe_v6.is_none() {
+                probe_v6 = Some(cand);
+            }
+        }
         (
             primary,
+            probe_v4,
+            probe_v6,
             alt,
             alt_ip,
             dual_stack,
@@ -595,6 +621,14 @@ fn setup_udp_probe_and_upnp(
         .udp_probe_addr
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = udp_probe_target.map(canonicalize_socket_addr);
+    *shared
+        .udp_probe_addr_v4
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = udp_probe_v4;
+    *shared
+        .udp_probe_addr_v6
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = udp_probe_v6;
     let (signal_peer_v4, signal_peer_v6) = if proxy_active {
         (None, None)
     } else {
@@ -695,7 +729,12 @@ fn setup_udp_probe_and_upnp(
         .local_udp_port
         .store(bound_udp_port, Ordering::Release);
     if let Some(ref probe) = udp_probe {
-        probe.run_initial_probe_round(&shared.nat_profile, &shared.rtt_ms, &shared.stop_flag);
+        probe.run_initial_probe_round_cancelable(
+            &shared.nat_profile,
+            &shared.rtt_ms,
+            &shared.stop_flag,
+            Some((&shared.reconnect_epoch, conn_reconnect_epoch)),
+        );
         shared.sync_network_generation_from_nat_profile();
         if shared.stop_flag.load(Ordering::Acquire) {
             return Err(ConnectionOutcome::Stopped);

@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -157,8 +157,19 @@ pub(super) fn normalize_probe_addr_for_socket(
 }
 
 pub(super) fn record_rtt_sample_into(rtt_ms: &Mutex<Option<u32>>, sample_ms: u32) {
+    record_rtt_sample_into_if(rtt_ms, sample_ms, || false);
+}
+
+fn record_rtt_sample_into_if(
+    rtt_ms: &Mutex<Option<u32>>,
+    sample_ms: u32,
+    is_aborted: impl FnOnce() -> bool,
+) {
     let clamped = sample_ms.min(10_000);
     let mut guard = rtt_ms.lock().unwrap_or_else(|e| e.into_inner());
+    if is_aborted() {
+        return;
+    }
     *guard = Some(match *guard {
         Some(prev) => (prev.saturating_mul(3).saturating_add(clamped)) / 4,
         None => clamped,
@@ -180,12 +191,19 @@ pub(super) fn build_probe_bytes_for_mode(
     }
 }
 
-fn update_nat_profile_observed(nat_profile: &Mutex<NatProfile>, observed: SocketAddr) -> bool {
+fn update_nat_profile_observed_if(
+    nat_profile: &Mutex<NatProfile>,
+    observed: SocketAddr,
+    is_aborted: impl FnOnce() -> bool,
+) -> bool {
     let canon = canonicalize_socket_addr(observed);
     if canon.port() == 0 || canon.ip().is_unspecified() {
         return false;
     }
     let mut guard = nat_profile.lock().unwrap_or_else(|e| e.into_inner());
+    if is_aborted() {
+        return false;
+    }
     if canon.is_ipv6() {
         guard.public_v6 = Some(canon);
     } else {
@@ -212,7 +230,7 @@ fn probe_once_on_slot(
     target: SocketAddr,
     device_id: &str,
     token: Option<[u8; 16]>,
-    stop_flag: &AtomicBool,
+    is_aborted: &dyn Fn() -> bool,
 ) -> SlotProbeOutcome {
     let mut sent_nonces = [[0u8; 8]; 3];
     let mut sent_times = [Instant::now(); 3];
@@ -220,7 +238,7 @@ fn probe_once_on_slot(
     let expected_peer = canonicalize_socket_addr(target);
 
     for (attempt, &wait_budget) in UDP_PROBE_RETRY_WAITS.iter().enumerate() {
-        if stop_flag.load(Ordering::Acquire) {
+        if is_aborted() {
             return SlotProbeOutcome::Aborted;
         }
         let mut nonce = [0u8; 8];
@@ -249,7 +267,7 @@ fn probe_once_on_slot(
 
         let deadline = Instant::now() + wait_budget;
         loop {
-            if stop_flag.load(Ordering::Acquire) {
+            if is_aborted() {
                 return SlotProbeOutcome::Aborted;
             }
             if Instant::now() >= deadline {
@@ -335,8 +353,11 @@ fn probe_once_on_slot(
 fn probe_aux_pair_burst(
     primary_target: SocketAddr,
     alt_target: SocketAddr,
-    stop_flag: &AtomicBool,
+    is_aborted: &dyn Fn() -> bool,
 ) -> (Option<SocketAddr>, Option<SocketAddr>) {
+    if is_aborted() {
+        return (None, None);
+    }
     let Some((temp_sock, temp_is_ipv6)) =
         UdpProbeSlot::bind_unconnected_probe_socket(0, primary_target)
     else {
@@ -374,7 +395,7 @@ fn probe_aux_pair_burst(
     let deadline = Instant::now() + Duration::from_millis(500);
 
     while m3.is_none() || m4.is_none() {
-        if stop_flag.load(Ordering::Acquire) || Instant::now() >= deadline {
+        if is_aborted() || Instant::now() >= deadline {
             break;
         }
         let mut need_sleep = false;
@@ -494,6 +515,7 @@ impl PersistentUdpProbe {
             target: primary_canon,
             device_id: device_id.clone(),
             token,
+            closed: AtomicBool::new(false),
             state: Mutex::new(UdpProbeSlotState {
                 sock: Some(sock),
                 socket_is_ipv6,
@@ -642,10 +664,11 @@ impl PersistentUdpProbe {
             }
         }
 
-        // 在释放 `slot.state` 锁之后再更新 `nat_profile`，消除 `slot.state -> nat_profile` 嵌套锁边。
+        // 在释放 `slot.state` 锁之后再更新 `nat_profile`，消除 `slot.state -> nat_profile` 嵌套锁边；
+        // 在 `nat_profile` 锁内复查 `self.slot.is_closed()`，杜绝被动断线 `clear_active_writer()` 后的 TOCTOU 回写。
         let mut recovered_from_udp_blocked = false;
         for observed in matched_observed {
-            if update_nat_profile_observed(nat_profile, observed) {
+            if update_nat_profile_observed_if(nat_profile, observed, || self.slot.is_closed()) {
                 recovered_from_udp_blocked = true;
             }
         }
@@ -760,11 +783,19 @@ impl PersistentUdpProbe {
                         }
                     }
                 }
+                if self.slot.is_closed() {
+                    return ExternalMappingCheck::Skipped;
+                }
                 for obs in recent_hits {
-                    update_nat_profile_observed(nat_profile, obs);
+                    update_nat_profile_observed_if(nat_profile, obs, || self.slot.is_closed());
                 }
                 if let Some(canon_obs) = self_hit {
-                    update_nat_profile_observed(nat_profile, canon_obs);
+                    update_nat_profile_observed_if(nat_profile, canon_obs, || {
+                        self.slot.is_closed()
+                    });
+                    if self.slot.is_closed() {
+                        return ExternalMappingCheck::Skipped;
+                    }
                     let obs_ip = canonicalize_ip(canon_obs.ip());
                     let mapped_ip = canonicalize_ip(mapped_addr.ip());
                     if obs_ip == mapped_ip {
@@ -793,28 +824,76 @@ impl PersistentUdpProbe {
         )
     }
 
+    /// 幂等显式关闭本探针：立刻标记 `closed`、释放底层 UDP 套接字并从全局活跃槽位表摘除，
+    /// 即使后台 `rc-udp-reprobe` / `rc-upnp-*` 仍持有 `Arc<PersistentUdpProbe>` 克隆也不再泄漏端口或污染新连接。
+    pub(super) fn close(&self) {
+        self.slot.closed.store(true, Ordering::Release);
+        {
+            let mut guard = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.closed = true;
+            drop(guard.sock.take());
+        }
+        let mut slots = active_udp_probe_slots()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = slots.get(&self.slot.port) {
+            if Arc::ptr_eq(existing, &self.slot) {
+                slots.remove(&self.slot.port);
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn run_initial_probe_round(
         &self,
         nat_profile: &Mutex<NatProfile>,
         rtt_ms: &Mutex<Option<u32>>,
         stop_flag: &AtomicBool,
     ) {
+        self.run_initial_probe_round_cancelable(nat_profile, rtt_ms, stop_flag, None);
+    }
+
+    pub(super) fn run_initial_probe_round_cancelable(
+        &self,
+        nat_profile: &Mutex<NatProfile>,
+        rtt_ms: &Mutex<Option<u32>>,
+        stop_flag: &AtomicBool,
+        reconnect_epoch: Option<(&AtomicU64, u64)>,
+    ) {
+        let is_aborted = || {
+            stop_flag.load(Ordering::Acquire)
+                || self.slot.is_closed()
+                || reconnect_epoch
+                    .is_some_and(|(atom, expected)| atom.load(Ordering::Acquire) != expected)
+        };
+        if is_aborted() {
+            return;
+        }
         let _rx_guard = self.probe_rx_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if is_aborted() {
+            return;
+        }
 
         let m1 = match probe_once_on_slot(
             &self.slot,
             self.slot.target,
             &self.device_id,
             self.token,
-            stop_flag,
+            &is_aborted,
         ) {
             SlotProbeOutcome::Hit(obs, sample_rtt) => {
-                record_rtt_sample_into(rtt_ms, sample_rtt);
-                update_nat_profile_observed(nat_profile, obs);
+                if is_aborted() {
+                    return;
+                }
+                record_rtt_sample_into_if(rtt_ms, sample_rtt, is_aborted);
+                update_nat_profile_observed_if(nat_profile, obs, is_aborted);
+                if is_aborted() {
+                    return;
+                }
                 Some(obs)
             }
             SlotProbeOutcome::Timeout => None,
-            // 槽位被 P2P 借用暂停或探针关闭时严禁把不完整样本误判为 UdpBlocked 覆盖 nat_profile。
+            // 槽位被 P2P 借用暂停、探针显式关闭或重连代际推进时严禁将不完整样本误判覆盖 nat_profile。
             SlotProbeOutcome::Aborted => return,
         };
 
@@ -830,7 +909,7 @@ impl PersistentUdpProbe {
                     alt_target,
                     &self.device_id,
                     self.token,
-                    stop_flag,
+                    &is_aborted,
                 ) {
                     SlotProbeOutcome::Hit(obs, _) => Some(obs),
                     SlotProbeOutcome::Timeout => None,
@@ -849,7 +928,7 @@ impl PersistentUdpProbe {
                                     alt_ip_target,
                                     &self.device_id,
                                     self.token,
-                                    stop_flag,
+                                    &is_aborted,
                                 ) {
                                     SlotProbeOutcome::Hit(obs, _) => Some(obs),
                                     SlotProbeOutcome::Timeout => None,
@@ -859,7 +938,7 @@ impl PersistentUdpProbe {
                         }
                     } else {
                         let (aux_p, aux_s) =
-                            probe_aux_pair_burst(self.slot.target, alt_target, stop_flag);
+                            probe_aux_pair_burst(self.slot.target, alt_target, &is_aborted);
                         m3 = aux_p;
                         m4 = aux_s;
                     }
@@ -867,7 +946,7 @@ impl PersistentUdpProbe {
             }
         }
 
-        if stop_flag.load(Ordering::Acquire) {
+        if is_aborted() {
             return;
         }
 
@@ -882,6 +961,9 @@ impl PersistentUdpProbe {
         let (nat_type, port_delta, port_range) = classify_nat_samples(&samples);
         {
             let mut guard = nat_profile.lock().unwrap_or_else(|e| e.into_inner());
+            if is_aborted() {
+                return;
+            }
             guard.nat_type = nat_type;
             guard.port_delta = port_delta;
             guard.port_range = port_range;
@@ -919,16 +1001,16 @@ impl PersistentUdpProbe {
             );
         }
 
-        if self.token.is_some() {
+        if self.token.is_some() && !is_aborted() {
             if let Some(ds_target) = self.dual_stack_target {
                 if let SlotProbeOutcome::Hit(ds_obs, _) = probe_once_on_slot(
                     &self.slot,
                     ds_target,
                     &self.device_id,
                     self.token,
-                    stop_flag,
+                    &is_aborted,
                 ) {
-                    update_nat_profile_observed(nat_profile, ds_obs);
+                    update_nat_profile_observed_if(nat_profile, ds_obs, is_aborted);
                 }
             }
         }
@@ -937,19 +1019,7 @@ impl PersistentUdpProbe {
 
 impl Drop for PersistentUdpProbe {
     fn drop(&mut self) {
-        {
-            let mut guard = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.closed = true;
-            drop(guard.sock.take());
-        }
-        let mut slots = active_udp_probe_slots()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = slots.get(&self.slot.port) {
-            if Arc::ptr_eq(existing, &self.slot) {
-                slots.remove(&self.slot.port);
-            }
-        }
+        self.close();
     }
 }
 
@@ -1036,7 +1106,9 @@ pub(super) fn probe_udp_external_addr_on_interface_inner(
         let slice = rem
             .min(CANCEL_SLICE)
             .min(until_resend.max(Duration::from_millis(1)));
-        let _ = sock.set_read_timeout(Some(slice));
+        if sock.set_read_timeout(Some(slice)).is_err() {
+            return None;
+        }
         match sock.recv_from(&mut buf) {
             Ok((n, raw_from)) => {
                 if canonicalize_socket_addr(raw_from) != canon_target {

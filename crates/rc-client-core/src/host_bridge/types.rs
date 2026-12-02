@@ -460,6 +460,62 @@ pub(super) struct DriveSessionOutcome {
 /// Host 侧响应控制端 `P2pReprobeOffer` 的最小冷却间隔（5s，防对端高频触发打洞风暴）。
 pub(super) const HOST_REPROBE_MIN_COOLDOWN: Duration = Duration::from_secs(5);
 
+/// 会话级在途 UDP P2P 后台工作线程（初始拨号 / 运行期复探）排空屏障：
+/// 会话退出或被新会话抢占时有界等待所有后台 UDP 线程归还 `LocalUdpPortLease`，
+/// 防止新会话 `< 1ms` 重入时抢绑失败落入临时端口（`lease = 0`）。
+#[derive(Debug, Default)]
+pub(super) struct ActiveUdpWorkerTracker {
+    state: std::sync::Mutex<usize>,
+    cv: std::sync::Condvar,
+}
+
+impl ActiveUdpWorkerTracker {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub(super) fn enter(self: &Arc<Self>) -> ActiveUdpWorkerGuard {
+        let mut count = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_add(1);
+        ActiveUdpWorkerGuard {
+            tracker: Arc::clone(self),
+        }
+    }
+
+    pub(super) fn wait_drained(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut count = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while *count > 0 {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let (next, res) = self
+                .cv
+                .wait_timeout(count, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            count = next;
+            if res.timed_out() {
+                break;
+            }
+        }
+    }
+}
+
+pub(super) struct ActiveUdpWorkerGuard {
+    tracker: Arc<ActiveUdpWorkerTracker>,
+}
+
+impl Drop for ActiveUdpWorkerGuard {
+    fn drop(&mut self) {
+        let mut count = self.tracker.state.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.tracker.cv.notify_all();
+        }
+    }
+}
+
 pub(super) struct HostSwitchRuntime {
     pub(super) handle: SwitchHandle,
     pub(super) incoming: RelayIncoming,
@@ -474,6 +530,7 @@ pub(super) struct HostSwitchRuntime {
     pub(super) signal_client: SharedSignalClient,
     pub(super) reprobe_inflight: Arc<AtomicBool>,
     pub(super) relay_switch_inflight: Arc<AtomicBool>,
+    pub(super) active_udp_workers: Arc<ActiveUdpWorkerTracker>,
     pub(super) initial_relay_used: bool,
     pub(super) last_reprobe_started_at: Option<Instant>,
 }

@@ -148,10 +148,10 @@ pub(super) fn decode_and_verify_punch_packet_v2_detailed(
     let expected_tag = &expected.as_ref()[..16];
     let recv_tag = &buf[32..48];
     let mut diff = 0u8;
-    for i in 0..16 {
-        diff |= expected_tag[i] ^ recv_tag[i];
+    for (&a, &b) in expected_tag.iter().zip(recv_tag.iter()) {
+        diff |= std::hint::black_box(a ^ b);
     }
-    if diff != 0 {
+    if std::hint::black_box(diff) != 0 {
         return Err(DecodeV2Error::BadHmac);
     }
 

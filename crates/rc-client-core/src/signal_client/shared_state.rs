@@ -69,6 +69,8 @@ pub(super) struct SharedState {
     pub(super) connected_signal_peer_v6: Mutex<Option<SocketAddr>>,
     pub(super) device_id: Mutex<Option<String>>,
     pub(super) udp_probe_addr: Mutex<Option<SocketAddr>>,
+    pub(super) udp_probe_addr_v4: Mutex<Option<SocketAddr>>,
+    pub(super) udp_probe_addr_v6: Mutex<Option<SocketAddr>>,
     pub(super) udp_probe_token: Mutex<Option<[u8; 16]>>,
     pub(super) active_writer: Mutex<Option<SignalWriter>>,
     /// 独立于 `active_writer` 的关闭句柄：`signal_stop()` / `trigger_reconnect()` 永不等待写锁即可瞬间切断套接字。
@@ -244,6 +246,8 @@ impl SharedState {
             connected_signal_peer_v6: Mutex::new(None),
             device_id: Mutex::new(cfg.cached_device_id.clone()),
             udp_probe_addr: Mutex::new(None),
+            udp_probe_addr_v4: Mutex::new(None),
+            udp_probe_addr_v6: Mutex::new(None),
             udp_probe_token: Mutex::new(None),
             active_writer: Mutex::new(None),
             shutdown_stream: Mutex::new(None),
@@ -603,6 +607,16 @@ impl SharedState {
 
     pub(super) fn clear_active_writer(&self) {
         self.clear_last_server_activity();
+        // 先关闭并摘除旧 UDP 探针（释锁后再调用 close 防嵌套锁），再清空 nat_profile / rtt_ms；
+        // 配合写入侧在 nat_profile / rtt_ms 锁内复查 slot.is_closed()，彻底消除被动断线时的 TOCTOU 回写污染。
+        let old_probe = self
+            .active_probe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(old_probe) = old_probe {
+            old_probe.close();
+        }
         self.local_udp_port.store(0, Ordering::Release);
         self.local_udp_is_ipv6.store(false, Ordering::Release);
         *self.nat_profile.lock().unwrap_or_else(|e| e.into_inner()) = NatProfile::default();
@@ -611,7 +625,6 @@ impl SharedState {
             .last_heartbeat_sent_at
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
-        *self.active_probe.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.server_is_loopback.store(false, Ordering::Release);
         self.proxy_active.store(false, Ordering::Release);
         self.connected_probe_targets
@@ -633,6 +646,14 @@ impl SharedState {
         *self.device_id.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self
             .udp_probe_addr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .udp_probe_addr_v4
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .udp_probe_addr_v6
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
         *self
@@ -734,6 +755,7 @@ impl SharedState {
         }
         let shared = Arc::clone(self);
         let probe_c = Arc::clone(probe);
+        let expected_epoch = self.reconnect_epoch.load(Ordering::Acquire);
         let spawned = thread::Builder::new()
             .name("rc-udp-reprobe".to_string())
             .spawn(move || {
@@ -746,18 +768,29 @@ impl SharedState {
                 let _reset = InflightReset(&probe_c.reprobe_inflight);
                 if shared.stop_flag.load(Ordering::Acquire)
                     || shared.proxy_active.load(Ordering::Acquire)
+                    || shared.reconnect_epoch.load(Ordering::Acquire) != expected_epoch
                 {
                     return;
                 }
-                probe_c.run_initial_probe_round(
+                probe_c.run_initial_probe_round_cancelable(
                     &shared.nat_profile,
                     &shared.rtt_ms,
                     &shared.stop_flag,
+                    Some((&shared.reconnect_epoch, expected_epoch)),
                 );
+                let still_current = !shared.stop_flag.load(Ordering::Acquire)
+                    && shared.reconnect_epoch.load(Ordering::Acquire) == expected_epoch
+                    && shared
+                        .active_probe
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &probe_c));
+                if !still_current {
+                    return;
+                }
                 shared.sync_network_generation_from_nat_profile();
-                if !shared.stop_flag.load(Ordering::Acquire)
-                    && shared.current_nat_profile().nat_type != NatType::UdpBlocked
-                {
+                if shared.current_nat_profile().nat_type != NatType::UdpBlocked {
                     shared.upnp_heartbeat_needed.store(true, Ordering::Release);
                 }
             });

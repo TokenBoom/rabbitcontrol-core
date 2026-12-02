@@ -1123,11 +1123,52 @@ impl SignalClientHandle {
             return None;
         }
         let deadline = Instant::now() + timeout;
-        let raw_target = *self
+        let primary_target = *self
             .shared
             .udp_probe_addr
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let probe_v4 = *self
+            .shared
+            .udp_probe_addr_v4
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let probe_v6 = *self
+            .shared
+            .udp_probe_addr_v6
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let signal_v4 = *self
+            .shared
+            .connected_signal_peer_v4
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let signal_v6 = *self
+            .shared
+            .connected_signal_peer_v6
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let signal_v4_udp = signal_v4
+            .map(|a| SocketAddr::new(a.ip(), primary_target.map_or(a.port(), |p| p.port())));
+        let signal_v6_udp = signal_v6
+            .map(|a| SocketAddr::new(a.ip(), primary_target.map_or(a.port(), |p| p.port())));
+        let raw_target = if iface.ipv4.is_some() && iface.ipv6.is_none() {
+            probe_v4
+                .or_else(|| primary_target.filter(|a| a.is_ipv4()))
+                .or(signal_v4_udp)
+                .or(primary_target)
+        } else if iface.ipv6.is_some() && iface.ipv4.is_none() {
+            probe_v6
+                .or_else(|| primary_target.filter(|a| a.is_ipv6()))
+                .or(signal_v6_udp)
+                .or(primary_target)
+        } else {
+            primary_target
+                .or(probe_v4)
+                .or(probe_v6)
+                .or(signal_v4_udp)
+                .or(signal_v6_udp)
+        };
         let raw_target = raw_target?;
         let dns_budget = deadline
             .saturating_duration_since(Instant::now())

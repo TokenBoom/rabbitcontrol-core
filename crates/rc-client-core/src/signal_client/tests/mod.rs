@@ -5,6 +5,7 @@ mod connect_and_dispatch;
 mod nat_classification;
 mod policy_and_wol;
 mod reconnect_and_tls;
+mod repro_audit;
 mod timeout_upnp_and_proxy;
 
 pub(super) use std::collections::{HashMap, VecDeque};

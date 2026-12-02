@@ -356,6 +356,8 @@ fn upnp_external_addr_injected_into_effective_lan_addrs_with_dedup_cap_and_heart
         connected_signal_peer_v6: Mutex::new(None),
         device_id: Mutex::new(None),
         udp_probe_addr: Mutex::new(None),
+        udp_probe_addr_v4: Mutex::new(None),
+        udp_probe_addr_v6: Mutex::new(None),
         udp_probe_token: Mutex::new(None),
         active_writer: Mutex::new(None),
         shutdown_stream: Mutex::new(None),

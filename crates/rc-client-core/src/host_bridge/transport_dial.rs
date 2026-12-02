@@ -632,11 +632,17 @@ pub(super) fn spawn_host_reprobe_p2p_candidate(
     bg_cancel: Arc<AtomicBool>,
     handle: SwitchHandle,
     inflight_guard: AtomicFlagReset,
+    active_udp_workers: Arc<super::types::ActiveUdpWorkerTracker>,
 ) {
+    let worker_guard = active_udp_workers.enter();
     let _ = thread::Builder::new()
         .name("rc-host-reprobe-p2p".to_string())
         .spawn(move || {
+            // `_worker_guard` 声明于最外层并先于 `handle` 局部绑定，保证 `handle` 及其内部可能排队的
+            // `pending_candidate`（持 `LocalUdpPortLease`）严格先于 `_worker_guard` 析构后再唤醒退出等待方。
+            let _worker_guard = worker_guard;
             let _inflight_guard = inflight_guard;
+            let handle = handle;
             if bg_cancel.load(Ordering::Acquire) {
                 return;
             }

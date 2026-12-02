@@ -309,6 +309,11 @@ impl P2pQuicConnection {
     pub fn peer_mtls_identity(&self) -> Option<PeerMtlsIdentity> {
         self.transport.peer_mtls_identity()
     }
+
+    /// 返回当前 P2P 连接是否实际持有持久化本地打洞端口的租约（辅口或临时口胜出时为 `false`）。
+    pub fn holds_local_port_lease(&self) -> bool {
+        self._port_lease.is_some()
+    }
 }
 
 impl Transport for P2pQuicConnection {

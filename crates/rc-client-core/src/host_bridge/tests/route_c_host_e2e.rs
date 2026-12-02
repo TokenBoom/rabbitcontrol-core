@@ -435,6 +435,7 @@ fn host_switch_runtime_gates_duplicate_reprobe_and_second_use_initial_relay() {
         signal_client: Arc::new(RwLock::new(None)),
         reprobe_inflight: Arc::new(AtomicBool::new(false)),
         relay_switch_inflight: Arc::new(AtomicBool::new(false)),
+        active_udp_workers: super::super::types::ActiveUdpWorkerTracker::new(),
         initial_relay_used: false,
         last_reprobe_started_at: None,
     };

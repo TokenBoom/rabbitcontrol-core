@@ -13,7 +13,8 @@ use crate::nat::{canonicalize_socket_addr, NatType};
 use super::budget::{PeerPunchCooldown, PunchBudgetConfig, PunchTelemetry, SharedPunchRateBudget};
 use super::codec::{has_global_v6_or_explicit_lan, parse_candidate_addrs, PunchAuthMode};
 use super::punch_loop::{
-    advance_punch_phase, drain_aux_sockets_rx, init_punch_loop_state, send_probe_tick, PunchLoopCtx,
+    advance_punch_phase, drain_aux_sockets_rx, drain_aux_sockets_rx_with_slice,
+    init_punch_loop_state, send_probe_tick, PunchLoopCtx,
 };
 use super::rx::{drain_punch_rx_with_telemetry, DrainOutcome};
 pub(super) use super::socket::{debug_role, PunchedSocket};
@@ -324,30 +325,30 @@ pub(super) fn punch_udp_pair_with_lease_diagnosed(
             );
             return Err(Box::new(PunchFailure {
                 message: "P2P 打洞已取消".to_string(),
-                telemetry: state.telemetry,
+                telemetry: state.telemetry.clone(),
                 cause,
             }));
         }
 
         let now = Instant::now();
-        if let Some(release_at) = state.he_v4_release_at {
-            if now >= release_at {
-                state.he_v4_release_at = None;
-                state.last_send = None;
-            }
-        }
+        state.maybe_release_happy_eyeballs_v4(now);
 
-        // 若本轮即将执行 Wave 4 辅口原位轮换，先最后收割一次旧辅口收包队列，
-        // 避免清空 Wave 1–3 套接字前丢弃最后 5ms POLL_STEP 内抵达的有效回包。
+        // 若本轮即将执行 Wave 4 辅口原位轮换（且主/辅口均尚未进入半确认态），先做一次无时间片截断的终局收割，
+        // 保证 72 个 Wave 1–3 套接字在销毁前全部排空，避免丢弃最后 5ms POLL_STEP 内抵达的有效回包。
         if !state.wave4_done
             && state.wave4_at.is_some_and(|t| now >= t)
             && !state.aux_sockets.is_empty()
+            && state.confirmed_peer.is_none()
+            && !state.aux_sockets.iter().any(|a| a.confirmed_peer.is_some())
         {
-            if let Some((win_idx, peer_addr)) =
-                drain_aux_sockets_rx(&mut recv_buf, &ctx, &target_canons, &mut state)
-            {
-                let winner = state.aux_sockets.swap_remove(win_idx);
-                drop(state.aux_sockets);
+            if let Some((win_idx, peer_addr)) = drain_aux_sockets_rx_with_slice(
+                &mut recv_buf,
+                &ctx,
+                &target_canons,
+                &mut state,
+                None,
+            ) {
+                let winner = state.take_winning_aux_socket(win_idx);
                 drop(socket);
                 drop(port_lease);
                 let elapsed = start.elapsed();
@@ -368,7 +369,7 @@ pub(super) fn punch_udp_pair_with_lease_diagnosed(
                         elapsed,
                         port_lease: None,
                     },
-                    state.telemetry,
+                    state.telemetry.clone(),
                 ));
             }
         }
@@ -409,13 +410,13 @@ pub(super) fn punch_udp_pair_with_lease_diagnosed(
                 );
                 return Err(Box::new(PunchFailure {
                     message: err_msg,
-                    telemetry: state.telemetry,
+                    telemetry: state.telemetry.clone(),
                     cause,
                 }));
             }
         };
         if let DrainOutcome::Ready(peer_addr) = drain_outcome {
-            drop(state.aux_sockets);
+            state.clear_aux_sockets();
             let elapsed = start.elapsed();
             state.telemetry.tx_peak_pps = budget.peak_pps();
             state.telemetry.budget_capped |= budget.was_capped();
@@ -434,15 +435,14 @@ pub(super) fn punch_udp_pair_with_lease_diagnosed(
                     elapsed,
                     port_lease,
                 },
-                state.telemetry,
+                state.telemetry.clone(),
             ));
         }
 
         if let Some((win_idx, peer_addr)) =
             drain_aux_sockets_rx(&mut recv_buf, &ctx, &target_canons, &mut state)
         {
-            let winner = state.aux_sockets.swap_remove(win_idx);
-            drop(state.aux_sockets);
+            let winner = state.take_winning_aux_socket(win_idx);
             drop(socket);
             drop(port_lease);
             let elapsed = start.elapsed();
@@ -463,7 +463,7 @@ pub(super) fn punch_udp_pair_with_lease_diagnosed(
                     elapsed,
                     port_lease: None,
                 },
-                state.telemetry,
+                state.telemetry.clone(),
             ));
         }
 
@@ -493,7 +493,7 @@ pub(super) fn punch_udp_pair_with_lease_diagnosed(
             );
             return Err(Box::new(PunchFailure {
                 message: msg,
-                telemetry: state.telemetry,
+                telemetry: state.telemetry.clone(),
                 cause,
             }));
         }

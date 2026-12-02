@@ -381,18 +381,23 @@ pub(super) fn send_paced_scan_batch(
     phase_max_total: u32,
     now: Instant,
     telemetry: &mut PunchTelemetry,
-) {
+) -> bool {
     if scan_targets.is_empty() || max_batch == 0 {
-        return;
+        return false;
     }
     let len = scan_targets.len();
     let mut attempts = 0usize;
     let mut visited = 0usize;
+    let mut wrapped = false;
     while attempts < max_batch && visited < len {
         *cursor %= len;
         let addr = scan_targets[*cursor];
         if unreach.is_dead(addr) {
-            *cursor = (*cursor + 1) % len;
+            let next = (*cursor + 1) % len;
+            if next == 0 {
+                wrapped = true;
+            }
+            *cursor = next;
             visited += 1;
             continue;
         }
@@ -410,18 +415,27 @@ pub(super) fn send_paced_scan_batch(
             SendPacketOutcome::BudgetExhausted => break,
             SendPacketOutcome::HardUnreachable { immediate, per_ip } => {
                 unreach.record(addr, immediate, per_ip);
-                *cursor = (*cursor + 1) % len;
+                let next = (*cursor + 1) % len;
+                if next == 0 {
+                    wrapped = true;
+                }
+                *cursor = next;
                 visited += 1;
                 // 硬不可达同样计入单拍系统调用上限，彻底杜绝不可达目标在单拍内扫穿 1,024 端口的锁/系统调用风暴。
                 attempts += 1;
             }
             SendPacketOutcome::Sent | SendPacketOutcome::TransientError => {
-                *cursor = (*cursor + 1) % len;
+                let next = (*cursor + 1) % len;
+                if next == 0 {
+                    wrapped = true;
+                }
+                *cursor = next;
                 visited += 1;
                 attempts += 1;
             }
         }
     }
+    wrapped
 }
 
 #[allow(clippy::too_many_arguments)]
