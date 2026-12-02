@@ -405,11 +405,37 @@ impl RelayBitrateController {
     }
 }
 
+/// 从 TCP 中继/TCP P2P 切入广域网 UDP P2P 的 RTT 判定阈值（微秒，30 ms；LAN < 30 ms 保持满速直拉）。
+pub(super) const WAN_P2P_SWITCH_RTT_THRESHOLD_US: u32 = 30_000;
+/// 切入广域网 UDP P2P 时的保守首帧起步码率上限（16 Mbps），防止首张 30 Mbps 大 IDR 瞬间撞爆广域网出口队列；
+/// 控制端 `DirectBweController` 同步以此值起步，链路洁净时温和爬升至协商上限，有丢包时立即下探。
+pub(super) const WAN_P2P_SWITCH_STARTUP_CAP_BPS: u32 = 16_000_000;
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn sync_host_bitrate_on_path_switch(
     host: &mut HostSession,
     was_relay: bool,
     new_kind: HostTransportKind,
     negotiated_initial_bitrate_bps: u32,
+    now: Instant,
+) -> Option<RelayBitrateController> {
+    let rtt_us = host.transport_rtt_us();
+    sync_host_bitrate_on_path_switch_with_rtt(
+        host,
+        was_relay,
+        new_kind,
+        negotiated_initial_bitrate_bps,
+        rtt_us,
+        now,
+    )
+}
+
+pub(super) fn sync_host_bitrate_on_path_switch_with_rtt(
+    host: &mut HostSession,
+    was_relay: bool,
+    new_kind: HostTransportKind,
+    negotiated_initial_bitrate_bps: u32,
+    path_rtt_us: u32,
     now: Instant,
 ) -> Option<RelayBitrateController> {
     let had_remote_probe = host.last_remote_probe_bitrate_bps().is_some();
@@ -422,8 +448,16 @@ pub(super) fn sync_host_bitrate_on_path_switch(
         new_kind,
         HostTransportKind::Relay | HostTransportKind::TcpP2p
     );
+    let target_bps = if was_relay
+        && new_kind == HostTransportKind::P2p
+        && path_rtt_us >= WAN_P2P_SWITCH_RTT_THRESHOLD_US
+    {
+        restore_bps.clamp(1, WAN_P2P_SWITCH_STARTUP_CAP_BPS)
+    } else {
+        restore_bps
+    };
     if was_relay || had_remote_probe {
-        let _ = host.on_set_bitrate(restore_bps, rc_session::proto::BitrateReason::Initial as u8);
+        let _ = host.on_set_bitrate(target_bps, rc_session::proto::BitrateReason::Initial as u8);
     }
     is_tcp_rate_controlled.then(|| RelayBitrateController::new(restore_bps, now))
 }

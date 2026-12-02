@@ -953,6 +953,8 @@ pub(super) fn serve_relay_incoming(
         active_udp_workers: Arc::clone(&active_udp_workers),
         initial_relay_used: transport_kind == HostTransportKind::Relay,
         last_reprobe_started_at: None,
+        pending_relay_alloc_claims: std::collections::VecDeque::new(),
+        expired_relay_alloc_tombstones: std::collections::VecDeque::new(),
     });
 
     let outcome = drive_ui_host_session_with_switch_and_tracking(

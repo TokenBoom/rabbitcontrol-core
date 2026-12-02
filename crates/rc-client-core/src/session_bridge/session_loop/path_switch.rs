@@ -4,6 +4,8 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rc_session::proto::{BitrateReason, ControlMessage};
+
 use crate::app_prefs::ConnectionMode;
 use crate::debug_log::{
     is_debug_log_enabled, log_p2p_event, secret_fingerprint_hex4, DebugLogRole,
@@ -21,7 +23,9 @@ use crate::tcp_p2p::{self, TcpP2pCandidates, DEFAULT_TCP_MTLS_TIMEOUT, DEFAULT_T
 
 use super::super::display_ctrl::sample_hud_with_loss_window;
 use super::super::routing::{
-    prepare_peer_mtls_bundle, sync_direct_bwe_ctrl_on_path_switch, sync_relay_rtt_ctrl_for_path,
+    is_wan_p2p_switch_from_tcp, prepare_peer_mtls_bundle, resolve_switch_rtt_us,
+    sync_direct_bwe_ctrl_on_path_switch_seeded, sync_relay_rtt_ctrl_for_path, DirectBweSwitchSeed,
+    P2P_SWITCH_BW_PROBE_HOLD, WAN_P2P_SWITCH_STARTUP_CAP_BPS,
 };
 use super::super::types::SessionUpdate;
 use super::SessionLoopState;
@@ -113,19 +117,38 @@ impl SessionLoopState<'_> {
                     ),
                 );
             }
+            // 切径提交后立刻清空旧路径 Probe RTT 窗口并刷新传输统计缓存，避免旧 TCP Relay 高 RTT 拖尾污染新路径。
+            self.client.on_transport_path_switched();
+            let now = Instant::now();
+            // 优先取底层 QUIC 实时 SRTT 与 Host 侧 `transport_rtt_us()` 对齐，避免应用层 HealthPing 调度抖动造成边界分歧。
+            let switch_rtt_us = resolve_switch_rtt_us(self.client.net_stats().rtt_us, ev.rtt_us);
+            let was_tcp_rate_controlled = matches!(
+                prev_kind,
+                TransportPathKind::Relay | TransportPathKind::TcpP2p
+            );
+            let wan_p2p_from_tcp =
+                is_wan_p2p_switch_from_tcp(prev_kind, self.active_path_kind, switch_rtt_us);
+            if wan_p2p_from_tcp {
+                self.suppress_initial_bw_probe = true;
+                self.bw_probe_hold_until = None;
+            } else {
+                self.suppress_initial_bw_probe = false;
+                self.bw_probe_hold_until = (self.active_path_kind == TransportPathKind::P2p)
+                    .then(|| now + P2P_SWITCH_BW_PROBE_HOLD);
+            }
             let mut cur_neg = self.client.negotiated().unwrap_or(self.negotiated);
             cur_neg.width = self.hud_width;
             cur_neg.height = self.hud_height;
             if self.current_fps > 0 {
                 cur_neg.fps = self.current_fps;
             }
-            let now = Instant::now();
             let target_bps = self.last_manual_bitrate_bps.unwrap_or(cur_neg.bitrate_bps);
             cur_neg.bitrate_bps = target_bps;
             let snap = self.client.probe_snapshot();
             let pongs = snap.pongs_received;
             let initial_probe_settled = snap.initial_bitrate_bps.is_some();
             let loss_counters = self.client.rx_loss_counters();
+            let fec_recovered_total = self.client.fec_recovered_total();
             self.relay_rtt_ctrl =
                 sync_relay_rtt_ctrl_for_path(self.active_path_kind, target_bps, now).map(
                     |mut ctrl| {
@@ -133,14 +156,44 @@ impl SessionLoopState<'_> {
                         ctrl
                     },
                 );
-            self.direct_bwe_ctrl = sync_direct_bwe_ctrl_on_path_switch(
-                self.active_path_kind,
-                target_bps,
-                now,
-                pongs,
-                loss_counters,
-                initial_probe_settled,
-            );
+            self.direct_bwe_ctrl =
+                sync_direct_bwe_ctrl_on_path_switch_seeded(DirectBweSwitchSeed {
+                    prev_kind,
+                    next_kind: self.active_path_kind,
+                    target_bps,
+                    path_rtt_us: switch_rtt_us,
+                    now,
+                    last_pongs: pongs,
+                    loss_counters,
+                    fec_recovered_total,
+                    initial_probe_already_settled: initial_probe_settled,
+                });
+            // 从 TCP 中继/TCP P2P 切入直连路径后，由控制端权威下发一次起步码率（WAN P2P 为 <=16M，其余为 target_bps）：
+            // 1) 在 0.5 RTT 内消除 Host/Controller 30ms 边界测量分歧，杜绝 Host 永久锁死 16M 或洁净 30M 被降速；
+            // 2) 在有序可靠流上覆盖切径排空期间 `paused_tx` 可能残留的旧 Relay 降速 `SetBitrate(Probe)`。
+            if was_tcp_rate_controlled
+                && matches!(
+                    self.active_path_kind,
+                    TransportPathKind::P2p | TransportPathKind::Lan | TransportPathKind::MtlsLan
+                )
+            {
+                let startup_bps = if wan_p2p_from_tcp {
+                    target_bps.clamp(1, WAN_P2P_SWITCH_STARTUP_CAP_BPS)
+                } else {
+                    target_bps.max(1)
+                };
+                let mut buf = Vec::new();
+                ControlMessage::SetBitrate {
+                    bps: startup_bps,
+                    reason: BitrateReason::Probe,
+                }
+                .encode(&mut buf);
+                self.pending_control
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_back(buf);
+            }
+            self.path_monitor.reset_loss_counters();
             self.update_tx.push(SessionUpdate::Negotiated {
                 width: cur_neg.width,
                 height: cur_neg.height,
@@ -368,10 +421,11 @@ impl SessionLoopState<'_> {
 
         self.last_path_sample_at = Instant::now();
         let stats = self.client.net_stats();
-        match self.path_monitor.evaluate(
+        match self.path_monitor.evaluate_with_loss_counters(
             self.last_path_sample_at,
             sw_h.active_kind(),
             stats,
+            self.client.rx_loss_counters(),
             sw_h.rx_silence(),
         ) {
             HysteresisDecision::Hold => {}

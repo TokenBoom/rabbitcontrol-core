@@ -72,10 +72,11 @@ impl FecSender {
             .first()
             .and_then(|p| MediaHeader::parse(p).ok())
             .is_some_and(|h| h.flags.is_idr());
-        // IDR 帧跨 150–300 包，采用跨步交织（Stride Interleaving）抗 Wi-Fi AP 连续多包尾丢：
+        // IDR 帧跨 150–300 包，采用跨步交织（Stride Interleaving）抗 Wi-Fi AP / 广域网连续多包尾丢：
         // - 将相邻数据包分散到 `stride = 8` 个独立 XOR 组（零额外带宽即可扛住连续 8 包突发尾丢）；
-        // - 因突发抗性提升 8×，大 IDR 冗余梯度收敛为 `<1%:10, 1–3%:8, >=3%:6`（10%–16.7%），
-        //   避免 25% 过度膨胀把 330KB IDR 吹成 429KB 反过来灌爆 Wi-Fi AP 缓冲；
+        // - 0–3% 丢包下维持 `<1%:10, 1–3%:8`（10%–12.5% 轻量冗余），不膨胀 LAN / 轻丢包 IDR；
+        // - `>=3%` 丢包（广域网 P2P 拥塞/丢包）收紧至 `block=4`（4+1，单组不可恢复概率较 block=6 减半），
+        //   且严格满足 `min_interleave_group = 4`，保持 `stride = 8` 突发抗性不退化；
         // - P 帧按丢包梯度分级（<1%:12, 1–2%:8, 2–4%:6, >=4%:4），多块时启用 `stride <= 4` 抗短突发。
         let dynamic_block = if is_idr {
             if loss_rate < 0.01 {
@@ -83,7 +84,7 @@ impl FecSender {
             } else if loss_rate < 0.03 {
                 8usize
             } else {
-                6usize
+                4usize
             }
         } else if loss_rate < 0.01 {
             12usize
@@ -710,5 +711,36 @@ mod tests {
             recovered += 1;
         }
         assert_eq!(recovered, 8);
+    }
+
+    #[test]
+    fn idr_fec_tightens_block_size_at_3pct_while_preserving_stride_and_low_loss() {
+        let payload: Vec<u8> = (0..128 * 100u32).map(|i| ((i * 17) % 251) as u8).collect();
+        let make_idr = || {
+            split_frame(
+                FrameSeq(42),
+                FrameKind::Idr,
+                Timestamp(1_000),
+                Timestamp(2_000),
+                0,
+                &payload,
+                100,
+            )
+        };
+        let count_parity = |pkts: &[Vec<u8>]| {
+            pkts.iter()
+                .filter(|p| MediaHeader::parse(p).is_ok_and(|h| h.flags.is_parity()))
+                .count()
+        };
+
+        // 2% 轻丢包：IDR 保持 block=8（128 / 8 = 16 个校验包），对 D2 2.5% 无膨胀。
+        let mut s_low = FecSender::new(FecConfig::default());
+        let wrapped_low = s_low.wrap_frame(FrameSeq(42), make_idr(), 0.02);
+        assert_eq!(count_parity(&wrapped_low), 16);
+
+        // 3.5% 广域网丢包：IDR 收紧至 block=4（128 / 4 = 32 个校验包，4+1 组且保持 stride=8）。
+        let mut s_wan = FecSender::new(FecConfig::default());
+        let wrapped_wan = s_wan.wrap_frame(FrameSeq(42), make_idr(), 0.035);
+        assert_eq!(count_parity(&wrapped_wan), 32);
     }
 }

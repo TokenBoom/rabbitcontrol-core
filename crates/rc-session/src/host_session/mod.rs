@@ -661,14 +661,14 @@ impl HostSession {
                 // 仅在具备实时 RTT 与 Pacer 的传输（QUIC）上启用编码前 12ms 排队背压（16–96 KiB）：
                 // 下限随低速丢包降速（12–20 Mbps，Pacer 队满墙 64–80 KiB）等比下探至 16 KiB，
                 // 确保 3-deep 硬件在途编码帧全部完整入队排空、绝不触碰 Pacer 淘汰墙破坏参考链；
-                // 在途大 IDR 尚未排空至 <=24 KiB 前暂缓新 P 帧，避免 P 帧追尾撞爆接收端 3 槽。
+                // 在途大 IDR 尚未完全离队（queued_idr_bytes > 0）前暂缓新 P 帧，避免 P 帧追尾撞爆接收端 3 槽。
                 let tx_backpressure_threshold = ((pacing_bps / 8).saturating_mul(12) / 1000)
                     .clamp(16 * 1024, 96 * 1024)
                     as usize;
                 let tx_congested = self.transport.as_ref().is_some_and(|t| {
                     t.has_live_rtt()
                         && (t.tx_queued_bytes() >= tx_backpressure_threshold
-                            || queued_idr_bytes > 24 * 1024)
+                            || queued_idr_bytes > 0)
                 });
                 let produced = match self.pipeline.as_mut() {
                     Some(p) => {
@@ -980,6 +980,31 @@ impl HostSession {
     /// 当前底层传输层的发送队列积压字节数（无活跃传输层时返回 0）。
     pub fn transport_tx_queued_bytes(&self) -> usize {
         self.transport.as_ref().map_or(0, |t| t.tx_queued_bytes())
+    }
+
+    /// 当前底层传输层的瞬时 RTT（微秒；无活跃传输或无实时 RTT 时返回 0）。
+    pub fn transport_rtt_us(&self) -> u32 {
+        self.transport.as_ref().map_or(0, |t| t.stats().rtt_us)
+    }
+
+    /// 运行期底层路径切换提交后主动触发一张干净 IDR（若当前已有 IDR 在途排队则延后到排空后发出），
+    /// 避免接收端在新路径上白等看门狗超时 500–1000ms 才开始请求关键帧。
+    pub fn request_idr_on_path_switch(&mut self) {
+        if self.state != SessionState::Streaming || self.media_paused {
+            return;
+        }
+        let queued_idr_bytes = self
+            .transport
+            .as_ref()
+            .map_or(0, |t| t.tx_queued_idr_bytes());
+        if queued_idr_bytes > 0 {
+            self.deferred_idr_request = true;
+            return;
+        }
+        if let Some(p) = self.pipeline.as_mut() {
+            p.request_idr();
+            self.idr_requests_forwarded_total = self.idr_requests_forwarded_total.saturating_add(1);
+        }
     }
 
     /// 当前底层传输层累计因背压淘汰的数据报总数（无活跃传输层时返回 0）。

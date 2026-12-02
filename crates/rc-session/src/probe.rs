@@ -221,6 +221,14 @@ impl ProbeEngine {
         self.samples.back().map(|s| s.rtt_us)
     }
 
+    /// 运行期底层路径切换后清空旧路径的 RTT/偏移滑动窗口与在途探测，
+    /// 避免旧高延迟路径（如 800ms TCP Relay）在中位数窗口中拖尾 3–4 秒；
+    /// 保留累计计数 `pings_sent` / `pongs_received` / `probes_lost` 与单调 `next_id`。
+    pub fn reset_rtt_samples(&mut self) {
+        self.samples.clear();
+        self.pending.clear();
+    }
+
     /// 统计快照（中位数取当前窗口）。
     pub fn stats(&self) -> ProbeStats {
         let rtts: Vec<u64> = self.samples.iter().map(|s| s.rtt_us).collect();
@@ -921,5 +929,57 @@ mod tests {
         // 奇数窗不经过均值路径，极值原样返回。
         assert_eq!(median_i64(&[i64::MAX, 0, i64::MAX]), Some(i64::MAX));
         assert_eq!(median_i64(&[]), None);
+    }
+
+    #[test]
+    fn reset_rtt_samples_clears_stale_window_and_preserves_monotonic_counters() {
+        let mut e = ProbeEngine::new();
+        assert!(e.pump(0).is_none());
+        let Some(ControlMessage::ProbePing { probe_id: id1, .. }) = e.pump(1_000_000) else {
+            unreachable!()
+        };
+        // 旧 TCP Relay 800ms 高 RTT 样本
+        let pong1 = ControlMessage::ProbePong {
+            probe_id: id1,
+            echoed_clock_us: 1_000_000,
+            responder_clock_us: 1_400_000,
+        };
+        assert!(e.on_pong(&pong1, 1_800_000).is_some());
+        assert_eq!(e.latest_rtt_us(), Some(800_000));
+        assert_eq!(e.stats().rtt_us_median, Some(800_000));
+        assert_eq!(e.stats().pongs_received, 1);
+
+        // 再发一条在途 ping 后立即模拟路径切换
+        let Some(ControlMessage::ProbePing { probe_id: id2, .. }) = e.pump(2_000_000) else {
+            unreachable!()
+        };
+        e.reset_rtt_samples();
+        assert_eq!(e.latest_rtt_us(), None);
+        assert_eq!(e.stats().rtt_us_median, None);
+        assert_eq!(e.stats().pongs_received, 1, "累计 pong 计数必须单调不倒退");
+        assert_eq!(e.stats().pings_sent, 2);
+
+        // 切径前的迟到 pong 必须被忽略，不得污染新路径 RTT 窗口
+        let stale_pong = ControlMessage::ProbePong {
+            probe_id: id2,
+            echoed_clock_us: 2_000_000,
+            responder_clock_us: 2_400_000,
+        };
+        assert!(e.on_pong(&stale_pong, 2_800_000).is_none());
+        assert_eq!(e.latest_rtt_us(), None);
+
+        // 新路径 50ms 探测样本立刻生效，无旧 800ms 拖尾
+        let Some(ControlMessage::ProbePing { probe_id: id3, .. }) = e.pump(3_000_000) else {
+            unreachable!()
+        };
+        let fresh_pong = ControlMessage::ProbePong {
+            probe_id: id3,
+            echoed_clock_us: 3_000_000,
+            responder_clock_us: 3_025_000,
+        };
+        assert!(e.on_pong(&fresh_pong, 3_050_000).is_some());
+        assert_eq!(e.latest_rtt_us(), Some(50_000));
+        assert_eq!(e.stats().rtt_us_median, Some(50_000));
+        assert_eq!(e.stats().pongs_received, 2);
     }
 }

@@ -957,3 +957,74 @@ fn host_reads_back_pipeline_effective_fps_on_build_reconfig_and_resume() {
 
     host.close(ByeReason::Normal).expect("close");
 }
+
+#[test]
+fn host_request_idr_on_path_switch_respects_paused_and_inflight_idr() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct QueuedIdrTransport {
+        inner: MockTransport,
+        queued_idr_bytes: Arc<AtomicUsize>,
+    }
+
+    impl Transport for QueuedIdrTransport {
+        fn send_datagram(&mut self, data: &[u8]) -> rc_types::Result<()> {
+            self.inner.send_datagram(data)
+        }
+        fn send_reliable(&mut self, data: &[u8]) -> rc_types::Result<()> {
+            self.inner.send_reliable(data)
+        }
+        fn send_reliable_urgent(&mut self, data: &[u8]) -> rc_types::Result<()> {
+            self.inner.send_reliable_urgent(data)
+        }
+        fn poll(&mut self, timeout: Duration) -> rc_types::Result<Vec<NetEvent>> {
+            self.inner.poll(timeout)
+        }
+        fn stats(&self) -> rc_net::NetStats {
+            self.inner.stats()
+        }
+        fn tx_queued_idr_bytes(&self) -> usize {
+            self.queued_idr_bytes.load(Ordering::Acquire)
+        }
+    }
+
+    let (inj, _) = RecordingInjector::new();
+    let queued_idr_bytes = Arc::new(AtomicUsize::new(0));
+    let mut mock = MockTransport::new();
+    mock.deliver_reliable(&hello_msg(caps(), proto::AuthMethod::None));
+
+    let mut host = HostSession::with_parts(
+        host_cfg(Box::new(inj)),
+        Box::new(QueuedIdrTransport {
+            inner: mock,
+            queued_idr_bytes: Arc::clone(&queued_idr_bytes),
+        }),
+        fake_capture(FakeContent::Static),
+        fake_encoder(),
+        zero_clock(),
+    )
+    .expect("with_parts");
+    host.handshake().expect("handshake");
+
+    // 1) 空闲无在途 IDR：立即向编码管线转发 IDR 请求
+    assert_eq!(host.idr_requests_forwarded_total, 0);
+    host.request_idr_on_path_switch();
+    assert_eq!(host.idr_requests_forwarded_total, 1);
+    assert!(!host.deferred_idr_request);
+
+    // 2) 底层发送队列仍有在途 IDR（queued_idr_bytes > 0）：不立刻叠加新 IDR，而是置位 deferred_idr_request
+    queued_idr_bytes.store(4_096, Ordering::Release);
+    host.request_idr_on_path_switch();
+    assert_eq!(host.idr_requests_forwarded_total, 1);
+    assert!(host.deferred_idr_request);
+
+    // 3) 媒体暂停（纯工具态）期间切径：直接跳过，不得触发或置位 IDR
+    host.deferred_idr_request = false;
+    queued_idr_bytes.store(0, Ordering::Release);
+    host.pause_media();
+    host.request_idr_on_path_switch();
+    assert_eq!(host.idr_requests_forwarded_total, 1);
+    assert!(!host.deferred_idr_request);
+
+    host.close(ByeReason::Normal).expect("close");
+}

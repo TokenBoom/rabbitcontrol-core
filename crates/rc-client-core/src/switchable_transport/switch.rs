@@ -403,11 +403,9 @@ impl SwitchableTransport {
 
     pub(super) fn handle_draining_old_event(&mut self, ev: NetEvent, out: &mut Vec<NetEvent>) {
         match ev {
-            NetEvent::Datagram(bytes) => {
-                if parse_sw_frame(&bytes).is_none() {
-                    out.push(NetEvent::Datagram(bytes));
-                }
-            }
+            // 切径提交后丢弃旧传输（尤其是高延迟 TCP Relay 缓冲中积压的数百毫秒旧视频帧）的 Datagram 媒体包，
+            // 仅排空 Reliable / ReliableUrgent 控制与输入帧，避免旧视频流倒灌打断新 P2P 参考链。
+            NetEvent::Datagram(_) => {}
             NetEvent::Reliable(bytes) => {
                 if let Some(frame) = parse_sw_frame(&bytes) {
                     match frame {

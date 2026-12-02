@@ -60,6 +60,9 @@ struct NetSample {
     rtt_ms: u32,
     loss_rate: f32,
     jitter_ms: u32,
+    delta_arrivals: u64,
+    delta_nacks: u64,
+    has_loss_counters: bool,
 }
 
 /// 运行期双向迟滞决策动作。
@@ -90,12 +93,17 @@ const MAX_NET_CHANGE_FAST_RESETS_PER_WINDOW: usize = 3;
 const UDP_UPGRADE_LADDER_SECS: [u64; 3] = [180, 360, 600];
 /// `TCP P2P -> UDP P2P` 升迁允许 UDP RTT 超出 TCP P2P 基线的最大余量（+20ms）。
 const UDP_UPGRADE_RTT_MARGIN_MS: u32 = 20;
+/// 基于增量计数器统计 5s 窗口丢包率时的最小总包数门槛（防静屏极低流量下 1~2 包噪声误降级）。
+const LOSS_COUNTER_MIN_WINDOW_PACKETS: u64 = 20;
+/// 基于增量计数器触发丢包降级时，窗口内至少需要出现丢包的采样拍数（防单帧孤立丢包误降级）。
+const LOSS_COUNTER_MIN_LOSSY_TICKS: usize = 2;
 
 /// 运行期双向迟滞状态机（遵循外部时钟注入以便纯确定性测试 30s/60s 边界）。
 pub struct RuntimePathMonitor {
     cfg: HysteresisConfig,
     last_path_kind: Option<TransportPathKind>,
     samples: VecDeque<NetSample>,
+    last_loss_counters: Option<(u64, u64)>,
     baseline_rtt_ms: Option<u32>,
     prev_rtt_ms: Option<u32>,
     last_degraded_at: Option<Instant>,
@@ -122,6 +130,7 @@ impl RuntimePathMonitor {
             cfg,
             last_path_kind: None,
             samples: VecDeque::with_capacity(64),
+            last_loss_counters: None,
             baseline_rtt_ms: None,
             prev_rtt_ms: None,
             last_degraded_at: None,
@@ -166,14 +175,21 @@ impl RuntimePathMonitor {
         me
     }
 
+    /// 传输重连或路径重建后重置采样与增量丢包基线，避免新旧传输历史样本/累计计数器混算。
+    pub fn reset_loss_counters(&mut self) {
+        self.samples.clear();
+        self.last_loss_counters = None;
+        self.prev_rtt_ms = None;
+    }
+
     fn evaluate_p2p_degrade(
         &mut self,
         path_name: &str,
         rtt_ms: u32,
-        stats: NetStats,
+        effective_loss_rate: f32,
         rx_silence: Duration,
     ) -> Option<HysteresisDecision> {
-        if rtt_ms > 0 && stats.loss_rate < self.cfg.recovery_max_loss {
+        if rtt_ms > 0 && effective_loss_rate < self.cfg.recovery_max_loss {
             self.baseline_rtt_ms = Some(self.baseline_rtt_ms.map_or(rtt_ms, |b| b.min(rtt_ms)));
         }
         if self.p2p_degrade_inflight {
@@ -186,21 +202,51 @@ impl RuntimePathMonitor {
             });
         }
         if self.samples.len() >= self.cfg.min_samples {
-            let count = self.samples.len() as f32;
-            let avg_loss = self.samples.iter().map(|s| s.loss_rate).sum::<f32>() / count;
             let avg_rtt = (self
                 .samples
                 .iter()
                 .map(|s| u64::from(s.rtt_ms))
                 .sum::<u64>()
                 / (self.samples.len() as u64)) as u32;
-            let max_jitter = self.samples.iter().map(|s| s.jitter_ms).max().unwrap_or(0);
 
-            if avg_loss >= self.cfg.loss_degrade_threshold {
-                self.p2p_degrade_inflight = true;
-                return Some(HysteresisDecision::TriggerDegradeToRelay {
-                    reason: format!("{path_name} 丢包率恶化 ({:.1}%)", avg_loss * 100.0),
-                });
+            let counter_samples = self.samples.iter().filter(|s| s.has_loss_counters).count();
+            if counter_samples > 0 {
+                // 使用 5s 滑动窗内的包加权真实增量丢包率，并要求窗口内总包数 >= 20 且至少 2 拍有丢包，
+                // 彻底避免静屏孤立单帧丢 1~2 包误降级，同时确保长连后突发真丢包在 5s 内灵敏触发。
+                let mut sum_arr: u128 = 0;
+                let mut sum_nk: u128 = 0;
+                let mut lossy_ticks: usize = 0;
+                for s in self.samples.iter().filter(|s| s.has_loss_counters) {
+                    sum_arr += u128::from(s.delta_arrivals);
+                    sum_nk += u128::from(s.delta_nacks);
+                    if s.delta_nacks > 0 {
+                        lossy_ticks += 1;
+                    }
+                }
+                let sum_total = sum_arr.saturating_add(sum_nk);
+                if sum_total >= u128::from(LOSS_COUNTER_MIN_WINDOW_PACKETS)
+                    && lossy_ticks >= LOSS_COUNTER_MIN_LOSSY_TICKS
+                {
+                    let weighted_loss = (sum_nk as f64 / sum_total as f64) as f32;
+                    if weighted_loss >= self.cfg.loss_degrade_threshold {
+                        self.p2p_degrade_inflight = true;
+                        return Some(HysteresisDecision::TriggerDegradeToRelay {
+                            reason: format!(
+                                "{path_name} 丢包率恶化 ({:.1}%, {sum_nk}/{sum_total}包)",
+                                weighted_loss * 100.0
+                            ),
+                        });
+                    }
+                }
+            } else {
+                let count = self.samples.len() as f32;
+                let avg_loss = self.samples.iter().map(|s| s.loss_rate).sum::<f32>() / count;
+                if avg_loss >= self.cfg.loss_degrade_threshold {
+                    self.p2p_degrade_inflight = true;
+                    return Some(HysteresisDecision::TriggerDegradeToRelay {
+                        reason: format!("{path_name} 丢包率恶化 ({:.1}%)", avg_loss * 100.0),
+                    });
+                }
             }
             let base = self.baseline_rtt_ms.unwrap_or(avg_rtt);
             if avg_rtt >= self.cfg.rtt_degrade_abs_ms
@@ -211,10 +257,30 @@ impl RuntimePathMonitor {
                     reason: format!("{path_name} RTT 恶化 ({avg_rtt}ms, 基线 {base}ms)"),
                 });
             }
-            if max_jitter >= self.cfg.jitter_degrade_ms {
+            // 抖动降级要求 5s 窗口内存在持续高频抖动（至少 1/3 样本且不少于 4 个样本达到阈值，
+            // 并受当前窗口可产生抖动边沿的样本上限 `samples.len()-1` 约束以兼容自定义小 `min_samples`），
+            // 避免单次大 IDR 帧或 Wi-Fi 偶发扫描毛刺（仅 1~2 个跳变边沿）误触发 P2P -> Relay 降级。
+            let high_jitter_samples = self
+                .samples
+                .iter()
+                .filter(|s| s.jitter_ms >= self.cfg.jitter_degrade_ms)
+                .count();
+            let jitter_cap = self.samples.len().saturating_sub(1).max(1);
+            let min_high_jitter = (self.samples.len() / 3).max(4).min(jitter_cap);
+            if high_jitter_samples >= min_high_jitter {
+                let avg_high_jitter = (self
+                    .samples
+                    .iter()
+                    .filter(|s| s.jitter_ms >= self.cfg.jitter_degrade_ms)
+                    .map(|s| u64::from(s.jitter_ms))
+                    .sum::<u64>()
+                    / (high_jitter_samples as u64)) as u32;
                 self.p2p_degrade_inflight = true;
                 return Some(HysteresisDecision::TriggerDegradeToRelay {
-                    reason: format!("{path_name} 抖动过大 ({max_jitter}ms)"),
+                    reason: format!(
+                        "{path_name} 持续抖动过大 ({avg_high_jitter}ms, {high_jitter_samples}/{}样本)",
+                        self.samples.len()
+                    ),
                 });
             }
         }
@@ -229,9 +295,22 @@ impl RuntimePathMonitor {
         stats: NetStats,
         rx_silence: Duration,
     ) -> HysteresisDecision {
+        self.evaluate_with_loss_counters(now, kind, stats, None, rx_silence)
+    }
+
+    /// 结合可选底层接收端累计 `(arrivals, nacks)` 计数器评估路径质量并给出迟滞决策。
+    pub fn evaluate_with_loss_counters(
+        &mut self,
+        now: Instant,
+        kind: TransportPathKind,
+        stats: NetStats,
+        rx_loss_counters: Option<(u64, u64)>,
+        rx_silence: Duration,
+    ) -> HysteresisDecision {
         if self.last_path_kind != Some(kind) {
             self.last_path_kind = Some(kind);
             self.samples.clear();
+            self.last_loss_counters = None;
             self.baseline_rtt_ms = None;
             self.prev_rtt_ms = None;
             self.network_changed_fast_due_at = None;
@@ -239,6 +318,30 @@ impl RuntimePathMonitor {
                 self.last_udp_upgrade_reprobe_at = Some(now);
             }
         }
+
+        let (d_arr, d_nk, has_counters) = match rx_loss_counters {
+            Some((arrivals, nacks)) => match self.last_loss_counters.replace((arrivals, nacks)) {
+                None => {
+                    // 建连或刚切换路径后的首个采样仅锚定起点，不吞入历史累计计数。
+                    (0, 0, true)
+                }
+                Some((prev_arr, prev_nk)) => {
+                    if arrivals < prev_arr || nacks < prev_nk {
+                        for s in &mut self.samples {
+                            s.delta_arrivals = 0;
+                            s.delta_nacks = 0;
+                        }
+                        (0, 0, true)
+                    } else {
+                        (arrivals - prev_arr, nacks - prev_nk, true)
+                    }
+                }
+            },
+            None => {
+                self.last_loss_counters = None;
+                (0, 0, false)
+            }
+        };
 
         let rtt_ms = stats.rtt_us / 1_000;
         let jitter_ms = self
@@ -255,25 +358,38 @@ impl RuntimePathMonitor {
                 break;
             }
         }
-        if rtt_ms > 0 || stats.loss_rate > 0.0 {
+        let sample_loss_rate = if has_counters {
+            let d_tot = d_arr.saturating_add(d_nk);
+            if d_tot > 0 {
+                (d_nk as f64 / d_tot as f64) as f32
+            } else {
+                0.0
+            }
+        } else {
+            stats.loss_rate
+        };
+        if rtt_ms > 0 || d_arr > 0 || d_nk > 0 || (!has_counters && stats.loss_rate > 0.0) {
             self.samples.push_back(NetSample {
                 at: now,
                 rtt_ms,
-                loss_rate: stats.loss_rate,
+                loss_rate: sample_loss_rate,
                 jitter_ms,
+                delta_arrivals: d_arr,
+                delta_nacks: d_nk,
+                has_loss_counters: has_counters,
             });
         }
 
         match kind {
             TransportPathKind::P2p => self
-                .evaluate_p2p_degrade("P2P", rtt_ms, stats, rx_silence)
+                .evaluate_p2p_degrade("P2P", rtt_ms, sample_loss_rate, rx_silence)
                 .unwrap_or(HysteresisDecision::Hold),
             TransportPathKind::TcpP2p => {
                 if rtt_ms > 0 {
                     self.tcp_p2p_rtt_baseline_ms = Some(rtt_ms);
                 }
                 if let Some(decision) =
-                    self.evaluate_p2p_degrade("TCP P2P", rtt_ms, stats, rx_silence)
+                    self.evaluate_p2p_degrade("TCP P2P", rtt_ms, sample_loss_rate, rx_silence)
                 {
                     return decision;
                 }
@@ -376,6 +492,7 @@ impl RuntimePathMonitor {
     pub fn on_degrade_finished(&mut self, committed: bool, now: Instant) {
         self.p2p_degrade_inflight = false;
         self.samples.clear();
+        self.last_loss_counters = None;
         self.recovery_good_since = None;
         if committed {
             self.baseline_rtt_ms = None;
@@ -406,6 +523,7 @@ impl RuntimePathMonitor {
             self.last_udp_upgrade_reprobe_at = Some(now);
             self.network_changed_fast_due_at = None;
             self.samples.clear();
+            self.last_loss_counters = None;
             self.baseline_rtt_ms = None;
             self.prev_rtt_ms = None;
         } else if !invalidated {

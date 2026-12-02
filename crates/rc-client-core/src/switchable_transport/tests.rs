@@ -510,6 +510,198 @@ fn hysteresis_monitor_triggers_degrade_on_jitter_ge_60ms() {
 }
 
 #[test]
+fn hysteresis_monitor_ignores_isolated_idr_rtt_spike_jitter() {
+    let mut monitor = RuntimePathMonitor::new(HysteresisConfig::default());
+    let base = Instant::now();
+    // 复现真实局域网场景：稳定 12ms RTT 期间偶发单次大 IDR / Wi-Fi 扫描毛刺（228ms，甚至 500ms），
+    // 窗口内仅产生 2 个高抖动边沿样本，绝不可误触发 P2P -> Relay 降级。
+    let rtt_series_ms: [u32; 25] = [
+        12, 12, 13, 12, 11, 12, 228, 12, 13, 12, 12, 11, 12, 13, 12, 12, 12, 500, 12, 13, 12, 12,
+        12, 11, 12,
+    ];
+    for (idx, rtt_ms) in rtt_series_ms.into_iter().enumerate() {
+        let decision = monitor.evaluate(
+            base + Duration::from_millis((idx as u64) * 200),
+            TransportPathKind::P2p,
+            NetStats {
+                rtt_us: rtt_ms * 1_000,
+                loss_rate: 0.0,
+                ..Default::default()
+            },
+            Duration::ZERO,
+        );
+        assert_eq!(
+            decision,
+            HysteresisDecision::Hold,
+            "isolated RTT spike at sample #{idx} ({rtt_ms}ms) must not trigger degrade"
+        );
+    }
+
+    // 自定义小 min_samples=4 时，持续抖动门槛受 jitter_cap=3 约束仍可达
+    let small_cfg = HysteresisConfig {
+        min_samples: 4,
+        ..Default::default()
+    };
+    let mut small_mon = RuntimePathMonitor::new(small_cfg);
+    let mut small_triggered = false;
+    for idx in 0..4u64 {
+        let rtt_us = if idx % 2 == 0 { 15_000 } else { 90_000 };
+        let d = small_mon.evaluate(
+            base + Duration::from_millis(idx * 200),
+            TransportPathKind::P2p,
+            NetStats {
+                rtt_us,
+                loss_rate: 0.0,
+                ..Default::default()
+            },
+            Duration::ZERO,
+        );
+        if matches!(d, HysteresisDecision::TriggerDegradeToRelay { .. }) {
+            small_triggered = true;
+        }
+    }
+    assert!(
+        small_triggered,
+        "custom min_samples=4 must still trigger on sustained jitter"
+    );
+}
+
+#[test]
+fn hysteresis_monitor_incremental_loss_ignores_single_static_glitch_and_catches_late_burst() {
+    let mut monitor = RuntimePathMonitor::new(HysteresisConfig::default());
+    let base = Instant::now();
+
+    // 1) 首拍历史累计存在高丢包 (18, 4) 时仅锚定基线，随后静屏 25 拍绝不放大重放误降级
+    for idx in 0..25u64 {
+        let d = monitor.evaluate_with_loss_counters(
+            base + Duration::from_millis(idx * 200),
+            TransportPathKind::P2p,
+            NetStats {
+                rtt_us: 12_000,
+                loss_rate: 0.18,
+                ..Default::default()
+            },
+            Some((18, 4)),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            d,
+            HysteresisDecision::Hold,
+            "initial seed counters must not be replayed as window loss at tick {idx}"
+        );
+    }
+
+    // 2) 静屏期间单帧 20 包偶丢 2 包（10%，仅 1 拍有丢包），之后 25 拍静屏零包：绝不误降级
+    let mut arr = 18u64;
+    let mut nacks = 4u64;
+    for idx in 25..55u64 {
+        if idx == 30 {
+            arr += 18;
+            nacks += 2;
+        }
+        let d = monitor.evaluate_with_loss_counters(
+            base + Duration::from_millis(idx * 200),
+            TransportPathKind::P2p,
+            NetStats {
+                rtt_us: 12_000,
+                loss_rate: 0.14,
+                ..Default::default()
+            },
+            Some((arr, nacks)),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            d,
+            HysteresisDecision::Hold,
+            "single-tick 2-packet drop followed by static desktop must not degrade (tick {idx})"
+        );
+    }
+
+    // 3) 长连 100,000 干净包后，突发持续 15% 真丢包（多拍丢包）：5s 窗口内灵敏触发降级
+    for idx in 55..80u64 {
+        arr += 4_000;
+        let d = monitor.evaluate_with_loss_counters(
+            base + Duration::from_millis(idx * 200),
+            TransportPathKind::P2p,
+            NetStats {
+                rtt_us: 12_000,
+                loss_rate: 0.0001,
+                ..Default::default()
+            },
+            Some((arr, nacks)),
+            Duration::ZERO,
+        );
+        assert_eq!(d, HysteresisDecision::Hold);
+    }
+    let mut degraded = false;
+    for idx in 80..=105u64 {
+        arr += 85;
+        nacks += 15; // 15% 持续真丢包
+        let d = monitor.evaluate_with_loss_counters(
+            base + Duration::from_millis(idx * 200),
+            TransportPathKind::P2p,
+            NetStats {
+                rtt_us: 12_000,
+                loss_rate: 0.002, // 模拟全连接累计丢包率极低
+                ..Default::default()
+            },
+            Some((arr, nacks)),
+            Duration::ZERO,
+        );
+        if matches!(d, HysteresisDecision::TriggerDegradeToRelay { .. }) {
+            degraded = true;
+            break;
+        }
+    }
+    assert!(
+        degraded,
+        "sustained 15% loss after long clean session must trigger degrade within 5s window"
+    );
+
+    // 4) 降级中止 (on_degrade_finished(false)) 或重连重置 (reset_loss_counters) 后必须重新锚定计数器，
+    //    不得把中止窗口期间积压的历史丢包一次性吞入导致误二次降级。
+    let t_abort = base + Duration::from_millis(120 * 200);
+    monitor.on_degrade_finished(false, t_abort);
+    // 模拟中止期间发生了 1000 包 50% 丢包，但恢复后已完全洁净
+    arr += 500;
+    nacks += 500;
+    for step in 0..20u64 {
+        arr += 100;
+        let d = monitor.evaluate_with_loss_counters(
+            t_abort + Duration::from_millis(step * 200),
+            TransportPathKind::P2p,
+            NetStats {
+                rtt_us: 12_000,
+                loss_rate: 0.25,
+                ..Default::default()
+            },
+            Some((arr, nacks)),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            d,
+            HysteresisDecision::Hold,
+            "clean link after degrade abort must not inherit pre-abort loss gap (step {step})"
+        );
+    }
+
+    // 重连 reset_loss_counters() 后即使下一拍 rtt_ms==0 也不得回退旧 samples.loss_rate 误降级
+    monitor.reset_loss_counters();
+    let d_post_reset = monitor.evaluate_with_loss_counters(
+        t_abort + Duration::from_secs(10),
+        TransportPathKind::P2p,
+        NetStats {
+            rtt_us: 0,
+            loss_rate: 0.50,
+            ..Default::default()
+        },
+        Some((0, 0)),
+        Duration::ZERO,
+    );
+    assert_eq!(d_post_reset, HysteresisDecision::Hold);
+}
+
+#[test]
 fn switchable_transport_simultaneous_dual_initiation_resolves_via_role_tiebreak() {
     let (init_c, init_h, _, _) = make_duplex_pair(false, false);
     let (mut sw_c, h_c) =
@@ -2058,5 +2250,84 @@ fn host_pending_candidate_against_legacy_peer_times_out_to_legacy_and_reaps() {
     assert!(
         dropped.load(Ordering::Acquire),
         "legacy timeout must asynchronously reap parked candidate transport"
+    );
+}
+
+#[test]
+fn draining_old_transport_drops_stale_datagrams_and_delivers_reliable() {
+    let (init_c, init_h, _, _) = make_duplex_pair(false, false);
+    let (cand_c, cand_h, _, _) = make_duplex_pair(false, false);
+
+    let (mut sw_c, h_c) =
+        SwitchableTransport::new(init_c, Role::Controller, TransportPathKind::Relay, false);
+    let (mut sw_h, h_h) =
+        SwitchableTransport::new(init_h, Role::Host, TransportPathKind::Relay, false);
+
+    // 完成双端 Capability 协商
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while (!h_c.is_switch_capable() || !h_h.is_switch_capable()) && Instant::now() < deadline {
+        let _ = sw_c.poll(Duration::from_millis(2)).unwrap();
+        let _ = sw_h.poll(Duration::from_millis(2)).unwrap();
+    }
+    assert!(h_c.is_switch_capable() && h_h.is_switch_capable());
+
+    // 提交并完成 Relay -> P2p 热切
+    h_c.submit_candidate(
+        CandidateTransport {
+            transport: cand_c,
+            kind: TransportPathKind::P2p,
+            mtls_verified: true,
+            peer_cert_fingerprint: None,
+        },
+        true,
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    h_h.accept_switch_candidate(CandidateTransport {
+        transport: cand_h,
+        kind: TransportPathKind::P2p,
+        mtls_verified: true,
+        peer_cert_fingerprint: None,
+    })
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while (h_c.switches_committed() < 1 || h_h.switches_committed() < 1)
+        && Instant::now() < deadline
+    {
+        let _ = sw_c.poll(Duration::from_millis(2)).unwrap();
+        let _ = sw_h.poll(Duration::from_millis(2)).unwrap();
+    }
+    assert_eq!(h_c.switches_committed(), 1);
+    assert_eq!(h_h.switches_committed(), 1);
+
+    // 经真实旧传输通道（sw_h.draining_old -> sw_c.draining_old）注入旧媒体 Datagram + 一条可靠控制帧，
+    // 驱动 sw_c.poll(...) 端到端验证：旧 Datagram 被直接丢弃，可靠控制帧仍按 seq 去重交付。
+    let next_seq = sw_c.rx_rel_seq.saturating_add(1);
+    let rel_frame = super::wire::encode_data_frame(
+        super::wire::KIND_DATA_RELIABLE,
+        next_seq,
+        b"still-valid-ctrl",
+    );
+    {
+        let (old_host_tx, _) = sw_h
+            .draining_old
+            .as_mut()
+            .expect("host must keep old transport in draining_old during grace window");
+        old_host_tx
+            .send_datagram(&[0xDE, 0xAD, 0xBE, 0xEF])
+            .expect("send stale datagram on draining old transport");
+        old_host_tx
+            .send_reliable(&rel_frame)
+            .expect("send trailing reliable frame on draining old transport");
+    }
+
+    let polled = sw_c.poll(Duration::from_millis(5)).unwrap();
+    assert!(
+        !polled.iter().any(|ev| matches!(ev, NetEvent::Datagram(_))),
+        "draining_old 必须丢弃旧路径积压媒体 Datagram，实际收到：{polled:?}"
+    );
+    assert!(
+        polled.contains(&NetEvent::Reliable(b"still-valid-ctrl".to_vec())),
+        "draining_old 必须继续按序交付旧路径尾部可靠控制帧，实际收到：{polled:?}"
     );
 }

@@ -99,6 +99,9 @@ impl ClientSession {
             }
             let fec_recovered = pipeline.drain_fec_recovered_headers();
             if !fec_recovered.is_empty() {
+                self.fec_recovered_total = self
+                    .fec_recovered_total
+                    .saturating_add(fec_recovered.len() as u64);
                 if let Some(t) = self.transport.as_mut() {
                     for h in &fec_recovered {
                         t.notify_fec_recovered(h);
@@ -147,6 +150,9 @@ impl ClientSession {
                 self.idr.request(IdrReason::DecoderNeedKeyframe, now);
             }
             if !fec_recovered.is_empty() {
+                self.fec_recovered_total = self
+                    .fec_recovered_total
+                    .saturating_add(fec_recovered.len() as u64);
                 if let Some(t) = self.transport.as_mut() {
                     for h in &fec_recovered {
                         t.notify_fec_recovered(h);
@@ -166,6 +172,9 @@ impl ClientSession {
             let has_live_rtt = transport.has_live_rtt();
             let rtt_us =
                 effective_idr_rtt_us(self.probe.latest_rtt_us(), transport_rtt_us, has_live_rtt);
+            if let Some(pipeline) = self.pipeline.as_mut() {
+                pipeline.set_transport_rtt_us(rtt_us);
+            }
             if let Some(req) = self.idr.poll(now, rtt_us) {
                 // T17：尽力而为——连接将死时的发送失败由 poll 的断线信号
                 // 接管（重连成功后去抖已清，恢复路径会重新请求）。
@@ -615,6 +624,26 @@ impl ClientSession {
     /// 底层传输层接收端累计媒体包 `(arrivals, nacks)` 计数器（供控制端运行期 BWE 计算探针区间增量丢包率）。
     pub fn rx_loss_counters(&self) -> Option<(u64, u64)> {
         self.transport.as_ref().and_then(|t| t.rx_loss_counters())
+    }
+
+    /// 累计经 FEC 恢复的数据包总数（供 BWE 还原 FEC 恢复前的真实链路原始丢包率）。
+    pub fn fec_recovered_total(&self) -> u64 {
+        self.fec_recovered_total
+    }
+
+    /// 底层可切换传输提交路径切换（如 `TCP Relay -> UDP P2P`）时调用：
+    /// 清空 `ProbeEngine` 旧路径 RTT 窗口、刷新 `net_stats_cache` 并同步新路径 RTT 给重组器，
+    /// 消除旧路径高 RTT 拖尾。
+    pub fn on_transport_path_switched(&mut self) {
+        self.probe.reset_rtt_samples();
+        self.last_net_stats_at = None;
+        if let Some(t) = self.transport.as_ref() {
+            self.net_stats_cache = t.stats();
+        }
+        let rtt_us = self.net_stats_cache.rtt_us;
+        if let Some(p) = self.pipeline.as_mut() {
+            p.set_transport_rtt_us(rtt_us);
+        }
     }
 
     /// 底层传输层接收侧 1Hz 对账诊断快照（区分部分缺片与 `wire_seq` 整帧空洞）。

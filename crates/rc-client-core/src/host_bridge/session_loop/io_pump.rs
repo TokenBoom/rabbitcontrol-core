@@ -12,7 +12,7 @@ use crate::display_ctrl::{self, DisplayControlMsg};
 use crate::switchable_transport::{SwitchControlMsg, TransportPathKind};
 
 use super::super::audio_bwe::{
-    parse_audio_ctrl_muted, pump_host_audio, sync_host_bitrate_on_path_switch,
+    parse_audio_ctrl_muted, pump_host_audio, sync_host_bitrate_on_path_switch_with_rtt,
 };
 use super::super::queues::{
     build_active_controller_session, drain_matching_force_disconnect, emit_peer_connected,
@@ -652,17 +652,22 @@ impl SessionLoopCtx<'_> {
                     ),
                 );
             }
-            self.relay_bitrate_ctrl = sync_host_bitrate_on_path_switch(
+            let switch_rtt_us = ev.rtt_us.max(self.host.transport_rtt_us());
+            self.relay_bitrate_ctrl = sync_host_bitrate_on_path_switch_with_rtt(
                 self.host,
                 was_tcp_rate_controlled,
                 self.transport_kind,
                 self.negotiated_initial_bitrate_bps,
+                switch_rtt_us,
                 Instant::now(),
             );
+            // 路径提交后立即在新路径上主动发出干净 IDR，避免接收端因旧路径残帧被丢而白等看门狗超时。
+            self.host.request_idr_on_path_switch();
             let new_label = ev.kind.host_label(&sw_rt.incoming.peer_id);
             emit_peer_connected(self.host, &new_label, self.updates);
         }
 
+        let now_ctrl = Instant::now();
         for ctrl_msg in sw_rt.handle.drain_control_msgs() {
             match ctrl_msg {
                 SwitchControlMsg::UseInitialRelay => {
@@ -682,31 +687,13 @@ impl SessionLoopCtx<'_> {
                     }
                 }
                 SwitchControlMsg::RelayAllocReady { session_id } => {
-                    if !sw_rt.handle.is_switch_inflight()
-                        && !sw_rt.relay_switch_inflight.load(Ordering::Acquire)
-                    {
-                        if let Some(relay_q) = self.incoming_relay {
-                            if let Some(fresh_inc) =
-                                relay_q.pop_by_session_id(&session_id, RELAY_INCOMING_TTL)
-                            {
-                                if let Some(inflight_guard) = sw_rt.try_acquire_relay_alloc_switch()
-                                {
-                                    spawn_host_switch_relay_candidate(
-                                        fresh_inc,
-                                        sw_rt.mtls_bundle.clone(),
-                                        sw_rt.require_mtls,
-                                        Arc::clone(&sw_rt.updates),
-                                        Arc::clone(&sw_rt.active_relay_interrupt),
-                                        Arc::clone(&sw_rt.bg_cancel),
-                                        Arc::clone(&sw_rt.disconnect_flag),
-                                        Arc::clone(&sw_rt.stop_flag),
-                                        sw_rt.handle.clone(),
-                                        inflight_guard,
-                                    );
-                                }
-                            }
-                        }
-                    }
+                    // 隧道消息可能早于广域网信令 `RelayReady`（或宿主事件泵轮询）到达：
+                    // 先登记到待认领表，由本拍及后续每拍统一尝试认领，杜绝竞态丢弃。
+                    sw_rt.register_pending_relay_alloc(
+                        session_id,
+                        now_ctrl,
+                        self.incoming_relay.map(|q| q.as_ref()),
+                    );
                 }
                 SwitchControlMsg::P2pReprobeOffer {
                     probe_id,
@@ -719,7 +706,7 @@ impl SessionLoopCtx<'_> {
                     tcp_addrs,
                     prefer_tcp,
                 } => {
-                    if let Some(inflight_guard) = sw_rt.try_acquire_reprobe(Instant::now()) {
+                    if let Some(inflight_guard) = sw_rt.try_acquire_reprobe(now_ctrl) {
                         let reprobe_mtls = rebuild_host_p2p_mtls(
                             sw_rt.mtls_bundle.as_ref(),
                             sw_rt.require_mtls,
@@ -757,6 +744,36 @@ impl SessionLoopCtx<'_> {
                     }
                 }
                 SwitchControlMsg::P2pReprobeAnswer { .. } => {}
+            }
+        }
+
+        if let Some(relay_q) = self.incoming_relay {
+            if let Some((fresh_inc, inflight_guard)) =
+                sw_rt.try_pop_claimable_relay_alloc(relay_q, now_ctrl)
+            {
+                if is_debug_log_enabled() {
+                    log_p2p_event(
+                        DebugLogRole::Host,
+                        &sw_rt.incoming.session_id,
+                        "SWITCH",
+                        &format!(
+                            "action=relay_alloc_claimed relay_sid={} peer={}",
+                            fresh_inc.session_id, fresh_inc.peer_id,
+                        ),
+                    );
+                }
+                spawn_host_switch_relay_candidate(
+                    fresh_inc,
+                    sw_rt.mtls_bundle.clone(),
+                    sw_rt.require_mtls,
+                    Arc::clone(&sw_rt.updates),
+                    Arc::clone(&sw_rt.active_relay_interrupt),
+                    Arc::clone(&sw_rt.bg_cancel),
+                    Arc::clone(&sw_rt.disconnect_flag),
+                    Arc::clone(&sw_rt.stop_flag),
+                    sw_rt.handle.clone(),
+                    inflight_guard,
+                );
             }
         }
     }
@@ -812,17 +829,26 @@ impl SessionLoopCtx<'_> {
                     ignore_lan_before,
                 )
             } else {
+                let now_preempt = Instant::now();
+                if let Some(ref mut sw_rt) = self.switch_rt {
+                    sw_rt.prune_pending_relay_allocs(now_preempt, Some(relay_q.as_ref()), true);
+                }
                 let sw_capable = self
                     .switch_rt
                     .as_ref()
                     .is_some_and(|s| s.handle.is_switch_capable());
-                relay_q.check_preempt_candidate_with_switch(
+                relay_q.check_preempt_candidate_with_switch_and_claims(
                     RELAY_INCOMING_TTL,
                     self.active_peer_id.as_deref(),
                     idle_us,
                     false,
                     ignore_lan_before,
                     sw_capable,
+                    |sid| {
+                        self.switch_rt
+                            .as_ref()
+                            .is_some_and(|s| s.is_relay_alloc_session_exempt(sid, now_preempt))
+                    },
                 )
             };
             match decision {

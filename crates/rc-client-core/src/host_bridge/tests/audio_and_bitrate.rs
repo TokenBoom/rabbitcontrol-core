@@ -241,6 +241,116 @@ fn sync_host_bitrate_on_path_switch_clears_probe_and_restores_bitrate_leaving_re
 }
 
 #[test]
+fn sync_host_bitrate_on_path_switch_with_rtt_caps_wan_p2p_and_keeps_lan_full() {
+    use rc_session::proto::{AuthMethod, ControlMessage, Hello, PROTOCOL_VERSION};
+    use rc_session::testkit::MockTransport;
+
+    let initial_bps = 30_000_000;
+    let requested = SessionParams {
+        width: 320,
+        height: 240,
+        fps: 30,
+        bitrate_bps: initial_bps,
+    };
+    let mut mock = MockTransport::new();
+    mock.deliver_reliable(&ControlMessage::Hello(Hello {
+        version: PROTOCOL_VERSION,
+        session_id: 109,
+        requested,
+        auth_method: AuthMethod::None,
+        auth_payload: Vec::new(),
+    }));
+    let capture = rc_capture::FakeBackend::new(rc_capture::FakeBackendConfig {
+        display: rc_capture::DisplayInfo {
+            id: rc_types::DisplayId(0),
+            resolution: Resolution::new(320, 240),
+            scale: 1.0,
+            hdr: false,
+        },
+        fps: 30,
+        content: rc_capture::FakeContent::Static,
+        dirty_rect: None,
+    })
+    .expect("fake capture");
+    let encoder = rc_encode::FakeEncoder::new(rc_encode::EncoderConfig {
+        resolution: Resolution::new(320, 240),
+        fps: 30,
+        bitrate_bps: initial_bps,
+        ..rc_encode::EncoderConfig::default()
+    })
+    .expect("fake encoder");
+    let cfg = HostSessionConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        mtu: rc_session::DEFAULT_SESSION_MTU,
+        caps: requested,
+        pipeline: PipelineConfig {
+            resolution: Resolution::new(320, 240),
+            fps: 30,
+            bitrate_bps: initial_bps,
+            prefer_hardware: false,
+            target_latency_us: 22_000,
+            trace_capacity: 64,
+            diff: DiffMode::TrustPlatform,
+            clock_origin_us: None,
+            max_packet_payload: rc_pipeline::MAX_PAYLOAD,
+            ..PipelineConfig::default()
+        },
+        handshake_timeout: Duration::from_secs(5),
+        injector: Box::new(RecordingInjector::new()),
+        pace_capture: false,
+        auth: HostAuthConfig::default(),
+        approver: Box::new(AutoApprover),
+        tool_permissions: rc_session::ToolPermissions::all_allowed(),
+    };
+    let clock: SessionClock = Arc::new(|| 1_000);
+    let mut host = HostSession::with_parts(
+        cfg,
+        Box::new(mock),
+        Box::new(capture),
+        Box::new(encoder),
+        clock,
+    )
+    .expect("host session");
+    host.handshake().expect("handshake");
+
+    let t0 = Instant::now();
+    // Relay -> WAN P2P (>=30ms) 保守从 16 Mbps 起步
+    assert!(sync_host_bitrate_on_path_switch_with_rtt(
+        &mut host,
+        true,
+        HostTransportKind::P2p,
+        initial_bps,
+        55_000,
+        t0,
+    )
+    .is_none());
+    assert_eq!(
+        host.current_bitrate_bps(),
+        WAN_P2P_SWITCH_STARTUP_CAP_BPS,
+        "广域网 >=30ms 切入 UDP P2P 应保守从 16 Mbps 起步"
+    );
+
+    // Relay -> LAN P2P (<30ms) 恢复完整协商码率 30 Mbps
+    assert!(sync_host_bitrate_on_path_switch_with_rtt(
+        &mut host,
+        true,
+        HostTransportKind::P2p,
+        initial_bps,
+        8_000,
+        t0,
+    )
+    .is_none());
+    assert_eq!(
+        host.current_bitrate_bps(),
+        initial_bps,
+        "LAN <30ms 切入 UDP P2P 应恢复完整目标码率 30 Mbps"
+    );
+
+    host.close(rc_session::proto::ByeReason::Normal)
+        .expect("close");
+}
+
+#[test]
 fn audio_capture_is_stopped_triggers_automatic_self_healing_and_resumes_sending() {
     // Part A：端到端验证旧 AudioCapture::is_stopped() == true 后自动停止旧采集器、
     // 300ms 后异步创建新采集器并恢复向对端发送 AudioFrame。

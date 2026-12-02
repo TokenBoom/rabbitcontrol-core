@@ -327,6 +327,11 @@ impl ControllerPipeline {
         self.assembler.set_max_concurrent_frames(max_concurrent);
     }
 
+    /// 同步当前传输路径观测 RTT（微秒），供 `FrameAssembler` 在广域网高 RTT 下自适应缩放乱序宽限。
+    pub fn set_transport_rtt_us(&mut self, rtt_us: u32) {
+        self.assembler.set_rtt_us(rtt_us);
+    }
+
     /// 取出最近经 XOR FEC 恢复出的媒体分片包头（供会话层同步更新传输层丢包追踪，避免已恢复分片过期误记 NACK）。
     pub fn drain_fec_recovered_headers(&mut self) -> Vec<MediaHeader> {
         let headers = self.assembler.drain_fec_recovered_headers();

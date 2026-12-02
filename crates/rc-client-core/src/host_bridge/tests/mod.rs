@@ -61,8 +61,9 @@ pub(super) use crate::switchable_transport::{
 
 pub(super) use super::approver::UiApprover;
 pub(super) use super::audio_bwe::{
-    parse_audio_ctrl_muted, pump_host_audio, sync_host_bitrate_on_path_switch, AudioCaptureCreator,
-    HostAudioManager, RelayBitrateController,
+    parse_audio_ctrl_muted, pump_host_audio, sync_host_bitrate_on_path_switch,
+    sync_host_bitrate_on_path_switch_with_rtt, AudioCaptureCreator, HostAudioManager,
+    RelayBitrateController, WAN_P2P_SWITCH_STARTUP_CAP_BPS,
 };
 pub(super) use super::handle::HostHandle;
 pub(super) use super::media_aux::{

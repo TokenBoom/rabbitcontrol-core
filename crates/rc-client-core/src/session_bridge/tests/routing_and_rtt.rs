@@ -19,10 +19,11 @@ use super::super::handle::SessionHandle;
 use super::super::routing::{
     build_client_p2p_candidates, collect_lan_candidate_addrs, dial_lan_addrs_happy_eyeballs,
     effective_connection_mode, path_kind_from_transport_label, punch_timeout_for_mode,
-    race_lan_and_p2p_with, should_run_initial_bw_probe, sync_direct_bwe_ctrl_for_path,
-    sync_direct_bwe_ctrl_on_path_switch, sync_relay_rtt_ctrl_for_path, DirectBweController,
-    DirectTierRaceError, DirectTierWinner, RelayRttController, DIRECT_BWE_MIN_BITRATE_BPS,
-    RELAY_RTT_MIN_BITRATE_BPS,
+    race_lan_and_p2p_with, resolve_switch_rtt_us, should_run_initial_bw_probe,
+    sync_direct_bwe_ctrl_for_path, sync_direct_bwe_ctrl_on_path_switch,
+    sync_direct_bwe_ctrl_on_path_switch_seeded, sync_relay_rtt_ctrl_for_path, DirectBweController,
+    DirectBweSwitchSeed, DirectTierRaceError, DirectTierWinner, RelayRttController,
+    DIRECT_BWE_MIN_BITRATE_BPS, RELAY_RTT_MIN_BITRATE_BPS, WAN_P2P_SWITCH_STARTUP_CAP_BPS,
 };
 use super::super::types::{SessionUpdate, UiSessionConfig};
 
@@ -623,6 +624,180 @@ fn direct_bwe_path_switch_ignores_stale_initial_probe_and_syncs_fresh_upgrade_pr
     first_p2p.on_manual_bitrate(10_000_000, t0 + Duration::from_secs(6));
     assert_eq!(first_p2p.cap_bps, 10_000_000);
     assert_eq!(first_p2p.current_bps, 10_000_000);
+}
+
+#[test]
+fn direct_bwe_unblinds_fec_recovered_loss_and_caps_wan_p2p_switch_startup() {
+    let t0 = Instant::now();
+    // 1) TCP Relay -> 55ms WAN UDP P2P：起步码率钳制在 16 Mbps（cap 仍保留 30 Mbps），
+    //    且种子化 fec_recovered_total = 100 避免把旧路径累计计数当成本区间丢包。
+    let mut wan = sync_direct_bwe_ctrl_on_path_switch_seeded(DirectBweSwitchSeed {
+        prev_kind: TransportPathKind::Relay,
+        next_kind: TransportPathKind::P2p,
+        target_bps: 30_000_000,
+        path_rtt_us: 55_000,
+        now: t0,
+        last_pongs: 10,
+        loss_counters: Some((1_000, 5)),
+        fec_recovered_total: 100,
+        initial_probe_already_settled: false,
+    })
+    .expect("P2P path must activate DirectBweController");
+    assert_eq!(wan.cap_bps, 30_000_000);
+    assert_eq!(wan.current_bps, WAN_P2P_SWITCH_STARTUP_CAP_BPS);
+
+    // 模拟 3.5% 真实原始丢包，但其中 2.5% 被 XOR FEC 救回（残余 nack 仅 1.0% < 2%）：
+    // 每个探针区间 200 包：d_arr=198, d_nk=2（残余 1.0%），d_fec=5（原始丢包 = 7/200 = 3.5% >= 2%）。
+    // 连续 2 次探测且满足 2s 退避冷却后必须从 16M 降速到 12.8M（而不是盲守 16M/30M）。
+    assert_eq!(
+        wan.on_probe_with_fec(
+            t0 + Duration::from_secs(1),
+            11,
+            Some(55_000),
+            Some((1_198, 7)),
+            Some(105),
+        ),
+        None,
+        "第 1 次高原始丢包先滞回防抖"
+    );
+    assert_eq!(
+        wan.on_probe_with_fec(
+            t0 + Duration::from_secs(2),
+            12,
+            Some(55_000),
+            Some((1_396, 9)),
+            Some(110),
+        ),
+        Some(12_800_000),
+        "FEC 救回掩蔽后的 3.5% 真实丢包连续 2 次探测必须触发 ×0.80 降速"
+    );
+
+    // 2) 对比 LAN (<30ms) Relay -> P2P：保持满速 30 Mbps 直拉，且干净无 FEC 救回时零误降速。
+    let mut lan = sync_direct_bwe_ctrl_on_path_switch_seeded(DirectBweSwitchSeed {
+        prev_kind: TransportPathKind::Relay,
+        next_kind: TransportPathKind::P2p,
+        target_bps: 30_000_000,
+        path_rtt_us: 8_000,
+        now: t0,
+        last_pongs: 20,
+        loss_counters: Some((500, 0)),
+        fec_recovered_total: 0,
+        initial_probe_already_settled: false,
+    })
+    .expect("LAN P2P must activate DirectBweController");
+    assert_eq!(lan.current_bps, 30_000_000);
+    assert_eq!(
+        lan.on_probe_with_fec(
+            t0 + Duration::from_secs(2),
+            21,
+            Some(8_000),
+            Some((800, 0)),
+            Some(0),
+        ),
+        None
+    );
+    assert_eq!(lan.current_bps, 30_000_000);
+
+    // 3) resolve_switch_rtt_us 优先采用底层实时 SRTT 与 Host 对齐，仅在 0 时回退 HealthPing ev.rtt_us。
+    assert_eq!(resolve_switch_rtt_us(24_000, 35_000), 24_000);
+    assert_eq!(resolve_switch_rtt_us(0, 55_000), 55_000);
+}
+
+#[test]
+fn direct_bwe_carries_unsettled_fec_count_across_one_probe_and_expires_on_idle() {
+    let t0 = Instant::now();
+    let mut ctrl = DirectBweController::new(20_000_000, t0);
+    ctrl.seed_last_pongs(0);
+    ctrl.seed_loss_counters(Some((100, 0)));
+    ctrl.seed_fec_recovered(10);
+
+    // 模拟 500ms ArrivalTracker 结算滞后：
+    // Probe 1：未结算 150-pkt IDR 中已有 3 包被 FEC 救回（d_fec=3），但本周期 d_arr=0, d_nk=0。
+    assert_eq!(
+        ctrl.on_probe_with_fec(
+            t0 + Duration::from_secs(1),
+            1,
+            Some(55_000),
+            Some((100, 0)),
+            Some(13),
+        ),
+        None
+    );
+    // Probe 2：IDR 在 ArrivalTracker 结算（d_arr=148, d_nk=2，残余仅 1.33% < 2%），
+    // 结转的 3 包 FEC 恢复数计入本周期 -> 原始丢包 = (2+3)/150 = 3.33% >= 2%（第 1 次高丢包）。
+    assert_eq!(
+        ctrl.on_probe_with_fec(
+            t0 + Duration::from_secs(2),
+            2,
+            Some(55_000),
+            Some((248, 2)),
+            Some(13),
+        ),
+        None
+    );
+    // Probe 3：再次观测 3.5% 原始丢包（d_arr=198, d_nk=2, d_fec=5），连续第 2 次触发 ×0.80 降速。
+    assert_eq!(
+        ctrl.on_probe_with_fec(
+            t0 + Duration::from_secs(3),
+            3,
+            Some(55_000),
+            Some((446, 4)),
+            Some(18),
+        ),
+        Some(16_000_000)
+    );
+
+    // 验证静屏不滚雪球：结转计数最多跨 1 个探针周期（1s > 500ms 结算窗），连续 2 个空周期后自动失效。
+    let mut idle_ctrl = DirectBweController::new(20_000_000, t0);
+    idle_ctrl.seed_last_pongs(0);
+    idle_ctrl.seed_loss_counters(Some((0, 0)));
+    idle_ctrl.seed_fec_recovered(0);
+    // Probe 1：产生 10 个未结算 FEC 计数（d_arr=0）-> 结转到 Probe 2
+    assert_eq!(
+        idle_ctrl.on_probe_with_fec(
+            t0 + Duration::from_secs(1),
+            1,
+            Some(55_000),
+            Some((0, 0)),
+            Some(10),
+        ),
+        None
+    );
+    // Probe 2：依然静屏（d_arr=0, d_fec=0）-> 旧结转超 1s 过期归零
+    assert_eq!(
+        idle_ctrl.on_probe_with_fec(
+            t0 + Duration::from_secs(2),
+            2,
+            Some(55_000),
+            Some((0, 0)),
+            Some(10),
+        ),
+        None
+    );
+    // Probe 3：后续洁净帧到达（d_arr=200, d_nk=0, d_fec=0）——旧结转已过期，本拍必须洁净（congested_probes=0）；
+    // Probe 4：紧接注入单次真实 3.0% 丢包（d_arr=194, d_nk=6）——若存在无限结转 bug，Probe 3 会被毒化为第 1 次拥塞、
+    // Probe 4 将立刻误降速至 16M；正确实现下 Probe 4 仅是第 1 次拥塞，必须保持 20M 不降速。
+    assert_eq!(
+        idle_ctrl.on_probe_with_fec(
+            t0 + Duration::from_secs(3),
+            3,
+            Some(55_000),
+            Some((200, 0)),
+            Some(10),
+        ),
+        None
+    );
+    assert_eq!(
+        idle_ctrl.on_probe_with_fec(
+            t0 + Duration::from_secs(4),
+            4,
+            Some(55_000),
+            Some((394, 6)),
+            Some(10),
+        ),
+        None
+    );
+    assert_eq!(idle_ctrl.current_bps, 20_000_000);
 }
 
 #[test]

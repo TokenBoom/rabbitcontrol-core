@@ -1098,10 +1098,65 @@ fn client_session_fec_recovers_dropped_packet_and_preserves_frame_headers() {
         "FEC 恢复整帧后 DeliveryTracker 必须同步推进"
     );
     assert_eq!(
+        client.fec_recovered_total(),
+        1,
+        "ClientSession 必须准确累计经 XOR FEC 恢复的分片总数"
+    );
+    assert_eq!(
         client.idr.stats().requests_sent,
         0,
         "FEC 恢复成功后不应发出冗余 IdrRequest"
     );
+
+    client.close(ByeReason::Normal).expect("close");
+}
+
+#[test]
+fn client_on_transport_path_switched_clears_stale_probe_rtt_window() {
+    let (clock, now) = mutable_clock();
+    let mut mock = MockTransport::new();
+    mock.deliver_reliable(&welcome_msg(7, req(), proto::AuthStatus::Ok));
+    let mut handle = mock.clone();
+    let mut client = ClientSession::with_parts(
+        cfg(vec![]),
+        Box::new(mock),
+        fake_decoder(0),
+        fake_renderer(),
+        clock,
+    )
+    .expect("with_parts");
+    client.handshake().expect("handshake");
+
+    // 旧 TCP Relay 路径上记录一个 850ms 高 RTT 探测样本
+    *now.lock().unwrap() = 0;
+    client.pump_probes(0).expect("seed probe");
+    *now.lock().unwrap() = 1_000_000;
+    client.pump_probes(1_000_000).expect("send ping 1");
+    let ping_id = handle
+        .reliable_decoded()
+        .into_iter()
+        .find_map(|m| match m {
+            ControlMessage::ProbePing { probe_id, .. } => Some(probe_id),
+            _ => None,
+        })
+        .expect("probe ping sent");
+    handle.deliver_reliable(&ControlMessage::ProbePong {
+        probe_id: ping_id,
+        echoed_clock_us: 1_000_000,
+        responder_clock_us: 1_425_000,
+    });
+    *now.lock().unwrap() = 1_850_000;
+    client
+        .tick(Duration::ZERO, std::time::Instant::now())
+        .expect("tick pong 1");
+    assert_eq!(client.latest_probe_rtt_us(), Some(850_000));
+    assert_eq!(client.probe_snapshot().rtt_us_median, Some(850_000));
+
+    // 路径切换提交：清空旧 RTT 窗口并刷新 net_stats_cache，且保持 pongs_received 单调不归零
+    client.on_transport_path_switched();
+    assert_eq!(client.latest_probe_rtt_us(), None);
+    assert_eq!(client.probe_snapshot().rtt_us_median, None);
+    assert_eq!(client.probe_snapshot().pongs_received, 1);
 
     client.close(ByeReason::Normal).expect("close");
 }

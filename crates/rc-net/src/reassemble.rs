@@ -55,6 +55,15 @@ pub const IDR_PREFIX_STALL_GRACE_US: u32 = 80_000;
 /// 覆盖 12 Mbps 降速档下单张 330KB+FEC 健康 IDR 的完整排空时长（~255 ms），同时防止异常长尾死占重组槽。
 pub const IDR_MAX_PROTECT_US: u32 = 320_000;
 
+/// 广域网高 RTT 下 P 帧乱序宽限自适应上限（微秒，45 ms；RTT <= 40 ms 时保持 20 ms 零变化）。
+pub const REORDER_GRACE_MAX_US: u32 = 45_000;
+
+/// 广域网高 RTT 下在途 IDR 乱序宽限自适应上限（微秒，75 ms；RTT <= 30 ms 时保持 30 ms 零变化）。
+pub const IDR_REORDER_GRACE_MAX_US: u32 = 75_000;
+
+/// 广域网高 RTT 下在途 IDR 前序空洞停滞判定上限（微秒，140 ms；RTT <= 40 ms 时保持 80 ms 零变化）。
+pub const IDR_PREFIX_STALL_GRACE_MAX_US: u32 = 140_000;
+
 /// 凑齐后交付的完整帧。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssembledFrame {
@@ -144,22 +153,28 @@ impl PartialFrame {
     }
 
     /// 判定在途 IDR 是否已不可恢复/超期：
-    /// 1. `last_seen_us` 停滞超 [`IDR_REORDER_GRACE_US`]；
+    /// 1. `last_seen_us` 停滞超 `idr_reorder_grace_us`（默认 [`IDR_REORDER_GRACE_US`]，随 WAN RTT 自适应）；
     /// 2. 自首片到达已超 [`IDR_MAX_PROTECT_US`]（320 ms 总保护上限）；
-    /// 3. 前序存在未填补空洞（`highest_idx_seen > contiguous_prefix`）且该空洞持续超过 [`IDR_PREFIX_STALL_GRACE_US`]
-    ///    （80 ms）仍未被无线重传或交织 FEC 补齐（即使尾部新分片持续到达刷新 `last_seen_us`，也立刻判死不再误杀新 P 帧）。
-    fn is_idr_unrecoverable(&self, now_us: u32) -> bool {
+    /// 3. 前序存在未填补空洞（`highest_idx_seen > contiguous_prefix`）且该空洞持续超过
+    ///    `idr_prefix_stall_grace_us`（默认 [`IDR_PREFIX_STALL_GRACE_US`]，随 WAN RTT 自适应）
+    ///    仍未被无线重传或交织 FEC 补齐（即使尾部新分片持续到达刷新 `last_seen_us`，也立刻判死不再误杀新 P 帧）。
+    fn is_idr_unrecoverable(
+        &self,
+        now_us: u32,
+        idr_reorder_grace_us: u32,
+        idr_prefix_stall_grace_us: u32,
+    ) -> bool {
         if self.kind != FrameKind::Idr {
             return false;
         }
-        if now_us.wrapping_sub(self.last_seen_us) > IDR_REORDER_GRACE_US {
+        if now_us.wrapping_sub(self.last_seen_us) > idr_reorder_grace_us {
             return true;
         }
         if now_us.wrapping_sub(self.first_seen_us) > IDR_MAX_PROTECT_US {
             return true;
         }
         self.highest_idx_seen > self.contiguous_prefix
-            && now_us.wrapping_sub(self.prefix_stalled_since_us) > IDR_PREFIX_STALL_GRACE_US
+            && now_us.wrapping_sub(self.prefix_stalled_since_us) > idr_prefix_stall_grace_us
     }
 }
 
@@ -183,6 +198,8 @@ pub struct FrameAssembler {
     fec_recovered_headers: Vec<MediaHeader>,
     /// 最近一次 gc 注入的时钟（也用作包到达时刻的采样）
     last_now_us: u32,
+    /// 当前传输路径观测 RTT（微秒；0 表示未知/默认 LAN 下限，仅用于自适应缩放乱序宽限）。
+    rtt_us: u32,
     /// 已结案（交付或 gc 判丢）的最大帧序号：更老帧的迟到分片直接拒收，
     /// 否则被判丢的帧会被残余分片「复活」，占用并发名额。
     highest_retired: Option<u64>,
@@ -209,6 +226,7 @@ impl FrameAssembler {
             fec: FecReceiver::new(),
             fec_recovered_headers: Vec::new(),
             last_now_us: 0,
+            rtt_us: 0,
             highest_retired: None,
         }
     }
@@ -216,6 +234,30 @@ impl FrameAssembler {
     /// 运行期调整重组表并发帧槽位上限（供会话中途 60→120fps 切换时同步放大，不丢弃已在途残帧）。
     pub fn set_max_concurrent_frames(&mut self, max_concurrent_frames: usize) {
         self.max_concurrent_frames = max_concurrent_frames.max(1);
+    }
+
+    /// 更新当前传输路径观测 RTT（微秒），供广域网 P2P 下自适应放宽乱序/空洞宽限；
+    /// LAN（`rtt_us <= 30_000`）下所有有效宽限均严格等于原始常量，零额外延迟。
+    pub fn set_rtt_us(&mut self, rtt_us: u32) {
+        self.rtt_us = rtt_us;
+    }
+
+    /// 当前生效的 P 帧乱序宽限（微秒）：`clamp(rtt/2, 20ms, 45ms)`。
+    pub fn effective_reorder_grace_us(&self) -> u32 {
+        (self.rtt_us / 2).clamp(REORDER_GRACE_US, REORDER_GRACE_MAX_US)
+    }
+
+    /// 当前生效的在途 IDR 乱序宽限（微秒）：`clamp(rtt, 30ms, 75ms)`。
+    pub fn effective_idr_reorder_grace_us(&self) -> u32 {
+        self.rtt_us
+            .clamp(IDR_REORDER_GRACE_US, IDR_REORDER_GRACE_MAX_US)
+    }
+
+    /// 当前生效的在途 IDR 前序空洞停滞判定上限（微秒）：`clamp(2*rtt, 80ms, 140ms)`。
+    pub fn effective_idr_prefix_stall_grace_us(&self) -> u32 {
+        self.rtt_us
+            .saturating_mul(2)
+            .clamp(IDR_PREFIX_STALL_GRACE_US, IDR_PREFIX_STALL_GRACE_MAX_US)
     }
 
     /// 投入一个已解析的包。返回 `Some(完整帧)` 表示该帧已齐。
@@ -334,6 +376,8 @@ impl FrameAssembler {
         }
 
         let incoming_is_idr = header.flags.is_idr();
+        let idr_reorder_grace = self.effective_idr_reorder_grace_us();
+        let idr_prefix_stall_grace = self.effective_idr_prefix_stall_grace_us();
         let mut evicted = Vec::new();
         while self.frames.len() + self.ready_pending.len() > self.max_concurrent_frames {
             // 保护活跃在途 IDR：仅当最老残帧是仍在宽限内且未触发前序空洞判死的健康 IDR，
@@ -343,7 +387,12 @@ impl FrameAssembler {
             let protect_oldest_idr = !incoming_is_idr
                 && victim_from_frames.is_some_and(|oldest| {
                     self.frames.get(&oldest).is_some_and(|p| {
-                        p.kind == FrameKind::Idr && !p.is_idr_unrecoverable(self.last_now_us)
+                        p.kind == FrameKind::Idr
+                            && !p.is_idr_unrecoverable(
+                                self.last_now_us,
+                                idr_reorder_grace,
+                                idr_prefix_stall_grace,
+                            )
                     })
                 });
             if protect_oldest_idr {
@@ -479,6 +528,9 @@ impl FrameAssembler {
     /// / [`REORDER_GRACE_US`]）或暂存帧等待超宽限即刻淘汰，杜绝死残帧多滞留一个宽限周期。
     pub fn gc_with_capture_ts(&mut self, now_us: u32) -> Vec<(FrameSeq, Timestamp)> {
         self.last_now_us = now_us;
+        let reorder_grace = self.effective_reorder_grace_us();
+        let idr_reorder_grace = self.effective_idr_reorder_grace_us();
+        let idr_prefix_stall_grace = self.effective_idr_prefix_stall_grace_us();
         let first_ready = self
             .ready_pending
             .iter()
@@ -492,10 +544,10 @@ impl FrameAssembler {
                     return false;
                 }
                 if f.kind == FrameKind::Idr {
-                    f.is_idr_unrecoverable(now_us)
+                    f.is_idr_unrecoverable(now_us, idr_reorder_grace, idr_prefix_stall_grace)
                 } else {
-                    now_us.wrapping_sub(f.last_seen_us) > REORDER_GRACE_US
-                        || now_us.wrapping_sub(r_at) > REORDER_GRACE_US
+                    now_us.wrapping_sub(f.last_seen_us) > reorder_grace
+                        || now_us.wrapping_sub(r_at) > reorder_grace
                 }
             });
             let stale = stale_500ms || stale_reorder;
@@ -569,17 +621,20 @@ impl FrameAssembler {
             self.retire(seq);
             return Some(frame);
         }
-        // 先清理已经超过乱序宽限窗口（P 帧 20ms / 活跃 IDR 30ms 无新包到达）的更老残帧：真实丢包不再无谓等待。
+        // 先清理已经超过乱序宽限窗口（随 RTT 自适应，LAN 默认 P 帧 20ms / 活跃 IDR 30ms）的更老残帧：真实丢包不再无谓等待。
         let now_us = self.last_now_us;
+        let reorder_grace = self.effective_reorder_grace_us();
+        let idr_reorder_grace = self.effective_idr_reorder_grace_us();
+        let idr_prefix_stall_grace = self.effective_idr_prefix_stall_grace_us();
         let mut expired_older: Vec<u64> = self
             .frames
             .iter()
             .filter(|(&k, p)| {
                 k < seq
                     && if p.kind == FrameKind::Idr {
-                        p.is_idr_unrecoverable(now_us)
+                        p.is_idr_unrecoverable(now_us, idr_reorder_grace, idr_prefix_stall_grace)
                     } else {
-                        now_us.wrapping_sub(p.last_seen_us) > REORDER_GRACE_US
+                        now_us.wrapping_sub(p.last_seen_us) > reorder_grace
                     }
             })
             .map(|(&k, _)| k)
@@ -958,5 +1013,80 @@ mod tests {
         let dropped = a.gc(t0.wrapping_add(FRAME_STALE_US).wrapping_add(1));
         assert_eq!(dropped, vec![FrameSeq(77)], "跨回绕的超时判定仍正确");
         assert_eq!(a.in_flight_frames(), 0);
+    }
+
+    #[test]
+    fn rtt_adaptive_reorder_grace_protects_wan_frames_without_changing_lan() {
+        // LAN (RTT=0 / 10ms / 30ms)：严格维持原始常量不变（零额外延迟）。
+        let mut lan = FrameAssembler::new(DEFAULT_MAX_CONCURRENT_FRAMES);
+        assert_eq!(lan.effective_reorder_grace_us(), REORDER_GRACE_US);
+        assert_eq!(lan.effective_idr_reorder_grace_us(), IDR_REORDER_GRACE_US);
+        assert_eq!(
+            lan.effective_idr_prefix_stall_grace_us(),
+            IDR_PREFIX_STALL_GRACE_US
+        );
+        lan.set_rtt_us(10_000);
+        assert_eq!(lan.effective_reorder_grace_us(), REORDER_GRACE_US);
+        assert_eq!(lan.effective_idr_reorder_grace_us(), IDR_REORDER_GRACE_US);
+        assert_eq!(
+            lan.effective_idr_prefix_stall_grace_us(),
+            IDR_PREFIX_STALL_GRACE_US
+        );
+
+        // 55ms WAN RTT：P 帧乱序宽限 27.5ms，IDR 乱序宽限 55ms，IDR 前序空洞宽限 110ms；
+        // 高 RTT 上限分别钳制在 45ms / 75ms / 140ms。
+        let mut wan = FrameAssembler::new(DEFAULT_MAX_CONCURRENT_FRAMES);
+        wan.set_rtt_us(55_000);
+        assert_eq!(wan.effective_reorder_grace_us(), 27_500);
+        assert_eq!(wan.effective_idr_reorder_grace_us(), 55_000);
+        assert_eq!(wan.effective_idr_prefix_stall_grace_us(), 110_000);
+
+        // 模拟 55ms WAN 下：在途 2-packet IDR 帧 1 收到首片，2ms 后完整 P 帧 2 到达并暂存，
+        // 35ms 时（超过 LAN 30ms 但小于 WAN 55ms 宽限）IDR 末片到达：必须成功凑齐而非提前淘汰！
+        wan.gc_with_capture_ts(0);
+        let idr_pkts = split_frame(
+            FrameSeq(1),
+            FrameKind::Idr,
+            Timestamp(0),
+            Timestamp(0),
+            0,
+            &[0x11; 600],
+            300,
+        );
+        let p_pkts = frame_packets(2, &[0x22; 200], 300);
+        let (h_idr0, b_idr0) = parse(&idr_pkts[0]);
+        let (h_idr1, b_idr1) = parse(&idr_pkts[1]);
+        let (h_p, b_p) = parse(&p_pkts[0]);
+
+        let (deliv, ev) = wan.push_evicting(&h_idr0, b_idr0).unwrap();
+        assert!(deliv.is_none() && ev.is_empty());
+
+        wan.gc_with_capture_ts(2_000);
+        let (deliv, ev) = wan.push_evicting(&h_p, b_p).unwrap();
+        assert!(
+            deliv.is_none() && ev.is_empty(),
+            "P 帧 2 应有序暂存等待在途 IDR"
+        );
+
+        // 35ms 时 gc：未超过 55ms WAN IDR 宽限，不得提前淘汰 IDR！
+        assert!(wan.gc_with_capture_ts(35_000).is_empty());
+        let (deliv, ev) = wan.push_evicting(&h_idr1, b_idr1).unwrap();
+        assert_eq!(deliv.expect("IDR 应完整交付").seq, FrameSeq(1));
+        assert!(ev.is_empty());
+        let ready = wan.drain_ready();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].seq, FrameSeq(2));
+
+        // 超高 RTT 上限钳制检查
+        wan.set_rtt_us(500_000);
+        assert_eq!(wan.effective_reorder_grace_us(), REORDER_GRACE_MAX_US);
+        assert_eq!(
+            wan.effective_idr_reorder_grace_us(),
+            IDR_REORDER_GRACE_MAX_US
+        );
+        assert_eq!(
+            wan.effective_idr_prefix_stall_grace_us(),
+            IDR_PREFIX_STALL_GRACE_MAX_US
+        );
     }
 }

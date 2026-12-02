@@ -438,6 +438,8 @@ fn host_switch_runtime_gates_duplicate_reprobe_and_second_use_initial_relay() {
         active_udp_workers: super::super::types::ActiveUdpWorkerTracker::new(),
         initial_relay_used: false,
         last_reprobe_started_at: None,
+        pending_relay_alloc_claims: std::collections::VecDeque::new(),
+        expired_relay_alloc_tombstones: std::collections::VecDeque::new(),
     };
 
     let t0 = Instant::now();
@@ -511,4 +513,235 @@ fn host_switch_runtime_gates_duplicate_reprobe_and_second_use_initial_relay() {
         .try_acquire_reprobe(t0 + Duration::from_secs(60))
         .is_none());
     assert!(rt.try_acquire_relay_alloc_switch().is_none());
+}
+
+#[test]
+fn relay_alloc_ready_before_signal_arrival_is_claimed_and_exempt_from_preempt() {
+    use crate::switchable_transport::{SwitchHandle, TransportPathKind};
+
+    let sw_handle = SwitchHandle::new_for_test(TransportPathKind::P2p, false);
+    let mut rt = HostSwitchRuntime {
+        handle: sw_handle,
+        incoming: RelayIncoming {
+            session_id: "sess-active".to_string(),
+            relay_addr: "127.0.0.1:21117".to_string(),
+            relay_token: "tok-init".to_string(),
+            peer_id: "900227057".to_string(),
+            ..RelayIncoming::default()
+        },
+        mtls_bundle: None,
+        require_mtls: false,
+        skip_p2p_for_proxy: false,
+        updates: Arc::new(BoundedHostUpdateQueue::new(16)),
+        disconnect_flag: Arc::new(AtomicBool::new(false)),
+        stop_flag: Arc::new(AtomicBool::new(false)),
+        active_relay_interrupt: Arc::new(Mutex::new(None)),
+        bg_cancel: Arc::new(AtomicBool::new(false)),
+        signal_client: Arc::new(RwLock::new(None)),
+        reprobe_inflight: Arc::new(AtomicBool::new(false)),
+        relay_switch_inflight: Arc::new(AtomicBool::new(false)),
+        active_udp_workers: super::super::types::ActiveUdpWorkerTracker::new(),
+        initial_relay_used: true,
+        last_reprobe_started_at: None,
+        pending_relay_alloc_claims: std::collections::VecDeque::new(),
+        expired_relay_alloc_tombstones: std::collections::VecDeque::new(),
+    };
+
+    let q = BoundedRelayIncomingQueue::new(8);
+    let t0 = Instant::now();
+
+    // 1) 复现线上竞态：隧道内 SwitchControlMsg::RelayAllocReady 先于公网信令 RelayReady（及 200ms 宿主轮询）到达
+    rt.register_pending_relay_alloc("sid-late-relay".to_string(), t0, Some(&q));
+    assert!(
+        rt.try_pop_claimable_relay_alloc(&q, t0).is_none(),
+        "empty queue must retain pending claim without leaking inflight flag"
+    );
+    assert!(
+        !rt.relay_switch_inflight.load(Ordering::Acquire),
+        "failed claim attempt must immediately release relay_switch_inflight"
+    );
+    assert!(rt.has_pending_relay_alloc("sid-late-relay", t0 + Duration::from_millis(150)));
+
+    // 2) 安全边界校验：逐条验证跨 peer、非 is_relay_alloc、takeover=true 均不得被误认领
+    //    （逐条断言避免 push 按 peer_id 去重覆盖前一测试项）
+    q.push(RelayIncoming {
+        session_id: "sid-late-relay".to_string(),
+        peer_id: "other-peer".to_string(),
+        is_relay_alloc: true,
+        takeover: false,
+        ..RelayIncoming::default()
+    });
+    assert!(
+        rt.try_pop_claimable_relay_alloc(&q, t0 + Duration::from_millis(30))
+            .is_none(),
+        "cross-peer RelayReady must never be claimed"
+    );
+    q.push(RelayIncoming {
+        session_id: "sid-late-relay".to_string(),
+        peer_id: "900227057".to_string(),
+        is_relay_alloc: false,
+        takeover: false,
+        ..RelayIncoming::default()
+    });
+    assert!(
+        rt.try_pop_claimable_relay_alloc(&q, t0 + Duration::from_millis(40))
+            .is_none(),
+        "non-relay-alloc PunchCoord must never be claimed"
+    );
+    q.push(RelayIncoming {
+        session_id: "sid-late-relay".to_string(),
+        peer_id: "900227057".to_string(),
+        is_relay_alloc: true,
+        takeover: true,
+        ..RelayIncoming::default()
+    });
+    assert!(
+        rt.try_pop_claimable_relay_alloc(&q, t0 + Duration::from_millis(50))
+            .is_none(),
+        "takeover RelayReady must never be claimed"
+    );
+
+    // 3) 150ms 后真正的同对端 RelayReady 到队：后续 tick 必须立即成功认领并弹出
+    q.push(RelayIncoming {
+        session_id: "sid-late-relay".to_string(),
+        peer_id: "900227057".to_string(),
+        relay_addr: "127.0.0.1:21117".to_string(),
+        relay_token: "tok-fresh".to_string(),
+        is_relay_alloc: true,
+        takeover: false,
+        ..RelayIncoming::default()
+    });
+    let (claimed, guard) = rt
+        .try_pop_claimable_relay_alloc(&q, t0 + Duration::from_millis(150))
+        .expect("late-arriving same-peer RelayReady must be claimed on subsequent tick");
+    assert_eq!(claimed.session_id, "sid-late-relay");
+    assert_eq!(claimed.relay_token, "tok-fresh");
+    assert!(
+        !rt.has_pending_relay_alloc("sid-late-relay", t0 + Duration::from_millis(150)),
+        "claimed session_id must be removed from pending claims"
+    );
+    drop(guard);
+
+    // 4) 抢占豁免 + 过期转墓碑防孤儿抢占：
+    //    显式回拨入队时间为 3s 前（严格超过 2s 默认保护窗），真正命中 is_claimed_relay_alloc 与墓碑分支！
+    let q2 = BoundedRelayIncomingQueue::new(4);
+    let t_claim = Instant::now();
+    let enqueued_past_grace = t_claim - Duration::from_secs(3);
+    rt.register_pending_relay_alloc("sid-protected".to_string(), t_claim, Some(&q2));
+    q2.push_with_enqueued_at(
+        RelayIncoming {
+            session_id: "sid-protected".to_string(),
+            peer_id: "900227057".to_string(),
+            is_relay_alloc: true,
+            takeover: false,
+            ..RelayIncoming::default()
+        },
+        enqueued_past_grace,
+    );
+    // 先证实若无 claim 豁免，超过 2s 保护窗的条目确实会触发 SamePeerOrIdle 抢占（防止测试走短路）
+    assert_eq!(
+        q2.check_preempt_candidate_with_switch(
+            Duration::from_secs(20),
+            Some("900227057"),
+            0,
+            false,
+            None,
+            true,
+        ),
+        PreemptDecision::SamePeerOrIdle,
+        "unclaimed relay_alloc past 2s grace must preempt"
+    );
+    // 有 claim 豁免时即使超过 2s 保护窗也必须豁免抢占
+    assert_eq!(
+        q2.check_preempt_candidate_with_switch_and_claims(
+            Duration::from_secs(20),
+            Some("900227057"),
+            0,
+            false,
+            None,
+            true,
+            |sid| rt.is_relay_alloc_session_exempt(sid, t_claim + Duration::from_secs(5)),
+        ),
+        PreemptDecision::None,
+        "claimed relay_alloc session_id past 2s grace must remain exempt from preempt"
+    );
+    // 超过 12s 待认领 TTL 后 prune：从待认领移除，主动清理 q2 中孤儿条目并记入 20s 墓碑
+    let t_after_ttl = t_claim + Duration::from_secs(13);
+    rt.prune_pending_relay_allocs(t_after_ttl, Some(&q2), false);
+    assert!(!rt.has_pending_relay_alloc("sid-protected", t_after_ttl));
+    assert!(
+        rt.is_relay_alloc_session_exempt("sid-protected", t_after_ttl),
+        "expired relay_alloc sid must stay tombstoned for preemption exemption"
+    );
+    assert_eq!(
+        q2.check_preempt_candidate_with_switch(
+            Duration::from_secs(20),
+            Some("900227057"),
+            0,
+            false,
+            None,
+            false,
+        ),
+        PreemptDecision::None,
+        "prune must actively purge orphaned RelayReady from q2"
+    );
+    // 即使此后迟到一条同 sid 的 RelayReady 入队（且已超 2s 保护窗），20s 墓碑依然豁免抢占
+    q2.push_with_enqueued_at(
+        RelayIncoming {
+            session_id: "sid-protected".to_string(),
+            peer_id: "900227057".to_string(),
+            is_relay_alloc: true,
+            takeover: false,
+            ..RelayIncoming::default()
+        },
+        enqueued_past_grace,
+    );
+    assert_eq!(
+        q2.check_preempt_candidate_with_switch_and_claims(
+            Duration::from_secs(20),
+            Some("900227057"),
+            0,
+            false,
+            None,
+            true,
+            |sid| rt.is_relay_alloc_session_exempt(sid, t_after_ttl + Duration::from_secs(1)),
+        ),
+        PreemptDecision::None,
+        "tombstoned late RelayReady past 2s grace must never orphan-preempt active session"
+    );
+
+    // 5) 容量挤出同样转入墓碑并主动清理队列孤儿
+    let q3 = BoundedRelayIncomingQueue::new(16);
+    let t_cap = Instant::now();
+    rt.register_pending_relay_alloc("sid-evict-0".to_string(), t_cap, Some(&q3));
+    q3.push(RelayIncoming {
+        session_id: "sid-evict-0".to_string(),
+        peer_id: "900227057".to_string(),
+        is_relay_alloc: true,
+        takeover: false,
+        ..RelayIncoming::default()
+    });
+    for i in 1..=8 {
+        rt.register_pending_relay_alloc(format!("sid-evict-{i}"), t_cap, Some(&q3));
+    }
+    assert!(
+        !rt.has_pending_relay_alloc("sid-evict-0", t_cap),
+        "oldest claim must be evicted when capacity 8 is exceeded"
+    );
+    assert!(
+        rt.is_relay_alloc_session_exempt("sid-evict-0", t_cap),
+        "capacity-evicted claim must move to tombstone"
+    );
+    assert_eq!(
+        q3.check_preempt_candidate_with_switch(
+            Duration::from_secs(20),
+            Some("900227057"),
+            0,
+            false,
+            None,
+            false,
+        ),
+        PreemptDecision::None,
+        "capacity eviction must purge orphaned RelayReady from queue immediately"
+    );
 }

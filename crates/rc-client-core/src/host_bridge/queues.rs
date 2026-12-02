@@ -16,7 +16,8 @@ use super::types::{
     ActiveControllerPeerHints, ActiveControllerSession, AuthRuntimeState, HostUpdate,
     PreemptDecision, SharedActiveControllers, SharedSignalClient, DISPLAY_CTRL_QUEUE_CAP,
     LAN_STALE_SIGNAL_GRACE, PREEMPT_ANY_IDLE_THRESHOLD_US, PREEMPT_CHECK_INTERVAL,
-    PREEMPT_OWNER_IDLE_THRESHOLD_US, RELAY_INCOMING_TTL, SWITCH_SIGNAL_PROTECT_WINDOW,
+    PREEMPT_OWNER_IDLE_THRESHOLD_US, RELAY_ALLOC_PREEMPT_GRACE, RELAY_INCOMING_TTL,
+    SWITCH_SIGNAL_PROTECT_WINDOW,
 };
 
 // ─────────────────────────────────────────────────────────────────
@@ -65,6 +66,15 @@ impl BoundedRelayIncomingQueue {
     }
 
     pub(super) fn push(&self, item: RelayIncoming) {
+        self.push_at(item, Instant::now());
+    }
+
+    #[cfg(test)]
+    pub(super) fn push_with_enqueued_at(&self, item: RelayIncoming, enqueued_at: Instant) {
+        self.push_at(item, enqueued_at);
+    }
+
+    fn push_at(&self, item: RelayIncoming, enqueued_at: Instant) {
         let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         // 同对端发起新连接或动态切换传输模式时，队列中尚未消费的旧入站凭据必然已作废；
         // 立即替换避免被控端先拨号过期旧令牌浪费 11.5s 导致新会话中继配对超时。
@@ -76,9 +86,9 @@ impl BoundedRelayIncomingQueue {
             q.pop_front();
         }
         if is_priority_takeover {
-            q.push_front((Instant::now(), item));
+            q.push_front((enqueued_at, item));
         } else {
-            q.push_back((Instant::now(), item));
+            q.push_back((enqueued_at, item));
         }
     }
 
@@ -114,26 +124,57 @@ impl BoundedRelayIncomingQueue {
         q.retain(|(enqueued_at, _)| enqueued_at.elapsed() <= ttl);
     }
 
-    pub(super) fn pop_by_session_id(
+    /// 单锁扫描并弹出首条匹配谓词的同对端、非接管 `RelayReady` (`is_relay_alloc == true`) 条目，
+    /// 仅在确实命中后才调用 `acquire_guard` 获取热切并发守卫（空队列零堆分配、零原子翻转）。
+    pub(super) fn pop_matching_relay_alloc_with_guard<G>(
         &self,
-        session_id: &str,
+        peer_id: &str,
         ttl: Duration,
-    ) -> Option<RelayIncoming> {
-        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = None;
-        let mut kept = VecDeque::with_capacity(q.len());
-        while let Some((enqueued_at, item)) = q.pop_front() {
-            if enqueued_at.elapsed() > ttl {
-                continue;
-            }
-            if out.is_none() && item.session_id == session_id {
-                out = Some(item);
-            } else {
-                kept.push_back((enqueued_at, item));
-            }
+        matches_sid: impl Fn(&str) -> bool,
+        acquire_guard: impl FnOnce() -> Option<G>,
+    ) -> Option<(RelayIncoming, G)> {
+        if peer_id.is_empty() {
+            return None;
         }
-        *q = kept;
-        out
+        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if q.is_empty() {
+            return None;
+        }
+        q.retain(|(enqueued_at, _)| enqueued_at.elapsed() <= ttl);
+        let pos = q.iter().position(|(_, item)| {
+            item.is_relay_alloc
+                && !item.takeover
+                && item.peer_id == peer_id
+                && matches_sid(&item.session_id)
+        })?;
+        let guard = acquire_guard()?;
+        let (_, item) = q.remove(pos)?;
+        Some((item, guard))
+    }
+
+    /// 清理队列中已过期/被淘汰的同对端非接管热切 `RelayReady` 条目，避免孤儿令牌反噬误抢占。
+    pub(super) fn purge_relay_allocs_matching(
+        &self,
+        peer_id: &str,
+        ttl: Duration,
+        matches_sid: impl Fn(&str) -> bool,
+    ) {
+        if peer_id.is_empty() {
+            return;
+        }
+        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if q.is_empty() {
+            return;
+        }
+        q.retain(|(enqueued_at, item)| {
+            if enqueued_at.elapsed() > ttl {
+                return false;
+            }
+            !(item.is_relay_alloc
+                && !item.takeover
+                && item.peer_id == peer_id
+                && matches_sid(&item.session_id))
+        });
     }
 
     pub(super) fn purge_for_peer_before(
@@ -267,6 +308,28 @@ impl BoundedRelayIncomingQueue {
         ignore_same_peer_lan_before: Option<Instant>,
         switch_capable: bool,
     ) -> PreemptDecision {
+        self.check_preempt_candidate_with_switch_and_claims(
+            ttl,
+            active_peer_id,
+            active_idle_us,
+            is_detached,
+            ignore_same_peer_lan_before,
+            switch_capable,
+            |_| false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn check_preempt_candidate_with_switch_and_claims(
+        &self,
+        ttl: Duration,
+        active_peer_id: Option<&str>,
+        active_idle_us: u64,
+        is_detached: bool,
+        ignore_same_peer_lan_before: Option<Instant>,
+        switch_capable: bool,
+        is_claimed_relay_alloc: impl Fn(&str) -> bool,
+    ) -> PreemptDecision {
         let q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut decision = PreemptDecision::None;
         for (enqueued_at, item) in q
@@ -279,12 +342,15 @@ impl BoundedRelayIncomingQueue {
             let same_peer =
                 active_peer_id.is_some_and(|cur| !cur.is_empty() && cur == item.peer_id);
             // 若当前会话启用运行期热切，给同对端刚到达的 `is_relay_alloc == true` 令牌留出 2s 窗口
-            // 供 `SwitchControlMsg::RelayAllocReady` 认领，避免运行期 `P2P -> Relay` 切换误触发抢占断流。
+            // （或已被隧道 `SwitchControlMsg::RelayAllocReady` 明确登记在有效待认领表内），
+            // 供热切逻辑认领，避免运行期 `P2P -> Relay` 切换误触发抢占断流。
             if switch_capable
                 && !is_detached
                 && same_peer
                 && item.is_relay_alloc
-                && enqueued_at.elapsed() < Duration::from_secs(2)
+                && !item.takeover
+                && (enqueued_at.elapsed() < RELAY_ALLOC_PREEMPT_GRACE
+                    || is_claimed_relay_alloc(&item.session_id))
             {
                 continue;
             }

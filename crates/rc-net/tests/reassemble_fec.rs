@@ -33,8 +33,8 @@ fn zero_and_half_percent_loss_emit_no_parity_and_120_pkt_idr_recovers_three_subg
     assert_eq!(wire.len(), 120, "loss=0.0 (0%) must emit 0 parity");
     assert!(wire.iter().all(|p| !parse(p).0.flags.is_parity()));
 
-    // 5% loss (>=3%) on 120-pkt IDR: block_size=6, stride=8 ->
-    // superblocks 48(stride=8) + 48(stride=8) + 24(stride=4, chunk=6) => 20 parity packets (~16.7%).
+    // 5% loss (>=3%) on 120-pkt IDR: block_size=4, stride=8 ->
+    // superblocks 32(stride=8) + 32(stride=8) + 32(stride=8) + 24(stride=6, chunk=4) => 30 parity packets (25%).
     let pkts = split_frame_with_flags(
         FrameSeq(2),
         FrameKind::Idr,
@@ -49,8 +49,8 @@ fn zero_and_half_percent_loss_emit_no_parity_and_120_pkt_idr_recovers_three_subg
     let wire = sender.wrap_frame(FrameSeq(2), pkts, 0.05);
     assert_eq!(
         wire.len(),
-        140,
-        "120 data + 20 stride-interleaved IDR parity packets"
+        150,
+        "120 data + 30 stride-interleaved IDR parity packets"
     );
 
     // Verify IDR sub-group partitioning at 2.5% & 1.5% (block=8, stride=8+7 -> 15 parity, 12.5%),
@@ -131,13 +131,13 @@ fn zero_and_half_percent_loss_emit_no_parity_and_120_pkt_idr_recovers_three_subg
         17 + 2
     );
 
-    // Parity packets of superblock 0 (48 data packets, stride=8) are interleaved right after
-    // index 47 at indices 48..56, with encode_done_ts carrying stride=8.
-    for (idx, pkt) in wire.iter().enumerate().take(56).skip(48) {
+    // Parity packets of superblock 0 (32 data packets, stride=8) are interleaved right after
+    // index 31 at indices 32..40, with encode_done_ts carrying stride=8.
+    for (idx, pkt) in wire.iter().enumerate().take(40).skip(32) {
         let (hdr, _) = parse(pkt);
         assert!(
             hdr.flags.is_parity(),
-            "superblock 0 parity must be emitted immediately after its 48 data packets (idx={idx})"
+            "superblock 0 parity must be emitted immediately after its 32 data packets (idx={idx})"
         );
         assert_eq!(hdr.encode_done_ts.0, 8, "IDR superblock stride must be 8");
     }

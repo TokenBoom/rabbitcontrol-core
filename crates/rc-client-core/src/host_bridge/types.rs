@@ -1,4 +1,5 @@
 use std::any::Any;
+use std::collections::VecDeque;
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -14,7 +15,7 @@ use crate::relay_transport::{RelayShutdownHandle, SessionMtlsBundle};
 use crate::signal_client::{ActiveControllerSummary, RelayIncoming};
 use crate::switchable_transport::SwitchHandle;
 
-use super::queues::BoundedHostUpdateQueue;
+use super::queues::{BoundedHostUpdateQueue, BoundedRelayIncomingQueue};
 
 pub use crate::bridge_shared::DEFAULT_HOST_PORT;
 
@@ -78,6 +79,20 @@ pub(super) const LAN_STALE_SIGNAL_GRACE: Duration = Duration::from_secs(3);
 
 /// 保护会话刚断开前 500ms 内到达的新切换请求（兼容尚未等待旧连接完全退出的老客户端）。
 pub(super) const SWITCH_SIGNAL_PROTECT_WINDOW: Duration = Duration::from_millis(500);
+
+/// 运行期 `P2P -> Relay` 热切时，给同对端刚到达的 `is_relay_alloc == true` 令牌预留的默认抢占豁免窗（2s）。
+pub(super) const RELAY_ALLOC_PREEMPT_GRACE: Duration = Duration::from_secs(2);
+
+/// 隧道内 `SwitchControlMsg::RelayAllocReady` 早于信令 `RelayReady` 到达时的暂存待认领有效期（12s）。
+/// 严格大于 `RELAY_CONNECT_TIMEOUT`（10s）及 5s 恢复观测 + 阶段超时，覆盖广域网信令抖动及宿主事件泵延迟。
+pub(super) const PENDING_RELAY_ALLOC_CLAIM_TTL: Duration = Duration::from_secs(12);
+
+/// 待认领 `RelayAllocReady` 队列有界容量上限。
+pub(super) const PENDING_RELAY_ALLOC_CLAIM_CAP: usize = 8;
+
+/// 过期/被挤出的热切中继 `session_id` 墓碑表容量上限（TTL 对齐 `RELAY_INCOMING_TTL` 20s，
+/// 彻底防止已失效的热切中继令牌滞留队列后反噬误触发同对端抢占断流）。
+pub(super) const RELAY_ALLOC_TOMBSTONE_CAP: usize = 16;
 
 /// 被控端向控制端回传 `ToolPermissionDenied` 的单通道最小节流间隔（1s）。
 pub(super) const TOOL_PERMISSION_DENIED_THROTTLE: Duration = Duration::from_secs(1);
@@ -533,6 +548,10 @@ pub(super) struct HostSwitchRuntime {
     pub(super) active_udp_workers: Arc<ActiveUdpWorkerTracker>,
     pub(super) initial_relay_used: bool,
     pub(super) last_reprobe_started_at: Option<Instant>,
+    /// 已通过隧道收到 `SwitchControlMsg::RelayAllocReady` 但信令 `RelayReady` 尚未入队（或热切暂时在途）的待认领表。
+    pub(super) pending_relay_alloc_claims: VecDeque<(String, Instant)>,
+    /// 已超时或因容量挤出待认领表的热切 `session_id` 墓碑（存活 `RELAY_INCOMING_TTL`，持续屏蔽孤儿抢占并主动清理队列）。
+    pub(super) expired_relay_alloc_tombstones: VecDeque<(String, Instant)>,
 }
 
 impl HostSwitchRuntime {
@@ -571,14 +590,158 @@ impl HostSwitchRuntime {
     }
 
     /// 尝试获取 `RelayAllocReady` 中继热切并发许可（防重复并发拉起中继拨号线程）。
+    #[cfg(test)]
     pub(super) fn try_acquire_relay_alloc_switch(&self) -> Option<AtomicFlagReset> {
-        if self.handle.is_switch_inflight() {
+        Self::acquire_relay_alloc_guard(&self.handle, &self.relay_switch_inflight)
+    }
+
+    fn acquire_relay_alloc_guard(
+        handle: &SwitchHandle,
+        relay_switch_inflight: &Arc<AtomicBool>,
+    ) -> Option<AtomicFlagReset> {
+        if handle.is_switch_inflight() {
             return None;
         }
-        if self.relay_switch_inflight.swap(true, Ordering::AcqRel) {
+        if relay_switch_inflight.swap(true, Ordering::AcqRel) {
             return None;
         }
-        Some(AtomicFlagReset(Arc::clone(&self.relay_switch_inflight)))
+        Some(AtomicFlagReset(Arc::clone(relay_switch_inflight)))
+    }
+
+    fn record_relay_alloc_tombstone(&mut self, session_id: String, now: Instant) {
+        self.expired_relay_alloc_tombstones
+            .retain(|(existing, _)| existing != &session_id);
+        if self.expired_relay_alloc_tombstones.len() >= RELAY_ALLOC_TOMBSTONE_CAP {
+            self.expired_relay_alloc_tombstones.pop_front();
+        }
+        self.expired_relay_alloc_tombstones
+            .push_back((session_id, now));
+    }
+
+    /// 清理超过 [`PENDING_RELAY_ALLOC_CLAIM_TTL`] 的待认领记录并将其转入 20s 墓碑表。
+    /// 仅在确实有新过期项或 `force_purge_tombstones == true`（如 200ms 抢占巡检）时才加锁清理 `relay_q`，
+    /// 避免 500us 媒体热路径上产生多余的堆分配与锁竞争。
+    pub(super) fn prune_pending_relay_allocs(
+        &mut self,
+        now: Instant,
+        relay_q: Option<&BoundedRelayIncomingQueue>,
+        force_purge_tombstones: bool,
+    ) {
+        self.expired_relay_alloc_tombstones
+            .retain(|(_, at)| now.saturating_duration_since(*at) <= RELAY_INCOMING_TTL);
+
+        let has_expired = self
+            .pending_relay_alloc_claims
+            .iter()
+            .any(|(_, at)| now.saturating_duration_since(*at) > PENDING_RELAY_ALLOC_CLAIM_TTL);
+        let mut had_newly_expired = false;
+        if has_expired {
+            let mut newly_expired = Vec::new();
+            let mut kept = VecDeque::with_capacity(self.pending_relay_alloc_claims.len());
+            while let Some((sid, at)) = self.pending_relay_alloc_claims.pop_front() {
+                if now.saturating_duration_since(at) <= PENDING_RELAY_ALLOC_CLAIM_TTL {
+                    kept.push_back((sid, at));
+                } else {
+                    newly_expired.push(sid);
+                }
+            }
+            self.pending_relay_alloc_claims = kept;
+            had_newly_expired = !newly_expired.is_empty();
+            for sid in newly_expired {
+                self.record_relay_alloc_tombstone(sid, now);
+            }
+        }
+
+        if let Some(q) = relay_q {
+            if (had_newly_expired || force_purge_tombstones)
+                && !self.expired_relay_alloc_tombstones.is_empty()
+            {
+                let tombstones = &self.expired_relay_alloc_tombstones;
+                q.purge_relay_allocs_matching(&self.incoming.peer_id, RELAY_INCOMING_TTL, |sid| {
+                    tombstones.iter().any(|(t, _)| t == sid)
+                });
+            }
+        }
+    }
+
+    /// 登记一条待认领的 `RelayAllocReady { session_id }`（去重刷新时间戳；容量挤出的旧条目转墓碑并清理队列）。
+    pub(super) fn register_pending_relay_alloc(
+        &mut self,
+        session_id: String,
+        now: Instant,
+        relay_q: Option<&BoundedRelayIncomingQueue>,
+    ) {
+        self.prune_pending_relay_allocs(now, relay_q, false);
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return;
+        }
+        self.expired_relay_alloc_tombstones
+            .retain(|(existing, _)| existing != sid);
+        self.pending_relay_alloc_claims
+            .retain(|(existing, _)| existing != sid);
+        if self.pending_relay_alloc_claims.len() >= PENDING_RELAY_ALLOC_CLAIM_CAP {
+            if let Some((evicted_sid, _)) = self.pending_relay_alloc_claims.pop_front() {
+                self.record_relay_alloc_tombstone(evicted_sid, now);
+                if let Some(q) = relay_q {
+                    let tombstones = &self.expired_relay_alloc_tombstones;
+                    q.purge_relay_allocs_matching(
+                        &self.incoming.peer_id,
+                        RELAY_INCOMING_TTL,
+                        |s| tombstones.iter().any(|(t, _)| t == s),
+                    );
+                }
+            }
+        }
+        self.pending_relay_alloc_claims
+            .push_back((sid.to_string(), now));
+    }
+
+    /// 检查给定 `session_id` 是否在当前待认领表（未过期）中。
+    #[cfg(test)]
+    pub(super) fn has_pending_relay_alloc(&self, session_id: &str, now: Instant) -> bool {
+        self.pending_relay_alloc_claims.iter().any(|(sid, at)| {
+            sid == session_id && now.saturating_duration_since(*at) <= PENDING_RELAY_ALLOC_CLAIM_TTL
+        })
+    }
+
+    /// 检查给定 `session_id` 是否属于本会话的运行期热切中继令牌（待认领中或仍在 20s 墓碑期内），
+    /// 若为 `true` 则绝不得触发同对端抢占断流。
+    pub(super) fn is_relay_alloc_session_exempt(&self, session_id: &str, now: Instant) -> bool {
+        self.pending_relay_alloc_claims.iter().any(|(sid, at)| {
+            sid == session_id && now.saturating_duration_since(*at) <= PENDING_RELAY_ALLOC_CLAIM_TTL
+        }) || self.expired_relay_alloc_tombstones.iter().any(|(sid, at)| {
+            sid == session_id && now.saturating_duration_since(*at) <= RELAY_INCOMING_TTL
+        })
+    }
+
+    /// 单锁尝试从 `relay_q` 认领任意一条已登记的同对端 `is_relay_alloc` 令牌并获取热切并发守卫。
+    /// 队列为空或未命中时不触发 `relay_switch_inflight` 原子翻转与多余堆分配。
+    pub(super) fn try_pop_claimable_relay_alloc(
+        &mut self,
+        relay_q: &BoundedRelayIncomingQueue,
+        now: Instant,
+    ) -> Option<(RelayIncoming, AtomicFlagReset)> {
+        self.prune_pending_relay_allocs(now, Some(relay_q), false);
+        if self.pending_relay_alloc_claims.is_empty()
+            || self.handle.is_switch_inflight()
+            || self.relay_switch_inflight.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let peer_id = self.incoming.peer_id.as_str();
+        let claims = &self.pending_relay_alloc_claims;
+        let handle = &self.handle;
+        let relay_inflight = &self.relay_switch_inflight;
+        let (fresh_inc, guard) = relay_q.pop_matching_relay_alloc_with_guard(
+            peer_id,
+            RELAY_INCOMING_TTL,
+            |sid| claims.iter().any(|(c, _)| c == sid),
+            || Self::acquire_relay_alloc_guard(handle, relay_inflight),
+        )?;
+        self.pending_relay_alloc_claims
+            .retain(|(sid, _)| sid != &fresh_inc.session_id);
+        Some((fresh_inc, guard))
     }
 }
 

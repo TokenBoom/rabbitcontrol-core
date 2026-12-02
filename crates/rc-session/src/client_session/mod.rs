@@ -205,6 +205,8 @@ pub struct ClientSession {
     manual_bitrate_cap: Option<u32>,
     /// T15（B4）：首字节既非媒体 MAGIC 也非探测块的数据报丢弃计数。
     unknown_datagrams_dropped: u64,
+    /// 累计经 FEC 恢复的数据包总数（供 BWE 还原 FEC 恢复前的真实链路原始丢包率，不改变 `hud_loss` 残余口径）。
+    fec_recovered_total: u64,
     /// T16：完整帧到达跟踪（看门狗与 IdrAck 关联确认的数据源）。
     tracker: DeliveryTracker,
     /// T16：停滞看门狗（>500ms 无完整帧触发恢复）。
@@ -448,6 +450,7 @@ impl ClientSession {
             initial_bitrate_bps: None,
             manual_bitrate_cap: None,
             unknown_datagrams_dropped: 0,
+            fec_recovered_total: 0,
             tracker: DeliveryTracker::new(),
             watchdog: StallWatchdog::new(DEFAULT_STALL_US),
             idr: IdrController::new(IdrControllerConfig::default()),

@@ -52,6 +52,13 @@ const DIRECT_BWE_CONGESTED_PROBES: u32 = 2;
 const DIRECT_BWE_CLEAN_PROBES: u32 = 4;
 const DIRECT_BWE_MIN_LOSS_SAMPLES: u64 = 16;
 const DIRECT_BWE_MIN_LOSS_NACKS: u64 = 2;
+/// 从 TCP 中继/TCP P2P 切入广域网 UDP P2P 的 RTT 判定阈值（微秒，30 ms；与被控端 `host_bridge` 对齐）。
+pub(in crate::session_bridge) const WAN_P2P_SWITCH_RTT_THRESHOLD_US: u32 = 30_000;
+/// 切入广域网 UDP P2P 时的保守起步码率上限（16 Mbps；与被控端 `host_bridge` 对齐）。
+pub(in crate::session_bridge) const WAN_P2P_SWITCH_STARTUP_CAP_BPS: u32 = 16_000_000;
+/// 切入 LAN/低延迟 UDP P2P 后推迟初始 256 KB 带宽粗测的静默窗口（避免与切换后首张 IDR 同拍撞车）。
+pub(in crate::session_bridge) const P2P_SWITCH_BW_PROBE_HOLD: Duration = Duration::from_secs(2);
+
 /// 升码率前单探针区间内必须观测到的最少媒体分片样本数（防止无视频交付/静屏仅靠低延迟 Pong 盲目推高码率）。
 const DIRECT_BWE_MIN_RAMP_SAMPLES: u64 = 8;
 
@@ -195,6 +202,10 @@ pub(in crate::session_bridge) struct DirectBweController {
     clean_probes: u32,
     last_pongs: u64,
     last_loss_counters: Option<(u64, u64)>,
+    last_fec_recovered: Option<u64>,
+    /// 结转上一探针周期中因 `ArrivalTracker` 500ms 尚未结算（`d_arr < d_fec`）而暂未应用的 FEC 恢复计数；
+    /// 最多仅跨 1 个探针周期（1s > 500ms 结算窗），超期自动清零，既不漏计又不滚雪球。
+    pending_fec_recovered: u64,
     last_adjust: Instant,
     initial_probe_synced: bool,
 }
@@ -212,6 +223,8 @@ impl DirectBweController {
             clean_probes: 0,
             last_pongs: 0,
             last_loss_counters: None,
+            last_fec_recovered: None,
+            pending_fec_recovered: 0,
             last_adjust: now,
             initial_probe_synced: false,
         }
@@ -223,6 +236,16 @@ impl DirectBweController {
 
     pub(in crate::session_bridge) fn seed_loss_counters(&mut self, counters: Option<(u64, u64)>) {
         self.last_loss_counters = counters;
+        self.pending_fec_recovered = 0;
+    }
+
+    pub(in crate::session_bridge) fn seed_fec_recovered(&mut self, total: u64) {
+        self.last_fec_recovered = Some(total);
+        self.pending_fec_recovered = 0;
+    }
+
+    pub(in crate::session_bridge) fn set_startup_bitrate_bps(&mut self, bps: u32) {
+        self.current_bps = bps.clamp(1, self.cap_bps);
     }
 
     pub(in crate::session_bridge) fn mark_initial_probe_synced(&mut self) {
@@ -235,6 +258,7 @@ impl DirectBweController {
         self.current_bps = v;
         self.congested_probes = 0;
         self.clean_probes = 0;
+        self.pending_fec_recovered = 0;
         self.last_adjust = now;
         self.initial_probe_synced = true;
     }
@@ -259,6 +283,7 @@ impl DirectBweController {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::session_bridge) fn on_probe(
         &mut self,
         now: Instant,
@@ -266,38 +291,76 @@ impl DirectBweController {
         rtt_us: Option<u64>,
         rx_loss_counters: Option<(u64, u64)>,
     ) -> Option<u32> {
+        self.on_probe_with_fec(now, pongs_received, rtt_us, rx_loss_counters, None)
+    }
+
+    /// 探针驱动的拥塞评估（支持传入 `fec_recovered_total` 还原 FEC 恢复前的真实链路原始丢包率）：
+    /// `notify_fec_recovered()` 会把经 XOR 救回的分片回灌进 `ArrivalTracker`（计入 `arrivals` 而不计入 `nacks`），
+    /// 若仅看 `d_nk / (d_arr + d_nk)`，3–4.5% 真实丢包会被掩蔽成 0.5–1.5% 导致 BWE 失明；
+    /// 将区间内 FEC 救回包数 `d_fec.min(d_arr)` 还原为 `d_raw_lost = d_nk + d_fec_eff`，即可准确感知真实链路丢包。
+    pub(in crate::session_bridge) fn on_probe_with_fec(
+        &mut self,
+        now: Instant,
+        pongs_received: u64,
+        rtt_us: Option<u64>,
+        rx_loss_counters: Option<(u64, u64)>,
+        fec_recovered_total: Option<u64>,
+    ) -> Option<u32> {
         if pongs_received <= self.last_pongs {
             return None;
         }
         self.last_pongs = pongs_received;
 
-        let (d_total, d_nacks) = match rx_loss_counters {
+        let d_fec = match fec_recovered_total {
+            Some(total) => {
+                let prev = self.last_fec_recovered.replace(total);
+                match prev {
+                    Some(prev_total) if total >= prev_total => total - prev_total,
+                    Some(_) => total,
+                    None => total,
+                }
+            }
+            None => 0,
+        };
+
+        let (d_total, d_raw_lost) = match rx_loss_counters {
             Some((arrivals, nacks)) => {
                 let prev = self.last_loss_counters.replace((arrivals, nacks));
+                let counters_reset =
+                    prev.is_some_and(|(prev_arr, prev_nk)| arrivals < prev_arr || nacks < prev_nk);
+                if counters_reset {
+                    // 底层传输重建或切径导致计数器复位：丢弃旧路径遗留结转计数。
+                    self.pending_fec_recovered = 0;
+                }
                 let (d_arr, d_nk) = match prev {
-                    Some((prev_arr, prev_nk)) => {
-                        if arrivals < prev_arr || nacks < prev_nk {
-                            // 底层传输重建或切径导致计数器复位：本区间直接按当前增量计。
-                            (arrivals, nacks)
-                        } else {
-                            (arrivals - prev_arr, nacks - prev_nk)
-                        }
+                    Some((prev_arr, prev_nk)) if !counters_reset => {
+                        (arrivals - prev_arr, nacks - prev_nk)
                     }
-                    None => (arrivals, nacks),
+                    _ => (arrivals, nacks),
                 };
-                (d_arr.saturating_add(d_nk), d_nk)
+                let prev_pending = self.pending_fec_recovered;
+                let available_fec = prev_pending.saturating_add(d_fec);
+                let d_fec_eff = available_fec.min(d_arr);
+                // 仅结转本周期新产生的未消费 FEC 恢复数（应对 ArrivalTracker 500ms 结算延迟），
+                // 上一周期的 prev_pending 最多存活 1 个探针周期（1s > 500ms），避免静屏滚雪球。
+                let consumed_from_fresh = d_fec_eff.saturating_sub(prev_pending);
+                self.pending_fec_recovered = d_fec.saturating_sub(consumed_from_fresh);
+                (d_arr.saturating_add(d_nk), d_nk.saturating_add(d_fec_eff))
             }
-            None => (0, 0),
+            None => {
+                self.pending_fec_recovered = 0;
+                (0, 0)
+            }
         };
         let interval_loss = if d_total == 0 {
             0.0
         } else {
-            d_nacks as f32 / d_total as f32
+            d_raw_lost as f32 / d_total as f32
         };
-        let high_loss = d_nacks >= DIRECT_BWE_MIN_LOSS_NACKS
+        let high_loss = d_raw_lost >= DIRECT_BWE_MIN_LOSS_NACKS
             && interval_loss >= DIRECT_BWE_LOSS_TRIGGER
             && (d_total >= DIRECT_BWE_MIN_LOSS_SAMPLES || interval_loss >= 0.25);
-        let loss_clean = d_nacks == 0 || interval_loss < DIRECT_BWE_LOSS_CLEAN;
+        let loss_clean = d_raw_lost == 0 || interval_loss < DIRECT_BWE_LOSS_CLEAN;
 
         let rtt_pair = rtt_us.map(|rtt| {
             let min_rtt = match (self.min_rtt_us, self.min_rtt_updated_at) {
@@ -420,6 +483,40 @@ pub(in crate::session_bridge) fn sync_direct_bwe_ctrl_for_path(
     .then(|| DirectBweController::new(target_bps.max(1), now))
 }
 
+/// 优先采用底层传输实时 SRTT（与 Host 端 `transport_rtt_us()` 同口径），仅在无实时 SRTT 时回退 `SwitchPathEvent.rtt_us`。
+pub(in crate::session_bridge) fn resolve_switch_rtt_us(net_rtt_us: u32, ev_rtt_us: u32) -> u32 {
+    if net_rtt_us > 0 {
+        net_rtt_us
+    } else {
+        ev_rtt_us
+    }
+}
+
+pub(in crate::session_bridge) fn is_wan_p2p_switch_from_tcp(
+    prev_kind: TransportPathKind,
+    next_kind: TransportPathKind,
+    path_rtt_us: u32,
+) -> bool {
+    matches!(
+        prev_kind,
+        TransportPathKind::Relay | TransportPathKind::TcpP2p
+    ) && next_kind == TransportPathKind::P2p
+        && path_rtt_us >= WAN_P2P_SWITCH_RTT_THRESHOLD_US
+}
+
+pub(in crate::session_bridge) struct DirectBweSwitchSeed {
+    pub(in crate::session_bridge) prev_kind: TransportPathKind,
+    pub(in crate::session_bridge) next_kind: TransportPathKind,
+    pub(in crate::session_bridge) target_bps: u32,
+    pub(in crate::session_bridge) path_rtt_us: u32,
+    pub(in crate::session_bridge) now: Instant,
+    pub(in crate::session_bridge) last_pongs: u64,
+    pub(in crate::session_bridge) loss_counters: Option<(u64, u64)>,
+    pub(in crate::session_bridge) fec_recovered_total: u64,
+    pub(in crate::session_bridge) initial_probe_already_settled: bool,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::session_bridge) fn sync_direct_bwe_ctrl_on_path_switch(
     path_kind: TransportPathKind,
     target_bps: u32,
@@ -428,10 +525,32 @@ pub(in crate::session_bridge) fn sync_direct_bwe_ctrl_on_path_switch(
     loss_counters: Option<(u64, u64)>,
     initial_probe_already_settled: bool,
 ) -> Option<DirectBweController> {
-    sync_direct_bwe_ctrl_for_path(path_kind, target_bps, now).map(|mut ctrl| {
-        ctrl.seed_last_pongs(last_pongs);
-        ctrl.seed_loss_counters(loss_counters);
-        if initial_probe_already_settled {
+    sync_direct_bwe_ctrl_on_path_switch_seeded(DirectBweSwitchSeed {
+        prev_kind: TransportPathKind::Lan,
+        next_kind: path_kind,
+        target_bps,
+        path_rtt_us: 0,
+        now,
+        last_pongs,
+        loss_counters,
+        fec_recovered_total: 0,
+        initial_probe_already_settled,
+    })
+}
+
+pub(in crate::session_bridge) fn sync_direct_bwe_ctrl_on_path_switch_seeded(
+    seed: DirectBweSwitchSeed,
+) -> Option<DirectBweController> {
+    sync_direct_bwe_ctrl_for_path(seed.next_kind, seed.target_bps, seed.now).map(|mut ctrl| {
+        ctrl.seed_last_pongs(seed.last_pongs);
+        ctrl.seed_loss_counters(seed.loss_counters);
+        ctrl.seed_fec_recovered(seed.fec_recovered_total);
+        let wan_p2p_from_tcp =
+            is_wan_p2p_switch_from_tcp(seed.prev_kind, seed.next_kind, seed.path_rtt_us);
+        if wan_p2p_from_tcp {
+            ctrl.set_startup_bitrate_bps(seed.target_bps.min(WAN_P2P_SWITCH_STARTUP_CAP_BPS));
+        }
+        if seed.initial_probe_already_settled || wan_p2p_from_tcp {
             ctrl.mark_initial_probe_synced();
         }
         ctrl

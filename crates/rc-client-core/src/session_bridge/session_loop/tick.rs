@@ -50,7 +50,12 @@ impl SessionLoopState<'_> {
             }
             return LoopStep::NextIter;
         }
-        if should_run_initial_bw_probe(self.active_path_kind) {
+        if !self.suppress_initial_bw_probe
+            && should_run_initial_bw_probe(self.active_path_kind)
+            && self
+                .bw_probe_hold_until
+                .map_or(true, |until| Instant::now() >= until)
+        {
             if let Err(e) = self.client.start_bw_probe(now_us) {
                 return LoopStep::ReturnErr(classify_runtime_err_end(
                     "带宽粗测失败",
@@ -124,6 +129,11 @@ impl SessionLoopState<'_> {
             }
         }
 
+        // 若本拍 `client.tick()` 内部提交了路径切换，必须在 `pump_bwe_controller()` 之前立即消费切换事件、
+        // 清空旧路径 Probe 窗口并切换 BWE 控制器，杜绝旧 `RelayRttController` 在同拍向新 UDP P2P 发出陈旧降速指令。
+        if let Some(sw_h) = self.switch_handle.clone() {
+            self.drain_switch_path_events(&sw_h);
+        }
         self.pump_bwe_controller();
         let audio_busy = self.pump_audio_packets();
         let (tools_busy, decode_failure_busy) = self.pump_tools_and_display_ctrl();
@@ -148,7 +158,14 @@ impl SessionLoopState<'_> {
                 ctrl.sync_initial_probe_bitrate(snap.initial_bitrate_bps, now);
             }
             let loss_counters = self.client.rx_loss_counters();
-            ctrl.on_probe(now, snap.pongs_received, rtt_us, loss_counters)
+            let fec_recovered_total = self.client.fec_recovered_total();
+            ctrl.on_probe_with_fec(
+                now,
+                snap.pongs_received,
+                rtt_us,
+                loss_counters,
+                Some(fec_recovered_total),
+            )
         } else {
             None
         };

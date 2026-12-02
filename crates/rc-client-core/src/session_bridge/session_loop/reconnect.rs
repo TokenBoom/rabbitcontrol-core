@@ -183,8 +183,16 @@ impl SessionLoopState<'_> {
             self.relay_rtt_ctrl =
                 sync_relay_rtt_ctrl_for_path(self.active_path_kind, target_bps, now);
             self.direct_bwe_ctrl =
-                sync_direct_bwe_ctrl_for_path(self.active_path_kind, target_bps, now);
-            self.hud_loss_window.reset();
+                sync_direct_bwe_ctrl_for_path(self.active_path_kind, target_bps, now).map(
+                    |mut ctrl| {
+                        ctrl.seed_last_pongs(self.client.probe_snapshot().pongs_received);
+                        ctrl.seed_loss_counters(self.client.rx_loss_counters());
+                        ctrl.seed_fec_recovered(self.client.fec_recovered_total());
+                        ctrl
+                    },
+                );
+            self.bw_probe_hold_until = None;
+            self.suppress_initial_bw_probe = false;
             self.hud_display_width = 0;
             self.hud_display_height = 0;
             self.hud_display_hidpi = false;
@@ -198,29 +206,45 @@ impl SessionLoopState<'_> {
                 &mut self.still_receiver,
                 &mut self.pending_still_clear,
             );
-        } else if self.pending_manual_bitrate_sync {
-            self.pending_manual_bitrate_sync = false;
-            if let Some(manual_bps) = self.last_manual_bitrate_bps {
-                self.client.set_manual_bitrate_cap(manual_bps);
-                let now = Instant::now();
-                if let Some(ref mut ctrl) = self.relay_rtt_ctrl {
-                    ctrl.on_manual_bitrate(manual_bps, now);
+        } else {
+            // Resumed 重连替换了底层传输（`rx_loss_counters` 归零）但保留了 `ClientSession` 累计 `fec_recovered_total`：
+            // 同步重种子化 BWE 计数器，避免重连后首拍注入幻觉丢包或错位增量。
+            let pongs = self.client.probe_snapshot().pongs_received;
+            if let Some(ref mut ctrl) = self.relay_rtt_ctrl {
+                ctrl.seed_last_pongs(pongs);
+            }
+            if let Some(ref mut ctrl) = self.direct_bwe_ctrl {
+                ctrl.seed_last_pongs(pongs);
+                ctrl.seed_loss_counters(self.client.rx_loss_counters());
+                ctrl.seed_fec_recovered(self.client.fec_recovered_total());
+            }
+            if self.pending_manual_bitrate_sync {
+                self.pending_manual_bitrate_sync = false;
+                if let Some(manual_bps) = self.last_manual_bitrate_bps {
+                    self.client.set_manual_bitrate_cap(manual_bps);
+                    let now = Instant::now();
+                    if let Some(ref mut ctrl) = self.relay_rtt_ctrl {
+                        ctrl.on_manual_bitrate(manual_bps, now);
+                    }
+                    if let Some(ref mut ctrl) = self.direct_bwe_ctrl {
+                        ctrl.on_manual_bitrate(manual_bps, now);
+                    }
+                    let mut buf = Vec::new();
+                    ControlMessage::SetBitrate {
+                        bps: manual_bps,
+                        reason: BitrateReason::Manual,
+                    }
+                    .encode(&mut buf);
+                    self.pending_control
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push_back(buf);
                 }
-                if let Some(ref mut ctrl) = self.direct_bwe_ctrl {
-                    ctrl.on_manual_bitrate(manual_bps, now);
-                }
-                let mut buf = Vec::new();
-                ControlMessage::SetBitrate {
-                    bps: manual_bps,
-                    reason: BitrateReason::Manual,
-                }
-                .encode(&mut buf);
-                self.pending_control
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push_back(buf);
             }
         }
+        // Rebuilt 与 Resumed 均替换了底层传输，统一复位 HUD 与路径监控增量丢包窗口。
+        self.hud_loss_window.reset();
+        self.path_monitor.reset_loss_counters();
         // M9：重连恢复或重建后若本地处于静音态，重新向主机同步静音控制消息。
         if self.audio_muted {
             self.pending_audio_ctrl = Some(encode_audio_ctrl_muted(true));

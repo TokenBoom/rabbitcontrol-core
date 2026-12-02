@@ -206,6 +206,10 @@ pub(in crate::session_bridge) struct SessionLoopState<'a> {
     pub(super) pending_cursor_apply: Option<(Option<rc_render::CursorShape>, bool, bool)>,
     pub(super) relay_rtt_ctrl: Option<RelayRttController>,
     pub(super) direct_bwe_ctrl: Option<DirectBweController>,
+    /// 切入低延迟 P2P 后推迟初始 256 KB 带宽粗测的截止时刻（防首张 IDR 同拍撞车）。
+    pub(super) bw_probe_hold_until: Option<Instant>,
+    /// 从 TCP 中继/TCP P2P 切入广域网（>=30ms）UDP P2P 时抑制 256 KB 带宽粗测突发（由 16 Mbps 起步 + BWE 平滑收敛接管）。
+    pub(super) suppress_initial_bw_probe: bool,
     pub(super) last_busy: bool,
     pub(super) epoch_sid: u64,
     pub(super) disconnect_requested: bool,
@@ -508,8 +512,11 @@ impl<'a> SessionLoopState<'a> {
         let now = Instant::now();
         let relay_rtt_ctrl =
             sync_relay_rtt_ctrl_for_path(active_path_kind, est.negotiated.bitrate_bps, now);
-        let direct_bwe_ctrl =
+        let mut direct_bwe_ctrl =
             sync_direct_bwe_ctrl_for_path(active_path_kind, est.negotiated.bitrate_bps, now);
+        if let Some(ref mut ctrl) = direct_bwe_ctrl {
+            ctrl.seed_fec_recovered(est.client.fec_recovered_total());
+        }
         let epoch_sid = est.client.session_id();
         let still_receiver = crate::still_refine::StillRefineReceiver::new(
             1,
@@ -634,6 +641,8 @@ impl<'a> SessionLoopState<'a> {
             pending_cursor_apply: None,
             relay_rtt_ctrl,
             direct_bwe_ctrl,
+            bw_probe_hold_until: None,
+            suppress_initial_bw_probe: false,
             last_busy: true,
             epoch_sid,
             disconnect_requested: false,
