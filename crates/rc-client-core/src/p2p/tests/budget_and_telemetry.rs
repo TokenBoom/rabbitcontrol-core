@@ -705,6 +705,7 @@ fn reactive_ack_enforces_per_second_ceiling_and_wave2_reserves_before_clearing()
         strategy: &strategy,
         timeout: Duration::from_secs(3),
         punch_start,
+        deadline: punch_start + Duration::from_secs(3),
         p2b_start_at: punch_start + Duration::from_secs(2),
         p2b_swap_at: None,
         budget: Arc::clone(&shared_budget),
@@ -759,4 +760,250 @@ fn reactive_ack_enforces_per_second_ceiling_and_wave2_reserves_before_clearing()
         .map(|a| a.socket.local_addr().unwrap().port())
         .collect();
     assert_eq!(after_ports, wave1_ports);
+}
+
+#[test]
+fn birthday_asymmetric_budget_refund_and_wave2_extend_keep_wave1_alive() {
+    // 1) 非对称随机对称 NAT 组合自动选用 birthday_asymmetric（1600 pkts / 128 aux），其余组合保持 standard（600 / 48）。
+    let b_asym = PunchBudgetConfig::for_nat_pair(NatType::ConeUnverified, NatType::ApdmRandom);
+    assert_eq!(b_asym, PunchBudgetConfig::birthday_asymmetric());
+    assert_eq!(b_asym.max_total_pkts, 1_600);
+    assert_eq!(b_asym.max_aux_sockets, 128);
+    assert_eq!(
+        PunchBudgetConfig::for_nat_pair(NatType::ApdmRandom, NatType::ConeVerified),
+        PunchBudgetConfig::birthday_asymmetric()
+    );
+    assert_eq!(
+        PunchBudgetConfig::for_nat_pair(NatType::ConeUnverified, NatType::ConeUnverified),
+        PunchBudgetConfig::standard()
+    );
+    assert_eq!(
+        PunchBudgetConfig::for_nat_pair(NatType::ApdmRandom, NatType::ApdmRandom),
+        PunchBudgetConfig::standard()
+    );
+
+    // 2) 本地内核硬不可达退回配额：refund_failed_packet 按 PacketLease 精准回滚，
+    //    且跨 1s 窗口绝不错退新窗口真实发包，令牌严格封顶在原 burst_cap（绝不飙升至 12）。
+    let budget = SharedPunchRateBudget::new(PunchBudgetConfig::light_reprobe());
+    let t0 = Instant::now();
+    let lease0 = budget
+        .try_take_packet_lease(30, 80, t0)
+        .expect("initial light_reprobe lease must succeed");
+    assert_eq!(budget.total_packets_taken(), 1);
+    budget.refund_failed_packet(lease0);
+    assert_eq!(budget.total_packets_taken(), 0);
+    // 即使在令牌满载时退款，单拍突发上限仍严守 burst_cap=4（不能突破至 5+）
+    let t1 = t0 + Duration::from_secs(2);
+    assert_eq!(budget.try_take_packets_with_cap(10, 30, 80, t1), 4);
+    // 跨 1s 滑窗后的迟到旧 lease 退款不得扣减新窗口的 sec_window_pkts
+    let t2 = t1 + Duration::from_secs(2);
+    let lease_old = budget
+        .try_take_packet_lease(30, 80, t2)
+        .expect("lease in window 2");
+    let t3 = t2 + Duration::from_secs(2);
+    assert_eq!(budget.try_take_packets_with_cap(30, 30, 80, t3), 4);
+    // 模拟 t3 内继续补发至接近 30 pps，再用旧窗 lease_old 退款：新窗口剩余配额不得超出 30
+    let mut sent_in_w3 = 4u32;
+    let mut ts = t3;
+    for _ in 0..35 {
+        ts += Duration::from_millis(25);
+        sent_in_w3 += budget.try_take_packets_with_cap(4, 30, 80, ts);
+    }
+    assert_eq!(sent_in_w3, 30);
+    budget.refund_failed_packet(lease_old);
+    assert_eq!(
+        budget.try_take_packets_with_cap(1, 30, 80, ts),
+        0,
+        "stale-epoch refund must not decrement current 1s window sec_window_pkts"
+    );
+
+    // 2b) 双轨共享预算时间基线：延迟起跑的 Track B 复用 Track A 的 started_at，不被 Phase 1 总包卡死；
+    //     且 release_aux_sockets 能精准归还失败槽位。
+    let dual_budget = SharedPunchRateBudget::new(PunchBudgetConfig::birthday_asymmetric());
+    let dual_t0 = Instant::now();
+    assert_eq!(
+        dual_budget.shared_elapsed_since_start(dual_t0, dual_t0),
+        Duration::ZERO
+    );
+    let track_b_start = dual_t0 + Duration::from_millis(450);
+    assert!(
+        dual_budget.shared_elapsed_since_start(track_b_start, track_b_start)
+            >= Duration::from_millis(450),
+        "delayed Track B must inherit shared started_at and enter Phase 2a immediately"
+    );
+    assert_eq!(dual_budget.try_reserve_aux_sockets(10, 32), 10);
+    dual_budget.release_aux_sockets(4);
+    assert_eq!(dual_budget.total_aux_reserved(), 6);
+
+    // 3) TwoWaveBirthdayAux：跨站同时含私网与公网目标时，辅口仅面向公网目标；且 Wave 2 在 Wave 1 之上扩容不清空。
+    let _lock = AUX_SOCKET_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let shared_cfg = PunchBudgetConfig::light_reprobe(); // max_aux = 8
+    let shared_budget = Arc::new(SharedPunchRateBudget::new(shared_cfg));
+    let cancel = AtomicBool::new(false);
+    let punch_start = Instant::now();
+    let lan_target: SocketAddr = "192.168.50.23:51261".parse().unwrap();
+    let pub_target: SocketAddr = "198.51.100.62:3979".parse().unwrap();
+    let targets = [lan_target, pub_target];
+    let strategy = PunchStrategy::TwoWaveBirthdayAux { aux_count: 8 };
+    let candidates = P2pCandidates {
+        session_id: "sess-wave2-extend".to_string(),
+        peer_public_addr: Some(pub_target.to_string()),
+        peer_lan_addrs: vec![lan_target.to_string()],
+        ..Default::default()
+    };
+    let ctx = PunchLoopCtx {
+        role: P2pRole::Client,
+        expected_role: P2pRole::Host,
+        candidates: &candidates,
+        targets: &targets,
+        socket_is_ipv6: false,
+        has_ipv4: true,
+        strategy: &strategy,
+        timeout: Duration::from_secs(3),
+        punch_start,
+        deadline: punch_start + Duration::from_secs(3),
+        p2b_start_at: punch_start + Duration::from_secs(2),
+        p2b_swap_at: None,
+        budget: Arc::clone(&shared_budget),
+        budget_cfg: shared_cfg,
+        cancel: &cancel,
+    };
+    let mut target_canons = HashSet::from([lan_target, pub_target]);
+    let mut state = init_punch_loop_state(
+        &ctx,
+        Duration::from_secs(3),
+        &mut target_canons,
+        PunchTelemetry::default(),
+    );
+    assert_eq!(
+        state.aux_targets_override.as_deref(),
+        Some(&[pub_target][..]),
+        "TwoWaveBirthdayAux aux sockets must target only routable public addresses when available"
+    );
+
+    advance_punch_phase(&ctx, &mut state, punch_start + Duration::from_millis(400));
+    let wave1_ports: Vec<u16> = state
+        .aux_sockets
+        .iter()
+        .map(|a| a.socket.local_addr().unwrap().port())
+        .collect();
+    assert_eq!(wave1_ports.len(), 4);
+
+    let wave2_ts = state.wave2_at.expect("wave2_at must be set");
+    advance_punch_phase(&ctx, &mut state, wave2_ts + Duration::from_millis(10));
+    assert!(state.wave2_done);
+    assert_eq!(
+        state.aux_sockets.len(),
+        8,
+        "Wave 2 must extend Wave 1 to full 8 simultaneous aux sockets"
+    );
+    let after_ports: Vec<u16> = state
+        .aux_sockets
+        .iter()
+        .map(|a| a.socket.local_addr().unwrap().port())
+        .collect();
+    for p in &wave1_ports {
+        assert!(
+            after_ports.contains(p),
+            "Wave 1 socket port {p} must remain alive after Wave 2 extend"
+        );
+    }
+    assert_eq!(
+        state.aux_cursor, 4,
+        "Wave 2 extend must jump aux_cursor to newly spawned sockets"
+    );
+    assert_eq!(state.aux_dest_cursor, 0);
+}
+
+#[test]
+fn aux_loop_2d_cursor_makes_progress_under_1_token_per_tick_multi_dest() {
+    let _lock = AUX_SOCKET_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rx_a = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let rx_b = UdpSocket::bind("127.0.0.1:0").unwrap();
+    rx_a.set_nonblocking(true).unwrap();
+    rx_b.set_nonblocking(true).unwrap();
+    let dest_a = rx_a.local_addr().unwrap();
+    let dest_b = rx_b.local_addr().unwrap();
+    let targets = [dest_a, dest_b];
+
+    let cfg = PunchBudgetConfig::light_reprobe(); // 30 pps => ~1 token per 33ms tick
+    let budget = Arc::new(SharedPunchRateBudget::new(cfg));
+    let cancel = AtomicBool::new(false);
+    let punch_start = Instant::now();
+    let strategy = PunchStrategy::AuxPersistent {
+        aux_count: 4,
+        aux_targets: vec![dest_a, dest_b],
+        scan_targets: Vec::new(),
+    };
+    let candidates = P2pCandidates {
+        session_id: "sess-aux-2d-cursor".to_string(),
+        peer_public_addr: Some(dest_a.to_string()),
+        peer_lan_addrs: vec![dest_b.to_string()],
+        ..Default::default()
+    };
+    let ctx = PunchLoopCtx {
+        role: P2pRole::Client,
+        expected_role: P2pRole::Host,
+        candidates: &candidates,
+        targets: &targets,
+        socket_is_ipv6: false,
+        has_ipv4: true,
+        strategy: &strategy,
+        timeout: Duration::from_secs(4),
+        punch_start,
+        deadline: punch_start + Duration::from_secs(4),
+        p2b_start_at: punch_start + Duration::from_secs(2),
+        p2b_swap_at: None,
+        budget: Arc::clone(&budget),
+        budget_cfg: cfg,
+        cancel: &cancel,
+    };
+    let mut target_canons = HashSet::from([dest_a, dest_b]);
+    let mut state = init_punch_loop_state(
+        &ctx,
+        Duration::from_secs(4),
+        &mut target_canons,
+        PunchTelemetry::default(),
+    );
+    let main_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    main_sock.set_nonblocking(true).unwrap();
+    let auth = PunchAuthMode::new(P2pRole::Client, &candidates.session_id, None);
+
+    // 进入 Phase 2a 创建 4 个辅助口，再模拟 20 个低速节拍（每拍仅 ~1 令牌 < 2 目标）
+    let mut now = punch_start + Duration::from_millis(400);
+    advance_punch_phase(&ctx, &mut state, now);
+    assert_eq!(state.aux_sockets.len(), 4);
+    let aux_ports: HashSet<u16> = state
+        .aux_sockets
+        .iter()
+        .map(|a| a.socket.local_addr().unwrap().port())
+        .collect();
+    for _ in 0..20 {
+        crate::p2p::punch_loop::send_probe_tick(&main_sock, &auth, &ctx, &mut state, now);
+        now += Duration::from_millis(34);
+    }
+
+    let mut seen_a = HashSet::new();
+    let mut seen_b = HashSet::new();
+    let mut buf = [0u8; 256];
+    while let Ok((_, from)) = rx_a.recv_from(&mut buf) {
+        if aux_ports.contains(&from.port()) {
+            seen_a.insert(from.port());
+        }
+    }
+    while let Ok((_, from)) = rx_b.recv_from(&mut buf) {
+        if aux_ports.contains(&from.port()) {
+            seen_b.insert(from.port());
+        }
+    }
+    assert!(
+        seen_a.len() >= 3 && seen_b.len() >= 3,
+        "2D (aux_cursor, aux_dest_cursor) must rotate across aux sockets and both destinations without livelock: seen_a={} seen_b={}",
+        seen_a.len(),
+        seen_b.len()
+    );
 }

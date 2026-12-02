@@ -326,6 +326,7 @@ fn dispatch_coord_and_peer_offline_enforce_strict_role_and_session_matching() {
         pending_connects: Mutex::new(HashMap::new()),
         pending_tcp_punch_requests: Mutex::new(VecDeque::new()),
         pending_tcp_punch_coords: Mutex::new(HashMap::new()),
+        tcp_punch_offer_history: Mutex::new(HashMap::new()),
         tcp_punch_cv: Condvar::new(),
         signal_conn_gen: AtomicU64::new(1),
         network_generation: AtomicU64::new(0),
@@ -1896,5 +1897,66 @@ fn tcp_punch_scoped_error_disconnect_wakeup_and_track_nonce_isolation() {
         client.resolve_signal_tcp_addr_for_probe(Some(&v6_only_iface)),
         Some(v6_addr),
         "IPv6-only outbound_iface must pick cached connected_signal_peer_v6 without blocking DNS"
+    );
+
+    // (e) Fake-IP（198.18.0.42）穿透防护：指定无法绑定的物理出向网卡时严格 fail-closed 返回 None，
+    // 绝不把 198.18.x.x 假 IP 原样交给出向物理网卡探测。
+    let fake_addr: SocketAddr = "198.18.0.42:21116".parse().unwrap();
+    *client.shared.connected_signal_peer_addr.lock().unwrap() = Some(fake_addr);
+    *client.shared.connected_signal_peer_v4.lock().unwrap() = Some(fake_addr);
+    *client.shared.connected_signal_peer_v6.lock().unwrap() = None;
+    let invalid_iface = crate::net_iface::LocalInterface {
+        name: "rc_nonexistent_bypass0".to_string(),
+        index: Some(0),
+        ipv4: Some(Ipv4Addr::new(192, 168, 1, 55)),
+        ipv6: None,
+    };
+    assert_eq!(
+        client.resolve_signal_tcp_addr_for_probe(Some(&invalid_iface)),
+        None,
+        "Fake-IP 198.18.x.x must NEVER leak to physical outbound_iface when bypass DNS fails"
+    );
+    // 默认轨（outbound_iface = None）保留 Fake-IP 正常走系统路由
+    assert_eq!(
+        client.resolve_signal_tcp_addr_for_probe(None),
+        Some(fake_addr)
+    );
+
+    // (f) 双栈网卡遇 Fake-IPv4 解析失败时不得短路丢弃已缓存的真实公网 IPv6；
+    //     且指定 expected_nonce 时严禁误消费无 nonce 的陈旧 TcpPunchCoord。
+    *client.shared.connected_signal_peer_v6.lock().unwrap() = Some(v6_addr);
+    let dual_stack_invalid_v4 = crate::net_iface::LocalInterface {
+        name: "rc_nonexistent_bypass_ds0".to_string(),
+        index: Some(0),
+        ipv4: Some(Ipv4Addr::new(192, 168, 1, 56)),
+        ipv6: Some("2001:db8::56".parse().unwrap()),
+    };
+    assert_eq!(
+        client.resolve_signal_tcp_addr_for_probe(Some(&dual_stack_invalid_v4)),
+        Some(v6_addr),
+        "dual-stack iface must fall through to real cached IPv6 when Fake-IPv4 DNS bypass fails"
+    );
+    client.shared.push_tcp_punch_coord(TcpPunchCoordIncoming {
+        session_id: "tcp-unscoped-ignore-sid".to_string(),
+        role: "client".to_string(),
+        peer_id: "987654321".to_string(),
+        peer_public_tcp_addrs: vec!["203.0.113.88:41000".to_string()],
+        peer_lan_tcp_addrs: Vec::new(),
+        punch_secret: "9".repeat(32),
+        start_after_ms: Some(10),
+        nonce: None,
+        received_at: Instant::now(),
+    });
+    assert!(
+        client
+            .wait_tcp_punch_coord_with_nonce(
+                "tcp-unscoped-ignore-sid",
+                Some("b-expected"),
+                None,
+                Duration::from_millis(60),
+                &AtomicBool::new(false),
+            )
+            .is_none(),
+        "scoped nonce waiter must reject unscoped TcpPunchCoord without matching nonce"
     );
 }

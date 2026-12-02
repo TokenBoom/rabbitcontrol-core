@@ -21,6 +21,12 @@ use std::process::Command;
 
 use crate::nat::{is_global_unicast_ipv6, NatType};
 
+mod dns_bypass;
+pub use dns_bypass::{
+    clear_dns_bypass_cache, encode_dns_a_query, parse_dns_a_response,
+    parse_dns_a_response_with_ttl, resolve_ipv4_on_interface,
+};
+
 /// 默认路由零发包 UDP `connect` 探测目标（依次覆盖全球公共 DNS 与国内公共 DNS）。
 const DEFAULT_ROUTE_PROBE_ADDRS: [SocketAddrV4; 3] = [
     SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 53),
@@ -112,7 +118,11 @@ impl NetworkInterface {
         LocalInterface {
             name: self.name.clone(),
             index: self.index,
-            ipv4: self.ipv4s.first().copied(),
+            ipv4: self
+                .ipv4s
+                .iter()
+                .copied()
+                .find(|&ip| !is_proxy_fake_tun_ipv4(ip)),
             ipv6: self.global_ipv6s.first().copied(),
         }
     }
@@ -936,6 +946,57 @@ pub fn apply_outbound_interface(
     }
 }
 
+/// 物理网卡旁路候选列表硬上限（防多扩展坞/虚拟口场景引发 `O(N)` 串行阻塞与探测风暴）。
+pub const MAX_PHYSICAL_BYPASS_CANDIDATES: usize = 3;
+
+/// 枚举可用于物理网卡直出旁路（Track B）的全部候选 [`InterfaceKind::Physical`] 接口（按优先级去重排序，最多 [`MAX_PHYSICAL_BYPASS_CANDIDATES`] 个）。
+///
+/// 触发条件：
+/// - 默认路由命中 [`InterfaceKind::ProxyFakeTun`]（Clash / Mihomo 等 Fake-IP TUN 劫持）；或
+/// - 默认路由命中 [`InterfaceKind::OverlayVpn`] 且默认轨观测 NAT 类型为
+///   `UdpBlocked` / `AdmRandom` / `ApdmRandom`。
+///
+/// 优先级：带接口索引且具备非 Fake-IP IPv4 的物理接口 > 具备非 Fake-IP IPv4 的物理接口 > 具备全球单播 IPv6 的物理接口。
+pub fn physical_bypass_candidates(
+    snapshot: &InterfaceSnapshot,
+    default_track_nat: Option<NatType>,
+) -> Vec<LocalInterface> {
+    let should_bypass = match snapshot.default_route_kind {
+        Some(InterfaceKind::ProxyFakeTun) => true,
+        Some(InterfaceKind::OverlayVpn) => matches!(
+            default_track_nat,
+            Some(NatType::UdpBlocked | NatType::AdmRandom | NatType::ApdmRandom)
+        ),
+        _ => false,
+    };
+    if !should_bypass {
+        return Vec::new();
+    }
+
+    let mut out: Vec<LocalInterface> = Vec::new();
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let mut push_matching = |pred: fn(&NetworkInterface) -> bool| {
+        for iface in &snapshot.interfaces {
+            if out.len() >= MAX_PHYSICAL_BYPASS_CANDIDATES {
+                break;
+            }
+            if iface.kind == InterfaceKind::Physical
+                && pred(iface)
+                && seen_names.insert(iface.name.clone())
+            {
+                out.push(iface.to_local_interface());
+            }
+        }
+    };
+
+    push_matching(|iface| {
+        iface.index.is_some() && iface.ipv4s.iter().any(|&ip| !is_proxy_fake_tun_ipv4(ip))
+    });
+    push_matching(|iface| iface.ipv4s.iter().any(|&ip| !is_proxy_fake_tun_ipv4(ip)));
+    push_matching(|iface| !iface.global_ipv6s.is_empty());
+    out
+}
+
 /// 判定是否应启用物理网卡直出旁路（Track B），命中时返回首选 [`InterfaceKind::Physical`] 接口。
 ///
 /// 触发条件：
@@ -946,39 +1007,9 @@ pub fn should_enable_physical_bypass(
     snapshot: &InterfaceSnapshot,
     default_track_nat: Option<NatType>,
 ) -> Option<LocalInterface> {
-    let should_bypass = match snapshot.default_route_kind {
-        Some(InterfaceKind::ProxyFakeTun) => true,
-        Some(InterfaceKind::OverlayVpn) => matches!(
-            default_track_nat,
-            Some(NatType::UdpBlocked | NatType::AdmRandom | NatType::ApdmRandom)
-        ),
-        _ => false,
-    };
-    if !should_bypass {
-        return None;
-    }
-
-    let primary_phys = snapshot
-        .interfaces
-        .iter()
-        .find(|iface| {
-            iface.kind == InterfaceKind::Physical
-                && iface.index.is_some()
-                && iface.ipv4s.iter().any(|&ip| !is_proxy_fake_tun_ipv4(ip))
-        })
-        .or_else(|| {
-            snapshot.interfaces.iter().find(|iface| {
-                iface.kind == InterfaceKind::Physical
-                    && iface.ipv4s.iter().any(|&ip| !is_proxy_fake_tun_ipv4(ip))
-            })
-        })
-        .or_else(|| {
-            snapshot.interfaces.iter().find(|iface| {
-                iface.kind == InterfaceKind::Physical && !iface.global_ipv6s.is_empty()
-            })
-        })?;
-
-    Some(primary_phys.to_local_interface())
+    physical_bypass_candidates(snapshot, default_track_nat)
+        .into_iter()
+        .next()
 }
 
 /// 格式化 `stage=IFACE` 单行调试日志字段（无换行、无敏感信息）。

@@ -836,17 +836,27 @@ impl SignalClientHandle {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        // 发送新 Offer 前驱逐同 session_id 的陈旧无 nonce / 错误项及同 nonce 陈旧 coord，防重探/轨 B 误消费。
+        // 发送新 Offer 前驱逐同 session_id 的全部陈旧条目（含历史 nonce 与错误），防多轨/重试乱序误消费。
         {
             let mut coords = self
                 .shared
                 .pending_tcp_punch_coords
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            coords.remove(&(trimmed_sid.to_string(), String::new()));
-            if let Some(ref n) = clean_nonce {
-                coords.remove(&(trimmed_sid.to_string(), n.clone()));
-            }
+            coords.retain(|(s, _), _| s != trimmed_sid);
+        }
+        {
+            let now = Instant::now();
+            let mut history = self
+                .shared
+                .tcp_punch_offer_history
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            history
+                .retain(|_, (_, ts)| now.saturating_duration_since(*ts) <= Duration::from_secs(20));
+            let entry = history.entry(trimmed_sid.to_string()).or_insert((0, now));
+            entry.0 = entry.0.saturating_add(1);
+            entry.1 = now;
         }
         self.shared.send_msg(&OutgoingSignalMsg::TcpPunchOffer {
             target_id: normalized_target,
@@ -889,6 +899,13 @@ impl SignalClientHandle {
         {
             return None;
         }
+        let offer_meta = self
+            .shared
+            .tcp_punch_offer_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(sid)
+            .copied();
         let nonce_key = expected_nonce.map(str::trim).unwrap_or("").to_string();
         let exact_key = (sid.to_string(), nonce_key.clone());
         let unscoped_key = (sid.to_string(), String::new());
@@ -905,8 +922,16 @@ impl SignalClientHandle {
                 return entry.ok();
             }
             if !nonce_key.is_empty() {
-                if let Some((_, entry)) = guard.remove(&unscoped_key) {
-                    return entry.ok();
+                // 会话级错误（Err）可经 unscoped_key 提前唤醒；无 nonce 的 coord 仅在该 session_id
+                // 仅发过 1 轮 Offer 且到达时间不早于本轮发送时兼容放行，同 session_id 多轮重试严禁消费无 nonce coord 防毒化。
+                let action = guard.get(&unscoped_key).map(|(ts, entry)| match entry {
+                    Err(_) => offer_meta.map_or(true, |(_, sent_at)| *ts >= sent_at),
+                    Ok(_) => offer_meta.is_some_and(|(cnt, sent_at)| cnt <= 1 && *ts >= sent_at),
+                });
+                if action == Some(true) {
+                    if let Some((_, entry)) = guard.remove(&unscoped_key) {
+                        return entry.ok();
+                    }
                 }
             }
             if cancel.load(Ordering::Acquire)
@@ -1000,12 +1025,15 @@ impl SignalClientHandle {
             });
         }
 
-        let device_id = self
+        let deadline = Instant::now() + timeout;
+
+        let cached_device_id = self
             .shared
             .device_id
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .clone();
+        let device_id = cached_device_id
             .or_else(|| self.status().device_id)
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| crate::tcp_p2p::TcpProbeError {
@@ -1024,12 +1052,30 @@ impl SignalClientHandle {
             })?;
         let token_hex = encode_probe_token_hex(token_bytes);
 
+        let resolve_budget = deadline.saturating_duration_since(Instant::now());
         let signal_addr = self
-            .resolve_signal_tcp_addr_for_probe(outbound_iface)
-            .ok_or_else(|| crate::tcp_p2p::TcpProbeError {
-                cause: P2pFailCause::TcpProbeFailed,
-                message: "无法解析信令服务器 TCP 地址".to_string(),
+            .resolve_signal_tcp_addr_for_probe_with_timeout(outbound_iface, resolve_budget, cancel)
+            .ok_or_else(|| {
+                if cancel.load(Ordering::Acquire) || self.shared.stop_flag.load(Ordering::Acquire) {
+                    crate::tcp_p2p::TcpProbeError {
+                        cause: P2pFailCause::CancelledByUser,
+                        message: "TcpProbe 已取消".to_string(),
+                    }
+                } else {
+                    crate::tcp_p2p::TcpProbeError {
+                        cause: P2pFailCause::TcpProbeFailed,
+                        message: "无法解析信令服务器 TCP 地址".to_string(),
+                    }
+                }
             })?;
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(crate::tcp_p2p::TcpProbeError {
+                cause: P2pFailCause::TcpProbeFailed,
+                message: "TcpProbe 超时".to_string(),
+            });
+        }
 
         let (tls_cfg, server_name) = if self.shared.use_tls {
             let ca_pem = self.shared.tls_ca_cert_pem.as_deref().ok_or_else(|| {
@@ -1053,7 +1099,7 @@ impl SignalClientHandle {
             outbound_iface,
             tls_cfg,
             server_name,
-            timeout,
+            remaining,
             cancel,
             Some(&self.shared.stop_flag),
         )
@@ -1069,24 +1115,36 @@ impl SignalClientHandle {
         cancel: &AtomicBool,
     ) -> Option<(u16, SocketAddr)> {
         if !self.shared.enabled
+            || timeout.is_zero()
             || cancel.load(Ordering::Acquire)
             || self.shared.stop_flag.load(Ordering::Acquire)
             || self.shared.proxy_active.load(Ordering::Acquire)
         {
             return None;
         }
-        let target = *self
+        let deadline = Instant::now() + timeout;
+        let raw_target = *self
             .shared
             .udp_probe_addr
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let target = target?;
-        let device_id = self
+        let raw_target = raw_target?;
+        let dns_budget = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(450));
+        let target =
+            self.resolve_non_fake_target_for_interface(raw_target, iface, dns_budget, cancel)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let cached_device_id = self
             .shared
             .device_id
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .clone();
+        let device_id = cached_device_id
             .or_else(|| self.status().device_id)
             .filter(|s| !s.trim().is_empty())?;
         let token = *self
@@ -1099,7 +1157,7 @@ impl SignalClientHandle {
             &device_id,
             token,
             iface,
-            timeout,
+            remaining,
             cancel,
             &self.shared.stop_flag,
         )
@@ -1111,9 +1169,49 @@ impl SignalClientHandle {
             .current_local_lan_addrs_for_port(&self.shared.lan_addrs, port, is_ipv6)
     }
 
+    fn resolve_non_fake_target_for_interface(
+        &self,
+        raw: SocketAddr,
+        iface: &crate::net_iface::LocalInterface,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Option<SocketAddr> {
+        let canon = canonicalize_socket_addr(raw);
+        match canon.ip() {
+            IpAddr::V4(v4) if crate::net_iface::is_proxy_fake_tun_ipv4(v4) => {
+                // Fake-IP（198.18.0.0/15）仅在代理 TUN 内核生效；从物理网卡直出前必须经该物理网卡
+                // 直连公共递归 DNS 还原真实 IPv4，解析失败严格 fail-closed，绝不把假 IP 发向物理网关。
+                let real_ip = crate::net_iface::resolve_ipv4_on_interface(
+                    &self.shared.server_host,
+                    iface,
+                    timeout,
+                    cancel,
+                    Some(&self.shared.stop_flag),
+                )?;
+                Some(SocketAddr::new(IpAddr::V4(real_ip), canon.port()))
+            }
+            _ => Some(canon),
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn resolve_signal_tcp_addr_for_probe(
         &self,
         outbound_iface: Option<&crate::net_iface::LocalInterface>,
+    ) -> Option<SocketAddr> {
+        let cancel = AtomicBool::new(false);
+        self.resolve_signal_tcp_addr_for_probe_with_timeout(
+            outbound_iface,
+            Duration::from_millis(200),
+            &cancel,
+        )
+    }
+
+    pub(super) fn resolve_signal_tcp_addr_for_probe_with_timeout(
+        &self,
+        outbound_iface: Option<&crate::net_iface::LocalInterface>,
+        timeout: Duration,
+        cancel: &AtomicBool,
     ) -> Option<SocketAddr> {
         let connected = *self
             .shared
@@ -1130,6 +1228,9 @@ impl SignalClientHandle {
             .connected_signal_peer_v6
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let resolve_deadline = Instant::now() + timeout.min(Duration::from_millis(500));
+        let strict_single_family =
+            outbound_iface.is_some_and(|iface| iface.ipv4.is_some() != iface.ipv6.is_some());
         let family_matches_iface = |addr: SocketAddr| -> bool {
             let Some(iface) = outbound_iface else {
                 return true;
@@ -1140,9 +1241,32 @@ impl SignalClientHandle {
                 _ => true,
             }
         };
+        let finalize = |addr: SocketAddr| -> Option<SocketAddr> {
+            match outbound_iface {
+                Some(iface) => {
+                    let rem = resolve_deadline.saturating_duration_since(Instant::now());
+                    self.resolve_non_fake_target_for_interface(addr, iface, rem, cancel)
+                }
+                None => Some(addr),
+            }
+        };
+        let mut tried: [Option<SocketAddr>; 3] = [None; 3];
+        let mut tried_len = 0usize;
+        let mut try_candidate = |cand: SocketAddr| -> Option<SocketAddr> {
+            if tried[..tried_len].contains(&Some(cand)) {
+                return None;
+            }
+            if tried_len < tried.len() {
+                tried[tried_len] = Some(cand);
+                tried_len += 1;
+            }
+            finalize(cand)
+        };
         if let Some(peer) = connected.map(canonicalize_socket_addr) {
             if family_matches_iface(peer) {
-                return Some(peer);
+                if let Some(resolved) = try_candidate(peer) {
+                    return Some(resolved);
+                }
             }
         }
         for cand in [peer_v4, peer_v6]
@@ -1151,7 +1275,9 @@ impl SignalClientHandle {
             .map(canonicalize_socket_addr)
         {
             if family_matches_iface(cand) {
-                return Some(cand);
+                if let Some(resolved) = try_candidate(cand) {
+                    return Some(resolved);
+                }
             }
         }
         // 纯非阻塞字面量 IP 兜底（绝不调用阻塞式 to_socket_addrs() 卡死探测取消切片）。
@@ -1166,15 +1292,27 @@ impl SignalClientHandle {
                 let literal =
                     canonicalize_socket_addr(SocketAddr::new(ip, self.shared.signal_port));
                 if family_matches_iface(literal) {
-                    return Some(literal);
+                    if let Some(resolved) = finalize(literal) {
+                        return Some(resolved);
+                    }
                 }
-                return connected.map(canonicalize_socket_addr).or(Some(literal));
+                if !strict_single_family {
+                    return connected
+                        .map(canonicalize_socket_addr)
+                        .or(Some(literal))
+                        .and_then(finalize);
+                }
+                return None;
             }
+        }
+        if strict_single_family {
+            return None;
         }
         connected
             .map(canonicalize_socket_addr)
             .or_else(|| peer_v4.map(canonicalize_socket_addr))
             .or_else(|| peer_v6.map(canonicalize_socket_addr))
+            .and_then(finalize)
     }
 }
 

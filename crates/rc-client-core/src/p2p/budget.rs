@@ -7,9 +7,9 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::debug_log::P2pFailCause;
-use crate::nat::canonicalize_socket_addr;
+use crate::nat::{canonicalize_socket_addr, NatType};
 
-use super::types::{IMMEDIATE_ACK_BURST, MAX_AUX_SOCKETS_HARD_CAP};
+use super::types::{IMMEDIATE_ACK_BURST, MAX_AUX_SOCKETS_BIRTHDAY_CAP, MAX_AUX_SOCKETS_HARD_CAP};
 
 /// 为反应式 `IMMEDIATE_ACK_BURST` 与已确认对端周期 Ack 保留的预算余量（同时用于总包余量与每秒反应式 PPS 封顶余量）。
 pub(super) const REACTIVE_ACK_HEADROOM: u32 = (IMMEDIATE_ACK_BURST as u32) * 2;
@@ -62,6 +62,41 @@ impl PunchBudgetConfig {
             max_aux_sockets: MAX_AUX_SOCKETS_HARD_CAP,
             max_total_pkts: 600,
             max_duration: None,
+        }
+    }
+
+    /// 非对称生日攻击预算（专用于 `Cone/Seq ↔ ApdmRandom/AdmRandom`，例如蜂窝 CGNAT ↔ 家宽锥形 NAT）：
+    /// - Phase 1 (`0..350ms`): `60 pps`, `0 aux`, `<= 25 pkts`
+    /// - Phase 2a (`350ms..1.2s`): `160 pps`, `<= 32 aux`
+    /// - Phase 2b (`1.2s+`): `220 pps`, `<= 128 aux`, 全程 `<= 1600 pkts`
+    ///
+    /// 保持温和发包节拍（~10 KB/s，避免打满多级路由器 conntrack）的同时覆盖 1024+ 端口 × 128 辅口碰撞空间。
+    pub const fn birthday_asymmetric() -> Self {
+        Self {
+            phase1_max_pps: 60,
+            phase1_max_aux: 0,
+            max_phase1_pkts: 25,
+            phase2a_max_pps: 160,
+            phase2a_max_aux: 32,
+            phase2b_max_pps: 220,
+            max_aux_sockets: MAX_AUX_SOCKETS_BIRTHDAY_CAP,
+            max_total_pkts: 1_600,
+            max_duration: None,
+        }
+    }
+
+    /// 按双端 NAT 组合选择默认初次打洞预算：
+    /// - 非对称随机对称场景（`Cone/Seq ↔ ApdmRandom/AdmRandom`）返回 [`Self::birthday_asymmetric`]；
+    /// - 其余组合返回 [`Self::standard`]。
+    pub const fn for_nat_pair(self_nat: NatType, peer_nat: NatType) -> Self {
+        let self_rand = self_nat.is_symmetric_random();
+        let peer_rand = peer_nat.is_symmetric_random();
+        let self_cone_or_seq = self_nat.is_cone() || self_nat.is_symmetric_seq();
+        let peer_cone_or_seq = peer_nat.is_cone() || peer_nat.is_symmetric_seq();
+        if (self_rand && peer_cone_or_seq) || (self_cone_or_seq && peer_rand) {
+            Self::birthday_asymmetric()
+        } else {
+            Self::standard()
         }
     }
 
@@ -131,14 +166,23 @@ impl Default for PunchBudgetConfig {
     }
 }
 
+/// 单次成功预扣发包配额的租约快照（用于硬不可达内核错精确退款，避免跨 1 秒窗口错退或突破 `burst_cap`）。
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PacketLease {
+    sec_window_epoch: u64,
+    burst_cap: f64,
+}
+
 #[derive(Debug)]
 struct BudgetInner {
+    started_at: Option<Instant>,
     tokens: f64,
     last_refill: Option<Instant>,
     total_pkts: u32,
     aux_reserved: usize,
     capped: bool,
     sec_window_start: Option<Instant>,
+    sec_window_epoch: u64,
     sec_window_pkts: u32,
     peak_pps: u32,
 }
@@ -156,12 +200,14 @@ impl SharedPunchRateBudget {
         Self {
             config,
             inner: Mutex::new(BudgetInner {
+                started_at: None,
                 tokens: 0.0,
                 last_refill: None,
                 total_pkts: 0,
                 aux_reserved: 0,
                 capped: false,
                 sec_window_start: None,
+                sec_window_epoch: 0,
                 sec_window_pkts: 0,
                 peak_pps: 0,
             }),
@@ -171,6 +217,17 @@ impl SharedPunchRateBudget {
     /// 返回当前预算器的静态配置。
     pub const fn config(&self) -> PunchBudgetConfig {
         self.config
+    }
+
+    /// 返回自该共享预算首次激活起经过的时长（确保双轨模式下延迟起跑的 Track B 与 Track A 共用阶段推进基线，不被 Phase 1 总包上限饿死）。
+    pub(super) fn shared_elapsed_since_start(
+        &self,
+        fallback_start: Instant,
+        now: Instant,
+    ) -> Duration {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let start = *inner.started_at.get_or_insert(fallback_start);
+        now.saturating_duration_since(start)
     }
 
     /// 申请最多 `n` 个发包配额，同时受当前阶段 `phase_max_pps` 令牌桶、1 秒滑窗与总包上限约束。
@@ -186,8 +243,35 @@ impl SharedPunchRateBudget {
         phase_max_total: u32,
         now: Instant,
     ) -> u32 {
+        self.try_take_packets_with_lease(n, phase_max_pps, phase_max_total, now)
+            .0
+    }
+
+    /// 申请 1 个发包配额并返回带滑窗代次与突发上限的 [`PacketLease`]，供硬不可达退款精确回滚。
+    pub(super) fn try_take_packet_lease(
+        &self,
+        phase_max_pps: u32,
+        phase_max_total: u32,
+        now: Instant,
+    ) -> Option<PacketLease> {
+        let (granted, lease) =
+            self.try_take_packets_with_lease(1, phase_max_pps, phase_max_total, now);
+        (granted > 0).then_some(lease)
+    }
+
+    fn try_take_packets_with_lease(
+        &self,
+        n: u32,
+        phase_max_pps: u32,
+        phase_max_total: u32,
+        now: Instant,
+    ) -> (u32, PacketLease) {
+        let zero_lease = PacketLease {
+            sec_window_epoch: 0,
+            burst_cap: 4.0,
+        };
         if n == 0 {
-            return 0;
+            return (0, zero_lease);
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let effective_pps = phase_max_pps.min(self.config.max_pps());
@@ -195,7 +279,7 @@ impl SharedPunchRateBudget {
 
         if effective_pps == 0 || effective_total == 0 {
             inner.capped = true;
-            return 0;
+            return (0, zero_lease);
         }
 
         let burst_cap = ((f64::from(effective_pps)) * 0.06)
@@ -206,6 +290,8 @@ impl SharedPunchRateBudget {
                 let dt = now.duration_since(prev).as_secs_f64();
                 inner.tokens = (inner.tokens + dt * f64::from(effective_pps)).min(burst_cap);
                 inner.last_refill = Some(now);
+            } else {
+                inner.tokens = inner.tokens.min(burst_cap);
             }
         } else {
             inner.tokens = burst_cap;
@@ -217,6 +303,7 @@ impl SharedPunchRateBudget {
             Some(win_start) if now.duration_since(win_start) < Duration::from_secs(1) => {}
             _ => {
                 inner.sec_window_start = Some(now);
+                inner.sec_window_epoch = inner.sec_window_epoch.wrapping_add(1);
                 inner.sec_window_pkts = 0;
             }
         }
@@ -237,7 +324,13 @@ impl SharedPunchRateBudget {
         if granted < n {
             inner.capped = true;
         }
-        granted
+        (
+            granted,
+            PacketLease {
+                sec_window_epoch: inner.sec_window_epoch,
+                burst_cap,
+            },
+        )
     }
 
     /// 为已通过校验的对端响应包申请立即 Ack 连发配额：
@@ -258,6 +351,7 @@ impl SharedPunchRateBudget {
             Some(win_start) if now.duration_since(win_start) < Duration::from_secs(1) => {}
             _ => {
                 inner.sec_window_start = Some(now);
+                inner.sec_window_epoch = inner.sec_window_epoch.wrapping_add(1);
                 inner.sec_window_pkts = 0;
             }
         }
@@ -278,6 +372,17 @@ impl SharedPunchRateBudget {
         granted
     }
 
+    /// 当本地内核直接拒绝发包（如无 IPv6 路由导致的 `ENETUNREACH` / `EHOSTUNREACH` / `EHOSTDOWN`）且报文未离开网卡时，
+    /// 按原 [`PacketLease`] 精确退回刚预扣的 1 个包配额：仅在同 1 秒滑窗代次内扣减 `sec_window_pkts`，且令牌严格封顶在原 `burst_cap`。
+    pub(super) fn refund_failed_packet(&self, lease: PacketLease) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.total_pkts = inner.total_pkts.saturating_sub(1);
+        if inner.sec_window_epoch == lease.sec_window_epoch {
+            inner.sec_window_pkts = inner.sec_window_pkts.saturating_sub(1);
+        }
+        inner.tokens = (inner.tokens + 1.0).min(lease.burst_cap);
+    }
+
     /// 跨轨原子预留最多 `want` 个辅助 UDP 套接字，严格受 `min(phase_max_aux, config.max_aux_sockets)` 约束。
     pub fn try_reserve_aux_sockets(&self, want: usize, phase_max_aux: usize) -> usize {
         if want == 0 {
@@ -292,6 +397,15 @@ impl SharedPunchRateBudget {
             inner.capped = true;
         }
         granted
+    }
+
+    /// 归还未能成功绑定/创建（如 `EMFILE` 或中途取消）的辅助套接字预留槽位，防共享配额泄漏。
+    pub(super) fn release_aux_sockets(&self, unused: usize) {
+        if unused == 0 {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.aux_reserved = inner.aux_reserved.saturating_sub(unused);
     }
 
     /// 返回当前已消费的总 UDP 包数。
@@ -510,11 +624,95 @@ impl Default for PunchTelemetry {
     }
 }
 
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
+fn is_net_unreach_errno(code: i32) -> bool {
+    // BSD / macOS / iOS: ENETDOWN=50, ENETUNREACH=51
+    matches!(code, 50 | 51)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn is_net_unreach_errno(code: i32) -> bool {
+    // Linux / Android: ENETDOWN=100, ENETUNREACH=101
+    matches!(code, 100 | 101)
+}
+
+#[cfg(windows)]
+fn is_net_unreach_errno(code: i32) -> bool {
+    // Windows: WSAENETDOWN=10050, WSAENETUNREACH=10051
+    matches!(code, 10050 | 10051)
+}
+
+#[cfg(not(any(
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "linux",
+    target_os = "android",
+    windows
+)))]
+fn is_net_unreach_errno(code: i32) -> bool {
+    matches!(code, 50 | 51 | 100 | 101)
+}
+
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
 fn is_host_or_net_unreach_errno(code: i32) -> bool {
-    // macOS/iOS/BSD: ENETUNREACH=51, EHOSTUNREACH=65
-    // Linux/Android: ENETUNREACH=101, EHOSTUNREACH=113
-    // Windows: WSAENETUNREACH=10051, WSAEHOSTUNREACH=10065
-    matches!(code, 51 | 65 | 101 | 113 | 10051 | 10065)
+    // BSD / macOS / iOS: ENETDOWN=50, ENETUNREACH=51, EHOSTDOWN=64, EHOSTUNREACH=65
+    matches!(code, 50 | 51 | 64 | 65)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn is_host_or_net_unreach_errno(code: i32) -> bool {
+    // Linux / Android: ENETDOWN=100, ENETUNREACH=101, EHOSTDOWN=112, EHOSTUNREACH=113
+    matches!(code, 100 | 101 | 112 | 113)
+}
+
+#[cfg(windows)]
+fn is_host_or_net_unreach_errno(code: i32) -> bool {
+    // Windows: WSAENETDOWN=10050, WSAENETUNREACH=10051, WSAEHOSTDOWN=10064, WSAEHOSTUNREACH=10065
+    matches!(code, 10050 | 10051 | 10064 | 10065)
+}
+
+#[cfg(not(any(
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "linux",
+    target_os = "android",
+    windows
+)))]
+fn is_host_or_net_unreach_errno(code: i32) -> bool {
+    matches!(code, 50 | 51 | 64 | 65 | 100 | 101 | 112 | 113)
+}
+
+/// 判断 `send_to` 错误是否属于「本机网络不可达」（如纯 IPv4 主机向公网 IPv6 发包返回 `ENETUNREACH`/`ENETDOWN`），
+/// 该类目标可立即按 IP 熔断移除而无需等待二次重试。
+pub(super) fn is_immediate_net_unreachable_error(err: &io::Error) -> bool {
+    err.raw_os_error().is_some_and(is_net_unreach_errno)
+}
+
+/// 判断 `send_to` 错误是否属于 L3 主机/网络硬不可达（按 `IpAddr` 级剪枝，而非仅单端口）。
+pub(super) fn is_l3_host_or_net_unreachable_error(err: &io::Error) -> bool {
+    err.raw_os_error().is_some_and(is_host_or_net_unreach_errno)
+}
+
+/// 判断 `send_to` 错误是否属于本机内核直接拒绝发包的硬不可达错误（报文未离网卡，应退回预算并计入目标熔断）。
+pub(super) fn is_hard_send_unreachable_error(err: &io::Error) -> bool {
+    if err.kind() == ErrorKind::AddrNotAvailable {
+        return true;
+    }
+    err.raw_os_error().is_some_and(is_host_or_net_unreach_errno)
 }
 
 impl PunchTelemetry {

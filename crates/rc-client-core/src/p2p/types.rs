@@ -69,8 +69,11 @@ pub(super) const WAVE2_FIXED_SWITCH_ELAPSED: Duration = Duration::from_millis(2_
 /// RTT 同步起跑最大允许延迟上限（毫秒）。
 pub(super) const MAX_START_AFTER_MS: u16 = 500;
 
-/// 辅助临时 UDP 套接字硬上限（防止耗尽进程 FD 与触发 NAT/防火墙风暴告警）。
+/// 辅助临时 UDP 套接字标准硬上限（防止耗尽进程 FD 与触发 NAT/防火墙风暴告警）。
 pub(super) const MAX_AUX_SOCKETS_HARD_CAP: usize = 48;
+
+/// 非对称生日攻击（`Cone/Seq ↔ ApdmRandom/AdmRandom`）专用辅助临时 UDP 套接字硬上限。
+pub(super) const MAX_AUX_SOCKETS_BIRTHDAY_CAP: usize = 128;
 
 /// `Cone* ↔ ApdmSeq/AdmSeq` 对称侧辅助套接字数量。
 pub(super) const AUX_SEQ_TO_CONE_COUNT: usize = 8;
@@ -81,14 +84,14 @@ pub(super) const AUX_APDM_SEQ_DELTA1_COUNT: usize = 48;
 /// `ApdmSeq ↔ ApdmSeq`（`2 <= |delta| <= 4`）定向会师辅助套接字数量。
 pub(super) const AUX_APDM_SEQ_DELTA2_4_COUNT: usize = 24;
 
-/// 单个 tick 内 Cone 侧最多发送的预测端口数（`6 / 30ms = 200 pps` 上限）。
-pub(super) const MAX_PREDICTED_PORTS_PER_TICK: usize = 6;
+/// 单个 tick 内 Cone 侧最多发送的预测端口数（实际速率仍受 `SharedPunchRateBudget` 严格限流）。
+pub(super) const MAX_PREDICTED_PORTS_PER_TICK: usize = 8;
 
 /// 单波次 Cone 侧随机端口扫描预算。
 pub(super) const CONE_SCAN_BUDGET_PER_WAVE: usize = 512;
 
 /// 单次 tick 最多轮转发送探测包的辅助套接字数量（配合 `SharedPunchRateBudget` 彻底消除突发 UDP 洪泛）。
-pub(super) const MAX_AUX_PROBES_PER_TICK: usize = 6;
+pub(super) const MAX_AUX_PROBES_PER_TICK: usize = 8;
 
 /// 接收轮询与取消检查步长。
 pub(super) const POLL_STEP: Duration = Duration::from_millis(5);
@@ -167,6 +170,10 @@ pub struct P2pCandidates {
     pub outbound_interface: Option<crate::net_iface::LocalInterface>,
     /// 可选的跨轨共享反风暴速率/总量预算器（未提供时按进程级冷却表与标准预算自动创建）。
     pub budget: Option<Arc<super::budget::SharedPunchRateBudget>>,
+    /// 可选的单轨辅助套接字上限覆盖（用于 Fake-IP TUN 双轨并发时限制被劫持的 Track A 抢占物理直出 Track B 的辅口配额）。
+    pub max_aux_override: Option<usize>,
+    /// 可选的动态配额守卫（与 `max_aux_override` 配合：当标志为 `false` 表示 Track B 已早退，Track A 自动回收全部辅口额度）。
+    pub aux_override_active: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// 诊断轨标签（默认 `"A"`；物理网卡旁路轨一般传 `"B"`）。
     pub track_label: Option<&'static str>,
     /// 可选的对端 9 位设备码（用于进程级 5 秒防风暴冷却与结构化调试日志）。

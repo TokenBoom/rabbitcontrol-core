@@ -1,7 +1,8 @@
 //! UDP 打洞套接字绑定、双栈准备、反风暴发包限速与诊断日志辅助。
 
+use std::collections::{HashMap, HashSet};
 use std::io;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -14,13 +15,17 @@ use crate::debug_log::{
 use crate::net_iface::LocalInterface;
 
 use super::budget::{
-    PunchBudgetConfig, PunchTelemetry, SharedPunchRateBudget, REACTIVE_ACK_HEADROOM,
+    is_hard_send_unreachable_error, is_immediate_net_unreachable_error,
+    is_l3_host_or_net_unreachable_error, PunchBudgetConfig, PunchTelemetry, SharedPunchRateBudget,
+    REACTIVE_ACK_HEADROOM,
 };
 use super::codec::{map_targets_for_socket, PunchAuthMode};
 use super::strategy::PunchStrategy;
+#[cfg(test)]
+use super::types::MAX_AUX_SOCKETS_HARD_CAP;
 use super::types::{
-    LocalUdpPortLease, P2pCandidates, P2pRole, MAX_AUX_SOCKETS_HARD_CAP, MAX_START_AFTER_MS,
-    PHASE1_DURATION, PHASE2A_END, POLL_STEP,
+    LocalUdpPortLease, P2pCandidates, P2pRole, MAX_START_AFTER_MS, PHASE1_DURATION, PHASE2A_END,
+    POLL_STEP,
 };
 
 pub(super) const fn proactive_packet_cap(phase_max_total: u32) -> u32 {
@@ -192,20 +197,22 @@ pub(super) struct AuxPunchSocket {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn spawn_aux_punch_sockets_inner(
+pub(super) fn spawn_aux_punch_sockets_capped(
     count: usize,
+    hard_cap: usize,
     socket_is_ipv6: bool,
     has_ipv4: bool,
     outbound_interface: Option<&LocalInterface>,
     role: P2pRole,
     session_id: &str,
     punch_secret: Option<&str>,
+    deadline: Instant,
     cancel: &AtomicBool,
 ) -> Vec<AuxPunchSocket> {
-    let capped = count.min(MAX_AUX_SOCKETS_HARD_CAP);
+    let capped = count.min(hard_cap);
     let mut aux = Vec::with_capacity(capped);
     for _ in 0..capped {
-        if cancel.load(Ordering::Acquire) {
+        if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
             break;
         }
         match bind_punch_socket_with_iface(None, socket_is_ipv6, has_ipv4, outbound_interface) {
@@ -220,6 +227,32 @@ pub(super) fn spawn_aux_punch_sockets_inner(
         }
     }
     aux
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_aux_punch_sockets_inner(
+    count: usize,
+    socket_is_ipv6: bool,
+    has_ipv4: bool,
+    outbound_interface: Option<&LocalInterface>,
+    role: P2pRole,
+    session_id: &str,
+    punch_secret: Option<&str>,
+    cancel: &AtomicBool,
+) -> Vec<AuxPunchSocket> {
+    spawn_aux_punch_sockets_capped(
+        count,
+        MAX_AUX_SOCKETS_HARD_CAP,
+        socket_is_ipv6,
+        has_ipv4,
+        outbound_interface,
+        role,
+        session_id,
+        punch_secret,
+        Instant::now() + Duration::from_secs(5),
+        cancel,
+    )
 }
 
 pub(super) fn wait_start_after_delay(
@@ -245,6 +278,58 @@ pub(super) fn wait_start_after_delay(
     }
 }
 
+/// 本机内核硬不可达目标追踪器：
+/// - L3 错误（`ENETUNREACH`/`ENETDOWN` 立即，`EHOSTUNREACH`/`EHOSTDOWN` 2 次）按 `IpAddr` 级剪枝，
+///   避免对同一不可达 IP 的 512–1024 个扫描端口重复发包；
+/// - 非 L3 硬错误（如 `AddrNotAvailable`）按 `SocketAddr` 2 次剪枝。
+#[derive(Debug, Default)]
+pub(super) struct UnreachableTracker {
+    dead_ips: HashSet<IpAddr>,
+    ip_counts: HashMap<IpAddr, u8>,
+    dead_targets: HashSet<SocketAddr>,
+    target_counts: HashMap<SocketAddr, u8>,
+}
+
+impl UnreachableTracker {
+    pub(super) fn is_dead(&self, target: SocketAddr) -> bool {
+        self.dead_ips.contains(&target.ip()) || self.dead_targets.contains(&target)
+    }
+
+    pub(super) fn record(&mut self, target: SocketAddr, immediate: bool, per_ip: bool) {
+        if per_ip {
+            let ip = target.ip();
+            if immediate {
+                self.dead_ips.insert(ip);
+                return;
+            }
+            let cnt = self.ip_counts.entry(ip).or_insert(0);
+            *cnt = cnt.saturating_add(1);
+            if *cnt >= 2 {
+                self.dead_ips.insert(ip);
+            }
+            return;
+        }
+        if immediate {
+            self.dead_targets.insert(target);
+            return;
+        }
+        let cnt = self.target_counts.entry(target).or_insert(0);
+        *cnt = cnt.saturating_add(1);
+        if *cnt >= 2 {
+            self.dead_targets.insert(target);
+        }
+    }
+}
+
+/// 单次受预算控制的 UDP 发包结果（区分成功、可恢复错误、本机内核硬不可达与预算耗尽）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SendPacketOutcome {
+    Sent,
+    TransientError,
+    HardUnreachable { immediate: bool, per_ip: bool },
+    BudgetExhausted,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn send_budgeted_packet(
     socket: &UdpSocket,
@@ -255,19 +340,27 @@ pub(super) fn send_budgeted_packet(
     phase_max_total: u32,
     now: Instant,
     telemetry: &mut PunchTelemetry,
-) -> Option<bool> {
-    if budget.try_take_packets_with_cap(1, phase_max_pps, phase_max_total, now) == 0 {
+) -> SendPacketOutcome {
+    let Some(lease) = budget.try_take_packet_lease(phase_max_pps, phase_max_total, now) else {
         telemetry.budget_capped = true;
-        return None;
-    }
+        return SendPacketOutcome::BudgetExhausted;
+    };
     match socket.send_to(buf, target) {
         Ok(_) => {
             telemetry.tx_pkts = telemetry.tx_pkts.saturating_add(1);
-            Some(true)
+            SendPacketOutcome::Sent
         }
         Err(err) => {
             telemetry.record_os_error(&err);
-            Some(false)
+            if is_hard_send_unreachable_error(&err) {
+                budget.refund_failed_packet(lease);
+                SendPacketOutcome::HardUnreachable {
+                    immediate: is_immediate_net_unreachable_error(&err),
+                    per_ip: is_l3_host_or_net_unreachable_error(&err),
+                }
+            } else {
+                SendPacketOutcome::TransientError
+            }
         }
     }
 }
@@ -276,6 +369,7 @@ pub(super) fn send_budgeted_packet(
 pub(super) fn send_paced_scan_batch(
     socket: &UdpSocket,
     scan_targets: &[SocketAddr],
+    unreach: &mut UnreachableTracker,
     cursor: &mut usize,
     probe_bytes: &[u8],
     max_batch: usize,
@@ -288,11 +382,18 @@ pub(super) fn send_paced_scan_batch(
     if scan_targets.is_empty() || max_batch == 0 {
         return;
     }
-    let batch = max_batch.min(scan_targets.len());
-    for _ in 0..batch {
-        *cursor %= scan_targets.len();
+    let len = scan_targets.len();
+    let mut attempts = 0usize;
+    let mut visited = 0usize;
+    while attempts < max_batch && visited < len {
+        *cursor %= len;
         let addr = scan_targets[*cursor];
-        let Some(_) = send_budgeted_packet(
+        if unreach.is_dead(addr) {
+            *cursor = (*cursor + 1) % len;
+            visited += 1;
+            continue;
+        }
+        match send_budgeted_packet(
             socket,
             probe_bytes,
             addr,
@@ -301,10 +402,22 @@ pub(super) fn send_paced_scan_batch(
             phase_max_total,
             now,
             telemetry,
-        ) else {
-            break;
-        };
-        *cursor = (*cursor + 1) % scan_targets.len();
+        ) {
+            // 预算耗尽时不推进游标，确保下一拍从同一目标续发，避免低速率下永久跳过固定索引。
+            SendPacketOutcome::BudgetExhausted => break,
+            SendPacketOutcome::HardUnreachable { immediate, per_ip } => {
+                unreach.record(addr, immediate, per_ip);
+                *cursor = (*cursor + 1) % len;
+                visited += 1;
+                // 硬不可达同样计入单拍系统调用上限，彻底杜绝不可达目标在单拍内扫穿 1,024 端口的锁/系统调用风暴。
+                attempts += 1;
+            }
+            SendPacketOutcome::Sent | SendPacketOutcome::TransientError => {
+                *cursor = (*cursor + 1) % len;
+                visited += 1;
+                attempts += 1;
+            }
+        }
     }
 }
 

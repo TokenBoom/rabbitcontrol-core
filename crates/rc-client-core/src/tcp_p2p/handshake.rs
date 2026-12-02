@@ -20,7 +20,8 @@ use super::codec::{
     decode_and_verify_rcpt_packet, encode_rcpt_packet, RcptKind, RCPT_FLAG_WINNER, RCPT_PACKET_LEN,
 };
 use super::types::{
-    TcpOsErrorCounts, TcpP2pError, TcpWinnerSource, MAX_TCP_OUTBOUND_SYNS, RCPT_IO_TIMEOUT,
+    is_host_or_net_unreach, TcpOsErrorCounts, TcpP2pError, TcpWinnerSource, MAX_TCP_OUTBOUND_SYNS,
+    RCPT_IO_TIMEOUT,
 };
 
 /// `RCPT` 阻塞读写轮询取消切片（严格 `<= 25ms`，确保取消或胜出后快速汇合线程）。
@@ -28,6 +29,10 @@ const RCPT_POLL_SLICE: Duration = Duration::from_millis(20);
 
 /// 客户端重复淘汰流写出 `RCPT_SELECT(0x00)` 的短超时上限（50ms），避免 `join` 拖慢胜出流 mTLS 升级。
 const LOSER_SELECT_WRITE_CAP: Duration = Duration::from_millis(50);
+
+/// 客户端胜出候选在持有 `client_select_lock` 期间写出 48B `RCPT_SELECT(WINNER)` 的短超时上限（200ms），
+/// 既防止写失败前误杀并发健康流，又防止异常慢套接字长时间占用选主锁。
+const WINNER_SELECT_WRITE_CAP: Duration = Duration::from_millis(200);
 
 pub(super) struct WinnerSlot {
     pub(super) stream: TcpStream,
@@ -43,6 +48,7 @@ pub(super) struct ArbitrationShared {
     pub(super) punch_deadline: Instant,
     pub(super) local_stop: AtomicBool,
     pub(super) winner_claimed: AtomicBool,
+    pub(super) client_select_lock: Mutex<()>,
     pub(super) rcpt_ok: AtomicU32,
     pub(super) rcpt_bad: AtomicU32,
     pub(super) winner: Mutex<Option<WinnerSlot>>,
@@ -57,6 +63,12 @@ impl ArbitrationShared {
 pub(super) struct PendingDial {
     socket: Socket,
     target: SocketAddr,
+}
+
+impl PendingDial {
+    pub(super) fn target(&self) -> SocketAddr {
+        self.target
+    }
 }
 
 pub(super) fn bind_tcp_listener(
@@ -173,6 +185,7 @@ pub(super) fn bind_tcp_listener(
 pub(super) enum OutboundAttempt {
     Connected(TcpStream, SocketAddr),
     Pending(PendingDial),
+    Unreachable,
     Failed,
 }
 
@@ -264,34 +277,19 @@ pub(super) fn start_outbound_connect(
                 target,
             }))
         }
+        Err(e) if is_host_or_net_unreach(&e) => {
+            // 本机内核直接判定无路由/目标不可达（如纯 IPv4 拨公网 IPv6）：未发 SYN，不扣 syn_sent 并通知上层熔断。
+            os_err.record(&e);
+            Ok(OutboundAttempt::Unreachable)
+        }
         Err(e)
             if !used_ephemeral
                 && matches!(e.kind(), ErrorKind::AddrInUse | ErrorKind::AddrNotAvailable) =>
         {
-            // 同四元组已被占用且本端未发出 SYN：不重复扣减 syn_sent，平滑回退到临时源端口 0 补发。
+            // 同四元组已被在途或残留连接占用：TCP 同时打开严禁回退随机临时源端口 0（偏离 obs_pub 必不匹配对端洞口），
+            // 记录错误且不扣减 syn_sent。
             os_err.record(&e);
-            drop(sock);
-            let fallback_sock = match create_and_bind(0, *syn_sent)? {
-                Ok(s) => s,
-                Err(e2) => {
-                    os_err.record(&e2);
-                    return Ok(OutboundAttempt::Failed);
-                }
-            };
-            *syn_sent = syn_sent.saturating_add(1);
-            match fallback_sock.connect(&SockAddr::from(target)) {
-                Ok(()) => Ok(OutboundAttempt::Connected(fallback_sock.into(), target)),
-                Err(e2) if is_connect_in_progress(&e2) => {
-                    Ok(OutboundAttempt::Pending(PendingDial {
-                        socket: fallback_sock,
-                        target,
-                    }))
-                }
-                Err(e2) => {
-                    os_err.record(&e2);
-                    Ok(OutboundAttempt::Failed)
-                }
-            }
+            Ok(OutboundAttempt::Failed)
         }
         Err(e) => {
             *syn_sent = syn_sent.saturating_add(1);
@@ -303,30 +301,30 @@ pub(super) fn start_outbound_connect(
 
 pub(super) enum PollDialResult {
     Connected(TcpStream, SocketAddr),
-    Failed(io::Error),
+    Failed(SocketAddr, io::Error),
 }
 
 pub(super) fn poll_pending_dial_take(dial: PendingDial) -> Result<PollDialResult, PendingDial> {
+    let target = dial.target;
     match dial.socket.take_error() {
-        Ok(Some(err)) => return Ok(PollDialResult::Failed(err)),
-        Err(err) => return Ok(PollDialResult::Failed(err)),
+        Ok(Some(err)) => return Ok(PollDialResult::Failed(target, err)),
+        Err(err) => return Ok(PollDialResult::Failed(target, err)),
         Ok(None) => {}
     }
 
     #[cfg(not(windows))]
     match dial.socket.peer_addr() {
         Ok(_) => match dial.socket.take_error() {
-            Ok(Some(err)) => Ok(PollDialResult::Failed(err)),
-            Err(err) => Ok(PollDialResult::Failed(err)),
+            Ok(Some(err)) => Ok(PollDialResult::Failed(target, err)),
+            Err(err) => Ok(PollDialResult::Failed(target, err)),
             Ok(None) => {
-                let target = dial.target;
                 let stream: TcpStream = dial.socket.into();
                 Ok(PollDialResult::Connected(stream, target))
             }
         },
         Err(err) => {
             if let Ok(Some(so_err)) = dial.socket.take_error() {
-                return Ok(PollDialResult::Failed(so_err));
+                return Ok(PollDialResult::Failed(target, so_err));
             }
             if matches!(
                 err.kind(),
@@ -334,7 +332,7 @@ pub(super) fn poll_pending_dial_take(dial: PendingDial) -> Result<PollDialResult
             ) {
                 Err(dial)
             } else {
-                Ok(PollDialResult::Failed(err))
+                Ok(PollDialResult::Failed(target, err))
             }
         }
     }
@@ -344,31 +342,29 @@ pub(super) fn poll_pending_dial_take(dial: PendingDial) -> Result<PollDialResult
         let mut probe = [std::mem::MaybeUninit::<u8>::uninit(); 1];
         match dial.socket.peek(&mut probe) {
             Ok(_) => match dial.socket.take_error() {
-                Ok(Some(err)) => Ok(PollDialResult::Failed(err)),
-                Err(err) => Ok(PollDialResult::Failed(err)),
+                Ok(Some(err)) => Ok(PollDialResult::Failed(target, err)),
+                Err(err) => Ok(PollDialResult::Failed(target, err)),
                 Ok(None) => {
-                    let target = dial.target;
                     let stream: TcpStream = dial.socket.into();
                     Ok(PollDialResult::Connected(stream, target))
                 }
             },
             Err(err) if err.kind() == ErrorKind::WouldBlock => match dial.socket.take_error() {
-                Ok(Some(so_err)) => Ok(PollDialResult::Failed(so_err)),
-                Err(so_err) => Ok(PollDialResult::Failed(so_err)),
+                Ok(Some(so_err)) => Ok(PollDialResult::Failed(target, so_err)),
+                Err(so_err) => Ok(PollDialResult::Failed(target, so_err)),
                 Ok(None) => {
-                    let target = dial.target;
                     let stream: TcpStream = dial.socket.into();
                     Ok(PollDialResult::Connected(stream, target))
                 }
             },
             Err(err) => {
                 if let Ok(Some(so_err)) = dial.socket.take_error() {
-                    return Ok(PollDialResult::Failed(so_err));
+                    return Ok(PollDialResult::Failed(target, so_err));
                 }
                 if matches!(err.kind(), ErrorKind::NotConnected | ErrorKind::Interrupted) {
                     Err(dial)
                 } else {
-                    Ok(PollDialResult::Failed(err))
+                    Ok(PollDialResult::Failed(target, err))
                 }
             }
         }
@@ -619,55 +615,75 @@ fn run_rcpt_handshake_worker(
 
             shared.rcpt_ok.fetch_add(1, Ordering::Relaxed);
 
-            // 客户端单边原子仲裁：仅第一条通过验证的流发送 RCPT_FLAG_WINNER，其余重复流发送 0x00 并关闭。
-            let is_winner = shared
-                .winner_claimed
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok();
-            let flags = if is_winner { RCPT_FLAG_WINNER } else { 0x00 };
-            let select = encode_rcpt_packet(
-                RcptKind::Select,
-                P2pRole::Client,
-                flags,
-                shared.session_hash,
-                local_nonce,
-                peer_nonce,
-                &shared.secret,
-            );
-
-            // 即使胜出流刚刚置位 local_stop，重复淘汰流仍应尽可能把 48B SELECT(0x00) 写出，让对端优雅关闭；
-            // 但对淘汰流施加 50ms 写超时封顶，防止阻塞外层 join 拖慢胜出流 mTLS 交接。
-            let write_deadline = if is_winner {
-                hs_deadline
-            } else {
-                hs_deadline.min(Instant::now() + LOSER_SELECT_WRITE_CAP)
-            };
-            let write_res = write_rcpt_exact(
-                &mut stream,
-                &select,
-                write_deadline,
-                &shared,
-                &cancel,
-                !is_winner,
-            );
-
-            if is_winner {
-                if write_res.is_ok() {
-                    let mut guard = shared.winner.lock().unwrap_or_else(|e| e.into_inner());
-                    *guard = Some(WinnerSlot {
-                        stream,
-                        peer_addr,
-                        source,
-                        won_at: Instant::now(),
-                    });
-                    drop(guard);
-                    shared.local_stop.store(true, Ordering::Release);
+            // 客户端单边互斥仲裁：串行化「选主 + 写出 48B SELECT(WINNER)」，
+            // 仅在 WINNER 确认写出成功后才标记 winner_claimed=true，杜绝写失败前误杀并发健康流；
+            // 淘汰流不持锁执行 SELECT(0x00) 写出，锁序严格为 client_select_lock -> winner（零死锁）。
+            let is_loser = {
+                let _select_guard = shared
+                    .client_select_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if shared.winner_claimed.load(Ordering::Acquire) {
+                    true
                 } else {
-                    // 写出 WINNER 失败时释放胜出槽位，允许后续波次或并发连接继续收敛。
-                    shared.winner_claimed.store(false, Ordering::Release);
+                    let select_win = encode_rcpt_packet(
+                        RcptKind::Select,
+                        P2pRole::Client,
+                        RCPT_FLAG_WINNER,
+                        shared.session_hash,
+                        local_nonce,
+                        peer_nonce,
+                        &shared.secret,
+                    );
+                    let write_deadline = hs_deadline.min(Instant::now() + WINNER_SELECT_WRITE_CAP);
+                    if write_rcpt_exact(
+                        &mut stream,
+                        &select_win,
+                        write_deadline,
+                        &shared,
+                        &cancel,
+                        false,
+                    )
+                    .is_ok()
+                    {
+                        let mut guard = shared.winner.lock().unwrap_or_else(|e| e.into_inner());
+                        *guard = Some(WinnerSlot {
+                            stream,
+                            peer_addr,
+                            source,
+                            won_at: Instant::now(),
+                        });
+                        drop(guard);
+                        shared.winner_claimed.store(true, Ordering::Release);
+                        shared.local_stop.store(true, Ordering::Release);
+                        return;
+                    }
                     let _ = stream.shutdown(Shutdown::Both);
+                    return;
                 }
-            } else {
+            };
+
+            if is_loser {
+                let select_lose = encode_rcpt_packet(
+                    RcptKind::Select,
+                    P2pRole::Client,
+                    0x00,
+                    shared.session_hash,
+                    local_nonce,
+                    peer_nonce,
+                    &shared.secret,
+                );
+                // 即使胜出流刚刚置位 local_stop，重复淘汰流仍应尽可能把 48B SELECT(0x00) 写出，让对端优雅关闭；
+                // 但对淘汰流施加 50ms 写超时封顶，防止阻塞外层 join 拖慢胜出流 mTLS 升级。
+                let write_deadline = hs_deadline.min(Instant::now() + LOSER_SELECT_WRITE_CAP);
+                let _ = write_rcpt_exact(
+                    &mut stream,
+                    &select_lose,
+                    write_deadline,
+                    &shared,
+                    &cancel,
+                    true,
+                );
                 let _ = stream.shutdown(Shutdown::Both);
             }
         }

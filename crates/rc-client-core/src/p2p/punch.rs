@@ -180,10 +180,12 @@ pub(super) fn punch_udp_pair_with_lease_diagnosed(
     let budget = match candidates.budget {
         Some(ref shared) => Arc::clone(shared),
         None => {
+            let base =
+                PunchBudgetConfig::for_nat_pair(candidates.self_nat_type, candidates.peer_nat_type);
             let cfg = PeerPunchCooldown::global().select_budget_for_peer_session(
                 candidates.peer_device_id.as_deref(),
                 Some(candidates.session_id.as_str()),
-                PunchBudgetConfig::standard(),
+                base,
                 start,
             );
             Arc::new(SharedPunchRateBudget::new(cfg))
@@ -283,6 +285,7 @@ pub(super) fn punch_udp_pair_with_lease_diagnosed(
         strategy: &strategy,
         timeout: effective_timeout,
         punch_start,
+        deadline,
         p2b_start_at: punch_start + PHASE2A_END,
         p2b_swap_at: compute_p2b_swap_at(punch_start, effective_timeout, deadline),
         budget: Arc::clone(&budget),
@@ -329,7 +332,9 @@ pub(super) fn punch_udp_pair_with_lease_diagnosed(
 
         // 处理分阶段/多波次状态迁移（仅在未确认对端前切换/滚动释放）
         advance_punch_phase(&ctx, &mut state, now);
-        send_probe_tick(&socket, &auth, &ctx, &mut state, now);
+        // 批量创建辅助 socket 可能耗时数毫秒，发包前重新采样当前时钟，防止双轨间出现时间倒流。
+        let send_now = Instant::now();
+        send_probe_tick(&socket, &auth, &ctx, &mut state, send_now);
 
         let mut socket_ref = &socket;
         let drain_outcome = match drain_punch_rx_with_telemetry(

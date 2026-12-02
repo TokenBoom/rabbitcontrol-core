@@ -48,6 +48,8 @@ pub(super) struct SharedState {
     pub(super) pending_tcp_punch_requests: Mutex<VecDeque<TcpPunchRequestIncoming>>,
     /// 待消费 TCP P2P 打洞协调消息或会话级错误独立有界表（容量 64，按 `(session_id, nonce)` 索引，严禁混入 `incoming`）。
     pub(super) pending_tcp_punch_coords: Mutex<HashMap<TcpPunchCoordKey, TcpPunchCoordEntry>>,
+    /// 每个 `session_id` 已发送 `tcp_punch_offer` 的次数与最近发送时刻（严格叶锁，用于区分单发兼容旧服务端与多发重试拒绝无 nonce 毒化）。
+    pub(super) tcp_punch_offer_history: Mutex<HashMap<String, (u32, Instant)>>,
     /// 仅与 `pending_tcp_punch_coords` 互斥锁配对的唤醒条件变量。
     pub(super) tcp_punch_cv: Condvar,
     /// 信令连接代际号（从 1 起单调递增，`clear_active_writer` / `signal_stop` 递增以唤醒阻塞的 TCP 打洞协调等待）。
@@ -227,6 +229,7 @@ impl SharedState {
             pending_connects: Mutex::new(HashMap::new()),
             pending_tcp_punch_requests: Mutex::new(VecDeque::new()),
             pending_tcp_punch_coords: Mutex::new(HashMap::new()),
+            tcp_punch_offer_history: Mutex::new(HashMap::new()),
             tcp_punch_cv: Condvar::new(),
             signal_conn_gen: AtomicU64::new(1),
             network_generation: AtomicU64::new(0),
@@ -415,16 +418,23 @@ impl SharedState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        let mut coords = self
-            .pending_tcp_punch_coords
+        {
+            let mut coords = self
+                .pending_tcp_punch_coords
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            coords.clear();
+            self.signal_conn_gen.fetch_add(1, Ordering::AcqRel);
+            self.tcp_punch_cv.notify_all();
+        }
+        self.tcp_punch_offer_history
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        coords.clear();
-        self.signal_conn_gen.fetch_add(1, Ordering::AcqRel);
-        self.tcp_punch_cv.notify_all();
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     pub(super) fn bump_network_generation(&self) -> u64 {
+        crate::net_iface::clear_dns_bypass_cache();
         self.network_generation.fetch_add(1, Ordering::AcqRel) + 1
     }
 
@@ -433,17 +443,23 @@ impl SharedState {
             let guard = self.nat_profile.lock().unwrap_or_else(|e| e.into_inner());
             (guard.public_v4, guard.public_v6, guard.nat_type)
         };
-        let mut last = self
-            .last_nat_net_key
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if *last != current_key {
-            *last = current_key;
-            self.network_generation.fetch_add(1, Ordering::AcqRel);
-            true
-        } else {
-            false
+        let changed = {
+            let mut last = self
+                .last_nat_net_key
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *last != current_key {
+                *last = current_key;
+                self.network_generation.fetch_add(1, Ordering::AcqRel);
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            crate::net_iface::clear_dns_bypass_cache();
         }
+        changed
     }
 
     pub(super) fn push_device_status(&self, ev: DeviceStatusEvent) {

@@ -263,6 +263,7 @@ fn dial_tcp_and_signal_stop_interrupt_promptly_without_waiting_on_writer_lock() 
         pending_connects: Mutex::new(HashMap::new()),
         pending_tcp_punch_requests: Mutex::new(VecDeque::new()),
         pending_tcp_punch_coords: Mutex::new(HashMap::new()),
+        tcp_punch_offer_history: Mutex::new(HashMap::new()),
         tcp_punch_cv: Condvar::new(),
         signal_conn_gen: AtomicU64::new(1),
         network_generation: AtomicU64::new(0),

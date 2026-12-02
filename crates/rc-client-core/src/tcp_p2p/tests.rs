@@ -1061,3 +1061,32 @@ fn attempt_tcp_p2p_mtls_e2e_roundtrip_and_device_id_mismatch_rejection() {
         "unexpected host error: {host_err}"
     );
 }
+
+#[test]
+fn tcp_punch_does_not_fallback_to_ephemeral_port_on_same_target_across_waves() {
+    // 构造不可达保留网段（TEST-NET-3）作为对端目标，使第 1 波 connect 停留在 pending_dials，
+    // 验证第 2/3 波跳过已在途目标、不触发 EADDRINUSE 回退临时源端口 0 浪费 syn_sent。
+    let candidates = TcpP2pCandidates {
+        session_id: "sess-tcp-no-ephemeral-fallback".to_string(),
+        punch_secret: TEST_SECRET_HEX.to_string(),
+        self_public_addrs: vec!["198.51.100.1:40000".to_string()],
+        peer_public_tcp_addrs: vec!["203.0.113.55:50000".to_string()],
+        ..TcpP2pCandidates::default()
+    };
+
+    let err = punch_tcp_pair(
+        P2pRole::Client,
+        &candidates,
+        Duration::from_millis(1_850),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect_err("blackhole peer must time out");
+
+    assert_eq!(err.cause, P2pFailCause::TcpPunchTimeout);
+    // preopen(1) + wave0(50000: 1) + wave1(50001: 1, 50000 skipped!) + wave2(50002: 1, 50000 skipped!) <= 4
+    assert!(
+        err.syn_sent <= 4,
+        "in-flight target must not be re-dialed across waves with ephemeral port fallback, got syn_sent={}",
+        err.syn_sent
+    );
+}

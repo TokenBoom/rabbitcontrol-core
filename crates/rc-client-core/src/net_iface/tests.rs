@@ -310,3 +310,127 @@ fn apply_outbound_interface_invokes_registered_platform_binder_first() {
     apply_outbound_interface(&sock, &iface, false).expect("platform binder should succeed");
     assert!(called.load(Ordering::SeqCst));
 }
+
+#[test]
+fn dns_bypass_encode_and_parse_filters_fake_ip_and_extracts_public_a() {
+    let q = encode_dns_a_query("rustdesk.42cloud.cn", 0xABCD).expect("valid domain must encode");
+    assert_eq!(&q[0..2], &[0xAB, 0xCD]);
+    assert_eq!(&q[2..4], &[0x01, 0x00]); // RD=1
+    assert_eq!(&q[4..6], &[0x00, 0x01]); // QDCOUNT=1
+    assert!(encode_dns_a_query("", 1).is_none());
+    assert!(encode_dns_a_query("bad host name", 1).is_none());
+
+    // 构造带压缩指针的 DNS 响应：第 1 条 A 记录为 Fake-IP 198.18.0.42（必须过滤），第 2 条为真实公网 82.157.235.85。
+    let mut resp = Vec::new();
+    resp.extend_from_slice(&0xABCDu16.to_be_bytes()); // ID
+    resp.extend_from_slice(&0x8180u16.to_be_bytes()); // QR=1, RD=1, RA=1, RCODE=0
+    resp.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+    resp.extend_from_slice(&2u16.to_be_bytes()); // ANCOUNT=2
+    resp.extend_from_slice(&0u16.to_be_bytes());
+    resp.extend_from_slice(&0u16.to_be_bytes());
+    // Question section (copied from query after 12-byte header)
+    resp.extend_from_slice(&q[12..]);
+    // Answer 1: compressed name 0xC00C, TYPE=A(1), CLASS=IN(1), TTL=60, RDLEN=4, 198.18.0.42 (Fake-IP)
+    resp.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 198, 18, 0, 42]);
+    // Answer 2: compressed name 0xC00C, TYPE=A(1), CLASS=IN(1), TTL=60, RDLEN=4, 82.157.235.85 (real IP)
+    resp.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 82, 157, 235, 85]);
+
+    assert_eq!(
+        parse_dns_a_response(&resp, 0xABCD),
+        vec![Ipv4Addr::new(82, 157, 235, 85)]
+    );
+    // 事务 ID 不匹配时必须拒绝
+    assert!(parse_dns_a_response(&resp, 0x1234).is_empty());
+}
+
+#[test]
+fn physical_bypass_candidates_returns_all_physical_ifaces_in_priority_order() {
+    let snap = InterfaceSnapshot {
+        interfaces: vec![
+            NetworkInterface {
+                name: "utun11".to_string(),
+                index: Some(31),
+                kind: InterfaceKind::ProxyFakeTun,
+                ipv4s: vec![Ipv4Addr::new(198, 18, 0, 1)],
+                global_ipv6s: Vec::new(),
+            },
+            NetworkInterface {
+                name: "en0".to_string(),
+                index: None,
+                kind: InterfaceKind::Physical,
+                ipv4s: vec![Ipv4Addr::new(192, 168, 50, 10)],
+                global_ipv6s: Vec::new(),
+            },
+            NetworkInterface {
+                name: "en1".to_string(),
+                index: Some(14),
+                kind: InterfaceKind::Physical,
+                ipv4s: vec![Ipv4Addr::new(172, 20, 10, 2)],
+                global_ipv6s: Vec::new(),
+            },
+            NetworkInterface {
+                name: "en5".to_string(),
+                index: Some(7),
+                kind: InterfaceKind::Physical,
+                ipv4s: vec![Ipv4Addr::new(172, 20, 10, 3)],
+                global_ipv6s: Vec::new(),
+            },
+        ],
+        default_route_iface: Some("utun11".to_string()),
+        default_route_kind: Some(InterfaceKind::ProxyFakeTun),
+        dropped_fake_tun_ips: vec![Ipv4Addr::new(198, 18, 0, 1)],
+        dropped_bridge_ifaces: Vec::new(),
+    };
+
+    let cands = physical_bypass_candidates(&snap, Some(NatType::ApdmRandom));
+    let names: Vec<&str> = cands.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, vec!["en1", "en5", "en0"]);
+
+    // 超过 MAX_PHYSICAL_BYPASS_CANDIDATES（3）个物理网卡时必须截断上限，且 to_local_interface 跳过首位 Fake-IP。
+    let mut big_snap = snap.clone();
+    big_snap.interfaces.push(NetworkInterface {
+        name: "en9".to_string(),
+        index: Some(9),
+        kind: InterfaceKind::Physical,
+        ipv4s: vec![Ipv4Addr::new(198, 18, 0, 99), Ipv4Addr::new(10, 0, 0, 9)],
+        global_ipv6s: Vec::new(),
+    });
+    big_snap.interfaces.push(NetworkInterface {
+        name: "en10".to_string(),
+        index: Some(10),
+        kind: InterfaceKind::Physical,
+        ipv4s: vec![Ipv4Addr::new(10, 0, 0, 10)],
+        global_ipv6s: Vec::new(),
+    });
+    let capped = physical_bypass_candidates(&big_snap, Some(NatType::ApdmRandom));
+    assert_eq!(capped.len(), MAX_PHYSICAL_BYPASS_CANDIDATES);
+    assert_eq!(
+        big_snap.interfaces[4].to_local_interface().ipv4,
+        Some(Ipv4Addr::new(10, 0, 0, 9)),
+        "to_local_interface must pick first non-Fake-IPv4"
+    );
+
+    // timeout=0 与纯 IPv6 接口调用 resolve_ipv4_on_interface 必须 0 阻塞快速返回 None。
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let v6_only = LocalInterface {
+        name: "en6".to_string(),
+        index: Some(6),
+        ipv4: None,
+        ipv6: Some("2001:db8::6".parse().unwrap()),
+    };
+    let t0 = std::time::Instant::now();
+    assert_eq!(
+        resolve_ipv4_on_interface(
+            "example.invalid",
+            &v6_only,
+            std::time::Duration::from_millis(500),
+            &cancel,
+            None
+        ),
+        None
+    );
+    assert!(
+        t0.elapsed() < std::time::Duration::from_millis(50),
+        "IPv6-only interface must fail-fast without waiting full DNS timeout"
+    );
+}

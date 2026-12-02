@@ -80,7 +80,7 @@ impl TcpOsErrorCounts {
     }
 }
 
-fn is_host_or_net_unreach(err: &io::Error) -> bool {
+pub(super) fn is_host_or_net_unreach(err: &io::Error) -> bool {
     #[cfg(any(
         target_vendor = "apple",
         target_os = "freebsd",
@@ -89,15 +89,15 @@ fn is_host_or_net_unreach(err: &io::Error) -> bool {
         target_os = "netbsd"
     ))]
     {
-        matches!(err.raw_os_error(), Some(51 | 65))
+        matches!(err.raw_os_error(), Some(50 | 51 | 64 | 65))
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        matches!(err.raw_os_error(), Some(101 | 113))
+        matches!(err.raw_os_error(), Some(100 | 101 | 112 | 113))
     }
     #[cfg(windows)]
     {
-        matches!(err.raw_os_error(), Some(10051 | 10065))
+        matches!(err.raw_os_error(), Some(10050 | 10051 | 10064 | 10065))
     }
     #[cfg(not(any(
         target_vendor = "apple",

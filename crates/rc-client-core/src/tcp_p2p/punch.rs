@@ -25,9 +25,9 @@ use super::handshake::{
     ArbitrationShared, OutboundAttempt, PendingDial, PollDialResult,
 };
 use super::types::{
-    TcpOsErrorCounts, TcpP2pCandidates, TcpP2pConnection, TcpP2pError, TcpPunchMetrics,
-    TcpPunchedStream, TcpWinnerSource, MAX_INCOMING_TCP_PROBES, MAX_TCP_OUTBOUND_SYNS,
-    MAX_TCP_START_AFTER_MS, MAX_TCP_TARGETS, TCP_PUNCH_WAVE_OFFSETS_MS,
+    is_host_or_net_unreach, TcpOsErrorCounts, TcpP2pCandidates, TcpP2pConnection, TcpP2pError,
+    TcpPunchMetrics, TcpPunchedStream, TcpWinnerSource, MAX_INCOMING_TCP_PROBES,
+    MAX_TCP_OUTBOUND_SYNS, MAX_TCP_START_AFTER_MS, MAX_TCP_TARGETS, TCP_PUNCH_WAVE_OFFSETS_MS,
 };
 
 /// 主事件循环轮询步长（兼顾低延迟 accept / connect 收敛与及时取消）。
@@ -282,6 +282,7 @@ fn punch_tcp_pair_detailed(
         punch_deadline,
         local_stop: AtomicBool::new(false),
         winner_claimed: AtomicBool::new(false),
+        client_select_lock: Mutex::new(()),
         rcpt_ok: AtomicU32::new(0),
         rcpt_bad: AtomicU32::new(0),
         winner: Mutex::new(None),
@@ -293,6 +294,7 @@ fn punch_tcp_pair_detailed(
     let mut preopen_done = false;
     let mut next_wave_idx: usize = 0;
     let mut pending_dials: Vec<PendingDial> = Vec::new();
+    let mut dead_ips: HashSet<std::net::IpAddr> = HashSet::new();
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
     let mut fatal_bind_err: Option<TcpP2pError> = None;
 
@@ -376,6 +378,9 @@ fn punch_tcp_pair_detailed(
                             // 避免随后第 1 波使用同一 local_port 拨号同一目标时冲突。
                             drop(dial);
                         }
+                        Ok(OutboundAttempt::Unreachable) => {
+                            dead_ips.insert(pub_addr.ip());
+                        }
                         Ok(OutboundAttempt::Failed) => {}
                         Err(err) => {
                             fatal_bind_err = Some(err);
@@ -400,6 +405,11 @@ fn punch_tcp_pair_detailed(
                 if syn_sent >= MAX_TCP_OUTBOUND_SYNS || shared.is_stopped(&cancel) {
                     break;
                 }
+                if dead_ips.contains(&target.ip())
+                    || pending_dials.iter().any(|d| d.target() == target)
+                {
+                    continue;
+                }
                 match start_outbound_connect(
                     target,
                     local_port,
@@ -420,6 +430,9 @@ fn punch_tcp_pair_detailed(
                     }
                     Ok(OutboundAttempt::Pending(dial)) => {
                         pending_dials.push(dial);
+                    }
+                    Ok(OutboundAttempt::Unreachable) => {
+                        dead_ips.insert(target.ip());
                     }
                     Ok(OutboundAttempt::Failed) => {}
                     Err(err) => {
@@ -452,7 +465,10 @@ fn punch_tcp_pair_detailed(
                         &cancel,
                     );
                 }
-                Ok(PollDialResult::Failed(err)) => {
+                Ok(PollDialResult::Failed(target, err)) => {
+                    if is_host_or_net_unreach(&err) {
+                        dead_ips.insert(target.ip());
+                    }
                     os_err.record(&err);
                 }
             }
