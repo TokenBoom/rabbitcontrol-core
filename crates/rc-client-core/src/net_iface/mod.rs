@@ -117,6 +117,114 @@ pub struct RawNetworkInterface {
     pub kind_hint: Option<InterfaceKind>,
 }
 
+fn kind_hint_precedence(kind: InterfaceKind) -> u8 {
+    match kind {
+        InterfaceKind::Physical => 0,
+        InterfaceKind::OverlayVpn => 1,
+        InterfaceKind::ContainerBridge => 2,
+        InterfaceKind::ProxyFakeTun => 3,
+    }
+}
+
+fn merge_kind_hint(
+    current: Option<InterfaceKind>,
+    incoming: Option<InterfaceKind>,
+) -> Option<InterfaceKind> {
+    match (current, incoming) {
+        (Some(a), Some(b)) => {
+            if kind_hint_precedence(b) > kind_hint_precedence(a) {
+                Some(b)
+            } else {
+                Some(a)
+            }
+        }
+        (a, b) => a.or(b),
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawNetworkInterfaceDto {
+    name: String,
+    #[serde(default)]
+    index: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "crate::platform::deserialize_null_default"
+    )]
+    ipv4s: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::platform::deserialize_null_default"
+    )]
+    global_ipv6s: Vec<String>,
+    #[serde(default)]
+    kind_hint: Option<String>,
+}
+
+fn parse_kind_hint_str(raw: &str) -> Option<InterfaceKind> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "physical" => Some(InterfaceKind::Physical),
+        "overlay_vpn" | "overlayvpn" | "vpn" => Some(InterfaceKind::OverlayVpn),
+        "proxy_fake_tun" | "proxyfaketun" => Some(InterfaceKind::ProxyFakeTun),
+        "container_bridge" | "containerbridge" | "bridge" => Some(InterfaceKind::ContainerBridge),
+        _ => None,
+    }
+}
+
+fn parse_raw_json_ipv4(raw: &str) -> Option<Ipv4Addr> {
+    let trimmed = raw.trim().trim_start_matches('/');
+    let tok = trimmed.split('/').next()?.trim();
+    tok.parse::<Ipv4Addr>().ok()
+}
+
+fn parse_raw_json_ipv6(raw: &str) -> Option<Ipv6Addr> {
+    let trimmed = raw.trim().trim_start_matches('/');
+    let no_cidr = trimmed.split('/').next()?.trim();
+    let unbracketed = no_cidr.trim_start_matches('[').trim_end_matches(']');
+    let no_zone = unbracketed.split('%').next()?.trim();
+    no_zone.parse::<Ipv6Addr>().ok()
+}
+
+/// 将跨语言宿主（iOS Swift / Android Kotlin 等）推送的网卡快照 JSON 数组解析为 [`RawNetworkInterface`] 列表。
+///
+/// JSON 字段（`camelCase`）：
+/// - `name`: 非空接口名称（空白项自动跳过）；
+/// - `index?`: 可选正整数接口索引（`0` 规范化为 `None`）；
+/// - `ipv4s?`: 可选 IPv4 字符串数组（兼容缺省、显式 `null`、带 `/prefix` CIDR 及 Java `InetAddress.toString()` 前导 `/`）；
+/// - `globalIpv6s?`: 可选 IPv6 字符串数组（兼容缺省、显式 `null`、方括号、`%zone`、`/prefix` 及前导 `/`）；
+/// - `kindHint?`: 可选分类提示（`"physical"` / `"overlay_vpn"` / `"proxy_fake_tun"` / `"container_bridge"`）。
+pub fn parse_raw_interfaces_json(json: &str) -> Result<Vec<RawNetworkInterface>, String> {
+    let items: Vec<RawNetworkInterfaceDto> =
+        serde_json::from_str(json).map_err(|e| format!("invalid network interfaces json: {e}"))?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let name = item.name.trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let ipv4s: Vec<Ipv4Addr> = item
+            .ipv4s
+            .iter()
+            .filter_map(|s| parse_raw_json_ipv4(s))
+            .collect();
+        let global_ipv6s: Vec<Ipv6Addr> = item
+            .global_ipv6s
+            .iter()
+            .filter_map(|s| parse_raw_json_ipv6(s))
+            .collect();
+        let kind_hint = item.kind_hint.as_deref().and_then(parse_kind_hint_str);
+        out.push(RawNetworkInterface {
+            name,
+            index: item.index.filter(|&n| n != 0),
+            ipv4s,
+            global_ipv6s,
+            kind_hint,
+        });
+    }
+    Ok(out)
+}
+
 /// 将平台钩子采集的 [`RawNetworkInterface`] 列表规范化、去重合并并按统一四层规则分类。
 pub fn normalize_raw_interfaces(raw: Vec<RawNetworkInterface>) -> Vec<NetworkInterface> {
     struct Acc {
@@ -155,9 +263,7 @@ pub fn normalize_raw_interfaces(raw: Vec<RawNetworkInterface>) -> Vec<NetworkInt
         if acc.index.is_none() {
             acc.index = valid_index;
         }
-        if acc.kind_hint.is_none() {
-            acc.kind_hint = item.kind_hint;
-        }
+        acc.kind_hint = merge_kind_hint(acc.kind_hint, item.kind_hint);
         for v4 in item.ipv4s {
             push_unique_v4_enumerable(&mut acc.ipv4s, v4);
         }
@@ -171,11 +277,24 @@ pub fn normalize_raw_interfaces(raw: Vec<RawNetworkInterface>) -> Vec<NetworkInt
     accs.into_iter()
         .filter(|a| !a.ipv4s.is_empty() || !a.global_ipv6s.is_empty())
         .map(|a| {
+            let has_fake_ip = a.ipv4s.iter().any(|&ip| is_proxy_fake_tun_ipv4(ip));
             let auto_kind = classify_interface(&a.name, &a.ipv4s);
-            let kind = if auto_kind == InterfaceKind::ProxyFakeTun {
+            let kind = if auto_kind == InterfaceKind::ProxyFakeTun
+                || (has_fake_ip
+                    && matches!(
+                        a.kind_hint,
+                        Some(InterfaceKind::OverlayVpn | InterfaceKind::ProxyFakeTun)
+                    )) {
                 InterfaceKind::ProxyFakeTun
             } else {
-                a.kind_hint.unwrap_or(auto_kind)
+                match (auto_kind, a.kind_hint) {
+                    (
+                        InterfaceKind::ContainerBridge | InterfaceKind::OverlayVpn,
+                        Some(InterfaceKind::Physical) | None,
+                    ) => auto_kind,
+                    (_, Some(hint)) => hint,
+                    (_, None) => auto_kind,
+                }
             };
             NetworkInterface {
                 name: a.name,
@@ -851,15 +970,19 @@ fn discover_os_interfaces_builtin() -> Vec<NetworkInterface> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         // 非 UTF-8 OEM 代码页（如中文 Windows CP936/GBK）下先切 UTF-8 代码页再运行 ipconfig，
-        // 避免中文适配器名与标签被 from_utf8_lossy 解为乱码；同时设置 CREATE_NO_WINDOW 避免无控制台 GUI 闪黑窗。
+        // 避免中文适配器名与标签被 from_utf8_lossy 解为乱码；加 `/D` 禁用注册表 AutoRun 防 stdout 污染，
+        // 同时设置 CREATE_NO_WINDOW 避免无控制台 GUI 闪黑窗。若结果为空则回落直调 ipconfig。
         if let Ok(output) = Command::new("cmd")
-            .args(["/C", "chcp 65001 >nul & ipconfig"])
+            .args(["/D", "/C", "chcp 65001 >nul 2>nul & ipconfig"])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
         {
             if output.status.success() {
                 let text = String::from_utf8_lossy(&output.stdout);
-                return parse_windows_ipconfig(&text);
+                let parsed = parse_windows_ipconfig(&text);
+                if !parsed.is_empty() {
+                    return parsed;
+                }
             }
         }
         if let Ok(output) = Command::new("ipconfig")

@@ -559,3 +559,101 @@ fn parse_windows_ipconfig_skips_chinese_banner_and_parses_utf8_adapters() {
     assert_eq!(parsed[1].kind, InterfaceKind::ContainerBridge);
     assert_eq!(parsed[2].kind, InterfaceKind::ProxyFakeTun);
 }
+
+#[test]
+fn normalize_raw_interfaces_enforces_fake_ip_and_blocks_physical_downgrade() {
+    let normalized = normalize_raw_interfaces(vec![
+        // 非 VPN 命名的代理 TUN，混合 198.18.0.1 + 10.0.0.1 且宿主传 OverlayVpn：必须强制 ProxyFakeTun
+        RawNetworkInterface {
+            name: "Meta".to_string(),
+            index: Some(11),
+            ipv4s: vec![Ipv4Addr::new(198, 18, 0, 1), Ipv4Addr::new(10, 0, 0, 1)],
+            global_ipv6s: Vec::new(),
+            kind_hint: Some(InterfaceKind::OverlayVpn),
+        },
+        // 平台粗粒度将以太网驱动标为 Physical，不得覆盖核心识别的 ContainerBridge / OverlayVpn
+        RawNetworkInterface {
+            name: "vEthernet (WSL)".to_string(),
+            index: Some(12),
+            ipv4s: vec![Ipv4Addr::new(172, 24, 0, 1)],
+            global_ipv6s: Vec::new(),
+            kind_hint: Some(InterfaceKind::Physical),
+        },
+        RawNetworkInterface {
+            name: "ZeroTier One [abcd]".to_string(),
+            index: Some(13),
+            ipv4s: vec![Ipv4Addr::new(10, 147, 17, 5)],
+            global_ipv6s: Vec::new(),
+            kind_hint: Some(InterfaceKind::Physical),
+        },
+        // 同名分条上报：先 Physical 后 OverlayVpn，应取更严格分类提示
+        RawNetworkInterface {
+            name: "公司网卡".to_string(),
+            index: Some(14),
+            ipv4s: vec![Ipv4Addr::new(100, 64, 1, 2)],
+            global_ipv6s: Vec::new(),
+            kind_hint: Some(InterfaceKind::Physical),
+        },
+        RawNetworkInterface {
+            name: "公司网卡".to_string(),
+            index: None,
+            ipv4s: vec![Ipv4Addr::new(100, 64, 1, 3)],
+            global_ipv6s: Vec::new(),
+            kind_hint: Some(InterfaceKind::OverlayVpn),
+        },
+    ]);
+
+    assert_eq!(normalized.len(), 4);
+    assert_eq!(normalized[0].kind, InterfaceKind::ProxyFakeTun);
+    assert_eq!(normalized[1].kind, InterfaceKind::ContainerBridge);
+    assert_eq!(normalized[2].kind, InterfaceKind::OverlayVpn);
+    assert_eq!(normalized[3].kind, InterfaceKind::OverlayVpn);
+    assert_eq!(
+        normalized[3].ipv4s,
+        vec![Ipv4Addr::new(100, 64, 1, 2), Ipv4Addr::new(100, 64, 1, 3)]
+    );
+}
+
+#[test]
+fn parse_raw_interfaces_json_handles_explicit_nulls_java_leading_slash_and_zones() {
+    let payload = r#"[
+        {
+            "name": "wlan0",
+            "index": 15,
+            "ipv4s": ["/192.168.50.77", "10.0.0.5/24"],
+            "globalIpv6s": null,
+            "kindHint": "physical"
+        },
+        {
+            "name": "rmnet0",
+            "index": 0,
+            "ipv4s": null,
+            "globalIpv6s": ["/[240e:1234::77%rmnet0]/64"],
+            "kindHint": "physical"
+        },
+        {
+            "name": "   ",
+            "index": 99,
+            "ipv4s": ["10.1.1.1"]
+        }
+    ]"#;
+    let raw = parse_raw_interfaces_json(payload).expect("valid json");
+    assert_eq!(raw.len(), 2);
+    assert_eq!(raw[0].name, "wlan0");
+    assert_eq!(raw[0].index, Some(15));
+    assert_eq!(
+        raw[0].ipv4s,
+        vec![Ipv4Addr::new(192, 168, 50, 77), Ipv4Addr::new(10, 0, 0, 5)]
+    );
+    assert!(raw[0].global_ipv6s.is_empty());
+    assert_eq!(raw[0].kind_hint, Some(InterfaceKind::Physical));
+
+    assert_eq!(raw[1].name, "rmnet0");
+    assert_eq!(raw[1].index, None);
+    assert!(raw[1].ipv4s.is_empty());
+    assert_eq!(
+        raw[1].global_ipv6s,
+        vec!["240e:1234::77".parse::<Ipv6Addr>().unwrap()]
+    );
+    assert!(parse_raw_interfaces_json("not-json").is_err());
+}

@@ -337,6 +337,42 @@ pub(super) fn punch_udp_pair_with_lease_diagnosed(
             }
         }
 
+        // 若本轮即将执行 Wave 4 辅口原位轮换，先最后收割一次旧辅口收包队列，
+        // 避免清空 Wave 1–3 套接字前丢弃最后 5ms POLL_STEP 内抵达的有效回包。
+        if !state.wave4_done
+            && state.wave4_at.is_some_and(|t| now >= t)
+            && !state.aux_sockets.is_empty()
+        {
+            if let Some((win_idx, peer_addr)) =
+                drain_aux_sockets_rx(&mut recv_buf, &ctx, &target_canons, &mut state)
+            {
+                let winner = state.aux_sockets.swap_remove(win_idx);
+                drop(state.aux_sockets);
+                drop(socket);
+                drop(port_lease);
+                let elapsed = start.elapsed();
+                state.telemetry.tx_peak_pps = budget.peak_pps();
+                state.telemetry.budget_capped |= budget.was_capped();
+                emit_udp_done_log(
+                    role,
+                    candidates,
+                    P2pFailCause::Ok,
+                    elapsed,
+                    &state.telemetry,
+                    Some(peer_addr),
+                );
+                return Ok((
+                    PunchedSocket {
+                        socket: winner.socket,
+                        peer_addr,
+                        elapsed,
+                        port_lease: None,
+                    },
+                    state.telemetry,
+                ));
+            }
+        }
+
         // 处理分阶段/多波次状态迁移（仅在未确认对端前切换/滚动释放）
         advance_punch_phase(&ctx, &mut state, now);
         // 批量创建辅助 socket 可能耗时数毫秒，发包前重新采样当前时钟，防止双轨间出现时间倒流。

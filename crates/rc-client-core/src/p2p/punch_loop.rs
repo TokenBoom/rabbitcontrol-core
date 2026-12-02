@@ -688,6 +688,7 @@ pub(super) fn advance_punch_phase(
             if state.scan_targets.is_empty()
                 && !state.wave2_done
                 && elapsed >= CONE_SCAN_PREOPEN_DELAY
+                && ctx.budget_cfg.max_total_pkts > ctx.budget_cfg.max_phase1_pkts
             {
                 state.scan_targets = state.wave1_scan_targets.clone();
                 state.pred_cursor = 0;

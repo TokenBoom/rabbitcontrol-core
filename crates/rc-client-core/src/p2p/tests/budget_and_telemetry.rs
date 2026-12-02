@@ -1738,3 +1738,55 @@ fn simulated_nf_conntrack_inbound_poisoning_nat_recovers_via_wave4_fresh_rotatio
     assert!(host_valid_rx >= 1);
     assert!(state.telemetry.rx_ack >= 1);
 }
+
+#[test]
+fn cone_scan_phase1_only_cooldown_does_not_load_preopen_scan_targets() {
+    let target: SocketAddr = "127.0.0.1:45001".parse().unwrap();
+    let targets = [target];
+    let wave1: Vec<SocketAddr> = (46000..46064)
+        .map(|p| SocketAddr::from(([127, 0, 0, 1], p)))
+        .collect();
+    let strategy = PunchStrategy::TwoWaveConeScan {
+        wave1_targets: wave1,
+        wave2_targets: Vec::new(),
+    };
+    let candidates = P2pCandidates {
+        session_id: "sess-cone-phase1-only".to_string(),
+        peer_public_addr: Some(target.to_string()),
+        ..Default::default()
+    };
+    let cfg = PunchBudgetConfig::phase1_only();
+    let budget = Arc::new(SharedPunchRateBudget::new(cfg));
+    let cancel = AtomicBool::new(false);
+    let punch_start = Instant::now();
+    let ctx = PunchLoopCtx {
+        role: P2pRole::Host,
+        expected_role: P2pRole::Client,
+        candidates: &candidates,
+        targets: &targets,
+        socket_is_ipv6: false,
+        has_ipv4: true,
+        strategy: &strategy,
+        timeout: Duration::from_secs(4),
+        punch_start,
+        deadline: punch_start + Duration::from_secs(4),
+        p2b_start_at: punch_start + Duration::from_secs(2),
+        p2b_swap_at: None,
+        budget,
+        budget_cfg: cfg,
+        cancel: &cancel,
+    };
+    let mut target_canons = HashSet::from([target]);
+    let mut state = init_punch_loop_state(
+        &ctx,
+        Duration::from_secs(4),
+        &mut target_canons,
+        PunchTelemetry::default(),
+    );
+
+    advance_punch_phase(&ctx, &mut state, punch_start + Duration::from_millis(200));
+    assert!(
+        state.scan_targets.is_empty(),
+        "phase1_only cooldown must not load pre-open scan targets at 150ms"
+    );
+}
