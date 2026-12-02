@@ -479,6 +479,10 @@ impl Transport for BridgeTransport {
         self.inner.tx_queued_bytes()
     }
 
+    fn tx_queued_idr_bytes(&self) -> usize {
+        self.inner.tx_queued_idr_bytes()
+    }
+
     fn tx_dropped_datagrams(&self) -> u64 {
         self.inner.tx_dropped_datagrams()
     }
@@ -560,6 +564,10 @@ impl Transport for LanQuicTransport {
 
     fn tx_queued_bytes(&self) -> usize {
         self.transport.tx_queued_bytes()
+    }
+
+    fn tx_queued_idr_bytes(&self) -> usize {
+        self.transport.tx_queued_idr_bytes()
     }
 
     fn tx_dropped_datagrams(&self) -> u64 {

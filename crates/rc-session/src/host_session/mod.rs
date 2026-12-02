@@ -63,7 +63,9 @@ use crate::{SessionClock, SessionState, StopReason};
 
 use control::HostTransportPollOutcome;
 use handshake::PendingAuth;
-use stream_reconfig::{compute_pacing_rate_bps, stamp_and_track_datagrams};
+#[cfg(test)]
+use stream_reconfig::compute_pacing_rate_bps;
+use stream_reconfig::{compute_pacing_rate_bps_for_loss, stamp_and_track_datagrams};
 
 /// 被控端应用层客户端失活看门狗推荐超时（微秒）：8s 无任何对端可靠控制/输入消息即判为断链。
 ///
@@ -293,8 +295,14 @@ pub struct HostSession {
     fec_smoothed_loss: f32,
     /// 最近一拍从传输层采样的即时丢包率缓存（避免同拍内重复获取 Quinn 全局连接锁）。
     last_tx_loss_rate: f32,
-    /// 自适应 XOR FEC 死区滞回状态（`true` 时允许发冗余包，`<= 0.5%` 退出，`>= 1.0%` 开启）。
+    /// 自适应 XOR FEC 死区滞回状态（`true` 时允许发冗余包，`<= 0.05%` 退出，`>= 0.20%` 开启）。
     fec_active: bool,
+    /// 最近一次已下发给传输层 Pacer 的平滑发送速率（bps），避免每拍重复加锁刷新。
+    last_applied_pacing_bps: u64,
+    /// 最近一次发出 IDR 关键帧的会话钟时刻（u32 微秒，用于防两张大 IDR 在 Pacer 中碰撞淘汰）。
+    last_idr_sent_at: Option<u32>,
+    /// 当 Pacer 仍有上一张在途大 IDR 尚未排空时收到重复 `IdrRequest`，先暂存合并待排空后再触发。
+    deferred_idr_request: bool,
 }
 
 impl Drop for HostSession {
@@ -408,6 +416,9 @@ impl HostSession {
             fec_smoothed_loss: 0.0,
             last_tx_loss_rate: 0.0,
             fec_active: false,
+            last_applied_pacing_bps: 0,
+            last_idr_sent_at: None,
+            deferred_idr_request: false,
         })
     }
 
@@ -504,6 +515,9 @@ impl HostSession {
             fec_smoothed_loss: 0.0,
             last_tx_loss_rate: 0.0,
             fec_active: false,
+            last_applied_pacing_bps: 0,
+            last_idr_sent_at: None,
+            deferred_idr_request: false,
         })
     }
 
@@ -622,15 +636,39 @@ impl HostSession {
             if !self.media_paused {
                 let effective_fec_loss = self.update_fec_loss_rate();
                 let effective_payload = self.effective_max_packet_payload();
-                let pacing_bps = compute_pacing_rate_bps(self.current_bitrate_bps());
-                // 仅在具备实时 RTT 与 Pacer 的传输（QUIC）上启用编码前 12ms 排队背压（48–96 KiB）：
-                // 严格低于 Pacer 192–384 KiB 队满阈值至少 96 KiB，确保 3-deep 硬件在途编码帧全部完整入队排空、
-                // 绝不触碰 Pacer 淘汰墙破坏参考链；TCP 中继由 RelayBitrateController 独立观察 256 KiB 水位执行 AIMD。
+                let pacing_bps = compute_pacing_rate_bps_for_loss(
+                    self.current_bitrate_bps(),
+                    self.fec_smoothed_loss,
+                );
+                if !self.bw_probe_pacing_boost && pacing_bps != self.last_applied_pacing_bps {
+                    if let Some(t) = self.transport.as_mut() {
+                        t.set_pacing_rate(pacing_bps);
+                    }
+                    self.last_applied_pacing_bps = pacing_bps;
+                }
+                let queued_idr_bytes = self
+                    .transport
+                    .as_ref()
+                    .map_or(0, |t| t.tx_queued_idr_bytes());
+                if self.deferred_idr_request && queued_idr_bytes == 0 {
+                    self.deferred_idr_request = false;
+                    if let Some(p) = self.pipeline.as_mut() {
+                        p.request_idr();
+                        self.idr_requests_forwarded_total =
+                            self.idr_requests_forwarded_total.saturating_add(1);
+                    }
+                }
+                // 仅在具备实时 RTT 与 Pacer 的传输（QUIC）上启用编码前 12ms 排队背压（16–96 KiB）：
+                // 下限随低速丢包降速（12–20 Mbps，Pacer 队满墙 64–80 KiB）等比下探至 16 KiB，
+                // 确保 3-deep 硬件在途编码帧全部完整入队排空、绝不触碰 Pacer 淘汰墙破坏参考链；
+                // 在途大 IDR 尚未排空至 <=24 KiB 前暂缓新 P 帧，避免 P 帧追尾撞爆接收端 3 槽。
                 let tx_backpressure_threshold = ((pacing_bps / 8).saturating_mul(12) / 1000)
-                    .clamp(48 * 1024, 96 * 1024)
+                    .clamp(16 * 1024, 96 * 1024)
                     as usize;
                 let tx_congested = self.transport.as_ref().is_some_and(|t| {
-                    t.has_live_rtt() && t.tx_queued_bytes() >= tx_backpressure_threshold
+                    t.has_live_rtt()
+                        && (t.tx_queued_bytes() >= tx_backpressure_threshold
+                            || queued_idr_bytes > 24 * 1024)
                 });
                 let produced = match self.pipeline.as_mut() {
                     Some(p) => {
@@ -664,6 +702,10 @@ impl HostSession {
                     //（reliable 流，一个跨多片的 IDR 只一条）——client 据此做
                     // 去抖与超时复核。只有实际送出数据报才发 Ack，连接已死时后续 ack 无处可去，停止。
                     if report.datagrams_sent > 0 {
+                        if !idr_seqs.is_empty() {
+                            self.last_idr_sent_at = Some((self.clock)());
+                            self.deferred_idr_request = false;
+                        }
                         for seq in idr_seqs {
                             let mut buf = Vec::new();
                             ControlMessage::IdrAck { frame_seq: seq.0 }.encode(&mut buf);
@@ -686,10 +728,14 @@ impl HostSession {
         }
 
         if self.bw_probe_pacing_boost {
-            let restore_bps = compute_pacing_rate_bps(self.current_bitrate_bps());
+            let restore_bps = compute_pacing_rate_bps_for_loss(
+                self.current_bitrate_bps(),
+                self.fec_smoothed_loss,
+            );
             if let Some(t) = self.transport.as_mut() {
                 if t.tx_queued_bytes() == 0 {
                     t.set_pacing_rate(restore_bps);
+                    self.last_applied_pacing_bps = restore_bps;
                     self.bw_probe_pacing_boost = false;
                 }
             }

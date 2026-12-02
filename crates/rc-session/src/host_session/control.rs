@@ -11,7 +11,7 @@ use crate::clipboard::{
 use crate::proto::{AudioFramePacket, ByeReason, ControlMessage, ToolPermissions};
 use crate::SessionState;
 
-use super::stream_reconfig::compute_pacing_rate_bps;
+use super::stream_reconfig::compute_pacing_rate_bps_for_loss;
 use super::{HostSession, HostTickReport};
 
 /// 工具复用接收队列有界容量上限（可靠通道绝不静默丢帧，满时返回协议错误）。
@@ -339,20 +339,35 @@ impl HostSession {
             }),
             ControlMessage::IdrRequest { reason } => {
                 const STATIC_WATCHDOG_SUPPRESS_US: u32 = 450_000;
+                const IN_FLIGHT_IDR_DEFER_MAX_US: u32 = 350_000;
                 self.idr_requests_received_total += 1;
                 let current_tx_dropped = self
                     .transport
                     .as_ref()
                     .map_or(0, |t| t.tx_dropped_datagrams());
+                let now_us = (self.clock)();
                 let suppress_static_watchdog = reason == crate::proto::IdrReason::WatchdogStall
                     && self.last_frame_sent_at.is_some_and(|last_sent| {
-                        (self.clock)().wrapping_sub(last_sent) >= STATIC_WATCHDOG_SUPPRESS_US
+                        now_us.wrapping_sub(last_sent) >= STATIC_WATCHDOG_SUPPRESS_US
                             && current_tx_dropped == self.last_frame_sent_tx_dropped
                     });
+                let idr_draining_in_pacer = self
+                    .transport
+                    .as_ref()
+                    .is_some_and(|t| t.tx_queued_idr_bytes() > 0)
+                    && self.last_idr_sent_at.is_some_and(|sent_at| {
+                        now_us.wrapping_sub(sent_at) < IN_FLIGHT_IDR_DEFER_MAX_US
+                    });
                 if !suppress_static_watchdog {
-                    self.idr_requests_forwarded_total += 1;
-                    if let Some(p) = self.pipeline.as_mut() {
-                        p.request_idr();
+                    if idr_draining_in_pacer {
+                        // 上一张巨型 IDR 仍在 Pacer 中积极排空：暂存请求待排空后再触发，
+                        // 防止两张 300–400KB IDR 在 512 KiB Pacer 中迎头相撞引发 pacer_df 雪崩与 0fps。
+                        self.deferred_idr_request = true;
+                    } else {
+                        self.idr_requests_forwarded_total += 1;
+                        if let Some(p) = self.pipeline.as_mut() {
+                            p.request_idr();
+                        }
                     }
                 } else if let Some(last_seq) = self.last_sent_frame_seq {
                     // 静屏合法抑制：回发最近一次已发出帧序号的 `IdrAck`，让已完整收到该帧且未断链的控制端
@@ -504,7 +519,8 @@ impl HostSession {
             ));
         };
         let chunks = crate::probe::bw_probe_chunks(*probe_id, *total_bytes)?;
-        let cur_pacing = compute_pacing_rate_bps(self.current_bitrate_bps());
+        let cur_pacing =
+            compute_pacing_rate_bps_for_loss(self.current_bitrate_bps(), self.fec_smoothed_loss);
         let transport = self
             .transport
             .as_mut()

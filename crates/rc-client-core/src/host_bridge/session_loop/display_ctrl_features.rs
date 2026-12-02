@@ -333,6 +333,7 @@ impl SessionLoopCtx<'_> {
         if self.mouse_mode == HostMouseMode::Smart && prev_mode != HostMouseMode::Smart {
             self.last_cursor_visible = None;
             self.last_cursor_shape_id = None;
+            self.last_cursor_scale_pct = None;
             self.last_cursor_poll_at = Instant::now() - Duration::from_millis(50);
         }
         let reported_mode = self.mouse_mode.as_str();

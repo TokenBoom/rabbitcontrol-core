@@ -46,6 +46,15 @@ pub const REORDER_GRACE_US: u32 = 20_000;
 /// 单张 3K IDR 跨 150–250 个数据报且丢失代价高达 250 ms 重传黑窗，宽限适度放宽至 30 ms。
 pub const IDR_REORDER_GRACE_US: u32 = 30_000;
 
+/// 活跃在途 IDR 关键帧前序空洞停滞判定上限（微秒，80 ms）：
+/// 即使在 12–16 Mbps 丢包降速工况下，跨步交织 `stride=8` 单个超级块（48–80 包）也能在 66 ms 内发完其校验包；
+/// 若前序空洞持续超过 80 ms 仍未由重传或交织 FEC 补齐，则立即判死不再借尾部续包误杀新 P 帧。
+pub const IDR_PREFIX_STALL_GRACE_US: u32 = 80_000;
+
+/// 活跃在途 IDR 关键帧允许阻止后续 P 帧淘汰它的最大总停留时长（微秒，320 ms）：
+/// 覆盖 12 Mbps 降速档下单张 330KB+FEC 健康 IDR 的完整排空时长（~255 ms），同时防止异常长尾死占重组槽。
+pub const IDR_MAX_PROTECT_US: u32 = 320_000;
+
 /// 凑齐后交付的完整帧。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssembledFrame {
@@ -77,8 +86,81 @@ struct PartialFrame {
     received: u16,
     /// 首个分片到达时的采样时钟（微秒，来自 gc 注入，供 500ms 停滞上限用）
     first_seen_us: u32,
-    /// 最近一次收到新分片时的采样时钟（微秒，供 8ms 乱序宽限与活跃大 IDR 保护用）
+    /// 最近一次收到新分片时的采样时钟（微秒，供乱序宽限与活跃大 IDR 保护用）
     last_seen_us: u32,
+    /// 从 `0` 起连续已到达的分片前缀长度（用于识别大 IDR 前序永久缺片而尾部续包仍在刷新 `last_seen_us` 的“假活”场景）
+    contiguous_prefix: u16,
+    /// 已收到的最大分片序号（`highest_idx_seen > contiguous_prefix` 表示前缀处存在未填补空洞）
+    highest_idx_seen: u16,
+    /// `contiguous_prefix` 最近一次推进（或首次出现空洞）的采样时钟（微秒）
+    prefix_stalled_since_us: u32,
+}
+
+impl PartialFrame {
+    fn new(header: &MediaHeader, payload: &[u8], now_us: u32) -> Self {
+        let cnt = header.packet_cnt as usize;
+        let idx = header.packet_idx as usize;
+        let mut slots = vec![None; cnt];
+        slots[idx] = Some(payload.to_vec());
+        let contiguous_prefix = if idx == 0 { 1 } else { 0 };
+        Self {
+            kind: kind_of(header),
+            codec: codec_of(header),
+            capture_ts: header.capture_ts,
+            encode_done_ts: header.encode_done_ts,
+            packet_cnt: header.packet_cnt,
+            slots,
+            received: 1,
+            first_seen_us: now_us,
+            last_seen_us: now_us,
+            contiguous_prefix,
+            highest_idx_seen: header.packet_idx,
+            prefix_stalled_since_us: now_us,
+        }
+    }
+
+    fn insert_slot(&mut self, idx: usize, payload: &[u8], now_us: u32) {
+        if self.slots[idx].is_some() {
+            return;
+        }
+        let had_gap = self.highest_idx_seen > self.contiguous_prefix;
+        self.slots[idx] = Some(payload.to_vec());
+        self.received += 1;
+        self.last_seen_us = now_us;
+        let idx_u16 = idx as u16;
+        if idx_u16 > self.highest_idx_seen {
+            self.highest_idx_seen = idx_u16;
+        }
+        let prev_prefix = self.contiguous_prefix;
+        while usize::from(self.contiguous_prefix) < self.slots.len()
+            && self.slots[usize::from(self.contiguous_prefix)].is_some()
+        {
+            self.contiguous_prefix += 1;
+        }
+        let has_gap_now = self.highest_idx_seen > self.contiguous_prefix;
+        if self.contiguous_prefix > prev_prefix || (!had_gap && has_gap_now) {
+            self.prefix_stalled_since_us = now_us;
+        }
+    }
+
+    /// 判定在途 IDR 是否已不可恢复/超期：
+    /// 1. `last_seen_us` 停滞超 [`IDR_REORDER_GRACE_US`]；
+    /// 2. 自首片到达已超 [`IDR_MAX_PROTECT_US`]（320 ms 总保护上限）；
+    /// 3. 前序存在未填补空洞（`highest_idx_seen > contiguous_prefix`）且该空洞持续超过 [`IDR_PREFIX_STALL_GRACE_US`]
+    ///    （80 ms）仍未被无线重传或交织 FEC 补齐（即使尾部新分片持续到达刷新 `last_seen_us`，也立刻判死不再误杀新 P 帧）。
+    fn is_idr_unrecoverable(&self, now_us: u32) -> bool {
+        if self.kind != FrameKind::Idr {
+            return false;
+        }
+        if now_us.wrapping_sub(self.last_seen_us) > IDR_REORDER_GRACE_US {
+            return true;
+        }
+        if now_us.wrapping_sub(self.first_seen_us) > IDR_MAX_PROTECT_US {
+            return true;
+        }
+        self.highest_idx_seen > self.contiguous_prefix
+            && now_us.wrapping_sub(self.prefix_stalled_since_us) > IDR_PREFIX_STALL_GRACE_US
+    }
 }
 
 /// 淘汰残帧清单：每条记录为 `(帧序号, 采集时间戳)`。
@@ -241,46 +323,27 @@ impl FrameAssembler {
                     msg: format!("packet_idx {idx} >= packet_cnt {}", f.packet_cnt),
                 });
             }
-            if f.slots[idx].is_none() {
-                f.slots[idx] = Some(payload.to_vec());
-                f.received += 1;
-                f.last_seen_us = self.last_now_us;
-            }
+            f.insert_slot(idx, payload, self.last_now_us);
         } else {
             // 在途优先于结案拦截：仅对不在途的新帧检查 highest_retired。
             if self.highest_retired.is_some_and(|h| seq <= h) {
                 return Ok((None, Vec::new()));
             }
-            let mut slots = vec![None; cnt];
-            slots[idx] = Some(payload.to_vec());
-            self.frames.insert(
-                seq,
-                PartialFrame {
-                    kind: kind_of(header),
-                    codec: codec_of(header),
-                    capture_ts: header.capture_ts,
-                    encode_done_ts: header.encode_done_ts,
-                    packet_cnt: header.packet_cnt,
-                    slots,
-                    received: 1,
-                    first_seen_us: self.last_now_us,
-                    last_seen_us: self.last_now_us,
-                },
-            );
+            self.frames
+                .insert(seq, PartialFrame::new(header, payload, self.last_now_us));
         }
 
         let incoming_is_idr = header.flags.is_idr();
         let mut evicted = Vec::new();
         while self.frames.len() + self.ready_pending.len() > self.max_concurrent_frames {
-            // 保护活跃在途 IDR：在 `max_concurrent_frames = 2`（铁律 1）下，若最老残帧是仍在宽限内
-            // 活跃收包的 IDR 且新到包是依赖它的 P 帧，绝不让后续 P2 误杀在途 IDR（否则 IDR/P1/P2 全废）。
-            // 仅当新到帧本身是更新的 IDR、或旧 IDR 已超出乱序宽限（真丢包停滞）时才淘汰旧 IDR。
+            // 保护活跃在途 IDR：仅当最老残帧是仍在宽限内且未触发前序空洞判死的健康 IDR，
+            // 且新到包是依赖它的 P 帧时才保护它；一旦 IDR 已有不可恢复空洞或超时，立即按最旧帧淘汰，
+            // 绝不再为死 IDR 连杀后续新 P 帧。
             let victim_from_frames = self.frames.keys().min().copied();
             let protect_oldest_idr = !incoming_is_idr
                 && victim_from_frames.is_some_and(|oldest| {
                     self.frames.get(&oldest).is_some_and(|p| {
-                        p.kind == FrameKind::Idr
-                            && self.last_now_us.wrapping_sub(p.last_seen_us) <= IDR_REORDER_GRACE_US
+                        p.kind == FrameKind::Idr && !p.is_idr_unrecoverable(self.last_now_us)
                     })
                 });
             if protect_oldest_idr {
@@ -429,7 +492,7 @@ impl FrameAssembler {
                     return false;
                 }
                 if f.kind == FrameKind::Idr {
-                    now_us.wrapping_sub(f.last_seen_us) > IDR_REORDER_GRACE_US
+                    f.is_idr_unrecoverable(now_us)
                 } else {
                     now_us.wrapping_sub(f.last_seen_us) > REORDER_GRACE_US
                         || now_us.wrapping_sub(r_at) > REORDER_GRACE_US
@@ -512,12 +575,12 @@ impl FrameAssembler {
             .frames
             .iter()
             .filter(|(&k, p)| {
-                let grace = if p.kind == FrameKind::Idr {
-                    IDR_REORDER_GRACE_US
-                } else {
-                    REORDER_GRACE_US
-                };
-                k < seq && now_us.wrapping_sub(p.last_seen_us) > grace
+                k < seq
+                    && if p.kind == FrameKind::Idr {
+                        p.is_idr_unrecoverable(now_us)
+                    } else {
+                        now_us.wrapping_sub(p.last_seen_us) > REORDER_GRACE_US
+                    }
             })
             .map(|(&k, _)| k)
             .collect();
@@ -554,11 +617,7 @@ impl FrameAssembler {
             return None;
         }
         if let Some(f) = self.frames.get_mut(&seq) {
-            if f.slots[idx].is_none() {
-                f.slots[idx] = Some(payload.to_vec());
-                f.received += 1;
-                f.last_seen_us = self.last_now_us;
-            }
+            f.insert_slot(idx, payload, self.last_now_us);
             if f.received == f.packet_cnt {
                 let f = self.frames.remove(&seq).expect("just borrowed");
                 let frame = self.build_frame(seq, f);
@@ -573,38 +632,13 @@ impl FrameAssembler {
         if self.frames.len() >= self.max_concurrent_frames {
             return None;
         }
-        let mut slots = vec![None; cnt];
-        slots[idx] = Some(payload.to_vec());
+        let f = PartialFrame::new(header, payload, self.last_now_us);
         if cnt == 1 {
-            let f = PartialFrame {
-                kind: kind_of(header),
-                codec: codec_of(header),
-                capture_ts: header.capture_ts,
-                encode_done_ts: header.encode_done_ts,
-                packet_cnt: header.packet_cnt,
-                slots,
-                received: 1,
-                first_seen_us: self.last_now_us,
-                last_seen_us: self.last_now_us,
-            };
             let frame = self.build_frame(seq, f);
             self.retire(seq);
             return Some(frame);
         }
-        self.frames.insert(
-            seq,
-            PartialFrame {
-                kind: kind_of(header),
-                codec: codec_of(header),
-                capture_ts: header.capture_ts,
-                encode_done_ts: header.encode_done_ts,
-                packet_cnt: header.packet_cnt,
-                slots,
-                received: 1,
-                first_seen_us: self.last_now_us,
-                last_seen_us: self.last_now_us,
-            },
-        );
+        self.frames.insert(seq, f);
         None
     }
 
@@ -627,11 +661,7 @@ impl FrameAssembler {
         }
 
         if let Some(f) = self.frames.get_mut(&seq) {
-            if f.slots[idx].is_none() {
-                f.slots[idx] = Some(payload.to_vec());
-                f.received += 1;
-                f.last_seen_us = self.last_now_us;
-            }
+            f.insert_slot(idx, payload, self.last_now_us);
             // 重复分片不计入 received，不会提前触发交付。
             if f.received == f.packet_cnt {
                 let f = self.frames.remove(&seq).expect("just borrowed");
@@ -649,38 +679,12 @@ impl FrameAssembler {
             return (None, evicted); // N10：满了拒绝新帧，而不是无限增长
         }
 
-        let mut slots = vec![None; cnt];
-        slots[idx] = Some(payload.to_vec());
-        let received = 1;
-        if received == cnt {
-            let f = PartialFrame {
-                kind: kind_of(header),
-                codec: codec_of(header),
-                capture_ts: header.capture_ts,
-                encode_done_ts: header.encode_done_ts,
-                packet_cnt: header.packet_cnt,
-                slots,
-                received: received as u16,
-                first_seen_us: self.last_now_us,
-                last_seen_us: self.last_now_us,
-            };
+        let f = PartialFrame::new(header, payload, self.last_now_us);
+        if cnt == 1 {
             let frame = self.complete_assembled(seq, f, &mut evicted);
             return (frame, evicted);
         }
-        self.frames.insert(
-            seq,
-            PartialFrame {
-                kind: kind_of(header),
-                codec: codec_of(header),
-                capture_ts: header.capture_ts,
-                encode_done_ts: header.encode_done_ts,
-                packet_cnt: header.packet_cnt,
-                slots,
-                received: received as u16,
-                first_seen_us: self.last_now_us,
-                last_seen_us: self.last_now_us,
-            },
-        );
+        self.frames.insert(seq, f);
         (None, evicted)
     }
 

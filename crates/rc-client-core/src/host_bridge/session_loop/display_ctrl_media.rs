@@ -593,6 +593,7 @@ impl SessionLoopCtx<'_> {
                     if was_paused {
                         self.last_cursor_visible = None;
                         self.last_cursor_shape_id = None;
+                        self.last_cursor_scale_pct = None;
                         self.sent_cursor_shape_ids.clear();
                         self.sent_cursor_shape_order.clear();
                         self.last_cursor_poll_at = Instant::now() - Duration::from_millis(50);

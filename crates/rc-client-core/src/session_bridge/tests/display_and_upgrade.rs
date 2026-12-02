@@ -1240,6 +1240,7 @@ fn session_loop_cursor_shape_update_caches_and_respects_mouse_modes() {
         height: 2,
         hotspot_x: 1,
         hotspot_y: 1,
+        scale_pct: 200,
         bgra_b64: Some(base64_encode(&bgra)),
     };
     state.handle_incoming_display_ctrl(&serde_json::to_vec(&msg1).unwrap(), &mut tools_busy);
@@ -1254,6 +1255,7 @@ fn session_loop_cursor_shape_update_caches_and_respects_mouse_modes() {
         height: 2,
         hotspot_x: 0,
         hotspot_y: 0,
+        scale_pct: 100,
         bgra_b64: Some(base64_encode(&bgra2)),
     };
     let msg3 = DisplayControlMsg::CursorShapeUpdate {
@@ -1263,6 +1265,7 @@ fn session_loop_cursor_shape_update_caches_and_respects_mouse_modes() {
         height: 2,
         hotspot_x: 1,
         hotspot_y: 1,
+        scale_pct: 200,
         bgra_b64: None,
     };
     state.handle_incoming_display_ctrl(&serde_json::to_vec(&msg2).unwrap(), &mut tools_busy);
@@ -1282,6 +1285,7 @@ fn session_loop_cursor_shape_update_caches_and_respects_mouse_modes() {
                 height: 2,
                 hotspot_x: 1,
                 hotspot_y: 1,
+                scale_pct: 200,
                 rgba_b64: Some(expected_rgba_b64.clone()),
             },
             SessionUpdate::CursorShapeState {
@@ -1292,6 +1296,7 @@ fn session_loop_cursor_shape_update_caches_and_respects_mouse_modes() {
                 height: 2,
                 hotspot_x: 0,
                 hotspot_y: 0,
+                scale_pct: 100,
                 rgba_b64: Some(expected_rgba2_b64),
             },
             SessionUpdate::CursorShapeState {
@@ -1302,6 +1307,7 @@ fn session_loop_cursor_shape_update_caches_and_respects_mouse_modes() {
                 height: 2,
                 hotspot_x: 1,
                 hotspot_y: 1,
+                scale_pct: 200,
                 rgba_b64: None,
             },
         ]
@@ -1338,6 +1344,7 @@ fn session_loop_cursor_shape_update_caches_and_respects_mouse_modes() {
                 height: 0,
                 hotspot_x: 0,
                 hotspot_y: 0,
+                scale_pct: 0,
                 rgba_b64: None,
             },
             SessionUpdate::MouseModeState {
@@ -1351,6 +1358,7 @@ fn session_loop_cursor_shape_update_caches_and_respects_mouse_modes() {
                 height: 0,
                 hotspot_x: 0,
                 hotspot_y: 0,
+                scale_pct: 0,
                 rgba_b64: None,
             },
             SessionUpdate::MouseModeState {
@@ -1364,6 +1372,7 @@ fn session_loop_cursor_shape_update_caches_and_respects_mouse_modes() {
                 height: 2,
                 hotspot_x: 1,
                 hotspot_y: 1,
+                scale_pct: 200,
                 rgba_b64: Some(expected_rgba_b64),
             },
             SessionUpdate::MouseModeState {
@@ -1381,6 +1390,7 @@ fn session_loop_cursor_shape_update_caches_and_respects_mouse_modes() {
         height: 2,
         hotspot_x: 0,
         hotspot_y: 0,
+        scale_pct: 0,
         bgra_b64: None,
     };
     state.handle_incoming_display_ctrl(&serde_json::to_vec(&uncached).unwrap(), &mut tools_busy);
@@ -1398,6 +1408,7 @@ fn session_loop_cursor_shape_update_caches_and_respects_mouse_modes() {
                 height: 0,
                 hotspot_x: 0,
                 hotspot_y: 0,
+                scale_pct: 0,
                 rgba_b64: None,
             },
             SessionUpdate::MouseModeState {

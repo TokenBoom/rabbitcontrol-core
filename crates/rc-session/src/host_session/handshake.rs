@@ -12,7 +12,7 @@ use crate::auth::{HostAuthAction, HostAuthenticator, VerifiedOwnerTicket};
 use crate::proto::{AuthStatus, ControlMessage, Hello, HostFlags, SessionParams, Welcome};
 use crate::{SessionState, StopReason};
 
-use super::stream_reconfig::compute_pacing_rate_bps;
+use super::stream_reconfig::compute_pacing_rate_bps_for_loss;
 use super::HostSession;
 
 /// 握手等待的 poll 分片：真 transport 上单次 poll 最多阻塞这么久，
@@ -660,10 +660,12 @@ impl HostSession {
             auth_status: AuthStatus::Ok,
             host_flags,
         });
-        let pacing_bps = compute_pacing_rate_bps(granted.bitrate_bps);
+        let pacing_bps =
+            compute_pacing_rate_bps_for_loss(granted.bitrate_bps, self.fec_smoothed_loss);
         if let Some(t) = self.transport.as_mut() {
             t.set_pacing_rate(pacing_bps);
         }
+        self.last_applied_pacing_bps = pacing_bps;
         self.send_control(&welcome)?;
 
         self.pipeline = Some(pipeline);
@@ -704,6 +706,9 @@ impl HostSession {
         self.fec_smoothed_loss = 0.0;
         self.last_tx_loss_rate = 0.0;
         self.fec_active = false;
+        self.last_applied_pacing_bps = 0;
+        self.last_idr_sent_at = None;
+        self.deferred_idr_request = false;
         // H6：新会话落成重置剪贴板纪元态（避免跨纪元时钟归零卡死节流窗口）。
         self.reset_clipboard_epoch();
         self.tool_rx.clear();

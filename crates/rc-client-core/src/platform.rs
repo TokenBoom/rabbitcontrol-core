@@ -191,6 +191,8 @@ pub struct HostCursorSnapshot {
     pub hotspot_x: i32,
     /// 热点 Y 偏移（像素）。
     pub hotspot_y: i32,
+    /// 位图相对逻辑点尺寸的缩放百分比（`0` 表示未知/沿用旧端启发式；`100` = 1×；`200` = 2× Retina）。
+    pub scale_pct: u16,
     /// 紧密排列的 BGRA8 直通 alpha 像素数据（长度应为 `width * height * 4`；不可见或未变更时可为空）。
     pub bgra: Vec<u8>,
 }

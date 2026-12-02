@@ -473,6 +473,11 @@ impl Pacer {
         self.queued_bytes
     }
 
+    /// 队列中尚未发完的在途 IDR 字节数（含归属于该 IDR 的 FEC 冗余包）。
+    pub fn queued_idr_bytes(&self) -> usize {
+        self.queued_idr_bytes
+    }
+
     /// 队列是否为空。
     pub fn is_empty(&self) -> bool {
         self.queue.is_empty()

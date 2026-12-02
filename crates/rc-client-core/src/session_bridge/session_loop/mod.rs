@@ -198,7 +198,7 @@ pub(in crate::session_bridge) struct SessionLoopState<'a> {
     pub(super) desired_stream_fps: Option<u32>,
     pub(super) pending_stream_params_sync: bool,
     pub(super) mouse_mode: String,
-    pub(super) cursor_shape_cache: HashMap<u64, rc_render::CursorShape>,
+    pub(super) cursor_shape_cache: HashMap<u64, (rc_render::CursorShape, u16)>,
     pub(super) cursor_shape_order: VecDeque<u64>,
     pub(super) ui_sent_cursor_shape_ids: VecDeque<u64>,
     pub(super) last_cursor_shape_id: Option<u64>,

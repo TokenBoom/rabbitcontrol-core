@@ -72,19 +72,18 @@ impl FecSender {
             .first()
             .and_then(|p| MediaHeader::parse(p).ok())
             .is_some_and(|h| h.flags.is_idr());
-        // IDR 帧跨 150–250 包且一旦丢失触发 60–300ms 黑窗恢复，按丢包梯度保护（<1% 用 8 减压，1–2% 用 6，2–4% 用 5，>=4% 用 4）；
-        // P 帧按丢包梯度分级：
-        // - 0.2%–1% 无线稳态微丢包：12 包子组（~8% 轻开销，吸收随机单包丢弃、杜绝前台稳态触发 200KB IDR）；
-        // - 1%–2%：8 包子组；2%–4%：6 包子组；>=4%：4 包子组。
+        // IDR 帧跨 150–300 包，采用跨步交织（Stride Interleaving）抗 Wi-Fi AP 连续多包尾丢：
+        // - 将相邻数据包分散到 `stride = 8` 个独立 XOR 组（零额外带宽即可扛住连续 8 包突发尾丢）；
+        // - 因突发抗性提升 8×，大 IDR 冗余梯度收敛为 `<1%:10, 1–3%:8, >=3%:6`（10%–16.7%），
+        //   避免 25% 过度膨胀把 330KB IDR 吹成 429KB 反过来灌爆 Wi-Fi AP 缓冲；
+        // - P 帧按丢包梯度分级（<1%:12, 1–2%:8, 2–4%:6, >=4%:4），多块时启用 `stride <= 4` 抗短突发。
         let dynamic_block = if is_idr {
             if loss_rate < 0.01 {
+                10usize
+            } else if loss_rate < 0.03 {
                 8usize
-            } else if loss_rate < 0.02 {
-                6usize
-            } else if loss_rate < 0.04 {
-                5usize
             } else {
-                4usize
+                6usize
             }
         } else if loss_rate < 0.01 {
             12usize
@@ -96,64 +95,81 @@ impl FecSender {
             4usize
         };
         let block_size = dynamic_block.min(max_g).max(min_g);
-        let ranges = partition_fec_chunks(n, block_size, min_g);
+        let max_stride = if is_idr && n >= 64 {
+            8usize
+        } else if n >= min_g * 2 {
+            4usize
+        } else {
+            1usize
+        };
+        let superblocks = partition_fec_superblocks(n, block_size, min_g, max_stride);
 
-        // 按子块即时交织输出：`data[start..end]` 紧跟本子块 `parity`，
-        // 使大 IDR 首段丢包在 ~1ms 内即刻恢复而不必干等 40ms 至帧尾，同时防止尾突发一锅端全部校验包。
-        let mut interleaved = Vec::with_capacity(n.saturating_add(ranges.len()));
+        let mut interleaved = Vec::with_capacity(
+            n.saturating_add(superblocks.iter().map(|&(_, _, s)| s).sum::<usize>()),
+        );
         let mut drain_iter = out.into_iter();
-        for (start, end) in ranges {
-            let chunk_len = end - start;
-            let group = self.next_group;
-            self.next_group = self.next_group.wrapping_add(1);
-            let mut chunk: Vec<Vec<u8>> = drain_iter.by_ref().take(chunk_len).collect();
-            stamp_fec_group(&mut chunk, group);
+        for (sb_start, sb_end, stride) in superblocks {
+            let sb_len = sb_end - sb_start;
+            let mut sb_pkts: Vec<Vec<u8>> = drain_iter.by_ref().take(sb_len).collect();
+            let base_group = self.next_group;
+            self.next_group = self.next_group.wrapping_add(stride as u16);
 
-            let parity_pkt = if self.cfg.parity_count(chunk_len, ratio) > 0 {
-                let mut grp = FecGroup::new(group);
-                for p in &chunk {
-                    if p.len() >= HEADER_LEN && p[0..4] == MAGIC.to_le_bytes() {
-                        grp.push(p);
-                    }
+            let mut groups: Vec<FecGroup> = (0..stride)
+                .map(|g| FecGroup::new(base_group.wrapping_add(g as u16)))
+                .collect();
+            let mut group_counts = vec![0usize; stride];
+
+            for (offset, pkt) in sb_pkts.iter_mut().enumerate() {
+                let g = offset % stride;
+                let group_id = base_group.wrapping_add(g as u16);
+                if pkt.len() >= HEADER_LEN && pkt[0..4] == MAGIC.to_le_bytes() {
+                    pkt[24..26].copy_from_slice(&group_id.to_le_bytes());
+                    groups[g].push(pkt);
+                    group_counts[g] += 1;
                 }
-                grp.build_parity().and_then(|parity| {
-                    if parity.len() > MAX_PAYLOAD {
-                        // 组内最长数据报已经装不进一个合法数据报 → 这组分片本身
-                        // 违反 N2，放弃冗余（数据包照发，交给上层诊断）。
-                        return None;
-                    }
-                    let hdr = MediaHeader {
-                        frame_seq: seq,
-                        // 兼容单组语义（start=0），并让接收端据此定位子组全局分片起点。
-                        capture_ts: Timestamp(start as u32),
-                        encode_done_ts: Timestamp(0),
-                        packet_idx: 0,
-                        // 保持与 `stamp_and_track_datagrams` 的 `packet_cnt % 2 == 1` 奇偶异或校验一致。
-                        packet_cnt: chunk_len as u16,
-                        fec_group: group,
-                        flags: {
-                            let mut f = HeaderFlags::empty();
-                            f.set(HF::PARITY);
-                            f
-                        },
-                        layer_id: 0,
-                        payload_len: parity.len() as u16,
-                        wire_seq: 0,
-                    };
-                    let mut pkt = vec![0u8; HEADER_LEN + parity.len()];
-                    {
-                        let (head, body) = pkt.split_at_mut(HEADER_LEN);
-                        let head_arr: &mut [u8; HEADER_LEN] = head.try_into().expect("exact split");
-                        hdr.write(head_arr);
-                        body.copy_from_slice(&parity);
-                    }
-                    Some(pkt)
-                })
-            } else {
-                None
-            };
-            interleaved.extend(chunk);
-            if let Some(pkt) = parity_pkt {
+            }
+
+            // 超级块内数据包按原始顺序发送，紧随其后发出 `stride` 个交织校验包。
+            interleaved.extend(sb_pkts);
+            for (g, (mut grp, chunk_len)) in groups.into_iter().zip(group_counts).enumerate() {
+                if self.cfg.parity_count(chunk_len, ratio) == 0 {
+                    continue;
+                }
+                let Some(parity) = grp.build_parity() else {
+                    continue;
+                };
+                if parity.len() > MAX_PAYLOAD {
+                    // 组内最长数据报已经装不进一个合法数据报 → 这组分片本身
+                    // 违反 N2，放弃冗余（数据包照发，交给上层诊断）。
+                    continue;
+                }
+                let group_id = base_group.wrapping_add(g as u16);
+                let hdr = MediaHeader {
+                    frame_seq: seq,
+                    // 兼容单组与跨步语义：子组首包的全局分片序号。
+                    capture_ts: Timestamp((sb_start + g) as u32),
+                    // 兼容旧端语义：`0` 或 `1` 表示连续步长 1；`> 1` 表示跨步交织步长。
+                    encode_done_ts: Timestamp(if stride > 1 { stride as u32 } else { 0 }),
+                    packet_idx: 0,
+                    // 保持与 `stamp_and_track_datagrams` 的 `packet_cnt % 2 == 1` 奇偶异或校验一致。
+                    packet_cnt: chunk_len as u16,
+                    fec_group: group_id,
+                    flags: {
+                        let mut f = HeaderFlags::empty();
+                        f.set(HF::PARITY);
+                        f
+                    },
+                    layer_id: 0,
+                    payload_len: parity.len() as u16,
+                    wire_seq: 0,
+                };
+                let mut pkt = vec![0u8; HEADER_LEN + parity.len()];
+                {
+                    let (head, body) = pkt.split_at_mut(HEADER_LEN);
+                    let head_arr: &mut [u8; HEADER_LEN] = head.try_into().expect("exact split");
+                    hdr.write(head_arr);
+                    body.copy_from_slice(&parity);
+                }
                 interleaved.push(pkt);
             }
         }
@@ -169,6 +185,39 @@ fn stamp_fec_group(packets: &mut [Vec<u8>], group: u16) {
             p[24..26].copy_from_slice(&group_le);
         }
     }
+}
+
+/// 将 `n` 个数据包划分为若干超级块 `(sb_start, sb_end, stride)`，保证超级块内每个交织子组至少包含
+/// `min_g` 个数据包（且 `stride > 1` 仅在每组 `>= 4` 时启用，确保旧端零误恢复兼容）。
+fn partition_fec_superblocks(
+    n: usize,
+    block_size: usize,
+    min_g: usize,
+    max_stride: usize,
+) -> Vec<(usize, usize, usize)> {
+    let min_interleave_group = min_g.max(4);
+    if max_stride <= 1 || n < min_interleave_group * 2 {
+        return partition_fec_chunks(n, block_size, min_g)
+            .into_iter()
+            .map(|(s, e)| (s, e, 1))
+            .collect();
+    }
+    let target_sb = block_size
+        .saturating_mul(max_stride)
+        .max(min_interleave_group * 2);
+    let raw_ranges = partition_fec_chunks(n, target_sb, min_g);
+    raw_ranges
+        .into_iter()
+        .map(|(s, e)| {
+            let len = e - s;
+            let desired_groups = len.div_ceil(block_size);
+            let stride = desired_groups
+                .min(len / min_interleave_group)
+                .min(max_stride)
+                .max(1);
+            (s, e, stride)
+        })
+        .collect()
 }
 
 fn partition_fec_chunks(n: usize, block_size: usize, min_g: usize) -> Vec<(usize, usize)> {
@@ -207,6 +256,8 @@ struct GroupEntry {
     seq: u64,
     /// 子组在整帧内的起始全局分片序号（由冗余包 `capture_ts.0` 携带）
     start_idx: Option<usize>,
+    /// 子组内分片的全局序号步长（由冗余包 `encode_done_ts.0` 携带，`0` 或 `1` 表示步长 1）
+    stride: usize,
     /// 子组包含的数据分片数（由冗余包 `packet_cnt` 携带）
     chunk_len: Option<usize>,
     /// 已到达的数据报（按全局 `packet_idx` 去重）
@@ -263,6 +314,7 @@ impl FecReceiver {
                 entries.push(GroupEntry {
                     seq,
                     start_idx: None,
+                    stride: 1,
                     chunk_len: None,
                     data_packets: HashMap::new(),
                     parity: None,
@@ -275,6 +327,7 @@ impl FecReceiver {
 
         if header.flags.is_parity() {
             entry.start_idx = Some(header.capture_ts.0 as usize);
+            entry.stride = (header.encode_done_ts.0 as usize).max(1);
             entry.chunk_len = Some(header.packet_cnt as usize);
             entry.parity = Some(payload.to_vec());
         } else {
@@ -309,7 +362,9 @@ impl FecReceiver {
             if chunk_len == 0 {
                 continue;
             }
-            let present = (start..start + chunk_len)
+            let stride = entries[i].stride.max(1);
+            let present = (0..chunk_len)
+                .filter_map(|local_idx| start.checked_add(local_idx.checked_mul(stride)?))
                 .filter(|g_idx| entries[i].data_packets.contains_key(g_idx))
                 .count();
             if present == chunk_len {
@@ -321,16 +376,28 @@ impl FecReceiver {
             }
             let mut recoverer = FecRecoverer::new(group, chunk_len);
             for local_idx in 0..chunk_len {
-                if let Some(wire) = entries[i].data_packets.get(&(start + local_idx)) {
-                    let _ = recoverer.push_data(local_idx, wire.clone());
+                if let Some(g_idx) = local_idx
+                    .checked_mul(stride)
+                    .and_then(|off| start.checked_add(off))
+                {
+                    if let Some(wire) = entries[i].data_packets.get(&g_idx) {
+                        let _ = recoverer.push_data(local_idx, wire.clone());
+                    }
                 }
             }
             recoverer.push_parity(parity.clone());
             if let RecoverResult::Recovered(padded, local_missing) = recoverer.try_recover() {
                 if let Some(wire) = truncate_to_header(&padded) {
-                    entries.remove(i);
-                    recovered_out = Some(((start + local_missing) as u16, wire));
-                    break;
+                    if let Some(missing_global) = local_missing
+                        .checked_mul(stride)
+                        .and_then(|off| start.checked_add(off))
+                    {
+                        if let Ok(missing_u16) = u16::try_from(missing_global) {
+                            entries.remove(i);
+                            recovered_out = Some((missing_u16, wire));
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -599,5 +666,49 @@ mod tests {
         let (idx, wire) = rx2.try_recover(g1).expect("缺 1 可恢复");
         assert_eq!(idx, 2);
         assert_eq!(&wire, &out2[2]);
+    }
+
+    #[test]
+    fn stride_interleaved_fec_recovers_8_consecutive_idr_drops() {
+        let mut sender = FecSender::new(FecConfig::default());
+        let payload: Vec<u8> = (0..80 * 100u32).map(|i| ((i * 31) % 251) as u8).collect();
+        let raw = split_frame(
+            FrameSeq(9),
+            FrameKind::Idr,
+            Timestamp(1_000),
+            Timestamp(2_000),
+            0,
+            &payload,
+            100,
+        );
+        assert_eq!(raw.len(), 80);
+
+        let wrapped = sender.wrap_frame(FrameSeq(9), raw, 0.04);
+        let mut rx = FecReceiver::new();
+        rx.gc(1_000);
+
+        // 丢弃连续 8 个相邻数据包（idx 16..24），模拟 Wi-Fi AP 突发尾丢。
+        let mut dropped_groups = Vec::new();
+        let mut expected_by_idx = HashMap::new();
+        for pkt in &wrapped {
+            let (h, body) = MediaHeader::parse_datagram(pkt).unwrap();
+            if !h.flags.is_parity() && (16..24).contains(&h.packet_idx) {
+                dropped_groups.push(h.fec_group);
+                expected_by_idx.insert(h.packet_idx, pkt.clone());
+                continue;
+            }
+            rx.observe(&h, body);
+        }
+        assert_eq!(expected_by_idx.len(), 8);
+
+        let mut recovered = 0usize;
+        for g in dropped_groups {
+            let (idx, wire) = rx
+                .try_recover(g)
+                .expect("stride=8 跨步交织必须 100% 恢复连续 8 包尾丢");
+            assert_eq!(expected_by_idx.get(&idx), Some(&wire));
+            recovered += 1;
+        }
+        assert_eq!(recovered, 8);
     }
 }

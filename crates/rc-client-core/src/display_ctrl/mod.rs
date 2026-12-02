@@ -189,6 +189,10 @@ impl Default for HighRefreshAdvisory {
     }
 }
 
+fn is_zero_u16(v: &u16) -> bool {
+    *v == 0
+}
+
 fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
@@ -446,6 +450,9 @@ pub enum DisplayControlMsg {
         /// 热点 Y 偏移（像素）。
         #[serde(default)]
         hotspot_y: i32,
+        /// 位图相对逻辑点尺寸的缩放百分比（`0` 表示旧端未上报，`100` = 1×，`200` = 2× Retina）。
+        #[serde(default, skip_serializing_if = "is_zero_u16")]
+        scale_pct: u16,
         /// Base64 编码的 BGRA8 直通 alpha 像素数据（`width * height * 4` 字节；同 `shape_id` 复用时可省略为 `None`）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bgra_b64: Option<String>,

@@ -451,6 +451,10 @@ impl Transport for CancellableHostTransport {
         self.inner.tx_queued_bytes()
     }
 
+    fn tx_queued_idr_bytes(&self) -> usize {
+        self.inner.tx_queued_idr_bytes()
+    }
+
     fn tx_dropped_datagrams(&self) -> u64 {
         self.inner.tx_dropped_datagrams()
     }

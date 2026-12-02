@@ -33,7 +33,8 @@ fn zero_and_half_percent_loss_emit_no_parity_and_120_pkt_idr_recovers_three_subg
     assert_eq!(wire.len(), 120, "loss=0.0 (0%) must emit 0 parity");
     assert!(wire.iter().all(|p| !parse(p).0.flags.is_parity()));
 
-    // 5% loss (>=4%) on IDR: block_size=4 -> 120 / 4 = 30 sub-groups => 30 parity packets.
+    // 5% loss (>=3%) on 120-pkt IDR: block_size=6, stride=8 ->
+    // superblocks 48(stride=8) + 48(stride=8) + 24(stride=4, chunk=6) => 20 parity packets (~16.7%).
     let pkts = split_frame_with_flags(
         FrameSeq(2),
         FrameKind::Idr,
@@ -48,12 +49,12 @@ fn zero_and_half_percent_loss_emit_no_parity_and_120_pkt_idr_recovers_three_subg
     let wire = sender.wrap_frame(FrameSeq(2), pkts, 0.05);
     assert_eq!(
         wire.len(),
-        150,
-        "120 data + 30 IDR sub-group parity packets"
+        140,
+        "120 data + 20 stride-interleaved IDR parity packets"
     );
 
-    // Verify IDR sub-group partitioning at 2.5% (block=5 -> 24 parity) and 1.5% (block=6 -> 20 parity),
-    // and P-frame sub-group partitioning at 1.5% (block=8 -> 15 parity).
+    // Verify IDR sub-group partitioning at 2.5% & 1.5% (block=8, stride=8+7 -> 15 parity, 12.5%),
+    // and P-frame sub-group partitioning at 1.5% (block=8, stride=4+4+4+3 -> 15 parity, 12.5%).
     let pkts_mid = split_frame_with_flags(
         FrameSeq(3),
         FrameKind::Idr,
@@ -66,7 +67,7 @@ fn zero_and_half_percent_loss_emit_no_parity_and_120_pkt_idr_recovers_three_subg
     );
     assert_eq!(
         sender.wrap_frame(FrameSeq(3), pkts_mid, 0.025).len(),
-        120 + 24
+        120 + 15
     );
     let pkts_low = split_frame_with_flags(
         FrameSeq(4),
@@ -80,7 +81,7 @@ fn zero_and_half_percent_loss_emit_no_parity_and_120_pkt_idr_recovers_three_subg
     );
     assert_eq!(
         sender.wrap_frame(FrameSeq(4), pkts_low, 0.015).len(),
-        120 + 20
+        120 + 15
     );
     let pkts_p_low = split_frame_with_flags(
         FrameSeq(5),
@@ -96,7 +97,7 @@ fn zero_and_half_percent_loss_emit_no_parity_and_120_pkt_idr_recovers_three_subg
         sender.wrap_frame(FrameSeq(5), pkts_p_low, 0.015).len(),
         120 + 15
     );
-    // 0.5% low-loss Wi-Fi tier (< 1%): P-frame uses light 12-pkt sub-groups (10 parities, ~8% overhead).
+    // 0.5% low-loss Wi-Fi tier (< 1%): P-frame uses light 12-pkt stride-4 superblocks (48+48+24 -> 10 parities, 8.3%).
     let pkts_p_micro = split_frame_with_flags(
         FrameSeq(6),
         FrameKind::P,
@@ -111,19 +112,39 @@ fn zero_and_half_percent_loss_emit_no_parity_and_120_pkt_idr_recovers_three_subg
         sender.wrap_frame(FrameSeq(6), pkts_p_micro, 0.005).len(),
         120 + 10
     );
-
-    // Parity packets are interleaved right after each 4-packet sub-group (index 4, 9, 14, ...).
-    assert!(
-        parse(&wire[4]).0.flags.is_parity(),
-        "parity of block 0 must be interleaved immediately after its 4 data packets"
+    // Steady-state 17-pkt (~18KB) P-frame at 0.5% loss must NOT inflate to 4 parities (23.5%):
+    // block_size=12 yields ceil(17/12)=2 interleaved groups => 2 parities (11.8%).
+    let p_17_payload = vec![0x33u8; 17 * 1088];
+    let pkts_p_17 = split_frame_with_flags(
+        FrameSeq(7),
+        FrameKind::P,
+        flags,
+        Timestamp(13_000),
+        Timestamp(14_000),
+        0,
+        &p_17_payload,
+        1088,
     );
-    assert!(
-        parse(&wire[9]).0.flags.is_parity(),
-        "parity of block 1 must be interleaved immediately after its 4 data packets"
+    assert_eq!(pkts_p_17.len(), 17);
+    assert_eq!(
+        sender.wrap_frame(FrameSeq(7), pkts_p_17, 0.005).len(),
+        17 + 2
     );
 
-    // Drop 3 data packets in 3 distinct 4-packet sub-groups: idx 1 (group 0), idx 33 (group 8), idx 119 (group 29).
-    let drop_indices = [1u16, 33, 119];
+    // Parity packets of superblock 0 (48 data packets, stride=8) are interleaved right after
+    // index 47 at indices 48..56, with encode_done_ts carrying stride=8.
+    for (idx, pkt) in wire.iter().enumerate().take(56).skip(48) {
+        let (hdr, _) = parse(pkt);
+        assert!(
+            hdr.flags.is_parity(),
+            "superblock 0 parity must be emitted immediately after its 48 data packets (idx={idx})"
+        );
+        assert_eq!(hdr.encode_done_ts.0, 8, "IDR superblock stride must be 8");
+    }
+
+    // Drop 8 consecutive packets (burst tail-drop in superblock 0: idx 10..18) PLUS
+    // 1 packet in superblock 1 (idx 60) and 1 in superblock 2 (idx 119).
+    let drop_indices = [10u16, 11, 12, 13, 14, 15, 16, 17, 60, 119];
     let mut asm = FrameAssembler::with_fec(DEFAULT_MAX_CONCURRENT_FRAMES, true);
     asm.gc(0);
     let mut recovered_frame = None;
@@ -135,14 +156,15 @@ fn zero_and_half_percent_loss_emit_no_parity_and_120_pkt_idr_recovers_three_subg
         let (direct, _) = asm.push_evicting(&h, p).expect("push ok");
         assert!(
             direct.is_none(),
-            "missing 3 packets must not assemble early"
+            "missing 10 packets must not assemble early"
         );
         if let Some(frame) = asm.try_fec_recover(h.fec_group) {
             assert!(recovered_frame.is_none());
             recovered_frame = Some(frame);
         }
     }
-    let frame = recovered_frame.expect("3 distinct sub-group losses must recover 100%");
+    let frame = recovered_frame
+        .expect("8-packet consecutive burst + 2 extra subgroup losses must recover 100%");
     assert_eq!(frame.seq, FrameSeq(2));
     assert_eq!(frame.codec, Codec::Hevc);
     assert_eq!(frame.data, payload);

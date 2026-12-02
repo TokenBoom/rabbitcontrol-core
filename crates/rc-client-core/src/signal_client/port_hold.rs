@@ -231,6 +231,10 @@ impl Transport for P2pHeldTransport {
         self.conn.tx_queued_bytes()
     }
 
+    fn tx_queued_idr_bytes(&self) -> usize {
+        self.conn.tx_queued_idr_bytes()
+    }
+
     fn tx_dropped_datagrams(&self) -> u64 {
         self.conn.tx_dropped_datagrams()
     }

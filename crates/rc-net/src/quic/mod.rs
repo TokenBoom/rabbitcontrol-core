@@ -812,6 +812,10 @@ impl Transport for QuicTransport {
         self.shared.pacer.lock().expect("pacer").queued_bytes()
     }
 
+    fn tx_queued_idr_bytes(&self) -> usize {
+        self.shared.pacer.lock().expect("pacer").queued_idr_bytes()
+    }
+
     fn tx_dropped_datagrams(&self) -> u64 {
         let pacer_dropped = self.shared.pacer.lock().expect("pacer").dropped_packets();
         pacer_dropped.saturating_add(self.shared.datagram_send_errors.load(Ordering::Relaxed))
@@ -866,13 +870,20 @@ impl Transport for QuicTransport {
 
     fn tx_diag_snapshot(&self) -> TransportTxDiag {
         let qs = self.conn.stats().path;
-        let (pacer_dropped_packets, pacer_dropped_frames, pacer_queued_bytes, pacing_rate_bps) = {
+        let (
+            pacer_dropped_packets,
+            pacer_dropped_frames,
+            pacer_queued_bytes,
+            pacer_queued_idr_bytes,
+            pacing_rate_bps,
+        ) = {
             let p = self.shared.pacer.lock().expect("pacer");
             (
                 p.dropped_packets()
                     .saturating_add(self.shared.datagram_send_errors.load(Ordering::Relaxed)),
                 p.dropped_frames(),
                 p.queued_bytes(),
+                p.queued_idr_bytes(),
                 p.effective_rate_bps(),
             )
         };
@@ -880,6 +891,7 @@ impl Transport for QuicTransport {
             pacer_dropped_packets,
             pacer_dropped_frames,
             pacer_queued_bytes,
+            pacer_queued_idr_bytes,
             quic_backpressure_waits: self.shared.quic_backpressure_waits.load(Ordering::Relaxed),
             quic_sent_packets: qs.sent_packets,
             quic_lost_packets: qs.lost_packets,

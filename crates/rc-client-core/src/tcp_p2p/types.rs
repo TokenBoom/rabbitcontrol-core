@@ -303,6 +303,10 @@ impl Transport for TcpP2pConnection {
         self.transport.tx_queued_bytes()
     }
 
+    fn tx_queued_idr_bytes(&self) -> usize {
+        self.transport.tx_queued_idr_bytes()
+    }
+
     fn tx_dropped_datagrams(&self) -> u64 {
         self.transport.tx_dropped_datagrams()
     }

@@ -193,6 +193,10 @@ impl HostSession {
         self.last_client_rx_us = None;
         self.last_frame_sent_at = None;
         self.last_frame_sent_tx_dropped = 0;
+        self.last_applied_pacing_bps = 0;
+        self.last_idr_sent_at = None;
+        self.deferred_idr_request = false;
+        self.bw_probe_pacing_boost = false;
         self.state = SessionState::Detached;
     }
 
@@ -206,6 +210,7 @@ impl HostSession {
         self.refresh_base_us = Some(now_us as u32);
         self.last_frame_sent_at = None;
         self.last_frame_sent_tx_dropped = 0;
+        self.last_idr_sent_at = None;
     }
 
     /// Detached 期单个候选连接的握手/鉴权超时预算（微秒，H2）。
@@ -479,6 +484,10 @@ impl HostSession {
             self.last_client_rx_us = Some(now_us);
             self.last_frame_sent_at = None;
             self.last_frame_sent_tx_dropped = 0;
+            self.last_applied_pacing_bps = 0;
+            self.last_idr_sent_at = None;
+            self.deferred_idr_request = false;
+            self.bw_probe_pacing_boost = false;
         } else {
             // H1：未命中（含密码启用时的 resume 拒绝）绝不在全新 Hello 通过鉴权
             // 与审批前拆除保留管线——保持管线存活直到保持窗口 TTL 过期或认证通过。
@@ -546,6 +555,10 @@ impl HostSession {
         self.last_client_rx_us = None;
         self.last_frame_sent_at = None;
         self.last_frame_sent_tx_dropped = 0;
+        self.last_applied_pacing_bps = 0;
+        self.last_idr_sent_at = None;
+        self.deferred_idr_request = false;
+        self.bw_probe_pacing_boost = false;
         self.state = SessionState::Detached;
         Ok(true)
     }
@@ -657,6 +670,10 @@ impl HostSession {
         self.last_client_rx_us = None;
         self.last_frame_sent_at = None;
         self.last_frame_sent_tx_dropped = 0;
+        self.last_applied_pacing_bps = 0;
+        self.last_idr_sent_at = None;
+        self.deferred_idr_request = false;
+        self.bw_probe_pacing_boost = false;
         self.closed_reason = Some(reason);
         self.state = SessionState::Closed;
         // 断开连接：QuicTransport 的 Drop 关闭连接（尽力 Bye 已在前面发出）。

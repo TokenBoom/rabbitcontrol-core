@@ -300,3 +300,53 @@ fn newer_idr_immediately_evicts_older_incomplete_partial() {
     assert_eq!(evicted, vec![(FrameSeq(1), Timestamp(1_000))]);
     assert_eq!(a.in_flight_frames(), 0);
 }
+
+#[test]
+fn dead_idr_with_stalled_prefix_gap_stops_protecting_and_evicts_cleanly() {
+    let mut a = FrameAssembler::new(3);
+    a.gc(0);
+    // 10 片 IDR：收到 idx 0，跳过 idx 1（模拟不可恢复丢包），随后持续收到 idx 2..9 刷新 last_seen_us。
+    let idr = split_frame(
+        FrameSeq(1),
+        FrameKind::Idr,
+        Timestamp(1_000),
+        Timestamp(2_000),
+        0,
+        &[0xAA; 10 * 200],
+        200,
+    );
+    let (h0, b0) = parse(&idr[0]);
+    assert!(a.push_evicting(&h0, b0).unwrap().0.is_none());
+
+    // 在 t=30ms..135ms 期间每隔 15ms 收到后续尾片（刷新 last_seen_us），但 idx 1 空洞一直未补齐。
+    for (step, pkt) in idr.iter().enumerate().skip(2) {
+        let t = (step as u32) * 15_000;
+        a.gc(t);
+        let (h, b) = parse(pkt);
+        assert!(a.push_evicting(&h, b).unwrap().0.is_none());
+    }
+    // 此时 last_seen_us=135_000（刚刚刷新），但 idx 1 空洞自 t=30_000 起已停滞 > 80ms（135_000 - 30_000 = 105ms）。
+    // 紧接着到达的 P2 / P3 / P4 不应被死 IDR 误杀：新 P2 收齐时直接淘汰死 IDR(1) 并立即解阻交付！
+    a.gc(136_000);
+    for seq in 2..=4u64 {
+        let p = split_frame(
+            FrameSeq(seq),
+            FrameKind::P,
+            Timestamp(seq as u32 * 8_000),
+            Timestamp(seq as u32 * 8_000 + 1_000),
+            0,
+            &[0xBB; 200],
+            500,
+        );
+        let (hp, bp) = parse(&p[0]);
+        let (delivered, evicted) = a.push_evicting(&hp, bp).unwrap();
+        if seq == 2 {
+            // P2 收齐时，complete_assembled 发现更老的 IDR(1) 已死，直接淘汰 IDR(1) 并立即交付 P2！
+            assert_eq!(evicted, vec![(FrameSeq(1), Timestamp(1_000))]);
+            assert_eq!(delivered.expect("P2 应立即解阻交付").seq, FrameSeq(2));
+        } else {
+            assert!(evicted.is_empty());
+            assert_eq!(delivered.expect("后续 P 帧正常交付").seq, FrameSeq(seq));
+        }
+    }
+}

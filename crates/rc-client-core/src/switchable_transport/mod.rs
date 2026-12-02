@@ -158,6 +158,10 @@ impl Transport for SwitchableTransport {
         self.active.tx_queued_bytes()
     }
 
+    fn tx_queued_idr_bytes(&self) -> usize {
+        self.active.tx_queued_idr_bytes()
+    }
+
     fn tx_dropped_datagrams(&self) -> u64 {
         self.active.tx_dropped_datagrams()
     }

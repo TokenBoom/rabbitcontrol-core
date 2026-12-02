@@ -428,6 +428,8 @@ pub enum SessionUpdate {
         hotspot_x: i32,
         /// 光标热点 Y 坐标（像素，相对左上角）。
         hotspot_y: i32,
+        /// 位图相对逻辑点尺寸的缩放百分比（`0` = 旧端未上报；`100` = 1×；`200` = 2× Retina）。
+        scale_pct: u16,
         /// 新/重放自定义光标的 RGBA8 Base64 像素数据（同 `shape_id` 未变更时为 `None`，由前端缓存复用）。
         rgba_b64: Option<String>,
     },

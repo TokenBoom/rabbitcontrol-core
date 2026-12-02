@@ -27,6 +27,24 @@ pub(super) fn compute_pacing_rate_bps(bitrate_bps: u32) -> u64 {
         .max(MIN_PACING_RATE_BPS)
 }
 
+/// 丢包自适应 Pacer 发送速率：
+/// - 洁净局域网（`fec_loss_rate < 0.5%`）：完全沿用 [`compute_pacing_rate_bps`]（`1.5×`，地板 `36 Mbps`），零回退；
+/// - 轻度 Wi-Fi 丢包（`0.5%–2%`）：放宽地板至 `24 Mbps`、系数 `1.25×`，避免 300KB+ IDR 以 45 Mbps 灌爆 AP；
+/// - 中度丢包（`2%–4%`）：降至 `1.05×`、地板 `16 Mbps`；
+/// - 重度/突发尾丢（`>= 4%`）：主动回撤至 `0.85×`、地板 `12 Mbps`，低于 Wi-Fi AP 持续空口排空速率以彻底消除连续尾丢。
+pub(super) fn compute_pacing_rate_bps_for_loss(bitrate_bps: u32, fec_loss_rate: f32) -> u64 {
+    let bps = u64::from(bitrate_bps);
+    if !fec_loss_rate.is_finite() || fec_loss_rate < 0.005 {
+        compute_pacing_rate_bps(bitrate_bps)
+    } else if fec_loss_rate < 0.02 {
+        bps.saturating_mul(5).saturating_div(4).max(24_000_000)
+    } else if fec_loss_rate < 0.04 {
+        bps.saturating_mul(105).saturating_div(100).max(16_000_000)
+    } else {
+        bps.saturating_mul(85).saturating_div(100).max(12_000_000)
+    }
+}
+
 /// 给定目标编解码器构造失败时的会话层安全回退梯队（如 `AV1 → HEVC → H.264`，`HEVC → H.264`）。
 const fn encoder_fallback_ladder(target: rc_encode::Codec) -> &'static [rc_encode::Codec] {
     match target {
@@ -51,6 +69,8 @@ impl HostSession {
             return;
         }
         self.media_paused = true;
+        self.deferred_idr_request = false;
+        self.last_idr_sent_at = None;
         if self.pipeline.is_some() {
             self.teardown_pipeline_only();
             if let Some(mut p) = self.pipeline.take() {
@@ -169,10 +189,13 @@ impl HostSession {
         self.active_codec = actual_codec;
         self.live_display_id = pcfg.display_id;
         self.live_shows_cursor = pcfg.shows_cursor;
-        let pacing_bps = compute_pacing_rate_bps(target_bitrate);
+        let pacing_bps = compute_pacing_rate_bps_for_loss(target_bitrate, self.fec_smoothed_loss);
         if let Some(t) = self.transport.as_mut() {
             t.set_pacing_rate(pacing_bps);
         }
+        self.last_applied_pacing_bps = pacing_bps;
+        self.deferred_idr_request = false;
+        self.last_idr_sent_at = None;
         let now = (self.clock)();
         if let Some(base) = self.refresh_base_us {
             // 仅在真正回跳重置（模差超过刷新阈值，非正常 u32 回绕）时重锚，保留合法回绕语义。
@@ -463,10 +486,13 @@ impl HostSession {
         self.active_codec = actual_codec;
         self.live_display_id = pcfg.display_id;
         self.live_shows_cursor = pcfg.shows_cursor;
-        let pacing_bps = compute_pacing_rate_bps(target_bitrate);
+        let pacing_bps = compute_pacing_rate_bps_for_loss(target_bitrate, self.fec_smoothed_loss);
         if let Some(t) = self.transport.as_mut() {
             t.set_pacing_rate(pacing_bps);
         }
+        self.last_applied_pacing_bps = pacing_bps;
+        self.deferred_idr_request = false;
+        self.last_idr_sent_at = None;
 
         // 防御性守卫：仅在自定义工厂真正重置时钟零点（模差越过刷新守卫线，而非正常 u32 回绕）时重锚。
         let now = (self.clock)();
@@ -534,10 +560,11 @@ impl HostSession {
             self.last_remote_probe_bitrate = None;
         }
         self.bw_probe_pacing_boost = false;
-        let pacing_bps = compute_pacing_rate_bps(bps);
+        let pacing_bps = compute_pacing_rate_bps_for_loss(bps, self.fec_smoothed_loss);
         if let Some(t) = self.transport.as_mut() {
             t.set_pacing_rate(pacing_bps);
         }
+        self.last_applied_pacing_bps = pacing_bps;
         eprintln!("rc-session host: SetBitrate {bps}bps (reason={reason}) 已下发编码线程");
         Ok(())
     }
@@ -614,5 +641,61 @@ pub(super) fn stamp_and_track_datagrams(
         }
         *last_sent_frame_seq =
             Some(last_sent_frame_seq.map_or(wire_seq, |prev| prev.max(wire_seq)));
+    }
+}
+
+#[cfg(test)]
+mod pacing_tests {
+    use super::{compute_pacing_rate_bps, compute_pacing_rate_bps_for_loss};
+
+    #[test]
+    fn loss_adaptive_pacing_preserves_clean_lan_and_backs_off_under_wifi_loss() {
+        // Clean LAN (< 0.5% loss or NaN): identical to legacy 1.5x min 36M.
+        assert_eq!(
+            compute_pacing_rate_bps_for_loss(20_000_000, 0.0),
+            compute_pacing_rate_bps(20_000_000)
+        );
+        assert_eq!(
+            compute_pacing_rate_bps_for_loss(20_000_000, 0.0),
+            36_000_000
+        );
+        assert_eq!(
+            compute_pacing_rate_bps_for_loss(30_000_000, 0.004),
+            45_000_000
+        );
+        assert_eq!(
+            compute_pacing_rate_bps_for_loss(30_000_000, f32::NAN),
+            45_000_000
+        );
+
+        // Mild Wi-Fi loss (0.5%..2%): 1.25x min 24M.
+        assert_eq!(
+            compute_pacing_rate_bps_for_loss(19_200_000, 0.01),
+            24_000_000
+        );
+        assert_eq!(
+            compute_pacing_rate_bps_for_loss(30_000_000, 0.015),
+            37_500_000
+        );
+
+        // Moderate Wi-Fi loss (2%..4%): 1.05x min 16M.
+        assert_eq!(
+            compute_pacing_rate_bps_for_loss(19_200_000, 0.03),
+            20_160_000
+        );
+        assert_eq!(
+            compute_pacing_rate_bps_for_loss(12_000_000, 0.03),
+            16_000_000
+        );
+
+        // Heavy burst tail-drop (>= 4%): 0.85x min 12M.
+        assert_eq!(
+            compute_pacing_rate_bps_for_loss(20_000_000, 0.05),
+            17_000_000
+        );
+        assert_eq!(
+            compute_pacing_rate_bps_for_loss(10_000_000, 0.08),
+            12_000_000
+        );
     }
 }

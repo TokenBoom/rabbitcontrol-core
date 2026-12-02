@@ -1243,6 +1243,7 @@ fn host_bridge_smart_cursor_polling_caches_shape_id_and_gates_by_mouse_mode() {
         height: 2,
         hotspot_x: 0,
         hotspot_y: 1,
+        scale_pct: 200,
         bgra: vec![0xAAu8; 2 * 2 * 4],
     });
 
@@ -1259,7 +1260,7 @@ fn host_bridge_smart_cursor_polling_caches_shape_id_and_gates_by_mouse_mode() {
         },
     );
 
-    // 1) 首次在 smart 模式下应发送带 bgra_b64 的 CursorShapeUpdate(shape_id=101)。
+    // 1) 首次在 smart 模式下应发送带 bgra_b64 与 scale_pct 的 CursorShapeUpdate(shape_id=101)。
     let first_msgs = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
         matches!(
             m,
@@ -1275,6 +1276,7 @@ fn host_bridge_smart_cursor_polling_caches_shape_id_and_gates_by_mouse_mode() {
             height: 2,
             hotspot_x: 0,
             hotspot_y: 1,
+            scale_pct: 200,
             bgra_b64: Some(_),
         }
     )));
@@ -1287,6 +1289,7 @@ fn host_bridge_smart_cursor_polling_caches_shape_id_and_gates_by_mouse_mode() {
         height: 2,
         hotspot_x: 1,
         hotspot_y: 1,
+        scale_pct: 100,
         bgra: vec![0xBBu8; 2 * 2 * 4],
     });
     let second_msgs = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
@@ -1311,6 +1314,7 @@ fn host_bridge_smart_cursor_polling_caches_shape_id_and_gates_by_mouse_mode() {
         height: 2,
         hotspot_x: 0,
         hotspot_y: 1,
+        scale_pct: 200,
         bgra: vec![0xAAu8; 2 * 2 * 4],
     });
     let cached_msgs = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
@@ -1347,6 +1351,7 @@ fn host_bridge_smart_cursor_polling_caches_shape_id_and_gates_by_mouse_mode() {
         height: 2,
         hotspot_x: 0,
         hotspot_y: 0,
+        scale_pct: 200,
         bgra: vec![0xCCu8; 2 * 2 * 4],
     });
     let suppressed = recv_display_ctrl_until(&out_rx, Duration::from_millis(120), |m| {
@@ -1471,6 +1476,7 @@ fn host_bridge_media_resume_resets_cursor_and_emits_mouse_mode_state() {
         height: 2,
         hotspot_x: 1,
         hotspot_y: 1,
+        scale_pct: 200,
         bgra: vec![0xBBu8; 2 * 2 * 4],
     });
     let (stop_flag, driver) = spawn_hidpi_channel_driver(

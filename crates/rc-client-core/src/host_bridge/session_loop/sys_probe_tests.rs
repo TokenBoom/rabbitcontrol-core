@@ -40,6 +40,7 @@ fn background_probe_does_not_block_hot_reads_and_updates_snapshots() {
                 height: 1,
                 hotspot_x: 0,
                 hotspot_y: 0,
+                scale_pct: 100,
                 bgra: vec![255, 255, 255, 255],
             })
         },

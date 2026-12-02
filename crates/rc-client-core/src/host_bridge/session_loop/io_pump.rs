@@ -452,6 +452,7 @@ impl SessionLoopCtx<'_> {
         };
         if self.last_cursor_visible == Some(snap.visible)
             && self.last_cursor_shape_id == Some(snap.shape_id)
+            && self.last_cursor_scale_pct == Some(snap.scale_pct)
         {
             return;
         }
@@ -484,12 +485,14 @@ impl SessionLoopCtx<'_> {
                 height: snap.height,
                 hotspot_x: snap.hotspot_x,
                 hotspot_y: snap.hotspot_y,
+                scale_pct: snap.scale_pct,
                 bgra_b64,
             })
         {
             self.pending_display_tx.push_transient(payload);
             self.last_cursor_visible = Some(snap.visible);
             self.last_cursor_shape_id = Some(snap.shape_id);
+            self.last_cursor_scale_pct = Some(snap.scale_pct);
         }
     }
 

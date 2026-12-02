@@ -126,6 +126,7 @@ impl SessionLoopCtx<'_> {
         self.still_refine.on_input_event();
         self.last_cursor_visible = None;
         self.last_cursor_shape_id = None;
+        self.last_cursor_scale_pct = None;
         self.sent_cursor_shape_ids.clear();
         self.sent_cursor_shape_order.clear();
         self.last_cursor_poll_at = Instant::now() - std::time::Duration::from_millis(50);
@@ -215,6 +216,7 @@ impl SessionLoopCtx<'_> {
         self.mouse_mode = HostMouseMode::Smart;
         self.last_cursor_visible = None;
         self.last_cursor_shape_id = None;
+        self.last_cursor_scale_pct = None;
         self.sent_cursor_shape_ids.clear();
         self.sent_cursor_shape_order.clear();
         self.last_cursor_poll_at = Instant::now() - std::time::Duration::from_millis(50);

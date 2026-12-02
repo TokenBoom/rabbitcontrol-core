@@ -747,15 +747,17 @@ fn cursor_shape_update_roundtrips_and_tolerates_minimal_fields() {
         height: 4,
         hotspot_x: 1,
         hotspot_y: 2,
+        scale_pct: 200,
         bgra_b64: Some(base64_encode(&pixels)),
     };
     let encoded = encode_display_ctrl(&msg).expect("encode cursor_shape_update");
     let val: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
     assert_eq!(val["kind"], "cursor_shape_update");
     assert_eq!(val["shape_id"], 42);
+    assert_eq!(val["scale_pct"], 200);
     assert_eq!(decode_display_ctrl(&encoded), Some(msg));
 
-    // 缓存命中复用时不带 bgra_b64，JSON 中应省略该字段。
+    // 缓存命中复用时不带 bgra_b64，scale_pct == 0 时 JSON 中省略该字段。
     let cached_msg = DisplayControlMsg::CursorShapeUpdate {
         visible: true,
         shape_id: 42,
@@ -763,11 +765,13 @@ fn cursor_shape_update_roundtrips_and_tolerates_minimal_fields() {
         height: 4,
         hotspot_x: 1,
         hotspot_y: 2,
+        scale_pct: 0,
         bgra_b64: None,
     };
     let enc_cached = encode_display_ctrl(&cached_msg).expect("encode cached cursor_shape_update");
     let cached_val: serde_json::Value = serde_json::from_slice(&enc_cached).unwrap();
     assert!(cached_val.get("bgra_b64").is_none());
+    assert!(cached_val.get("scale_pct").is_none());
     assert_eq!(decode_display_ctrl(&enc_cached), Some(cached_msg));
 
     // 缺省最小字段兼容解码。
@@ -780,6 +784,7 @@ fn cursor_shape_update_roundtrips_and_tolerates_minimal_fields() {
             height: 0,
             hotspot_x: 0,
             hotspot_y: 0,
+            scale_pct: 0,
             bgra_b64: None,
         })
     );

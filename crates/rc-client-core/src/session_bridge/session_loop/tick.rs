@@ -484,7 +484,7 @@ impl SessionLoopState<'_> {
                             .and_then(|id| self.cursor_shape_cache.get(&id).cloned());
                         self.emit_cursor_shape_state(
                             self.last_cursor_visible,
-                            cached.as_ref(),
+                            cached.as_ref().map(|(s, sc)| (s, *sc)),
                             true,
                         );
                     }
@@ -503,10 +503,16 @@ impl SessionLoopState<'_> {
                 height,
                 hotspot_x,
                 hotspot_y,
+                scale_pct,
                 bgra_b64,
             } => {
                 suppress_update_emit = true;
                 self.last_cursor_visible = *visible;
+                let sanitized_scale_pct = if *scale_pct == 0 {
+                    0
+                } else {
+                    (*scale_pct).clamp(50, 800)
+                };
                 if let Some(ref b64) = bgra_b64 {
                     if *width > 0 && *height > 0 && *width <= 512 && *height <= 512 {
                         if let Some(bgra) = display_ctrl::base64_decode(b64) {
@@ -523,9 +529,13 @@ impl SessionLoopState<'_> {
                                 (hx, hy),
                                 bgra,
                             ) {
-                                self.cache_cursor_shape(shape);
+                                self.cache_cursor_shape(shape, sanitized_scale_pct);
                             }
                         }
+                    }
+                } else if sanitized_scale_pct != 0 {
+                    if let Some((_, cached_scale)) = self.cursor_shape_cache.get_mut(shape_id) {
+                        *cached_scale = sanitized_scale_pct;
                     }
                 }
                 let cached = self.cursor_shape_cache.get(shape_id).cloned();
@@ -536,7 +546,11 @@ impl SessionLoopState<'_> {
                 }
                 self.apply_renderer_cursor(None, false, false);
                 if self.mouse_mode == "smart" {
-                    self.emit_cursor_shape_state(*visible, cached.as_ref(), false);
+                    self.emit_cursor_shape_state(
+                        *visible,
+                        cached.as_ref().map(|(s, sc)| (s, *sc)),
+                        false,
+                    );
                 }
             }
             _ => {}
@@ -634,13 +648,13 @@ impl SessionLoopState<'_> {
         self.update_tx.push(upd);
     }
 
-    fn cache_cursor_shape(&mut self, shape: rc_render::CursorShape) {
+    fn cache_cursor_shape(&mut self, shape: rc_render::CursorShape, scale_pct: u16) {
         const MAX_CURSOR_SHAPE_CACHE: usize = 64;
         let id = shape.id();
         if let std::collections::hash_map::Entry::Occupied(mut entry) =
             self.cursor_shape_cache.entry(id)
         {
-            entry.insert(shape);
+            entry.insert((shape, scale_pct));
             self.ui_sent_cursor_shape_ids.retain(|&x| x != id);
             return;
         }
@@ -651,7 +665,7 @@ impl SessionLoopState<'_> {
             }
         }
         self.cursor_shape_order.push_back(id);
-        self.cursor_shape_cache.insert(id, shape);
+        self.cursor_shape_cache.insert(id, (shape, scale_pct));
     }
 
     fn record_ui_sent_cursor_shape(&mut self, shape_id: u64) {
@@ -666,10 +680,10 @@ impl SessionLoopState<'_> {
     fn emit_cursor_shape_state(
         &mut self,
         visible: bool,
-        shape: Option<&rc_render::CursorShape>,
+        shape: Option<(&rc_render::CursorShape, u16)>,
         force_include_rgba: bool,
     ) {
-        let upd = if let Some(s) = shape {
+        let upd = if let Some((s, scale_pct)) = shape {
             let id = s.id();
             let already_sent = self.ui_sent_cursor_shape_ids.contains(&id);
             let rgba_b64 = if id != 0 && (force_include_rgba || !already_sent) {
@@ -687,6 +701,7 @@ impl SessionLoopState<'_> {
                 height: s.height(),
                 hotspot_x: i32::try_from(hx).unwrap_or(0),
                 hotspot_y: i32::try_from(hy).unwrap_or(0),
+                scale_pct,
                 rgba_b64,
             }
         } else {
@@ -698,6 +713,7 @@ impl SessionLoopState<'_> {
                 height: 0,
                 hotspot_x: 0,
                 hotspot_y: 0,
+                scale_pct: 0,
                 rgba_b64: None,
             }
         };

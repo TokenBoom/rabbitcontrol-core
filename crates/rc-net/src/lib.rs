@@ -139,6 +139,11 @@ pub trait Transport: Send {
         0
     }
 
+    /// 当前发送端 Pacer 中尚未排空的在途 IDR 字节数（默认 0）。
+    fn tx_queued_idr_bytes(&self) -> usize {
+        0
+    }
+
     /// 累计因发送队列溢出而淘汰的媒体数据报数量（默认 0）。
     fn tx_dropped_datagrams(&self) -> u64 {
         0
@@ -206,6 +211,7 @@ pub trait Transport: Send {
         TransportTxDiag {
             pacer_dropped_packets: self.tx_dropped_datagrams(),
             pacer_queued_bytes: self.tx_queued_bytes(),
+            pacer_queued_idr_bytes: self.tx_queued_idr_bytes(),
             ..TransportTxDiag::default()
         }
     }
@@ -230,6 +236,8 @@ pub struct TransportTxDiag {
     pub pacer_dropped_frames: u64,
     /// 当前 Pacer 排队字节数。
     pub pacer_queued_bytes: usize,
+    /// 当前 Pacer 中尚未排空的在途 IDR 字节数。
+    pub pacer_queued_idr_bytes: usize,
     /// 底层 QUIC 发送缓冲背压高水位等待次数（`quinn_budget == 0`）。
     pub quic_backpressure_waits: u64,
     /// 底层 QUIC 路径累计发送包数。
