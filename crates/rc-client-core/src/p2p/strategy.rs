@@ -4,8 +4,10 @@ use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
+
 use crate::nat::{
-    canonicalize_socket_addr, predict_symmetric_ports_in_range, NatType, PortRangeHint,
+    canonicalize_socket_addr, predict_symmetric_ports_in_range_seeded, NatType, PortRangeHint,
 };
 
 use super::codec::{normalize_addr_for_socket, parse_valid_candidate_addr};
@@ -191,6 +193,22 @@ fn build_directed_rendezvous_targets(
     out
 }
 
+fn derive_scan_phase_seed(candidates: &P2pCandidates) -> u64 {
+    if candidates.session_id.is_empty() && candidates.punch_secret.is_none() {
+        return 0;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(candidates.session_id.as_bytes());
+    hasher.update([0u8]);
+    if let Some(secret) = candidates.punch_secret.as_deref() {
+        hasher.update(secret.as_bytes());
+    }
+    let digest = hasher.finalize();
+    u64::from_le_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ])
+}
+
 fn build_random_scan_targets(
     candidates: &P2pCandidates,
     existing_targets: &[SocketAddr],
@@ -202,14 +220,16 @@ fn build_random_scan_targets(
         .copied()
         .map(canonicalize_socket_addr)
         .collect();
+    let phase_seed = derive_scan_phase_seed(candidates);
     let mut out = Vec::new();
     for base in collect_peer_base_v4s(candidates) {
-        let ports = predict_symmetric_ports_in_range(
+        let ports = predict_symmetric_ports_in_range_seeded(
             base.port(),
             NatType::ApdmRandom,
             None,
             candidates.peer_nat_port_range,
             max_ports,
+            phase_seed,
         );
         for port in ports {
             let cand_v4 = SocketAddr::new(IpAddr::V4(*base.ip()), port);
@@ -240,14 +260,16 @@ pub(super) fn build_predicted_targets(
         .copied()
         .map(canonicalize_socket_addr)
         .collect();
+    let phase_seed = derive_scan_phase_seed(candidates);
     let mut out = Vec::new();
     for base in collect_peer_base_v4s(candidates) {
-        let ports = predict_symmetric_ports_in_range(
+        let ports = predict_symmetric_ports_in_range_seeded(
             base.port(),
             candidates.peer_nat_type,
             candidates.peer_nat_port_delta,
             candidates.peer_nat_port_range,
             max_ports,
+            phase_seed,
         );
         for port in ports {
             let cand_v4 = SocketAddr::new(IpAddr::V4(*base.ip()), port);

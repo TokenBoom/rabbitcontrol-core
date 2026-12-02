@@ -184,6 +184,25 @@ impl BoundedRelayIncomingQueue {
             })
     }
 
+    /// 检查队列中是否存在比 `current_session_id` 更新的同对端重连请求或同账号接管请求；
+    /// 用于在初始建连/打洞竞速期尚未握手成功前立即抢占取消上一轮陈旧的 14s UDP 打洞，
+    /// 避免快速重连被上一轮死打洞阻塞数秒。
+    pub(super) fn has_pending_newer_for_peer_or_takeover(
+        &self,
+        peer_did: &str,
+        current_session_id: &str,
+        ttl: Duration,
+    ) -> bool {
+        let q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        q.iter()
+            .filter(|(enqueued_at, _)| enqueued_at.elapsed() <= ttl)
+            .any(|(_, item)| {
+                item.session_id != current_session_id
+                    && ((item.takeover && item.is_owner_connection)
+                        || (!peer_did.is_empty() && item.peer_id == peer_did))
+            })
+    }
+
     /// 只读检查入站队列中是否存在可立即抢占当前旧会话的新连接候选：
     /// 1. 同账号显式接管（`item.takeover && item.is_owner_connection`）：无视活跃阈值立即抢占，并回传 `PreemptDecision::TakeoverOwner`；
     /// 2. 同设备重连（`active_peer_id` 非空且与 `item.peer_id` 相同）；

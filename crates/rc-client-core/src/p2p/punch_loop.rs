@@ -29,6 +29,11 @@ const BASE_TARGET_KEEPALIVE_TICKS: u32 = 4;
 /// 单拍辅助套接字 RX 排空时间切片上限（防 128 辅口在 UDP 洪泛下拖慢主口排空与 `cancel`/`deadline` 响应）。
 const MAX_AUX_RX_DRAIN_SLICE: Duration = Duration::from_millis(3);
 
+/// Fake-IP TUN 场景下物理旁路 Track B 活跃时，被劫持的 Track A 仅每 N 个探测 tick 发送一拍（120ms），
+/// 且单拍扫描端口与辅口均封顶 2 个（不篡改共享预算器 `phase_max_pps`/`burst_cap`，把 >90% 包配额让给物理直出 Track B）。
+const THROTTLED_TRACK_TICK_DIVISOR: u32 = 4;
+const MAX_THROTTLED_PROBES_PER_TICK: usize = 2;
+
 fn effective_per_track_aux_limit(ctx: &PunchLoopCtx<'_>, phase_max_aux: usize) -> Option<usize> {
     let limit = ctx.candidates.max_aux_override?;
     if let Some(ref active) = ctx.candidates.aux_override_active {
@@ -36,8 +41,8 @@ fn effective_per_track_aux_limit(ctx: &PunchLoopCtx<'_>, phase_max_aux: usize) -
             return None;
         }
     }
-    // 同步按当前阶段配额的 1/4 封顶，防止 Track A 在 Phase 2a 直接吃光全部 phase2a_max_aux 饿死 Track B。
-    Some(limit.min((phase_max_aux / 4).max(1)))
+    // 同步按当前阶段配额的 1/8 封顶（至少 1），防止 Fake-IP TUN Track A 抢占物理直出 Track B 的辅口与发包预算。
+    Some(limit.min((phase_max_aux / 8).max(1)))
 }
 
 fn reserve_and_spawn_aux(
@@ -216,8 +221,12 @@ pub(super) fn init_punch_loop_state(
             }
         }
         PunchStrategy::TwoWaveConeScan { wave1_targets, .. } => {
-            scan_targets = wave1_targets.clone();
             wave1_scan_targets = wave1_targets.clone();
+            // Phase 1（0..350ms）对端对称 NAT 尚未创建辅口，仅在超时极短（<= 350ms）时立即装入 Wave 1，
+            // 常规建连等 Phase 2a（t >= 350ms）再启动扫描，避免白烧前段扫描端口。
+            if remaining_after_start <= PHASE1_DURATION {
+                scan_targets = wave1_targets.clone();
+            }
             wave2_at = compute_wave2_at(ctx.punch_start, remaining_after_start);
         }
         PunchStrategy::ConeUnverifiedProgressive { .. } | PunchStrategy::LegacyPhase2 { .. } => {}
@@ -440,15 +449,29 @@ pub(super) fn advance_punch_phase(
             }
         }
         PunchStrategy::TwoWaveConeScan { wave2_targets, .. } => {
+            if state.scan_targets.is_empty() && !state.wave2_done && elapsed >= PHASE1_DURATION {
+                state.scan_targets = state.wave1_scan_targets.clone();
+                state.pred_cursor = 0;
+            }
             if !state.wave2_done && state.wave2_at.is_some_and(|t| now >= t) {
                 state.wave2_done = true;
-                // Wave 2 先全量扫 512 个新随机端口，再衔尾回扫 Wave 1 的 512 端口，
-                // 以覆盖对端在 Wave 2 新扩容出来的全部辅 socket。
-                let mut combined =
-                    Vec::with_capacity(wave2_targets.len() + state.wave1_scan_targets.len());
-                combined.extend_from_slice(wave2_targets);
-                for &addr in &state.wave1_scan_targets {
-                    if !combined.contains(&addr) {
+                // 无缝续扫：先扫完 Wave 1 尚未扫到的尾段（确保 1024 端口间距 63 全覆盖不跳段），
+                // 再紧接全量 1024 个 Wave 2 中点端口（将合并最大间距压缩至 31–32），
+                // 最后衔尾回扫早期 Wave 1 前段（覆盖对端 Wave 2 新扩容出来的全部辅 socket）。
+                let w1_len = state.wave1_scan_targets.len();
+                let split = if state.scan_targets.is_empty() {
+                    0
+                } else {
+                    state.pred_cursor.min(w1_len)
+                };
+                let mut combined = Vec::with_capacity(w1_len + wave2_targets.len());
+                let mut seen = HashSet::with_capacity(w1_len + wave2_targets.len());
+                for &addr in state.wave1_scan_targets[split..]
+                    .iter()
+                    .chain(wave2_targets.iter())
+                    .chain(state.wave1_scan_targets[..split].iter())
+                {
+                    if seen.insert(addr) {
                         combined.push(addr);
                     }
                 }
@@ -559,11 +582,13 @@ pub(super) fn send_probe_tick(
     }
 
     let elapsed = ctx.budget.shared_elapsed_since_start(ctx.punch_start, now);
-    let (_, phase_max_pps, _, phase_max_total) = current_phase_limits(elapsed, &ctx.budget_cfg);
+    let (_, phase_max_pps, phase_max_aux, phase_max_total) =
+        current_phase_limits(elapsed, &ctx.budget_cfg);
     let proactive_total_cap = proactive_packet_cap(phase_max_total);
     let ack_total_cap = ctx.budget_cfg.max_total_pkts;
     let budget = &ctx.budget;
     let targets = ctx.targets;
+    let track_throttled = effective_per_track_aux_limit(ctx, phase_max_aux).is_some();
 
     state.send_tick_count = state.send_tick_count.wrapping_add(1);
     let probe_bytes = auth.probe_bytes();
@@ -630,6 +655,10 @@ pub(super) fn send_probe_tick(
             }
         }
     } else if !any_aux_confirmed {
+        if track_throttled && (state.send_tick_count % THROTTLED_TRACK_TICK_DIVISOR != 1) {
+            state.last_send = Some(now);
+            return;
+        }
         if state.he_v4_release_at.is_some() {
             let mut any_v6_sent_ok = false;
             let mut v6_budget_exhausted = false;
@@ -707,7 +736,11 @@ pub(super) fn send_probe_tick(
                 }
             }
             if budget_open && !state.scan_targets.is_empty() {
-                let scan_budget = MAX_PREDICTED_PORTS_PER_TICK;
+                let scan_budget = if track_throttled {
+                    MAX_THROTTLED_PROBES_PER_TICK
+                } else {
+                    MAX_PREDICTED_PORTS_PER_TICK
+                };
                 send_paced_scan_batch(
                     socket,
                     &state.scan_targets,
@@ -734,11 +767,16 @@ pub(super) fn send_probe_tick(
             if state.aux_dest_cursor >= dest_len {
                 state.aux_dest_cursor = 0;
             }
-            let max_aux_attempts = MAX_AUX_PROBES_PER_TICK.saturating_mul(dest_len);
+            let per_tick_aux_cap = if track_throttled {
+                MAX_THROTTLED_PROBES_PER_TICK
+            } else {
+                MAX_AUX_PROBES_PER_TICK
+            };
+            let max_aux_attempts = per_tick_aux_cap.saturating_mul(dest_len);
             let mut probed = 0usize;
             let mut attempts = 0usize;
             'aux_loop: for _ in 0..len {
-                if probed >= MAX_AUX_PROBES_PER_TICK || attempts >= max_aux_attempts {
+                if probed >= per_tick_aux_cap || attempts >= max_aux_attempts {
                     break;
                 }
                 let aux = &state.aux_sockets[state.aux_cursor];

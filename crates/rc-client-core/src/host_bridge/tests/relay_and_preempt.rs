@@ -597,3 +597,39 @@ fn bounded_relay_incoming_takeover_preempts_active_and_protects_non_takeover() {
         .expect("owner takeover must bypass lan_grace and jump to front");
     assert_eq!(popped.session_id, "s-takeover");
 }
+
+#[test]
+fn relay_incoming_newer_session_preempts_stale_punch_without_touching_same_session() {
+    let q = BoundedRelayIncomingQueue::new(4);
+    let ttl = Duration::from_secs(20);
+
+    // 空队列不抢占
+    assert!(!q.has_pending_newer_for_peer_or_takeover("peer-a", "sess-1", ttl));
+
+    // 同 session_id（例如同会话延迟补发）绝不误触发抢占
+    q.push(make_test_relay_incoming("sess-1", "peer-a", false, false));
+    assert!(!q.has_pending_newer_for_peer_or_takeover("peer-a", "sess-1", ttl));
+
+    // 不同设备非接管请求不抢占正在打洞的 peer-a
+    q.push(make_test_relay_incoming(
+        "sess-other",
+        "peer-b",
+        false,
+        false,
+    ));
+    assert!(!q.has_pending_newer_for_peer_or_takeover("peer-a", "sess-1", ttl));
+
+    // 同设备发起更新 session_id（用户点击重连）必须立即触发抢占
+    q.push(make_test_relay_incoming("sess-2", "peer-a", false, false));
+    assert!(q.has_pending_newer_for_peer_or_takeover("peer-a", "sess-1", ttl));
+    assert!(!q.has_pending_newer_for_peer_or_takeover("peer-a", "sess-2", ttl));
+
+    // 其他设备的同账号显式接管请求同样立即触发抢占
+    q.push(make_test_relay_incoming(
+        "sess-takeover",
+        "peer-c",
+        true,
+        true,
+    ));
+    assert!(q.has_pending_newer_for_peer_or_takeover("peer-a", "sess-2", ttl));
+}

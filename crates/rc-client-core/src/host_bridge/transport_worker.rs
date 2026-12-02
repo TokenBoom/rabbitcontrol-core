@@ -35,7 +35,7 @@ use super::types::{
     ActiveControllerPeerHints, ActiveRelayInterrupt, AuthRuntimeState, HostControllerTracking,
     HostSwitchRuntime, HostTransportKind, HostUpdate, HostWorkerOptions, PasswordState,
     RelayInterruptSlotGuard, SharedActiveControllers, SharedFileTransferDir,
-    BACKGROUND_P2P_UPGRADE_WINDOW, DEFAULT_RELAY_FIRST_AFTER_MS,
+    BACKGROUND_P2P_UPGRADE_WINDOW, DEFAULT_RELAY_FIRST_AFTER_MS, RELAY_INCOMING_TTL,
 };
 
 fn contains_non_cap_reliable(events: &[rc_net::NetEvent]) -> bool {
@@ -323,6 +323,7 @@ fn spawn_bg_p2p_upgrade_bridge(
 #[allow(clippy::too_many_arguments)]
 fn race_incoming_hello(
     incoming: &RelayIncoming,
+    incoming_relay: &Arc<BoundedRelayIncomingQueue>,
     can_try_direct_p2p: bool,
     has_relay: bool,
     relay_first_delay: Duration,
@@ -389,6 +390,16 @@ fn race_incoming_hello(
         ) {
             session_cancel.store(true, Ordering::Release);
             disconnect_flag.store(true, Ordering::Release);
+            break;
+        }
+        if incoming_relay.has_pending_newer_for_peer_or_takeover(
+            &incoming.peer_id,
+            &incoming.session_id,
+            RELAY_INCOMING_TTL,
+        ) {
+            // 同一对端已发起更新会话（如 P2pOnly 超时后点击重连）或收到同账号接管请求：
+            // 立即取消当前尚未完成握手的陈旧打洞/拨号，避免 14s 后台窗口阻塞新会话起跑。
+            session_cancel.store(true, Ordering::Release);
             break;
         }
         if relay_rx.is_none()
@@ -613,11 +624,8 @@ fn race_incoming_hello(
                             && !session_cancel.load(Ordering::Acquire)
                             && has_relay;
                     if !can_fallback_relay {
-                        bg_cancel.store(true, Ordering::Release);
-                        udp_cancel.store(true, Ordering::Release);
-                        tcp_cancel.store(true, Ordering::Release);
-                        disconnect_flag.store(false, Ordering::Release);
-                        return None;
+                        session_cancel.store(true, Ordering::Release);
+                        break;
                     }
                     if kind == HostTransportKind::P2p {
                         p2p_done = true;
@@ -626,11 +634,8 @@ fn race_incoming_hello(
                     }
                 }
                 HandshakeTransportOutcome::BuildError => {
-                    bg_cancel.store(true, Ordering::Release);
-                    udp_cancel.store(true, Ordering::Release);
-                    tcp_cancel.store(true, Ordering::Release);
-                    disconnect_flag.store(false, Ordering::Release);
-                    return None;
+                    session_cancel.store(true, Ordering::Release);
+                    break;
                 }
             }
         }
@@ -647,14 +652,25 @@ fn race_incoming_hello(
         thread::sleep(Duration::from_millis(5));
     }
 
-    if stop_flag.load(Ordering::Acquire)
-        || disconnect_flag.load(Ordering::Acquire)
-        || session_cancel.load(Ordering::Acquire)
-    {
+    let cancel_and_drain_p2p = |p2p_slot: Option<mpsc::Receiver<Option<PendingP2pTransport>>>| {
+        session_cancel.store(true, Ordering::Release);
         relay_cancel.store(true, Ordering::Release);
         bg_cancel.store(true, Ordering::Release);
         udp_cancel.store(true, Ordering::Release);
         tcp_cancel.store(true, Ordering::Release);
+        // 有界等待旧 UDP 打洞线程归还本地端口租约与探测槽位（正常 <= 10ms，上限 150ms 绝不阻塞），
+        // 避免新重连会话在旧租约释放前抢绑 `local_udp_port` 落入临时端口（lease=0）。
+        if let Some(rx) = p2p_slot {
+            drop(rx.recv_timeout(Duration::from_millis(150)));
+        }
+    };
+
+    if stop_flag.load(Ordering::Acquire)
+        || disconnect_flag.load(Ordering::Acquire)
+        || session_cancel.load(Ordering::Acquire)
+    {
+        drop(connected_p2p);
+        cancel_and_drain_p2p(p2p_rx_slot);
         disconnect_flag.store(false, Ordering::Release);
         return None;
     }
@@ -662,10 +678,8 @@ fn race_incoming_hello(
     match established {
         Some(est) => Some((est, active_switch_handle)),
         None => {
-            relay_cancel.store(true, Ordering::Release);
-            bg_cancel.store(true, Ordering::Release);
-            udp_cancel.store(true, Ordering::Release);
-            tcp_cancel.store(true, Ordering::Release);
+            drop(connected_p2p);
+            cancel_and_drain_p2p(p2p_rx_slot);
             disconnect_flag.store(false, Ordering::Release);
             None
         }
@@ -858,6 +872,7 @@ pub(super) fn serve_relay_incoming(
         active_switch_handle,
     )) = race_incoming_hello(
         &incoming,
+        incoming_relay,
         can_try_direct_p2p,
         has_relay,
         relay_first_delay,

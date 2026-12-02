@@ -67,20 +67,21 @@ impl PunchBudgetConfig {
 
     /// 非对称生日攻击预算（专用于 `Cone/Seq ↔ ApdmRandom/AdmRandom`，例如蜂窝 CGNAT ↔ 家宽锥形 NAT）：
     /// - Phase 1 (`0..350ms`): `60 pps`, `0 aux`, `<= 25 pkts`
-    /// - Phase 2a (`350ms..1.2s`): `160 pps`, `<= 32 aux`
-    /// - Phase 2b (`1.2s+`): `220 pps`, `<= 128 aux`, 全程 `<= 1600 pkts`
+    /// - Phase 2a (`350ms..1.2s`): `240 pps`, `<= 64 aux`
+    /// - Phase 2b (`1.2s+`): `320 pps`, `<= 128 aux`, 全程 `<= 2400 pkts`
     ///
-    /// 保持温和发包节拍（~10 KB/s，避免打满多级路由器 conntrack）的同时覆盖 1024+ 端口 × 128 辅口碰撞空间。
+    /// 保持温和发包节拍（~15 KB/s，避免打满多级路由器 conntrack）的同时在 8s 窗口内完整覆盖
+    /// 2048 个 Van der Corput 端口（间距 31–32）× 128 辅口的多点碰撞空间。
     pub const fn birthday_asymmetric() -> Self {
         Self {
             phase1_max_pps: 60,
             phase1_max_aux: 0,
             max_phase1_pkts: 25,
-            phase2a_max_pps: 160,
-            phase2a_max_aux: 32,
-            phase2b_max_pps: 220,
+            phase2a_max_pps: 240,
+            phase2a_max_aux: 64,
+            phase2b_max_pps: 320,
             max_aux_sockets: MAX_AUX_SOCKETS_BIRTHDAY_CAP,
-            max_total_pkts: 1_600,
+            max_total_pkts: 2_400,
             max_duration: None,
         }
     }

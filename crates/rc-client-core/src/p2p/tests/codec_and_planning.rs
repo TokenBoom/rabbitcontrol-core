@@ -312,7 +312,7 @@ fn build_predicted_targets_prioritizes_peer_nat_port_range() {
         ..Default::default()
     };
     let predicted = build_predicted_targets(&candidates, &[], false);
-    assert_eq!(predicted.len(), 512);
+    assert_eq!(predicted.len(), CONE_SCAN_BUDGET_PER_WAVE);
     assert!(predicted[..31]
         .iter()
         .all(|a| (50000..=50031).contains(&a.port())));

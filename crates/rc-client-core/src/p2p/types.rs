@@ -85,13 +85,13 @@ pub(super) const AUX_APDM_SEQ_DELTA1_COUNT: usize = 48;
 pub(super) const AUX_APDM_SEQ_DELTA2_4_COUNT: usize = 24;
 
 /// 单个 tick 内 Cone 侧最多发送的预测端口数（实际速率仍受 `SharedPunchRateBudget` 严格限流）。
-pub(super) const MAX_PREDICTED_PORTS_PER_TICK: usize = 8;
+pub(super) const MAX_PREDICTED_PORTS_PER_TICK: usize = 12;
 
-/// 单波次 Cone 侧随机端口扫描预算。
-pub(super) const CONE_SCAN_BUDGET_PER_WAVE: usize = 512;
+/// 单波次 Cone 侧随机端口扫描预算（Van der Corput 1024 端口精确间距 63，双波次合并 2048 端口间距 31–32）。
+pub(super) const CONE_SCAN_BUDGET_PER_WAVE: usize = 1_024;
 
 /// 单次 tick 最多轮转发送探测包的辅助套接字数量（配合 `SharedPunchRateBudget` 彻底消除突发 UDP 洪泛）。
-pub(super) const MAX_AUX_PROBES_PER_TICK: usize = 8;
+pub(super) const MAX_AUX_PROBES_PER_TICK: usize = 12;
 
 /// 接收轮询与取消检查步长。
 pub(super) const POLL_STEP: Duration = Duration::from_millis(5);

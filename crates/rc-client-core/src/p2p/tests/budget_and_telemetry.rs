@@ -764,10 +764,12 @@ fn reactive_ack_enforces_per_second_ceiling_and_wave2_reserves_before_clearing()
 
 #[test]
 fn birthday_asymmetric_budget_refund_and_wave2_extend_keep_wave1_alive() {
-    // 1) 非对称随机对称 NAT 组合自动选用 birthday_asymmetric（1600 pkts / 128 aux），其余组合保持 standard（600 / 48）。
+    // 1) 非对称随机对称 NAT 组合自动选用 birthday_asymmetric（2400 pkts / 320 pps / 128 aux），其余组合保持 standard（600 / 48）。
     let b_asym = PunchBudgetConfig::for_nat_pair(NatType::ConeUnverified, NatType::ApdmRandom);
     assert_eq!(b_asym, PunchBudgetConfig::birthday_asymmetric());
-    assert_eq!(b_asym.max_total_pkts, 1_600);
+    assert_eq!(b_asym.max_total_pkts, 2_400);
+    assert_eq!(b_asym.phase2a_max_aux, 64);
+    assert_eq!(b_asym.phase2b_max_pps, 320);
     assert_eq!(b_asym.max_aux_sockets, 128);
     assert_eq!(
         PunchBudgetConfig::for_nat_pair(NatType::ApdmRandom, NatType::ConeVerified),
@@ -1006,4 +1008,169 @@ fn aux_loop_2d_cursor_makes_progress_under_1_token_per_tick_multi_dest() {
         seen_a.len(),
         seen_b.len()
     );
+}
+
+#[test]
+fn two_wave_cone_scan_gates_phase1_and_continues_wave1_tail_at_wave2() {
+    let base: SocketAddr = "198.51.100.10:40000".parse().unwrap();
+    let targets = [base];
+    let w1: Vec<SocketAddr> = (41000..41008)
+        .map(|p| SocketAddr::new(base.ip(), p))
+        .collect();
+    let w2: Vec<SocketAddr> = (42000..42008)
+        .map(|p| SocketAddr::new(base.ip(), p))
+        .collect();
+    let strategy = PunchStrategy::TwoWaveConeScan {
+        wave1_targets: w1.clone(),
+        wave2_targets: w2.clone(),
+    };
+    let cfg = PunchBudgetConfig::birthday_asymmetric();
+    let budget = Arc::new(SharedPunchRateBudget::new(cfg));
+    let cancel = AtomicBool::new(false);
+    let punch_start = Instant::now();
+    let candidates = P2pCandidates {
+        session_id: "sess-cone-wave".to_string(),
+        peer_public_addr: Some(base.to_string()),
+        ..Default::default()
+    };
+    let ctx = PunchLoopCtx {
+        role: P2pRole::Host,
+        expected_role: P2pRole::Client,
+        candidates: &candidates,
+        targets: &targets,
+        socket_is_ipv6: false,
+        has_ipv4: true,
+        strategy: &strategy,
+        timeout: Duration::from_secs(8),
+        punch_start,
+        deadline: punch_start + Duration::from_secs(8),
+        p2b_start_at: punch_start + Duration::from_millis(1_200),
+        p2b_swap_at: None,
+        budget: Arc::clone(&budget),
+        budget_cfg: cfg,
+        cancel: &cancel,
+    };
+    let mut target_canons = HashSet::from([base]);
+    let mut state = init_punch_loop_state(
+        &ctx,
+        Duration::from_secs(8),
+        &mut target_canons,
+        PunchTelemetry::default(),
+    );
+    // Phase 1（0..350ms）不空烧扫描端口
+    assert!(state.scan_targets.is_empty());
+
+    // 进入 Phase 2a（>= 350ms）立即装入 Wave 1
+    advance_punch_phase(&ctx, &mut state, punch_start + Duration::from_millis(400));
+    assert_eq!(state.scan_targets, w1);
+
+    // 模拟已扫完前 3 个端口，再触发 Wave 2：必须无缝续扫 w1[3..] -> w2 -> w1[..3]，零跳段、零重复
+    state.pred_cursor = 3;
+    let w2_ts = state.wave2_at.expect("wave2_at must be set");
+    advance_punch_phase(&ctx, &mut state, w2_ts + Duration::from_millis(10));
+    assert!(state.wave2_done);
+    assert_eq!(state.pred_cursor, 0);
+    let mut expected = Vec::new();
+    expected.extend_from_slice(&w1[3..]);
+    expected.extend_from_slice(&w2);
+    expected.extend_from_slice(&w1[..3]);
+    assert_eq!(state.scan_targets, expected);
+}
+
+#[test]
+fn fake_tun_throttled_track_a_yields_packet_budget_and_recovers_on_track_b_exit() {
+    let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let dest = rx.local_addr().unwrap();
+    let targets = [dest];
+    let cfg = PunchBudgetConfig::birthday_asymmetric();
+    let shared_budget = Arc::new(SharedPunchRateBudget::new(cfg));
+    let cancel = AtomicBool::new(false);
+    let track_b_alive = Arc::new(AtomicBool::new(true));
+    let punch_start = Instant::now();
+
+    let cand_a = P2pCandidates {
+        session_id: "sess-tun-throttle".to_string(),
+        peer_public_addr: Some(dest.to_string()),
+        max_aux_override: Some(16),
+        aux_override_active: Some(Arc::clone(&track_b_alive)),
+        ..Default::default()
+    };
+    let cand_b = P2pCandidates {
+        session_id: "sess-tun-throttle".to_string(),
+        peer_public_addr: Some(dest.to_string()),
+        ..Default::default()
+    };
+    let strategy = PunchStrategy::DirectOnly;
+    let ctx_a = PunchLoopCtx {
+        role: P2pRole::Client,
+        expected_role: P2pRole::Host,
+        candidates: &cand_a,
+        targets: &targets,
+        socket_is_ipv6: false,
+        has_ipv4: true,
+        strategy: &strategy,
+        timeout: Duration::from_secs(8),
+        punch_start,
+        deadline: punch_start + Duration::from_secs(8),
+        p2b_start_at: punch_start + Duration::from_millis(1_200),
+        p2b_swap_at: None,
+        budget: Arc::clone(&shared_budget),
+        budget_cfg: cfg,
+        cancel: &cancel,
+    };
+    let ctx_b = PunchLoopCtx {
+        candidates: &cand_b,
+        budget: Arc::clone(&shared_budget),
+        ..ctx_a
+    };
+    let mut canons_a = HashSet::from([dest]);
+    let mut canons_b = HashSet::from([dest]);
+    let mut state_a = init_punch_loop_state(
+        &ctx_a,
+        Duration::from_secs(8),
+        &mut canons_a,
+        PunchTelemetry::default(),
+    );
+    let mut state_b = init_punch_loop_state(
+        &ctx_b,
+        Duration::from_secs(8),
+        &mut canons_b,
+        PunchTelemetry::default(),
+    );
+    let sock_a = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sock_b = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock_a.set_nonblocking(true).unwrap();
+    sock_b.set_nonblocking(true).unwrap();
+    let auth_a = PunchAuthMode::new(P2pRole::Client, &cand_a.session_id, None);
+    let auth_b = PunchAuthMode::new(P2pRole::Client, &cand_b.session_id, None);
+
+    // Track B 存活时，12 个探测拍内 Track A 仅发 3 拍（1/4 节拍），Track B 发满全部 12 拍
+    let mut now = punch_start + Duration::from_millis(1_300);
+    for _ in 0..12 {
+        crate::p2p::punch_loop::send_probe_tick(&sock_a, &auth_a, &ctx_a, &mut state_a, now);
+        crate::p2p::punch_loop::send_probe_tick(&sock_b, &auth_b, &ctx_b, &mut state_b, now);
+        now += Duration::from_millis(35);
+    }
+    assert_eq!(state_a.telemetry.tx_pkts, 3);
+    assert_eq!(state_b.telemetry.tx_pkts, 12);
+
+    // Track B 早退后，Track A 立即取消节流恢复满速每拍发送
+    track_b_alive.store(false, Ordering::Release);
+    let tx_before = state_a.telemetry.tx_pkts;
+    for _ in 0..4 {
+        crate::p2p::punch_loop::send_probe_tick(&sock_a, &auth_a, &ctx_a, &mut state_a, now);
+        now += Duration::from_millis(35);
+    }
+    assert_eq!(state_a.telemetry.tx_pkts - tx_before, 4);
+
+    // 验证 Cone 侧 scan_targets 在 track_throttled 时同样按 2 包/拍封顶，避免单拍吃光 burst_cap=12 饿死 Track B
+    track_b_alive.store(true, Ordering::Release);
+    state_a.scan_targets = vec![dest; 16];
+    state_a.send_tick_count = 0;
+    state_a.last_send = None;
+    let tx_scan_before = state_a.telemetry.tx_pkts;
+    now += Duration::from_millis(200);
+    crate::p2p::punch_loop::send_probe_tick(&sock_a, &auth_a, &ctx_a, &mut state_a, now);
+    // 1 base target + 2 throttled scan targets = 3 pkts（绝非 1 + 12 = 13 pkts）
+    assert_eq!(state_a.telemetry.tx_pkts - tx_scan_before, 3);
 }

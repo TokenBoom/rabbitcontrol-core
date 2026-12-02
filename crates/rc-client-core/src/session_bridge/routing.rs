@@ -987,13 +987,13 @@ pub(in crate::session_bridge) fn dial_p2p_dual_track_client_with_snapshot(
     }
     let track_b_alive = Arc::new(AtomicBool::new(true));
 
-    // Fake-IP TUN 场景下限制 Track A（走代理 TUN 虚拟口）最多占用 25% 辅 socket，
-    // 防止 Track A 在 Track B 短暂探测期间把全部共享辅口抢光导致物理直出 Track B 饿死（aux=0）；
-    // 同时绑定 track_b_alive 动态守卫：若 Track B 因 Kill-Switch 等原因早退，Track A 立即回收全部辅口额度。
+    // Fake-IP TUN 场景下限制 Track A（走代理 TUN 虚拟口）最多占用 1/8 辅 socket（且按 1/4 节拍低频保底），
+    // 防止 Track A 抢占物理直出 Track B 的辅口与共享发包预算；
+    // 同时绑定 track_b_alive 动态守卫：若 Track B 因 Kill-Switch 等原因早退，Track A 立即恢复 100% 额度与速率。
     if is_fake_tun && track_a.max_aux_override.is_none() {
         let max_aux = shared_budget.config().max_aux_sockets;
         if max_aux > 0 {
-            track_a.max_aux_override = Some((max_aux / 4).max(1));
+            track_a.max_aux_override = Some((max_aux / 8).max(1));
             track_a.aux_override_active = Some(Arc::clone(&track_b_alive));
         }
     }
