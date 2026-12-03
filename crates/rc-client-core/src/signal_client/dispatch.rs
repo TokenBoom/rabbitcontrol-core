@@ -685,12 +685,18 @@ pub(super) fn send_heartbeat_frame(
 ) -> Result<(), String> {
     let (nat_type, nat_port_delta, nat_port_range) = shared.current_nat_wire_fields();
     let rtt_ms = shared.current_rtt_ms();
+    let hardware = crate::platform::device_hardware_info();
     *shared
         .last_heartbeat_sent_at
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     let hb = OutgoingSignalMsg::Heartbeat {
         lan_addrs,
+        cpu_model: hardware.cpu_model,
+        mac_address: hardware.mac_address,
+        total_memory_mb: hardware.total_memory_mb,
+        os_version: hardware.os_version,
+        gpu_model: hardware.gpu_model,
         mac_addr: shared.current_mac_addr_opt(),
         wol_enabled: shared.current_wol_enabled_opt(),
         nat_type,

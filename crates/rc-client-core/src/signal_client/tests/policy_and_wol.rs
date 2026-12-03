@@ -805,7 +805,7 @@ fn wol_request_ack_mapping_relay_dispatch_and_device_wol_status_e2e() {
 }
 
 #[test]
-fn signal_register_attaches_device_hardware_info_and_skips_empty_fields() {
+fn signal_register_and_heartbeat_attach_device_hardware_info() {
     use crate::platform::{
         lock_test_device_hardware_info, DeviceHardwareInfo, MAX_CPU_MODEL_BYTES,
         MAX_GPU_MODEL_BYTES, MAX_MAC_ADDRESS_BYTES, MAX_OS_VERSION_BYTES, MAX_TOTAL_MEMORY_MB,
@@ -962,8 +962,10 @@ fn signal_register_attaches_device_hardware_info_and_skips_empty_fields() {
     let udp_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     let udp_addr = udp_sock.local_addr().unwrap();
     let (done_tx, done_rx) = mpsc::channel::<()>();
+    let (heartbeat_tx, heartbeat_rx) = mpsc::channel();
     let server_thread = thread::spawn(move || {
         let (mut conn, _) = listener.accept().unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         let reg = read_test_frame(&mut conn);
         assert_eq!(reg["type"], "register");
         let cpu = reg["cpu_model"].as_str().unwrap();
@@ -994,6 +996,13 @@ fn signal_register_attaches_device_hardware_info_and_skips_empty_fields() {
                 "relay_addr": "127.0.0.1:21117",
             }),
         );
+        let heartbeat = loop {
+            let frame = read_test_frame(&mut conn);
+            if frame["type"] == "heartbeat" {
+                break frame;
+            }
+        };
+        heartbeat_tx.send((reg, heartbeat)).unwrap();
         let _ = done_rx.recv_timeout(Duration::from_secs(5));
     });
 
@@ -1009,7 +1018,17 @@ fn signal_register_attaches_device_hardware_info_and_skips_empty_fields() {
     let mut client = SignalClientHandle::spawn(cfg, "hw-mac".to_string(), Vec::new());
     let snap = wait_until_connected(&client, Duration::from_secs(3));
     assert_eq!(snap.device_id.as_deref(), Some("604928235"));
+    let (register, heartbeat) = heartbeat_rx.recv_timeout(Duration::from_secs(4)).unwrap();
     let _ = done_tx.send(());
     client.stop();
     server_thread.join().unwrap();
+    for field in [
+        "cpu_model",
+        "mac_address",
+        "total_memory_mb",
+        "os_version",
+        "gpu_model",
+    ] {
+        assert_eq!(heartbeat.get(field), register.get(field), "{field}");
+    }
 }

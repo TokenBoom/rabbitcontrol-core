@@ -538,6 +538,16 @@ pub(super) enum OutgoingSignalMsg {
     },
     Heartbeat {
         lan_addrs: Vec<String>,
+        #[serde(skip_serializing_if = "is_trimmed_empty_str")]
+        cpu_model: String,
+        #[serde(skip_serializing_if = "is_trimmed_empty_str")]
+        mac_address: String,
+        #[serde(skip_serializing_if = "is_zero_u64")]
+        total_memory_mb: u64,
+        #[serde(skip_serializing_if = "is_trimmed_empty_str")]
+        os_version: String,
+        #[serde(skip_serializing_if = "is_trimmed_empty_str")]
+        gpu_model: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         mac_addr: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
