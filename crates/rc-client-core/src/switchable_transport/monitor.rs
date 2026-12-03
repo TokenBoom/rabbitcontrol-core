@@ -89,6 +89,8 @@ const NETWORK_CHANGED_FAST_RETRY_DELAY: Duration = Duration::from_secs(10);
 const NET_CHANGE_RESET_WINDOW: Duration = Duration::from_secs(300);
 /// 单个 5 分钟滑动窗口内最多允许的切网退避复位次数（防网络抖动风暴）。
 const MAX_NET_CHANGE_FAST_RESETS_PER_WINDOW: usize = 3;
+/// 候选通道已打通但切径提交中止时，给予的一次性快速复探延迟（15s）。
+const SWITCH_ABORT_FAST_RETRY_DELAY: Duration = Duration::from_secs(15);
 /// `TCP P2P -> UDP P2P` 慢周期升迁复探退避阶梯（180s -> 360s -> 600s）。
 const UDP_UPGRADE_LADDER_SECS: [u64; 3] = [180, 360, 600];
 /// `TCP P2P -> UDP P2P` 升迁允许 UDP RTT 超出 TCP P2P 基线的最大余量（+20ms）。
@@ -112,6 +114,8 @@ pub struct RuntimePathMonitor {
     tcp_p2p_rtt_baseline_ms: Option<u32>,
     last_udp_upgrade_reprobe_at: Option<Instant>,
     network_changed_fast_due_at: Option<Instant>,
+    switch_abort_fast_retry_due_at: Option<Instant>,
+    switch_abort_fast_retry_used: bool,
     net_change_reset_timestamps: VecDeque<Instant>,
     consecutive_reprobe_failures: u32,
     consecutive_udp_upgrade_failures: u32,
@@ -139,6 +143,8 @@ impl RuntimePathMonitor {
             tcp_p2p_rtt_baseline_ms: None,
             last_udp_upgrade_reprobe_at: None,
             network_changed_fast_due_at: None,
+            switch_abort_fast_retry_due_at: None,
+            switch_abort_fast_retry_used: false,
             net_change_reset_timestamps: VecDeque::with_capacity(
                 MAX_NET_CHANGE_FAST_RESETS_PER_WINDOW + 1,
             ),
@@ -314,6 +320,7 @@ impl RuntimePathMonitor {
             self.baseline_rtt_ms = None;
             self.prev_rtt_ms = None;
             self.network_changed_fast_due_at = None;
+            self.switch_abort_fast_retry_due_at = None;
             if kind == TransportPathKind::TcpP2p {
                 self.last_udp_upgrade_reprobe_at = Some(now);
             }
@@ -426,6 +433,8 @@ impl RuntimePathMonitor {
                 }
                 let due = if let Some(fast_due_at) = self.network_changed_fast_due_at {
                     now >= fast_due_at
+                } else if let Some(abort_retry_at) = self.switch_abort_fast_retry_due_at {
+                    now >= abort_retry_at
                 } else {
                     let interval = self.next_reprobe_interval();
                     self.last_reprobe_at
@@ -434,6 +443,7 @@ impl RuntimePathMonitor {
                 if due {
                     self.last_reprobe_at = Some(now);
                     self.network_changed_fast_due_at = None;
+                    self.switch_abort_fast_retry_due_at = None;
                     self.reprobe_inflight = true;
                     self.inflight_reprobe_is_udp_upgrade = false;
                     self.inflight_reprobe_invalidated_by_net_change = false;
@@ -499,6 +509,7 @@ impl RuntimePathMonitor {
             self.prev_rtt_ms = None;
             self.last_degraded_at = Some(now);
             self.last_path_kind = Some(TransportPathKind::Relay);
+            self.switch_abort_fast_retry_due_at = None;
         }
     }
 
@@ -522,11 +533,14 @@ impl RuntimePathMonitor {
             self.consecutive_udp_upgrade_failures = 0;
             self.last_udp_upgrade_reprobe_at = Some(now);
             self.network_changed_fast_due_at = None;
+            self.switch_abort_fast_retry_due_at = None;
+            self.switch_abort_fast_retry_used = false;
             self.samples.clear();
             self.last_loss_counters = None;
             self.baseline_rtt_ms = None;
             self.prev_rtt_ms = None;
         } else if !invalidated {
+            self.switch_abort_fast_retry_due_at = None;
             if was_udp_upgrade {
                 self.consecutive_udp_upgrade_failures =
                     self.consecutive_udp_upgrade_failures.saturating_add(1);
@@ -534,6 +548,33 @@ impl RuntimePathMonitor {
                 self.consecutive_reprobe_failures =
                     self.consecutive_reprobe_failures.saturating_add(1);
             }
+        }
+    }
+
+    /// 标记一轮已打通候选直连但切径提交阶段中止（`committed == false`）的 `Relay -> P2P` 升级：
+    /// - 对 `TcpP2p -> UDP P2P` 慢周期升迁仍按标准退避处理；
+    /// - 对 `Relay -> P2P`：最多授予 **1 次** `15s` 快速复探重试且不递增退避计数；若第 2 次仍切径中止，
+    ///   立即回归标准 `60s -> 120s -> 240s -> 360s` 退避阶梯，杜绝切径重试风暴。
+    pub fn on_switch_commit_aborted(&mut self, now: Instant) {
+        if self.inflight_reprobe_is_udp_upgrade {
+            self.on_reprobe_finished_with_outcome(false, now);
+            return;
+        }
+        let invalidated = std::mem::take(&mut self.inflight_reprobe_invalidated_by_net_change);
+        self.reprobe_inflight = false;
+        self.inflight_reprobe_is_udp_upgrade = false;
+        self.recovery_good_since = None;
+        self.last_reprobe_at = Some(now);
+        if invalidated || self.network_changed_fast_due_at.is_some() {
+            self.switch_abort_fast_retry_due_at = None;
+            return;
+        }
+        if !self.switch_abort_fast_retry_used {
+            self.switch_abort_fast_retry_used = true;
+            self.switch_abort_fast_retry_due_at = Some(now + SWITCH_ABORT_FAST_RETRY_DELAY);
+        } else {
+            self.switch_abort_fast_retry_due_at = None;
+            self.consecutive_reprobe_failures = self.consecutive_reprobe_failures.saturating_add(1);
         }
     }
 
@@ -560,6 +601,8 @@ impl RuntimePathMonitor {
             self.consecutive_reprobe_failures = 0;
             self.consecutive_udp_upgrade_failures = 0;
             self.last_degraded_at = None;
+            self.switch_abort_fast_retry_due_at = None;
+            self.switch_abort_fast_retry_used = false;
             self.inflight_reprobe_invalidated_by_net_change = self.reprobe_inflight;
             self.network_changed_fast_due_at = Some(now + NETWORK_CHANGED_FAST_RETRY_DELAY);
             return true;
@@ -573,6 +616,8 @@ impl RuntimePathMonitor {
         self.consecutive_reprobe_failures = 0;
         self.consecutive_udp_upgrade_failures = 0;
         self.last_degraded_at = None;
+        self.switch_abort_fast_retry_due_at = None;
+        self.switch_abort_fast_retry_used = false;
         self.inflight_reprobe_invalidated_by_net_change = self.reprobe_inflight;
         self.network_changed_fast_due_at = Some(now + NETWORK_CHANGED_FAST_RETRY_DELAY);
         true

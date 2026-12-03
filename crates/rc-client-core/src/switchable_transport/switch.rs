@@ -466,8 +466,15 @@ impl SwitchableTransport {
                 };
                 let is_degrade =
                     self.active_kind.is_direct() && *candidate_kind == TransportPathKind::Relay;
-                let force_drain_at = (from_candidate || is_degrade)
-                    .then(|| now + (*stage_timeout / 4).min(Duration::from_millis(200)));
+                let is_relay_upgrade =
+                    self.active_kind == TransportPathKind::Relay && candidate_kind.is_direct();
+                let force_drain_at = if is_degrade {
+                    Some(now + (*stage_timeout / 4).min(Duration::from_millis(200)))
+                } else if is_relay_upgrade || from_candidate {
+                    Some(now + (*stage_timeout / 2).min(Duration::from_millis(400)))
+                } else {
+                    None
+                };
                 self.switch_state = SwitchState::ResponderDraining {
                     switch_id,
                     candidate_kind: *candidate_kind,
@@ -493,11 +500,17 @@ impl SwitchableTransport {
             } if self.role == Role::Host => {
                 let is_degrade =
                     self.active_kind.is_direct() && *candidate_kind == TransportPathKind::Relay;
+                let is_relay_upgrade =
+                    self.active_kind == TransportPathKind::Relay && candidate_kind.is_direct();
                 let next_force = force_drain_at.or_else(|| {
-                    (from_candidate || is_degrade).then(|| {
-                        now + (deadline.saturating_duration_since(now) / 4)
-                            .min(Duration::from_millis(200))
-                    })
+                    let rem = deadline.saturating_duration_since(now);
+                    if is_degrade {
+                        Some(now + (rem / 4).min(Duration::from_millis(200)))
+                    } else if is_relay_upgrade || from_candidate {
+                        Some(now + (rem / 2).min(Duration::from_millis(400)))
+                    } else {
+                        None
+                    }
                 });
                 self.switch_state = SwitchState::ResponderDraining {
                     switch_id,
@@ -718,15 +731,18 @@ impl SwitchableTransport {
 
         let is_degrade =
             self.active_kind.is_direct() && *candidate_kind == TransportPathKind::Relay;
+        let is_relay_upgrade =
+            self.active_kind == TransportPathKind::Relay && candidate_kind.is_direct();
         let last_rel = self.tx_rel_seq;
         let last_urg = self.tx_urg_seq;
         let prep = encode_prepare_frame(*my_id, last_rel, last_urg);
         let urg_mark = encode_urgent_mark_frame(*my_id, last_urg);
         let active_ok = self.active.send_reliable(&prep).is_ok()
             && self.active.send_reliable_urgent(&urg_mark).is_ok();
-        let force_drain_at = if is_degrade {
-            // 降级切换（如 active 黑洞静默）：除旧通道尽力发送外，同步在候选通道镜像 SwitchPrepare，
-            // 确保旧通道 100% 丢包或断流时响应端仍可经候选通道推进排空与提交。
+        let force_drain_at = if is_degrade || is_relay_upgrade {
+            // 降级切换（旧直连黑洞）或中继升直连（移动网络下旧 TCP Relay 队头阻塞/缓冲膨胀）：
+            // 除旧通道尽力发送外，同步在候选通道镜像 SwitchPrepare，确保响应端经低延迟新通道
+            // 立即进入排空并停写旧流，避免拥塞旧通道绑架切径信令导致 1.5s 超时回滚。
             let cand_ok = self
                 .candidate
                 .as_mut()
@@ -735,7 +751,12 @@ impl SwitchableTransport {
                 self.abort_switch_and_rollback();
                 return;
             }
-            Some(now + (*stage_timeout / 4).min(Duration::from_millis(200)))
+            let grace = if is_degrade {
+                (*stage_timeout / 4).min(Duration::from_millis(200))
+            } else {
+                (*stage_timeout / 2).min(Duration::from_millis(400))
+            };
+            Some(now + grace)
         } else {
             if !active_ok {
                 self.abort_switch_and_rollback();

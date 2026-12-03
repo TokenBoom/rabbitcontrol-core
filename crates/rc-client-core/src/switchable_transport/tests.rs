@@ -2331,3 +2331,471 @@ fn draining_old_transport_drops_stale_datagrams_and_delivers_reliable() {
         "draining_old 必须继续按序交付旧路径尾部可靠控制帧，实际收到：{polled:?}"
     );
 }
+
+/// 模拟真实 TCP Relay 队头阻塞/缓冲膨胀：拥塞期间暂存待发帧，解除拥塞后全量冲刷送达对端。
+struct CongestibleTransport {
+    inner: Box<dyn Transport>,
+    congested: Arc<AtomicBool>,
+    queued_rel: VecDeque<Vec<u8>>,
+    queued_urg: VecDeque<Vec<u8>>,
+}
+
+impl CongestibleTransport {
+    fn flush_if_uncongested(&mut self) -> Result<()> {
+        if self.congested.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        while let Some(buf) = self.queued_rel.pop_front() {
+            self.inner.send_reliable(&buf)?;
+        }
+        while let Some(buf) = self.queued_urg.pop_front() {
+            self.inner.send_reliable_urgent(&buf)?;
+        }
+        Ok(())
+    }
+}
+
+impl Transport for CongestibleTransport {
+    fn send_datagram(&mut self, data: &[u8]) -> Result<()> {
+        if self.congested.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.inner.send_datagram(data)
+    }
+
+    fn send_reliable(&mut self, data: &[u8]) -> Result<()> {
+        if self.congested.load(Ordering::Acquire) {
+            self.queued_rel.push_back(data.to_vec());
+            return Ok(());
+        }
+        self.flush_if_uncongested()?;
+        self.inner.send_reliable(data)
+    }
+
+    fn send_reliable_urgent(&mut self, data: &[u8]) -> Result<()> {
+        if self.congested.load(Ordering::Acquire) {
+            self.queued_urg.push_back(data.to_vec());
+            return Ok(());
+        }
+        self.flush_if_uncongested()?;
+        self.inner.send_reliable_urgent(data)
+    }
+
+    fn poll(&mut self, timeout: Duration) -> Result<Vec<NetEvent>> {
+        if self.congested.load(Ordering::Acquire) {
+            if !timeout.is_zero() {
+                std::thread::sleep(timeout.min(Duration::from_millis(2)));
+            }
+            return Ok(Vec::new());
+        }
+        self.flush_if_uncongested()?;
+        self.inner.poll(timeout)
+    }
+
+    fn stats(&self) -> NetStats {
+        self.inner.stats()
+    }
+}
+
+#[test]
+fn switchable_transport_relay_to_p2p_upgrade_commits_when_relay_congested() {
+    let (raw_c, raw_h, _, _) = make_duplex_pair(false, false);
+    let congested = Arc::new(AtomicBool::new(false));
+    let init_c: Box<dyn Transport> = Box::new(CongestibleTransport {
+        inner: raw_c,
+        congested: Arc::clone(&congested),
+        queued_rel: VecDeque::new(),
+        queued_urg: VecDeque::new(),
+    });
+    let init_h: Box<dyn Transport> = Box::new(CongestibleTransport {
+        inner: raw_h,
+        congested: Arc::clone(&congested),
+        queued_rel: VecDeque::new(),
+        queued_urg: VecDeque::new(),
+    });
+
+    let (mut sw_c, h_c) =
+        SwitchableTransport::new(init_c, Role::Controller, TransportPathKind::Relay, true);
+    let (mut sw_h, h_h) =
+        SwitchableTransport::new(init_h, Role::Host, TransportPathKind::Relay, true);
+
+    for _ in 0..20 {
+        let _ = sw_c.poll(Duration::from_millis(1)).unwrap();
+        let _ = sw_h.poll(Duration::from_millis(1)).unwrap();
+        if h_c.is_switch_capable() && h_h.is_switch_capable() {
+            break;
+        }
+    }
+    assert!(h_c.is_switch_capable() && h_h.is_switch_capable());
+
+    // 模拟移动网络下旧 TCP Relay 严重队头阻塞（延迟超过 stage_timeout），并写入在途帧制造序号缺口
+    congested.store(true, Ordering::Release);
+    sw_c.send_reliable(b"stuck-in-relay-c-1").unwrap();
+    sw_h.send_reliable(b"stuck-in-relay-h-1").unwrap();
+
+    let (cand_c, cand_h, _, _) = make_duplex_pair(false, false);
+    let stage_to = Duration::from_millis(400);
+    h_c.submit_candidate(
+        CandidateTransport {
+            transport: cand_c,
+            kind: TransportPathKind::P2p,
+            mtls_verified: true,
+            peer_cert_fingerprint: Some("fp-p2p-h".to_string()),
+        },
+        true,
+        stage_to,
+    )
+    .unwrap();
+    h_h.submit_candidate(
+        CandidateTransport {
+            transport: cand_h,
+            kind: TransportPathKind::P2p,
+            mtls_verified: true,
+            peer_cert_fingerprint: Some("fp-p2p-c".to_string()),
+        },
+        false,
+        stage_to,
+    )
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let _ = sw_c.poll(Duration::from_millis(2)).unwrap();
+        let _ = sw_h.poll(Duration::from_millis(2)).unwrap();
+        if h_c.switches_committed() == 1 && h_h.switches_committed() == 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    assert_eq!(h_c.switches_aborted(), 0);
+    assert_eq!(h_h.switches_aborted(), 0);
+    assert_eq!(h_c.switches_committed(), 1);
+    assert_eq!(h_h.switches_committed(), 1);
+    assert_eq!(h_c.active_kind(), TransportPathKind::P2p);
+    assert_eq!(h_h.active_kind(), TransportPathKind::P2p);
+
+    // 解除旧 Relay 拥塞，让旧通道中迟到的 SwitchPrepare / 过期帧进入 draining_old，验证不会破坏新 P2P 状态
+    congested.store(false, Ordering::Release);
+    sw_c.send_reliable(b"post-upgrade-c2h").unwrap();
+    sw_h.send_reliable(b"post-upgrade-h2c").unwrap();
+    let mut got_c2h = false;
+    let mut got_h2c = false;
+    let verify_deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < verify_deadline && !(got_c2h && got_h2c) {
+        for ev in sw_h.poll(Duration::from_millis(2)).unwrap() {
+            if ev == NetEvent::Reliable(b"post-upgrade-c2h".to_vec()) {
+                got_c2h = true;
+            }
+        }
+        for ev in sw_c.poll(Duration::from_millis(2)).unwrap() {
+            if ev == NetEvent::Reliable(b"post-upgrade-h2c".to_vec()) {
+                got_h2c = true;
+            }
+        }
+    }
+    assert!(got_c2h && got_h2c);
+    assert_eq!(h_c.switches_aborted(), 0);
+    assert_eq!(h_h.switches_aborted(), 0);
+}
+
+#[test]
+fn switchable_transport_relay_to_p2p_upgrade_preserves_zero_loss_when_relay_healthy() {
+    let (init_c, init_h, _, _) = make_duplex_pair(false, false);
+    let (mut sw_c, h_c) =
+        SwitchableTransport::new(init_c, Role::Controller, TransportPathKind::Relay, true);
+    let (mut sw_h, h_h) =
+        SwitchableTransport::new(init_h, Role::Host, TransportPathKind::Relay, true);
+
+    for _ in 0..20 {
+        let _ = sw_c.poll(Duration::from_millis(1)).unwrap();
+        let _ = sw_h.poll(Duration::from_millis(1)).unwrap();
+        if h_c.is_switch_capable() && h_h.is_switch_capable() {
+            break;
+        }
+    }
+    assert!(h_c.is_switch_capable() && h_h.is_switch_capable());
+
+    let mut c_received = Vec::new();
+    let mut h_received = Vec::new();
+
+    for i in 0u32..50 {
+        if i == 20 {
+            let (cand_c, cand_h, _, _) = make_duplex_pair(false, false);
+            h_c.initiate_switch(CandidateTransport {
+                transport: cand_c,
+                kind: TransportPathKind::P2p,
+                mtls_verified: true,
+                peer_cert_fingerprint: Some("fp-p2p-h".to_string()),
+            })
+            .unwrap();
+            h_h.accept_switch_candidate(CandidateTransport {
+                transport: cand_h,
+                kind: TransportPathKind::P2p,
+                mtls_verified: true,
+                peer_cert_fingerprint: Some("fp-p2p-c".to_string()),
+            })
+            .unwrap();
+        }
+        sw_c.send_reliable(&i.to_le_bytes()).unwrap();
+        sw_h.send_reliable(&i.to_le_bytes()).unwrap();
+        for ev in sw_c.poll(Duration::from_millis(1)).unwrap() {
+            if let NetEvent::Reliable(b) = ev {
+                c_received.push(u32::from_le_bytes(b.try_into().unwrap()));
+            }
+        }
+        for ev in sw_h.poll(Duration::from_millis(1)).unwrap() {
+            if let NetEvent::Reliable(b) = ev {
+                h_received.push(u32::from_le_bytes(b.try_into().unwrap()));
+            }
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline
+        && (h_c.switches_committed() < 1
+            || h_h.switches_committed() < 1
+            || c_received.len() < 50
+            || h_received.len() < 50)
+    {
+        for ev in sw_c.poll(Duration::from_millis(2)).unwrap() {
+            if let NetEvent::Reliable(b) = ev {
+                c_received.push(u32::from_le_bytes(b.try_into().unwrap()));
+            }
+        }
+        for ev in sw_h.poll(Duration::from_millis(2)).unwrap() {
+            if let NetEvent::Reliable(b) = ev {
+                h_received.push(u32::from_le_bytes(b.try_into().unwrap()));
+            }
+        }
+    }
+
+    let expected: Vec<u32> = (0u32..50).collect();
+    assert_eq!(h_c.switches_committed(), 1);
+    assert_eq!(h_h.switches_committed(), 1);
+    assert_eq!(h_c.switches_aborted(), 0);
+    assert_eq!(h_h.switches_aborted(), 0);
+    assert_eq!(h_c.active_kind(), TransportPathKind::P2p);
+    assert_eq!(h_h.active_kind(), TransportPathKind::P2p);
+    assert_eq!(
+        c_received, expected,
+        "healthy Relay->P2P upgrade must have 0 loss/reorder/dup"
+    );
+    assert_eq!(
+        h_received, expected,
+        "healthy Relay->P2P upgrade must have 0 loss/reorder/dup"
+    );
+}
+
+#[test]
+fn runtime_path_monitor_switch_commit_abort_grants_single_15s_retry_without_storm() {
+    let cfg = HysteresisConfig::default();
+    let t0 = Instant::now();
+    let mut monitor = RuntimePathMonitor::with_initial_path(cfg, TransportPathKind::Relay, t0);
+    let stats = NetStats {
+        rtt_us: 60_000,
+        ..NetStats::default()
+    };
+
+    // 1) 初始 bg_upgrade 已打通候选但切径提交中止 -> 14s 保持静默，15s 触发一次快速复探且不累加退避
+    let t_abort1 = t0 + Duration::from_secs(7);
+    monitor.on_switch_commit_aborted(t_abort1);
+    assert_eq!(monitor.consecutive_reprobe_failures(), 0);
+    assert_eq!(
+        monitor.evaluate(
+            t_abort1 + Duration::from_secs(14),
+            TransportPathKind::Relay,
+            stats,
+            Duration::ZERO,
+        ),
+        HysteresisDecision::Hold
+    );
+    assert_eq!(
+        monitor.evaluate(
+            t_abort1 + Duration::from_secs(15),
+            TransportPathKind::Relay,
+            stats,
+            Duration::ZERO,
+        ),
+        HysteresisDecision::TriggerP2pReprobe
+    );
+
+    // 2) 若第 2 次仍切径提交中止 -> 额度已耗尽，必须回归标准 60s 退避（防重试风暴）
+    let t_abort2 = t_abort1 + Duration::from_secs(17);
+    monitor.on_switch_commit_aborted(t_abort2);
+    assert_eq!(monitor.consecutive_reprobe_failures(), 1);
+    assert_eq!(
+        monitor.evaluate(
+            t_abort2 + Duration::from_secs(15),
+            TransportPathKind::Relay,
+            stats,
+            Duration::ZERO,
+        ),
+        HysteresisDecision::Hold
+    );
+    assert_eq!(
+        monitor.evaluate(
+            t_abort2 + Duration::from_secs(59),
+            TransportPathKind::Relay,
+            stats,
+            Duration::ZERO,
+        ),
+        HysteresisDecision::Hold
+    );
+    assert_eq!(
+        monitor.evaluate(
+            t_abort2 + Duration::from_secs(60),
+            TransportPathKind::Relay,
+            stats,
+            Duration::ZERO,
+        ),
+        HysteresisDecision::TriggerP2pReprobe
+    );
+
+    // 3) 一旦提交成功 -> 重置退避并恢复一次性 15s 快速重试额度
+    let t_commit = t_abort2 + Duration::from_secs(62);
+    monitor.on_reprobe_finished_with_outcome(true, t_commit);
+    assert_eq!(monitor.consecutive_reprobe_failures(), 0);
+
+    // 降级后 30s 冷却期内即便触发切径中止，也不得突破 30s 降级冷却
+    monitor.on_degrade_finished(true, t_commit + Duration::from_secs(10));
+    let t_abort3 = t_commit + Duration::from_secs(12);
+    monitor.on_switch_commit_aborted(t_abort3);
+    assert_eq!(
+        monitor.evaluate(
+            t_abort3 + Duration::from_secs(15),
+            TransportPathKind::Relay,
+            stats,
+            Duration::ZERO,
+        ),
+        HysteresisDecision::Hold,
+        "30s 降级冷却期优先级高于 15s 切径中止快探"
+    );
+    assert_eq!(
+        monitor.evaluate(
+            t_commit + Duration::from_secs(40),
+            TransportPathKind::Relay,
+            stats,
+            Duration::ZERO,
+        ),
+        HysteresisDecision::TriggerP2pReprobe
+    );
+
+    // 4) TcpP2p -> UDP P2P 慢周期升迁中止不受 15s 影响，仍按 180s -> 360s 退避
+    let mut tcp_monitor = RuntimePathMonitor::with_initial_path(cfg, TransportPathKind::TcpP2p, t0);
+    assert_eq!(
+        tcp_monitor.evaluate(
+            t0 + Duration::from_secs(180),
+            TransportPathKind::TcpP2p,
+            stats,
+            Duration::ZERO,
+        ),
+        HysteresisDecision::TriggerUdpUpgradeReprobe
+    );
+    tcp_monitor.on_switch_commit_aborted(t0 + Duration::from_secs(182));
+    assert_eq!(
+        tcp_monitor.evaluate(
+            t0 + Duration::from_secs(182 + 15),
+            TransportPathKind::TcpP2p,
+            stats,
+            Duration::ZERO,
+        ),
+        HysteresisDecision::Hold
+    );
+    assert_eq!(
+        tcp_monitor.next_udp_upgrade_interval(),
+        Duration::from_secs(360)
+    );
+
+    // 5) 切网后迟到的旧切径中止不得消耗新网络的 15s 快速重试额度，也不得覆盖 10s 切网快探；
+    //    且 5 分钟内第 4 次切网被限流返回 false 时不得违规重置已耗尽的 15s 额度。
+    let mut net_mon = RuntimePathMonitor::with_initial_path(cfg, TransportPathKind::Relay, t0);
+    assert!(net_mon.on_network_changed(t0 + Duration::from_secs(5)));
+    // 模拟 bg_upgrade 在切网后迟到中止：不消耗新网络额度，10s 切网快探照常在 t0+15s 触发
+    net_mon.on_switch_commit_aborted(t0 + Duration::from_secs(6));
+    assert_eq!(
+        net_mon.evaluate(
+            t0 + Duration::from_secs(14),
+            TransportPathKind::Relay,
+            stats,
+            Duration::ZERO,
+        ),
+        HysteresisDecision::Hold
+    );
+    assert_eq!(
+        net_mon.evaluate(
+            t0 + Duration::from_secs(15),
+            TransportPathKind::Relay,
+            stats,
+            Duration::ZERO,
+        ),
+        HysteresisDecision::TriggerP2pReprobe
+    );
+    // 新网络下首次切径中止仍拥有完整 15s 额度
+    net_mon.on_switch_commit_aborted(t0 + Duration::from_secs(17));
+    assert_eq!(
+        net_mon.evaluate(
+            t0 + Duration::from_secs(32),
+            TransportPathKind::Relay,
+            stats,
+            Duration::ZERO,
+        ),
+        HysteresisDecision::TriggerP2pReprobe
+    );
+    // 再耗尽第 2/3 次切网复位额度并在第 3 次后用完 15s 额度，验证第 4 次限流不重置
+    net_mon.on_reprobe_finished(t0 + Duration::from_secs(34));
+    assert!(net_mon.on_network_changed(t0 + Duration::from_secs(40)));
+    assert_eq!(
+        net_mon.evaluate(
+            t0 + Duration::from_secs(50),
+            TransportPathKind::Relay,
+            stats,
+            Duration::ZERO,
+        ),
+        HysteresisDecision::TriggerP2pReprobe
+    );
+    net_mon.on_reprobe_finished(t0 + Duration::from_secs(52));
+    assert!(net_mon.on_network_changed(t0 + Duration::from_secs(60)));
+    assert_eq!(
+        net_mon.evaluate(
+            t0 + Duration::from_secs(70),
+            TransportPathKind::Relay,
+            stats,
+            Duration::ZERO,
+        ),
+        HysteresisDecision::TriggerP2pReprobe
+    );
+    net_mon.on_switch_commit_aborted(t0 + Duration::from_secs(72)); // 用掉 15s 额度
+    assert_eq!(
+        net_mon.evaluate(
+            t0 + Duration::from_secs(87),
+            TransportPathKind::Relay,
+            stats,
+            Duration::ZERO,
+        ),
+        HysteresisDecision::TriggerP2pReprobe
+    );
+    assert!(
+        !net_mon.on_network_changed(t0 + Duration::from_secs(88)),
+        "5 分钟内第 4 次切网应被限流"
+    );
+    net_mon.on_switch_commit_aborted(t0 + Duration::from_secs(89)); // 第 4 次限流后不得重置额度 -> 应回归 60s
+    assert_eq!(
+        net_mon.evaluate(
+            t0 + Duration::from_secs(89 + 15),
+            TransportPathKind::Relay,
+            stats,
+            Duration::ZERO,
+        ),
+        HysteresisDecision::Hold
+    );
+    assert_eq!(
+        net_mon.evaluate(
+            t0 + Duration::from_secs(89 + 60),
+            TransportPathKind::Relay,
+            stats,
+            Duration::ZERO,
+        ),
+        HysteresisDecision::TriggerP2pReprobe
+    );
+}

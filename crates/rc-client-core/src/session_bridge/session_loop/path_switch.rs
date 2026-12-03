@@ -277,12 +277,22 @@ impl SessionLoopState<'_> {
                     .on_degrade_finished(committed, Instant::now()),
                 Some(2) => {
                     self.inflight_reprobe_is_udp_upgrade = false;
-                    self.path_monitor
-                        .on_reprobe_finished_with_outcome(committed, Instant::now());
+                    let now = Instant::now();
+                    if committed {
+                        self.path_monitor
+                            .on_reprobe_finished_with_outcome(true, now);
+                    } else {
+                        self.path_monitor.on_switch_commit_aborted(now);
+                    }
                 }
                 Some(3) => {
-                    self.path_monitor
-                        .on_reprobe_finished_with_outcome(committed, Instant::now());
+                    let now = Instant::now();
+                    if committed {
+                        self.path_monitor
+                            .on_reprobe_finished_with_outcome(true, now);
+                    } else {
+                        self.path_monitor.on_switch_commit_aborted(now);
+                    }
                 }
                 _ => {}
             }

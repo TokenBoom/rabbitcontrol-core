@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use rc_net::Transport;
 
 use crate::debug_log::{is_debug_log_enabled, log_p2p_event, DebugLogRole};
+use crate::nat::NatType;
 use crate::p2p::{self, P2pCandidates};
 use crate::relay_transport::{RelayShutdownHandle, SessionMtlsBundle};
 use crate::signal_client::{ConnectGrant, SignalClientHandle};
@@ -263,12 +264,12 @@ fn spawn_direct_race_thread(
                 }
             });
 
-            // 存在 Tier 2b TCP P2P 兜底时为 UDP 分配 8s 窗口，在 14s 后台升迁窗内为 TCP P2P 留足建连时间。
-            let bg_udp_punch_timeout = if can_try_tcp_p2p {
-                p2p::P2P_ONLY_PUNCH_TIMEOUT
-            } else {
-                Duration::from_secs(14)
-            };
+            let bg_upgrade_deadline = Instant::now() + BG_DIRECT_UPGRADE_WINDOW;
+            let bg_udp_punch_timeout = compute_bg_udp_punch_timeout(
+                can_try_tcp_p2p,
+                p2p_cands_c.self_nat_type,
+                p2p_cands_c.peer_nat_type,
+            );
             let lan_kind = if encrypt_conn {
                 TransportPathKind::MtlsLan
             } else {
@@ -429,8 +430,12 @@ fn spawn_direct_race_thread(
                 }
             }
 
-            // Tier 2b TCP P2P：当 `UdpBlocked` 跳过 UDP 打洞，或 UDP 失败且尚未取消时自动串联 TCP P2P。
-            if winner_res.is_none() && can_try_tcp_p2p && !direct_cancel.load(Ordering::Acquire) {
+            // Tier 2b TCP P2P：当 `UdpBlocked` 跳过 UDP 打洞，或 UDP 失败、未取消且 14s 后台升迁总窗内
+            // 仍有足够剩余时间（对齐 Host 侧 `BACKGROUND_P2P_UPGRADE_WINDOW = 14s`）时自动串联 TCP P2P。
+            if winner_res.is_none()
+                && !direct_cancel.load(Ordering::Acquire)
+                && should_chain_tcp_p2p(can_try_tcp_p2p, bg_upgrade_deadline, Instant::now())
+            {
                 match dial_tcp_p2p_client(
                     &grant_c,
                     signal_client.as_deref(),
@@ -751,4 +756,107 @@ fn spawn_bg_p2p_upgrade_forwarder(
             }
         });
     up_rx
+}
+
+/// 与 Host 侧 `BACKGROUND_P2P_UPGRADE_WINDOW` 对齐的后台直连升迁总预算（14s）。
+const BG_DIRECT_UPGRADE_WINDOW: Duration = Duration::from_secs(14);
+/// 串联 Tier 2b TCP P2P 所需的最小剩余升迁窗口（防止 Host responder 已超时退出后发起必败尝试）。
+const MIN_TCP_P2P_CHAIN_WINDOW: Duration = Duration::from_secs(2);
+
+/// 计算 `Auto` 后台直连升迁线程的 UDP 打洞超时窗口：
+/// - 无 Tier 2b TCP P2P 兜底时直接使用完整 14s（对齐 Host 侧 `BACKGROUND_P2P_UPGRADE_WINDOW`）；
+/// - 单侧随机对称 NAT（`AdmRandom` / `ApdmRandom`，与全仓 `NatType::is_symmetric_random()` 语义一致）下，
+///   TCP P2P 几乎必超时而 UDP 生日碰撞常需 6–10s 命中，保留完整 14s 与 Host 对齐，避免 8s 过早截断；
+/// - 其余存在 TCP P2P 兜底的场景（含双 Cone 与任意双随机组合，后者下层仍裁剪至 700ms 快败）维持 8s。
+pub(in crate::session_bridge) fn compute_bg_udp_punch_timeout(
+    can_try_tcp_p2p: bool,
+    self_nat: NatType,
+    peer_nat: NatType,
+) -> Duration {
+    let single_symmetric_random = self_nat.is_symmetric_random() ^ peer_nat.is_symmetric_random();
+    if !can_try_tcp_p2p || single_symmetric_random {
+        BG_DIRECT_UPGRADE_WINDOW
+    } else {
+        p2p::P2P_ONLY_PUNCH_TIMEOUT
+    }
+}
+
+/// 判定 UDP 阶段结束后是否仍有足够剩余升迁窗口串联 Tier 2b TCP P2P。
+pub(in crate::session_bridge) fn should_chain_tcp_p2p(
+    can_try_tcp_p2p: bool,
+    bg_upgrade_deadline: Instant,
+    now: Instant,
+) -> bool {
+    can_try_tcp_p2p
+        && bg_upgrade_deadline.saturating_duration_since(now) >= MIN_TCP_P2P_CHAIN_WINDOW
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_first_bg_udp_timeout_keeps_14s_for_single_symmetric_random_and_8s_for_cone() {
+        assert_eq!(
+            compute_bg_udp_punch_timeout(true, NatType::ApdmRandom, NatType::ConeUnverified),
+            Duration::from_secs(14),
+            "单侧 ApdmRandom（Client 侧移动网络）应保留完整 14s 与 Host 对齐"
+        );
+        assert_eq!(
+            compute_bg_udp_punch_timeout(true, NatType::ConeVerified, NatType::ApdmRandom),
+            Duration::from_secs(14),
+            "单侧 ApdmRandom（Host 侧）应保留完整 14s"
+        );
+        assert_eq!(
+            compute_bg_udp_punch_timeout(true, NatType::AdmRandom, NatType::ConeUnverified),
+            Duration::from_secs(14),
+            "单侧 AdmRandom 应与全仓 is_symmetric_random() 一致保留完整 14s"
+        );
+        assert_eq!(
+            compute_bg_udp_punch_timeout(true, NatType::ApdmRandom, NatType::ApdmRandom),
+            p2p::P2P_ONLY_PUNCH_TIMEOUT,
+            "双 ApdmRandom 不放宽至 14s（下层 clamp_punch_timeout 继续按 700ms 快败）"
+        );
+        assert_eq!(
+            compute_bg_udp_punch_timeout(true, NatType::ApdmRandom, NatType::AdmRandom),
+            p2p::P2P_ONLY_PUNCH_TIMEOUT,
+            "混合双随机 ApdmRandom ↔ AdmRandom 不放宽至 14s"
+        );
+        assert_eq!(
+            compute_bg_udp_punch_timeout(true, NatType::ConeUnverified, NatType::ConeUnverified),
+            p2p::P2P_ONLY_PUNCH_TIMEOUT,
+            "双 Cone 且存在 TCP P2P 兜底时维持 8s 窗口"
+        );
+        assert_eq!(
+            compute_bg_udp_punch_timeout(false, NatType::ConeUnverified, NatType::ConeUnverified),
+            Duration::from_secs(14),
+            "无 TCP P2P 兜底时维持完整 14s"
+        );
+    }
+
+    #[test]
+    fn relay_first_skips_tcp_p2p_chain_when_bg_upgrade_window_exhausted() {
+        let start = Instant::now();
+        let deadline = start + BG_DIRECT_UPGRADE_WINDOW;
+        assert!(
+            should_chain_tcp_p2p(true, deadline, start + Duration::from_secs(8)),
+            "8s 后仍余 6s，应允许串联 TCP P2P"
+        );
+        assert!(
+            should_chain_tcp_p2p(true, deadline, start + Duration::from_millis(700)),
+            "双随机 700ms 快败后仍余 13.3s，应允许串联 TCP P2P"
+        );
+        assert!(
+            !should_chain_tcp_p2p(true, deadline, start + Duration::from_secs(14)),
+            "14s UDP 窗口耗尽后 Host responder 已退出，不得发起必败 TCP P2P"
+        );
+        assert!(
+            !should_chain_tcp_p2p(true, deadline, start + Duration::from_millis(12_500)),
+            "剩余不足 2s 时不得发起必败 TCP P2P"
+        );
+        assert!(
+            !should_chain_tcp_p2p(false, deadline, start),
+            "can_try_tcp_p2p=false 时始终跳过"
+        );
+    }
 }
