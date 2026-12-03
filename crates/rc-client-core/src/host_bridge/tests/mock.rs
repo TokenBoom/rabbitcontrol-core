@@ -307,7 +307,9 @@ pub(super) fn drive_ui_host_session_with_switch(
     session_started_at: Instant,
     switch_rt: Option<HostSwitchRuntime>,
 ) -> DriveSessionOutcome {
-    drive_ui_host_session_with_switch_and_tracking(
+    let audio_mgr =
+        HostAudioManager::new(audio_enabled && prefer_hardware && hardware_video_active);
+    drive_ui_host_session_core(
         host,
         clock,
         clock_anchor,
@@ -321,7 +323,6 @@ pub(super) fn drive_ui_host_session_with_switch(
         close_reason,
         transport_kind,
         prefer_hardware,
-        audio_enabled,
         hardware_video_active,
         lock_screen_count,
         auth_state,
@@ -332,7 +333,10 @@ pub(super) fn drive_ui_host_session_with_switch(
         incoming_relay,
         active_peer_id,
         session_started_at,
+        audio_mgr,
         switch_rt,
+        None,
+        None,
         None,
         None,
         None,
@@ -396,6 +400,7 @@ pub(super) fn drive_ui_host_session_with_media_override(
         None,
         None,
         None,
+        None,
         Some(media_override),
     )
 }
@@ -454,6 +459,7 @@ pub(super) fn drive_ui_host_session_with_audio(
         session_started_at,
         audio_mgr,
         switch_rt,
+        None,
         None,
         None,
         None,
@@ -996,6 +1002,7 @@ impl TestSessionLoopDeps {
             None,
             Instant::now(),
             HostAudioManager::new(false),
+            None,
             None,
             None,
             None,

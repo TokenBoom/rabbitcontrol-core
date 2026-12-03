@@ -878,3 +878,137 @@ fn host_handle_idle_loop_reconciles_signal_on_force_disconnect() {
     let _ = stop_sig_tx.send(());
     srv_jh.join().unwrap();
 }
+
+#[test]
+fn session_stall_watchdog_clears_active_controllers_once_when_loop_stalls() {
+    let active_controllers: SharedActiveControllers =
+        Arc::new(Mutex::new(vec![ActiveControllerSession {
+            session_id: "sess-stalled-1".to_string(),
+            controller_device_id: "111222333".to_string(),
+            controller_device_name: "Stalled Controller".to_string(),
+            controller_os: "macos".to_string(),
+            is_owner: false,
+            mode: "remote_control".to_string(),
+            connected_at_ms: 1_700_000_000_000,
+        }]));
+    let updates = Arc::new(BoundedHostUpdateQueue::new(HOST_UPDATE_CHANNEL_CAP));
+
+    let watchdog = SessionStallWatchdog::start_with_config(
+        Arc::clone(&active_controllers),
+        Arc::clone(&updates),
+        None,
+        Duration::from_millis(80),
+        Duration::from_millis(20),
+    );
+
+    // 不调用 heartbeat：应在 < 500ms 内清空 active_controllers 并仅发出 1 次空列表更新。
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        if active_controllers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        active_controllers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty(),
+        "watchdog must clear active_controllers within 500ms when loop stalls"
+    );
+
+    // 额外等待数个巡检周期，确认严格单次触发、零重复风暴。
+    thread::sleep(Duration::from_millis(100));
+    let mut empty_updates = 0usize;
+    while let Some(upd) = updates.try_pop() {
+        if matches!(
+            upd,
+            HostUpdate::ActiveControllersChanged { ref controllers } if controllers.is_empty()
+        ) {
+            empty_updates += 1;
+        }
+    }
+    assert_eq!(
+        empty_updates, 1,
+        "watchdog must emit ActiveControllersChanged(vec![]) exactly once"
+    );
+
+    drop(watchdog);
+}
+
+#[test]
+fn session_stall_watchdog_stays_silent_while_heartbeating_and_stops_fast_on_drop() {
+    let active_controllers: SharedActiveControllers =
+        Arc::new(Mutex::new(vec![ActiveControllerSession {
+            session_id: "sess-healthy-1".to_string(),
+            controller_device_id: "444555666".to_string(),
+            controller_device_name: "Healthy Controller".to_string(),
+            controller_os: "macos".to_string(),
+            is_owner: true,
+            mode: "remote_control".to_string(),
+            connected_at_ms: 1_700_000_000_000,
+        }]));
+    let updates = Arc::new(BoundedHostUpdateQueue::new(HOST_UPDATE_CHANNEL_CAP));
+
+    let watchdog = SessionStallWatchdog::start_with_config(
+        Arc::clone(&active_controllers),
+        Arc::clone(&updates),
+        None,
+        Duration::from_millis(80),
+        Duration::from_millis(20),
+    );
+
+    // 持续喂狗超过 2 倍 stall_threshold（160ms > 80ms），active_controllers 必须保持非空且零误报。
+    for _ in 0..8 {
+        watchdog.heartbeat();
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        active_controllers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len(),
+        1,
+        "active_controllers must remain populated while heartbeating"
+    );
+    assert!(
+        updates.try_pop().is_none(),
+        "watchdog must not emit any update while heartbeating"
+    );
+
+    let drop_start = Instant::now();
+    drop(watchdog);
+    assert!(
+        drop_start.elapsed() < Duration::from_millis(100),
+        "dropping SessionStallWatchdog must converge in < 100ms, got {:?}",
+        drop_start.elapsed()
+    );
+
+    // 再验证长巡检间隔（5s）下 Drop 也能经 Condvar::notify_all() 在 < 100ms 内快速返回。
+    let long_interval_wd = SessionStallWatchdog::start_with_config(
+        Arc::clone(&active_controllers),
+        Arc::clone(&updates),
+        None,
+        Duration::from_secs(10),
+        Duration::from_secs(5),
+    );
+    thread::sleep(Duration::from_millis(15));
+    let fast_drop_start = Instant::now();
+    drop(long_interval_wd);
+    assert!(
+        fast_drop_start.elapsed() < Duration::from_millis(100),
+        "Drop must wake condvar immediately rather than waiting check_interval, got {:?}",
+        fast_drop_start.elapsed()
+    );
+    assert_eq!(
+        active_controllers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len(),
+        1
+    );
+}

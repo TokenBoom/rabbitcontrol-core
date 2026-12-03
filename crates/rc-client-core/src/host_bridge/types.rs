@@ -62,6 +62,15 @@ pub(super) const HOST_QUIC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
 /// 中继传输层建连与 `RCR1` 握手超时。
 pub(super) const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// `HostHandle::stop()` 等待工作线程退出的有界超时上限（3s，超时后分离线程防永久阻塞调用方）。
+pub(super) const DEFAULT_HOST_STOP_JOIN_TIMEOUT: Duration = Duration::from_millis(3_000);
+
+/// 会话循环看门狗卡死判定阈值（10s 无心跳且仍有活跃控制端时兜底清空 `active_controllers`）。
+pub(super) const SESSION_STALL_WATCHDOG_THRESHOLD: Duration = Duration::from_secs(10);
+
+/// 会话循环看门狗后台唤醒巡检周期（1s，Condvar 零忙等）。
+pub(super) const SESSION_STALL_WATCHDOG_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
 /// fake 编码器的单帧编码成本（微秒，对齐 `rc-cli/src/cmd/host.rs`）。
 pub(super) const FAKE_ENCODE_COST_US: u32 = 500;
 

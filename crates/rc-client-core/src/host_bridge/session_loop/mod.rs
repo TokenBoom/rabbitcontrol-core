@@ -6,8 +6,8 @@ mod sys_probe;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
-use std::thread;
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rc_audio::AudioSilenceGate;
@@ -27,6 +27,7 @@ use super::compute_bwe::{
     process_monotonic_ms, with_compute_ceiling_memory, ComputeBweController,
     ComputeBweStreamContext, ComputeCeilingKey, HostResolutionPolicy,
 };
+use super::handle::{HostThreadExitGuard, HostThreadExitSignal};
 use super::media_aux::{
     build_hardware_display_presets, build_session_display_caps_params, compute_host_display_bounds,
     encode_host_display_caps, encode_host_displays_state, AdaptiveCapsMeta, HostDisplayModeSession,
@@ -48,8 +49,159 @@ use super::tools_worker::{
 };
 use super::types::{
     AuthRuntimeState, DriveSessionOutcome, HostControllerTracking, HostSwitchRuntime,
-    HostTransportKind, SharedFileTransferDir, SharedWakeGuard,
+    HostTransportKind, SharedActiveControllers, SharedFileTransferDir, SharedSignalClient,
+    SharedWakeGuard, SESSION_STALL_WATCHDOG_CHECK_INTERVAL, SESSION_STALL_WATCHDOG_THRESHOLD,
 };
+
+/// `SessionStallWatchdog::drop()` 等待看门狗线程退出的有界超时上限（200ms）：
+/// 避免看门狗触发 `clear_active_controllers` → 信令写超时（最长 10s）时卡死 `finish()` 并击穿 `HostHandle::stop()` 3s 预算。
+const WATCHDOG_DROP_JOIN_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// 会话循环卡死兜底看门狗（RAII）：
+/// 当主循环长时间未调用 [`Self::heartbeat`]（默认 10s）且 `active_controllers` 仍非空时，
+/// 单次触发 `clear_active_controllers` 并立即退出，避免主循环卡死导致「被控中」状态永远残留。
+pub(super) struct SessionStallWatchdog {
+    started_at: Instant,
+    last_tick_ms: Arc<AtomicU64>,
+    cancelled: Arc<(Mutex<bool>, Condvar)>,
+    exit_signal: Arc<HostThreadExitSignal>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl SessionStallWatchdog {
+    pub(super) fn start(
+        active_controllers: SharedActiveControllers,
+        updates: Arc<BoundedHostUpdateQueue>,
+        signal_client: Option<SharedSignalClient>,
+    ) -> Self {
+        Self::start_with_config(
+            active_controllers,
+            updates,
+            signal_client,
+            SESSION_STALL_WATCHDOG_THRESHOLD,
+            SESSION_STALL_WATCHDOG_CHECK_INTERVAL,
+        )
+    }
+
+    pub(super) fn start_with_config(
+        active_controllers: SharedActiveControllers,
+        updates: Arc<BoundedHostUpdateQueue>,
+        signal_client: Option<SharedSignalClient>,
+        stall_threshold: Duration,
+        check_interval: Duration,
+    ) -> Self {
+        let started_at = Instant::now();
+        let last_tick_ms = Arc::new(AtomicU64::new(0));
+        let cancelled = Arc::new((Mutex::new(false), Condvar::new()));
+        let exit_signal = Arc::new(HostThreadExitSignal::new());
+        let stall_threshold_ms = u64::try_from(stall_threshold.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let check_interval = if check_interval.is_zero() {
+            Duration::from_millis(1)
+        } else {
+            check_interval
+        };
+
+        let t_last_tick_ms = Arc::clone(&last_tick_ms);
+        let t_cancelled = Arc::clone(&cancelled);
+        let t_exit_signal = Arc::clone(&exit_signal);
+        let handle = thread::Builder::new()
+            .name("rc-host-watchdog".to_string())
+            .spawn(move || {
+                // 首行绑定 RAII 退出守卫，并将全部捕获资源显式绑定在其后，确保资源全部析构后才通知退出。
+                let _exit_guard = HostThreadExitGuard::new(t_exit_signal);
+                let (active_controllers, updates, signal_client, t_last_tick_ms, t_cancelled) = (
+                    active_controllers,
+                    updates,
+                    signal_client,
+                    t_last_tick_ms,
+                    t_cancelled,
+                );
+                let (lock, cvar) = &*t_cancelled;
+                loop {
+                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if *guard {
+                        break;
+                    }
+                    let (guard, _) = cvar
+                        .wait_timeout(guard, check_interval)
+                        .unwrap_or_else(|e| e.into_inner());
+                    if *guard {
+                        break;
+                    }
+                    // 绝不持 cancelled 锁访问 active_controllers、队列或日志 I/O，确保 Drop < 1ms 收敛。
+                    drop(guard);
+
+                    let now_ms =
+                        u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    let last_ms = t_last_tick_ms.load(Ordering::Acquire);
+                    let elapsed_since_tick = now_ms.saturating_sub(last_ms);
+                    if elapsed_since_tick >= stall_threshold_ms {
+                        let has_active = !active_controllers
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .is_empty();
+                        if has_active {
+                            clear_active_controllers(
+                                &active_controllers,
+                                &updates,
+                                signal_client.as_ref(),
+                            );
+                            crate::debug_log::log_host_lifecycle_event(
+                                "watchdog_stalled_clear",
+                                &format!(
+                                    "stalled_ms={elapsed_since_tick} threshold_ms={stall_threshold_ms}"
+                                ),
+                            );
+                            eprintln!(
+                                "[rc-ui-host] 会话循环看门狗超时（{elapsed_since_tick}ms >= {stall_threshold_ms}ms），已强制清空 active_controllers"
+                            );
+                            // 严格单次触发，零风暴。
+                            break;
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        Self {
+            started_at,
+            last_tick_ms,
+            cancelled,
+            exit_signal,
+            handle,
+        }
+    }
+
+    /// 零锁零分配喂狗：单次 `Release` 原子写入相对 `started_at` 的单调毫秒数。
+    pub(super) fn heartbeat(&self) {
+        let now_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last_tick_ms.store(now_ms, Ordering::Release);
+    }
+}
+
+impl Drop for SessionStallWatchdog {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.cancelled;
+        {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            if self.exit_signal.wait_timeout(WATCHDOG_DROP_JOIN_TIMEOUT) {
+                let _ = handle.join();
+            } else {
+                crate::debug_log::log_host_lifecycle_event(
+                    "watchdog_drop_join_timeout",
+                    &format!("timeout_ms={}", WATCHDOG_DROP_JOIN_TIMEOUT.as_millis()),
+                );
+                drop(handle);
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LoopControl {
@@ -112,6 +264,7 @@ pub(super) struct SessionLoopCtx<'a> {
     pub(super) audio_mgr: HostAudioManager,
     pub(super) switch_rt: Option<HostSwitchRuntime>,
     pub(super) controller_tracking: Option<HostControllerTracking>,
+    stall_watchdog: Option<SessionStallWatchdog>,
 
     pub(super) hw_cleanup: HostHardwareCleanupGuard,
     pub(super) active_display_id: Option<u32>,
@@ -202,6 +355,12 @@ pub(super) struct SessionLoopCtx<'a> {
 }
 
 impl<'a> SessionLoopCtx<'a> {
+    pub(super) fn heartbeat_watchdog(&self) {
+        if let Some(ref wd) = self.stall_watchdog {
+            wd.heartbeat();
+        }
+    }
+
     pub(super) fn host_hevc_available(&self) -> bool {
         !self.hevc_runtime_failed && self.base_hevc_supported
     }
@@ -309,12 +468,15 @@ impl<'a> SessionLoopCtx<'a> {
         let req_w = self.adaptive_caps.requested_width.unwrap_or(cur.width);
         let req_h = self.adaptive_caps.requested_height.unwrap_or(cur.height);
         let req_fps = self.adaptive_caps.requested_fps.unwrap_or(cur.fps);
-        match self.host.reconfigure_stream(
+        self.heartbeat_watchdog();
+        let reconfig_res = self.host.reconfigure_stream(
             step.target_width,
             step.target_height,
             Some(step.target_fps),
             Some(self.session_max_res),
-        ) {
+        );
+        self.heartbeat_watchdog();
+        match reconfig_res {
             Ok(actual) => {
                 let actual_codec = self.host.active_codec();
                 if actual_codec != prev_codec {
@@ -469,6 +631,7 @@ impl<'a> SessionLoopCtx<'a> {
         audio_mgr: HostAudioManager,
         switch_rt: Option<HostSwitchRuntime>,
         controller_tracking: Option<HostControllerTracking>,
+        watchdog_updates: Option<Arc<BoundedHostUpdateQueue>>,
         backend_label: Option<&'a Mutex<String>>,
         #[cfg(test)] media_override: Option<TestHostMediaOverride>,
     ) -> Self {
@@ -616,6 +779,15 @@ impl<'a> SessionLoopCtx<'a> {
                 );
             }
         }
+        let stall_watchdog = controller_tracking.as_ref().and_then(|tr| {
+            watchdog_updates.map(|upd| {
+                SessionStallWatchdog::start(
+                    Arc::clone(&tr.active_controllers),
+                    upd,
+                    Some(Arc::clone(&tr.signal_client)),
+                )
+            })
+        });
 
         let initial_screen_locked = crate::platform::is_screen_locked();
         let sys_probe = {
@@ -678,6 +850,7 @@ impl<'a> SessionLoopCtx<'a> {
             audio_mgr,
             switch_rt,
             controller_tracking,
+            stall_watchdog,
             hw_cleanup,
             active_display_id: None,
             virtual_display_hidpi: HashMap::new(),
@@ -838,6 +1011,7 @@ impl<'a> SessionLoopCtx<'a> {
                 return LoopControl::Break;
             }
         };
+        self.heartbeat_watchdog();
 
         if r.closed.is_some() {
             for (channel, mut payload) in self.host.drain_tool_messages() {
@@ -989,6 +1163,7 @@ impl<'a> SessionLoopCtx<'a> {
                 Some(&tr.signal_client),
             );
         }
+        self.stall_watchdog = None;
         log_step("after_clear_controllers");
         // 先停止后台系统探测线程，避免在收尾恢复显示或退出锁屏期间继续触发 OS 查询。
         self.sys_probe = None;
@@ -1064,7 +1239,7 @@ pub(super) fn drive_ui_host_session_with_switch_and_tracking(
     host: &mut HostSession,
     clock: &SessionClock,
     clock_anchor: Option<&HostClockAnchor>,
-    updates: &BoundedHostUpdateQueue,
+    updates: &Arc<BoundedHostUpdateQueue>,
     password_version: &AtomicU64,
     observed_pw_ver: u64,
     config_version: &AtomicU64,
@@ -1092,11 +1267,12 @@ pub(super) fn drive_ui_host_session_with_switch_and_tracking(
 ) -> DriveSessionOutcome {
     let audio_mgr =
         HostAudioManager::new(audio_enabled && prefer_hardware && hardware_video_active);
+    let watchdog_updates = controller_tracking.as_ref().map(|_| Arc::clone(updates));
     drive_ui_host_session_core(
         host,
         clock,
         clock_anchor,
-        updates,
+        updates.as_ref(),
         password_version,
         observed_pw_ver,
         config_version,
@@ -1119,6 +1295,7 @@ pub(super) fn drive_ui_host_session_with_switch_and_tracking(
         audio_mgr,
         switch_rt,
         controller_tracking,
+        watchdog_updates,
         busy_lan_endpoint,
         backend_label,
         #[cfg(test)]
@@ -1154,6 +1331,7 @@ pub(super) fn drive_ui_host_session_core(
     audio_mgr: HostAudioManager,
     switch_rt: Option<HostSwitchRuntime>,
     controller_tracking: Option<HostControllerTracking>,
+    watchdog_updates: Option<Arc<BoundedHostUpdateQueue>>,
     busy_lan_endpoint: Option<&QuicEndpoint>,
     backend_label: Option<&Mutex<String>>,
     #[cfg(test)] media_override: Option<TestHostMediaOverride>,
@@ -1194,6 +1372,7 @@ pub(super) fn drive_ui_host_session_core(
         audio_mgr,
         switch_rt,
         controller_tracking,
+        watchdog_updates,
         backend_label,
         #[cfg(test)]
         media_override,
@@ -1214,6 +1393,7 @@ pub(super) fn drive_ui_host_session_core(
         && !ctx.disconnect_flag.load(Ordering::Acquire)
         && ctx.host.state() != SessionState::Closed
     {
+        ctx.heartbeat_watchdog();
         match ctx.host.state() {
             SessionState::Streaming => {
                 if ctx.step_streaming(busy_lan_worker.as_ref()) == LoopControl::Break {

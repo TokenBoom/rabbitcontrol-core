@@ -903,3 +903,78 @@ fn collect_host_lan_addrs_formats_multi_nic_and_global_v6_with_cap_16() {
         ]
     );
 }
+
+#[test]
+fn join_host_thread_with_timeout_joins_fast_and_detaches_on_timeout() {
+    use std::sync::Condvar;
+
+    // 1) 正常快速退出：必须在超时前干净 join 并返回 true。
+    let fast_exit = Arc::new(HostThreadExitSignal::new());
+    let fast_exit_t = Arc::clone(&fast_exit);
+    let fast_handle = thread::Builder::new()
+        .name("test-host-join-fast".to_string())
+        .spawn(move || {
+            let _exit_guard = HostThreadExitGuard::new(fast_exit_t);
+            thread::sleep(Duration::from_millis(10));
+        })
+        .expect("spawn fast thread");
+    let t0 = Instant::now();
+    assert!(
+        join_host_thread_with_timeout(fast_handle, &fast_exit, Duration::from_secs(2)),
+        "normally exiting thread must join cleanly and return true"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_millis(500),
+        "fast join should complete promptly, got {:?}",
+        t0.elapsed()
+    );
+
+    // 2) 阻塞线程超时：有界返回 false 分离线程而不永久卡死，测试末尾经 RAII 屏障回收测试线程。
+    struct ReleaseOnDrop {
+        gate: Arc<(Mutex<bool>, Condvar)>,
+        exit_signal: Arc<HostThreadExitSignal>,
+    }
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let (lock, cvar) = &*self.gate;
+            {
+                let mut released = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *released = true;
+                cvar.notify_all();
+            }
+            let _ = self.exit_signal.wait_timeout(Duration::from_secs(2));
+        }
+    }
+
+    let blocked_gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let blocked_exit = Arc::new(HostThreadExitSignal::new());
+    let _cleanup = ReleaseOnDrop {
+        gate: Arc::clone(&blocked_gate),
+        exit_signal: Arc::clone(&blocked_exit),
+    };
+    let gate_t = Arc::clone(&blocked_gate);
+    let exit_t = Arc::clone(&blocked_exit);
+    let blocked_handle = thread::Builder::new()
+        .name("test-host-join-blocked".to_string())
+        .spawn(move || {
+            let _exit_guard = HostThreadExitGuard::new(exit_t);
+            let gate = gate_t;
+            let (lock, cvar) = &*gate;
+            let mut released = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*released {
+                released = cvar.wait(released).unwrap_or_else(|e| e.into_inner());
+            }
+        })
+        .expect("spawn blocked thread");
+
+    let t1 = Instant::now();
+    assert!(
+        !join_host_thread_with_timeout(blocked_handle, &blocked_exit, Duration::from_millis(60)),
+        "blocked thread must time out and return false"
+    );
+    assert!(
+        t1.elapsed() >= Duration::from_millis(50) && t1.elapsed() < Duration::from_millis(500),
+        "timeout detach must bound caller wait near 60ms, got {:?}",
+        t1.elapsed()
+    );
+}

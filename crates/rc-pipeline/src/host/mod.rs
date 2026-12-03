@@ -49,6 +49,98 @@ use std::time::{Duration, Instant};
 /// 采集恢复重建失败后的有界重试退避间隔（冷路径，不影响正常出帧热路径）。
 const CAPTURE_REBUILD_RETRY_BACKOFF: Duration = Duration::from_millis(500);
 
+/// `HostPipeline::shutdown()` / `stop_capture()` 等待工作线程退出的默认有界超时。
+const DEFAULT_SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_millis(1_500);
+
+/// 轻量线程退出完成信号（用于有界 `join_with_timeout`，零忙等且覆盖正常退出与 unwind）。
+struct ThreadExitSignal {
+    done: Mutex<bool>,
+    cvar: Condvar,
+}
+
+impl ThreadExitSignal {
+    fn new() -> Self {
+        Self {
+            done: Mutex::new(false),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn mark_exited(&self) {
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        self.cvar.notify_all();
+    }
+
+    fn wait_timeout(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now().checked_add(timeout);
+        let mut guard = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        while !*guard {
+            let Some(deadline) = deadline else {
+                guard = self
+                    .cvar
+                    .wait_while(guard, |done| !*done)
+                    .unwrap_or_else(|e| e.into_inner());
+                continue;
+            };
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            let (next_guard, res) = self
+                .cvar
+                .wait_timeout_while(guard, rem, |done| !*done)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+            if *guard {
+                return true;
+            }
+            if res.timed_out() {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// RAII 线程退出守卫：作为工作线程体首个局部绑定，确保在 `encoder`/`capture` 析构完成后
+/// （包括正常退出与 panic unwind）再置位退出信号并唤醒等待方。
+struct ThreadExitGuard {
+    signal: Arc<ThreadExitSignal>,
+}
+
+impl ThreadExitGuard {
+    fn new(signal: Arc<ThreadExitSignal>) -> Self {
+        Self { signal }
+    }
+}
+
+impl Drop for ThreadExitGuard {
+    fn drop(&mut self) {
+        self.signal.mark_exited();
+    }
+}
+
+/// 在有界超时内等待工作线程发出退出完成信号并 `join()`；超时则打印诊断日志并分离线程。
+fn join_with_timeout(
+    handle: std::thread::JoinHandle<()>,
+    done: &ThreadExitSignal,
+    timeout: Duration,
+    name: &str,
+) -> bool {
+    if done.wait_timeout(timeout) {
+        let _ = handle.join();
+        true
+    } else {
+        eprintln!(
+            "[rc-pipeline] {name} shutdown join timed out after {}ms; detaching thread",
+            timeout.as_millis()
+        );
+        drop(handle);
+        false
+    }
+}
+
 /// 被控端管线。
 pub struct HostPipeline {
     cfg: PipelineConfig,
@@ -61,11 +153,13 @@ pub struct HostPipeline {
     cap_stop: Arc<AtomicBool>,
     /// 采集交接通道空位 / 停机唤醒信号（替代背压 `sleep(1ms)` 轮询）。
     cap_space: Arc<(Mutex<u64>, Condvar)>,
+    cap_exit: Arc<ThreadExitSignal>,
     cap_handle: Option<std::thread::JoinHandle<()>>,
     /// 编码线程的收件/发件端与停机标志。
     enc_req: SyncSender<Mutex<Option<EncodeReq>>>,
     enc_done: Receiver<EncodeDone>,
     enc_stop: Arc<AtomicBool>,
+    enc_exit: Arc<ThreadExitSignal>,
     enc_handle: Option<std::thread::JoinHandle<()>>,
     /// 编码线程命令通道（[`HostPipeline::set_bitrate`] 的转发路径，M2-10）。
     enc_cmd: SyncSender<EncCmd>,
@@ -237,7 +331,7 @@ impl HostPipeline {
     /// 同 [`Self::with_backends`]，但允许对假采集启用墙钟节流。
     pub fn with_backends_paced(
         cfg: PipelineConfig,
-        mut capture: Box<dyn CaptureBackend>,
+        capture: Box<dyn CaptureBackend>,
         encoder: Box<dyn rc_encode::Encoder>,
         pace_capture: bool,
     ) -> Result<Self> {
@@ -279,12 +373,18 @@ impl HostPipeline {
         let (cmd_tx, cmd_rx) = sync_channel::<CapCmd>(1);
         let cap_stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&cap_stop);
+        let cap_exit = Arc::new(ThreadExitSignal::new());
+        let cap_exit_tx = Arc::clone(&cap_exit);
         let fps = cfg.fps;
         let pace = pace_capture;
         let realtime_capture_source = capture.is_realtime_source();
         let cap_handle = std::thread::Builder::new()
             .name("rc-host-capture".into())
             .spawn(move || {
+                // 严格按声明逆序 drop：先绑定 `_exit_guard`，再将 `capture` 移入局部绑定，
+                // 确保 `capture` 完全析构之后才触发 `ThreadExitGuard::drop` 通知退出完成。
+                let _exit_guard = ThreadExitGuard::new(cap_exit_tx);
+                let mut capture = capture;
                 let timeout = Duration::from_millis(16); // C10
                 let interval = Duration::from_micros(u64::from(1_000_000u32 / fps.max(1)));
                 let mut next_emit = std::time::Instant::now();
@@ -424,10 +524,15 @@ impl HostPipeline {
         let (enc_cmd_tx, enc_cmd_rx) = sync_channel::<EncCmd>(8);
         let enc_stop = Arc::new(AtomicBool::new(false));
         let enc_flag = Arc::clone(&enc_stop);
-        let mut encoder = encoder;
+        let enc_exit = Arc::new(ThreadExitSignal::new());
+        let enc_exit_tx = Arc::clone(&enc_exit);
         let enc_handle = std::thread::Builder::new()
             .name("rc-host-encode".into())
             .spawn(move || {
+                // 严格按声明逆序 drop：先绑定 `_exit_guard`，再将 `encoder` 移入局部绑定，
+                // 确保 `encoder`（如 VideoToolbox 会话）完全析构之后才通知退出完成。
+                let _exit_guard = ThreadExitGuard::new(enc_exit_tx);
+                let mut encoder = encoder;
                 crate::promote_current_thread_qos();
 
                 if encoder.supports_pipelined_encode() {
@@ -515,10 +620,12 @@ impl HostPipeline {
             cap_cmd: cmd_tx,
             cap_stop,
             cap_space,
+            cap_exit,
             cap_handle: Some(cap_handle),
             enc_req: req_tx,
             enc_done: done_rx,
             enc_stop,
+            enc_exit,
             enc_handle: Some(enc_handle),
             enc_cmd: enc_cmd_tx,
             clock: None,
@@ -998,7 +1105,12 @@ impl HostPipeline {
         self.cap_stop.store(true, Ordering::Release);
         signal_wake(&self.cap_space);
         if let Some(h) = self.cap_handle.take() {
-            let _ = h.join();
+            let _ = join_with_timeout(
+                h,
+                &self.cap_exit,
+                DEFAULT_SHUTDOWN_JOIN_TIMEOUT,
+                "rc-host-capture",
+            );
         }
     }
 
@@ -1009,17 +1121,33 @@ impl HostPipeline {
     ///   满载时立即退出而不阻塞 `join()`；
     /// - 如需确保全部已采集/在途帧完整排空并结案（`unfinished == 0`），调用方应遵循
     ///   [`Self::stop_capture`] → `tick()` 排空至 `!has_pending_encodes()` → `shutdown()`
-    ///   → 末轮 `tick()` 的 S6 顺序。
+    ///   → 末轮 `tick()` 的 S6 顺序；
+    /// - 每个工作线程的 `join` 均受 [`DEFAULT_SHUTDOWN_JOIN_TIMEOUT`] 有界保护，防止底层
+    ///   硬件驱动在析构时卡死导致会话线程永久阻塞。
     pub fn shutdown(&mut self) {
+        let _ = self.shutdown_with_timeout(DEFAULT_SHUTDOWN_JOIN_TIMEOUT);
+    }
+
+    /// 同 [`Self::shutdown`]，但允许调用方指定单个工作线程的 `join` 有界超时。
+    ///
+    /// 严格保持 S6 停机顺序：先停并有界 join 编码线程，再停并有界 join 采集线程。
+    /// 返回 `true` 表示所有存活工作线程均在超时内成功 `join`；任一线程超时分离则返回 `false`。
+    pub fn shutdown_with_timeout(&mut self, timeout: Duration) -> bool {
+        let mut all_joined = true;
         self.enc_stop.store(true, Ordering::Release);
         if let Some(h) = self.enc_handle.take() {
-            let _ = h.join();
+            if !join_with_timeout(h, &self.enc_exit, timeout, "rc-host-encode") {
+                all_joined = false;
+            }
         }
         self.cap_stop.store(true, Ordering::Release);
         signal_wake(&self.cap_space);
         if let Some(h) = self.cap_handle.take() {
-            let _ = h.join();
+            if !join_with_timeout(h, &self.cap_exit, timeout, "rc-host-capture") {
+                all_joined = false;
+            }
         }
+        all_joined
     }
 
     /// 处理一帧采集数据：diff → 调度 →（Encode 决策时）提交编码线程。

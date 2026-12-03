@@ -67,7 +67,9 @@ pub(super) use super::audio_bwe::{
     sync_host_bitrate_on_path_switch_with_rtt, AudioCaptureCreator, HostAudioManager,
     RelayBitrateController, WAN_P2P_SWITCH_STARTUP_CAP_BPS,
 };
-pub(super) use super::handle::HostHandle;
+pub(super) use super::handle::{
+    join_host_thread_with_timeout, HostHandle, HostThreadExitGuard, HostThreadExitSignal,
+};
 pub(super) use super::media_aux::{
     build_hardware_display_presets, build_session_display_caps_params, clamp_display_max_res,
     compute_host_display_bounds, encode_host_display_caps, encode_host_displays_state,
@@ -94,6 +96,7 @@ pub(super) use super::queues::{
 };
 pub(super) use super::session_loop::{
     drive_ui_host_session_core, drive_ui_host_session_with_switch_and_tracking, SessionLoopCtx,
+    SessionStallWatchdog,
 };
 pub(super) use super::tools_worker::{
     compute_effective_tool_permissions, encode_terminal_lock_state, encode_tool_permissions_state,

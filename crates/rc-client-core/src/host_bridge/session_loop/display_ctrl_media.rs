@@ -56,6 +56,7 @@ impl SessionLoopCtx<'_> {
         };
         let prev_codec = self.host.active_codec();
         let prev_ceiling_key = self.current_compute_ceiling_key(prev_codec);
+        self.heartbeat_watchdog();
         let _ = self.host.reconfigure_stream_with_codec(
             fb_res.width,
             fb_res.height,
@@ -63,6 +64,7 @@ impl SessionLoopCtx<'_> {
             Some(self.session_max_res),
             Some(fb_plan.codec),
         );
+        self.heartbeat_watchdog();
         let actual_codec = self.host.active_codec();
         if actual_codec != fb_plan.codec && self.auto_hidpi_active {
             let actual_res = self.compute_session_hidpi_target(
@@ -80,6 +82,7 @@ impl SessionLoopCtx<'_> {
                         Some(self.session_max_res),
                         Some(actual_codec),
                     );
+                    self.heartbeat_watchdog();
                 }
             }
         }

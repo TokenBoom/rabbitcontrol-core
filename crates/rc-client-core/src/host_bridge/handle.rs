@@ -1,9 +1,9 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rc_session::auth::{ConnectionApprover, OwnerTicketVerifier};
 use rc_session::proto::ByeReason;
@@ -20,10 +20,111 @@ use super::queues::{clear_active_controllers, BoundedHostUpdateQueue, BoundedRel
 use super::types::{
     ActiveControllerSession, ActiveRelayInterrupt, AuthRuntimeState, HostCommand, HostUpdate,
     HostWorkerOptions, PasswordState, SharedActiveControllers, SharedFileTransferDir,
-    SharedSignalClient, UiHostConfig, DEFAULT_HOST_PORT, HOST_UPDATE_CHANNEL_CAP,
-    RELAY_INCOMING_QUEUE_CAP,
+    SharedSignalClient, UiHostConfig, DEFAULT_HOST_PORT, DEFAULT_HOST_STOP_JOIN_TIMEOUT,
+    HOST_UPDATE_CHANNEL_CAP, RELAY_INCOMING_QUEUE_CAP,
 };
 use super::worker::run_host_worker;
+
+/// 工作线程退出同步信号：配合 RAII [`HostThreadExitGuard`] 在所有捕获资源释放后通知调用方。
+pub(super) struct HostThreadExitSignal {
+    exited: Mutex<bool>,
+    cvar: Condvar,
+}
+
+impl HostThreadExitSignal {
+    pub(super) fn new() -> Self {
+        Self {
+            exited: Mutex::new(false),
+            cvar: Condvar::new(),
+        }
+    }
+
+    pub(super) fn mark_exited(&self) {
+        let mut guard = self.exited.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = true;
+        self.cvar.notify_all();
+    }
+
+    /// 在有界超时内等待工作线程退出信号；返回 `true` 表示线程已退出，`false` 表示超时。
+    pub(super) fn wait_timeout(&self, timeout: Duration) -> bool {
+        let mut guard = self.exited.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard {
+            return true;
+        }
+        if timeout.is_zero() {
+            return false;
+        }
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            while !*guard {
+                guard = self.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            return true;
+        };
+        while !*guard {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next_guard, wait_res) = self
+                .cvar
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+            if *guard {
+                return true;
+            }
+            if wait_res.timed_out() {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// 绑定于 `rc-ui-host` 线程闭包最外层首行的 RAII 退出守卫：
+/// 依赖 Rust 逆序 drop 保证全部捕获资源释放完成后才发出退出信号。
+pub(super) struct HostThreadExitGuard {
+    signal: Arc<HostThreadExitSignal>,
+}
+
+impl HostThreadExitGuard {
+    pub(super) fn new(signal: Arc<HostThreadExitSignal>) -> Self {
+        Self { signal }
+    }
+}
+
+impl Drop for HostThreadExitGuard {
+    fn drop(&mut self) {
+        self.signal.mark_exited();
+    }
+}
+
+/// 有界等待工作线程退出并回收 `JoinHandle`：
+/// - 在 `timeout` 内收到退出信号：释放锁后 `join()` 干净回收并返回 `true`；
+/// - 超时仍未退出：写入生命周期诊断日志并显式 `drop(handle)` 分离线程返回 `false`，避免永久阻塞调用方。
+pub(super) fn join_host_thread_with_timeout(
+    handle: JoinHandle<()>,
+    exit_signal: &HostThreadExitSignal,
+    timeout: Duration,
+) -> bool {
+    if exit_signal.wait_timeout(timeout) {
+        let _ = handle.join();
+        true
+    } else {
+        let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        crate::debug_log::log_host_lifecycle_event(
+            "stop_join_timeout",
+            &format!("timeout_ms={timeout_ms}"),
+        );
+        eprintln!(
+            "[rc-ui-host] stop() 等待工作线程退出超时（{timeout_ms}ms），已分离线程避免阻塞调用方"
+        );
+        drop(handle);
+        false
+    }
+}
 
 /// UI 侧被控端服务句柄：管理单会话循环工作线程、审批桥与优雅停机。
 pub struct HostHandle {
@@ -45,6 +146,7 @@ pub struct HostHandle {
     pub(super) file_transfer_dir: SharedFileTransferDir,
     allow_assist_file_transfer: Arc<AtomicBool>,
     pub(super) signal_client: SharedSignalClient,
+    thread_exit: Arc<HostThreadExitSignal>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -246,10 +348,59 @@ impl HostHandle {
 
         let listen_addr_shared = Arc::new(Mutex::new(actual_addr));
         let t_listen_addr = Arc::clone(&listen_addr_shared);
+        let thread_exit = Arc::new(HostThreadExitSignal::new());
+        let t_thread_exit = Arc::clone(&thread_exit);
 
         let handle = thread::Builder::new()
             .name("rc-ui-host".to_string())
             .spawn(move || {
+                // 最外层首行绑定 RAII 退出守卫，并将全部捕获资源显式绑定在其后，
+                // 依赖逆序 drop 保证所有资源释放完毕后才唤醒 `HostHandle::stop()`。
+                let _exit_guard = HostThreadExitGuard::new(t_thread_exit);
+                let (
+                    actual_addr,
+                    t_listen_addr,
+                    worker_opts,
+                    first_listener,
+                    t_updates,
+                    t_approver,
+                    t_password_state,
+                    t_pw_ver,
+                    t_auth_state,
+                    t_cfg_ver,
+                    t_relay_incoming,
+                    t_active_relay_interrupt,
+                    t_active_controllers,
+                    t_disconnect,
+                    t_stop,
+                    t_close_reason,
+                    t_running,
+                    t_lock_screen_count,
+                    t_file_transfer_dir,
+                    t_signal_client,
+                ) = (
+                    actual_addr,
+                    t_listen_addr,
+                    worker_opts,
+                    first_listener,
+                    t_updates,
+                    t_approver,
+                    t_password_state,
+                    t_pw_ver,
+                    t_auth_state,
+                    t_cfg_ver,
+                    t_relay_incoming,
+                    t_active_relay_interrupt,
+                    t_active_controllers,
+                    t_disconnect,
+                    t_stop,
+                    t_close_reason,
+                    t_running,
+                    t_lock_screen_count,
+                    t_file_transfer_dir,
+                    t_signal_client,
+                );
+
                 crate::platform::promote_current_thread_qos();
 
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -303,6 +454,7 @@ impl HostHandle {
             file_transfer_dir,
             allow_assist_file_transfer,
             signal_client: shared_signal_client,
+            thread_exit,
             thread: Some(handle),
         })
     }
@@ -577,7 +729,11 @@ impl HostHandle {
             }
         }
         if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+            let _ = join_host_thread_with_timeout(
+                handle,
+                &self.thread_exit,
+                DEFAULT_HOST_STOP_JOIN_TIMEOUT,
+            );
         }
     }
 }

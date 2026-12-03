@@ -15,6 +15,7 @@ use super::{HostMouseMode, SessionLoopCtx};
 
 impl SessionLoopCtx<'_> {
     pub(in crate::host_bridge) fn dispatch_display_ctrl_msg(&mut self, mut payload: Vec<u8>) {
+        self.heartbeat_watchdog();
         let decoded = display_ctrl::decode_display_ctrl(&payload);
         if matches!(
             &decoded,
@@ -110,6 +111,7 @@ impl SessionLoopCtx<'_> {
             }
             _ => {}
         }
+        self.heartbeat_watchdog();
     }
 
     fn handle_set_privacy_mode(
