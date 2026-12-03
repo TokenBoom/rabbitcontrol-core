@@ -957,9 +957,27 @@ impl<'a> SessionLoopCtx<'a> {
     }
 
     fn finish(mut self, busy_lan_worker: Option<BusyLanRejectWorker>) -> DriveSessionOutcome {
+        let finish_started = crate::debug_log::is_debug_log_enabled().then(Instant::now);
+        let log_step = |stage: &str| {
+            if let Some(t0) = finish_started {
+                crate::debug_log::log_host_lifecycle_event(
+                    stage,
+                    &format!("elapsed_ms={}", t0.elapsed().as_millis()),
+                );
+            }
+        };
+        log_step("finish_enter");
+
         // 立刻中止任何在途后台路径升级/复探/TCP P2P 响应器（确保 takeover / ForceDisconnect / Detached <= 50ms 收敛）。
         if let Some(ref sw_rt) = self.switch_rt {
             sw_rt.bg_cancel.store(true, Ordering::Release);
+            // 先清空运行期切径写入的中继中断句柄，再清空 active_controllers：
+            // 与 handle.rs 先读 active_controllers 再读 active_relay_interrupt 构成严格有序配对，
+            // 避免 finish() 收尾窗口内并发 stop()/disconnect_client() 误杀中继套接字吞掉 Bye。
+            *sw_rt
+                .active_relay_interrupt
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
         }
         // 第一时间清空活跃控制端列表并向信令服务端上报空列表，确保 UI 与信令立即感知断开，
         // 绝不被后续阻塞拆除（探测/文件线程 join、音频停机、显示模式恢复、TcpRelayTransport::drop
@@ -971,12 +989,16 @@ impl<'a> SessionLoopCtx<'a> {
                 Some(&tr.signal_client),
             );
         }
+        log_step("after_clear_controllers");
         // 先停止后台系统探测线程，避免在收尾恢复显示或退出锁屏期间继续触发 OS 查询。
         self.sys_probe = None;
+        log_step("after_sys_probe");
         // 停止并释放音频采集器与在途初始化接收端（H13）。
         self.audio_mgr.stop_all();
         drop(self.audio_mgr);
+        log_step("after_audio");
         drop(self.file_worker);
+        log_step("after_file_worker");
         if self.use_owner_terminals {
             self.owner_terminals.detach_all();
         }
@@ -984,6 +1006,7 @@ impl<'a> SessionLoopCtx<'a> {
         drop(self.portmap_host);
         self.display_mode_session.restore();
         drop(self.display_mode_session);
+        log_step("after_display_restore");
         if self.pending_lock_on_exit {
             super::media_aux::trigger_host_lock_screen(
                 self.lock_screen_count,
@@ -1004,7 +1027,9 @@ impl<'a> SessionLoopCtx<'a> {
             ByeReason::Normal
         };
         let close_res = self.host.close(bye_reason);
+        log_step("after_host_close");
         drop(busy_lan_worker);
+        log_step("after_busy_lan_worker");
         let reason = if self.preempted_by_takeover {
             "连接已被其他设备接管".to_string()
         } else if self.force_disconnected {

@@ -220,5 +220,13 @@ impl Transport for SwitchableTransport {
     }
 }
 
+impl Drop for SwitchableTransport {
+    fn drop(&mut self) {
+        if !self.paused_tx.is_empty() {
+            self.flush_paused_best_effort();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

@@ -2903,3 +2903,69 @@ fn switchable_transport_updates_local_and_remote_addrs_after_path_switch() {
     assert_eq!(events[0].local_addr, Some(p2p_local));
     assert_eq!(events[0].remote_addr, Some(p2p_remote));
 }
+
+#[test]
+fn switchable_transport_drop_flushes_paused_reliable_bye_to_peer() {
+    let (init_c, init_h, _, _) = make_duplex_pair(false, false);
+    let (mut sw_c, h_c) =
+        SwitchableTransport::new(init_c, Role::Controller, TransportPathKind::Relay, false);
+    let (mut sw_h, h_h) =
+        SwitchableTransport::new(init_h, Role::Host, TransportPathKind::Relay, false);
+
+    for _ in 0..20 {
+        let _ = sw_c.poll(Duration::from_millis(1)).unwrap();
+        let _ = sw_h.poll(Duration::from_millis(1)).unwrap();
+        if h_c.is_switch_capable() && h_h.is_switch_capable() {
+            break;
+        }
+    }
+    assert!(h_c.is_switch_capable() && h_h.is_switch_capable());
+
+    // 模拟被控端正处于切径排空暂停发送期（is_tx_paused() == true）
+    sw_h.switch_state = SwitchState::ResponderDraining {
+        switch_id: 99,
+        candidate_kind: TransportPathKind::P2p,
+        candidate_mtls: false,
+        candidate_fp: None,
+        avg_rtt_us: 10_000,
+        peer_last_rel_seq: 999,
+        peer_last_urg_seq: 999,
+        drain_ack_sent: false,
+        force_drain_at: None,
+        deadline: Instant::now() + Duration::from_secs(2),
+    };
+
+    let bye_payload = b"rc-bye-normal-during-tx-pause";
+    sw_h.send_reliable(bye_payload).unwrap();
+    assert_eq!(
+        sw_h.paused_tx.len(),
+        1,
+        "send_reliable during tx pause must buffer into paused_tx"
+    );
+
+    // Drop 前对端尚未收到该帧
+    let before_drop = sw_c.poll(Duration::from_millis(2)).unwrap();
+    assert!(
+        !before_drop
+            .iter()
+            .any(|ev| ev == &NetEvent::Reliable(bye_payload.to_vec())),
+        "peer must not receive paused frame before flush/drop"
+    );
+
+    // 直接 drop：SwitchableTransport::drop 必须先把 paused_tx 刷出到 active
+    drop(sw_h);
+
+    let mut received_bye = false;
+    let deadline = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < deadline && !received_bye {
+        for ev in sw_c.poll(Duration::from_millis(5)).unwrap() {
+            if ev == NetEvent::Reliable(bye_payload.to_vec()) {
+                received_bye = true;
+            }
+        }
+    }
+    assert!(
+        received_bye,
+        "peer must receive buffered reliable Bye flushed by SwitchableTransport::drop"
+    );
+}

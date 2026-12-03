@@ -1287,3 +1287,236 @@ fn mtls_lan_peer_meta_hint_fallback_and_cancel_tombstone() {
         .pop_ready(RELAY_INCOMING_TTL, Duration::ZERO)
         .is_none());
 }
+
+#[test]
+fn relay_active_session_disconnect_controller_delivers_bye_normal_to_client() {
+    use crate::relay_transport::tests::mtls_test_certs::TestCa;
+    use crate::relay_transport::tests::{
+        build_mock_mtls_relay_server_config, spawn_mock_mtls_relay_server,
+    };
+    use crate::relay_transport::{E2eeRelayTransport, RelayE2eeMode, RelayRole};
+    use rc_pipeline::PipelineConfig;
+    use rc_session::{ClientSession, ClientSessionConfig, StopReason};
+    use rc_types::Resolution;
+
+    let mut ca = TestCa::new("RelayDisconnectByeNormalCA");
+    let (srv_cert, srv_key) = ca.issue_server_for_loopback();
+    let (host_cert, host_key) = ca.issue_device("u1", "200000031");
+    let (client_cert, client_key) = ca.issue_device("u1", "100000031");
+
+    let srv_cfg = build_mock_mtls_relay_server_config(&ca.ca_pem, &srv_cert, &srv_key);
+    let (relay_addr, relay_jh) = spawn_mock_mtls_relay_server(srv_cfg);
+
+    let host_bundle = SessionMtlsBundle {
+        ca_cert_pem: ca.ca_pem.clone(),
+        cert_pem: host_cert,
+        key_pem: host_key,
+        local_user_id: "u1".to_string(),
+        expected_peer_device_id: None,
+        expected_peer_user_id: None,
+    };
+    let client_bundle = SessionMtlsBundle {
+        ca_cert_pem: ca.ca_pem.clone(),
+        cert_pem: client_cert,
+        key_pem: client_key,
+        local_user_id: "u1".to_string(),
+        expected_peer_device_id: Some("200000031".to_string()),
+        expected_peer_user_id: Some("u1".to_string()),
+    };
+
+    let mut host = HostHandle::spawn(UiHostConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        prefer_hardware: false,
+        require_approval: false,
+        clipboard_enabled: false,
+        audio_enabled: false,
+        accept_mtls_lan: true,
+        mtls_config: Some(host_bundle),
+        ..UiHostConfig::default()
+    })
+    .expect("spawn HostHandle");
+
+    let token = "relay-bye-normal-token".to_string();
+    let token_c = token.clone();
+    let relay_str = relay_addr.to_string();
+    let client_bundle_c = client_bundle.clone();
+
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let client_jh = thread::spawn(move || -> StopReason {
+        let relay_mtls = client_bundle_c.to_relay_mtls_config(None);
+        let transport = E2eeRelayTransport::connect_cancellable(
+            &relay_str,
+            RelayRole::Client,
+            &token_c,
+            Duration::from_secs(5),
+            Arc::new(AtomicBool::new(false)),
+            Some(&relay_mtls),
+            RelayE2eeMode::ClientRequired(client_bundle_c),
+        )
+        .expect("client E2EE relay dial");
+
+        let mut ccfg = ClientSessionConfig::new(
+            relay_addr,
+            rc_session::proto::SessionParams {
+                width: 64,
+                height: 64,
+                fps: 30,
+                bitrate_bps: 1_000_000,
+            },
+            7701,
+            Box::new(rc_session::testkit::ScriptedCapture::from_timeline(Vec::new()).unwrap()),
+        );
+        ccfg.pipeline = PipelineConfig {
+            resolution: Resolution::new(64, 64),
+            fps: 30,
+            bitrate_bps: 1_000_000,
+            prefer_hardware: false,
+            ..PipelineConfig::default()
+        };
+        let mut client = ClientSession::with_parts(
+            ccfg,
+            Box::new(transport),
+            Box::new(rc_decode::FakeDecoder::new(rc_decode::FakeDecoderConfig::default()).unwrap()),
+            Box::new(
+                rc_render::FakeRenderer::new(rc_render::FakeRendererConfig::default()).unwrap(),
+            ),
+            Arc::new(|| 0),
+        )
+        .expect("build ClientSession");
+        client.handshake().expect("client handshake over relay");
+        let _ = ready_tx.send(());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match client.tick(Duration::from_millis(5), Instant::now()) {
+                Ok(r) => {
+                    if let Some(reason) = r.closed {
+                        return reason;
+                    }
+                }
+                Err(e) => panic!("client tick error before Bye: {e}"),
+            }
+        }
+        panic!("client did not observe session close within 5s");
+    });
+
+    host.offer_relay_incoming(RelayIncoming {
+        session_id: "sess-relay-bye-normal".to_string(),
+        relay_addr: relay_addr.to_string(),
+        relay_token: token,
+        peer_id: "100000031".to_string(),
+        is_owner_connection: true,
+        is_relay_alloc: true,
+        ..RelayIncoming::default()
+    });
+
+    ready_rx
+        .recv_timeout(Duration::from_secs(6))
+        .expect("client must complete relay handshake");
+
+    // 等待被控端发布活跃控制端列表后再触发主动断开
+    let wait_active_deadline = Instant::now() + Duration::from_secs(4);
+    while host.active_controllers().is_empty() && Instant::now() < wait_active_deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !host.active_controllers().is_empty(),
+        "host must track active controller before disconnect"
+    );
+
+    assert!(host.disconnect_controller(None));
+
+    let stop_reason = client_jh.join().expect("client thread join");
+    assert_eq!(
+        stop_reason,
+        StopReason::ByeReceived(ByeReason::Normal),
+        "controller must receive graceful Bye(Normal) instead of raw TCP EOF"
+    );
+
+    let mut saw_empty = false;
+    let mut saw_listening = false;
+    let wait_done = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < wait_done && !(saw_empty && saw_listening) {
+        while let Some(upd) = host.try_recv_update() {
+            match upd {
+                HostUpdate::ActiveControllersChanged { controllers } if controllers.is_empty() => {
+                    saw_empty = true;
+                }
+                HostUpdate::Listening { .. } if saw_empty => {
+                    saw_listening = true;
+                }
+                _ => {}
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(saw_empty, "host must clear active controllers");
+    assert!(saw_listening, "host must return to Listening");
+
+    host.stop();
+    let _ = relay_jh.join();
+}
+
+#[test]
+fn cancellable_host_transport_handshake_poll_interrupts_within_150ms() {
+    use rc_net::{NetEvent, NetStats, Transport};
+
+    struct SlowPollTransport;
+
+    impl Transport for SlowPollTransport {
+        fn send_datagram(&mut self, _data: &[u8]) -> rc_types::Result<()> {
+            Ok(())
+        }
+        fn send_reliable(&mut self, _data: &[u8]) -> rc_types::Result<()> {
+            Ok(())
+        }
+        fn poll(&mut self, timeout: Duration) -> rc_types::Result<Vec<NetEvent>> {
+            if !timeout.is_zero() {
+                thread::sleep(timeout);
+            }
+            Ok(Vec::new())
+        }
+        fn stats(&self) -> NetStats {
+            NetStats::default()
+        }
+    }
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let disconnect_flag = Arc::new(AtomicBool::new(false));
+    let streaming_started = Arc::new(AtomicBool::new(false));
+    let mut transport = CancellableHostTransport {
+        inner: Box::new(SlowPollTransport),
+        stop_flag: Arc::clone(&stop_flag),
+        disconnect_flag: Arc::clone(&disconnect_flag),
+        streaming_started: Arc::clone(&streaming_started),
+    };
+
+    let df_c = Arc::clone(&disconnect_flag);
+    let trigger_jh = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(25));
+        df_c.store(true, Ordering::Release);
+    });
+
+    let started = Instant::now();
+    let events = transport
+        .poll(Duration::from_secs(5))
+        .expect("poll during handshake");
+    let elapsed = started.elapsed();
+    trigger_jh.join().expect("trigger thread");
+
+    assert!(
+        matches!(events.as_slice(), [NetEvent::Disconnected { .. }]),
+        "handshake poll must return Disconnected once disconnect_flag is set, got {events:?}"
+    );
+    assert!(
+        elapsed <= Duration::from_millis(150),
+        "handshake poll must interrupt within 150ms, elapsed={elapsed:?}"
+    );
+
+    // 进入 streaming_started == true 后应零开销直通 inner.poll，不再被握手取消分支拦截
+    streaming_started.store(true, Ordering::Release);
+    let passthrough = transport
+        .poll(Duration::from_millis(15))
+        .expect("streaming passthrough poll");
+    assert!(passthrough.is_empty());
+}

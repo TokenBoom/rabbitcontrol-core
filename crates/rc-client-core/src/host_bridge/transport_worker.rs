@@ -1095,6 +1095,11 @@ pub(super) fn serve_relay_incoming(
     } = *built;
 
     streaming_started.store(true, Ordering::Release);
+    // 握手已完成并进入串流，释放握手期中继中断句柄，确保收尾清空 active_controllers 后
+    // 并发 stop()/disconnect_client() 不会提前抢杀底层 TCP 套接字吞掉 Bye。
+    *active_relay_interrupt
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
     emit_peer_connected(&host, &peer_label, updates);
 
     let _ = &p2p_mtls;
@@ -1213,6 +1218,12 @@ pub(super) fn serve_relay_incoming(
     maybe_rotate_password_after_session(password_state, password_version, updates, stop_flag);
     updates.push(HostUpdate::ClientDisconnected { reason });
     if !stop_flag.load(Ordering::Acquire) {
+        if is_debug_log_enabled() {
+            crate::debug_log::log_host_lifecycle_event(
+                "back_to_listening",
+                &format!("path=relay sid={} addr={actual_addr}", incoming.session_id),
+            );
+        }
         updates.push(HostUpdate::Listening {
             listen_addr: actual_addr.to_string(),
             display_addr: display_addr.to_string(),

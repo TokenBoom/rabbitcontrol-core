@@ -426,15 +426,49 @@ impl Transport for CancellableHostTransport {
     }
 
     fn poll(&mut self, timeout: Duration) -> rc_types::Result<Vec<NetEvent>> {
-        if !self.streaming_started.load(Ordering::Acquire)
-            && (self.stop_flag.load(Ordering::Acquire)
-                || self.disconnect_flag.load(Ordering::Acquire))
-        {
+        if self.streaming_started.load(Ordering::Acquire) {
+            return self.inner.poll(timeout);
+        }
+        const HANDSHAKE_POLL_SLICE: Duration = Duration::from_millis(50);
+        let is_cancelled = || {
+            self.stop_flag.load(Ordering::Acquire) || self.disconnect_flag.load(Ordering::Acquire)
+        };
+        if is_cancelled() {
             return Ok(vec![NetEvent::Disconnected {
                 reason: "本机主动断开".to_string(),
             }]);
         }
-        self.inner.poll(timeout)
+        if timeout <= HANDSHAKE_POLL_SLICE {
+            let events = self.inner.poll(timeout)?;
+            if events.is_empty() && is_cancelled() {
+                return Ok(vec![NetEvent::Disconnected {
+                    reason: "本机主动断开".to_string(),
+                }]);
+            }
+            return Ok(events);
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            if is_cancelled() {
+                return Ok(vec![NetEvent::Disconnected {
+                    reason: "本机主动断开".to_string(),
+                }]);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(Vec::new());
+            }
+            let slice = remaining.min(HANDSHAKE_POLL_SLICE);
+            let events = self.inner.poll(slice)?;
+            if !events.is_empty() {
+                return Ok(events);
+            }
+            if is_cancelled() {
+                return Ok(vec![NetEvent::Disconnected {
+                    reason: "本机主动断开".to_string(),
+                }]);
+            }
+        }
     }
 
     fn stats(&self) -> NetStats {

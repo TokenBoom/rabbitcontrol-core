@@ -484,15 +484,17 @@ impl HostHandle {
     ///
     /// 返回 `true` 表示命中并已触发断开，`false` 表示无活跃连接或 `session_id` 不匹配。
     pub fn disconnect_controller(&self, session_id: Option<String>) -> bool {
-        let matched_controller = {
+        let (has_active, matched_controller) = {
             let guard = self
                 .active_controllers
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            match session_id.as_deref() {
-                None => !guard.is_empty(),
+            let has_active = !guard.is_empty();
+            let matched = match session_id.as_deref() {
+                None => has_active,
                 Some(target) => guard.iter().any(|c| c.session_id == target),
-            }
+            };
+            (has_active, matched)
         };
         let should_disconnect = matched_controller
             || (session_id.is_none()
@@ -501,22 +503,46 @@ impl HostHandle {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .is_some());
+        if crate::debug_log::is_debug_log_enabled() {
+            crate::debug_log::log_host_lifecycle_event(
+                "disconnect_controller",
+                &format!(
+                    "session_id={} matched={} has_active={}",
+                    session_id.as_deref().unwrap_or("*"),
+                    u8::from(should_disconnect),
+                    u8::from(has_active),
+                ),
+            );
+        }
         if should_disconnect {
             self.disconnect_client();
         }
         should_disconnect
     }
 
-    /// 主动断开当前已连接的控制端会话（触发优雅 `Bye` / 中继即时断流，被控端继续等待新连接）。
+    /// 主动断开当前已连接的控制端会话（触发优雅 `Bye` / 握手期即时中断，被控端继续等待新连接）。
     pub fn disconnect_client(&self) {
         self.disconnect_flag.store(true, Ordering::Release);
+        self.approver.reject_in_flight();
+        let has_active_session = !self
+            .active_controllers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
         let interrupt = self
             .active_relay_interrupt
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         if let Some(h) = interrupt {
-            h.interrupt();
+            match h {
+                ActiveRelayInterrupt::Dialing(_) => h.interrupt(),
+                ActiveRelayInterrupt::Connected(_) if !has_active_session => h.interrupt(),
+                // 已有活跃会话时保留底层 TCP 流，让 `disconnect_flag` 在 <=3ms 内驱动
+                // `SessionLoopCtx::finish()` 优雅发出 `ControlMessage::Bye { reason: ByeReason::Normal }`，
+                // 随后 `TcpRelayTransport::drop` 250ms 有界排空写出并关闭套接字，避免抢杀套接字吞掉 Bye。
+                ActiveRelayInterrupt::Connected(_) => {}
+            }
         }
     }
 
@@ -526,13 +552,16 @@ impl HostHandle {
         self.stop();
     }
 
-    /// 停止被控端服务并等待工作线程回收（幂等；常规停机可立即中断在途中继拨号与会话）。
+    /// 停止被控端服务并等待工作线程回收（幂等；活跃会话优雅发 `Bye`，拨号/握手期立即中断）。
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
         self.disconnect_flag.store(true, Ordering::Release);
         self.approver.mark_stopped();
-        let preserve_connected_for_bye =
-            self.close_reason.load(Ordering::Acquire) != ByeReason::Normal as u8;
+        let has_active_session = !self
+            .active_controllers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
         let interrupt = self
             .active_relay_interrupt
             .lock()
@@ -541,8 +570,9 @@ impl HostHandle {
         if let Some(h) = interrupt {
             match h {
                 ActiveRelayInterrupt::Dialing(_) => h.interrupt(),
-                ActiveRelayInterrupt::Connected(_) if !preserve_connected_for_bye => h.interrupt(),
-                // 会话切换时先保留已建立的中继 TCP 流，`stop_flag` 会在 <=2ms 内驱动工作线程优雅发出 `Bye(SessionSwitching)`。
+                ActiveRelayInterrupt::Connected(_) if !has_active_session => h.interrupt(),
+                // 已有活跃会话时保留已建立的中继 TCP 流，`stop_flag` 驱动工作线程优雅发出 `Bye`
+                // 并由 `TcpRelayTransport::drop` 250ms 有界排空收敛。
                 ActiveRelayInterrupt::Connected(_) => {}
             }
         }

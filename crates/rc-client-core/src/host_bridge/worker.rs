@@ -418,6 +418,12 @@ impl HostWorkerCtx {
         let _ = last_backend;
         self.updates.push(HostUpdate::ClientDisconnected { reason });
         if !self.stop_flag.load(Ordering::Acquire) {
+            if crate::debug_log::is_debug_log_enabled() {
+                crate::debug_log::log_host_lifecycle_event(
+                    "back_to_listening",
+                    &format!("path=plain addr={}", self.actual_addr),
+                );
+            }
             // 等外层循环真正完成新 UDP/QUIC 监听重绑后再发出 `Listening`，
             // 避免对端在旧 quinn::Endpoint 异步释放窗口内重连撞上 CONNECTION_REFUSED。
             self.pending_listening_notify = true;
@@ -625,6 +631,12 @@ impl HostWorkerCtx {
                             );
                             self.updates.push(HostUpdate::ClientDisconnected { reason });
                             if !self.stop_flag.load(Ordering::Acquire) {
+                                if crate::debug_log::is_debug_log_enabled() {
+                                    crate::debug_log::log_host_lifecycle_event(
+                                        "back_to_listening",
+                                        &format!("path=mtls_lan addr={}", self.actual_addr),
+                                    );
+                                }
                                 self.updates.push(HostUpdate::Listening {
                                     listen_addr: self.actual_addr.to_string(),
                                     display_addr: self.display_addr.clone(),

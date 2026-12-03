@@ -237,6 +237,26 @@ pub fn log_host_event(msg: &str) {
     );
 }
 
+/// 记录一条被控端会话生命周期事件（如断开入口、收尾各阶段耗时、恢复监听），仅在调试日志开启时生效。
+///
+/// 关闭调试日志时仅做单次 `Relaxed` 原子读直接返回，零分配零锁。
+pub fn log_host_lifecycle_event(stage: &str, detail: &str) {
+    if !is_debug_log_enabled() {
+        return;
+    }
+    let clean_stage = sanitize_single_line(stage);
+    let clean_detail = sanitize_single_line(detail);
+    enqueue_line(
+        DebugLogRole::Host,
+        format!(
+            "{} [LIFE HOST] stage={} {}",
+            format_wall_clock_now(),
+            clean_stage,
+            clean_detail
+        ),
+    );
+}
+
 /// 记录一条控制端离散控制事件（如 BWE 调速 / 路径切换 / `BwProbe` / `IdrRequest`），仅在调试日志开启时生效。
 pub fn log_client_event(msg: &str) {
     if !is_debug_log_enabled() {

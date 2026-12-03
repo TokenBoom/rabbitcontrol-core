@@ -172,6 +172,30 @@ impl SwitchableTransport {
         Ok(())
     }
 
+    /// 析构前尽力将切径暂停期内缓冲的可靠帧（如 `ControlMessage::Bye`）刷入当前激活传输，
+    /// 忽略单条错误继续，避免 `Drop` 丢失收尾控制帧。
+    pub(super) fn flush_paused_best_effort(&mut self) {
+        while let Some((urgent, payload)) = self.paused_tx.pop_front() {
+            if self.cap_state == CapState::Capable {
+                if urgent {
+                    self.tx_urg_seq = self.tx_urg_seq.saturating_add(1);
+                    let frame = encode_data_frame(KIND_DATA_URGENT, self.tx_urg_seq, &payload);
+                    let _ = self.active.send_reliable_urgent(&frame);
+                } else {
+                    self.tx_rel_seq = self.tx_rel_seq.saturating_add(1);
+                    let frame = encode_data_frame(KIND_DATA_RELIABLE, self.tx_rel_seq, &payload);
+                    let _ = self.active.send_reliable(&frame);
+                }
+            } else if urgent {
+                self.tx_urg_seq = self.tx_urg_seq.saturating_add(1);
+                let _ = self.active.send_reliable_urgent(&payload);
+            } else {
+                self.tx_rel_seq = self.tx_rel_seq.saturating_add(1);
+                let _ = self.active.send_reliable(&payload);
+            }
+        }
+    }
+
     fn abort_switch_and_rollback(&mut self) {
         if !matches!(self.switch_state, SwitchState::Idle) {
             self.shared.switches_aborted.fetch_add(1, Ordering::AcqRel);
