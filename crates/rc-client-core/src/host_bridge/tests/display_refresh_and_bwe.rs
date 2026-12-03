@@ -597,3 +597,189 @@ fn normalize_capture_backend_and_encoder_hardware_resolution() {
         Some(false)
     );
 }
+
+#[test]
+fn set_stream_forces_pipeline_rebuild_when_display_mode_changes_with_same_stream_res_and_skips_idempotent(
+) {
+    let clock: SessionClock = Arc::new(|| 10_000);
+    let fail_hevc = Arc::new(AtomicBool::new(false));
+    let (mut host, in_tx, out_rx) =
+        build_hidpi_channel_host(Arc::clone(&clock), 3024, 1964, 120, 120, fail_hevc);
+    let rebuild_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rebuild_count_cb = Arc::clone(&rebuild_count);
+    host.set_pipeline_factory_for(Box::new(move |pcfg| {
+        rebuild_count_cb.fetch_add(1, Ordering::AcqRel);
+        let (p, _) = fake_stack_anchored(pcfg, None)?;
+        Ok(p)
+    }));
+
+    let platform_mock = TestHostPlatformMock::new(
+        Resolution::new(1512, 982),
+        Resolution::new(3024, 1964),
+        Vec::new(),
+    );
+    platform_mock.with_mode_switch(
+        (3024, 1964),
+        Resolution::new(3024, 1964),
+        Resolution::new(3024, 1964),
+    );
+    platform_mock.with_mode_switch(
+        (1512, 982),
+        Resolution::new(1512, 982),
+        Resolution::new(3024, 1964),
+    );
+
+    let (stop_flag, driver) = spawn_hidpi_channel_driver(
+        host,
+        clock,
+        TestHostMediaOverride {
+            native_res: Resolution::new(1512, 982),
+            max_res: Resolution::new(3024, 1964),
+            auto_hidpi: true,
+            hevc_available: true,
+            encode_caps: rc_pipeline::default_codec_capabilities(true),
+            platform: Some(platform_mock),
+        },
+    );
+
+    let _init_msgs = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
+        matches!(m, DisplayControlMsg::Capabilities { .. })
+    });
+
+    // 先切至 HEVC（与真机 3024×1964@120 HEVC 场景严格对齐）。
+    send_display_ctrl_event(
+        &in_tx,
+        &DisplayControlMsg::SetStream {
+            width: 0,
+            height: 0,
+            fps: 120,
+            codec: Some("hevc".to_string()),
+        },
+    );
+    let _hevc_msgs = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
+        matches!(
+            m,
+            DisplayControlMsg::Capabilities {
+                current_codec: Some(c),
+                current_width: 3024,
+                current_height: 1964,
+                ..
+            } if c == "hevc"
+        )
+    });
+    let base_rebuilds = rebuild_count.load(Ordering::Acquire);
+
+    // 1) 从 1512×982 (HiDPI) 切到 3024×1964 (1×)：流目标同为 3024×1964@120，
+    //    但系统显示模式已真实变化，必须强制重建采集/编码管线（避免旧 SCStream 被系统降拍至 60fps）。
+    send_display_ctrl_event(
+        &in_tx,
+        &DisplayControlMsg::SetStream {
+            width: 3024,
+            height: 1964,
+            fps: 120,
+            codec: None,
+        },
+    );
+    let to_1x_msgs = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
+        matches!(
+            m,
+            DisplayControlMsg::Capabilities {
+                display_width: 3024,
+                display_height: 1964,
+                display_hidpi: false,
+                ..
+            }
+        )
+    });
+    assert!(
+        to_1x_msgs.iter().any(|m| matches!(
+            m,
+            DisplayControlMsg::Capabilities {
+                current_width: 3024,
+                current_height: 1964,
+                current_fps: 120,
+                display_width: 3024,
+                display_height: 1964,
+                display_hidpi: false,
+                ..
+            }
+        )),
+        "expected 3024x1964 1x capabilities: {to_1x_msgs:?}"
+    );
+    assert_eq!(
+        rebuild_count.load(Ordering::Acquire),
+        base_rebuilds + 1,
+        "display mode change 1512x982 HiDPI -> 3024x1964 1x must force pipeline rebuild"
+    );
+
+    // 2) 幂等重复发送同一 3024×1964@120：显示模式与流参数均未变化，绝不触发重建风暴。
+    send_display_ctrl_event(
+        &in_tx,
+        &DisplayControlMsg::SetStream {
+            width: 3024,
+            height: 1964,
+            fps: 120,
+            codec: None,
+        },
+    );
+    let _idempotent_msgs = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
+        matches!(
+            m,
+            DisplayControlMsg::Capabilities {
+                display_width: 3024,
+                display_height: 1964,
+                ..
+            }
+        )
+    });
+    assert_eq!(
+        rebuild_count.load(Ordering::Acquire),
+        base_rebuilds + 1,
+        "idempotent SetStream for unchanged display mode must not rebuild pipeline"
+    );
+
+    // 3) 切回原生 1512×982 (HiDPI)：流目标仍为 3024×1964@120，必须再次强制重建管线。
+    send_display_ctrl_event(
+        &in_tx,
+        &DisplayControlMsg::SetStream {
+            width: 1512,
+            height: 982,
+            fps: 120,
+            codec: None,
+        },
+    );
+    let back_hidpi_msgs = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
+        matches!(
+            m,
+            DisplayControlMsg::Capabilities {
+                display_width: 1512,
+                display_height: 982,
+                display_hidpi: true,
+                ..
+            }
+        )
+    });
+    assert!(
+        back_hidpi_msgs.iter().any(|m| matches!(
+            m,
+            DisplayControlMsg::Capabilities {
+                current_width: 3024,
+                current_height: 1964,
+                current_fps: 120,
+                display_width: 1512,
+                display_height: 982,
+                display_hidpi: true,
+                ..
+            }
+        )),
+        "expected restored 1512x982 HiDPI capabilities: {back_hidpi_msgs:?}"
+    );
+    assert_eq!(
+        rebuild_count.load(Ordering::Acquire),
+        base_rebuilds + 2,
+        "display mode change 3024x1964 1x -> 1512x982 HiDPI must force pipeline rebuild"
+    );
+
+    stop_flag.store(true, Ordering::Release);
+    driver.join().expect("join driver");
+}

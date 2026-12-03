@@ -145,12 +145,16 @@ impl SessionLoopCtx<'_> {
         }
         let attempted_codec = requested_codec.unwrap_or_else(|| self.host.active_codec());
         if width > 0 && height > 0 {
+            let prev_logical = self.session_native_res;
+            let prev_max_res = self.session_max_res;
+            let prev_hidpi = self.session_display_hidpi;
             let switched_main = if self.active_display_id.is_none() {
                 self.display_mode_session.switch_to(width, height).ok()
             } else {
                 None
             };
             if let Some(switched_res) = switched_main {
+                self.heartbeat_watchdog();
                 self.audio_mgr
                     .reset_backoff_for_display_change(Instant::now());
                 self.host
@@ -161,6 +165,9 @@ impl SessionLoopCtx<'_> {
                 self.session_display_hidpi = self.session_max_res.width > switched_res.width
                     && self.session_max_res.height > switched_res.height;
                 self.auto_hidpi_active = true;
+                let display_mode_changed = switched_res != prev_logical
+                    || self.session_max_res != prev_max_res
+                    || self.session_display_hidpi != prev_hidpi;
                 let eff_fps = target_fps.unwrap_or(cur.fps);
                 let stream_res = self.compute_session_hidpi_target(
                     switched_res,
@@ -168,13 +175,28 @@ impl SessionLoopCtx<'_> {
                     eff_fps,
                     attempted_codec,
                 );
-                if let Err(err) = self.host.reconfigure_stream_with_codec(
-                    stream_res.width,
-                    stream_res.height,
-                    target_fps,
-                    Some(self.session_max_res),
-                    requested_codec,
-                ) {
+                // 系统显示模式真实切换（例如 1512×982 HiDPI ↔ 3024×1964 1×，流尺寸同为 3024×1964@120）
+                // 必须强制重建采集/编码管线，避免旧 SCStream 跨 CGDisplaySetDisplayMode 复用被系统降拍至 60fps；
+                // 幂等重复请求同一模式则走非强制路径，防止重建风暴。
+                let reconfig_res = if display_mode_changed {
+                    self.host.force_reconfigure_stream(
+                        stream_res.width,
+                        stream_res.height,
+                        target_fps,
+                        Some(self.session_max_res),
+                        requested_codec,
+                    )
+                } else {
+                    self.host.reconfigure_stream_with_codec(
+                        stream_res.width,
+                        stream_res.height,
+                        target_fps,
+                        Some(self.session_max_res),
+                        requested_codec,
+                    )
+                };
+                self.heartbeat_watchdog();
+                if let Err(err) = reconfig_res {
                     eprintln!(
                         "[rc-ui-host] 热切换流参数 ({}x{}@{fps}fps, {requested_codec:?}) 失败: {err}",
                         stream_res.width, stream_res.height
