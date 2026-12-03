@@ -87,6 +87,8 @@ pub(in crate::session_bridge) struct DesktopUpgradeCtx<'a> {
     pub(in crate::session_bridge) client_supports_hevc: &'a mut bool,
     pub(in crate::session_bridge) client_supports_av1: &'a mut bool,
     pub(in crate::session_bridge) client_decode_caps: &'a mut Vec<rc_pipeline::CodecCapability>,
+    pub(in crate::session_bridge) desired_codec_pref: CodecSelectionPref,
+    pub(in crate::session_bridge) pending_codec_pref_sync: &'a mut bool,
     pub(in crate::session_bridge) user_pinned_codec: Option<StreamCodec>,
     pub(in crate::session_bridge) still_refinement_enabled: bool,
     pub(in crate::session_bridge) prefer_hardware: bool,
@@ -198,7 +200,7 @@ where
         let pref = ctx
             .user_pinned_codec
             .map(|c| CodecSelectionPref::Manual(c.into()))
-            .unwrap_or(CodecSelectionPref::Auto);
+            .unwrap_or_else(|| ctx.desired_codec_pref.sanitize_user_pref());
         if let Some(payload) = display_ctrl::encode_display_ctrl(&build_client_media_caps_msg(
             ctx.client_decode_caps,
             use_hw_decode,
@@ -206,6 +208,22 @@ where
         )) {
             ctx.pending_display_tx.push_back(payload);
         }
+        *ctx.pending_codec_pref_sync = false;
+    } else if *ctx.pending_codec_pref_sync {
+        let use_hw_decode =
+            ctx.prefer_hardware && ctx.prefer_hardware_decode && *ctx.is_hardware_decoder;
+        let pref = ctx
+            .user_pinned_codec
+            .map(|c| CodecSelectionPref::Manual(c.into()))
+            .unwrap_or_else(|| ctx.desired_codec_pref.sanitize_user_pref());
+        if let Some(payload) = display_ctrl::encode_display_ctrl(&build_client_media_caps_msg(
+            ctx.client_decode_caps,
+            use_hw_decode,
+            pref,
+        )) {
+            ctx.pending_display_tx.push_back(payload);
+        }
+        *ctx.pending_codec_pref_sync = false;
     }
     if !ctx.still_refinement_enabled {
         if let Some(payload) =
@@ -483,6 +501,8 @@ pub(in crate::session_bridge) fn handle_display_ctrl_msg(
             requested_width,
             requested_height,
             requested_fps,
+            capture_backend,
+            encoder_hardware,
         } => {
             if current_width > 0 && current_height > 0 {
                 *hud_width = current_width;
@@ -546,6 +566,8 @@ pub(in crate::session_bridge) fn handle_display_ctrl_msg(
                 requested_width,
                 requested_height,
                 requested_fps,
+                capture_backend,
+                encoder_hardware,
             })
         }
         DisplayControlMsg::Wallpaper { mime, data_base64 } => {

@@ -917,6 +917,23 @@ impl Transport for QuicTransport {
             bytes_recv: self.shared.recv_bytes.load(Ordering::Relaxed),
         }
     }
+
+    fn local_addr(&self) -> Option<SocketAddr> {
+        let bound = self._endpoint_closer.0.local_addr().ok();
+        match (
+            self.conn.local_ip().filter(|ip| !ip.is_unspecified()),
+            bound,
+        ) {
+            (Some(ip), Some(addr)) => Some(SocketAddr::new(ip, addr.port())),
+            (Some(ip), None) => Some(SocketAddr::new(ip, 0)),
+            (None, Some(addr)) => Some(addr),
+            (None, None) => None,
+        }
+    }
+
+    fn remote_addr(&self) -> Option<SocketAddr> {
+        Some(self.conn.remote_address())
+    }
 }
 
 impl Drop for QuicTransport {

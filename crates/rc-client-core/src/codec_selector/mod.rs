@@ -385,6 +385,39 @@ pub enum CodecSelectionPref {
     Manual(Codec),
 }
 
+impl CodecSelectionPref {
+    /// 返回面向用户偏好配置的标准模式标识（`"auto"` / `"office_clear"` / `"ultra_low_latency"`）；
+    /// `Manual(_)` 不作为持久化模式偏好，映射回 `"auto"`。
+    pub const fn as_user_mode_str(self) -> &'static str {
+        match self {
+            Self::Auto | Self::Manual(_) => "auto",
+            Self::OfficeClear => "office_clear",
+            Self::UltraLowLatency => "ultra_low_latency",
+        }
+    }
+
+    /// 归一化为用户模式偏好（过滤掉临时手动锁定的 `Manual(_)`，回退至 `Auto`）。
+    pub const fn sanitize_user_pref(self) -> Self {
+        match self {
+            Self::Auto | Self::Manual(_) => Self::Auto,
+            Self::OfficeClear => Self::OfficeClear,
+            Self::UltraLowLatency => Self::UltraLowLatency,
+        }
+    }
+}
+
+/// 解析用户持久化或前端传入的编解码选型模式字符串。
+///
+/// 仅接受 `"auto"` / `"office_clear"` / `"ultra_low_latency"`；拒绝 `"manual"` 或未知值。
+pub fn parse_user_codec_pref(raw: &str) -> Option<CodecSelectionPref> {
+    match raw.trim() {
+        "auto" => Some(CodecSelectionPref::Auto),
+        "office_clear" => Some(CodecSelectionPref::OfficeClear),
+        "ultra_low_latency" => Some(CodecSelectionPref::UltraLowLatency),
+        _ => None,
+    }
+}
+
 /// 编解码自动选型的可观测诊断原因码。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -160,6 +160,8 @@ pub(in crate::session_bridge) struct SessionLoopState<'a> {
     pub(super) client_supports_hevc: bool,
     pub(super) client_supports_av1: bool,
     pub(super) active_codec: StreamCodec,
+    pub(super) desired_codec_pref: CodecSelectionPref,
+    pub(super) pending_codec_pref_sync: bool,
     pub(super) user_pinned_codec: Option<StreamCodec>,
     pub(super) host_supports_hevc: bool,
     pub(super) host_supports_ext_codec_flags: bool,
@@ -367,6 +369,14 @@ pub(in crate::session_bridge) fn run_session_thread(
     Ok(state.shutdown())
 }
 
+pub(in crate::session_bridge) fn format_non_unspecified_ip(
+    addr: Option<std::net::SocketAddr>,
+) -> Option<String> {
+    addr.map(|a| a.ip())
+        .filter(|ip| !ip.is_unspecified())
+        .map(|ip| ip.to_string())
+}
+
 impl<'a> SessionLoopState<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::session_bridge) fn from_established(
@@ -418,6 +428,8 @@ impl<'a> SessionLoopState<'a> {
             transport: est.transport_label.to_string(),
             mtls_active: est.mtls_active,
             peer_cert_fingerprint: est.peer_cert_fingerprint.clone(),
+            local_ip: format_non_unspecified_ip(est.client.local_addr()),
+            remote_ip: format_non_unspecified_ip(est.client.remote_addr()),
         });
 
         let audio_muted = !args.cfg.audio_enabled;
@@ -451,6 +463,7 @@ impl<'a> SessionLoopState<'a> {
                 .iter()
                 .any(|c| c.codec == rc_encode::Codec::Av1 && c.hardware);
 
+        let desired_codec_pref = args.cfg.codec_selection_pref.sanitize_user_pref();
         let mut pending_display_tx = ZeroizingByteQueue::new();
         if args.cfg.tools_only {
             est.client.set_media_paused(true);
@@ -465,7 +478,7 @@ impl<'a> SessionLoopState<'a> {
             if let Some(payload) = display_ctrl::encode_display_ctrl(&build_client_media_caps_msg(
                 &client_decode_caps,
                 use_hw_decode,
-                CodecSelectionPref::Auto,
+                desired_codec_pref,
             )) {
                 pending_display_tx.push_back(payload);
             }
@@ -597,6 +610,8 @@ impl<'a> SessionLoopState<'a> {
             client_supports_hevc,
             client_supports_av1,
             active_codec: StreamCodec::H264,
+            desired_codec_pref,
+            pending_codec_pref_sync: false,
             user_pinned_codec: None,
             host_supports_hevc: false,
             host_supports_ext_codec_flags: false,

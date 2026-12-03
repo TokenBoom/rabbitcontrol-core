@@ -356,6 +356,7 @@ impl SessionLoopCtx<'_> {
             self.hardware_video_active,
             self.original_native_res,
         );
+        let capture_backend = self.current_capture_backend();
         if let Some(payload) = encode_host_display_caps(
             self.host,
             self.original_native_res.unwrap_or(self.session_native_res),
@@ -368,6 +369,7 @@ impl SessionLoopCtx<'_> {
             self.hardware_media_active,
             self.still_refine.stream_epoch(),
             &self.adaptive_caps,
+            capture_backend,
         ) {
             self.pending_display_tx.set_caps(payload);
         }

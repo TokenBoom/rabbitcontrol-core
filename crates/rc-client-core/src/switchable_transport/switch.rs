@@ -234,6 +234,8 @@ impl SwitchableTransport {
             mtls_active: candidate_mtls,
             peer_cert_fingerprint: candidate_fp,
             rtt_us: avg_rtt_us,
+            local_addr: self.active.local_addr(),
+            remote_addr: self.active.remote_addr(),
         });
     }
 

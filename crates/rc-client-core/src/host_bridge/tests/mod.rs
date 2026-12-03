@@ -85,7 +85,8 @@ pub(super) use super::pipeline_factory::{
     HostListener, HostPipelineFactory,
 };
 pub(super) use super::queues::{
-    build_active_controller_session, clear_active_controllers, drain_matching_force_disconnect,
+    build_active_controller_session, clear_active_controllers,
+    drain_idle_force_disconnect_and_reconcile, drain_matching_force_disconnect,
     emit_peer_connected, force_disconnect_matches_controller, lan_stale_signal_cutoff,
     publish_active_controller, reject_busy_lan_endpoint_once_with_cancel,
     report_control_state_to_signal, unix_now_ms, BoundedHostUpdateQueue, BoundedRelayIncomingQueue,
@@ -105,10 +106,10 @@ pub(super) use super::transport_dial::{
     build_and_handshake_transport, build_host_p2p_candidates, dial_relay_for_incoming,
     is_p2p_handshake_fallback_eligible, maybe_rotate_password_after_session, rebuild_host_p2p_mtls,
     spawn_host_reprobe_p2p_candidate, spawn_host_switch_relay_candidate,
-    spawn_host_tcp_p2p_responder, DialedIncomingTransport, EstablishedIncomingHost,
-    HandshakeTransportOutcome, PendingP2pTransport,
+    spawn_host_tcp_p2p_responder, try_register_connected_relay_interrupt, DialedIncomingTransport,
+    EstablishedIncomingHost, HandshakeTransportOutcome, PendingP2pTransport,
 };
-pub(super) use super::transport_worker::serve_relay_incoming;
+pub(super) use super::transport_worker::{serve_relay_incoming, spawn_initial_relay_dial};
 pub(super) use super::types::{
     generate_temp_code, host_resume_ttl, ActiveControllerPeerHints, ActiveControllerSession,
     ActiveRelayInterrupt, AuthRuntimeState, DriveSessionOutcome, HostApprovalPrompt, HostCommand,

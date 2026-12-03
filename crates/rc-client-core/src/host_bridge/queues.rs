@@ -621,6 +621,28 @@ pub(super) fn drain_matching_force_disconnect(
     })
 }
 
+/// 空闲监听态消费在途 `ForceDisconnect` 请求并与信令服务端对账：
+/// 无论请求是否携带特定 `session_id` / `controller_device_id`，只要空闲态实际消费到至少一条
+/// `ForceDisconnect`（说明服务端或对端仍残留僵尸「被控中」状态），即向信令服务端补报一次空控制端列表 `vec![]`；
+/// 批量排空后每次仅补报一次防风暴，无请求时零上报并返回 `false`。
+pub(super) fn drain_idle_force_disconnect_and_reconcile(
+    signal_client: Option<&SharedSignalClient>,
+) -> bool {
+    let Some(shared_sig) = signal_client else {
+        return false;
+    };
+    let sig_opt = shared_sig.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let Some(sig) = sig_opt else {
+        return false;
+    };
+    let reqs = sig.drain_force_disconnect_requests();
+    if reqs.is_empty() {
+        return false;
+    }
+    let _ = sig.report_control_state(Vec::new());
+    true
+}
+
 pub(super) fn reject_busy_lan_endpoint_once_with_cancel(
     ep: &QuicEndpoint,
     caps: SessionParams,

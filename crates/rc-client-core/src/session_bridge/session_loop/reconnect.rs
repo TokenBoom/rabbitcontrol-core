@@ -5,16 +5,14 @@ use std::time::{Duration, Instant};
 use rc_session::proto::{BitrateReason, ControlMessage};
 use rc_session::{ReconnectOutcome, ToolPermissions};
 
-use crate::codec_selector::{self, CodecSelectionPref};
+use crate::codec_selector;
 use crate::display_ctrl::{self, DisplayControlMsg, StreamCodec};
 
 use super::super::adapters::{apply_stage_rect_to_slot, encode_audio_ctrl_muted};
 use super::super::classify::{
     classify_gave_up_end, classify_runtime_err_end, signaling_disconnect_end,
 };
-use super::super::display_ctrl::{
-    build_client_media_caps_msg, refresh_after_reconnect_outcome, try_clear_still_overlay,
-};
+use super::super::display_ctrl::{refresh_after_reconnect_outcome, try_clear_still_overlay};
 use super::super::routing::{sync_direct_bwe_ctrl_for_path, sync_relay_rtt_ctrl_for_path};
 use super::super::types::{SessionUpdate, RUN_RECONNECT_SLEEP};
 use super::{LoopStep, SessionLoopState};
@@ -206,6 +204,9 @@ impl SessionLoopState<'_> {
                 &mut self.still_receiver,
                 &mut self.pending_still_clear,
             );
+            // 会话重建后被控端 HostCodecNegotiator 已复位，标记必须重新同步 ClientMediaCaps
+            // （无论当前处于流态、pending_desktop_upgrade 还是暂停态延迟恢复）。
+            self.pending_codec_pref_sync = true;
         } else {
             // Resumed 重连替换了底层传输（`rx_loss_counters` 归零）但保留了 `ClientSession` 累计 `fec_recovered_total`：
             // 同步重种子化 BWE 计数器，避免重连后首拍注入幻觉丢包或错位增量。
@@ -302,20 +303,8 @@ impl SessionLoopState<'_> {
             && !upgraded_after_reconnect
             && !self.client.is_media_paused()
         {
-            let pref = self
-                .user_pinned_codec
-                .map(|c| CodecSelectionPref::Manual(c.into()))
-                .unwrap_or(CodecSelectionPref::Auto);
-            let use_hw_decode = self.cfg.prefer_hardware
-                && self.cfg.prefer_hardware_decode
-                && self.is_hardware_decoder;
-            if let Some(payload) = display_ctrl::encode_display_ctrl(&build_client_media_caps_msg(
-                &self.client_decode_caps,
-                use_hw_decode,
-                pref,
-            )) {
-                self.pending_display_tx.push_back(payload);
-            }
+            self.enqueue_client_media_caps();
+            self.pending_codec_pref_sync = false;
             if !self.still_refinement_enabled {
                 if let Some(payload) =
                     display_ctrl::encode_display_ctrl(&DisplayControlMsg::StillRefineConfig {
@@ -326,8 +315,14 @@ impl SessionLoopState<'_> {
                 }
             }
             self.replay_desired_stream_params();
-        } else if self.pending_stream_params_sync && !self.client.is_media_paused() {
-            self.replay_desired_stream_params();
+        } else if !self.client.is_media_paused() {
+            if self.pending_codec_pref_sync {
+                self.enqueue_client_media_caps();
+                self.pending_codec_pref_sync = false;
+            }
+            if self.pending_stream_params_sync {
+                self.replay_desired_stream_params();
+            }
         }
     }
 }

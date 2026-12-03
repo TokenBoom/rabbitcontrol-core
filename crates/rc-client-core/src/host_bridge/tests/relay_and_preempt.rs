@@ -656,3 +656,259 @@ fn relay_incoming_newer_session_preempts_stale_punch_without_touching_same_sessi
     ));
     assert!(q.has_pending_newer_for_peer_or_takeover("peer-a", "sess-2", ttl));
 }
+
+#[test]
+fn spawn_initial_relay_dial_registers_connected_handle_and_interrupt_shuts_down_relay() {
+    use crate::relay_transport::tests::mtls_test_certs::TestCa;
+    use crate::relay_transport::tests::{
+        build_mock_mtls_relay_server_config, spawn_mock_mtls_relay_server,
+    };
+    use crate::relay_transport::{E2eeRelayTransport, RelayE2eeMode, RelayRole};
+
+    let mut ca = TestCa::new("InitialRelayInterruptCA");
+    let (srv_cert, srv_key) = ca.issue_server_for_loopback();
+    let (host_cert, host_key) = ca.issue_device("u1", "200000021");
+    let (client_cert, client_key) = ca.issue_device("u1", "100000021");
+
+    let srv_cfg = build_mock_mtls_relay_server_config(&ca.ca_pem, &srv_cert, &srv_key);
+    let (relay_addr, relay_jh) = spawn_mock_mtls_relay_server(srv_cfg);
+
+    let host_bundle = SessionMtlsBundle {
+        ca_cert_pem: ca.ca_pem.clone(),
+        cert_pem: host_cert,
+        key_pem: host_key,
+        local_user_id: "u1".to_string(),
+        expected_peer_device_id: None,
+        expected_peer_user_id: None,
+    };
+    let client_bundle = SessionMtlsBundle {
+        ca_cert_pem: ca.ca_pem.clone(),
+        cert_pem: client_cert,
+        key_pem: client_key,
+        local_user_id: "u1".to_string(),
+        expected_peer_device_id: Some("200000021".to_string()),
+        expected_peer_user_id: Some("u1".to_string()),
+    };
+
+    let token = "initial-relay-interrupt-token".to_string();
+    let token_c = token.clone();
+    let relay_str = relay_addr.to_string();
+    let client_bundle_c = client_bundle.clone();
+    let client_jh = thread::spawn(move || {
+        let relay_mtls = client_bundle_c.to_relay_mtls_config(None);
+        E2eeRelayTransport::connect_cancellable(
+            &relay_str,
+            RelayRole::Client,
+            &token_c,
+            Duration::from_secs(5),
+            Arc::new(AtomicBool::new(false)),
+            Some(&relay_mtls),
+            RelayE2eeMode::ClientRequired(client_bundle_c),
+        )
+    });
+
+    let incoming = RelayIncoming {
+        session_id: "sess-init-interrupt".to_string(),
+        relay_addr: relay_addr.to_string(),
+        relay_token: token,
+        peer_id: "100000021".to_string(),
+        is_owner_connection: true,
+        ..RelayIncoming::default()
+    };
+    let updates = Arc::new(BoundedHostUpdateQueue::new(16));
+    let session_cancel = Arc::new(AtomicBool::new(false));
+    let relay_cancel = Arc::new(AtomicBool::new(false));
+    let disconnect_flag = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let active_relay_interrupt = Arc::new(Mutex::new(Some(ActiveRelayInterrupt::Dialing(
+        Arc::clone(&session_cancel),
+    ))));
+
+    let rx = spawn_initial_relay_dial(
+        &incoming,
+        &Some(host_bundle),
+        true,
+        &updates,
+        &active_relay_interrupt,
+        &session_cancel,
+        &relay_cancel,
+        &disconnect_flag,
+        &stop_flag,
+    );
+
+    let (mut host_transport, kind, _label) = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("relay dial thread must send result")
+        .expect("spawn_initial_relay_dial must succeed");
+    assert_eq!(kind, HostTransportKind::Relay);
+
+    let client_transport = client_jh.join().unwrap().expect("client E2EE relay dial");
+
+    // 验证共享槽位确实已切换为 ActiveRelayInterrupt::Connected
+    let registered = active_relay_interrupt
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    assert!(
+        matches!(registered, Some(ActiveRelayInterrupt::Connected(_))),
+        "spawn_initial_relay_dial must write ActiveRelayInterrupt::Connected into shared slot"
+    );
+
+    // 模拟 HostHandle::disconnect_client()：置位标志并在锁外调用 interrupt()
+    disconnect_flag.store(true, Ordering::Release);
+    registered.unwrap().interrupt();
+
+    // 底层中继连接必须立刻感知断开
+    let mut host_disconnected = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match host_transport.poll(Duration::from_millis(20)) {
+            Ok(evs) => {
+                if evs
+                    .iter()
+                    .any(|e| matches!(e, NetEvent::Disconnected { .. }))
+                {
+                    host_disconnected = true;
+                    break;
+                }
+            }
+            Err(_) => {
+                host_disconnected = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        host_disconnected,
+        "calling interrupt() on registered ActiveRelayInterrupt::Connected must immediately close relay transport"
+    );
+
+    drop(host_transport);
+    drop(client_transport);
+    let _ = relay_jh.join();
+}
+
+#[test]
+fn late_cancelled_relay_dial_preserves_new_slot_and_shuts_down_stale_handle() {
+    use crate::relay_transport::tests::mtls_test_certs::TestCa;
+    use crate::relay_transport::tests::{
+        build_mock_mtls_relay_server_config, spawn_mock_mtls_relay_server,
+    };
+    use crate::relay_transport::{E2eeRelayTransport, RelayE2eeMode, RelayRole};
+
+    let mut ca = TestCa::new("LateCancelledRelayCA");
+    let (srv_cert, srv_key) = ca.issue_server_for_loopback();
+    let (host_cert, host_key) = ca.issue_device("u1", "200000022");
+    let (client_cert, client_key) = ca.issue_device("u1", "100000022");
+
+    let srv_cfg = build_mock_mtls_relay_server_config(&ca.ca_pem, &srv_cert, &srv_key);
+    let (relay_addr, relay_jh) = spawn_mock_mtls_relay_server(srv_cfg);
+
+    let host_bundle = SessionMtlsBundle {
+        ca_cert_pem: ca.ca_pem.clone(),
+        cert_pem: host_cert,
+        key_pem: host_key,
+        local_user_id: "u1".to_string(),
+        expected_peer_device_id: Some("100000022".to_string()),
+        expected_peer_user_id: Some("u1".to_string()),
+    };
+    let client_bundle = SessionMtlsBundle {
+        ca_cert_pem: ca.ca_pem.clone(),
+        cert_pem: client_cert,
+        key_pem: client_key,
+        local_user_id: "u1".to_string(),
+        expected_peer_device_id: Some("200000022".to_string()),
+        expected_peer_user_id: Some("u1".to_string()),
+    };
+
+    let token = "late-cancelled-relay-token".to_string();
+    let token_c = token.clone();
+    let relay_str = relay_addr.to_string();
+    let client_bundle_c = client_bundle.clone();
+    let client_jh = thread::spawn(move || {
+        let relay_mtls = client_bundle_c.to_relay_mtls_config(None);
+        E2eeRelayTransport::connect_cancellable(
+            &relay_str,
+            RelayRole::Client,
+            &token_c,
+            Duration::from_secs(5),
+            Arc::new(AtomicBool::new(false)),
+            Some(&relay_mtls),
+            RelayE2eeMode::ClientRequired(client_bundle_c),
+        )
+    });
+
+    let host_relay_mtls = host_bundle.to_relay_mtls_config(None);
+    let mut stale_host_transport = E2eeRelayTransport::connect_cancellable(
+        &relay_addr.to_string(),
+        RelayRole::Host,
+        &token,
+        Duration::from_secs(5),
+        Arc::new(AtomicBool::new(false)),
+        Some(&host_relay_mtls),
+        RelayE2eeMode::HostRequired(host_bundle),
+    )
+    .expect("stale host relay connect");
+    let stale_shutdown = stale_host_transport.shutdown_handle();
+    let client_transport = client_jh.join().unwrap().expect("client relay connect");
+
+    // 模拟新会话已经占据了共享 active_relay_interrupt 槽位
+    let new_session_cancel = Arc::new(AtomicBool::new(false));
+    let shared_slot = Mutex::new(Some(ActiveRelayInterrupt::Dialing(Arc::clone(
+        &new_session_cancel,
+    ))));
+
+    // 旧会话的取消标志已置位，尝试迟到写回必须被拒绝且不覆盖新槽位
+    let old_session_cancel = AtomicBool::new(true);
+    let disconnect_flag = AtomicBool::new(false);
+    let stop_flag = AtomicBool::new(false);
+    let registered = try_register_connected_relay_interrupt(
+        &shared_slot,
+        &stale_shutdown,
+        &[&old_session_cancel, &disconnect_flag, &stop_flag],
+    );
+    assert!(
+        !registered,
+        "cancelled stale dial must not register into shared slot"
+    );
+
+    // 新会话槽位必须完整保留且未被取消
+    let guard = shared_slot.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_ref() {
+        Some(ActiveRelayInterrupt::Dialing(cancel)) => {
+            assert!(Arc::ptr_eq(cancel, &new_session_cancel));
+            assert!(!new_session_cancel.load(Ordering::Acquire));
+        }
+        _ => panic!("stale cancelled dial must never overwrite new session's ActiveRelayInterrupt"),
+    }
+    drop(guard);
+
+    // 迟到的旧连接必须在锁外被立刻 shutdown
+    let mut stale_closed = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match stale_host_transport.poll(Duration::from_millis(20)) {
+            Ok(evs) => {
+                if evs
+                    .iter()
+                    .any(|e| matches!(e, NetEvent::Disconnected { .. }))
+                {
+                    stale_closed = true;
+                    break;
+                }
+            }
+            Err(_) => {
+                stale_closed = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        stale_closed,
+        "stale cancelled relay connection must be shut down immediately"
+    );
+
+    drop(stale_host_transport);
+    drop(client_transport);
+    let _ = relay_jh.join();
+}

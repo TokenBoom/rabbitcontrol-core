@@ -368,6 +368,8 @@ fn still_tile_refine_renders_expected_rgba8_and_clears_on_disable_and_reset() {
         requested_width: None,
         requested_height: None,
         requested_fps: None,
+        capture_backend: None,
+        encoder_hardware: None,
     })
     .unwrap();
     state.handle_incoming_display_ctrl(&caps_reset, &mut tools_busy);

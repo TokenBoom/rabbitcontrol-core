@@ -2799,3 +2799,107 @@ fn runtime_path_monitor_switch_commit_abort_grants_single_15s_retry_without_stor
         HysteresisDecision::TriggerP2pReprobe
     );
 }
+
+#[test]
+fn switchable_transport_updates_local_and_remote_addrs_after_path_switch() {
+    struct AddrWrappedTransport {
+        inner: Box<dyn Transport>,
+        local: std::net::SocketAddr,
+        remote: std::net::SocketAddr,
+    }
+
+    impl Transport for AddrWrappedTransport {
+        fn send_datagram(&mut self, data: &[u8]) -> rc_types::Result<()> {
+            self.inner.send_datagram(data)
+        }
+        fn send_reliable(&mut self, data: &[u8]) -> rc_types::Result<()> {
+            self.inner.send_reliable(data)
+        }
+        fn send_reliable_urgent(&mut self, data: &[u8]) -> rc_types::Result<()> {
+            self.inner.send_reliable_urgent(data)
+        }
+        fn poll(&mut self, timeout: Duration) -> rc_types::Result<Vec<NetEvent>> {
+            self.inner.poll(timeout)
+        }
+        fn stats(&self) -> NetStats {
+            self.inner.stats()
+        }
+        fn local_addr(&self) -> Option<std::net::SocketAddr> {
+            Some(self.local)
+        }
+        fn remote_addr(&self) -> Option<std::net::SocketAddr> {
+            Some(self.remote)
+        }
+    }
+
+    let relay_local: std::net::SocketAddr = "10.0.0.2:41000".parse().unwrap();
+    let relay_remote: std::net::SocketAddr = "198.51.100.10:21117".parse().unwrap();
+    let p2p_local: std::net::SocketAddr = "192.168.1.50:52000".parse().unwrap();
+    let p2p_remote: std::net::SocketAddr = "203.0.113.77:53000".parse().unwrap();
+
+    let (init_c, init_h, _, _) = make_duplex_pair(false, false);
+    let init_c_wrapped: Box<dyn Transport> = Box::new(AddrWrappedTransport {
+        inner: init_c,
+        local: relay_local,
+        remote: relay_remote,
+    });
+    let (mut sw_c, h_c) = SwitchableTransport::new(
+        init_c_wrapped,
+        Role::Controller,
+        TransportPathKind::Relay,
+        false,
+    );
+    let (mut sw_h, h_h) =
+        SwitchableTransport::new(init_h, Role::Host, TransportPathKind::Relay, false);
+
+    assert_eq!(sw_c.local_addr(), Some(relay_local));
+    assert_eq!(sw_c.remote_addr(), Some(relay_remote));
+
+    for _ in 0..20 {
+        let _ = sw_c.poll(Duration::from_millis(1)).unwrap();
+        let _ = sw_h.poll(Duration::from_millis(1)).unwrap();
+        if h_c.is_switch_capable() && h_h.is_switch_capable() {
+            break;
+        }
+    }
+    assert!(h_c.is_switch_capable() && h_h.is_switch_capable());
+
+    let (cand_c, cand_h, _, _) = make_duplex_pair(false, false);
+    let cand_c_wrapped: Box<dyn Transport> = Box::new(AddrWrappedTransport {
+        inner: cand_c,
+        local: p2p_local,
+        remote: p2p_remote,
+    });
+    h_h.accept_switch_candidate(CandidateTransport {
+        transport: cand_h,
+        kind: TransportPathKind::P2p,
+        mtls_verified: true,
+        peer_cert_fingerprint: Some("fp-peer".to_string()),
+    })
+    .expect("host accept candidate");
+    h_c.initiate_switch(CandidateTransport {
+        transport: cand_c_wrapped,
+        kind: TransportPathKind::P2p,
+        mtls_verified: true,
+        peer_cert_fingerprint: Some("fp-peer".to_string()),
+    })
+    .expect("client initiate switch");
+
+    for _ in 0..60 {
+        let _ = sw_c.poll(Duration::from_millis(2)).unwrap();
+        let _ = sw_h.poll(Duration::from_millis(2)).unwrap();
+        if h_c.active_kind() == TransportPathKind::P2p
+            && h_h.active_kind() == TransportPathKind::P2p
+        {
+            break;
+        }
+    }
+    assert_eq!(h_c.active_kind(), TransportPathKind::P2p);
+    assert_eq!(sw_c.local_addr(), Some(p2p_local));
+    assert_eq!(sw_c.remote_addr(), Some(p2p_remote));
+
+    let events = h_c.drain_path_events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].local_addr, Some(p2p_local));
+    assert_eq!(events[0].remote_addr, Some(p2p_remote));
+}

@@ -110,6 +110,11 @@ pub trait CaptureBackend: Send {
     fn diag_counters(&self) -> Option<Arc<CaptureDiagCounters>> {
         None
     }
+
+    /// 采集后端简短规范名称（如 `"SCK"` / `"DXGI"` / `"Fake"`；默认 `"unknown"`，零破坏既有平台实现）。
+    fn backend_name(&self) -> &'static str {
+        "unknown"
+    }
 }
 
 /// 采集层跨线程无锁诊断计数器（由平台后端写入、管线 1Hz 只读快照）。

@@ -532,6 +532,16 @@ impl ClientSession {
         self.peer_supports_controller_meta
     }
 
+    /// 当前底层传输的本地绑定/出口地址（零阻塞、不走 DNS；无活跃传输或底层不支持时返回 `None`）。
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        self.transport.as_ref().and_then(|t| t.local_addr())
+    }
+
+    /// 当前底层传输的对端地址（直连/P2P 场景为被控端实际地址，中继场景为中继服务器地址；零阻塞、不走 DNS）。
+    pub fn remote_addr(&self) -> Option<SocketAddr> {
+        self.transport.as_ref().and_then(|t| t.remote_addr())
+    }
+
     /// 诊断出口（trace/displayed/config 等经它取）。
     ///
     /// # Panics

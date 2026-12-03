@@ -59,6 +59,7 @@ fn apply_stream_patch_validates_all_fields_atomically() {
             show_hud: Some(false),
             lock_on_exit: Some(true),
             still_refinement_enabled: Some(false),
+            ..Default::default()
         })
         .expect("valid patch");
     assert_eq!(prefs.bitrate_preset, "30m");
@@ -676,5 +677,122 @@ fn autostart_keep_awake_mode_and_4m_preset_work_and_sanitize() {
     let sanitized = load_from_path(&path);
     assert!(sanitized.autostart);
     assert_eq!(sanitized.keep_awake_mode, "never");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn codec_selection_pref_and_connection_mode_patch_and_persistence() {
+    // 1) 缺省值与空 JSON 反序列化均为 Auto
+    let mut prefs = AppPrefs::default();
+    assert_eq!(prefs.codec_selection_pref, CodecSelectionPref::Auto);
+    assert_eq!(prefs.connection_mode, ConnectionMode::Auto);
+    let parsed_empty: AppPrefs = serde_json::from_str("{}").expect("empty json");
+    assert_eq!(parsed_empty.codec_selection_pref, CodecSelectionPref::Auto);
+
+    // 2) parse_user_codec_pref 仅接受三种用户模式字符串，拒绝 manual 与未知值
+    assert_eq!(
+        parse_user_codec_pref("auto"),
+        Some(CodecSelectionPref::Auto)
+    );
+    assert_eq!(
+        parse_user_codec_pref("office_clear"),
+        Some(CodecSelectionPref::OfficeClear)
+    );
+    assert_eq!(
+        parse_user_codec_pref("ultra_low_latency"),
+        Some(CodecSelectionPref::UltraLowLatency)
+    );
+    assert_eq!(parse_user_codec_pref("manual"), None);
+    assert_eq!(parse_user_codec_pref("game"), None);
+    assert_eq!(parse_user_codec_pref(""), None);
+
+    // 3) StreamPrefsPatch 支持原子更新 codec_selection_pref 与 connection_mode
+    prefs
+        .apply_stream_patch(StreamPrefsPatch {
+            codec_selection_pref: Some("ultra_low_latency".to_string()),
+            connection_mode: Some("tcp_relay".to_string()),
+            ..Default::default()
+        })
+        .expect("valid codec_selection_pref & connection_mode patch");
+    assert_eq!(
+        prefs.codec_selection_pref,
+        CodecSelectionPref::UltraLowLatency
+    );
+    assert_eq!(prefs.connection_mode, ConnectionMode::TcpRelay);
+
+    // 非法值原子拒绝且不修改任何字段
+    let snapshot = prefs.clone();
+    assert!(prefs
+        .apply_stream_patch(StreamPrefsPatch {
+            codec_selection_pref: Some("manual".to_string()),
+            connection_mode: Some("auto".to_string()),
+            ..Default::default()
+        })
+        .is_err());
+    assert_eq!(prefs, snapshot);
+    assert!(prefs
+        .apply_stream_patch(StreamPrefsPatch {
+            codec_selection_pref: Some("office_clear".to_string()),
+            connection_mode: Some("invalid_mode".to_string()),
+            ..Default::default()
+        })
+        .is_err());
+    assert_eq!(prefs, snapshot);
+
+    // 4) JSON 序列化为前端友好字符串，读写持久化往返一致
+    let json_val = serde_json::to_value(&prefs).expect("serialize prefs");
+    assert_eq!(json_val["codecSelectionPref"], "ultra_low_latency");
+    assert_eq!(json_val["connectionMode"], "tcp_relay");
+
+    let dir = temp_test_dir("codec-pref");
+    let path = dir.join("prefs.json");
+    save_to_path(&path, &prefs).expect("save prefs");
+    let reloaded = load_from_path(&path);
+    assert_eq!(
+        reloaded.codec_selection_pref,
+        CodecSelectionPref::UltraLowLatency
+    );
+    assert_eq!(reloaded.connection_mode, ConnectionMode::TcpRelay);
+
+    // 5) Manual(codec) 绝不持久化为模式偏好：序列化落为 "auto"，读取 tagged Manual 也清洗为 Auto
+    prefs.codec_selection_pref = CodecSelectionPref::Manual(rc_encode::Codec::Hevc);
+    let manual_json = serde_json::to_value(&prefs).expect("serialize manual pref");
+    assert_eq!(manual_json["codecSelectionPref"], "auto");
+
+    fs::write(
+        &path,
+        br#"{"codecSelectionPref":{"mode":"manual","codec":"hevc"}}"#,
+    )
+    .unwrap();
+    let sanitized_manual = load_from_path(&path);
+    assert_eq!(
+        sanitized_manual.codec_selection_pref,
+        CodecSelectionPref::Auto
+    );
+
+    // 兼容 tagged 形态的合法用户模式反序列化
+    fs::write(&path, br#"{"codecSelectionPref":{"mode":"office_clear"}}"#).unwrap();
+    let tagged_office = load_from_path(&path);
+    assert_eq!(
+        tagged_office.codec_selection_pref,
+        CodecSelectionPref::OfficeClear
+    );
+
+    // 6) 前向兼容：未来版本新增的未知字符串/未知对象/异常类型绝不导致整份 prefs.json 丢失，
+    //    其余存量字段完好保留，仅 codec_selection_pref 安全回退为 Auto
+    for future_raw in [
+        r#"{"allowRemoteAssist":true,"bitratePreset":"30m","fps":120,"connectionMode":"tcp_relay","codecSelectionPref":"future_mode_v99"}"#,
+        r#"{"allowRemoteAssist":true,"bitratePreset":"30m","fps":120,"connectionMode":"tcp_relay","codecSelectionPref":{"mode":"future_v99","extra":1}}"#,
+        r#"{"allowRemoteAssist":true,"bitratePreset":"30m","fps":120,"connectionMode":"tcp_relay","codecSelectionPref":42}"#,
+    ] {
+        fs::write(&path, future_raw.as_bytes()).unwrap();
+        let fwd = load_from_path(&path);
+        assert!(fwd.allow_remote_assist);
+        assert_eq!(fwd.bitrate_preset, "30m");
+        assert_eq!(fwd.fps, 120);
+        assert_eq!(fwd.connection_mode, ConnectionMode::TcpRelay);
+        assert_eq!(fwd.codec_selection_pref, CodecSelectionPref::Auto);
+    }
+
     let _ = fs::remove_dir_all(&dir);
 }

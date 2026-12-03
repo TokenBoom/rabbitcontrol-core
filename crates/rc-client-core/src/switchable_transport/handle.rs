@@ -82,6 +82,10 @@ pub struct SwitchPathEvent {
     pub peer_cert_fingerprint: Option<String>,
     /// 本次热切前探测到的候选 RTT 均值（微秒）。
     pub rtt_us: u32,
+    /// 切换后新传输通道的本地绑定/出口地址（如有）。
+    pub local_addr: Option<std::net::SocketAddr>,
+    /// 切换后新传输通道的对端地址（如有）。
+    pub remote_addr: Option<std::net::SocketAddr>,
 }
 
 /// 经 [`super::SwitchableTransport`] 加密隧道传递的运行期控制消息（供 `Relay <-> P2P` 协调候选与 Token）。

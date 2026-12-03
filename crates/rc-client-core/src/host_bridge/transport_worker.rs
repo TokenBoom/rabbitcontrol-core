@@ -26,7 +26,7 @@ use super::queues::{
 };
 use super::session_loop::drive_ui_host_session_with_switch_and_tracking;
 use super::transport_dial::{
-    build_and_handshake_transport, build_host_p2p_candidates, dial_relay_for_incoming,
+    build_and_handshake_transport, build_host_p2p_candidates, dial_relay_for_incoming_with_cancels,
     is_p2p_handshake_fallback_eligible, maybe_rotate_password_after_session, rebuild_host_p2p_mtls,
     spawn_host_tcp_p2p_responder, EstablishedIncomingHost, HandshakeTransportOutcome,
     PendingP2pTransport,
@@ -208,11 +208,12 @@ fn spawn_initial_p2p_dial(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spawn_initial_relay_dial(
+pub(super) fn spawn_initial_relay_dial(
     incoming: &RelayIncoming,
     mtls_bundle: &Option<SessionMtlsBundle>,
     require_relay_e2ee: bool,
     updates: &Arc<BoundedHostUpdateQueue>,
+    active_relay_interrupt: &Arc<Mutex<Option<ActiveRelayInterrupt>>>,
     session_cancel: &Arc<AtomicBool>,
     relay_cancel: &Arc<AtomicBool>,
     disconnect_flag: &Arc<AtomicBool>,
@@ -222,7 +223,7 @@ fn spawn_initial_relay_dial(
     let inc_c = incoming.clone();
     let bundle_c = mtls_bundle.clone();
     let upd_c = Arc::clone(updates);
-    let ari_c = Arc::new(Mutex::new(None));
+    let ari_c = Arc::clone(active_relay_interrupt);
     let sc_c = Arc::clone(session_cancel);
     let rc_c = Arc::clone(relay_cancel);
     let df_c = Arc::clone(disconnect_flag);
@@ -245,13 +246,14 @@ fn spawn_initial_relay_dial(
                     thread::sleep(Duration::from_millis(5));
                 }
             });
-            let res = dial_relay_for_incoming(
+            let res = dial_relay_for_incoming_with_cancels(
                 &inc_c,
                 bundle_c.as_ref(),
                 require_relay_e2ee,
                 &upd_c,
                 &ari_c,
                 &combined_cancel,
+                &[sc_c.as_ref(), rc_c.as_ref()],
                 &df_c,
                 &sf_c,
             )
@@ -351,6 +353,7 @@ fn race_incoming_hello(
     password_version: &AtomicU64,
     auth_state: &Mutex<AuthRuntimeState>,
     config_version: &AtomicU64,
+    active_relay_interrupt: &Arc<Mutex<Option<ActiveRelayInterrupt>>>,
     session_cancel: &Arc<AtomicBool>,
     relay_cancel: &Arc<AtomicBool>,
     bg_cancel: &Arc<AtomicBool>,
@@ -367,6 +370,7 @@ fn race_incoming_hello(
             mtls_bundle,
             require_mtls,
             updates,
+            active_relay_interrupt,
             session_cancel,
             relay_cancel,
             disconnect_flag,
@@ -425,6 +429,7 @@ fn race_incoming_hello(
                 mtls_bundle,
                 require_mtls,
                 updates,
+                active_relay_interrupt,
                 session_cancel,
                 relay_cancel,
                 disconnect_flag,
@@ -720,7 +725,7 @@ pub(super) fn serve_relay_incoming(
     password_version: &AtomicU64,
     auth_state: &Mutex<AuthRuntimeState>,
     config_version: &AtomicU64,
-    active_relay_interrupt: &Mutex<Option<ActiveRelayInterrupt>>,
+    active_relay_interrupt: &Arc<Mutex<Option<ActiveRelayInterrupt>>>,
     active_controllers: &SharedActiveControllers,
     disconnect_flag: &Arc<AtomicBool>,
     stop_flag: &Arc<AtomicBool>,
@@ -746,6 +751,7 @@ pub(super) fn serve_relay_incoming(
         Some(ActiveRelayInterrupt::Dialing(Arc::clone(&session_cancel)));
     let _interrupt_guard = RelayInterruptSlotGuard {
         slot: active_relay_interrupt,
+        session_cancel: Arc::clone(&session_cancel),
     };
 
     if stop_flag.load(Ordering::Acquire) || disconnect_flag.load(Ordering::Acquire) {
@@ -916,6 +922,7 @@ pub(super) fn serve_relay_incoming(
         password_version,
         auth_state,
         config_version,
+        active_relay_interrupt,
         &session_cancel,
         &relay_cancel,
         &bg_cancel,
@@ -956,7 +963,7 @@ pub(super) fn serve_relay_incoming(
         updates: Arc::clone(updates),
         disconnect_flag: Arc::clone(disconnect_flag),
         stop_flag: Arc::clone(stop_flag),
-        active_relay_interrupt: Arc::new(Mutex::new(None)),
+        active_relay_interrupt: Arc::clone(active_relay_interrupt),
         bg_cancel: Arc::clone(&bg_cancel),
         signal_client: Arc::clone(&opts.signal_client),
         reprobe_inflight: Arc::new(AtomicBool::new(false)),
@@ -1010,6 +1017,7 @@ pub(super) fn serve_relay_incoming(
             signal_client: Arc::clone(&opts.signal_client),
         }),
         busy_lan_endpoint,
+        Some(backend_label.as_ref()),
     );
     session_cancel.store(true, Ordering::Release);
     bg_cancel.store(true, Ordering::Release);

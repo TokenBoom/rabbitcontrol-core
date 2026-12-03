@@ -99,6 +99,7 @@ pub(super) struct SessionLoopCtx<'a> {
     pub(super) hardware_video_active: bool,
     pub(super) hardware_media_active: bool,
     pub(super) hw_display_ops_active: bool,
+    pub(super) backend_label: Option<&'a Mutex<String>>,
     pub(super) lock_screen_count: &'a AtomicU64,
     pub(super) auth_state: Option<&'a Mutex<AuthRuntimeState>>,
     pub(super) owner_terminals: &'a mut PersistentOwnerTerminals,
@@ -404,6 +405,14 @@ impl<'a> SessionLoopCtx<'a> {
         crate::platform::poll_host_cursor_shape()
     }
 
+    pub(super) fn current_capture_backend(&self) -> Option<String> {
+        let raw = self
+            .backend_label
+            .map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            .unwrap_or_default();
+        super::media_aux::normalize_capture_backend(&raw, self.hardware_media_active)
+    }
+
     pub(super) fn push_session_display_caps(&mut self) {
         let (caps_native, presets) = build_session_display_caps_params(
             self.active_display_id,
@@ -413,6 +422,7 @@ impl<'a> SessionLoopCtx<'a> {
             self.prefer_hardware,
             self.hardware_video_active,
         );
+        let capture_backend = self.current_capture_backend();
         if let Some(caps_payload) = encode_host_display_caps(
             self.host,
             caps_native,
@@ -425,6 +435,7 @@ impl<'a> SessionLoopCtx<'a> {
             self.hardware_media_active,
             self.still_refine.stream_epoch(),
             &self.adaptive_caps,
+            capture_backend,
         ) {
             self.pending_display_tx.set_caps(caps_payload);
         }
@@ -458,6 +469,7 @@ impl<'a> SessionLoopCtx<'a> {
         audio_mgr: HostAudioManager,
         switch_rt: Option<HostSwitchRuntime>,
         controller_tracking: Option<HostControllerTracking>,
+        backend_label: Option<&'a Mutex<String>>,
         #[cfg(test)] media_override: Option<TestHostMediaOverride>,
     ) -> Self {
         #[cfg(test)]
@@ -653,6 +665,7 @@ impl<'a> SessionLoopCtx<'a> {
             hardware_video_active,
             hardware_media_active,
             hw_display_ops_active,
+            backend_label,
             lock_screen_count,
             auth_state,
             owner_terminals,
@@ -766,6 +779,7 @@ impl<'a> SessionLoopCtx<'a> {
             self.hardware_video_active,
             self.original_native_res,
         );
+        let capture_backend = self.current_capture_backend();
         if let Some(payload) = encode_host_display_caps(
             self.host,
             self.original_native_res.unwrap_or(self.session_native_res),
@@ -778,6 +792,7 @@ impl<'a> SessionLoopCtx<'a> {
             self.hardware_media_active,
             self.still_refine.stream_epoch(),
             &self.adaptive_caps,
+            capture_backend,
         ) {
             self.pending_display_tx.set_caps(payload);
         }
@@ -946,6 +961,16 @@ impl<'a> SessionLoopCtx<'a> {
         if let Some(ref sw_rt) = self.switch_rt {
             sw_rt.bg_cancel.store(true, Ordering::Release);
         }
+        // 第一时间清空活跃控制端列表并向信令服务端上报空列表，确保 UI 与信令立即感知断开，
+        // 绝不被后续阻塞拆除（探测/文件线程 join、音频停机、显示模式恢复、TcpRelayTransport::drop
+        // 写线程最长 5s 超时）卡住。
+        if let Some(ref tr) = self.controller_tracking {
+            clear_active_controllers(
+                &tr.active_controllers,
+                self.updates,
+                Some(&tr.signal_client),
+            );
+        }
         // 先停止后台系统探测线程，避免在收尾恢复显示或退出锁屏期间继续触发 OS 查询。
         self.sys_probe = None;
         // 停止并释放音频采集器与在途初始化接收端（H13）。
@@ -979,13 +1004,6 @@ impl<'a> SessionLoopCtx<'a> {
             ByeReason::Normal
         };
         let close_res = self.host.close(bye_reason);
-        if let Some(ref tr) = self.controller_tracking {
-            clear_active_controllers(
-                &tr.active_controllers,
-                self.updates,
-                Some(&tr.signal_client),
-            );
-        }
         drop(busy_lan_worker);
         let reason = if self.preempted_by_takeover {
             "连接已被其他设备接管".to_string()
@@ -1045,6 +1063,7 @@ pub(super) fn drive_ui_host_session_with_switch_and_tracking(
     switch_rt: Option<HostSwitchRuntime>,
     controller_tracking: Option<HostControllerTracking>,
     busy_lan_endpoint: Option<&QuicEndpoint>,
+    backend_label: Option<&Mutex<String>>,
 ) -> DriveSessionOutcome {
     let audio_mgr =
         HostAudioManager::new(audio_enabled && prefer_hardware && hardware_video_active);
@@ -1076,6 +1095,7 @@ pub(super) fn drive_ui_host_session_with_switch_and_tracking(
         switch_rt,
         controller_tracking,
         busy_lan_endpoint,
+        backend_label,
         #[cfg(test)]
         None,
     )
@@ -1110,6 +1130,7 @@ pub(super) fn drive_ui_host_session_core(
     switch_rt: Option<HostSwitchRuntime>,
     controller_tracking: Option<HostControllerTracking>,
     busy_lan_endpoint: Option<&QuicEndpoint>,
+    backend_label: Option<&Mutex<String>>,
     #[cfg(test)] media_override: Option<TestHostMediaOverride>,
 ) -> DriveSessionOutcome {
     // 启用 8s 应用层客户端失活看门狗（控制端在静屏与纯工具模式下每 1s 发送 ProbePing 心跳）。
@@ -1148,6 +1169,7 @@ pub(super) fn drive_ui_host_session_core(
         audio_mgr,
         switch_rt,
         controller_tracking,
+        backend_label,
         #[cfg(test)]
         media_override,
     );

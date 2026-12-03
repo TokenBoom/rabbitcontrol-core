@@ -225,6 +225,16 @@ pub trait Transport: Send {
             ..TransportRxDiag::default()
         }
     }
+
+    /// 本地绑定/出口传输层地址（不支持或未就绪时返回 `None`；零阻塞、不走 DNS）。
+    fn local_addr(&self) -> Option<SocketAddr> {
+        None
+    }
+
+    /// 对端传输层地址（直连/P2P 场景为对端实际地址，中继场景为中继服务器地址；不支持时返回 `None`；零阻塞、不走 DNS）。
+    fn remote_addr(&self) -> Option<SocketAddr> {
+        None
+    }
 }
 
 /// 传输层发送侧 1Hz 对账诊断快照。

@@ -74,6 +74,8 @@ fn handle_display_ctrl_msg_supports_custom_presets_and_wallpaper_validation() {
             requested_width: None,
             requested_height: None,
             requested_fps: None,
+            capture_backend: Some("SCK".to_string()),
+            encoder_hardware: Some(true),
         },
         &mut hud_w,
         &mut hud_h,
@@ -136,6 +138,8 @@ fn handle_display_ctrl_msg_supports_custom_presets_and_wallpaper_validation() {
             requested_width: None,
             requested_height: None,
             requested_fps: None,
+            capture_backend: None,
+            encoder_hardware: None,
         },
         &mut hud_w,
         &mut hud_h,
@@ -632,6 +636,8 @@ fn desktop_upgrade_failure_keeps_media_paused_and_skips_media_resumed() {
             client_supports_hevc: &mut client_supports_hevc,
             client_supports_av1: &mut client_supports_av1,
             client_decode_caps: &mut client_decode_caps,
+            desired_codec_pref: CodecSelectionPref::Auto,
+            pending_codec_pref_sync: &mut false,
             user_pinned_codec: None,
             still_refinement_enabled: true,
             prefer_hardware: false,
@@ -688,6 +694,8 @@ fn desktop_upgrade_failure_keeps_media_paused_and_skips_media_resumed() {
             client_supports_hevc: &mut client_supports_hevc,
             client_supports_av1: &mut client_supports_av1,
             client_decode_caps: &mut client_decode_caps,
+            desired_codec_pref: CodecSelectionPref::Auto,
+            pending_codec_pref_sync: &mut false,
             user_pinned_codec: None,
             still_refinement_enabled: true,
             prefer_hardware: false,
@@ -760,6 +768,8 @@ fn desktop_upgrade_replays_cached_stage_rect_on_new_renderer() {
             client_supports_hevc: &mut client_supports_hevc,
             client_supports_av1: &mut client_supports_av1,
             client_decode_caps: &mut client_decode_caps,
+            desired_codec_pref: CodecSelectionPref::Auto,
+            pending_codec_pref_sync: &mut false,
             user_pinned_codec: None,
             still_refinement_enabled: true,
             prefer_hardware: false,
@@ -930,6 +940,8 @@ fn desktop_upgrade_emits_still_refine_disabled_config_when_off() {
             client_supports_hevc: &mut client_supports_hevc,
             client_supports_av1: &mut client_supports_av1,
             client_decode_caps: &mut client_decode_caps,
+            desired_codec_pref: CodecSelectionPref::Auto,
+            pending_codec_pref_sync: &mut false,
             user_pinned_codec: None,
             still_refinement_enabled: false,
             prefer_hardware: false,
@@ -1009,6 +1021,8 @@ fn handle_display_ctrl_msg_advisory_uses_client_decode_caps_not_host_decode_caps
             requested_width: None,
             requested_height: None,
             requested_fps: None,
+            capture_backend: None,
+            encoder_hardware: None,
         },
         &mut hud_w,
         &mut hud_h,
@@ -1539,6 +1553,8 @@ fn desktop_upgrade_with_sw_decode_keeps_real_backends_and_reports_sw_caps() {
         client_supports_hevc: &mut client_supports_hevc,
         client_supports_av1: &mut client_supports_av1,
         client_decode_caps: &mut client_decode_caps,
+        desired_codec_pref: CodecSelectionPref::Auto,
+        pending_codec_pref_sync: &mut false,
         user_pinned_codec: None,
         still_refinement_enabled: false,
         prefer_hardware: true,
@@ -1588,4 +1604,101 @@ fn desktop_upgrade_with_sw_decode_keeps_real_backends_and_reports_sw_caps() {
         sent_caps,
         "desktop upgrade with prefer_hardware=true & prefer_hardware_decode=false must emit SW ClientMediaCaps"
     );
+}
+
+#[test]
+fn display_config_forwards_capture_backend_and_encoder_hardware() {
+    let mut hud_w = 0u32;
+    let mut hud_h = 0u32;
+    let upd_hw = handle_display_ctrl_msg(
+        DisplayControlMsg::Capabilities {
+            current_width: 1920,
+            current_height: 1080,
+            current_fps: 60,
+            native_width: 1920,
+            native_height: 1080,
+            max_width: 1920,
+            max_height: 1080,
+            max_fps: 120,
+            presets: Vec::new(),
+            current_codec: Some("hevc".to_string()),
+            supported_codecs: vec!["hevc".to_string(), "h264".to_string()],
+            encode_caps: Vec::new(),
+            decode_caps: Vec::new(),
+            refinement_caps: None,
+            supports_ext_codec_flags: true,
+            codec_generation: 1,
+            still_stream_epoch: 0,
+            supports_pixel_scroll: true,
+            supports_controller_meta: true,
+            display_width: 1920,
+            display_height: 1080,
+            display_hidpi: false,
+            adaptive_reason: None,
+            requested_width: None,
+            requested_height: None,
+            requested_fps: None,
+            capture_backend: Some("SCK".to_string()),
+            encoder_hardware: Some(true),
+        },
+        &mut hud_w,
+        &mut hud_h,
+        true,
+        &[],
+    )
+    .expect("hw display config");
+    assert!(matches!(
+        upd_hw,
+        SessionUpdate::DisplayConfig {
+            ref capture_backend,
+            encoder_hardware: Some(true),
+            ..
+        } if capture_backend.as_deref() == Some("SCK")
+    ));
+
+    let upd_sw = handle_display_ctrl_msg(
+        DisplayControlMsg::Capabilities {
+            current_width: 1280,
+            current_height: 720,
+            current_fps: 30,
+            native_width: 1280,
+            native_height: 720,
+            max_width: 1280,
+            max_height: 720,
+            max_fps: 60,
+            presets: Vec::new(),
+            current_codec: Some("h264".to_string()),
+            supported_codecs: vec!["h264".to_string()],
+            encode_caps: Vec::new(),
+            decode_caps: Vec::new(),
+            refinement_caps: None,
+            supports_ext_codec_flags: false,
+            codec_generation: 0,
+            still_stream_epoch: 0,
+            supports_pixel_scroll: false,
+            supports_controller_meta: false,
+            display_width: 0,
+            display_height: 0,
+            display_hidpi: false,
+            adaptive_reason: None,
+            requested_width: None,
+            requested_height: None,
+            requested_fps: None,
+            capture_backend: Some("Fake".to_string()),
+            encoder_hardware: Some(false),
+        },
+        &mut hud_w,
+        &mut hud_h,
+        false,
+        &[],
+    )
+    .expect("sw display config");
+    assert!(matches!(
+        upd_sw,
+        SessionUpdate::DisplayConfig {
+            ref capture_backend,
+            encoder_hardware: Some(false),
+            ..
+        } if capture_backend.as_deref() == Some("Fake")
+    ));
 }

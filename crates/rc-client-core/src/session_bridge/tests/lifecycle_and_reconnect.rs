@@ -1049,6 +1049,8 @@ fn session_loop_auth_phase_isolation_bitrate_cache_rebuilt_replay_path_switch_an
         requested_width: None,
         requested_height: None,
         requested_fps: None,
+        capture_backend: None,
+        encoder_hardware: None,
     };
 
     // 1) Set custom stream params + bitrate while Streaming, then trigger path switch and check Negotiated.
@@ -1077,6 +1079,8 @@ fn session_loop_auth_phase_isolation_bitrate_cache_rebuilt_replay_path_switch_an
         mtls_active: true,
         peer_cert_fingerprint: Some("fp-p2p".to_string()),
         rtt_us: 9_000,
+        local_addr: Some(SocketAddr::from(([192, 168, 1, 10], 54321))),
+        remote_addr: Some(SocketAddr::from(([203, 0, 113, 9], 45678))),
     });
     state.drain_switch_path_events(&switch_handle);
 
@@ -1087,10 +1091,25 @@ fn session_loop_auth_phase_isolation_bitrate_cache_rebuilt_replay_path_switch_an
             SessionUpdate::Negotiated {
                 fps: 120,
                 transport,
+                local_ip,
+                remote_ip,
                 ..
             } if transport == "UDP P2P"
+                && local_ip.as_deref() == Some("192.168.1.10")
+                && remote_ip.as_deref() == Some("203.0.113.9")
         )),
-        "path_switch must emit Negotiated with live current_fps=120, got {updates:?}"
+        "path_switch must emit Negotiated with live current_fps=120 and updated local_ip/remote_ip, got {updates:?}"
+    );
+    assert_eq!(
+        super::super::session_loop::format_non_unspecified_ip(Some(SocketAddr::from((
+            [0, 0, 0, 0],
+            1234
+        )))),
+        None
+    );
+    assert_eq!(
+        super::super::session_loop::format_non_unspecified_ip(Some("[::]:1234".parse().unwrap())),
+        None
     );
 
     // 2) Enter Reconnecting: pending_control must be cleared and streaming_started set to false.
@@ -1588,6 +1607,8 @@ fn capabilities_adaptive_overload_converges_existing_fps_without_synthesizing_ph
             requested_width: reason.map(|_| 3024),
             requested_height: reason.map(|_| 1964),
             requested_fps: reason.map(|_| 120),
+            capture_backend: None,
+            encoder_hardware: None,
         })
         .unwrap()
     };
@@ -1847,6 +1868,8 @@ fn t8_controller_reconnect_does_not_replay_stale_higher_fps_or_physical_resoluti
             requested_width: reason.map(|_| 3024),
             requested_height: reason.map(|_| 1964),
             requested_fps: reason.map(|_| 120),
+            capture_backend: None,
+            encoder_hardware: None,
         })
         .unwrap()
     };
@@ -1965,4 +1988,372 @@ fn t8_controller_reconnect_does_not_replay_stale_higher_fps_or_physical_resoluti
             .all(|m| !matches!(m, DisplayControlMsg::SetStream { .. })),
         "reconnect with no prior manual target must NOT synthesize SetStream: {replayed_none:?}"
     );
+}
+
+#[test]
+fn codec_selection_pref_initial_runtime_set_and_reconnect_replay() {
+    use crate::app_prefs::ConnectionMode;
+    use crate::codec_selector::CodecSelectionPref;
+    use crate::display_ctrl::{self, DisplayControlMsg, StreamCodec};
+    use crate::session_bridge::connect::{reanchorable_clock, EstablishedSession};
+    use crate::session_bridge::handle::ScrollDispatchState;
+    use crate::session_bridge::queues::{BoundedInputQueue, BoundedQueue, BoundedUpdateQueue};
+    use crate::session_bridge::session_loop::{SessionLoopState, SessionThreadArgs};
+    use crate::session_bridge::tools::{FileClientWorker, ToolClientHub};
+    use crate::session_bridge::{SessionCommand, UiSessionConfig};
+    use rc_decode::{FakeDecoder, FakeDecoderConfig};
+    use rc_input::{InputCapture, InputEvent};
+    use rc_net::{NetEvent, NetStats, Transport};
+    use rc_render::{FakeRenderer, FakeRendererConfig};
+    use rc_session::proto::{
+        AuthStatus, ControlMessage, ControllerMeta, HostFlags, SessionParams, Welcome,
+    };
+    use rc_session::{
+        ClientSession, ClientSessionConfig, ReconnectOutcome, SessionState, ToolPermissions,
+    };
+    use std::collections::VecDeque;
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct MemTransport(Arc<Mutex<VecDeque<NetEvent>>>);
+    impl Transport for MemTransport {
+        fn send_datagram(&mut self, _data: &[u8]) -> rc_types::Result<()> {
+            Ok(())
+        }
+        fn send_reliable(&mut self, _data: &[u8]) -> rc_types::Result<()> {
+            Ok(())
+        }
+        fn poll(&mut self, _timeout: Duration) -> rc_types::Result<Vec<NetEvent>> {
+            Ok(self.0.lock().unwrap().drain(..).collect())
+        }
+        fn stats(&self) -> NetStats {
+            NetStats::default()
+        }
+    }
+
+    struct NoopCapture;
+    impl InputCapture for NoopCapture {
+        fn next_events(&mut self, _timeout: Duration) -> rc_types::Result<Vec<InputEvent>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let events = Arc::new(Mutex::new(VecDeque::new()));
+    let negotiated = SessionParams {
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        bitrate_bps: 14_000_000,
+    };
+    let mut welcome_bytes = Vec::new();
+    ControlMessage::Welcome(Welcome {
+        session_id: 1,
+        granted: negotiated,
+        auth_status: AuthStatus::Ok,
+        host_flags: HostFlags(0),
+    })
+    .encode(&mut welcome_bytes);
+    events
+        .lock()
+        .unwrap()
+        .push_back(NetEvent::Reliable(welcome_bytes));
+
+    let t0 = Instant::now();
+    let (clock_reader, clock_anchor) = reanchorable_clock(t0);
+    let mut client = ClientSession::with_parts(
+        ClientSessionConfig::new(
+            SocketAddr::from(([127, 0, 0, 1], 9901)),
+            negotiated,
+            1,
+            Box::new(NoopCapture),
+        ),
+        Box::new(MemTransport(Arc::clone(&events))),
+        Box::new(FakeDecoder::new(FakeDecoderConfig::default()).unwrap()),
+        Box::new(FakeRenderer::new(FakeRendererConfig::default()).unwrap()),
+        clock_reader.clone(),
+    )
+    .unwrap();
+    client.handshake().unwrap();
+    assert_eq!(client.state(), SessionState::Streaming);
+
+    // 1) 建连初始 ClientMediaCaps 必须携带 UiSessionConfig.codec_selection_pref（如 UltraLowLatency）
+    let cmd_rx = Arc::new(BoundedQueue::new(16));
+    let display_ctrl_rx = Arc::new(BoundedQueue::new(16));
+    let input_rx = Arc::new(BoundedInputQueue::new(16));
+    let update_tx = Arc::new(BoundedUpdateQueue::new(32));
+    let (file_worker, _file_handle) = FileClientWorker::spawn(Arc::new(BoundedQueue::new(16)));
+
+    let args = SessionThreadArgs {
+        cfg: UiSessionConfig {
+            prefer_hardware: false,
+            prefer_hardware_decode: false,
+            codec_selection_pref: CodecSelectionPref::UltraLowLatency,
+            ..UiSessionConfig::default()
+        },
+        render_surface: Arc::new(Mutex::new(None)),
+        cmd_rx: Arc::clone(&cmd_rx),
+        display_ctrl_rx: Arc::clone(&display_ctrl_rx),
+        input_rx: Arc::clone(&input_rx),
+        update_tx: Arc::clone(&update_tx),
+        layer_lease: Arc::new(Mutex::new(None)),
+        disconnect_flag: Arc::new(AtomicBool::new(false)),
+        lock_on_disconnect: Arc::new(AtomicBool::new(false)),
+        relay_interrupt: Arc::new(Mutex::new(None)),
+        tools_hub: Arc::new(Mutex::new(ToolClientHub::new())),
+        file_worker: &file_worker,
+        terminal_events: Arc::new(BoundedQueue::new(16)),
+        portmap_latest: Arc::new(Mutex::new(None)),
+        watch_only: Arc::new(AtomicBool::new(false)),
+        tool_permissions: Arc::new(Mutex::new(ToolPermissions::default())),
+        still_refine_metrics: Arc::new(Mutex::new(
+            crate::still_refine::StillRefineMetrics::default(),
+        )),
+        scroll_state: Arc::new(ScrollDispatchState::new()),
+        external_network_gen: Arc::new(AtomicU64::new(0)),
+    };
+    let est = EstablishedSession {
+        client,
+        negotiated,
+        transport_label: "UDP LAN",
+        active_backend_suffix: None,
+        mtls_active: false,
+        peer_cert_fingerprint: None,
+        switch_handle: None,
+        bg_p2p_upgrade_rx: None,
+        bg_p2p_cancel_slot: None,
+        grant_obtained_at: t0,
+        initial_relay_token_consumed: false,
+        proxy_active_runtime: false,
+        runtime_mode: ConnectionMode::Auto,
+    };
+    let mut state = SessionLoopState::from_established(
+        args,
+        est,
+        t0,
+        clock_anchor,
+        clock_reader,
+        ControllerMeta {
+            device_id: "dev-pref".to_string(),
+            device_name: "Mac".to_string(),
+            os: "macos".to_string(),
+            mode: 0,
+        },
+        0,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(Mutex::new(VecDeque::new())),
+        Arc::new(Mutex::new("Fake".to_string())),
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(Arc::new(AtomicU64::new(0)))),
+        false,
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    let initial_msgs: Vec<DisplayControlMsg> = state
+        .pending_display_tx
+        .drain(..)
+        .filter_map(|raw| display_ctrl::decode_display_ctrl(&raw))
+        .collect();
+    assert!(
+        initial_msgs.iter().any(|m| matches!(
+            m,
+            DisplayControlMsg::ClientMediaCaps {
+                pref: CodecSelectionPref::UltraLowLatency,
+                ..
+            }
+        )),
+        "initial ClientMediaCaps must carry UiSessionConfig.codec_selection_pref=UltraLowLatency: {initial_msgs:?}"
+    );
+
+    // 2) 手动 SetCodec 锁定 H264 后，运行期 SetCodecPref(OfficeClear) 必须清除 user_pinned_codec 并立即下发新 ClientMediaCaps
+    cmd_rx.push_drop_oldest(SessionCommand::SetCodec {
+        codec: StreamCodec::H264,
+    });
+    state.process_ui_commands();
+    assert_eq!(state.user_pinned_codec, Some(StreamCodec::H264));
+    state.pending_display_tx.clear();
+
+    cmd_rx.push_drop_oldest(SessionCommand::SetCodecPref {
+        pref: CodecSelectionPref::OfficeClear,
+    });
+    state.process_ui_commands();
+    assert_eq!(
+        state.user_pinned_codec, None,
+        "non-Manual SetCodecPref must clear user_pinned_codec"
+    );
+    assert_eq!(state.desired_codec_pref, CodecSelectionPref::OfficeClear);
+    let runtime_msgs: Vec<DisplayControlMsg> = state
+        .pending_display_tx
+        .drain(..)
+        .filter_map(|raw| display_ctrl::decode_display_ctrl(&raw))
+        .collect();
+    assert!(
+        runtime_msgs.iter().any(|m| matches!(
+            m,
+            DisplayControlMsg::ClientMediaCaps {
+                pref: CodecSelectionPref::OfficeClear,
+                ..
+            }
+        )),
+        "runtime SetCodecPref(OfficeClear) must immediately emit ClientMediaCaps: {runtime_msgs:?}"
+    );
+
+    // 3) Rebuilt 重连时必须保留并重放 desired_codec_pref=OfficeClear
+    state.pending_display_tx.clear();
+    state.handle_reconnect_restored(ReconnectOutcome::Rebuilt);
+    let rebuilt_msgs: Vec<DisplayControlMsg> = state
+        .pending_display_tx
+        .drain(..)
+        .filter_map(|raw| display_ctrl::decode_display_ctrl(&raw))
+        .collect();
+    assert!(
+        rebuilt_msgs.iter().any(|m| matches!(
+            m,
+            DisplayControlMsg::ClientMediaCaps {
+                pref: CodecSelectionPref::OfficeClear,
+                ..
+            }
+        )),
+        "Rebuilt reconnect must replay desired_codec_pref=OfficeClear: {rebuilt_msgs:?}"
+    );
+
+    // 4) 媒体暂停（或非流态）期间收到 SetCodecPref 不立即外发，恢复后经重连/恢复逻辑补发
+    state.client.set_media_paused(true);
+    state.pending_display_tx.clear();
+    cmd_rx.push_drop_oldest(SessionCommand::SetCodecPref {
+        pref: CodecSelectionPref::UltraLowLatency,
+    });
+    state.process_ui_commands();
+    assert!(
+        state.pending_display_tx.is_empty(),
+        "SetCodecPref while media paused must not emit immediately"
+    );
+    assert!(state.pending_codec_pref_sync);
+
+    state.client.set_media_paused(false);
+    state.handle_reconnect_restored(ReconnectOutcome::Resumed);
+    let resumed_msgs: Vec<DisplayControlMsg> = state
+        .pending_display_tx
+        .drain(..)
+        .filter_map(|raw| display_ctrl::decode_display_ctrl(&raw))
+        .collect();
+    assert!(
+        resumed_msgs.iter().any(|m| matches!(
+            m,
+            DisplayControlMsg::ClientMediaCaps {
+                pref: CodecSelectionPref::UltraLowLatency,
+                ..
+            }
+        )),
+        "Resumed reconnect with pending_codec_pref_sync must replay UltraLowLatency: {resumed_msgs:?}"
+    );
+    assert!(!state.pending_codec_pref_sync);
+
+    // 5) P1-1 & P2-1：已构建管线的媒体暂停态下发生 Rebuilt 重连后，
+    //    重连当下保留 pending_codec_pref_sync=true；后续恢复桌面时精确补发一次 ClientMediaCaps
+    //    且严格排在 SetMediaPaused(false) 之前（避免被控端先按旧编解码恢复再二次重建编码器）。
+    state.real_pipeline_built.store(true, Ordering::Release);
+    state.client.set_media_paused(true);
+    state.pending_codec_pref_sync = false;
+    state.pending_display_tx.clear();
+
+    state.handle_reconnect_restored(ReconnectOutcome::Rebuilt);
+    assert!(
+        state.pending_codec_pref_sync,
+        "Rebuilt reconnect while media paused must retain pending_codec_pref_sync=true"
+    );
+    let paused_rebuilt_msgs: Vec<DisplayControlMsg> = state
+        .pending_display_tx
+        .drain(..)
+        .filter_map(|raw| display_ctrl::decode_display_ctrl(&raw))
+        .collect();
+    assert!(
+        paused_rebuilt_msgs
+            .iter()
+            .all(|m| !matches!(m, DisplayControlMsg::ClientMediaCaps { .. })),
+        "Rebuilt while paused must defer ClientMediaCaps until resume: {paused_rebuilt_msgs:?}"
+    );
+
+    cmd_rx.push_drop_oldest(SessionCommand::SetMediaPaused { paused: false });
+    state.process_ui_commands();
+    let resume_after_rebuilt_msgs: Vec<DisplayControlMsg> = state
+        .pending_display_tx
+        .drain(..)
+        .filter_map(|raw| display_ctrl::decode_display_ctrl(&raw))
+        .collect();
+    let caps_positions: Vec<usize> = resume_after_rebuilt_msgs
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, m)| {
+            matches!(
+                m,
+                DisplayControlMsg::ClientMediaCaps {
+                    pref: CodecSelectionPref::UltraLowLatency,
+                    ..
+                }
+            )
+            .then_some(idx)
+        })
+        .collect();
+    let unpause_pos = resume_after_rebuilt_msgs
+        .iter()
+        .position(|m| matches!(m, DisplayControlMsg::SetMediaPaused { paused: false }))
+        .expect("resume must emit SetMediaPaused(false)");
+    assert_eq!(
+        caps_positions.len(),
+        1,
+        "resume after paused Rebuilt must emit exactly one ClientMediaCaps: {resume_after_rebuilt_msgs:?}"
+    );
+    assert!(
+        caps_positions[0] < unpause_pos,
+        "ClientMediaCaps must precede SetMediaPaused(false): {resume_after_rebuilt_msgs:?}"
+    );
+    assert!(!state.pending_codec_pref_sync);
+
+    // 6) P1-1：pending_desktop_upgrade=true 且 real_pipeline_built=true 时发生 Rebuilt 重连，
+    //    仅补发一次 ClientMediaCaps 且严格排在 SetMediaPaused(false) 之前（不重复发送）。
+    state.client.set_media_paused(true);
+    state.pending_desktop_upgrade = true;
+    state.pending_codec_pref_sync = false;
+    state.pending_display_tx.clear();
+
+    state.handle_reconnect_restored(ReconnectOutcome::Rebuilt);
+    let upgrade_rebuilt_msgs: Vec<DisplayControlMsg> = state
+        .pending_display_tx
+        .drain(..)
+        .filter_map(|raw| display_ctrl::decode_display_ctrl(&raw))
+        .collect();
+    let upgrade_caps_positions: Vec<usize> = upgrade_rebuilt_msgs
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, m)| {
+            matches!(
+                m,
+                DisplayControlMsg::ClientMediaCaps {
+                    pref: CodecSelectionPref::UltraLowLatency,
+                    ..
+                }
+            )
+            .then_some(idx)
+        })
+        .collect();
+    let upgrade_unpause_pos = upgrade_rebuilt_msgs
+        .iter()
+        .position(|m| matches!(m, DisplayControlMsg::SetMediaPaused { paused: false }))
+        .expect("pending_desktop_upgrade on Rebuilt must emit SetMediaPaused(false)");
+    assert_eq!(
+        upgrade_caps_positions.len(),
+        1,
+        "Rebuilt with pending_desktop_upgrade must emit exactly one ClientMediaCaps (no duplicate): {upgrade_rebuilt_msgs:?}"
+    );
+    assert!(
+        upgrade_caps_positions[0] < upgrade_unpause_pos,
+        "ClientMediaCaps must precede SetMediaPaused(false) on Rebuilt upgrade: {upgrade_rebuilt_msgs:?}"
+    );
+    assert!(!state.pending_codec_pref_sync);
 }

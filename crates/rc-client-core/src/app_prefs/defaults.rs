@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::codec_selector::{parse_user_codec_pref, CodecSelectionPref};
+
 /// 默认码率预设名称（`"auto"` 表示按分辨率/帧率自适应码率）。
 pub const DEFAULT_BITRATE_PRESET: &str = "auto";
 
@@ -246,6 +248,13 @@ pub struct AppPrefs {
     /// 是否开启静止画面 Tile 级无损文字锐化补帧（默认 `true`）。
     #[serde(default = "default_still_refinement_enabled")]
     pub still_refinement_enabled: bool,
+    /// 编解码选型偏好模式（`"auto"` 自动均衡 / `"office_clear"` 办公清晰 / `"ultra_low_latency"` 极致跟手低延迟，默认 `Auto`）。
+    #[serde(
+        default,
+        serialize_with = "serialize_user_codec_pref",
+        deserialize_with = "deserialize_user_codec_pref"
+    )]
+    pub codec_selection_pref: CodecSelectionPref,
     /// 出站网络代理配置（支持 `none` / `system` / `manual` 与 HTTP CONNECT / SOCKS5，默认禁用）。
     #[serde(default)]
     pub proxy: crate::proxy::ProxyConfig,
@@ -269,6 +278,29 @@ fn default_upnp_enabled() -> bool {
 
 fn default_still_refinement_enabled() -> bool {
     true
+}
+
+fn serialize_user_codec_pref<S>(pref: &CodecSelectionPref, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_str(pref.as_user_mode_str())
+}
+
+fn deserialize_user_codec_pref<'de, D>(deserializer: D) -> Result<CodecSelectionPref, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    match val {
+        serde_json::Value::String(raw) => {
+            Ok(parse_user_codec_pref(&raw).unwrap_or(CodecSelectionPref::Auto))
+        }
+        serde_json::Value::Object(_) => Ok(serde_json::from_value::<CodecSelectionPref>(val)
+            .map(CodecSelectionPref::sanitize_user_pref)
+            .unwrap_or(CodecSelectionPref::Auto)),
+        _ => Ok(CodecSelectionPref::Auto),
+    }
 }
 
 fn default_allow_assist_file_transfer() -> bool {
@@ -369,6 +401,7 @@ impl Default for AppPrefs {
             connection_mode: ConnectionMode::Auto,
             upnp_enabled: default_upnp_enabled(),
             still_refinement_enabled: default_still_refinement_enabled(),
+            codec_selection_pref: CodecSelectionPref::Auto,
             proxy: crate::proxy::ProxyConfig::default(),
             allow_wol: false,
             autostart: false,

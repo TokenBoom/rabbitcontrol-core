@@ -15,7 +15,7 @@ use super::pipeline_factory::{
     host_hardware_display_max_fps, BuiltUiHost, HostListener,
 };
 use super::queues::{
-    drain_matching_force_disconnect, emit_peer_connected, lan_stale_signal_cutoff,
+    drain_idle_force_disconnect_and_reconcile, emit_peer_connected, lan_stale_signal_cutoff,
     BoundedHostUpdateQueue, BoundedRelayIncomingQueue, PersistentOwnerTerminals,
 };
 use super::session_loop::drive_ui_host_session_with_switch_and_tracking;
@@ -256,8 +256,7 @@ impl HostWorkerCtx {
             }
             self.owner_terminals
                 .sync_auth_and_poll(Some(self.auth_state.as_ref()));
-            let _ =
-                drain_matching_force_disconnect(Some(&self.opts.signal_client), None, None, None);
+            let _ = drain_idle_force_disconnect_and_reconcile(Some(&self.opts.signal_client));
             if let Some(incoming) = self
                 .incoming_relay
                 .pop_ready(RELAY_INCOMING_TTL, Duration::from_millis(180))
@@ -389,6 +388,7 @@ impl HostWorkerCtx {
                 signal_client: Arc::clone(&self.opts.signal_client),
             }),
             None,
+            Some(backend_label.as_ref()),
         );
         let reason = outcome.reason;
         let lan_peer_did = host
@@ -432,8 +432,7 @@ impl HostWorkerCtx {
         while !self.stop_flag.load(Ordering::Acquire) {
             self.owner_terminals
                 .sync_auth_and_poll(Some(self.auth_state.as_ref()));
-            let _ =
-                drain_matching_force_disconnect(Some(&self.opts.signal_client), None, None, None);
+            let _ = drain_idle_force_disconnect_and_reconcile(Some(&self.opts.signal_client));
             if let Some(incoming) = self
                 .incoming_relay
                 .pop_ready(RELAY_INCOMING_TTL, Duration::from_millis(180))
@@ -461,8 +460,7 @@ impl HostWorkerCtx {
         while !self.stop_flag.load(Ordering::Acquire) {
             self.owner_terminals
                 .sync_auth_and_poll(Some(self.auth_state.as_ref()));
-            let _ =
-                drain_matching_force_disconnect(Some(&self.opts.signal_client), None, None, None);
+            let _ = drain_idle_force_disconnect_and_reconcile(Some(&self.opts.signal_client));
             if let Some(incoming) = self
                 .incoming_relay
                 .pop_ready(RELAY_INCOMING_TTL, Duration::from_millis(180))
@@ -587,6 +585,7 @@ impl HostWorkerCtx {
                                     signal_client: Arc::clone(&self.opts.signal_client),
                                 }),
                                 Some(&endpoint),
+                                Some(backend_label.as_ref()),
                             );
                             let reason = outcome.reason;
                             let last_backend = backend_label

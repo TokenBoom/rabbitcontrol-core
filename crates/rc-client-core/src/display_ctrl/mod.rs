@@ -342,6 +342,12 @@ pub enum DisplayControlMsg {
         /// 自适应降档前原始请求的帧率（fps；未降档或旧端未上报时为 `None`）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         requested_fps: Option<u32>,
+        /// 被控端当前屏幕采集方式规范简短标签（如 `"SCK"` / `"DXGI"` / `"Fake"`；旧版被控端未上报时为 `None`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capture_backend: Option<String>,
+        /// 被控端当前生效视频编码器是否使用硬件加速（`true` = 硬编、`false` = 软编；旧版被控端未上报时为 `None`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encoder_hardware: Option<bool>,
     },
     /// 控制端 → 被控端：握手入流后上报本端非对称解码能力、细化能力、选型偏好与扩展包头位支持标志。
     ClientMediaCaps {

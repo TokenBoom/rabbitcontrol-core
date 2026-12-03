@@ -421,6 +421,7 @@ fn spawn_relay_transport_threads(
         return Err(Error::Network("relay connect cancelled".to_string()));
     }
 
+    let local_addr = stream.local_addr().ok();
     let read_stream = stream.try_clone()?;
     let shutdown_stream = stream.try_clone()?;
     let write_stream = stream;
@@ -521,6 +522,7 @@ fn spawn_relay_transport_threads(
             bytes_sent,
             bytes_recv,
             rtt_us,
+            local_addr,
             peer_addr,
             reader_thread: Some(reader_thread),
             writer_thread: Some(writer_thread),

@@ -2,7 +2,7 @@ use rc_capture::{CaptureBackend, CapturedFrame};
 use rc_types::{Error, Result, Timestamp};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -242,13 +242,41 @@ fn take_pending_ts(pending: &mut VecDeque<(u64, Timestamp)>, token: u64) -> Time
     Timestamp(0)
 }
 
+/// 向 `done_tx` 投递编码完成结果；若通道已满且收到显式停机信号（`enc_flag == true`）
+/// 则立即放弃并返回 `false`，避免 `HostPipeline::shutdown()` 在主线程不再消费 `enc_done`
+/// 时因 `sync_channel` 满载而与 `enc_handle.join()` 死锁。
+pub(super) fn send_done_or_stop(
+    done_tx: &SyncSender<EncodeDone>,
+    mut msg: EncodeDone,
+    enc_flag: &AtomicBool,
+    enc_wake: &(Mutex<u64>, Condvar),
+) -> bool {
+    loop {
+        match done_tx.try_send(msg) {
+            Ok(()) => {
+                signal_wake(enc_wake);
+                return true;
+            }
+            Err(TrySendError::Full(returned)) => {
+                if enc_flag.load(Ordering::Acquire) {
+                    return false;
+                }
+                msg = returned;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(TrySendError::Disconnected(_)) => return false,
+        }
+    }
+}
+
 /// 处理一次 `recv_encoded` 结果并投递到 `done_tx`。
-/// 返回 `None` 表示当前无就绪输出；`Some(true)` 表示已投递；`Some(false)` 表示接收端已断开。
+/// 返回 `None` 表示当前无就绪输出；`Some(true)` 表示已投递；`Some(false)` 表示接收端已断开或停机满载放弃。
 fn handle_pipelined_recv(
     res: Result<Option<(u64, Result<rc_encode::EncodedFrame>)>>,
     pending: &mut VecDeque<(u64, Timestamp)>,
     in_vt: &mut usize,
     done_tx: &SyncSender<EncodeDone>,
+    enc_flag: &AtomicBool,
     enc_wake: &(Mutex<u64>, Condvar),
 ) -> Option<bool> {
     let msg = match res {
@@ -281,10 +309,9 @@ fn handle_pipelined_recv(
             }
         }
     };
-    if done_tx.send(msg).is_err() {
+    if !send_done_or_stop(done_tx, msg, enc_flag, enc_wake) {
         return Some(false);
     }
-    signal_wake(enc_wake);
     Some(true)
 }
 
@@ -294,6 +321,7 @@ fn submit_pipelined_req(
     pending: &mut VecDeque<(u64, Timestamp)>,
     in_vt: &mut usize,
     done_tx: &SyncSender<EncodeDone>,
+    enc_flag: &AtomicBool,
     enc_wake: &(Mutex<u64>, Condvar),
 ) -> bool {
     match encoder.submit_encode(r.seq.0, &r.frame, r.force_idr, r.deadline) {
@@ -302,13 +330,12 @@ fn submit_pipelined_req(
             *in_vt += 1;
             true
         }
-        Err(err) => {
-            if done_tx.send(EncodeDone::Err { seq: r.seq, err }).is_err() {
-                return false;
-            }
-            signal_wake(enc_wake);
-            true
-        }
+        Err(err) => send_done_or_stop(
+            done_tx,
+            EncodeDone::Err { seq: r.seq, err },
+            enc_flag,
+            enc_wake,
+        ),
     }
 }
 
@@ -326,7 +353,7 @@ pub(super) fn run_pipelined_encode_loop(
     let mut pending: VecDeque<(u64, Timestamp)> = VecDeque::with_capacity(cap);
     let mut req_disconnected = false;
 
-    while !enc_flag.load(Ordering::Relaxed) && !req_disconnected {
+    while !enc_flag.load(Ordering::Acquire) && !req_disconnected {
         // 1) 应用所有挂起命令（如码率调整）。
         while let Ok(cmd) = enc_cmd_rx.try_recv() {
             apply_enc_cmd(encoder, cmd);
@@ -340,6 +367,7 @@ pub(super) fn run_pipelined_encode_loop(
             &mut pending,
             &mut in_vt,
             done_tx,
+            enc_flag,
             enc_wake,
         ) {
             if !ok {
@@ -349,9 +377,12 @@ pub(super) fn run_pipelined_encode_loop(
         }
 
         // 3) 补满最多 `cap` 帧在途编码（铁律 1；高刷模式适度流水化重叠编码耗时）。
-        while in_vt < cap {
+        while in_vt < cap && !enc_flag.load(Ordering::Acquire) {
             match req_rx.try_recv() {
                 Ok(slot) => {
+                    if enc_flag.load(Ordering::Acquire) {
+                        break;
+                    }
                     if let Some(r) = slot.lock().expect("req lock").take() {
                         did_work = true;
                         if !submit_pipelined_req(
@@ -360,6 +391,7 @@ pub(super) fn run_pipelined_encode_loop(
                             &mut pending,
                             &mut in_vt,
                             done_tx,
+                            enc_flag,
                             enc_wake,
                         ) {
                             return;
@@ -375,7 +407,7 @@ pub(super) fn run_pipelined_encode_loop(
         }
 
         // 4) 本轮未产生有效进展时再阻塞等待，避免空转。
-        if !did_work && !req_disconnected {
+        if !did_work && !req_disconnected && !enc_flag.load(Ordering::Acquire) {
             if in_vt > 0 {
                 // 当尚有空闲槽位时用 250µs 短等，避免 240/380fps 新帧在 req_rx 上被 1ms+ 定时器合并耽误。
                 let wait = if in_vt < cap {
@@ -388,6 +420,7 @@ pub(super) fn run_pipelined_encode_loop(
                     &mut pending,
                     &mut in_vt,
                     done_tx,
+                    enc_flag,
                     enc_wake,
                 ) {
                     return;
@@ -395,6 +428,9 @@ pub(super) fn run_pipelined_encode_loop(
             } else {
                 match req_rx.recv_timeout(Duration::from_millis(5)) {
                     Ok(slot) => {
+                        if enc_flag.load(Ordering::Acquire) {
+                            break;
+                        }
                         if let Some(r) = slot.lock().expect("req lock").take() {
                             if !submit_pipelined_req(
                                 encoder,
@@ -402,6 +438,7 @@ pub(super) fn run_pipelined_encode_loop(
                                 &mut pending,
                                 &mut in_vt,
                                 done_tx,
+                                enc_flag,
                                 enc_wake,
                             ) {
                                 return;
@@ -417,9 +454,19 @@ pub(super) fn run_pipelined_encode_loop(
         }
     }
 
-    // 5) 停机排空：应用剩余命令、提交并冲刷全部已提交/在途帧，保证 unfinished == 0。
-    while let Ok(cmd) = enc_cmd_rx.try_recv() {
-        apply_enc_cmd(encoder, cmd);
+    // 5) 停机排空：
+    //    - 显式 `shutdown()`（`explicit_stop == true`）：不再向硬件编码器提交 `req_rx` 中残留的未提交帧，
+    //      也不再应用挂起命令；若无在途帧直接退出，若有在途帧仅冲刷已在途帧并避免 `done_tx` 满载阻塞；
+    //    - 自然源流断开（`req_disconnected == true && !explicit_stop`）：应用剩余命令并提交/冲刷全部
+    //      已提交与在途帧，保证 `unfinished == 0`。
+    let explicit_stop = enc_flag.load(Ordering::Acquire);
+    if explicit_stop && in_vt == 0 {
+        return;
+    }
+    if !explicit_stop {
+        while let Ok(cmd) = enc_cmd_rx.try_recv() {
+            apply_enc_cmd(encoder, cmd);
+        }
     }
     let drain_deadline = Instant::now() + Duration::from_secs(2);
     loop {
@@ -428,14 +475,19 @@ pub(super) fn run_pipelined_encode_loop(
             &mut pending,
             &mut in_vt,
             done_tx,
+            enc_flag,
             enc_wake,
         ) {
             if !ok {
                 return;
             }
         }
-        let mut req_empty = req_disconnected;
+        let mut req_empty = req_disconnected || explicit_stop || enc_flag.load(Ordering::Acquire);
         while in_vt < cap && !req_empty {
+            if enc_flag.load(Ordering::Acquire) {
+                req_empty = true;
+                break;
+            }
             match req_rx.try_recv() {
                 Ok(slot) => {
                     if let Some(r) = slot.lock().expect("req lock").take() {
@@ -445,6 +497,7 @@ pub(super) fn run_pipelined_encode_loop(
                             &mut pending,
                             &mut in_vt,
                             done_tx,
+                            enc_flag,
                             enc_wake,
                         ) {
                             return;
@@ -466,16 +519,17 @@ pub(super) fn run_pipelined_encode_loop(
         if Instant::now() >= drain_deadline {
             while let Some((seq, _)) = pending.pop_front() {
                 in_vt = in_vt.saturating_sub(1);
-                if done_tx
-                    .send(EncodeDone::Err {
+                if !send_done_or_stop(
+                    done_tx,
+                    EncodeDone::Err {
                         seq: rc_types::FrameSeq(seq),
                         err: Error::Timeout(Duration::from_secs(2)),
-                    })
-                    .is_err()
-                {
+                    },
+                    enc_flag,
+                    enc_wake,
+                ) {
                     return;
                 }
-                signal_wake(enc_wake);
             }
             break;
         }
@@ -485,6 +539,7 @@ pub(super) fn run_pipelined_encode_loop(
                 &mut pending,
                 &mut in_vt,
                 done_tx,
+                enc_flag,
                 enc_wake,
             ) {
                 return;

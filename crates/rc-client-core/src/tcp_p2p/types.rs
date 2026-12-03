@@ -346,4 +346,12 @@ impl Transport for TcpP2pConnection {
     fn max_media_payload_hint(&self) -> Option<usize> {
         self.transport.max_media_payload_hint()
     }
+
+    fn local_addr(&self) -> Option<SocketAddr> {
+        self.transport.local_addr()
+    }
+
+    fn remote_addr(&self) -> Option<SocketAddr> {
+        self.transport.remote_addr()
+    }
 }

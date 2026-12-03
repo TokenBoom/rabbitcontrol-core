@@ -208,6 +208,12 @@ impl SessionLoopState<'_> {
                 transport: self.transport_label.to_string(),
                 mtls_active: self.mtls_active,
                 peer_cert_fingerprint: self.peer_cert_fingerprint.clone(),
+                local_ip: super::format_non_unspecified_ip(
+                    ev.local_addr.or_else(|| self.client.local_addr()),
+                ),
+                remote_ip: super::format_non_unspecified_ip(
+                    ev.remote_addr.or_else(|| self.client.remote_addr()),
+                ),
             });
             self.hud_loss_window.reset();
             let cur = sample_hud_with_loss_window(

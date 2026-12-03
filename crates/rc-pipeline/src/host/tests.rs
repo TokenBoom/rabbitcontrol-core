@@ -1491,3 +1491,361 @@ fn realtime_capture_source_overwrites_stale_frames_merges_dirty_and_preserves_ct
         "stale pre-invalidation frame must be cleared on Invalidated"
     );
 }
+
+fn dummy_captured_frame(seq: u64) -> CapturedFrame {
+    CapturedFrame {
+        seq: rc_types::CaptureSeq(seq),
+        timestamp: Timestamp((seq as u32) * 16_667),
+        texture: FrameTexture::Cpu(rc_capture::CpuFrame {
+            width: 16,
+            height: 16,
+            stride: 64,
+            data: vec![0u8; 16 * 64],
+            format: rc_types::PixelFormat::Bgra8,
+        }),
+        dirty: None,
+        is_repeat: false,
+        resource_guard: None,
+    }
+}
+
+struct GatedPipelinedEncoder {
+    cfg: EncoderConfig,
+    submitted_tokens: Arc<Mutex<Vec<u64>>>,
+    first_submitted: Arc<AtomicBool>,
+    release_recv: Arc<AtomicBool>,
+    queue: VecDeque<u64>,
+}
+
+impl rc_encode::Encoder for GatedPipelinedEncoder {
+    fn encode(
+        &mut self,
+        _frame: &CapturedFrame,
+        _force_idr: bool,
+        _deadline: Timestamp,
+    ) -> Result<rc_encode::EncodedFrame> {
+        unreachable!("pipelined encoder should use submit_encode/recv_encoded")
+    }
+
+    fn capabilities(&self) -> EncoderCaps {
+        EncoderCaps {
+            codec: self.cfg.codec,
+            hardware: true,
+            max_resolution: Resolution::new(4096, 4096),
+            bitstream_format: BitstreamFormat::AnnexB,
+            profiles: &[66],
+        }
+    }
+
+    fn set_bitrate(&mut self, _bps: u32) -> Result<()> {
+        Ok(())
+    }
+
+    fn request_idr(&mut self) {}
+
+    fn flush(&mut self) -> Result<Vec<EncodedFrame>> {
+        Ok(Vec::new())
+    }
+
+    fn supports_pipelined_encode(&self) -> bool {
+        true
+    }
+
+    fn submit_encode(
+        &mut self,
+        token: u64,
+        _frame: &CapturedFrame,
+        _force_idr: bool,
+        _deadline: Timestamp,
+    ) -> Result<()> {
+        self.submitted_tokens.lock().expect("tokens").push(token);
+        self.queue.push_back(token);
+        self.first_submitted.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn recv_encoded(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<(u64, Result<rc_encode::EncodedFrame>)>> {
+        if !self.release_recv.load(Ordering::Acquire) {
+            if !timeout.is_zero() {
+                std::thread::sleep(timeout.min(Duration::from_millis(2)));
+            }
+            return Ok(None);
+        }
+        let Some(token) = self.queue.pop_front() else {
+            return Ok(None);
+        };
+        Ok(Some((
+            token,
+            Ok(rc_encode::EncodedFrame {
+                data: vec![0, 0, 0, 1, 0x65, 0x55],
+                kind: FrameKind::Idr,
+                is_keyframe: true,
+                encode_done_ts: Timestamp(1_000),
+            }),
+        )))
+    }
+}
+
+#[test]
+fn explicit_shutdown_skips_residual_req_rx_frames_pipelined() {
+    let submitted_tokens = Arc::new(Mutex::new(Vec::new()));
+    let first_submitted = Arc::new(AtomicBool::new(false));
+    let release_recv = Arc::new(AtomicBool::new(false));
+    let (req_tx, req_rx) = sync_channel::<Mutex<Option<EncodeReq>>>(8);
+    let (done_tx, done_rx) = sync_channel::<EncodeDone>(8);
+    let (_cmd_tx, cmd_rx) = sync_channel::<EncCmd>(8);
+    let enc_flag = Arc::new(AtomicBool::new(false));
+    let enc_wake = Arc::new((Mutex::new(0u64), Condvar::new()));
+
+    for seq in 1..=4u64 {
+        req_tx
+            .try_send(Mutex::new(Some(EncodeReq {
+                seq: rc_types::FrameSeq(seq),
+                frame: dummy_captured_frame(seq),
+                force_idr: seq == 1,
+                deadline: Timestamp(100_000),
+            })))
+            .expect("enqueue req");
+    }
+
+    let mut enc = GatedPipelinedEncoder {
+        cfg: EncoderConfig {
+            resolution: Resolution::new(16, 16),
+            fps: 60,
+            ..EncoderConfig::default()
+        },
+        submitted_tokens: Arc::clone(&submitted_tokens),
+        first_submitted: Arc::clone(&first_submitted),
+        release_recv: Arc::clone(&release_recv),
+        queue: VecDeque::new(),
+    };
+    let flag_bg = Arc::clone(&enc_flag);
+    let wake_bg = Arc::clone(&enc_wake);
+    let worker = std::thread::spawn(move || {
+        run_pipelined_encode_loop(
+            &mut enc, &req_rx, &done_tx, &cmd_rx, &flag_bg, &wake_bg,
+            1, // cap = 1，使帧 2..=4 明确滞留在 req_rx 中未提交
+        );
+    });
+
+    // 等帧 1 进入在途态，确认帧 2..=4 仍在 req_rx 中等待。
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !first_submitted.load(Ordering::Acquire) {
+        assert!(Instant::now() < deadline, "帧 1 应在 2s 内提交给编码器");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // 显式停机（保持 req_tx 存活，模拟 HostPipeline::shutdown()），再放行已在途的帧 1。
+    enc_flag.store(true, Ordering::Release);
+    release_recv.store(true, Ordering::Release);
+
+    worker.join().expect("pipelined encode worker panicked");
+    drop(req_tx);
+
+    let tokens = submitted_tokens.lock().expect("tokens").clone();
+    assert_eq!(
+        tokens,
+        vec![1],
+        "显式 shutdown() 时滞留在 req_rx 中的未提交帧(2..=4)不得继续提交给编码器"
+    );
+    let mut done_seqs = Vec::new();
+    while let Ok(done) = done_rx.try_recv() {
+        match done {
+            EncodeDone::Ok { seq, .. } | EncodeDone::Err { seq, .. } => done_seqs.push(seq.0),
+        }
+    }
+    assert_eq!(done_seqs, vec![1], "已在途的帧 1 应正常完成回报");
+}
+
+#[test]
+fn natural_disconnect_drains_all_req_rx_frames_pipelined() {
+    let submitted_tokens = Arc::new(Mutex::new(Vec::new()));
+    let first_submitted = Arc::new(AtomicBool::new(false));
+    let release_recv = Arc::new(AtomicBool::new(true));
+    let (req_tx, req_rx) = sync_channel::<Mutex<Option<EncodeReq>>>(8);
+    let (done_tx, done_rx) = sync_channel::<EncodeDone>(8);
+    let (_cmd_tx, cmd_rx) = sync_channel::<EncCmd>(8);
+    let enc_flag = Arc::new(AtomicBool::new(false));
+    let enc_wake = Arc::new((Mutex::new(0u64), Condvar::new()));
+
+    for seq in 1..=4u64 {
+        req_tx
+            .try_send(Mutex::new(Some(EncodeReq {
+                seq: rc_types::FrameSeq(seq),
+                frame: dummy_captured_frame(seq),
+                force_idr: seq == 1,
+                deadline: Timestamp(100_000),
+            })))
+            .expect("enqueue req");
+    }
+    // 自然源流结束：不置 enc_flag，直接断开 req_tx。
+    drop(req_tx);
+
+    let mut enc = GatedPipelinedEncoder {
+        cfg: EncoderConfig {
+            resolution: Resolution::new(16, 16),
+            fps: 60,
+            ..EncoderConfig::default()
+        },
+        submitted_tokens: Arc::clone(&submitted_tokens),
+        first_submitted,
+        release_recv,
+        queue: VecDeque::new(),
+    };
+    run_pipelined_encode_loop(
+        &mut enc, &req_rx, &done_tx, &cmd_rx, &enc_flag, &enc_wake, 1,
+    );
+
+    assert_eq!(
+        *submitted_tokens.lock().expect("tokens"),
+        vec![1, 2, 3, 4],
+        "自然源流断开（enc_flag == false）仍须排空全部已提交与排队帧"
+    );
+    let mut done_seqs = Vec::new();
+    while let Ok(done) = done_rx.try_recv() {
+        match done {
+            EncodeDone::Ok { seq, .. } | EncodeDone::Err { seq, .. } => done_seqs.push(seq.0),
+        }
+    }
+    assert_eq!(done_seqs, vec![1, 2, 3, 4]);
+}
+
+#[test]
+fn explicit_shutdown_skips_residual_req_rx_frames_sync() {
+    struct BlockingSyncEncoder {
+        cfg: EncoderConfig,
+        in_encode: Arc<AtomicBool>,
+        release: Arc<AtomicBool>,
+        encoded_count: Arc<AtomicUsize>,
+    }
+
+    impl rc_encode::Encoder for BlockingSyncEncoder {
+        fn encode(
+            &mut self,
+            frame: &CapturedFrame,
+            force_idr: bool,
+            _deadline: Timestamp,
+        ) -> Result<rc_encode::EncodedFrame> {
+            self.encoded_count.fetch_add(1, Ordering::SeqCst);
+            self.in_encode.store(true, Ordering::Release);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !self.release.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(rc_encode::EncodedFrame {
+                data: vec![0, 0, 0, 1, 0x65, 0x77],
+                kind: if force_idr {
+                    FrameKind::Idr
+                } else {
+                    FrameKind::P
+                },
+                is_keyframe: force_idr,
+                encode_done_ts: frame.timestamp,
+            })
+        }
+
+        fn capabilities(&self) -> EncoderCaps {
+            EncoderCaps {
+                codec: self.cfg.codec,
+                hardware: false,
+                max_resolution: Resolution::new(4096, 4096),
+                bitstream_format: BitstreamFormat::AnnexB,
+                profiles: &[66],
+            }
+        }
+
+        fn set_bitrate(&mut self, _bps: u32) -> Result<()> {
+            Ok(())
+        }
+
+        fn request_idr(&mut self) {}
+
+        fn flush(&mut self) -> Result<Vec<EncodedFrame>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let in_encode = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let encoded_count = Arc::new(AtomicUsize::new(0));
+    let cap = FakeBackend::new(FakeBackendConfig {
+        fps: 60,
+        content: FakeContent::Static,
+        ..FakeBackendConfig::default()
+    })
+    .expect("fake capture");
+    let enc = BlockingSyncEncoder {
+        cfg: EncoderConfig {
+            resolution: Resolution::new(16, 16),
+            fps: 60,
+            ..EncoderConfig::default()
+        },
+        in_encode: Arc::clone(&in_encode),
+        release: Arc::clone(&release),
+        encoded_count: Arc::clone(&encoded_count),
+    };
+    let mut pipe = HostPipeline::with_backends_paced(
+        PipelineConfig {
+            resolution: Resolution::new(16, 16),
+            fps: 60,
+            ..PipelineConfig::default()
+        },
+        Box::new(cap),
+        Box::new(enc),
+        true,
+    )
+    .expect("pipeline");
+
+    // 投入第 1 帧并等待同步编码线程卡在 encode() 内。
+    pipe.enc_req
+        .try_send(Mutex::new(Some(EncodeReq {
+            seq: rc_types::FrameSeq(1),
+            frame: dummy_captured_frame(1),
+            force_idr: true,
+            deadline: Timestamp(100_000),
+        })))
+        .expect("send frame 1");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !in_encode.load(Ordering::Acquire) {
+        assert!(
+            Instant::now() < deadline,
+            "同步编码线程应在 2s 内进入 encode()"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // 在帧 1 编码期间向 req_rx 塞入 2 个未提交的残留帧。
+    for seq in 2..=3u64 {
+        pipe.enc_req
+            .try_send(Mutex::new(Some(EncodeReq {
+                seq: rc_types::FrameSeq(seq),
+                frame: dummy_captured_frame(seq),
+                force_idr: false,
+                deadline: Timestamp(100_000),
+            })))
+            .expect("send residual frame");
+    }
+
+    // 监控 enc_stop 置位后再放行第 1 帧，确保 shutdown() 已显式置位 enc_stop。
+    let stop_obs = Arc::clone(&pipe.enc_stop);
+    let rel_bg = Arc::clone(&release);
+    let releaser = std::thread::spawn(move || {
+        let dl = Instant::now() + Duration::from_secs(2);
+        while !stop_obs.load(Ordering::Acquire) && Instant::now() < dl {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        rel_bg.store(true, Ordering::Release);
+    });
+
+    pipe.shutdown();
+    releaser.join().expect("releaser panicked");
+
+    assert_eq!(
+        encoded_count.load(Ordering::SeqCst),
+        1,
+        "同步编码循环收到显式 shutdown() 后不得继续编码滞留在 req_rx 中的残留帧"
+    );
+}

@@ -8,6 +8,7 @@ use rc_session::ToolPermissions;
 
 use crate::app_prefs::ConnectionMode;
 use crate::cert_manager::OwnerGrantPayload;
+use crate::codec_selector::CodecSelectionPref;
 use crate::display_ctrl::{DisplayDescriptor, DisplayPreset, HighRefreshAdvisory, StreamCodec};
 use crate::hud::HudSnapshot;
 use crate::relay_transport::SessionMtlsBundle;
@@ -120,6 +121,9 @@ pub struct UiSessionConfig {
     /// 是否开启静止画面 Tile 级无损文字锐化补帧（默认 `true`）。
     #[serde(default = "default_true")]
     pub still_refinement_enabled: bool,
+    /// 编解码选型偏好模式（`Auto` 自动均衡 / `OfficeClear` 办公清晰 / `UltraLowLatency` 极致跟手低延迟，默认 `Auto`）。
+    #[serde(default)]
+    pub codec_selection_pref: CodecSelectionPref,
     /// 可选中继/P2P 会话凭据（`Some` 时按 LAN → P2P → 中继三阶路由建连，忽略 `connect_addr`）。
     #[serde(skip)]
     pub relay_grant: Option<ConnectGrant>,
@@ -180,6 +184,7 @@ impl Default for UiSessionConfig {
             clipboard_enabled: true,
             audio_enabled: true,
             still_refinement_enabled: true,
+            codec_selection_pref: CodecSelectionPref::Auto,
             relay_grant: None,
             force_relay: false,
             connection_mode: ConnectionMode::Auto,
@@ -222,6 +227,7 @@ impl fmt::Debug for UiSessionConfig {
             .field("clipboard_enabled", &self.clipboard_enabled)
             .field("audio_enabled", &self.audio_enabled)
             .field("still_refinement_enabled", &self.still_refinement_enabled)
+            .field("codec_selection_pref", &self.codec_selection_pref)
             .field("has_relay_grant", &self.relay_grant.is_some())
             .field("force_relay", &self.force_relay)
             .field("connection_mode", &self.connection_mode)
@@ -281,6 +287,12 @@ pub enum SessionCommand {
     SetCodec {
         /// 目标视频编码器。
         codec: StreamCodec,
+    },
+    /// 运行期切换编解码选型偏好模式（`Auto` / `OfficeClear` / `UltraLowLatency` / `Manual`），
+    /// 经 `DisplayControlMsg::ClientMediaCaps` 下发被控端重新裁决。
+    SetCodecPref {
+        /// 目标编解码选型偏好模式。
+        pref: CodecSelectionPref,
     },
     /// 请求立即锁定被控端屏幕（经 `TOOL_CHANNEL_DISPLAY_CTRL` 发送）。
     LockRemoteScreen,
@@ -345,6 +357,12 @@ pub enum SessionUpdate {
         mtls_active: bool,
         /// 对端设备证书 SHA-256 指纹（启用 mTLS/E2EE 且握手提取到对端证书时填充）。
         peer_cert_fingerprint: Option<String>,
+        /// 控制端本机出口 IP（由底层传输 `local_addr` 提取，未指定地址自动过滤为 `None`；零阻塞、不走 DNS）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_ip: Option<String>,
+        /// 对端 IP（直连 LAN / P2P 场景为被控端实际对端 IP；TCP Relay 场景为中继服务器 IP，底层不可用时为 `None`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_ip: Option<String>,
     },
     /// HUD 快照（会话线程 1s 节流推送；铁律 4：数字在会话侧算好，前端只格式化）。
     Hud(HudSnapshot),
@@ -397,6 +415,12 @@ pub enum SessionUpdate {
         /// 自适应降档前原始请求的帧率（fps；未降档时为 `None`）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         requested_fps: Option<u32>,
+        /// 被控端当前屏幕采集方式规范简短标签（如 `"SCK"` / `"DXGI"` / `"Fake"`；旧版被控端未上报时为 `None`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capture_backend: Option<String>,
+        /// 被控端当前生效视频编码器是否使用硬件加速（`true` = 硬编、`false` = 软编；旧版被控端未上报时为 `None`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encoder_hardware: Option<bool>,
     },
     /// 被控端推送的当前桌面壁纸缩略图（`data:image/jpeg;base64,...` / `data:image/png;base64,...`）。
     Wallpaper {

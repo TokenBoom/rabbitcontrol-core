@@ -289,4 +289,8 @@ impl CaptureBackend for FakeBackend {
     fn still_snapshot_source(&self) -> Option<Arc<dyn StillSnapshotSource>> {
         self.still_source.clone()
     }
+
+    fn backend_name(&self) -> &'static str {
+        "Fake"
+    }
 }

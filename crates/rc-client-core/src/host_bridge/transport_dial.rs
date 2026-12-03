@@ -198,6 +198,33 @@ pub(super) type DialedIncomingTransport = (
     Option<String>,
 );
 
+/// 尝试将已建连的中继关闭句柄写入共享中断槽位。
+///
+/// 仅在 `cancel_flags` 全部未置位时于短锁内写入 `ActiveRelayInterrupt::Connected` 并返回 `true`；
+/// 若任意取消/断连/停机标志已置位，则**绝不覆盖共享槽位**（防止旧会话迟到建连覆盖新会话），
+/// 并在释放锁后立即调用 `shutdown_handle.shutdown()` 后返回 `false`。
+pub(super) fn try_register_connected_relay_interrupt(
+    active_relay_interrupt: &Mutex<Option<ActiveRelayInterrupt>>,
+    shutdown_handle: &RelayShutdownHandle,
+    cancel_flags: &[&AtomicBool],
+) -> bool {
+    let registered = {
+        let mut slot = active_relay_interrupt
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cancel_flags.iter().any(|flag| flag.load(Ordering::Acquire)) {
+            false
+        } else {
+            *slot = Some(ActiveRelayInterrupt::Connected(shutdown_handle.clone()));
+            true
+        }
+    };
+    if !registered {
+        shutdown_handle.shutdown();
+    }
+    registered
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dial_relay_for_incoming(
     incoming: &RelayIncoming,
@@ -206,6 +233,31 @@ pub(super) fn dial_relay_for_incoming(
     updates: &BoundedHostUpdateQueue,
     active_relay_interrupt: &Mutex<Option<ActiveRelayInterrupt>>,
     session_cancel: &Arc<AtomicBool>,
+    disconnect_flag: &AtomicBool,
+    stop_flag: &AtomicBool,
+) -> Option<DialedIncomingTransport> {
+    dial_relay_for_incoming_with_cancels(
+        incoming,
+        mtls_bundle,
+        require_e2ee,
+        updates,
+        active_relay_interrupt,
+        session_cancel,
+        &[],
+        disconnect_flag,
+        stop_flag,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn dial_relay_for_incoming_with_cancels(
+    incoming: &RelayIncoming,
+    mtls_bundle: Option<&SessionMtlsBundle>,
+    require_e2ee: bool,
+    updates: &BoundedHostUpdateQueue,
+    active_relay_interrupt: &Mutex<Option<ActiveRelayInterrupt>>,
+    session_cancel: &Arc<AtomicBool>,
+    extra_cancels: &[&AtomicBool],
     disconnect_flag: &AtomicBool,
     stop_flag: &AtomicBool,
 ) -> Option<DialedIncomingTransport> {
@@ -279,15 +331,19 @@ pub(super) fn dial_relay_for_incoming(
         (Box::new(t), h, None)
     };
 
-    *active_relay_interrupt
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) =
-        Some(ActiveRelayInterrupt::Connected(shutdown_handle.clone()));
-
-    // 注册中断句柄后立刻复核停机/断连标志，消除建连完成与 stop()/disconnect_client() 之间的竞态（H3）。
+    // 在短锁内校验全部取消/断连/停机标志后再注册中断句柄，消除建连完成与 stop()/disconnect_client()/
+    // 会话切换之间的竞态（H3），并防止旧会话迟到建连覆盖新会话槽位；锁外立即关闭已取消的中继连接。
     // 注意：此处仅只读观测 disconnect_flag，严禁由后台拨号线程清零，避免吞掉主循环尚未消费的断连请求。
-    if stop_flag.load(Ordering::Acquire) || disconnect_flag.load(Ordering::Acquire) {
-        shutdown_handle.shutdown();
+    let mut cancel_flags: Vec<&AtomicBool> = Vec::with_capacity(3 + extra_cancels.len());
+    cancel_flags.push(session_cancel.as_ref());
+    cancel_flags.extend_from_slice(extra_cancels);
+    cancel_flags.push(disconnect_flag);
+    cancel_flags.push(stop_flag);
+    if !try_register_connected_relay_interrupt(
+        active_relay_interrupt,
+        &shutdown_handle,
+        &cancel_flags,
+    ) {
         return None;
     }
 

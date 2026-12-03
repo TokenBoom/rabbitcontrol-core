@@ -520,6 +520,7 @@ impl SessionLoopCtx<'_> {
                 if let Some(n) = self.host.negotiated() {
                     self.still_refine.on_stream_reset(n.width, n.height);
                 }
+                let capture_backend = self.current_capture_backend();
                 if let Some(cp) = encode_host_display_caps(
                     self.host,
                     caps_native,
@@ -532,6 +533,7 @@ impl SessionLoopCtx<'_> {
                     self.hardware_media_active,
                     self.still_refine.stream_epoch(),
                     &self.adaptive_caps,
+                    capture_backend,
                 ) {
                     self.pending_display_tx.set_caps(cp);
                 }
@@ -685,6 +687,7 @@ impl SessionLoopCtx<'_> {
                         if let Some(n) = self.host.negotiated() {
                             self.still_refine.on_stream_reset(n.width, n.height);
                         }
+                        let capture_backend = self.current_capture_backend();
                         if let Some(cp) = encode_host_display_caps(
                             self.host,
                             vres,
@@ -697,6 +700,7 @@ impl SessionLoopCtx<'_> {
                             self.hardware_media_active,
                             self.still_refine.stream_epoch(),
                             &self.adaptive_caps,
+                            capture_backend,
                         ) {
                             self.pending_display_tx.set_caps(cp);
                         }
@@ -843,6 +847,7 @@ impl SessionLoopCtx<'_> {
             if let Some(n) = self.host.negotiated() {
                 self.still_refine.on_stream_reset(n.width, n.height);
             }
+            let capture_backend = self.current_capture_backend();
             if let Some(cp) = encode_host_display_caps(
                 self.host,
                 caps_native,
@@ -855,6 +860,7 @@ impl SessionLoopCtx<'_> {
                 self.hardware_media_active,
                 self.still_refine.stream_epoch(),
                 &self.adaptive_caps,
+                capture_backend,
             ) {
                 self.pending_display_tx.set_caps(cp);
             }

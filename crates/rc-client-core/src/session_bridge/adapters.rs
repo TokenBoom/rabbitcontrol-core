@@ -522,6 +522,14 @@ impl Transport for BridgeTransport {
     fn max_media_payload_hint(&self) -> Option<usize> {
         self.inner.max_media_payload_hint()
     }
+
+    fn local_addr(&self) -> Option<std::net::SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn remote_addr(&self) -> Option<std::net::SocketAddr> {
+        self.inner.remote_addr()
+    }
 }
 
 pub(in crate::session_bridge) struct LanQuicTransport {
@@ -608,6 +616,14 @@ impl Transport for LanQuicTransport {
 
     fn max_media_payload_hint(&self) -> Option<usize> {
         self.transport.max_media_payload_hint()
+    }
+
+    fn local_addr(&self) -> Option<std::net::SocketAddr> {
+        self.transport.local_addr()
+    }
+
+    fn remote_addr(&self) -> Option<std::net::SocketAddr> {
+        Transport::remote_addr(&self.transport)
     }
 }
 

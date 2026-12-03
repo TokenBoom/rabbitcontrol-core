@@ -331,6 +331,7 @@ fn sanitize_prefs(prefs: &mut AppPrefs) {
     if !is_valid_keep_awake_mode(&prefs.keep_awake_mode) {
         prefs.keep_awake_mode = default_keep_awake_mode();
     }
+    prefs.codec_selection_pref = prefs.codec_selection_pref.sanitize_user_pref();
     prefs.update_mirror_url =
         crate::updater::sanitize_update_mirror_url(&prefs.update_mirror_url).unwrap_or_default();
     prefs.file_transfer_dir = prefs

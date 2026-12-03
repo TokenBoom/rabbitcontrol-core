@@ -716,3 +716,90 @@ fn negotiate_codec_max_pixel_rate_prefers_best_hw_entry_over_sw_fallback() {
         Some(600_000_000)
     );
 }
+
+#[test]
+fn codec_selection_pref_wire_serde_preserved_and_negotiator_has_no_storm() {
+    // 1) 既有协议 wire serde（tag="mode", content="codec"）100% 保持不变
+    assert_eq!(
+        serde_json::to_value(CodecSelectionPref::Auto).unwrap(),
+        serde_json::json!({ "mode": "auto" })
+    );
+    assert_eq!(
+        serde_json::to_value(CodecSelectionPref::OfficeClear).unwrap(),
+        serde_json::json!({ "mode": "office_clear" })
+    );
+    assert_eq!(
+        serde_json::to_value(CodecSelectionPref::UltraLowLatency).unwrap(),
+        serde_json::json!({ "mode": "ultra_low_latency" })
+    );
+    assert_eq!(
+        serde_json::to_value(CodecSelectionPref::Manual(Codec::Hevc)).unwrap(),
+        serde_json::json!({ "mode": "manual", "codec": "hevc" })
+    );
+
+    // 2) HostCodecNegotiator 连续收到 SetCodecPref 更新（及熔断态下重复下发）保持确定性无循环风暴
+    let mut neg = HostCodecNegotiator::new(win_host_caps());
+    let target = StreamTarget {
+        width: 1920,
+        height: 1080,
+        fps: 60,
+    };
+    let net = NetworkHint {
+        is_lan: true,
+        is_relay: false,
+        estimated_bitrate_bps: 30_000_000,
+        ..NetworkHint::default()
+    };
+
+    let p_office_1 = neg.on_client_media_caps(
+        macos_m3_client_decode_caps(),
+        None,
+        CodecSelectionPref::OfficeClear,
+        true,
+        target,
+        net,
+    );
+    assert_eq!(p_office_1.codec, Codec::Av1);
+    assert!(p_office_1.refinement_recommended);
+
+    // 重复收到相同 OfficeClear 偏好：结果完全幂等，不改变 codec_generation
+    let gen_before = neg.codec_generation();
+    let p_office_2 = neg.on_client_media_caps(
+        macos_m3_client_decode_caps(),
+        None,
+        CodecSelectionPref::OfficeClear,
+        true,
+        target,
+        net,
+    );
+    assert_eq!(p_office_1.codec, p_office_2.codec);
+    assert_eq!(neg.codec_generation(), gen_before);
+
+    // 切换到 UltraLowLatency：选择低延迟编码器且不建议静帧细化
+    let p_ull = neg.on_client_media_caps(
+        macos_m3_client_decode_caps(),
+        None,
+        CodecSelectionPref::UltraLowLatency,
+        true,
+        target,
+        net,
+    );
+    assert!(!p_ull.refinement_recommended);
+    assert_ne!(p_ull.codec, Codec::Av1);
+
+    // AV1 熔断后再次切回 OfficeClear：尊重熔断器回退到 HEVC，绝不重新选回已失败的 AV1 形成振荡风暴
+    let _ = neg.on_encode_failure(Codec::Av1, "av1 failed", Codec::Hevc, target, net);
+    let p_office_after_trip = neg.on_client_media_caps(
+        macos_m3_client_decode_caps(),
+        None,
+        CodecSelectionPref::OfficeClear,
+        true,
+        target,
+        net,
+    );
+    assert_ne!(
+        p_office_after_trip.codec,
+        Codec::Av1,
+        "tripped AV1 must NOT be re-selected on OfficeClear pref update"
+    );
+}

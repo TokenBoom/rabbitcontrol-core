@@ -366,4 +366,12 @@ impl Transport for P2pHeldTransport {
     fn max_media_payload_hint(&self) -> Option<usize> {
         self.conn.max_media_payload_hint()
     }
+
+    fn local_addr(&self) -> Option<std::net::SocketAddr> {
+        self.conn.local_addr()
+    }
+
+    fn remote_addr(&self) -> Option<std::net::SocketAddr> {
+        self.conn.remote_addr()
+    }
 }

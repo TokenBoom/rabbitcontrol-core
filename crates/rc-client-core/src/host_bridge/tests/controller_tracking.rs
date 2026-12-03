@@ -574,3 +574,307 @@ fn host_bridge_legacy_set_media_paused_refreshes_active_controllers_and_signal()
     let _ = stop_sig_tx.send(());
     srv_jh.join().unwrap();
 }
+
+#[test]
+fn idle_force_disconnect_reconciles_empty_control_state_once_and_ignores_empty() {
+    use crate::server_config::{ServerConfig, ServerConnectionState};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind signal");
+    let signal_addr = listener.local_addr().expect("signal addr");
+    let (report_tx, report_rx) = mpsc::channel::<Vec<ActiveControllerSummary>>();
+    let (push_fd_tx, push_fd_rx) = mpsc::channel::<serde_json::Value>();
+    let (stop_sig_tx, stop_sig_rx) = mpsc::channel::<()>();
+
+    let srv_jh = thread::spawn(move || {
+        let (mut conn, _) = listener.accept().expect("accept signal");
+        conn.set_read_timeout(Some(Duration::from_millis(30)))
+            .expect("set read timeout");
+        let reg = read_mock_signal_frame(&mut conn);
+        assert_eq!(reg["type"], "register");
+        write_mock_signal_frame(
+            &mut conn,
+            &serde_json::json!({
+                "type": "registered",
+                "device_id": "900100301",
+                "formatted_id": "900 100 301",
+                "udp_probe_addr": "",
+                "relay_addr": "127.0.0.1:21117",
+            }),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if stop_sig_rx.try_recv().is_ok() {
+                break;
+            }
+            while let Ok(msg) = push_fd_rx.try_recv() {
+                write_mock_signal_frame(&mut conn, &msg);
+            }
+            let mut len_buf = [0u8; 4];
+            match std::io::Read::read(&mut conn, &mut len_buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let mut full = Vec::from(&len_buf[..n]);
+                    while full.len() < 4 {
+                        let mut more = [0u8; 4];
+                        let k = std::io::Read::read(&mut conn, &mut more[..4 - full.len()])
+                            .expect("read rest len");
+                        if k == 0 {
+                            break;
+                        }
+                        full.extend_from_slice(&more[..k]);
+                    }
+                    if full.len() < 4 {
+                        break;
+                    }
+                    let len = u32::from_be_bytes([full[0], full[1], full[2], full[3]]) as usize;
+                    let mut body = vec![0u8; len];
+                    std::io::Read::read_exact(&mut conn, &mut body).expect("read body");
+                    let v: serde_json::Value = serde_json::from_slice(&body).expect("json");
+                    if v["type"] == "control_state_report" {
+                        let ctrls: Vec<ActiveControllerSummary> =
+                            serde_json::from_value(v["active_controllers"].clone())
+                                .expect("active_controllers json");
+                        let _ = report_tx.send(ctrls);
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => break,
+            }
+        }
+    });
+
+    let sig_cfg = ServerConfig {
+        enabled: true,
+        server_host: "127.0.0.1".to_string(),
+        signal_port: signal_addr.port(),
+        relay_port: 21117,
+        api_port: 21118,
+        use_https: false,
+        ..ServerConfig::default()
+    };
+    let sig_arc = Arc::new(crate::signal_client::SignalClientHandle::spawn(
+        sig_cfg,
+        "host-idle-fd".to_string(),
+        Vec::new(),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if sig_arc.status().state == ServerConnectionState::Connected {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(sig_arc.status().state, ServerConnectionState::Connected);
+
+    let shared_sig: SharedSignalClient = Arc::new(RwLock::new(Some(Arc::clone(&sig_arc))));
+
+    // 1) 无 ForceDisconnect 请求时：返回 false 且绝不产生上报
+    assert!(!drain_idle_force_disconnect_and_reconcile(Some(
+        &shared_sig
+    )));
+    assert!(
+        report_rx.recv_timeout(Duration::from_millis(150)).is_err(),
+        "no control_state_report should be sent when no ForceDisconnect was drained"
+    );
+
+    // 2) 下发 2 条 ForceDisconnect（一条指定僵尸 session_id，一条全量断开）
+    push_fd_tx
+        .send(serde_json::json!({
+            "type": "force_disconnect",
+            "requested_by": "100200300",
+            "controller_device_id": "111222333",
+            "session_id": "sess-zombie-1",
+        }))
+        .expect("send targeted force_disconnect");
+    push_fd_tx
+        .send(serde_json::json!({
+            "type": "force_disconnect",
+            "requested_by": "100200300",
+        }))
+        .expect("send wildcard force_disconnect");
+
+    // 等待客户端收齐并被单次 drain_idle_force_disconnect_and_reconcile 消费
+    let mut reconciled = false;
+    let dl = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < dl {
+        if drain_idle_force_disconnect_and_reconcile(Some(&shared_sig)) {
+            reconciled = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        reconciled,
+        "idle reconcile must consume ForceDisconnect and return true"
+    );
+
+    let first_report = report_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("must send empty control_state_report on idle ForceDisconnect");
+    assert!(
+        first_report.is_empty(),
+        "reconcile report must carry empty active_controllers"
+    );
+
+    // 3) 再次轮询（无新请求）：返回 false 且不再重复上报
+    //    若第 2 条 force_disconnect 稍晚到达，允许最多再排空 1 次并验证不会无限风暴
+    thread::sleep(Duration::from_millis(80));
+    let _ = drain_idle_force_disconnect_and_reconcile(Some(&shared_sig));
+    while report_rx.try_recv().is_ok() {}
+    assert!(!drain_idle_force_disconnect_and_reconcile(Some(
+        &shared_sig
+    )));
+    assert!(
+        report_rx.recv_timeout(Duration::from_millis(150)).is_err(),
+        "must not emit duplicate control_state_report when queue is empty"
+    );
+
+    drop(shared_sig);
+    drop(sig_arc);
+    let _ = stop_sig_tx.send(());
+    srv_jh.join().unwrap();
+}
+
+#[test]
+fn host_handle_idle_loop_reconciles_signal_on_force_disconnect() {
+    use crate::server_config::{ServerConfig, ServerConnectionState};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind signal");
+    let signal_addr = listener.local_addr().expect("signal addr");
+    let (report_tx, report_rx) = mpsc::channel::<Vec<ActiveControllerSummary>>();
+    let (push_fd_tx, push_fd_rx) = mpsc::channel::<serde_json::Value>();
+    let (stop_sig_tx, stop_sig_rx) = mpsc::channel::<()>();
+
+    let srv_jh = thread::spawn(move || {
+        let (mut conn, _) = listener.accept().expect("accept signal");
+        conn.set_read_timeout(Some(Duration::from_millis(30)))
+            .expect("set read timeout");
+        let reg = read_mock_signal_frame(&mut conn);
+        assert_eq!(reg["type"], "register");
+        write_mock_signal_frame(
+            &mut conn,
+            &serde_json::json!({
+                "type": "registered",
+                "device_id": "900100302",
+                "formatted_id": "900 100 302",
+                "udp_probe_addr": "",
+                "relay_addr": "127.0.0.1:21117",
+            }),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if stop_sig_rx.try_recv().is_ok() {
+                break;
+            }
+            while let Ok(msg) = push_fd_rx.try_recv() {
+                write_mock_signal_frame(&mut conn, &msg);
+            }
+            let mut len_buf = [0u8; 4];
+            match std::io::Read::read(&mut conn, &mut len_buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let mut full = Vec::from(&len_buf[..n]);
+                    while full.len() < 4 {
+                        let mut more = [0u8; 4];
+                        let k = std::io::Read::read(&mut conn, &mut more[..4 - full.len()])
+                            .expect("read rest len");
+                        if k == 0 {
+                            break;
+                        }
+                        full.extend_from_slice(&more[..k]);
+                    }
+                    if full.len() < 4 {
+                        break;
+                    }
+                    let len = u32::from_be_bytes([full[0], full[1], full[2], full[3]]) as usize;
+                    let mut body = vec![0u8; len];
+                    std::io::Read::read_exact(&mut conn, &mut body).expect("read body");
+                    let v: serde_json::Value = serde_json::from_slice(&body).expect("json");
+                    if v["type"] == "control_state_report" {
+                        let ctrls: Vec<ActiveControllerSummary> =
+                            serde_json::from_value(v["active_controllers"].clone())
+                                .expect("active_controllers json");
+                        let _ = report_tx.send(ctrls);
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => break,
+            }
+        }
+    });
+
+    let sig_cfg = ServerConfig {
+        enabled: true,
+        server_host: "127.0.0.1".to_string(),
+        signal_port: signal_addr.port(),
+        relay_port: 21117,
+        api_port: 21118,
+        use_https: false,
+        ..ServerConfig::default()
+    };
+    let sig_arc = Arc::new(crate::signal_client::SignalClientHandle::spawn(
+        sig_cfg,
+        "host-idle-loop".to_string(),
+        Vec::new(),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if sig_arc.status().state == ServerConnectionState::Connected {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let mut host = HostHandle::spawn(UiHostConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        prefer_hardware: false,
+        require_approval: false,
+        clipboard_enabled: false,
+        audio_enabled: false,
+        ..UiHostConfig::default()
+    })
+    .expect("spawn HostHandle");
+    host.set_signal_client(Some(Arc::clone(&sig_arc)));
+
+    // 消费 set_signal_client 触发的初始同步上报
+    let init_report = report_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("initial set_signal_client sync report");
+    assert!(init_report.is_empty());
+
+    // 空闲态下发带僵尸 session_id 的 force_disconnect，HostHandle 空闲监听循环必须主动补报空列表
+    push_fd_tx
+        .send(serde_json::json!({
+            "type": "force_disconnect",
+            "requested_by": "100200300",
+            "controller_device_id": "111222333",
+            "session_id": "sess-zombie-idle",
+        }))
+        .expect("push zombie force_disconnect");
+
+    let reconcile_report = report_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("idle HostHandle must reconcile empty control_state_report on ForceDisconnect");
+    assert!(reconcile_report.is_empty());
+
+    // 确认空闲循环不会重复补报风暴
+    assert!(
+        report_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "idle HostHandle must not repeatedly report empty control state without new ForceDisconnect"
+    );
+
+    host.stop();
+    drop(sig_arc);
+    let _ = stop_sig_tx.send(());
+    srv_jh.join().unwrap();
+}

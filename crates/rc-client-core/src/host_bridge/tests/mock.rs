@@ -335,6 +335,7 @@ pub(super) fn drive_ui_host_session_with_switch(
         switch_rt,
         None,
         None,
+        None,
     )
 }
 
@@ -391,6 +392,7 @@ pub(super) fn drive_ui_host_session_with_media_override(
         active_peer_id,
         session_started_at,
         audio_mgr,
+        None,
         None,
         None,
         None,
@@ -452,6 +454,7 @@ pub(super) fn drive_ui_host_session_with_audio(
         session_started_at,
         audio_mgr,
         switch_rt,
+        None,
         None,
         None,
         None,
@@ -993,6 +996,7 @@ impl TestSessionLoopDeps {
             None,
             Instant::now(),
             HostAudioManager::new(false),
+            None,
             None,
             None,
             Some(media_override),

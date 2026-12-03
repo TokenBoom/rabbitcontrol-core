@@ -1283,3 +1283,42 @@ fn asymmetric_transport_config_builds_cleanly_for_both_roles() {
     let ctrl_cfg = super::endpoint::transport_config_for_role(Role::Controller);
     assert!(!Arc::ptr_eq(&host_cfg, &ctrl_cfg));
 }
+
+#[test]
+fn quic_transport_reports_local_and_remote_addrs_over_loopback() {
+    const CERT_PEM: &str = include_str!("../../tests/certs/server-cert.pem");
+    const KEY_PEM: &str = include_str!("../../tests/certs/server-key.pem");
+
+    let ident = Identity::from_pem(CERT_PEM, KEY_PEM).expect("identity");
+    let certs = Identity::certs_from_pem(CERT_PEM).expect("certs");
+
+    let host_ep = QuicEndpoint::new(
+        &NetConfig::new(Role::Host, "127.0.0.1:0".parse().unwrap()),
+        &ident,
+    )
+    .expect("host ep");
+    let host_addr = host_ep.local_addr().expect("host local_addr");
+
+    let client_ep = QuicEndpoint::new(
+        &NetConfig::new(Role::Controller, "127.0.0.1:0".parse().unwrap()),
+        &ident,
+    )
+    .expect("client ep");
+    let client_addr = client_ep.local_addr().expect("client local_addr");
+
+    let host_thread = std::thread::spawn(move || host_ep.accept(Duration::from_secs(5)));
+    let client = client_ep
+        .connect(host_addr, &certs, "localhost", Duration::from_secs(5))
+        .expect("client connect");
+    let host = host_thread.join().expect("host join").expect("host accept");
+
+    let c_local = Transport::local_addr(&client).expect("client local_addr");
+    let c_remote = Transport::remote_addr(&client).expect("client remote_addr");
+    assert_eq!(c_local, client_addr);
+    assert_eq!(c_remote, host_addr);
+
+    let h_local = Transport::local_addr(&host).expect("host local_addr");
+    let h_remote = Transport::remote_addr(&host).expect("host remote_addr");
+    assert_eq!(h_local, host_addr);
+    assert_eq!(h_remote, client_addr);
+}

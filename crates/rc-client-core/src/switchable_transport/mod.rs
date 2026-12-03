@@ -210,6 +210,14 @@ impl Transport for SwitchableTransport {
     fn max_media_payload_hint(&self) -> Option<usize> {
         self.active.max_media_payload_hint()
     }
+
+    fn local_addr(&self) -> Option<std::net::SocketAddr> {
+        self.active.local_addr()
+    }
+
+    fn remote_addr(&self) -> Option<std::net::SocketAddr> {
+        self.active.remote_addr()
+    }
 }
 
 #[cfg(test)]

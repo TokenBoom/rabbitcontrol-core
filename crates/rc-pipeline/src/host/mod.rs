@@ -27,8 +27,8 @@ mod encode_loop;
 
 use crate::{select_all, DiffMode, PipelineConfig};
 use encode_loop::{
-    apply_enc_cmd, run_capture_rebuild, run_pipelined_encode_loop, send_cap_ctrl_msg, signal_wake,
-    CapCmd, CapMailbox, CapMsg, EncCmd, EncodeDone, EncodeReq,
+    apply_enc_cmd, run_capture_rebuild, run_pipelined_encode_loop, send_cap_ctrl_msg,
+    send_done_or_stop, signal_wake, CapCmd, CapMailbox, CapMsg, EncCmd, EncodeDone, EncodeReq,
 };
 use rc_capture::{
     CaptureBackend, CaptureDiagCounters, CaptureDiagSnapshot, CapturedFrame, FrameTexture,
@@ -442,7 +442,8 @@ impl HostPipeline {
                     );
                     return;
                 }
-                while !enc_flag.load(Ordering::Relaxed) {
+                let mut req_disconnected = false;
+                while !enc_flag.load(Ordering::Acquire) {
                     // 每轮迭代先应用命令（含 5ms 超时醒来后的轮次：
                     // 空闲时命令最迟 5ms 生效）。
                     while let Ok(cmd) = enc_cmd_rx.try_recv() {
@@ -450,6 +451,9 @@ impl HostPipeline {
                     }
                     match req_rx.recv_timeout(Duration::from_millis(5)) {
                         Ok(slot) => {
+                            if enc_flag.load(Ordering::Acquire) {
+                                break;
+                            }
                             let req = slot.lock().expect("req lock").take();
                             if let Some(r) = req {
                                 let out = encoder.encode(&r.frame, r.force_idr, r.deadline);
@@ -461,35 +465,42 @@ impl HostPipeline {
                                     },
                                     Err(e) => EncodeDone::Err { seq: r.seq, err: e },
                                 };
-                                if done_tx.send(msg).is_err() {
+                                if !send_done_or_stop(&done_tx, msg, &enc_flag, &enc_wake) {
                                     return;
                                 }
-                                signal_wake(&enc_wake);
                             }
                         }
-                        Err(_) => continue,
-                    }
-                }
-                // 停机排空段同样先排命令再排编码请求。
-                while let Ok(cmd) = enc_cmd_rx.try_recv() {
-                    apply_enc_cmd(encoder.as_mut(), cmd);
-                }
-                // 停机前排空已提交的请求（P2：每帧都要有结局）。
-                while let Ok(slot) = req_rx.try_recv() {
-                    if let Some(r) = slot.lock().expect("req lock").take() {
-                        let out = encoder.encode(&r.frame, r.force_idr, r.deadline);
-                        let msg = match out {
-                            Ok(f) => EncodeDone::Ok {
-                                seq: r.seq,
-                                capture_ts: r.frame.timestamp,
-                                frame: f,
-                            },
-                            Err(e) => EncodeDone::Err { seq: r.seq, err: e },
-                        };
-                        if done_tx.send(msg).is_err() {
+                        Err(RecvTimeoutError::Timeout) => continue,
+                        Err(RecvTimeoutError::Disconnected) => {
+                            req_disconnected = true;
                             break;
                         }
-                        signal_wake(&enc_wake);
+                    }
+                }
+                // 仅在自然源流断开且非显式停机时排空剩余命令与请求（P2：每帧都要有结局）；
+                // 显式 `shutdown()`（`enc_flag == true`）直接快速收尾退出，不再向编码器提交新帧。
+                if req_disconnected && !enc_flag.load(Ordering::Acquire) {
+                    while let Ok(cmd) = enc_cmd_rx.try_recv() {
+                        apply_enc_cmd(encoder.as_mut(), cmd);
+                    }
+                    while let Ok(slot) = req_rx.try_recv() {
+                        if enc_flag.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if let Some(r) = slot.lock().expect("req lock").take() {
+                            let out = encoder.encode(&r.frame, r.force_idr, r.deadline);
+                            let msg = match out {
+                                Ok(f) => EncodeDone::Ok {
+                                    seq: r.seq,
+                                    capture_ts: r.frame.timestamp,
+                                    frame: f,
+                                },
+                                Err(e) => EncodeDone::Err { seq: r.seq, err: e },
+                            };
+                            if !send_done_or_stop(&done_tx, msg, &enc_flag, &enc_wake) {
+                                break;
+                            }
+                        }
                     }
                 }
             })
@@ -991,17 +1002,22 @@ impl HostPipeline {
         }
     }
 
-    /// 会话收尾：停两个线程（编码线程排空已提交请求，完成经
-    /// [`Self::tick`] 收取——调用方应在停机后继续 tick 到
-    /// [`Self::has_pending_encodes`] 为假，保证每帧有结局）。
+    /// 会话收尾：先停并等待编码线程退出（销毁硬件编码会话），再停并等待采集线程退出
+    /// （销毁采集流），规避退出时采集流先于硬件编码会话销毁引发的远端 XPC 异常崩溃。
+    ///
+    /// - 显式停机时编码线程不再将 `req_rx` 中尚未提交的新帧送给编码器，且在 `done_tx`
+    ///   满载时立即退出而不阻塞 `join()`；
+    /// - 如需确保全部已采集/在途帧完整排空并结案（`unfinished == 0`），调用方应遵循
+    ///   [`Self::stop_capture`] → `tick()` 排空至 `!has_pending_encodes()` → `shutdown()`
+    ///   → 末轮 `tick()` 的 S6 顺序。
     pub fn shutdown(&mut self) {
-        self.cap_stop.store(true, Ordering::Release);
-        signal_wake(&self.cap_space);
-        self.enc_stop.store(true, Ordering::Relaxed);
-        if let Some(h) = self.cap_handle.take() {
+        self.enc_stop.store(true, Ordering::Release);
+        if let Some(h) = self.enc_handle.take() {
             let _ = h.join();
         }
-        if let Some(h) = self.enc_handle.take() {
+        self.cap_stop.store(true, Ordering::Release);
+        signal_wake(&self.cap_space);
+        if let Some(h) = self.cap_handle.take() {
             let _ = h.join();
         }
     }

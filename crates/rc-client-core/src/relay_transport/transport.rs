@@ -23,6 +23,7 @@ pub struct TcpRelayTransport {
     pub(super) bytes_sent: Arc<AtomicU64>,
     pub(super) bytes_recv: Arc<AtomicU64>,
     pub(super) rtt_us: u32,
+    pub(super) local_addr: Option<SocketAddr>,
     pub(super) peer_addr: SocketAddr,
     pub(super) reader_thread: Option<JoinHandle<()>>,
     pub(super) writer_thread: Option<JoinHandle<()>>,
@@ -202,6 +203,14 @@ impl Transport for E2eeRelayTransport {
 
     fn max_media_payload_hint(&self) -> Option<usize> {
         self.inner.max_media_payload_hint()
+    }
+
+    fn local_addr(&self) -> Option<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn remote_addr(&self) -> Option<SocketAddr> {
+        self.inner.remote_addr()
     }
 }
 
@@ -385,6 +394,14 @@ impl Transport for TcpRelayTransport {
         Some(Arc::new(move || {
             rx.wake_poll();
         }))
+    }
+
+    fn local_addr(&self) -> Option<SocketAddr> {
+        self.local_addr
+    }
+
+    fn remote_addr(&self) -> Option<SocketAddr> {
+        Some(self.peer_addr)
     }
 }
 

@@ -492,6 +492,14 @@ impl Transport for CancellableHostTransport {
     fn max_media_payload_hint(&self) -> Option<usize> {
         self.inner.max_media_payload_hint()
     }
+
+    fn local_addr(&self) -> Option<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn remote_addr(&self) -> Option<SocketAddr> {
+        self.inner.remote_addr()
+    }
 }
 
 /// 构造一轮直连 QUIC `HostSession`（优先硬件注入/采集/编码，无权限或非 macOS 自动降级假栈）。
@@ -693,8 +701,10 @@ fn real_host_stack(
             "real 后端要求真实硬件采集与编码，实际 {cl}+{el}"
         )));
     }
+    let cap_name = capture.backend_name();
+    let effective_cl = if cap_name != "unknown" { cap_name } else { cl };
     let pipeline = rc_pipeline::HostPipeline::with_backends_paced(pcfg, capture, encoder, false)?;
-    Ok((pipeline, format!("{cl}+{el}"), origin_us))
+    Ok((pipeline, format!("{effective_cl}+{el}"), origin_us))
 }
 
 pub(super) fn fake_stack_anchored(
@@ -773,6 +783,10 @@ impl rc_capture::CaptureBackend for WallCapture {
 
     fn last_dirty_rects(&self) -> &[rc_types::Rect] {
         self.inner.last_dirty_rects()
+    }
+
+    fn backend_name(&self) -> &'static str {
+        self.inner.backend_name()
     }
 }
 

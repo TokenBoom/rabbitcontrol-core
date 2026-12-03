@@ -509,6 +509,8 @@ fn t8_capabilities_backward_compatible_serde_omits_none_and_deserializes_legacy_
         requested_width: Some(3024),
         requested_height: Some(1964),
         requested_fps: Some(120),
+        capture_backend: None,
+        encoder_hardware: None,
     };
     let encoded_some = display_ctrl::encode_display_ctrl(&with_adaptive).expect("encode Some caps");
     let val_some: serde_json::Value =
@@ -523,5 +525,75 @@ fn t8_capabilities_backward_compatible_serde_omits_none_and_deserializes_legacy_
     assert_eq!(
         display_ctrl::decode_display_ctrl(&encoded_some),
         Some(with_adaptive)
+    );
+}
+
+#[test]
+fn normalize_capture_backend_and_encoder_hardware_resolution() {
+    use super::super::media_aux::{normalize_capture_backend, resolve_host_encoder_hardware};
+
+    assert_eq!(
+        normalize_capture_backend("sck+vt", true).as_deref(),
+        Some("SCK")
+    );
+    assert_eq!(
+        normalize_capture_backend("SCK+videotoolbox", true).as_deref(),
+        Some("SCK")
+    );
+    assert_eq!(
+        normalize_capture_backend("dxgi+nvenc", true).as_deref(),
+        Some("DXGI")
+    );
+    assert_eq!(
+        normalize_capture_backend("fake", false).as_deref(),
+        Some("Fake")
+    );
+    assert_eq!(
+        normalize_capture_backend("fake(降级)", false).as_deref(),
+        Some("Fake")
+    );
+    assert_eq!(normalize_capture_backend("auto", true), None);
+    assert_eq!(
+        normalize_capture_backend("", false).as_deref(),
+        Some("Fake")
+    );
+
+    let caps = vec![
+        rc_pipeline::CodecCapability {
+            codec: rc_encode::Codec::Hevc,
+            hardware: true,
+            max_width: 5120,
+            max_height: 2880,
+            max_pixel_rate: 750_000_000,
+            screen_content_tools: false,
+            chroma: rc_pipeline::ChromaSubsampling::Yuv420,
+            latency_tier: rc_pipeline::LatencyTier::UltraLow,
+        },
+        rc_pipeline::CodecCapability {
+            codec: rc_encode::Codec::Av1,
+            hardware: false,
+            max_width: 3840,
+            max_height: 2160,
+            max_pixel_rate: 300_000_000,
+            screen_content_tools: true,
+            chroma: rc_pipeline::ChromaSubsampling::Yuv420,
+            latency_tier: rc_pipeline::LatencyTier::Normal,
+        },
+    ];
+    assert_eq!(
+        resolve_host_encoder_hardware(rc_encode::Codec::Hevc, &caps, true),
+        Some(true)
+    );
+    assert_eq!(
+        resolve_host_encoder_hardware(rc_encode::Codec::Av1, &caps, true),
+        Some(false)
+    );
+    assert_eq!(
+        resolve_host_encoder_hardware(rc_encode::Codec::H264, &caps, true),
+        Some(true)
+    );
+    assert_eq!(
+        resolve_host_encoder_hardware(rc_encode::Codec::Hevc, &caps, false),
+        Some(false)
     );
 }

@@ -484,23 +484,23 @@ impl HostHandle {
     ///
     /// 返回 `true` 表示命中并已触发断开，`false` 表示无活跃连接或 `session_id` 不匹配。
     pub fn disconnect_controller(&self, session_id: Option<String>) -> bool {
-        let should_disconnect = {
+        let matched_controller = {
             let guard = self
                 .active_controllers
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             match session_id.as_deref() {
-                None => {
-                    !guard.is_empty()
-                        || self
-                            .active_relay_interrupt
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .is_some()
-                }
+                None => !guard.is_empty(),
                 Some(target) => guard.iter().any(|c| c.session_id == target),
             }
         };
+        let should_disconnect = matched_controller
+            || (session_id.is_none()
+                && self
+                    .active_relay_interrupt
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some());
         if should_disconnect {
             self.disconnect_client();
         }

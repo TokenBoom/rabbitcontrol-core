@@ -146,6 +146,8 @@ fn encode_decode_roundtrip_and_size_limit() {
         requested_width: Some(3024),
         requested_height: Some(1964),
         requested_fps: Some(120),
+        capture_backend: Some("SCK".to_string()),
+        encoder_hardware: Some(true),
     };
     let encoded_caps = encode_display_ctrl(&caps).expect("encode capabilities");
     assert_eq!(decode_display_ctrl(&encoded_caps), Some(caps));
@@ -193,6 +195,8 @@ fn encode_decode_roundtrip_and_size_limit() {
             requested_width: None,
             requested_height: None,
             requested_fps: None,
+            capture_backend: None,
+            encoder_hardware: None,
         }
     );
 
@@ -796,4 +800,70 @@ fn cursor_shape_update_roundtrips_and_tolerates_minimal_fields() {
             bgra_b64: None,
         })
     );
+}
+
+#[test]
+fn capabilities_capture_backend_and_encoder_hardware_serde_compat() {
+    // 1) Some(...) 字段正常序列化且往返一致。
+    let hw_caps = DisplayControlMsg::Capabilities {
+        current_width: 1920,
+        current_height: 1080,
+        current_fps: 60,
+        native_width: 1920,
+        native_height: 1080,
+        max_width: 3840,
+        max_height: 2160,
+        max_fps: 120,
+        presets: Vec::new(),
+        current_codec: Some("hevc".to_string()),
+        supported_codecs: vec!["hevc".to_string(), "h264".to_string()],
+        encode_caps: Vec::new(),
+        decode_caps: Vec::new(),
+        refinement_caps: None,
+        supports_ext_codec_flags: true,
+        codec_generation: 1,
+        still_stream_epoch: 0,
+        supports_pixel_scroll: true,
+        supports_controller_meta: true,
+        display_width: 1920,
+        display_height: 1080,
+        display_hidpi: false,
+        adaptive_reason: None,
+        requested_width: None,
+        requested_height: None,
+        requested_fps: None,
+        capture_backend: Some("SCK".to_string()),
+        encoder_hardware: Some(true),
+    };
+    let enc_hw = encode_display_ctrl(&hw_caps).expect("encode hw caps");
+    let val_hw: serde_json::Value = serde_json::from_slice(&enc_hw).unwrap();
+    assert_eq!(val_hw["capture_backend"], "SCK");
+    assert_eq!(val_hw["encoder_hardware"], true);
+    assert_eq!(decode_display_ctrl(&enc_hw), Some(hw_caps));
+
+    // 2) None 字段必须从 JSON 中省略（skip_serializing_if），且旧端缺省 JSON 可兼容反序列化为 None。
+    let legacy_json = br#"{
+        "kind": "capabilities",
+        "current_width": 1280,
+        "current_height": 720,
+        "current_fps": 60,
+        "native_width": 1280,
+        "native_height": 720,
+        "max_width": 1280,
+        "max_height": 720,
+        "max_fps": 60
+    }"#;
+    let decoded = decode_display_ctrl(legacy_json).expect("decode legacy caps");
+    assert!(matches!(
+        decoded,
+        DisplayControlMsg::Capabilities {
+            capture_backend: None,
+            encoder_hardware: None,
+            ..
+        }
+    ));
+    let reencoded = encode_display_ctrl(&decoded).expect("re-encode legacy caps");
+    let val_none: serde_json::Value = serde_json::from_slice(&reencoded).unwrap();
+    assert!(val_none.get("capture_backend").is_none());
+    assert!(val_none.get("encoder_hardware").is_none());
 }

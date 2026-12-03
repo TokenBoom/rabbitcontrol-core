@@ -266,7 +266,64 @@ pub(super) struct AdaptiveCapsMeta {
     pub(super) requested_fps: Option<u32>,
 }
 
-/// 编码当前被控端 `DisplayControlMsg::Capabilities` 载荷（含非对称能力明细、扩展标志位声明、权威编解码代次、静止补帧流纪元与算力自适应状态）。
+/// 将被控端 `backend_label`（如 `"sck+vt"` / `"SCK+vt"` / `"fake"` / `"fake(降级)"`）
+/// 规范化为面向控制端展示的简短采集方式标签（如 `"SCK"` / `"DXGI"` / `"Fake"`）。
+pub(super) fn normalize_capture_backend(
+    raw_label: &str,
+    hardware_media_active: bool,
+) -> Option<String> {
+    let cap_part = raw_label.split('+').next().unwrap_or("").trim();
+    if cap_part.is_empty()
+        || cap_part.eq_ignore_ascii_case("auto")
+        || cap_part.eq_ignore_ascii_case("unknown")
+    {
+        return if hardware_media_active {
+            None
+        } else {
+            Some("Fake".to_string())
+        };
+    }
+    if cap_part.eq_ignore_ascii_case("sck") || cap_part.eq_ignore_ascii_case("screencapturekit") {
+        Some("SCK".to_string())
+    } else if cap_part.eq_ignore_ascii_case("dxgi")
+        || cap_part.eq_ignore_ascii_case("dd")
+        || cap_part.eq_ignore_ascii_case("desktop_duplication")
+    {
+        Some("DXGI".to_string())
+    } else if cap_part.eq_ignore_ascii_case("wgc") {
+        Some("WGC".to_string())
+    } else if cap_part.eq_ignore_ascii_case("pipewire") {
+        Some("PipeWire".to_string())
+    } else if cap_part.eq_ignore_ascii_case("x11") || cap_part.eq_ignore_ascii_case("xshm") {
+        Some("X11".to_string())
+    } else if cap_part.eq_ignore_ascii_case("mediaprojection") {
+        Some("MediaProjection".to_string())
+    } else if cap_part.eq_ignore_ascii_case("replaykit") {
+        Some("ReplayKit".to_string())
+    } else if cap_part.eq_ignore_ascii_case("fake") || cap_part.starts_with("fake(") {
+        Some("Fake".to_string())
+    } else {
+        Some(cap_part.to_string())
+    }
+}
+
+/// 根据当前激活编码器、编码能力表与硬件媒体激活标志，精确判定当前是否使用硬件编码。
+pub(super) fn resolve_host_encoder_hardware(
+    active_codec: rc_encode::Codec,
+    encode_caps: &[rc_pipeline::CodecCapability],
+    hardware_media_active: bool,
+) -> Option<bool> {
+    if !hardware_media_active {
+        return Some(false);
+    }
+    if let Some(cap) = encode_caps.iter().find(|c| c.codec == active_codec) {
+        Some(cap.hardware)
+    } else {
+        Some(true)
+    }
+}
+
+/// 编码当前被控端 `DisplayControlMsg::Capabilities` 载荷（含非对称能力明细、扩展标志位声明、权威编解码代次、静止补帧流纪元、算力自适应状态及采集/硬编明细）。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn encode_host_display_caps(
     host: &HostSession,
@@ -280,13 +337,17 @@ pub(super) fn encode_host_display_caps(
     hardware_media_active: bool,
     still_stream_epoch: u64,
     adaptive: &AdaptiveCapsMeta,
+    capture_backend: Option<String>,
 ) -> Option<Vec<u8>> {
     let cur = host.negotiated()?;
     let tier = ResolutionTier::from_dimensions(cur.width, cur.height);
     let max_fps = host.caps().fps.max(1);
-    let current_codec = Some(host.active_codec().as_str().to_string());
+    let active_codec = host.active_codec();
+    let current_codec = Some(active_codec.as_str().to_string());
     let supported_codecs = host_supported_codecs(negotiator, tier, hevc_available);
     let encode_caps = negotiator.host_encode_caps().to_vec();
+    let encoder_hardware =
+        resolve_host_encoder_hardware(active_codec, &encode_caps, hardware_media_active);
     let decode_caps = codec_selector::cached_or_platform_decode_caps(hardware_media_active);
     let refinement_caps = Some(codec_selector::cached_or_platform_refinement_caps(
         hardware_media_active,
@@ -318,6 +379,8 @@ pub(super) fn encode_host_display_caps(
         requested_width: adaptive.requested_width,
         requested_height: adaptive.requested_height,
         requested_fps: adaptive.requested_fps,
+        capture_backend,
+        encoder_hardware,
     })
 }
 

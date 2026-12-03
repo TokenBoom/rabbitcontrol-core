@@ -420,10 +420,14 @@ impl ActiveRelayInterrupt {
 
 pub(super) struct RelayInterruptSlotGuard<'a> {
     pub(super) slot: &'a Mutex<Option<ActiveRelayInterrupt>>,
+    pub(super) session_cancel: Arc<AtomicBool>,
 }
 
 impl Drop for RelayInterruptSlotGuard<'_> {
     fn drop(&mut self) {
+        // 先置位会话取消标志再加锁清空槽位，保证任何迟到的中继建连线程拿锁检查时必然观察到已取消，
+        // 绝不会覆盖后续新会话写入的中断句柄。
+        self.session_cancel.store(true, Ordering::Release);
         *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }

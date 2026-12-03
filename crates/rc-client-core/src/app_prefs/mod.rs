@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::display_ctrl::base64_encode;
 
+pub use crate::codec_selector::{parse_user_codec_pref, CodecSelectionPref};
 use defaults::CLIENT_LOCK_PBKDF2_ITERS;
 pub use defaults::{
     recommended_auto_bitrate_bps, AppPrefs, ConnectionMode, DeviceSnapshotRecord,
@@ -90,6 +91,10 @@ pub struct StreamPrefsPatch {
     pub lock_on_exit: Option<bool>,
     /// 可选「静止画面无损文字锐化补帧」开关。
     pub still_refinement_enabled: Option<bool>,
+    /// 可选编解码选型偏好模式（`"auto"` / `"office_clear"` / `"ultra_low_latency"`）。
+    pub codec_selection_pref: Option<String>,
+    /// 可选远控连接路由策略（`"auto"` / `"p2p_only"` / `"tcp_relay"`）。
+    pub connection_mode: Option<String>,
 }
 
 /// 被控端防窥模式与静音偏好的增量补丁。
@@ -261,6 +266,21 @@ impl AppPrefs {
             }
         };
 
+        let next_codec_pref = match patch.codec_selection_pref {
+            Some(ref raw) => Some(parse_user_codec_pref(raw).ok_or_else(|| {
+                format!(
+                    "无效编解码选型模式：{raw:?}（允许 auto / office_clear / ultra_low_latency）"
+                )
+            })?),
+            None => None,
+        };
+        let next_connection_mode = match patch.connection_mode {
+            Some(ref raw) => Some(ConnectionMode::parse_lossy(raw).ok_or_else(|| {
+                format!("无效连接路由模式：{raw:?}（允许 auto / p2p_only / tcp_relay）")
+            })?),
+            None => None,
+        };
+
         if let Some(preset) = patch.bitrate_preset {
             self.bitrate_preset = preset;
         }
@@ -282,6 +302,12 @@ impl AppPrefs {
         }
         if let Some(enabled) = patch.still_refinement_enabled {
             self.still_refinement_enabled = enabled;
+        }
+        if let Some(pref) = next_codec_pref {
+            self.codec_selection_pref = pref;
+        }
+        if let Some(mode) = next_connection_mode {
+            self.connection_mode = mode;
         }
         Ok(())
     }
