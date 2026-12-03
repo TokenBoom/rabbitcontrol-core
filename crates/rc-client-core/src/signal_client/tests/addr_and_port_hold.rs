@@ -308,6 +308,7 @@ fn shared_state_current_effective_lan_addrs_and_clear_active_writer() {
         device_status_events: Mutex::new(VecDeque::new()),
         control_state_events: Mutex::new(VecDeque::new()),
         force_disconnect_requests: Mutex::new(VecDeque::new()),
+        connect_cancel_events: Mutex::new(VecDeque::new()),
         latest_control_state: Mutex::new(Vec::new()),
         kicked_reasons: Mutex::new(VecDeque::new()),
         pending_connects: Mutex::new(HashMap::new()),
@@ -462,6 +463,7 @@ fn persistent_udp_probe_invalid_target_returns_none_and_clears_local_udp_port() 
         device_status_events: Mutex::new(VecDeque::new()),
         control_state_events: Mutex::new(VecDeque::new()),
         force_disconnect_requests: Mutex::new(VecDeque::new()),
+        connect_cancel_events: Mutex::new(VecDeque::new()),
         latest_control_state: Mutex::new(Vec::new()),
         kicked_reasons: Mutex::new(VecDeque::new()),
         pending_connects: Mutex::new(HashMap::new()),
@@ -940,7 +942,9 @@ fn aux_pair_burst_uses_anonymous_device_id_to_avoid_overwriting_primary_mapping(
         UDP_PROBE_LEN,
         "m3 must use echo-only RCSP v1 without leaking device token"
     );
-    assert_eq!(nat_profile.lock().unwrap().nat_type, NatType::ApdmRandom);
+    let prof = nat_profile.lock().unwrap().clone();
+    assert_eq!(prof.nat_type, NatType::ApdmSeq);
+    assert_eq!(prof.port_delta, Some(1));
     drop(probe);
 }
 

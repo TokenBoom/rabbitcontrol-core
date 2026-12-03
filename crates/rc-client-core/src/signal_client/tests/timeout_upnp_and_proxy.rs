@@ -336,6 +336,7 @@ fn upnp_external_addr_injected_into_effective_lan_addrs_with_dedup_cap_and_heart
         device_status_events: Mutex::new(VecDeque::new()),
         control_state_events: Mutex::new(VecDeque::new()),
         force_disconnect_requests: Mutex::new(VecDeque::new()),
+        connect_cancel_events: Mutex::new(VecDeque::new()),
         latest_control_state: Mutex::new(Vec::new()),
         kicked_reasons: Mutex::new(VecDeque::new()),
         pending_connects: Mutex::new(HashMap::new()),

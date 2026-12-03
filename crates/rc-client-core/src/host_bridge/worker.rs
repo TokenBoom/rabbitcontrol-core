@@ -15,8 +15,9 @@ use super::pipeline_factory::{
     host_hardware_display_max_fps, BuiltUiHost, HostListener,
 };
 use super::queues::{
-    drain_idle_force_disconnect_and_reconcile, emit_peer_connected, lan_stale_signal_cutoff,
-    BoundedHostUpdateQueue, BoundedRelayIncomingQueue, PersistentOwnerTerminals,
+    drain_connect_cancels_and_match, drain_idle_force_disconnect_and_reconcile,
+    emit_peer_connected, lan_stale_signal_cutoff, BoundedHostUpdateQueue,
+    BoundedRelayIncomingQueue, PersistentOwnerTerminals,
 };
 use super::session_loop::drive_ui_host_session_with_switch_and_tracking;
 use super::transport_dial::{
@@ -257,6 +258,11 @@ impl HostWorkerCtx {
             self.owner_terminals
                 .sync_auth_and_poll(Some(self.auth_state.as_ref()));
             let _ = drain_idle_force_disconnect_and_reconcile(Some(&self.opts.signal_client));
+            let _ = drain_connect_cancels_and_match(
+                Some(&self.opts.signal_client),
+                &self.incoming_relay,
+                None,
+            );
             if let Some(incoming) = self
                 .incoming_relay
                 .pop_ready(RELAY_INCOMING_TTL, Duration::from_millis(180))
@@ -433,6 +439,11 @@ impl HostWorkerCtx {
             self.owner_terminals
                 .sync_auth_and_poll(Some(self.auth_state.as_ref()));
             let _ = drain_idle_force_disconnect_and_reconcile(Some(&self.opts.signal_client));
+            let _ = drain_connect_cancels_and_match(
+                Some(&self.opts.signal_client),
+                &self.incoming_relay,
+                None,
+            );
             if let Some(incoming) = self
                 .incoming_relay
                 .pop_ready(RELAY_INCOMING_TTL, Duration::from_millis(180))
@@ -461,6 +472,11 @@ impl HostWorkerCtx {
             self.owner_terminals
                 .sync_auth_and_poll(Some(self.auth_state.as_ref()));
             let _ = drain_idle_force_disconnect_and_reconcile(Some(&self.opts.signal_client));
+            let _ = drain_connect_cancels_and_match(
+                Some(&self.opts.signal_client),
+                &self.incoming_relay,
+                None,
+            );
             if let Some(incoming) = self
                 .incoming_relay
                 .pop_ready(RELAY_INCOMING_TTL, Duration::from_millis(180))
@@ -545,6 +561,13 @@ impl HostWorkerCtx {
                             } = *built;
                             streaming_started.store(true, Ordering::Release);
                             emit_peer_connected(&host, &peer_label, &self.updates);
+                            let (hint_name, hint_hostname, hint_os) = mtls_peer_did
+                                .as_deref()
+                                .map(|did| {
+                                    self.incoming_relay
+                                        .peer_meta_hint_for(did, RELAY_INCOMING_TTL)
+                                })
+                                .unwrap_or((None, None, None));
                             let outcome = drive_ui_host_session_with_switch_and_tracking(
                                 &mut host,
                                 &clock,
@@ -576,9 +599,9 @@ impl HostWorkerCtx {
                                     peer_hints: ActiveControllerPeerHints {
                                         session_id_hint: None,
                                         relay_peer_id: None,
-                                        relay_peer_name: None,
-                                        relay_peer_hostname: None,
-                                        relay_peer_os: None,
+                                        relay_peer_name: hint_name,
+                                        relay_peer_hostname: hint_hostname,
+                                        relay_peer_os: hint_os,
                                         mtls_peer_did: mtls_peer_did.clone(),
                                         remote_addr: peer_label,
                                     },

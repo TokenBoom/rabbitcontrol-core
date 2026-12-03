@@ -17,14 +17,14 @@ use crate::upnp::{UpnpMappingLease, UpnpStatus};
 use super::addr::effective_lan_addrs;
 use super::transport::SignalWriter;
 use super::types::{
-    ActiveControllerSummary, DeviceStatusEvent, DeviceWolCapabilityEvent, ForceDisconnectEvent,
-    OutgoingSignalMsg, PendingConnect, RelayIncoming, SignalClientOptions, SleepWake,
-    TcpPunchCoordIncoming, TcpPunchRequestIncoming, TokenProvider, TokenRefresher, WolAckResult,
-    ASSIST_FALSE, ASSIST_TRUE, ASSIST_UNSET, DEVICE_STATUS_QUEUE_CAP, INCOMING_QUEUE_CAP,
-    KICKED_REASON_QUEUE_CAP, MAX_LAN_ADDRS, MAX_LAN_ADDR_BYTES, REMOTE_CTRL_FALSE,
-    REMOTE_CTRL_TRUE, REMOTE_CTRL_UNSET, STATUS_QUEUE_CAP, TCP_PUNCH_COORD_MAP_CAP,
-    TCP_PUNCH_ENTRY_TTL, TCP_PUNCH_REQUEST_QUEUE_CAP, TIMEOUT_RECONNECT_ACTIVITY_GRACE,
-    TIMEOUT_RECONNECT_COOLDOWN, WOL_FALSE, WOL_TRUE, WOL_UNSET,
+    ActiveControllerSummary, ConnectCancelEvent, DeviceStatusEvent, DeviceWolCapabilityEvent,
+    ForceDisconnectEvent, OutgoingSignalMsg, PendingConnect, RelayIncoming, SignalClientOptions,
+    SleepWake, TcpPunchCoordIncoming, TcpPunchRequestIncoming, TokenProvider, TokenRefresher,
+    WolAckResult, ASSIST_FALSE, ASSIST_TRUE, ASSIST_UNSET, CONNECT_CANCEL_QUEUE_CAP,
+    DEVICE_STATUS_QUEUE_CAP, INCOMING_QUEUE_CAP, KICKED_REASON_QUEUE_CAP, MAX_LAN_ADDRS,
+    MAX_LAN_ADDR_BYTES, REMOTE_CTRL_FALSE, REMOTE_CTRL_TRUE, REMOTE_CTRL_UNSET, STATUS_QUEUE_CAP,
+    TCP_PUNCH_COORD_MAP_CAP, TCP_PUNCH_ENTRY_TTL, TCP_PUNCH_REQUEST_QUEUE_CAP,
+    TIMEOUT_RECONNECT_ACTIVITY_GRACE, TIMEOUT_RECONNECT_COOLDOWN, WOL_FALSE, WOL_TRUE, WOL_UNSET,
 };
 use super::udp_probe::{record_rtt_sample_into, PersistentUdpProbe};
 
@@ -41,6 +41,7 @@ pub(super) struct SharedState {
     pub(super) device_status_events: Mutex<VecDeque<DeviceStatusEvent>>,
     pub(super) control_state_events: Mutex<VecDeque<(String, Vec<ActiveControllerSummary>)>>,
     pub(super) force_disconnect_requests: Mutex<VecDeque<ForceDisconnectEvent>>,
+    pub(super) connect_cancel_events: Mutex<VecDeque<ConnectCancelEvent>>,
     pub(super) latest_control_state: Mutex<Vec<ActiveControllerSummary>>,
     pub(super) kicked_reasons: Mutex<VecDeque<String>>,
     pub(super) pending_connects: Mutex<HashMap<String, PendingConnect>>,
@@ -228,6 +229,7 @@ impl SharedState {
             device_status_events: Mutex::new(VecDeque::new()),
             control_state_events: Mutex::new(VecDeque::new()),
             force_disconnect_requests: Mutex::new(VecDeque::new()),
+            connect_cancel_events: Mutex::new(VecDeque::new()),
             latest_control_state: Mutex::new(Vec::new()),
             kicked_reasons: Mutex::new(VecDeque::new()),
             pending_connects: Mutex::new(HashMap::new()),
@@ -501,6 +503,31 @@ impl SharedState {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if q.len() >= STATUS_QUEUE_CAP {
+            q.pop_front();
+        }
+        q.push_back(ev);
+    }
+
+    pub(super) fn push_connect_cancel(&self, ev: ConnectCancelEvent) {
+        let sid = ev.session_id.trim();
+        if sid.is_empty() {
+            return;
+        }
+        // 两把叶锁严格顺序独立获取与释放，绝不嵌套持锁：
+        // 1) 同步移除尚未被消费的同 `session_id` 入站会话，避免已取消请求继续进入建连竞赛；
+        {
+            let mut inc = self.incoming.lock().unwrap_or_else(|e| e.into_inner());
+            inc.retain(|item| item.session_id != sid);
+        }
+        // 2) 写入有界取消事件队列（容量 64，去重、满载丢最旧），供正在 `race_incoming_hello` 中的 Host 立即中止。
+        let mut q = self
+            .connect_cancel_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if q.iter().any(|existing| existing.session_id == sid) {
+            return;
+        }
+        if q.len() >= CONNECT_CANCEL_QUEUE_CAP {
             q.pop_front();
         }
         q.push_back(ev);

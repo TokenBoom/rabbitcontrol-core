@@ -1322,3 +1322,52 @@ fn quic_transport_reports_local_and_remote_addrs_over_loopback() {
     assert_eq!(h_local, host_addr);
     assert_eq!(h_remote, client_addr);
 }
+
+#[test]
+fn infer_local_ip_and_wildcard_bound_quic_transport_never_return_unspecified_over_loopback() {
+    let inferred = super::infer_local_ip_for_remote("127.0.0.1:4433".parse().unwrap())
+        .expect("route lookup for 127.0.0.1 must yield local IP");
+    assert!(!inferred.is_unspecified());
+    assert_eq!(
+        inferred,
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    );
+
+    const CERT_PEM: &str = include_str!("../../tests/certs/server-cert.pem");
+    const KEY_PEM: &str = include_str!("../../tests/certs/server-key.pem");
+
+    let ident = Identity::from_pem(CERT_PEM, KEY_PEM).expect("identity");
+    let certs = Identity::certs_from_pem(CERT_PEM).expect("certs");
+
+    let host_ep = QuicEndpoint::new(
+        &NetConfig::new(Role::Host, "127.0.0.1:0".parse().unwrap()),
+        &ident,
+    )
+    .expect("host ep");
+    let host_addr = host_ep.local_addr().expect("host local_addr");
+
+    // 绑定 0.0.0.0:0 模拟 macOS 等平台未指定具体绑定 IP 的控制端 UDP socket。
+    let client_ep = QuicEndpoint::new(
+        &NetConfig::new(Role::Controller, "0.0.0.0:0".parse().unwrap()),
+        &ident,
+    )
+    .expect("client ep");
+    let client_bound_port = client_ep.local_addr().expect("client bound addr").port();
+
+    let host_thread = std::thread::spawn(move || host_ep.accept(Duration::from_secs(5)));
+    let client = client_ep
+        .connect(host_addr, &certs, "localhost", Duration::from_secs(5))
+        .expect("client connect");
+    let _host = host_thread.join().expect("host join").expect("host accept");
+
+    let c_local = Transport::local_addr(&client).expect("client local_addr");
+    assert!(
+        !c_local.ip().is_unspecified(),
+        "wildcard-bound QuicTransport::local_addr must not return unspecified IP, got {c_local}"
+    );
+    assert_eq!(
+        c_local.ip(),
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    );
+    assert_eq!(c_local.port(), client_bound_port);
+}

@@ -730,8 +730,6 @@ pub fn classify_session_reason(reason: &str, platform: ErrorPlatform) -> UiError
         || lower.contains("unauthorized")
     {
         codes::SESSION_AUTH_REJECTED
-    } else if trimmed.contains("仅 P2P") || lower.contains("p2p") && trimmed.contains("失败") {
-        codes::NETWORK_P2P_FAILED
     } else if trimmed.contains("端到端加密") || trimmed.contains("e2ee") || lower.contains("e2ee")
     {
         codes::RELAY_E2EE_FAILED
@@ -747,15 +745,19 @@ pub fn classify_session_reason(reason: &str, platform: ErrorPlatform) -> UiError
         || lower.contains("dns")
     {
         codes::NETWORK_DNS_FAILED
-    } else if trimmed.contains("未响应中继配对")
-        || (trimmed.contains("中继") && trimmed.contains("配对超时"))
+    } else if !trimmed.contains("仅 P2P")
+        && (trimmed.contains("未响应中继配对")
+            || (trimmed.contains("中继") && trimmed.contains("配对超时")))
     {
         codes::RELAY_PAIR_TIMEOUT
-    } else if trimmed.contains("中继") && (trimmed.contains("拒绝") || trimmed.contains("令牌"))
+    } else if !trimmed.contains("仅 P2P")
+        && trimmed.contains("中继")
+        && (trimmed.contains("拒绝") || trimmed.contains("令牌"))
     {
         codes::RELAY_PAIR_REJECTED
-    } else if trimmed.contains("无法连接中继服务器")
-        || (trimmed.contains("中继") && trimmed.contains("失败"))
+    } else if !trimmed.contains("仅 P2P")
+        && (trimmed.contains("无法连接中继服务器")
+            || (trimmed.contains("中继") && trimmed.contains("失败")))
     {
         codes::RELAY_CONNECT_FAILED
     } else if trimmed.contains("解码失败") || lower.contains("decode") {
@@ -765,6 +767,8 @@ pub fn classify_session_reason(reason: &str, platform: ErrorPlatform) -> UiError
         codes::SESSION_PROTOCOL_MISMATCH
     } else if trimmed.contains("握手") || lower.contains("handshake") {
         codes::SESSION_HANDSHAKE_FAILED
+    } else if trimmed.contains("仅 P2P") || (lower.contains("p2p") && trimmed.contains("失败")) {
+        codes::NETWORK_P2P_FAILED
     } else if trimmed.contains("超时") || lower.contains("timeout") || lower.contains("timed out")
     {
         codes::NETWORK_TIMEOUT

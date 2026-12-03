@@ -453,3 +453,54 @@ fn classify_target_in_session_and_preempted_errors() {
     assert_eq!(preempted_zh.code, codes::SESSION_PREEMPTED);
     assert!(!preempted_zh.retryable);
 }
+
+#[test]
+fn classify_session_reason_p2p_only_prefix_does_not_shadow_specific_errors() {
+    let tls_err = classify_session_reason(
+        "P2P 直连失败（当前为「仅 P2P」模式，未回退中继）：TLS 证书校验失败 (unknown ca)",
+        ErrorPlatform::Macos,
+    );
+    assert_eq!(tls_err.code, codes::PKI_MTLS_VERIFY_FAILED);
+    assert!(tls_err
+        .detail
+        .as_deref()
+        .is_some_and(|d| d.contains("TLS 证书校验失败")));
+
+    let e2ee_err = classify_session_reason(
+        "P2P 直连失败（当前为「仅 P2P」模式，未回退中继）：端到端加密 (E2EE) 协商失败",
+        ErrorPlatform::Macos,
+    );
+    assert_eq!(e2ee_err.code, codes::RELAY_E2EE_FAILED);
+
+    let dns_err = classify_session_reason(
+        "P2P 直连失败（当前为「仅 P2P」模式，未回退中继）：无法解析目标主机 DNS",
+        ErrorPlatform::Macos,
+    );
+    assert_eq!(dns_err.code, codes::NETWORK_DNS_FAILED);
+
+    let proto_err = classify_session_reason(
+        "P2P 直连失败（当前为「仅 P2P」模式，未回退中继）：协议版本不匹配 (protocol mismatch)",
+        ErrorPlatform::Macos,
+    );
+    assert_eq!(proto_err.code, codes::SESSION_PROTOCOL_MISMATCH);
+
+    let hs_err = classify_session_reason(
+        "P2P 直连失败（当前为「仅 P2P」模式，未回退中继）：UDP LAN 握手前连接断开",
+        ErrorPlatform::Macos,
+    );
+    assert_eq!(hs_err.code, codes::SESSION_HANDSHAKE_FAILED);
+
+    // 纯各阶段超时（含「未回退中继」与「超时」关键字）仍须精准归类为 NETWORK_P2P_FAILED，
+    // 既不得被「中继+失败」误判为 RELAY_CONNECT_FAILED，也不得被泛化为 NETWORK_TIMEOUT，同时完整保留 detail。
+    let pure_p2p_timeout = classify_session_reason(
+        "P2P 直连失败（当前为「仅 P2P」模式，未回退中继）：LAN 300ms 超时；TCP P2P 4000ms 超时",
+        ErrorPlatform::Macos,
+    );
+    assert_eq!(pure_p2p_timeout.code, codes::NETWORK_P2P_FAILED);
+    assert_eq!(
+        pure_p2p_timeout.detail.as_deref(),
+        Some(
+            "P2P 直连失败（当前为「仅 P2P」模式，未回退中继）：LAN 300ms 超时；TCP P2P 4000ms 超时"
+        )
+    );
+}

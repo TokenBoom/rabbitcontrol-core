@@ -69,6 +69,32 @@ pub struct DeviceHardwareInfo {
     pub gpu_model: String,
 }
 
+/// 判断是否为 Android/iOS/macOS 等系统隐私限制返回的占位假 MAC（`02:00:00:00:00:00`）。
+fn is_placeholder_mac(raw: &str) -> bool {
+    let bytes = raw.trim().as_bytes();
+    if bytes.len() != 17 {
+        return false;
+    }
+    let is_sep = |b: u8| b == b':' || b == b'-';
+    bytes[0] == b'0'
+        && bytes[1] == b'2'
+        && is_sep(bytes[2])
+        && bytes[3] == b'0'
+        && bytes[4] == b'0'
+        && is_sep(bytes[5])
+        && bytes[6] == b'0'
+        && bytes[7] == b'0'
+        && is_sep(bytes[8])
+        && bytes[9] == b'0'
+        && bytes[10] == b'0'
+        && is_sep(bytes[11])
+        && bytes[12] == b'0'
+        && bytes[13] == b'0'
+        && is_sep(bytes[14])
+        && bytes[15] == b'0'
+        && bytes[16] == b'0'
+}
+
 impl DeviceHardwareInfo {
     /// 判断全部硬件信息字段是否均为空或 `0`。
     pub fn is_empty(&self) -> bool {
@@ -79,11 +105,15 @@ impl DeviceHardwareInfo {
             && self.gpu_model.trim().is_empty()
     }
 
-    /// 清洗并裁剪硬件字段，确保满足服务端 UTF-8 字节上限、无控制字符/`\0` 及 `total_memory_mb <= i64::MAX` 约束。
+    /// 清洗并裁剪硬件字段，确保满足服务端 UTF-8 字节上限、无控制字符/`\0`、拦截占位假 MAC 及 `total_memory_mb <= i64::MAX` 约束。
     pub fn sanitized(&self) -> Self {
+        let mut mac_address = sanitize_text_field(&self.mac_address, MAX_MAC_ADDRESS_BYTES);
+        if is_placeholder_mac(&mac_address) {
+            mac_address.clear();
+        }
         Self {
             cpu_model: sanitize_text_field(&self.cpu_model, MAX_CPU_MODEL_BYTES),
-            mac_address: sanitize_text_field(&self.mac_address, MAX_MAC_ADDRESS_BYTES),
+            mac_address,
             total_memory_mb: self.total_memory_mb.min(MAX_TOTAL_MEMORY_MB),
             os_version: sanitize_text_field(&self.os_version, MAX_OS_VERSION_BYTES),
             gpu_model: sanitize_text_field(&self.gpu_model, MAX_GPU_MODEL_BYTES),

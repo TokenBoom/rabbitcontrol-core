@@ -53,7 +53,7 @@ mod workers;
 #[cfg(test)]
 mod tests;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
@@ -920,20 +920,43 @@ impl Transport for QuicTransport {
 
     fn local_addr(&self) -> Option<SocketAddr> {
         let bound = self._endpoint_closer.0.local_addr().ok();
-        match (
-            self.conn.local_ip().filter(|ip| !ip.is_unspecified()),
-            bound,
-        ) {
-            (Some(ip), Some(addr)) => Some(SocketAddr::new(ip, addr.port())),
-            (Some(ip), None) => Some(SocketAddr::new(ip, 0)),
-            (None, Some(addr)) => Some(addr),
-            (None, None) => None,
+        let port = bound.map_or(0, |addr| addr.port());
+        if let Some(ip) = self.conn.local_ip().filter(|ip| !ip.is_unspecified()) {
+            return Some(SocketAddr::new(ip, port));
         }
+        if let Some(addr) = bound.filter(|addr| !addr.ip().is_unspecified()) {
+            return Some(addr);
+        }
+        if let Some(ip) = infer_local_ip_for_remote(self.conn.remote_address()) {
+            return Some(SocketAddr::new(ip, port));
+        }
+        bound
     }
 
     fn remote_addr(&self) -> Option<SocketAddr> {
         Some(self.conn.remote_address())
     }
+}
+
+/// 通过临时 UDP socket `connect` 查询内核路由表推导去往 `remote` 的本地出口 IP（零发包、零 DNS）。
+fn infer_local_ip_for_remote(remote: SocketAddr) -> Option<IpAddr> {
+    let target = match remote {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::new(IpAddr::V4(v4), v6.port()),
+            None => remote,
+        },
+        SocketAddr::V4(_) => remote,
+    };
+    let bind_addr = match target {
+        SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+    };
+    let sock = UdpSocket::bind(bind_addr).ok()?;
+    sock.connect(target).ok()?;
+    sock.local_addr()
+        .ok()
+        .map(|addr| addr.ip())
+        .filter(|ip| !ip.is_unspecified())
 }
 
 impl Drop for QuicTransport {

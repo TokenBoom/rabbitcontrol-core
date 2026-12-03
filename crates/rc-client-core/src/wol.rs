@@ -25,6 +25,9 @@ pub const WOL_SEND_REPEATS: usize = 2;
 /// 规范单播 MAC 地址文本长度（`"aa:bb:cc:dd:ee:ff"` = 17 字节）。
 const MAC_ADDR_TEXT_LEN: usize = 17;
 
+/// Android/iOS/macOS 等系统在无权限或隐私限制下返回的占位假 MAC（`02:00:00:00:00:00`）。
+const PLACEHOLDER_MAC_BYTES: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x00];
+
 fn hex_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -39,7 +42,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
 /// 规则与 `rabbitcontrol-server` 完全一致：
 /// - 接受 `:` 或 `-` 分隔（禁止混用分隔符）；
 /// - 拒绝控制字符/NUL、长度非 17、非十六进制字符；
-/// - 拒绝全零（`00:00:00:00:00:00`）、广播（`ff:ff:ff:ff:ff:ff`）与多播（`(b0 & 0x01) != 0`）。
+/// - 拒绝全零（`00:00:00:00:00:00`）、广播（`ff:ff:ff:ff:ff:ff`）、系统隐私占位假 MAC（`02:00:00:00:00:00`）与多播（`(b0 & 0x01) != 0`）。
 pub fn parse_mac_addr_bytes(raw: &str) -> Option<[u8; 6]> {
     if raw.contains('\0') || raw.chars().any(char::is_control) {
         return None;
@@ -63,7 +66,11 @@ pub fn parse_mac_addr_bytes(raw: &str) -> Option<[u8; 6]> {
         let lo = hex_nibble(bytes[base + 1])?;
         *slot = (hi << 4) | lo;
     }
-    if octets == [0u8; 6] || octets == [0xFFu8; 6] || (octets[0] & 0x01) != 0 {
+    if octets == [0u8; 6]
+        || octets == [0xFFu8; 6]
+        || octets == PLACEHOLDER_MAC_BYTES
+        || (octets[0] & 0x01) != 0
+    {
         return None;
     }
     Some(octets)

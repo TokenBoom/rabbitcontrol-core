@@ -319,3 +319,43 @@ fn display_max_refresh_hz_default_and_scoped_thread_local_override() {
     assert_eq!(display_max_refresh_hz(None), None);
     assert_eq!(display_max_refresh_hz(Some(10)), None);
 }
+
+#[test]
+fn placeholder_mac_is_rejected_in_wol_and_cleared_in_hardware_info() {
+    use crate::wol::{normalize_mac_addr, parse_mac_addr_bytes};
+
+    // 精确拦截 Android/iOS/macOS 隐私占位假 MAC 02:00:00:00:00:00（冒号与短横线形式）
+    assert_eq!(normalize_mac_addr("02:00:00:00:00:00"), None);
+    assert_eq!(normalize_mac_addr("02-00-00-00-00-00"), None);
+    assert_eq!(parse_mac_addr_bytes("  02:00:00:00:00:00  "), None);
+    assert_eq!(parse_mac_addr_bytes("02-00-00-00-00-00"), None);
+
+    // 其他 02:xx:... 合法本地管理单播 MAC 必须继续放行
+    assert_eq!(
+        normalize_mac_addr("02:11:22:33:44:55"),
+        Some("02:11:22:33:44:55".to_string())
+    );
+    assert_eq!(
+        normalize_mac_addr("02-11-22-33-44-55"),
+        Some("02:11:22:33:44:55".to_string())
+    );
+
+    // DeviceHardwareInfo::sanitized() 清空占位假 MAC，保留合法本地管理 MAC
+    for fake in [
+        "02:00:00:00:00:00",
+        "02-00-00-00-00-00",
+        "  02:00:00:00:00:00\r\n",
+    ] {
+        let info = DeviceHardwareInfo {
+            mac_address: fake.to_string(),
+            ..Default::default()
+        };
+        assert_eq!(info.sanitized().mac_address, "");
+    }
+
+    let valid_laa = DeviceHardwareInfo {
+        mac_address: "02:11:22:33:44:55".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(valid_laa.sanitized().mac_address, "02:11:22:33:44:55");
+}

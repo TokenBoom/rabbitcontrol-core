@@ -44,6 +44,8 @@ pub(super) const STATUS_QUEUE_CAP: usize = 32;
 pub(super) const DEVICE_STATUS_QUEUE_CAP: usize = 128;
 /// 踢线原因通知队列最大容量（满载丢最旧）。
 pub(super) const KICKED_REASON_QUEUE_CAP: usize = 16;
+/// 入站建连取消事件队列最大容量（满载丢最旧，防止风暴与内存增长）。
+pub(super) const CONNECT_CANCEL_QUEUE_CAP: usize = 64;
 /// 入站 TCP P2P 打洞请求队列最大容量（满载先清过期再丢最旧）。
 pub(super) const TCP_PUNCH_REQUEST_QUEUE_CAP: usize = 32;
 /// 待消费 TCP P2P 打洞协调消息表最大容量（满载先清过期再驱逐最旧）。
@@ -128,6 +130,16 @@ pub struct ForceDisconnectEvent {
     /// 可选指定断开的会话 ID（`None` 表示不按会话过滤；与 `controller_device_id` 均为 `None` 时断开全部）。
     #[serde(default)]
     pub session_id: Option<String>,
+}
+
+/// 服务端转发的建连取消事件（控制端放弃或取消建连竞赛时通知被控端立即中止在途打洞/中继拨号）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ConnectCancelEvent {
+    /// 被取消的信令会话标识。
+    pub session_id: String,
+    /// 可选目标被控端 9 位设备码。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
 }
 
 /// 服务端推送的入站中继会话请求（本端作为被控端 `host` 接收）。
@@ -581,6 +593,13 @@ pub(super) enum OutgoingSignalMsg {
         #[serde(skip_serializing_if = "Option::is_none")]
         nat_port_range: Option<[u16; 2]>,
         takeover: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        connection_mode: Option<String>,
+    },
+    ConnectCancel {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_id: Option<String>,
     },
     RelayAlloc {
         target_id: String,
@@ -715,6 +734,7 @@ pub(super) enum IncomingSignalMsg {
         start_after_ms: Option<u16>,
         #[serde(default)]
         relay_fallback_after_ms: Option<u16>,
+        #[serde(default)]
         relay_token: String,
         #[serde(default)]
         relay_addr: String,
@@ -724,6 +744,11 @@ pub(super) enum IncomingSignalMsg {
         is_owner_connection: bool,
         #[serde(default)]
         takeover: bool,
+    },
+    ConnectCancel {
+        session_id: String,
+        #[serde(default)]
+        target_id: Option<String>,
     },
     RelayReady {
         session_id: String,

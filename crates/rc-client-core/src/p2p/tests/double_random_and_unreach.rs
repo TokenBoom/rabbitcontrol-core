@@ -696,3 +696,131 @@ fn format_punch_all_unreachable_error_includes_prefix_diagnostics_and_target_tru
     assert!(truncated_err.contains(",+2)"));
     assert!(truncated_err.contains("local=54321(want=54320) rx=1"));
 }
+
+#[test]
+fn multi_exit_fixed_port_and_bucketed_seq_avoid_double_random_truncation() {
+    use crate::nat::{classify_nat_samples, NatProbeSamples};
+
+    let (multi_exit_nat, multi_exit_delta, multi_exit_range) =
+        classify_nat_samples(&NatProbeSamples {
+            primary: Some("103.116.123.100:53279".parse().unwrap()),
+            secondary: Some("103.116.123.196:53279".parse().unwrap()),
+            aux_primary: Some("103.116.123.100:52637".parse().unwrap()),
+            aux_secondary: Some("103.116.123.196:52637".parse().unwrap()),
+            ..Default::default()
+        });
+    assert_eq!(multi_exit_nat, NatType::ConeUnverified);
+    assert_eq!(multi_exit_delta, Some(0));
+
+    let (cgnat_seq_nat, cgnat_seq_delta, cgnat_seq_range) =
+        classify_nat_samples(&NatProbeSamples {
+            primary: Some("223.160.226.11:2472".parse().unwrap()),
+            secondary: Some("223.160.226.11:33712".parse().unwrap()),
+            aux_primary: Some("223.160.226.11:2473".parse().unwrap()),
+            aux_secondary: Some("223.160.226.11:33713".parse().unwrap()),
+            ..Default::default()
+        });
+    assert_eq!(cgnat_seq_nat, NatType::ApdmSeq);
+    assert_eq!(cgnat_seq_delta, Some(1));
+
+    // 真实案例 1：多出口固定端口 (ConeUnverified) <-> 按目标分桶 +1 CGNAT (ApdmSeq)
+    let cone_to_seq_cands = P2pCandidates {
+        session_id: "core12-cone-to-bucketed-seq".to_string(),
+        peer_public_addr: Some("223.160.226.11:2472".to_string()),
+        peer_public_addrs: vec!["223.160.226.11:2472".to_string()],
+        self_nat_type: multi_exit_nat,
+        self_nat_port_delta: multi_exit_delta,
+        self_nat_port_range: multi_exit_range,
+        peer_nat_type: cgnat_seq_nat,
+        peer_nat_port_delta: cgnat_seq_delta,
+        peer_nat_port_range: cgnat_seq_range,
+        ..Default::default()
+    };
+    let cone_targets = parse_candidate_addrs(&cone_to_seq_cands);
+    let cone_strat =
+        select_punch_strategy(P2pRole::Client, &cone_to_seq_cands, &cone_targets, false);
+    assert!(
+        !matches!(cone_strat, PunchStrategy::DirectOnly),
+        "ConeUnverified -> ApdmSeq must not fall back to DirectOnly, got {cone_strat:?}"
+    );
+    assert!(cone_strat.planned_scan_count() > 0);
+    assert_eq!(
+        clamp_punch_timeout(&cone_to_seq_cands, P2P_ONLY_PUNCH_TIMEOUT, None),
+        P2P_ONLY_PUNCH_TIMEOUT
+    );
+
+    let seq_to_cone_cands = P2pCandidates {
+        session_id: "core12-bucketed-seq-to-cone".to_string(),
+        peer_public_addr: Some("103.116.123.100:53279".to_string()),
+        peer_public_addrs: vec![
+            "103.116.123.100:53279".to_string(),
+            "103.116.123.196:53279".to_string(),
+        ],
+        self_nat_type: cgnat_seq_nat,
+        self_nat_port_delta: cgnat_seq_delta,
+        self_nat_port_range: cgnat_seq_range,
+        peer_nat_type: multi_exit_nat,
+        peer_nat_port_delta: multi_exit_delta,
+        peer_nat_port_range: multi_exit_range,
+        ..Default::default()
+    };
+    let seq_targets = parse_candidate_addrs(&seq_to_cone_cands);
+    let seq_strat = select_punch_strategy(P2pRole::Host, &seq_to_cone_cands, &seq_targets, false);
+    assert!(
+        matches!(seq_strat, PunchStrategy::AuxPersistent { aux_count, .. } if aux_count > 0),
+        "ApdmSeq -> ConeUnverified must use AuxPersistent, got {seq_strat:?}"
+    );
+    assert_eq!(
+        clamp_punch_timeout(&seq_to_cone_cands, P2P_ONLY_PUNCH_TIMEOUT, None),
+        P2P_ONLY_PUNCH_TIMEOUT
+    );
+
+    // 真实案例 2：多出口固定端口 (ConeUnverified) <-> 真随机对称 (ApdmRandom)
+    let cone_to_rand_cands = P2pCandidates {
+        session_id: "core12-cone-to-random".to_string(),
+        peer_public_addr: Some("198.51.100.77:40123".to_string()),
+        peer_public_addrs: vec!["198.51.100.77:40123".to_string()],
+        self_nat_type: multi_exit_nat,
+        peer_nat_type: NatType::ApdmRandom,
+        ..Default::default()
+    };
+    let cone_rand_targets = parse_candidate_addrs(&cone_to_rand_cands);
+    let cone_rand_strat = select_punch_strategy(
+        P2pRole::Client,
+        &cone_to_rand_cands,
+        &cone_rand_targets,
+        false,
+    );
+    assert!(matches!(
+        cone_rand_strat,
+        PunchStrategy::TwoWaveConeScan { .. }
+    ));
+    assert!(cone_rand_strat.planned_scan_count() > 0);
+    assert_eq!(
+        clamp_punch_timeout(&cone_to_rand_cands, P2P_ONLY_PUNCH_TIMEOUT, None),
+        P2P_ONLY_PUNCH_TIMEOUT
+    );
+
+    // 真双侧 ApdmRandom 仍保持 DirectOnly + 700ms 快败保护
+    let double_rand_cands = P2pCandidates {
+        session_id: "core12-true-double-random".to_string(),
+        peer_public_addr: Some("198.51.100.77:40123".to_string()),
+        peer_public_addrs: vec!["198.51.100.77:40123".to_string()],
+        self_nat_type: NatType::ApdmRandom,
+        peer_nat_type: NatType::ApdmRandom,
+        ..Default::default()
+    };
+    let double_rand_targets = parse_candidate_addrs(&double_rand_cands);
+    let double_rand_strat = select_punch_strategy(
+        P2pRole::Client,
+        &double_rand_cands,
+        &double_rand_targets,
+        false,
+    );
+    assert!(matches!(double_rand_strat, PunchStrategy::DirectOnly));
+    assert_eq!(double_rand_strat.planned_scan_count(), 0);
+    assert_eq!(
+        clamp_punch_timeout(&double_rand_cands, P2P_ONLY_PUNCH_TIMEOUT, None),
+        DOUBLE_SYMMETRIC_RANDOM_DIRECT_TIMEOUT
+    );
+}

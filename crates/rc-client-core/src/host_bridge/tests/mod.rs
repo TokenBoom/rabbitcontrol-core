@@ -109,16 +109,18 @@ pub(super) use super::transport_dial::{
     spawn_host_tcp_p2p_responder, try_register_connected_relay_interrupt, DialedIncomingTransport,
     EstablishedIncomingHost, HandshakeTransportOutcome, PendingP2pTransport,
 };
-pub(super) use super::transport_worker::{serve_relay_incoming, spawn_initial_relay_dial};
+pub(super) use super::transport_worker::{
+    race_incoming_hello, serve_relay_incoming, spawn_initial_relay_dial,
+};
 pub(super) use super::types::{
     generate_temp_code, host_resume_ttl, ActiveControllerPeerHints, ActiveControllerSession,
-    ActiveRelayInterrupt, AuthRuntimeState, DriveSessionOutcome, HostApprovalPrompt, HostCommand,
-    HostControllerTracking, HostSwitchRuntime, HostTransportKind, HostUpdate, HostWorkerOptions,
-    PasswordState, PreemptDecision, RelayInterruptSlotGuard, SharedActiveControllers,
-    SharedFileTransferDir, SharedSignalClient, SharedWakeGuard, UiHostConfig,
-    AUDIO_RECOVERY_INITIAL_BACKOFF, AUDIO_RECOVERY_MAX_BACKOFF, AUDIO_RECOVERY_MID_BACKOFF,
-    AUDIO_RECOVERY_STABLE_WINDOW, BACKGROUND_P2P_UPGRADE_WINDOW, DEFAULT_HOST_PORT,
-    DEFAULT_RELAY_FIRST_AFTER_MS, DISPLAY_CTRL_QUEUE_CAP, FAKE_ENCODE_COST_US,
+    ActiveRelayInterrupt, ActiveUdpWorkerTracker, AuthRuntimeState, DriveSessionOutcome,
+    HostApprovalPrompt, HostCommand, HostControllerTracking, HostSwitchRuntime, HostTransportKind,
+    HostUpdate, HostWorkerOptions, PasswordState, PreemptDecision, RelayInterruptSlotGuard,
+    SharedActiveControllers, SharedFileTransferDir, SharedSignalClient, SharedWakeGuard,
+    UiHostConfig, AUDIO_RECOVERY_INITIAL_BACKOFF, AUDIO_RECOVERY_MAX_BACKOFF,
+    AUDIO_RECOVERY_MID_BACKOFF, AUDIO_RECOVERY_STABLE_WINDOW, BACKGROUND_P2P_UPGRADE_WINDOW,
+    DEFAULT_HOST_PORT, DEFAULT_RELAY_FIRST_AFTER_MS, DISPLAY_CTRL_QUEUE_CAP, FAKE_ENCODE_COST_US,
     FILE_HOST_WORKER_CHAN_CAP, HOST_ACCEPT_SLICE, HOST_ENCODE_OVERLOAD_TRIP_LIMIT,
     HOST_LAN_RESUME_TTL, HOST_QUIC_HANDSHAKE_TIMEOUT, HOST_REPROBE_MIN_COOLDOWN,
     HOST_UPDATE_CHANNEL_CAP, LAN_STALE_SIGNAL_GRACE, MAX_AUDIO_FRAMES_PER_TICK,

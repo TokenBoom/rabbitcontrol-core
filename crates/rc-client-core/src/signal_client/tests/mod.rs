@@ -44,14 +44,14 @@ pub(super) use super::transport::{
     probe_server_connectivity_with_proxy, should_reset_backoff, DialError, SignalWriter,
 };
 pub(super) use super::types::{
-    ActiveControllerSummary, ConnectGrant, CoordPayload, DeviceStatusEvent,
+    ActiveControllerSummary, ConnectCancelEvent, ConnectGrant, CoordPayload, DeviceStatusEvent,
     DeviceWolCapabilityEvent, ForceDisconnectEvent, IncomingAction, IncomingSignalMsg,
     OutgoingSignalMsg, PendingConnect, RelayIncoming, SignalClientOptions, SignalTiming,
     TcpPunchCoordIncoming, TcpPunchRequestIncoming, TokenProvider, TokenRefresher, WolAckResult,
-    ASSIST_FALSE, ASSIST_TRUE, ASSIST_UNSET, FAST_RECONNECT_DELAY, HEARTBEAT_INTERVAL,
-    MAX_ACTIVE_CONTROLLERS_REPORT, MAX_HOSTNAME_BYTES, MAX_LAN_ADDRS, MAX_LAN_ADDR_BYTES,
-    MAX_SIGNAL_FRAME_LEN, RECONNECT_BACKOFFS, REMOTE_CTRL_FALSE, REMOTE_CTRL_TRUE,
-    REMOTE_CTRL_UNSET, SERVER_ACTIVITY_TIMEOUT, STABLE_CONNECTION_THRESHOLD,
+    ASSIST_FALSE, ASSIST_TRUE, ASSIST_UNSET, CONNECT_CANCEL_QUEUE_CAP, FAST_RECONNECT_DELAY,
+    HEARTBEAT_INTERVAL, MAX_ACTIVE_CONTROLLERS_REPORT, MAX_HOSTNAME_BYTES, MAX_LAN_ADDRS,
+    MAX_LAN_ADDR_BYTES, MAX_SIGNAL_FRAME_LEN, RECONNECT_BACKOFFS, REMOTE_CTRL_FALSE,
+    REMOTE_CTRL_TRUE, REMOTE_CTRL_UNSET, SERVER_ACTIVITY_TIMEOUT, STABLE_CONNECTION_THRESHOLD,
     TCP_PUNCH_COORD_MAP_CAP, TCP_PUNCH_ENTRY_TTL, TCP_PUNCH_REQUEST_QUEUE_CAP,
     TIMEOUT_RECONNECT_ACTIVITY_GRACE, TIMEOUT_RECONNECT_COOLDOWN, WOL_FALSE, WOL_TRUE, WOL_UNSET,
 };

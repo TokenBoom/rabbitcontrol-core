@@ -20,10 +20,11 @@ use super::dispatch::sanitize_active_controllers_for_report;
 use super::shared_state::SharedState;
 use super::transport::random_hex;
 use super::types::{
-    ActiveControllerSummary, ConnectGrant, DeviceStatusEvent, DeviceWolCapabilityEvent,
-    ForceDisconnectEvent, OutgoingSignalMsg, PendingConnect, RelayIncoming, SignalClientOptions,
-    SignalTiming, TcpPunchCoordIncoming, TcpPunchRequestIncoming, WolAckResult, ASSIST_FALSE,
-    ASSIST_TRUE, REMOTE_CTRL_FALSE, REMOTE_CTRL_TRUE, WOL_FALSE, WOL_TRUE,
+    ActiveControllerSummary, ConnectCancelEvent, ConnectGrant, DeviceStatusEvent,
+    DeviceWolCapabilityEvent, ForceDisconnectEvent, OutgoingSignalMsg, PendingConnect,
+    RelayIncoming, SignalClientOptions, SignalTiming, TcpPunchCoordIncoming,
+    TcpPunchRequestIncoming, WolAckResult, ASSIST_FALSE, ASSIST_TRUE, REMOTE_CTRL_FALSE,
+    REMOTE_CTRL_TRUE, WOL_FALSE, WOL_TRUE,
 };
 use super::udp_probe::probe_udp_external_addr_on_interface_keep_socket_inner;
 use super::upnp::spawn_upnp_map_task;
@@ -178,7 +179,19 @@ impl SignalClientHandle {
         timeout: Duration,
         takeover: bool,
     ) -> Result<ConnectGrant, String> {
-        self.request_connect_inner(target_id, timeout, false, takeover)
+        self.request_connect_inner(target_id, timeout, false, takeover, None)
+    }
+
+    /// 向服务器发起连接目标 9 位设备码的请求，并显式声明同账号接管（`takeover`）与连接模式
+    /// （`"auto"` / `"p2p_only"` / `"tcp_relay"`）。
+    pub fn request_connect_with_options(
+        &self,
+        target_id: &str,
+        timeout: Duration,
+        takeover: bool,
+        connection_mode: Option<&str>,
+    ) -> Result<ConnectGrant, String> {
+        self.request_connect_inner(target_id, timeout, false, takeover, connection_mode)
     }
 
     /// 向服务器发起纯中继通道分配请求（`relay_alloc`），跳过双方 LAN 宽限与 UDP P2P 打洞，
@@ -198,7 +211,34 @@ impl SignalClientHandle {
         timeout: Duration,
         takeover: bool,
     ) -> Result<ConnectGrant, String> {
-        self.request_connect_inner(target_id, timeout, true, takeover)
+        self.request_connect_inner(target_id, timeout, true, takeover, None)
+    }
+
+    /// 单次非阻塞发送 `connect_cancel` 信令帧，通知服务端清理 pending 中继并告知被控端立即中止建连竞赛。
+    ///
+    /// - 本地未启用信令、客户端已停止或 `session_id` 为空时直接忽略；
+    /// - 单次尽力发送、不重试、不触发重连风暴。
+    pub fn send_connect_cancel(&self, session_id: impl Into<String>, target_id: Option<String>) {
+        if !self.shared.enabled || self.shared.stop_flag.load(Ordering::Acquire) {
+            return;
+        }
+        let sid = session_id.into();
+        let sid = sid.trim().to_string();
+        if sid.is_empty() {
+            return;
+        }
+        let target_id = target_id.and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(parse_device_id_input(trimmed).unwrap_or_else(|| trimmed.to_string()))
+            }
+        });
+        let _ = self.shared.send_msg(&OutgoingSignalMsg::ConnectCancel {
+            session_id: sid,
+            target_id,
+        });
     }
 
     fn request_connect_inner(
@@ -207,6 +247,7 @@ impl SignalClientHandle {
         timeout: Duration,
         force_relay: bool,
         takeover: bool,
+        connection_mode: Option<&str>,
     ) -> Result<ConnectGrant, String> {
         if !self.shared.enabled {
             return Err("未启用信令服务器，请先在「设置 → 网络」中配置服务器".to_string());
@@ -247,6 +288,10 @@ impl SignalClientHandle {
             let local_udp_port = self.shared.local_udp_port.load(Ordering::Acquire);
             let local_udp_is_ipv6 = self.shared.local_udp_is_ipv6.load(Ordering::Acquire);
             let (nat_type, nat_port_delta, nat_port_range) = self.shared.current_nat_wire_fields();
+            let connection_mode = connection_mode
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             OutgoingSignalMsg::ConnectRequest {
                 target_id: normalized,
                 session_id: session_id.clone(),
@@ -260,6 +305,7 @@ impl SignalClientHandle {
                 nat_port_delta,
                 nat_port_range,
                 takeover,
+                connection_mode,
             }
         };
 
@@ -710,6 +756,16 @@ impl SignalClientHandle {
     pub fn drain_force_disconnect_requests(&self) -> Vec<ForceDisconnectEvent> {
         self.shared
             .force_disconnect_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect()
+    }
+
+    /// 非阻塞排空服务端转发的建连取消事件列表（供被控端在建连竞赛与空闲入队检查中立即中止已取消会话）。
+    pub fn drain_connect_cancel_events(&self) -> Vec<ConnectCancelEvent> {
+        self.shared
+            .connect_cancel_events
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .drain(..)

@@ -21,8 +21,9 @@ use crate::switchable_transport::{
 use super::approver::UiApprover;
 use super::pipeline_factory::BuiltUiHost;
 use super::queues::{
-    drain_matching_force_disconnect, emit_peer_connected, BoundedHostUpdateQueue,
-    BoundedRelayIncomingQueue, PersistentOwnerTerminals,
+    drain_connect_cancels_and_match, drain_matching_force_disconnect, emit_peer_connected,
+    lan_stale_signal_cutoff, BoundedHostUpdateQueue, BoundedRelayIncomingQueue,
+    PersistentOwnerTerminals,
 };
 use super::session_loop::drive_ui_host_session_with_switch_and_tracking;
 use super::transport_dial::{
@@ -335,7 +336,7 @@ fn spawn_bg_p2p_upgrade_bridge(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn race_incoming_hello(
+pub(super) fn race_incoming_hello(
     incoming: &RelayIncoming,
     incoming_relay: &Arc<BoundedRelayIncomingQueue>,
     can_try_direct_p2p: bool,
@@ -343,6 +344,7 @@ fn race_incoming_hello(
     relay_first_delay: Duration,
     mut p2p_rx_slot: Option<mpsc::Receiver<Option<PendingP2pTransport>>>,
     mut tcp_p2p_rx_slot: Option<mpsc::Receiver<Option<PendingP2pTransport>>>,
+    lan_endpoint: Option<&QuicEndpoint>,
     mtls_bundle: &Option<SessionMtlsBundle>,
     require_mtls: bool,
     actual_addr: SocketAddr,
@@ -380,8 +382,16 @@ fn race_incoming_hello(
         None
     };
 
+    type ConnectedLanSlot = (
+        Box<dyn Transport>,
+        HostTransportKind,
+        String,
+        Option<String>,
+    );
     let mut active_switch_handle: Option<SwitchHandle> = None;
     let mut established: Option<EstablishedIncomingHost> = None;
+    let mut connected_lan: Option<ConnectedLanSlot> = None;
+    let mut lan_prebuf: Vec<rc_net::NetEvent> = Vec::new();
     let mut connected_p2p: Option<PendingP2pTransport> = None;
     let mut p2p_prebuf: Vec<rc_net::NetEvent> = Vec::new();
     let mut p2p_done = p2p_rx_slot.is_none();
@@ -409,6 +419,16 @@ fn race_incoming_hello(
             disconnect_flag.store(true, Ordering::Release);
             break;
         }
+        if drain_connect_cancels_and_match(
+            Some(&opts.signal_client),
+            incoming_relay,
+            Some(incoming.session_id.as_str()),
+        ) {
+            // 控制端已主动放弃或超时退出建连竞赛：立即中止当前打洞与中继拨号，不再空等 16s。
+            session_cancel.store(true, Ordering::Release);
+            relay_cancel.store(true, Ordering::Release);
+            break;
+        }
         if incoming_relay.has_pending_newer_for_peer_or_takeover(
             &incoming.peer_id,
             &incoming.session_id,
@@ -418,6 +438,60 @@ fn race_incoming_hello(
             // 立即取消当前尚未完成握手的陈旧打洞/拨号，避免 14s 后台窗口阻塞新会话起跑。
             session_cancel.store(true, Ordering::Release);
             break;
+        }
+        if connected_lan.is_none() {
+            if let Some(lan_ep) = lan_endpoint {
+                match lan_ep
+                    .try_accept_nonblocking(Duration::from_millis(300), Some(session_cancel))
+                {
+                    Ok(Some(quic_transport)) => {
+                        let mtls_peer_did = quic_transport
+                            .peer_mtls_identity()
+                            .map(|id| id.device_id.clone());
+                        if require_mtls && mtls_peer_did.is_none() {
+                            if is_debug_log_enabled() {
+                                log_p2p_event(
+                                    DebugLogRole::Host,
+                                    &incoming.session_id,
+                                    "LAN_RACE_REJECT",
+                                    "reason=missing_mtls_peer_identity",
+                                );
+                            }
+                        } else {
+                            let (kind, peer_label) = if require_mtls {
+                                let label = match mtls_peer_did.as_deref() {
+                                    Some(did) => format!(
+                                        "设备 {} (LAN mTLS @ {})",
+                                        did,
+                                        quic_transport.remote_addr()
+                                    ),
+                                    None => format!("{} (LAN mTLS)", quic_transport.remote_addr()),
+                                };
+                                (HostTransportKind::MtlsLan, label)
+                            } else {
+                                (
+                                    HostTransportKind::Lan,
+                                    quic_transport.remote_addr().to_string(),
+                                )
+                            };
+                            connected_lan =
+                                Some((Box::new(quic_transport), kind, peer_label, mtls_peer_did));
+                            lan_prebuf.clear();
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        if is_debug_log_enabled() {
+                            log_p2p_event(
+                                DebugLogRole::Host,
+                                &incoming.session_id,
+                                "LAN_RACE_ERR",
+                                &format!("err={err}"),
+                            );
+                        }
+                    }
+                }
+            }
         }
         if relay_rx.is_none()
             && has_relay
@@ -477,30 +551,47 @@ fn race_incoming_hello(
             }
         }
 
-        // 检查已连上的路径是否实际收到 ClientHello
+        // 检查已连上的路径是否实际收到 ClientHello（LAN 直连优先级最高）
         type ChosenHelloWinner = (
             Box<dyn Transport>,
             HostTransportKind,
             String,
             Vec<rc_net::NetEvent>,
+            Option<String>,
         );
         let mut chosen: Option<ChosenHelloWinner> = None;
-        if let Some(mut pending) = connected_p2p.take() {
-            match try_poll_for_first_hello(&mut pending.transport, &mut p2p_prebuf) {
+        if let Some((mut t, kind, lbl, mtls_did)) = connected_lan.take() {
+            match try_poll_for_first_hello(&mut t, &mut lan_prebuf) {
                 Ok(true) => {
-                    chosen = Some((
-                        pending.transport,
-                        HostTransportKind::P2p,
-                        pending.peer_label,
-                        std::mem::take(&mut p2p_prebuf),
-                    ));
+                    chosen = Some((t, kind, lbl, std::mem::take(&mut lan_prebuf), mtls_did));
                 }
                 Ok(false) => {
-                    connected_p2p = Some(pending);
+                    connected_lan = Some((t, kind, lbl, mtls_did));
                 }
                 Err(()) => {
-                    p2p_done = true;
-                    p2p_prebuf.clear();
+                    lan_prebuf.clear();
+                }
+            }
+        }
+        if chosen.is_none() {
+            if let Some(mut pending) = connected_p2p.take() {
+                match try_poll_for_first_hello(&mut pending.transport, &mut p2p_prebuf) {
+                    Ok(true) => {
+                        chosen = Some((
+                            pending.transport,
+                            HostTransportKind::P2p,
+                            pending.peer_label,
+                            std::mem::take(&mut p2p_prebuf),
+                            None,
+                        ));
+                    }
+                    Ok(false) => {
+                        connected_p2p = Some(pending);
+                    }
+                    Err(()) => {
+                        p2p_done = true;
+                        p2p_prebuf.clear();
+                    }
                 }
             }
         }
@@ -513,6 +604,7 @@ fn race_incoming_hello(
                             HostTransportKind::TcpP2p,
                             pending.peer_label,
                             std::mem::take(&mut tcp_p2p_prebuf),
+                            None,
                         ));
                     }
                     Ok(false) => {
@@ -534,6 +626,7 @@ fn race_incoming_hello(
                             HostTransportKind::Relay,
                             lbl,
                             std::mem::take(&mut relay_prebuf),
+                            None,
                         ));
                     }
                     Ok(false) => {
@@ -547,7 +640,7 @@ fn race_incoming_hello(
             }
         }
 
-        if let Some((raw_t, kind, peer_label, prebuf)) = chosen {
+        if let Some((raw_t, kind, peer_label, prebuf, chosen_mtls_did)) = chosen {
             let sw_kind = match kind {
                 HostTransportKind::P2p => TransportPathKind::P2p,
                 HostTransportKind::TcpP2p => TransportPathKind::TcpP2p,
@@ -579,8 +672,24 @@ fn race_incoming_hello(
                     live_pw_ver,
                     live_cfg_ver,
                 } => {
-                    active_switch_handle = Some(sw_handle.clone());
-                    if matches!(kind, HostTransportKind::P2p | HostTransportKind::TcpP2p) {
+                    let is_lan_winner =
+                        matches!(kind, HostTransportKind::Lan | HostTransportKind::MtlsLan);
+                    if !is_lan_winner {
+                        active_switch_handle = Some(sw_handle.clone());
+                    }
+                    if is_lan_winner {
+                        // 同局域网直连胜出：立即取消所有在途 P2P 打洞与中继拨号。
+                        relay_cancel.store(true, Ordering::Release);
+                        bg_cancel.store(true, Ordering::Release);
+                        udp_cancel.store(true, Ordering::Release);
+                        tcp_cancel.store(true, Ordering::Release);
+                        drop(relay_rx.take());
+                        drop(p2p_rx_slot.take());
+                        drop(tcp_p2p_rx_slot.take());
+                        drop(connected_relay.take());
+                        drop(connected_p2p.take());
+                        drop(connected_tcp_p2p.take());
+                    } else if matches!(kind, HostTransportKind::P2p | HostTransportKind::TcpP2p) {
                         // 直连 P2P 已完成握手胜出，立即取消任何尚未启动或在途的初始 Relay 及落败直连轨，
                         // 保留服务端初始一次性 token 供 50s 内运行期降级复用
                         relay_cancel.store(true, Ordering::Release);
@@ -593,6 +702,7 @@ fn race_incoming_hello(
                         drop(connected_relay.take());
                         drop(connected_p2p.take());
                         drop(connected_tcp_p2p.take());
+                        drop(connected_lan.take());
                     }
                     // 若初始走 Relay，且后台 UDP P2P / TCP P2P 已有就绪连接或仍在穿透窗口内，提交给 SwitchableTransport 无损升直连
                     if kind == HostTransportKind::Relay && can_try_direct_p2p {
@@ -631,10 +741,34 @@ fn race_incoming_hello(
                         live_cfg_ver,
                         transport_kind: kind,
                         peer_label,
+                        mtls_peer_did: chosen_mtls_did,
                     });
                     break;
                 }
                 HandshakeTransportOutcome::Failed(err) => {
+                    if matches!(kind, HostTransportKind::Lan | HostTransportKind::MtlsLan) {
+                        let is_unexpected_peer = chosen_mtls_did.as_deref().is_some_and(|did| {
+                            !incoming.peer_id.is_empty() && did != incoming.peer_id
+                        });
+                        let can_continue_race = (is_unexpected_peer
+                            || is_p2p_handshake_fallback_eligible(&err))
+                            && !stop_flag.load(Ordering::Acquire)
+                            && !disconnect_flag.load(Ordering::Acquire)
+                            && !session_cancel.load(Ordering::Acquire);
+                        if is_debug_log_enabled() {
+                            log_p2p_event(
+                                DebugLogRole::Host,
+                                &incoming.session_id,
+                                "LAN_RACE_HS_FAIL",
+                                &format!("continue={} err={err}", u8::from(can_continue_race)),
+                            );
+                        }
+                        if !can_continue_race {
+                            session_cancel.store(true, Ordering::Release);
+                            break;
+                        }
+                        continue;
+                    }
                     let can_fallback_relay =
                         matches!(kind, HostTransportKind::P2p | HostTransportKind::TcpP2p)
                             && is_p2p_handshake_fallback_eligible(&err)
@@ -659,7 +793,8 @@ fn race_incoming_hello(
             }
         }
 
-        if p2p_done
+        if connected_lan.is_none()
+            && p2p_done
             && connected_p2p.is_none()
             && tcp_p2p_done
             && connected_tcp_p2p.is_none()
@@ -736,6 +871,13 @@ pub(super) fn serve_relay_incoming(
     busy_lan_endpoint: Option<&QuicEndpoint>,
 ) {
     if stop_flag.load(Ordering::Acquire) {
+        return;
+    }
+    if drain_connect_cancels_and_match(
+        Some(&opts.signal_client),
+        incoming_relay,
+        Some(incoming.session_id.as_str()),
+    ) {
         return;
     }
     // 清除此前空闲期残留的 disconnect 标记，确保本次新入站会话能正常建连；
@@ -902,6 +1044,7 @@ pub(super) fn serve_relay_incoming(
             live_cfg_ver,
             transport_kind,
             peer_label,
+            mtls_peer_did,
         },
         active_switch_handle,
     )) = race_incoming_hello(
@@ -912,6 +1055,7 @@ pub(super) fn serve_relay_incoming(
         relay_first_delay,
         p2p_rx,
         tcp_p2p_rx,
+        busy_lan_endpoint,
         &mtls_bundle,
         auth_snapshot.accept_mtls_lan,
         actual_addr,
@@ -975,6 +1119,47 @@ pub(super) fn serve_relay_incoming(
         expired_relay_alloc_tombstones: std::collections::VecDeque::new(),
     });
 
+    let session_started_at = Instant::now();
+    let is_lan_winner = matches!(
+        transport_kind,
+        HostTransportKind::Lan | HostTransportKind::MtlsLan
+    );
+    let is_different_lan_peer = is_lan_winner
+        && mtls_peer_did
+            .as_deref()
+            .is_some_and(|did| !incoming.peer_id.is_empty() && did != incoming.peer_id);
+    let active_peer_id_for_session = if is_different_lan_peer {
+        mtls_peer_did.as_deref()
+    } else {
+        Some(incoming.peer_id.as_str())
+    };
+    let peer_hints = if is_different_lan_peer {
+        let (hint_name, hint_hostname, hint_os) = mtls_peer_did
+            .as_deref()
+            .map(|did| incoming_relay.peer_meta_hint_for(did, RELAY_INCOMING_TTL))
+            .unwrap_or((None, None, None));
+        ActiveControllerPeerHints {
+            session_id_hint: None,
+            relay_peer_id: None,
+            relay_peer_name: hint_name,
+            relay_peer_hostname: hint_hostname,
+            relay_peer_os: hint_os,
+            mtls_peer_did: mtls_peer_did.clone(),
+            remote_addr: peer_label,
+        }
+    } else {
+        ActiveControllerPeerHints {
+            session_id_hint: (!incoming.session_id.trim().is_empty())
+                .then(|| incoming.session_id.clone()),
+            relay_peer_id: (!incoming.peer_id.trim().is_empty()).then(|| incoming.peer_id.clone()),
+            relay_peer_name: incoming.peer_name.clone(),
+            relay_peer_hostname: incoming.peer_hostname.clone(),
+            relay_peer_os: incoming.peer_os.clone(),
+            mtls_peer_did: mtls_peer_did.clone(),
+            remote_addr: peer_label,
+        }
+    };
+
     let outcome = drive_ui_host_session_with_switch_and_tracking(
         &mut host,
         &clock,
@@ -998,22 +1183,12 @@ pub(super) fn serve_relay_incoming(
         Arc::clone(file_transfer_dir),
         &opts.allow_assist_file_transfer,
         Some(incoming_relay),
-        Some(incoming.peer_id.as_str()),
-        Instant::now(),
+        active_peer_id_for_session,
+        session_started_at,
         switch_runtime,
         Some(HostControllerTracking {
             active_controllers: Arc::clone(active_controllers),
-            peer_hints: ActiveControllerPeerHints {
-                session_id_hint: (!incoming.session_id.trim().is_empty())
-                    .then(|| incoming.session_id.clone()),
-                relay_peer_id: (!incoming.peer_id.trim().is_empty())
-                    .then(|| incoming.peer_id.clone()),
-                relay_peer_name: incoming.peer_name.clone(),
-                relay_peer_hostname: incoming.peer_hostname.clone(),
-                relay_peer_os: incoming.peer_os.clone(),
-                mtls_peer_did: None,
-                remote_addr: peer_label,
-            },
+            peer_hints,
             signal_client: Arc::clone(&opts.signal_client),
         }),
         busy_lan_endpoint,
@@ -1043,5 +1218,12 @@ pub(super) fn serve_relay_incoming(
             display_addr: display_addr.to_string(),
             backend: last_backend,
         });
+    }
+    if is_lan_winner && !outcome.preempted_by_incoming {
+        incoming_relay.purge_for_peer_before(
+            active_peer_id_for_session,
+            lan_stale_signal_cutoff(session_started_at, Instant::now()),
+            RELAY_INCOMING_TTL,
+        );
     }
 }

@@ -51,17 +51,39 @@ impl BoundedHostUpdateQueue {
     }
 }
 
+const CANCELLED_SESSIONS_CAP: usize = 64;
+const PEER_META_CACHE_CAP: usize = 32;
+const PEER_META_CACHE_TTL: Duration = Duration::from_secs(300);
+
+struct PeerMetaCacheEntry {
+    recorded_at: Instant,
+    peer_id: String,
+    peer_name: Option<String>,
+    peer_hostname: Option<String>,
+    peer_os: Option<String>,
+}
+
+struct RelayIncomingQueueInner {
+    queue: VecDeque<(Instant, RelayIncoming)>,
+    cancelled_sessions: VecDeque<(Instant, String)>,
+    peer_meta_cache: VecDeque<PeerMetaCacheEntry>,
+}
+
 /// 入站中继请求有界队列（满载丢最旧，符合铁律 1，且按 TTL 自动过滤过期令牌）。
 pub(super) struct BoundedRelayIncomingQueue {
     cap: usize,
-    inner: Mutex<VecDeque<(Instant, RelayIncoming)>>,
+    inner: Mutex<RelayIncomingQueueInner>,
 }
 
 impl BoundedRelayIncomingQueue {
     pub(super) fn new(cap: usize) -> Self {
         Self {
             cap,
-            inner: Mutex::new(VecDeque::with_capacity(cap)),
+            inner: Mutex::new(RelayIncomingQueueInner {
+                queue: VecDeque::with_capacity(cap),
+                cancelled_sessions: VecDeque::new(),
+                peer_meta_cache: VecDeque::new(),
+            }),
         }
     }
 
@@ -75,7 +97,37 @@ impl BoundedRelayIncomingQueue {
     }
 
     fn push_at(&self, item: RelayIncoming, enqueued_at: Instant) {
-        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .cancelled_sessions
+            .retain(|(ts, _)| ts.elapsed() <= RELAY_INCOMING_TTL);
+        let sid = item.session_id.trim();
+        if !sid.is_empty()
+            && inner
+                .cancelled_sessions
+                .iter()
+                .any(|(_, cancelled)| cancelled == sid)
+        {
+            return;
+        }
+        if !item.peer_id.is_empty()
+            && (item.peer_name.is_some() || item.peer_hostname.is_some() || item.peer_os.is_some())
+        {
+            inner.peer_meta_cache.retain(|entry| {
+                entry.recorded_at.elapsed() <= PEER_META_CACHE_TTL && entry.peer_id != item.peer_id
+            });
+            while inner.peer_meta_cache.len() >= PEER_META_CACHE_CAP {
+                inner.peer_meta_cache.pop_front();
+            }
+            inner.peer_meta_cache.push_back(PeerMetaCacheEntry {
+                recorded_at: Instant::now(),
+                peer_id: item.peer_id.clone(),
+                peer_name: item.peer_name.clone(),
+                peer_hostname: item.peer_hostname.clone(),
+                peer_os: item.peer_os.clone(),
+            });
+        }
+        let q = &mut inner.queue;
         // 同对端发起新连接或动态切换传输模式时，队列中尚未消费的旧入站凭据必然已作废；
         // 立即替换避免被控端先拨号过期旧令牌浪费 11.5s 导致新会话中继配对超时。
         if !item.peer_id.is_empty() {
@@ -92,8 +144,90 @@ impl BoundedRelayIncomingQueue {
         }
     }
 
+    /// 标记 `session_id` 已取消并同步移除队列中尚未消费的同 `session_id` 条目。
+    pub(super) fn cancel_session(&self, session_id: &str, ttl: Duration) -> bool {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return false;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .cancelled_sessions
+            .retain(|(ts, _)| ts.elapsed() <= ttl);
+        let before = inner.queue.len();
+        inner.queue.retain(|(_, item)| item.session_id != sid);
+        let removed = inner.queue.len() < before;
+        if !inner
+            .cancelled_sessions
+            .iter()
+            .any(|(_, existing)| existing == sid)
+        {
+            while inner.cancelled_sessions.len() >= CANCELLED_SESSIONS_CAP {
+                inner.cancelled_sessions.pop_front();
+            }
+            inner
+                .cancelled_sessions
+                .push_back((Instant::now(), sid.to_string()));
+        }
+        removed
+    }
+
+    /// 检查 `session_id` 是否已在 TTL 内收到取消墓碑。
+    pub(super) fn is_session_cancelled(&self, session_id: &str, ttl: Duration) -> bool {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return false;
+        }
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .cancelled_sessions
+            .iter()
+            .any(|(ts, existing)| ts.elapsed() <= ttl && existing == sid)
+    }
+
+    /// 查询与 `peer_id` 匹配的最新信令对端元数据 `(peer_name, peer_hostname, peer_os)`，
+    /// 供 `MtlsLan` 直连在首包 `0x16 ControllerMeta` 到达前兜底填充，避免 UI 闪烁纯 ID / 空 OS。
+    pub(super) fn peer_meta_hint_for(
+        &self,
+        peer_id: &str,
+        ttl: Duration,
+    ) -> (Option<String>, Option<String>, Option<String>) {
+        let pid = peer_id.trim();
+        if pid.is_empty() {
+            return (None, None, None);
+        }
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, item)) = inner.queue.iter().rev().find(|(ts, item)| {
+            ts.elapsed() <= ttl
+                && item.peer_id == pid
+                && (item.peer_name.is_some()
+                    || item.peer_hostname.is_some()
+                    || item.peer_os.is_some())
+        }) {
+            return (
+                item.peer_name.clone(),
+                item.peer_hostname.clone(),
+                item.peer_os.clone(),
+            );
+        }
+        if let Some(entry) = inner
+            .peer_meta_cache
+            .iter()
+            .rev()
+            .find(|e| e.recorded_at.elapsed() <= PEER_META_CACHE_TTL && e.peer_id == pid)
+        {
+            return (
+                entry.peer_name.clone(),
+                entry.peer_hostname.clone(),
+                entry.peer_os.clone(),
+            );
+        }
+        (None, None, None)
+    }
+
     pub(super) fn pop_ready(&self, ttl: Duration, lan_grace: Duration) -> Option<RelayIncoming> {
-        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let q = &mut inner.queue;
         let mut deferred = VecDeque::new();
         let mut picked = None;
         while let Some((enqueued_at, item)) = q.pop_front() {
@@ -120,8 +254,16 @@ impl BoundedRelayIncomingQueue {
     }
 
     pub(super) fn purge_expired(&self, ttl: Duration) {
-        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        q.retain(|(enqueued_at, _)| enqueued_at.elapsed() <= ttl);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .queue
+            .retain(|(enqueued_at, _)| enqueued_at.elapsed() <= ttl);
+        inner
+            .cancelled_sessions
+            .retain(|(ts, _)| ts.elapsed() <= ttl);
+        inner
+            .peer_meta_cache
+            .retain(|entry| entry.recorded_at.elapsed() <= PEER_META_CACHE_TTL);
     }
 
     /// 单锁扫描并弹出首条匹配谓词的同对端、非接管 `RelayReady` (`is_relay_alloc == true`) 条目，
@@ -136,7 +278,8 @@ impl BoundedRelayIncomingQueue {
         if peer_id.is_empty() {
             return None;
         }
-        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let q = &mut inner.queue;
         if q.is_empty() {
             return None;
         }
@@ -162,7 +305,8 @@ impl BoundedRelayIncomingQueue {
         if peer_id.is_empty() {
             return;
         }
-        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let q = &mut inner.queue;
         if q.is_empty() {
             return;
         }
@@ -183,8 +327,8 @@ impl BoundedRelayIncomingQueue {
         cutoff: Instant,
         ttl: Duration,
     ) {
-        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        q.retain(|(enqueued_at, item)| {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.queue.retain(|(enqueued_at, item)| {
             enqueued_at.elapsed() <= ttl
                 && (peer_device_id != Some(item.peer_id.as_str()) || *enqueued_at >= cutoff)
         });
@@ -202,8 +346,8 @@ impl BoundedRelayIncomingQueue {
         let Some(cur_peer) = peer_device_id.filter(|id| !id.is_empty()) else {
             return;
         };
-        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        q.retain(|(enqueued_at, item)| {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.queue.retain(|(enqueued_at, item)| {
             enqueued_at.elapsed() <= ttl
                 && !(item.peer_id == cur_peer
                     && !item.is_relay_alloc
@@ -216,8 +360,10 @@ impl BoundedRelayIncomingQueue {
         peer_did: Option<&str>,
         ttl: Duration,
     ) -> bool {
-        let q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        q.iter()
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .queue
+            .iter()
             .filter(|(enqueued_at, _)| enqueued_at.elapsed() <= ttl)
             .any(|(_, item)| {
                 (item.takeover && item.is_owner_connection)
@@ -234,8 +380,10 @@ impl BoundedRelayIncomingQueue {
         current_session_id: &str,
         ttl: Duration,
     ) -> bool {
-        let q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        q.iter()
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .queue
+            .iter()
             .filter(|(enqueued_at, _)| enqueued_at.elapsed() <= ttl)
             .any(|(_, item)| {
                 item.session_id != current_session_id
@@ -330,9 +478,10 @@ impl BoundedRelayIncomingQueue {
         switch_capable: bool,
         is_claimed_relay_alloc: impl Fn(&str) -> bool,
     ) -> PreemptDecision {
-        let q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut decision = PreemptDecision::None;
-        for (enqueued_at, item) in q
+        for (enqueued_at, item) in inner
+            .queue
             .iter()
             .filter(|(enqueued_at, _)| enqueued_at.elapsed() <= ttl)
         {
@@ -641,6 +790,32 @@ pub(super) fn drain_idle_force_disconnect_and_reconcile(
     }
     let _ = sig.report_control_state(Vec::new());
     true
+}
+
+/// 排空信令客户端收到的 `ConnectCancel` 事件，同步从 `incoming_relay` 移除对应待处理会话并登记取消墓碑；
+/// 若传入 `current_session_id` 且命中本次排空事件或已有有效取消墓碑，则返回 `true` 通知建连竞赛立即中止。
+pub(super) fn drain_connect_cancels_and_match(
+    signal_client: Option<&SharedSignalClient>,
+    incoming_relay: &BoundedRelayIncomingQueue,
+    current_session_id: Option<&str>,
+) -> bool {
+    let mut matched = false;
+    let cur_sid = current_session_id.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(shared_sig) = signal_client {
+        let sig_opt = shared_sig.read().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(sig) = sig_opt {
+            for ev in sig.drain_connect_cancel_events() {
+                incoming_relay.cancel_session(&ev.session_id, RELAY_INCOMING_TTL);
+                if cur_sid == Some(ev.session_id.as_str()) {
+                    matched = true;
+                }
+            }
+        }
+    }
+    if matched {
+        return true;
+    }
+    cur_sid.is_some_and(|sid| incoming_relay.is_session_cancelled(sid, RELAY_INCOMING_TTL))
 }
 
 pub(super) fn reject_busy_lan_endpoint_once_with_cancel(

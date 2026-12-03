@@ -250,10 +250,15 @@ fn classify_nat_mapping_handles_cone_seq_negative_high_ports_and_random() {
         (NatType::ApdmRandom, None)
     );
 
-    // 不同 IP（多出口 NAT 池）视为随机对称
-    let s_diff_ip: SocketAddr = "198.51.100.3:50000".parse().unwrap();
+    // 不同 IP（多出口 NAT 池）且端口严格固定视为未验证锥形；不同 IP 且不同端口视为随机对称
+    let s_diff_ip_same_port: SocketAddr = "198.51.100.3:50000".parse().unwrap();
     assert_eq!(
-        classify_nat_mapping(p_seq, s_diff_ip),
+        classify_nat_mapping(p_seq, s_diff_ip_same_port),
+        (NatType::ConeUnverified, Some(0))
+    );
+    let s_diff_ip_diff_port: SocketAddr = "198.51.100.3:50001".parse().unwrap();
+    assert_eq!(
+        classify_nat_mapping(p_seq, s_diff_ip_diff_port),
         (NatType::ApdmRandom, None)
     );
 
@@ -630,5 +635,100 @@ fn kronecker_phi_grid_breaks_pba_stride_378_resonance_and_caps_narrow_hint() {
     assert!(
         below_iana >= 1_000,
         "narrow hint must never starve full-range 1024..49151 scan (got only {below_iana} ports below 49152)"
+    );
+}
+
+#[test]
+fn classify_nat_samples_multi_exit_fixed_port_and_bucketed_sequential_cgnat() {
+    // 真实日志样本 1：多公网 IP 出口池但外网映射端口严格固定 -> ConeUnverified（非 ApdmRandom）
+    assert_eq!(
+        classify_nat_samples(&NatProbeSamples {
+            primary: Some("103.116.123.100:53279".parse().unwrap()),
+            secondary: Some("103.116.123.196:53279".parse().unwrap()),
+            aux_primary: Some("103.116.123.100:52637".parse().unwrap()),
+            aux_secondary: Some("103.116.123.196:52637".parse().unwrap()),
+            ..Default::default()
+        }),
+        (NatType::ConeUnverified, Some(0), None)
+    );
+
+    // 仅有主口 2 样本且多出口 IP 同端口 -> ConeUnverified
+    assert_eq!(
+        classify_nat_samples(&NatProbeSamples {
+            primary: Some("103.116.123.100:53279".parse().unwrap()),
+            secondary: Some("103.116.123.196:53279".parse().unwrap()),
+            ..Default::default()
+        }),
+        (NatType::ConeUnverified, Some(0), None)
+    );
+
+    // 巧合反例：主口同端口但辅口端口不一致 -> 不得误判 ConeUnverified，回落 ApdmRandom
+    let (coinc_nat, coinc_delta, _) = classify_nat_samples(&NatProbeSamples {
+        primary: Some("103.116.123.100:53279".parse().unwrap()),
+        secondary: Some("103.116.123.196:53279".parse().unwrap()),
+        aux_primary: Some("103.116.123.100:52637".parse().unwrap()),
+        aux_secondary: Some("103.116.123.196:60000".parse().unwrap()),
+        ..Default::default()
+    });
+    assert_eq!(coinc_nat, NatType::ApdmRandom);
+    assert_eq!(coinc_delta, None);
+
+    // 真实日志样本 2：按目标分桶 +1 顺序递增 CGNAT -> ApdmSeq + delta=Some(1)
+    assert_eq!(
+        classify_nat_samples(&NatProbeSamples {
+            primary: Some("223.160.226.11:2472".parse().unwrap()),
+            secondary: Some("223.160.226.11:33712".parse().unwrap()),
+            aux_primary: Some("223.160.226.11:2473".parse().unwrap()),
+            aux_secondary: Some("223.160.226.11:33713".parse().unwrap()),
+            ..Default::default()
+        }),
+        (NatType::ApdmSeq, Some(1), Some(PortRangeHint::Full))
+    );
+
+    // 按目标分桶小抖动（d13=1, d24=3，差值 <= 2）-> ApdmSeq + delta=Some(3)
+    assert_eq!(
+        classify_nat_samples(&NatProbeSamples {
+            primary: Some("223.160.226.11:2472".parse().unwrap()),
+            secondary: Some("223.160.226.11:33712".parse().unwrap()),
+            aux_primary: Some("223.160.226.11:2473".parse().unwrap()),
+            aux_secondary: Some("223.160.226.11:33715".parse().unwrap()),
+            ..Default::default()
+        }),
+        (NatType::ApdmSeq, Some(3), Some(PortRangeHint::Full))
+    );
+
+    // 分桶步长差值 > 2（d13=1, d24=4）或反向/越界 -> 保持 ApdmRandom
+    assert_eq!(
+        classify_nat_samples(&NatProbeSamples {
+            primary: Some("223.160.226.11:2472".parse().unwrap()),
+            secondary: Some("223.160.226.11:33712".parse().unwrap()),
+            aux_primary: Some("223.160.226.11:2473".parse().unwrap()),
+            aux_secondary: Some("223.160.226.11:33716".parse().unwrap()),
+            ..Default::default()
+        })
+        .0,
+        NatType::ApdmRandom
+    );
+    assert_eq!(
+        classify_nat_samples(&NatProbeSamples {
+            primary: Some("223.160.226.11:2472".parse().unwrap()),
+            secondary: Some("223.160.226.11:33712".parse().unwrap()),
+            aux_primary: Some("223.160.226.11:2471".parse().unwrap()),
+            aux_secondary: Some("223.160.226.11:33711".parse().unwrap()),
+            ..Default::default()
+        })
+        .0,
+        NatType::ApdmRandom
+    );
+    assert_eq!(
+        classify_nat_samples(&NatProbeSamples {
+            primary: Some("223.160.226.11:2472".parse().unwrap()),
+            secondary: Some("223.160.226.11:33712".parse().unwrap()),
+            aux_primary: Some("223.160.226.11:2537".parse().unwrap()),
+            aux_secondary: Some("223.160.226.11:33777".parse().unwrap()),
+            ..Default::default()
+        })
+        .0,
+        NatType::ApdmRandom
     );
 }

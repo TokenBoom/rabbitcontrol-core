@@ -48,10 +48,37 @@ fn resolve_proxy_active_for_relay(relay_addr: &str) -> Result<bool, SessionEnd> 
     }
 }
 
+fn notify_connect_cancel_once(
+    signal_client: Option<&crate::signal_client::SignalClientHandle>,
+    grant: &ConnectGrant,
+) {
+    let Some(sc) = signal_client else {
+        return;
+    };
+    let sid = grant.session_id.trim();
+    if sid.is_empty() {
+        return;
+    }
+    let target_id = (!grant.target_id.trim().is_empty()).then(|| grant.target_id.clone());
+    sc.send_connect_cancel(sid, target_id);
+}
+
 /// 信令会话三阶建连：Tier 1（`UDP LAN`）→ Tier 2（`UDP P2P`）→ Tier 3（`TCP Relay`）。
 ///
 /// 仅当尚未进入鉴权/审批交互且在 `Welcome` 前发生底层连接断开/重置时，才允许安全回退至下一级。
+/// 建连竞赛因任何原因失败或被用户主动取消退出时，单次非阻塞发送 `ConnectCancel` 通知服务端与被控端立即释放。
 pub(super) fn connect_signaling_session(
+    env: &ConnectEnv<'_>,
+    grant: &ConnectGrant,
+) -> Result<EstablishedSession, Result<SessionEnd, SessionEnd>> {
+    let res = connect_signaling_session_inner(env, grant);
+    if res.is_err() {
+        notify_connect_cancel_once(env.cfg.signal_client.as_deref(), grant);
+    }
+    res
+}
+
+fn connect_signaling_session_inner(
     env: &ConnectEnv<'_>,
     grant: &ConnectGrant,
 ) -> Result<EstablishedSession, Result<SessionEnd, SessionEnd>> {

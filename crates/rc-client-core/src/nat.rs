@@ -331,11 +331,18 @@ fn classify_port_step(first: SocketAddr, second: SocketAddr) -> Option<i16> {
 ///    - 若 `m_alt_ip == Some(m1)` -> `(NatType::ConeVerified, Some(0), None)`；
 ///    - 若 `m_alt_ip == Some(alt)` 且 `alt != m1` -> 判定 `AdmSeq`（同 IP 且 `1 <= |delta| <= 64`）或 `AdmRandom`；
 ///    - 若 `m_alt_ip` 为 `None` -> `(NatType::ConeUnverified, Some(0), None)`；
-/// 5. `m1 != m2`（APDM）：
-///    - 结合所有有效映射端口推断 [`PortRangeHint`]；
-///    - 若 `(m3, m4)` 均存在，则仅当 `m3/m4` 同属于 `m1.ip()` 且步长 `d34 == d12`（`1 <= |d12| <= 64`）时
-///      判定为 `ApdmSeq`，否则降级为 `ApdmRandom`；
-///    - 若 `(m3, m4)` 缺失，则依据 `(m1, m2)` 步长判定 `ApdmSeq` 或 `ApdmRandom`。
+/// 5. `m1 != m2`：
+///    - 若 `m1.ip() != m2.ip()` 且 `m1.port() == m2.port()`（多公网出口 IP 池但外网端口严格固定），
+///      且当 `(m3, m4)` 均存在时同样满足 `m3.port() == m4.port()`（排除主口巧合同端口），
+///      判定为 `(NatType::ConeUnverified, Some(0), None)`；
+///    - 否则归入 APDM 并结合所有有效映射端口推断 [`PortRangeHint`]：
+///      - 若 `(m3, m4)` 均存在：
+///        - 若 `m3/m4` 同属于 `m1.ip()` 且步长 `d34 == d12`（`1 <= |d12| <= 64`）-> `ApdmSeq(delta12)`；
+///        - 若按目标分桶顺序递增：`m1.ip() == m2.ip()` 且同一目的地的连续探针步长
+///          `d13 = classify_port_step(m1, m3)` 与 `d24 = classify_port_step(m2, m4)` 均在 `1..=64`
+///          范围内且 `|d13 - d24| <= 2` -> `ApdmSeq(max(d13, d24))`；
+///        - 否则降级为 `ApdmRandom`；
+///      - 若 `(m3, m4)` 缺失，则依据 `(m1, m2)` 步长判定 `ApdmSeq` 或 `ApdmRandom`。
 pub fn classify_nat_samples(
     samples: &NatProbeSamples,
 ) -> (NatType, Option<i16>, Option<PortRangeHint>) {
@@ -381,6 +388,18 @@ pub fn classify_nat_samples(
         };
     }
 
+    // 多公网 IP 出口池但外网映射端口严格固定（端口独立型多出口 NAT）：
+    // 若辅口 (m3, m4) 同时存在，必须也满足同端口才确认非巧合，否则继续走对称 NAT 判定。
+    if m1.ip() != m2.ip() && m1.port() == m2.port() {
+        let aux_port_fixed = match (m3, m4) {
+            (Some(a3), Some(a4)) => a3.port() == a4.port(),
+            _ => true,
+        };
+        if aux_port_fixed {
+            return (NatType::ConeUnverified, Some(0), None);
+        }
+    }
+
     let mut ports = vec![m1.port(), m2.port()];
     if let Some(a3) = m3 {
         ports.push(a3.port());
@@ -401,6 +420,20 @@ pub fn classify_nat_samples(
                     }
                 }
             }
+            // 按目标分桶 +1..=64 顺序递增 CGNAT：同一目的地的连续探针 (m1, m3) 与 (m2, m4)
+            // 同 IP 且均呈小步长递增（1..=64），且两条分桶步长一致或差值 <= 2。
+            if m1.ip() == m2.ip() {
+                let d13 = classify_port_step(m1, a3);
+                let d24 = classify_port_step(m2, a4);
+                if let (Some(delta13), Some(delta24)) = (d13, d24) {
+                    if delta13 > 0
+                        && delta24 > 0
+                        && (i32::from(delta13) - i32::from(delta24)).abs() <= 2
+                    {
+                        return (NatType::ApdmSeq, Some(delta13.max(delta24)), range);
+                    }
+                }
+            }
             (NatType::ApdmRandom, None, range)
         }
         _ => match d12 {
@@ -412,10 +445,10 @@ pub fn classify_nat_samples(
 
 /// 基于主/副两台 STUN-lite 探测端点返回的外网观测地址，确定性判定 NAT 类型与端口步长。
 ///
-/// - 同 IP 且同端口 -> `(NatType::ConeUnverified, Some(0))`
+/// - 同端口（含同 IP 锥形及多出口 IP 固定端口）-> `(NatType::ConeUnverified, Some(0))`
 /// - 同 IP 且 `1 <= |delta| <= 64`（含动态段 `1024..=65535` 与全非零段 `1..=65535` 端口回绕）
 ///   -> `(NatType::ApdmSeq, Some(delta))`
-/// - 其他情况（不同 IP 或端口跳变过大）-> `(NatType::ApdmRandom, None)`
+/// - 其他情况（不同 IP 且不同端口，或端口跳变过大）-> `(NatType::ApdmRandom, None)`
 pub fn classify_nat_mapping(primary: SocketAddr, secondary: SocketAddr) -> (NatType, Option<i16>) {
     let (nat_type, delta, _) = classify_nat_samples(&NatProbeSamples {
         primary: Some(primary),

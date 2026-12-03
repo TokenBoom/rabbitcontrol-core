@@ -9,7 +9,7 @@ use crate::server_config::{format_device_id, parse_device_id_input};
 use super::addr::{resolve_advertised_addr, sanitize_lan_addrs};
 use super::shared_state::SharedState;
 use super::types::{
-    ActiveControllerSummary, ConnectGrant, CoordPayload, DeviceStatusEvent,
+    ActiveControllerSummary, ConnectCancelEvent, ConnectGrant, CoordPayload, DeviceStatusEvent,
     DeviceWolCapabilityEvent, ForceDisconnectEvent, IncomingAction, IncomingSignalMsg,
     OutgoingSignalMsg, RelayIncoming, TcpPunchCoordIncoming, TcpPunchRequestIncoming, WolAckResult,
     ASSIST_FALSE, ASSIST_TRUE, MAX_ACTIVE_CONTROLLERS_REPORT, MAX_CONCURRENT_WOL_RELAYS,
@@ -238,6 +238,19 @@ pub(super) fn handle_incoming_message(
                     is_relay_alloc: false,
                 },
             );
+            IncomingAction::Continue
+        }
+        IncomingSignalMsg::ConnectCancel {
+            session_id,
+            target_id,
+        } => {
+            let sid = session_id.trim().to_string();
+            if !sid.is_empty() {
+                shared.push_connect_cancel(ConnectCancelEvent {
+                    session_id: sid,
+                    target_id: normalize_optional_addr(target_id),
+                });
+            }
             IncomingAction::Continue
         }
         IncomingSignalMsg::RelayReady {

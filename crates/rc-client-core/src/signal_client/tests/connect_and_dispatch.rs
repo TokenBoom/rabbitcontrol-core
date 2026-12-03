@@ -321,6 +321,7 @@ fn dispatch_coord_and_peer_offline_enforce_strict_role_and_session_matching() {
         device_status_events: Mutex::new(VecDeque::new()),
         control_state_events: Mutex::new(VecDeque::new()),
         force_disconnect_requests: Mutex::new(VecDeque::new()),
+        connect_cancel_events: Mutex::new(VecDeque::new()),
         latest_control_state: Mutex::new(Vec::new()),
         kicked_reasons: Mutex::new(VecDeque::new()),
         pending_connects: Mutex::new(HashMap::new()),
@@ -674,9 +675,11 @@ fn control_state_takeover_and_force_disconnect_roundtrip_and_handle_e2e() {
         nat_port_delta: None,
         nat_port_range: None,
         takeover: true,
+        connection_mode: Some("p2p_only".to_string()),
     })
     .unwrap();
     assert_eq!(conn_req["takeover"], true);
+    assert_eq!(conn_req["connection_mode"], "p2p_only");
 
     // 2) Mock 信令端到端测试：report_control_state、force_disconnect_device、request_connect_with_takeover、
     //    DeviceControlStateChanged、ForceDisconnect 与 PunchCoord.takeover / peer_hostname / peer_os
@@ -1962,4 +1965,249 @@ fn tcp_punch_scoped_error_disconnect_wakeup_and_track_nonce_isolation() {
             .is_none(),
         "scoped nonce waiter must reject unscoped TcpPunchCoord without matching nonce"
     );
+}
+
+#[test]
+fn connect_request_connection_mode_and_connect_cancel_wire_and_dispatch() {
+    // 1) OutgoingSignalMsg::ConnectRequest 序列化：None 时省略 connection_mode，Some 时透传
+    let omitted = serde_json::to_value(&OutgoingSignalMsg::ConnectRequest {
+        target_id: "987654321".to_string(),
+        session_id: "sess-none".to_string(),
+        lan_addrs: vec![],
+        nonce: "01020304".to_string(),
+        nat_type: None,
+        nat_port_delta: None,
+        nat_port_range: None,
+        takeover: false,
+        connection_mode: None,
+    })
+    .unwrap();
+    assert!(
+        omitted.get("connection_mode").is_none(),
+        "connection_mode=None must be omitted on wire"
+    );
+
+    for mode in ["auto", "p2p_only", "tcp_relay"] {
+        let val = serde_json::to_value(&OutgoingSignalMsg::ConnectRequest {
+            target_id: "987654321".to_string(),
+            session_id: format!("sess-{mode}"),
+            lan_addrs: vec![],
+            nonce: "01020304".to_string(),
+            nat_type: None,
+            nat_port_delta: None,
+            nat_port_range: None,
+            takeover: false,
+            connection_mode: Some(mode.to_string()),
+        })
+        .unwrap();
+        assert_eq!(val["type"], "connect_request");
+        assert_eq!(val["connection_mode"], mode);
+    }
+
+    // 2) OutgoingSignalMsg::ConnectCancel 与 IncomingSignalMsg::ConnectCancel 编解码
+    let cancel_out = serde_json::to_value(&OutgoingSignalMsg::ConnectCancel {
+        session_id: "sess-cancel-1".to_string(),
+        target_id: Some("987654321".to_string()),
+    })
+    .unwrap();
+    assert_eq!(cancel_out["type"], "connect_cancel");
+    assert_eq!(cancel_out["session_id"], "sess-cancel-1");
+    assert_eq!(cancel_out["target_id"], "987654321");
+
+    let cancel_in: IncomingSignalMsg = serde_json::from_str(
+        r#"{"type":"connect_cancel","session_id":"sess-cancel-1","target_id":"987654321"}"#,
+    )
+    .unwrap();
+    match cancel_in {
+        IncomingSignalMsg::ConnectCancel {
+            session_id,
+            target_id,
+        } => {
+            assert_eq!(session_id, "sess-cancel-1");
+            assert_eq!(target_id.as_deref(), Some("987654321"));
+        }
+        other => panic!("expected ConnectCancel, got {other:?}"),
+    }
+
+    let cancel_in_no_target: IncomingSignalMsg =
+        serde_json::from_str(r#"{"type":"connect_cancel","session_id":"sess-cancel-2"}"#).unwrap();
+    match cancel_in_no_target {
+        IncomingSignalMsg::ConnectCancel {
+            session_id,
+            target_id,
+        } => {
+            assert_eq!(session_id, "sess-cancel-2");
+            assert_eq!(target_id, None);
+        }
+        other => panic!("expected ConnectCancel, got {other:?}"),
+    }
+
+    // 3) p2p_only 模式下 PunchCoord 省略 relay_token 也可通过 #[serde(default)] 正常反序列化
+    let p2p_only_coord: IncomingSignalMsg = serde_json::from_str(
+        r#"{"type":"punch_coord","session_id":"sess-p2p-only","role":"host","peer_id":"111222333"}"#,
+    )
+    .unwrap();
+    match p2p_only_coord {
+        IncomingSignalMsg::PunchCoord {
+            session_id,
+            relay_token,
+            ..
+        } => {
+            assert_eq!(session_id, "sess-p2p-only");
+            assert!(relay_token.is_empty());
+        }
+        other => panic!("expected PunchCoord, got {other:?}"),
+    }
+
+    // 4) handle_incoming_message(ConnectCancel) 同步移除 incoming 中匹配的未消费会话，且队列有界上限 64
+    let cfg = ServerConfig::default();
+    let shared = SharedState::new(&cfg, cfg.disabled_snapshot(), Vec::new(), false, None);
+    shared.push_incoming(RelayIncoming {
+        session_id: "sess-drop-me".to_string(),
+        peer_id: "111222333".to_string(),
+        ..RelayIncoming::default()
+    });
+    shared.push_incoming(RelayIncoming {
+        session_id: "sess-keep-me".to_string(),
+        peer_id: "444555666".to_string(),
+        ..RelayIncoming::default()
+    });
+    let _ = handle_incoming_message(
+        &shared,
+        "222333444",
+        IncomingSignalMsg::ConnectCancel {
+            session_id: "sess-drop-me".to_string(),
+            target_id: Some("222333444".to_string()),
+        },
+        "127.0.0.1",
+        21117,
+        "",
+        "127.0.0.1:21117",
+    );
+    {
+        let inc = shared.incoming.lock().unwrap();
+        assert_eq!(inc.len(), 1);
+        assert_eq!(inc[0].session_id, "sess-keep-me");
+    }
+    // 超过 64 条上限时丢弃最旧防内存增长，且同 session_id 去重
+    for i in 0..80 {
+        shared.push_connect_cancel(ConnectCancelEvent {
+            session_id: format!("sess-cap-{i}"),
+            target_id: None,
+        });
+    }
+    shared.push_connect_cancel(ConnectCancelEvent {
+        session_id: "sess-cap-79".to_string(),
+        target_id: None,
+    });
+    {
+        let q = shared.connect_cancel_events.lock().unwrap();
+        assert_eq!(q.len(), CONNECT_CANCEL_QUEUE_CAP);
+        assert_eq!(q.back().unwrap().session_id, "sess-cap-79");
+    }
+
+    // 5) Mock 信令服务端端到端：request_connect_with_options(p2p_only) + send_connect_cancel + 下行 ConnectCancel
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server_jh = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let reg = read_test_frame(&mut stream);
+        assert_eq!(reg["type"], "register");
+        write_test_frame(
+            &mut stream,
+            &serde_json::json!({
+                "type": "registered",
+                "device_id": "100200300",
+                "formatted_id": "100 200 300"
+            }),
+        );
+
+        let read_next_non_hb = |s: &mut TcpStream| -> serde_json::Value {
+            loop {
+                let frame = read_test_frame(s);
+                if frame["type"] == "heartbeat" {
+                    write_test_frame(s, &serde_json::json!({ "type": "heartbeat_ack" }));
+                    continue;
+                }
+                return frame;
+            }
+        };
+
+        let req = read_next_non_hb(&mut stream);
+        assert_eq!(req["type"], "connect_request");
+        assert_eq!(req["connection_mode"], "p2p_only");
+        let sid = req["session_id"].as_str().unwrap().to_string();
+        write_test_frame(
+            &mut stream,
+            &serde_json::json!({
+                "type": "punch_coord",
+                "session_id": sid,
+                "role": "client",
+                "peer_id": "987654321",
+                "peer_lan_addrs": [],
+                "relay_token": ""
+            }),
+        );
+
+        let cancel_frame = read_next_non_hb(&mut stream);
+        assert_eq!(cancel_frame["type"], "connect_cancel");
+        assert_eq!(cancel_frame["session_id"], sid);
+        assert_eq!(cancel_frame["target_id"], "987654321");
+
+        // 反向推送一条 connect_cancel 给客户端（作为 host 角色接收）
+        write_test_frame(
+            &mut stream,
+            &serde_json::json!({
+                "type": "connect_cancel",
+                "session_id": "host-sid-abort",
+                "target_id": "100200300"
+            }),
+        );
+        thread::sleep(Duration::from_millis(200));
+    });
+
+    let srv_cfg = ServerConfig {
+        enabled: true,
+        server_host: "127.0.0.1".to_string(),
+        signal_port: port,
+        relay_port: 21117,
+        use_https: false,
+        ..ServerConfig::default()
+    };
+    let mut handle = SignalClientHandle::spawn(srv_cfg, "test-host".to_string(), vec![]);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && handle.status().state != ServerConnectionState::Connected {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(handle.status().state, ServerConnectionState::Connected);
+
+    let grant = handle
+        .request_connect_with_options(
+            "987 654 321",
+            Duration::from_secs(3),
+            false,
+            Some("p2p_only"),
+        )
+        .expect("p2p_only connect_request must resolve");
+    assert!(grant.relay_token.is_empty());
+
+    handle.send_connect_cancel(&grant.session_id, Some("987 654 321".to_string()));
+
+    let cancel_deadline = Instant::now() + Duration::from_secs(2);
+    let mut got = Vec::new();
+    while Instant::now() < cancel_deadline && got.is_empty() {
+        got = handle.drain_connect_cancel_events();
+        if got.is_empty() {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].session_id, "host-sid-abort");
+    assert_eq!(got[0].target_id.as_deref(), Some("100200300"));
+
+    handle.stop();
+    let _ = server_jh.join();
 }

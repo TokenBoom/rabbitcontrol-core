@@ -91,6 +91,7 @@ pub(super) struct EstablishedIncomingHost {
     pub(super) live_cfg_ver: u64,
     pub(super) transport_kind: HostTransportKind,
     pub(super) peer_label: String,
+    pub(super) mtls_peer_did: Option<String>,
 }
 
 pub(super) enum HandshakeTransportOutcome {

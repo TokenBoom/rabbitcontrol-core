@@ -912,3 +912,378 @@ fn late_cancelled_relay_dial_preserves_new_slot_and_shuts_down_stale_handle() {
     drop(client_transport);
     let _ = relay_jh.join();
 }
+
+#[test]
+fn race_incoming_hello_aborts_immediately_on_connect_cancel() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    use crate::server_config::{ServerConfig, ServerConnectionState};
+    use crate::signal_client::SignalClientHandle;
+
+    let write_frame = |stream: &mut std::net::TcpStream, val: &serde_json::Value| {
+        let bytes = serde_json::to_vec(val).unwrap();
+        stream
+            .write_all(&(bytes.len() as u32).to_be_bytes())
+            .unwrap();
+        stream.write_all(&bytes).unwrap();
+        stream.flush().unwrap();
+    };
+    let read_frame = |stream: &mut std::net::TcpStream| -> serde_json::Value {
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf).unwrap();
+        let len = u32::from_be_bytes(len_buf) as usize;
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload).unwrap();
+        serde_json::from_slice(&payload).unwrap()
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (cancel_trigger_tx, cancel_trigger_rx) = mpsc::channel::<()>();
+    let srv_jh = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let _reg = read_frame(&mut stream);
+        write_frame(
+            &mut stream,
+            &serde_json::json!({
+                "type": "registered",
+                "device_id": "200000099",
+                "formatted_id": "200 000 099"
+            }),
+        );
+        // 等待测试主线程进入 race_incoming_hello 后再下发 ConnectCancel
+        let _ = cancel_trigger_rx.recv_timeout(Duration::from_secs(3));
+        write_frame(
+            &mut stream,
+            &serde_json::json!({
+                "type": "connect_cancel",
+                "session_id": "sess-abort-fast",
+                "target_id": "200000099"
+            }),
+        );
+        thread::sleep(Duration::from_millis(200));
+    });
+
+    let srv_cfg = ServerConfig {
+        enabled: true,
+        server_host: "127.0.0.1".to_string(),
+        signal_port: port,
+        relay_port: 21117,
+        use_https: false,
+        ..ServerConfig::default()
+    };
+    let sig = SignalClientHandle::spawn(srv_cfg, "host-cancel-test".to_string(), vec![]);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && sig.status().state != ServerConnectionState::Connected {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(sig.status().state, ServerConnectionState::Connected);
+    let sig_arc = Arc::new(sig);
+
+    let incoming = RelayIncoming {
+        session_id: "sess-abort-fast".to_string(),
+        peer_id: "100000099".to_string(),
+        relay_addr: String::new(),
+        relay_token: String::new(),
+        ..RelayIncoming::default()
+    };
+    let incoming_relay = Arc::new(BoundedRelayIncomingQueue::new(8));
+    let (_p2p_tx, p2p_rx) = mpsc::channel::<Option<PendingP2pTransport>>();
+    let opts = HostWorkerOptions {
+        prefer_hardware: false,
+        audio_enabled: false,
+        clipboard_enabled: false,
+        require_approval: false,
+        approval_timeout_us: 5_000_000,
+        forbid_passwordless_auto_approve: false,
+        ephemeral_listen_port: true,
+        allow_assist_file_transfer: Arc::new(AtomicBool::new(false)),
+        signal_client: Arc::new(RwLock::new(Some(Arc::clone(&sig_arc)))),
+    };
+    let updates = Arc::new(BoundedHostUpdateQueue::new(32));
+    let approver = UiApprover::new(Arc::clone(&updates), true, true);
+    let password_state = Mutex::new(PasswordState {
+        password: None,
+        auto_rotate: false,
+    });
+    let password_version = AtomicU64::new(0);
+    let auth_state = Mutex::new(AuthRuntimeState {
+        allow_owner_control: true,
+        allow_remote_assist: true,
+        owner_verifier: None,
+        owner_replay_cache: Arc::new(Mutex::new(rc_session::OwnerReplayCache::new())),
+        mtls_config: None,
+        accept_mtls_lan: false,
+    });
+    let config_version = AtomicU64::new(0);
+    let active_relay_interrupt = Arc::new(Mutex::new(None));
+    let session_cancel = Arc::new(AtomicBool::new(false));
+    let relay_cancel = Arc::new(AtomicBool::new(false));
+    let bg_cancel = Arc::new(AtomicBool::new(false));
+    let udp_cancel = Arc::new(AtomicBool::new(false));
+    let tcp_cancel = Arc::new(AtomicBool::new(false));
+    let disconnect_flag = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let active_udp_workers = ActiveUdpWorkerTracker::new();
+
+    let trigger_jh = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(60));
+        let _ = cancel_trigger_tx.send(());
+    });
+
+    let started = Instant::now();
+    let res = race_incoming_hello(
+        &incoming,
+        &incoming_relay,
+        true,
+        false,
+        Duration::from_millis(400),
+        Some(p2p_rx),
+        None,
+        None,
+        &None,
+        false,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        &opts,
+        &updates,
+        &approver,
+        &password_state,
+        &password_version,
+        &auth_state,
+        &config_version,
+        &active_relay_interrupt,
+        &session_cancel,
+        &relay_cancel,
+        &bg_cancel,
+        &udp_cancel,
+        &tcp_cancel,
+        &disconnect_flag,
+        &stop_flag,
+        &active_udp_workers,
+    );
+    let elapsed = started.elapsed();
+
+    assert!(
+        res.is_none(),
+        "ConnectCancel must abort race_incoming_hello"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "ConnectCancel must abort immediately without waiting 16s, elapsed={elapsed:?}"
+    );
+    assert!(session_cancel.load(Ordering::Acquire));
+    assert!(relay_cancel.load(Ordering::Acquire));
+
+    let _ = trigger_jh.join();
+    sig_arc.request_stop();
+    let _ = srv_jh.join();
+}
+
+#[test]
+fn race_incoming_hello_wins_via_lan_endpoint_without_waiting_16s() {
+    use rc_net::quic::Identity;
+    use rc_session::dev_cert::{dev_server_cert_pem, DEV_SERVER_NAME};
+    use rc_session::{ClientAuthConfig, ClientSession, ClientSessionConfig};
+
+    let identity = Identity::from_pem(DEV_CERT_PEM, DEV_KEY_PEM).expect("dev identity");
+    let net = NetConfig {
+        role: Role::Host,
+        local_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        peer_addr: None,
+        mtu: rc_session::DEFAULT_SESSION_MTU,
+    };
+    let lan_ep = QuicEndpoint::new(&net, &identity).expect("bind lan quic endpoint");
+    let lan_addr = lan_ep.local_addr().expect("lan local_addr");
+
+    let incoming = RelayIncoming {
+        session_id: "sess-lan-race-win".to_string(),
+        peer_id: "100000088".to_string(),
+        relay_addr: String::new(),
+        relay_token: String::new(),
+        ..RelayIncoming::default()
+    };
+    let incoming_relay = Arc::new(BoundedRelayIncomingQueue::new(8));
+    let (_p2p_tx, p2p_rx) = mpsc::channel::<Option<PendingP2pTransport>>();
+    let opts = HostWorkerOptions {
+        prefer_hardware: false,
+        audio_enabled: false,
+        clipboard_enabled: false,
+        require_approval: false,
+        approval_timeout_us: 5_000_000,
+        forbid_passwordless_auto_approve: false,
+        ephemeral_listen_port: true,
+        allow_assist_file_transfer: Arc::new(AtomicBool::new(false)),
+        signal_client: Arc::new(RwLock::new(None)),
+    };
+    let updates = Arc::new(BoundedHostUpdateQueue::new(32));
+    let approver = UiApprover::new(Arc::clone(&updates), true, true);
+    let password_state = Mutex::new(PasswordState {
+        password: None,
+        auto_rotate: false,
+    });
+    let password_version = AtomicU64::new(0);
+    let auth_state = Mutex::new(AuthRuntimeState {
+        allow_owner_control: true,
+        allow_remote_assist: true,
+        owner_verifier: None,
+        owner_replay_cache: Arc::new(Mutex::new(rc_session::OwnerReplayCache::new())),
+        mtls_config: None,
+        accept_mtls_lan: false,
+    });
+    let config_version = AtomicU64::new(0);
+    let active_relay_interrupt = Arc::new(Mutex::new(None));
+    let session_cancel = Arc::new(AtomicBool::new(false));
+    let relay_cancel = Arc::new(AtomicBool::new(false));
+    let bg_cancel = Arc::new(AtomicBool::new(false));
+    let udp_cancel = Arc::new(AtomicBool::new(false));
+    let tcp_cancel = Arc::new(AtomicBool::new(false));
+    let disconnect_flag = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let active_udp_workers = ActiveUdpWorkerTracker::new();
+
+    let client_jh = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(50));
+        let t0 = Instant::now();
+        let clock: SessionClock = Arc::new(move || t0.elapsed().as_micros() as u32);
+        let cfg = ClientSessionConfig {
+            peer_addr: lan_addr,
+            mtu: rc_session::DEFAULT_SESSION_MTU,
+            requested: SessionParams {
+                width: 640,
+                height: 360,
+                fps: 30,
+                bitrate_bps: 1_000_000,
+            },
+            session_id: 9001,
+            pipeline: PipelineConfig {
+                resolution: Resolution::new(640, 360),
+                fps: 30,
+                bitrate_bps: 1_000_000,
+                prefer_hardware: false,
+                diff: DiffMode::TrustPlatform,
+                async_decode: false,
+                ..PipelineConfig::default()
+            },
+            connect_timeout: Duration::from_secs(3),
+            handshake_timeout: Duration::from_secs(3),
+            capture: Box::new(rc_session::testkit::ScriptedCapture::standard()),
+            input_window: Duration::from_millis(4),
+            auth: ClientAuthConfig::default(),
+        };
+        let mut client = ClientSession::new(
+            cfg,
+            DEV_CERT_PEM,
+            DEV_KEY_PEM,
+            dev_server_cert_pem(),
+            DEV_SERVER_NAME,
+            clock,
+        )
+        .expect("build client session");
+        client
+            .connect_and_handshake()
+            .expect("LAN client must handshake during race_incoming_hello");
+        thread::sleep(Duration::from_millis(50));
+    });
+
+    let started = Instant::now();
+    let res = race_incoming_hello(
+        &incoming,
+        &incoming_relay,
+        true,
+        false,
+        Duration::from_millis(400),
+        Some(p2p_rx),
+        None,
+        Some(&lan_ep),
+        &None,
+        false,
+        lan_addr,
+        &opts,
+        &updates,
+        &approver,
+        &password_state,
+        &password_version,
+        &auth_state,
+        &config_version,
+        &active_relay_interrupt,
+        &session_cancel,
+        &relay_cancel,
+        &bg_cancel,
+        &udp_cancel,
+        &tcp_cancel,
+        &disconnect_flag,
+        &stop_flag,
+        &active_udp_workers,
+    );
+    let elapsed = started.elapsed();
+
+    let (est, sw) = res.expect("LAN endpoint must win during race_incoming_hello");
+    assert_eq!(est.transport_kind, HostTransportKind::Lan);
+    assert!(
+        sw.is_none(),
+        "LAN winner must not attach bg P2P switch handle"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "LAN race winner must establish immediately without 16s stall, elapsed={elapsed:?}"
+    );
+    assert!(relay_cancel.load(Ordering::Acquire));
+    assert!(udp_cancel.load(Ordering::Acquire));
+    assert!(tcp_cancel.load(Ordering::Acquire));
+    assert!(bg_cancel.load(Ordering::Acquire));
+
+    client_jh
+        .join()
+        .expect("LAN client thread must complete handshake cleanly");
+    drop(est);
+}
+
+#[test]
+fn mtls_lan_peer_meta_hint_fallback_and_cancel_tombstone() {
+    let queue = BoundedRelayIncomingQueue::new(8);
+    queue.push(RelayIncoming {
+        session_id: "sess-meta-1".to_string(),
+        peer_id: "111222333".to_string(),
+        peer_name: Some("MacBook Pro".to_string()),
+        peer_hostname: Some("mbp.local".to_string()),
+        peer_os: Some("macOS".to_string()),
+        ..RelayIncoming::default()
+    });
+
+    // 即使队列条目随后被 pop 消费，peer_meta_cache 仍可在 MtlsLan 直连时兜底提供元数据
+    let popped = queue
+        .pop_ready(RELAY_INCOMING_TTL, Duration::ZERO)
+        .expect("popped incoming");
+    assert_eq!(popped.session_id, "sess-meta-1");
+
+    let (name, hostname, os) = queue.peer_meta_hint_for("111222333", RELAY_INCOMING_TTL);
+    assert_eq!(name.as_deref(), Some("MacBook Pro"));
+    assert_eq!(hostname.as_deref(), Some("mbp.local"));
+    assert_eq!(os.as_deref(), Some("macOS"));
+
+    // cancel_session 既移除在队条目，也登记墓碑阻止乱序晚到的同 session_id 入队
+    queue.push(RelayIncoming {
+        session_id: "sess-to-cancel".to_string(),
+        peer_id: "444555666".to_string(),
+        ..RelayIncoming::default()
+    });
+    assert!(queue.cancel_session("sess-to-cancel", RELAY_INCOMING_TTL));
+    assert!(queue.is_session_cancelled("sess-to-cancel", RELAY_INCOMING_TTL));
+    assert!(queue
+        .pop_ready(RELAY_INCOMING_TTL, Duration::ZERO)
+        .is_none());
+
+    // 乱序晚到的同 session_id 必须被墓碑拦截
+    queue.push(RelayIncoming {
+        session_id: "sess-to-cancel".to_string(),
+        peer_id: "444555666".to_string(),
+        ..RelayIncoming::default()
+    });
+    assert!(queue
+        .pop_ready(RELAY_INCOMING_TTL, Duration::ZERO)
+        .is_none());
+}
