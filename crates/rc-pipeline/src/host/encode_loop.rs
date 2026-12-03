@@ -309,10 +309,7 @@ fn handle_pipelined_recv(
             }
         }
     };
-    if !send_done_or_stop(done_tx, msg, enc_flag, enc_wake) {
-        return Some(false);
-    }
-    Some(true)
+    Some(send_done_or_stop(done_tx, msg, enc_flag, enc_wake))
 }
 
 fn submit_pipelined_req(
