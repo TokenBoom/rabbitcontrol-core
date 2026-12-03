@@ -969,6 +969,7 @@ VideoToolbox `RealTime=true` + `EnableLowLatencyRateControl=true` 单段编码�
     1. **`rabbitcontrol-core` `rc-pipeline`**：`HostPipeline::shutdown()`/`stop_capture()`/`shutdown_with_timeout()` 经 `ThreadExitSignal` + `ThreadExitGuard`（首行绑定确保 `encoder`/`capture` 先完整析构再唤醒）实施 `1500ms` 有界 `join`，保持 S6 先编码后采集顺序，超时分离线程；新增 3 项确定性单测（`tests/host_shutdown_timeout.rs`）。
     2. **`rabbitcontrol-core` `rc-client-core` `host_bridge`**：新增 `SessionStallWatchdog`（`10s` 卡死阈值 / `1s` 巡检 / `200ms` 有界 `Drop` 防信令半开写超时反噬 `finish()`，触发后单次清空 `active_controllers` 并上报空列表，并在主循环及全部 `display_ctrl` / 编码过载重配路径零锁喂狗）；`HostHandle::stop()` 改用 `HostThreadExitSignal` + `3000ms` 有界 `join` 防 `Cmd+Q` 主线程 `SIGABRT`；新增 3 项确定性单测。
     3. **`rabbitcontrol-macos` `rc-encode-vt`**：`SharedState.closed` 拦截迟到回调（先释锁再 drop `CMSampleBuffer`）；`CompressionSession::drop` 将 `session` / `Arc<Shared>` / `PipelinedTracker`（保活 `CVPixelBuffer`）/ `ready_callbacks` 整体移交 `"rc-vt-teardown"` 异步销毁线程，正常 `<=150ms` 同步收敛，死锁超时安全分离保活所有权零 UAF，`VtTeardownGate` 无锁 CAS 硬上限 8 防线程风暴（满额或 `spawn` 失败 `mem::forget` 保活守住零 UAF）；新增 3 项确定性单测。
+    4. **后续加固（已合入 `core main`，未发版）**：`rc-pipeline/src/host/encode_loop.rs` 将显式 `shutdown()` 流水线排空上限由 `2s` 收敛至 `EXPLICIT_STOP_DRAIN_TIMEOUT = 250ms`（自然断流保持 `2s`、排空中途置位 `enc_flag` 单调收紧 `drain_deadline`），并修复 `handle_pipelined_recv` 遇空 `pending` 会话级 `Err` 返回 `Some(true)` 导致紧旋死循环的 P1 及以 `pending.len()` 统一作为 `in_vt` 唯一真源；补齐 4 项确定性单测，三轮零信任评审 **`PASS 0/0/0`**。
 
 ---
 

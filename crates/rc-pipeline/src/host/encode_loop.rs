@@ -9,6 +9,16 @@ use std::time::{Duration, Instant};
 /// 采集交接槽合并脏区上限：超过此数量直接退化为空切片（全帧脏区），避免多次覆盖后脏区表膨胀。
 const MAX_MERGED_DIRTY_RECTS: usize = 64;
 
+/// 显式 `shutdown()` 强停时的流水线在途帧排空上限：
+/// - 允许健康硬件编码器的 1–4 帧在途帧（单帧 2–15ms）自然落地后再进入 `Drop`/`Invalidate`，
+///   避开带着在途帧销毁硬件会话的竞态窗口；
+/// - 叠加硬件销毁（如 macOS VT 150ms）合计 <= 400ms，远低于 `HostPipeline::shutdown()` 1500ms 上限，
+///   彻底杜绝无内置看门狗的跨平台硬件编码器卡死时误触发线程 detach。
+const EXPLICIT_STOP_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// 自然源流断开（`!explicit_stop`）时的流水线全量排空上限，保障 S6 对账 `unfinished == 0`。
+const NATURAL_DISCONNECT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// 采集线程 → 调用方线程的消息。
 pub(super) enum CapMsg {
     Frame(Box<CapturedFrame>, Vec<rc_types::Rect>),
@@ -232,14 +242,14 @@ pub(super) fn apply_enc_cmd(encoder: &mut dyn rc_encode::Encoder, cmd: EncCmd) {
     }
 }
 
-fn take_pending_ts(pending: &mut VecDeque<(u64, Timestamp)>, token: u64) -> Timestamp {
+fn take_pending_ts(pending: &mut VecDeque<(u64, Timestamp)>, token: u64) -> Option<Timestamp> {
     if pending.front().is_some_and(|(t, _)| *t == token) {
-        return pending.pop_front().map_or(Timestamp(0), |(_, ts)| ts);
+        return pending.pop_front().map(|(_, ts)| ts);
     }
     if let Some(pos) = pending.iter().position(|(t, _)| *t == token) {
-        return pending.remove(pos).map_or(Timestamp(0), |(_, ts)| ts);
+        return pending.remove(pos).map(|(_, ts)| ts);
     }
-    Timestamp(0)
+    None
 }
 
 /// 向 `done_tx` 投递编码完成结果；若通道已满且收到显式停机信号（`enc_flag == true`）
@@ -282,8 +292,11 @@ fn handle_pipelined_recv(
     let msg = match res {
         Ok(None) => return None,
         Ok(Some((token, Ok(frame)))) => {
-            *in_vt = in_vt.saturating_sub(1);
-            let capture_ts = take_pending_ts(pending, token);
+            let Some(capture_ts) = take_pending_ts(pending, token) else {
+                *in_vt = pending.len();
+                return None;
+            };
+            *in_vt = pending.len();
             EncodeDone::Ok {
                 seq: rc_types::FrameSeq(token),
                 capture_ts,
@@ -291,18 +304,22 @@ fn handle_pipelined_recv(
             }
         }
         Ok(Some((token, Err(err)))) => {
-            *in_vt = in_vt.saturating_sub(1);
-            let _ = take_pending_ts(pending, token);
+            if take_pending_ts(pending, token).is_none() {
+                *in_vt = pending.len();
+                return None;
+            }
+            *in_vt = pending.len();
             EncodeDone::Err {
                 seq: rc_types::FrameSeq(token),
                 err,
             }
         }
         Err(err) => {
-            *in_vt = in_vt.saturating_sub(1);
             let Some((seq, _)) = pending.pop_front() else {
-                return Some(true);
+                *in_vt = 0;
+                return None;
             };
+            *in_vt = pending.len();
             EncodeDone::Err {
                 seq: rc_types::FrameSeq(seq),
                 err,
@@ -456,7 +473,7 @@ pub(super) fn run_pipelined_encode_loop(
     //      也不再应用挂起命令；若无在途帧直接退出，若有在途帧仅冲刷已在途帧并避免 `done_tx` 满载阻塞；
     //    - 自然源流断开（`req_disconnected == true && !explicit_stop`）：应用剩余命令并提交/冲刷全部
     //      已提交与在途帧，保证 `unfinished == 0`。
-    let explicit_stop = enc_flag.load(Ordering::Acquire);
+    let mut explicit_stop = enc_flag.load(Ordering::Acquire);
     if explicit_stop && in_vt == 0 {
         return;
     }
@@ -465,7 +482,12 @@ pub(super) fn run_pipelined_encode_loop(
             apply_enc_cmd(encoder, cmd);
         }
     }
-    let drain_deadline = Instant::now() + Duration::from_secs(2);
+    let mut drain_timeout = if explicit_stop {
+        EXPLICIT_STOP_DRAIN_TIMEOUT
+    } else {
+        NATURAL_DISCONNECT_DRAIN_TIMEOUT
+    };
+    let mut drain_deadline = Instant::now() + drain_timeout;
     loop {
         while let Some(ok) = handle_pipelined_recv(
             encoder.recv_encoded(Duration::ZERO),
@@ -479,9 +501,17 @@ pub(super) fn run_pipelined_encode_loop(
                 return;
             }
         }
-        let mut req_empty = req_disconnected || explicit_stop || enc_flag.load(Ordering::Acquire);
+        if !explicit_stop && enc_flag.load(Ordering::Acquire) {
+            explicit_stop = true;
+            drain_timeout = EXPLICIT_STOP_DRAIN_TIMEOUT;
+            drain_deadline = drain_deadline.min(Instant::now() + EXPLICIT_STOP_DRAIN_TIMEOUT);
+        }
+        let mut req_empty = req_disconnected || explicit_stop;
         while in_vt < cap && !req_empty {
             if enc_flag.load(Ordering::Acquire) {
+                explicit_stop = true;
+                drain_timeout = EXPLICIT_STOP_DRAIN_TIMEOUT;
+                drain_deadline = drain_deadline.min(Instant::now() + EXPLICIT_STOP_DRAIN_TIMEOUT);
                 req_empty = true;
                 break;
             }
@@ -520,7 +550,7 @@ pub(super) fn run_pipelined_encode_loop(
                     done_tx,
                     EncodeDone::Err {
                         seq: rc_types::FrameSeq(seq),
-                        err: Error::Timeout(Duration::from_secs(2)),
+                        err: Error::Timeout(drain_timeout),
                     },
                     enc_flag,
                     enc_wake,

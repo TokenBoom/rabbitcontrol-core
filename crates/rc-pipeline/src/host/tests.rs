@@ -1661,6 +1661,412 @@ fn explicit_shutdown_skips_residual_req_rx_frames_pipelined() {
 }
 
 #[test]
+fn explicit_shutdown_pipelined_drain_times_out_within_250ms() {
+    let submitted_tokens = Arc::new(Mutex::new(Vec::new()));
+    let first_submitted = Arc::new(AtomicBool::new(false));
+    let release_recv = Arc::new(AtomicBool::new(false));
+    let (req_tx, req_rx) = sync_channel::<Mutex<Option<EncodeReq>>>(4);
+    let (done_tx, done_rx) = sync_channel::<EncodeDone>(4);
+    let (_cmd_tx, cmd_rx) = sync_channel::<EncCmd>(4);
+    let enc_flag = Arc::new(AtomicBool::new(false));
+    let enc_wake = Arc::new((Mutex::new(0u64), Condvar::new()));
+
+    req_tx
+        .try_send(Mutex::new(Some(EncodeReq {
+            seq: rc_types::FrameSeq(1),
+            frame: dummy_captured_frame(1),
+            force_idr: true,
+            deadline: Timestamp(100_000),
+        })))
+        .expect("enqueue req");
+
+    let mut enc = GatedPipelinedEncoder {
+        cfg: EncoderConfig {
+            resolution: Resolution::new(16, 16),
+            fps: 60,
+            ..EncoderConfig::default()
+        },
+        submitted_tokens: Arc::clone(&submitted_tokens),
+        first_submitted: Arc::clone(&first_submitted),
+        release_recv: Arc::clone(&release_recv),
+        queue: VecDeque::new(),
+    };
+    let flag_bg = Arc::clone(&enc_flag);
+    let wake_bg = Arc::clone(&enc_wake);
+    let worker = std::thread::spawn(move || {
+        run_pipelined_encode_loop(&mut enc, &req_rx, &done_tx, &cmd_rx, &flag_bg, &wake_bg, 1);
+    });
+
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while !first_submitted.load(Ordering::Acquire) {
+        assert!(
+            Instant::now() < wait_deadline,
+            "帧 1 应在 2s 内提交给编码器"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // 显式停机且模拟编码器永不回帧：应在 ~250ms 排空超时后退出，绝不拖到 1.5s/2s。
+    let stop_started = Instant::now();
+    enc_flag.store(true, Ordering::Release);
+    worker.join().expect("pipelined encode worker panicked");
+    let elapsed = stop_started.elapsed();
+    drop(req_tx);
+
+    assert!(
+        elapsed >= Duration::from_millis(200) && elapsed < Duration::from_millis(900),
+        "显式 shutdown 排空应在 ~250ms 内收口（远低于 1500ms shutdown 上限），实测 {elapsed:?}"
+    );
+    match done_rx.try_recv() {
+        Ok(EncodeDone::Err {
+            seq,
+            err: rc_types::Error::Timeout(timeout),
+        }) => {
+            assert_eq!(seq.0, 1);
+            assert_eq!(timeout, Duration::from_millis(250));
+        }
+        Ok(EncodeDone::Err { seq, err }) => {
+            panic!(
+                "期望帧 1 返回 Error::Timeout(250ms)，实际 seq={} err={err:?}",
+                seq.0
+            );
+        }
+        Ok(EncodeDone::Ok { seq, .. }) => {
+            panic!("期望帧 1 超时报错，实际返回成功 seq={}", seq.0);
+        }
+        Err(err) => panic!("期望收到帧 1 超时回报，实际 try_recv 失败: {err:?}"),
+    }
+}
+
+#[test]
+fn mid_drain_explicit_stop_tightens_deadline_from_2s_to_250ms() {
+    struct DrainDetectingEncoder {
+        cfg: EncoderConfig,
+        entered_drain: Arc<AtomicBool>,
+    }
+
+    impl rc_encode::Encoder for DrainDetectingEncoder {
+        fn encode(
+            &mut self,
+            _frame: &CapturedFrame,
+            _force_idr: bool,
+            _deadline: Timestamp,
+        ) -> Result<rc_encode::EncodedFrame> {
+            unreachable!("pipelined loop should not call sync encode")
+        }
+
+        fn capabilities(&self) -> EncoderCaps {
+            EncoderCaps {
+                codec: self.cfg.codec,
+                hardware: true,
+                max_resolution: Resolution::new(4096, 4096),
+                bitstream_format: BitstreamFormat::AnnexB,
+                profiles: &[66],
+            }
+        }
+
+        fn set_bitrate(&mut self, _bps: u32) -> Result<()> {
+            Ok(())
+        }
+
+        fn request_idr(&mut self) {}
+
+        fn flush(&mut self) -> Result<Vec<EncodedFrame>> {
+            Ok(Vec::new())
+        }
+
+        fn supports_pipelined_encode(&self) -> bool {
+            true
+        }
+
+        fn submit_encode(
+            &mut self,
+            _token: u64,
+            _frame: &CapturedFrame,
+            _force_idr: bool,
+            _deadline: Timestamp,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn recv_encoded(
+            &mut self,
+            timeout: Duration,
+        ) -> Result<Option<(u64, Result<rc_encode::EncodedFrame>)>> {
+            // 主循环仅传 0 / 250us / 2ms；仅 2s/250ms 停机排空循环传 5ms，用于 100% 确定性确认已进入排空阶段。
+            if timeout >= Duration::from_millis(5) {
+                self.entered_drain.store(true, Ordering::Release);
+            }
+            if !timeout.is_zero() {
+                std::thread::sleep(timeout.min(Duration::from_millis(2)));
+            }
+            Ok(None)
+        }
+    }
+
+    let entered_drain = Arc::new(AtomicBool::new(false));
+    let (req_tx, req_rx) = sync_channel::<Mutex<Option<EncodeReq>>>(4);
+    let (done_tx, done_rx) = sync_channel::<EncodeDone>(4);
+    let (_cmd_tx, cmd_rx) = sync_channel::<EncCmd>(4);
+    let enc_flag = Arc::new(AtomicBool::new(false));
+    let enc_wake = Arc::new((Mutex::new(0u64), Condvar::new()));
+
+    req_tx
+        .try_send(Mutex::new(Some(EncodeReq {
+            seq: rc_types::FrameSeq(1),
+            frame: dummy_captured_frame(1),
+            force_idr: true,
+            deadline: Timestamp(100_000),
+        })))
+        .expect("enqueue req");
+    // 先自然断开 req_tx（enc_flag == false）并设 cap = 2，使主循环提交帧 1 后第 2 次 try_recv 立即
+    // 观测到 Disconnected，以 explicit_stop == false（2s 超时）真实进入排空循环。
+    drop(req_tx);
+
+    let mut enc = DrainDetectingEncoder {
+        cfg: EncoderConfig {
+            resolution: Resolution::new(16, 16),
+            fps: 60,
+            ..EncoderConfig::default()
+        },
+        entered_drain: Arc::clone(&entered_drain),
+    };
+    let flag_bg = Arc::clone(&enc_flag);
+    let wake_bg = Arc::clone(&enc_wake);
+    let worker = std::thread::spawn(move || {
+        run_pipelined_encode_loop(&mut enc, &req_rx, &done_tx, &cmd_rx, &flag_bg, &wake_bg, 2);
+    });
+
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while !entered_drain.load(Ordering::Acquire) {
+        assert!(
+            Instant::now() < wait_deadline,
+            "工作线程应在 2s 内进入 2s 自然断流排空循环"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let tighten_started = Instant::now();
+    enc_flag.store(true, Ordering::Release);
+    worker.join().expect("pipelined encode worker panicked");
+    let elapsed = tighten_started.elapsed();
+
+    assert!(
+        elapsed >= Duration::from_millis(200) && elapsed < Duration::from_millis(900),
+        "自然断流排空中途置位 enc_flag 应将截止时刻收紧至 ~250ms，实测 {elapsed:?}"
+    );
+    match done_rx.try_recv() {
+        Ok(EncodeDone::Err {
+            seq,
+            err: rc_types::Error::Timeout(timeout),
+        }) => {
+            assert_eq!(seq.0, 1);
+            assert_eq!(timeout, Duration::from_millis(250));
+        }
+        Ok(EncodeDone::Err { seq, err }) => {
+            panic!(
+                "期望帧 1 返回 Error::Timeout(250ms)，实际 seq={} err={err:?}",
+                seq.0
+            );
+        }
+        Ok(EncodeDone::Ok { seq, .. }) => {
+            panic!("期望帧 1 超时报错，实际返回成功 seq={}", seq.0);
+        }
+        Err(err) => panic!("期望收到帧 1 超时回报，实际 try_recv 失败: {err:?}"),
+    }
+}
+
+#[test]
+fn explicit_shutdown_pipelined_drain_exits_without_blocking_when_done_tx_full() {
+    let submitted_tokens = Arc::new(Mutex::new(Vec::new()));
+    let first_submitted = Arc::new(AtomicBool::new(false));
+    let release_recv = Arc::new(AtomicBool::new(false));
+    let (req_tx, req_rx) = sync_channel::<Mutex<Option<EncodeReq>>>(4);
+    let (done_tx, _done_rx) = sync_channel::<EncodeDone>(1);
+    let (_cmd_tx, cmd_rx) = sync_channel::<EncCmd>(4);
+    let enc_flag = Arc::new(AtomicBool::new(false));
+    let enc_wake = Arc::new((Mutex::new(0u64), Condvar::new()));
+
+    // 预先塞满 done_tx（容量 1），模拟主线程进入 shutdown() 后不再消费 done_rx。
+    done_tx
+        .try_send(EncodeDone::Err {
+            seq: rc_types::FrameSeq(99),
+            err: rc_types::Error::Timeout(Duration::from_millis(1)),
+        })
+        .expect("prefill done_tx");
+    req_tx
+        .try_send(Mutex::new(Some(EncodeReq {
+            seq: rc_types::FrameSeq(1),
+            frame: dummy_captured_frame(1),
+            force_idr: true,
+            deadline: Timestamp(100_000),
+        })))
+        .expect("enqueue req");
+
+    let mut enc = GatedPipelinedEncoder {
+        cfg: EncoderConfig {
+            resolution: Resolution::new(16, 16),
+            fps: 60,
+            ..EncoderConfig::default()
+        },
+        submitted_tokens: Arc::clone(&submitted_tokens),
+        first_submitted: Arc::clone(&first_submitted),
+        release_recv: Arc::clone(&release_recv),
+        queue: VecDeque::new(),
+    };
+    let flag_bg = Arc::clone(&enc_flag);
+    let wake_bg = Arc::clone(&enc_wake);
+    let worker = std::thread::spawn(move || {
+        run_pipelined_encode_loop(&mut enc, &req_rx, &done_tx, &cmd_rx, &flag_bg, &wake_bg, 1);
+    });
+
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while !first_submitted.load(Ordering::Acquire) {
+        assert!(
+            Instant::now() < wait_deadline,
+            "帧 1 应在 2s 内提交给编码器"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let stop_started = Instant::now();
+    enc_flag.store(true, Ordering::Release);
+    worker.join().expect("pipelined encode worker panicked");
+    let elapsed = stop_started.elapsed();
+    drop(req_tx);
+
+    assert!(
+        elapsed >= Duration::from_millis(200) && elapsed < Duration::from_millis(900),
+        "done_tx 满载且显式停机时，排空超时应直接放弃不阻塞 join，实测 {elapsed:?}"
+    );
+}
+
+#[test]
+fn pipelined_recv_error_with_empty_pending_does_not_spin_and_exits_cleanly() {
+    struct AlwaysErrRecvEncoder {
+        cfg: EncoderConfig,
+        submitted: Arc<AtomicBool>,
+    }
+
+    impl rc_encode::Encoder for AlwaysErrRecvEncoder {
+        fn encode(
+            &mut self,
+            _frame: &CapturedFrame,
+            _force_idr: bool,
+            _deadline: Timestamp,
+        ) -> Result<rc_encode::EncodedFrame> {
+            unreachable!("pipelined loop should not call sync encode")
+        }
+
+        fn capabilities(&self) -> EncoderCaps {
+            EncoderCaps {
+                codec: self.cfg.codec,
+                hardware: true,
+                max_resolution: Resolution::new(4096, 4096),
+                bitstream_format: BitstreamFormat::AnnexB,
+                profiles: &[66],
+            }
+        }
+
+        fn set_bitrate(&mut self, _bps: u32) -> Result<()> {
+            Ok(())
+        }
+
+        fn request_idr(&mut self) {}
+
+        fn flush(&mut self) -> Result<Vec<EncodedFrame>> {
+            Ok(Vec::new())
+        }
+
+        fn supports_pipelined_encode(&self) -> bool {
+            true
+        }
+
+        fn submit_encode(
+            &mut self,
+            _token: u64,
+            _frame: &CapturedFrame,
+            _force_idr: bool,
+            _deadline: Timestamp,
+        ) -> Result<()> {
+            self.submitted.store(true, Ordering::Release);
+            Ok(())
+        }
+
+        fn recv_encoded(
+            &mut self,
+            _timeout: Duration,
+        ) -> Result<Option<(u64, Result<rc_encode::EncodedFrame>)>> {
+            Err(rc_types::Error::Encoder(
+                "simulated fatal session error".into(),
+            ))
+        }
+    }
+
+    let submitted = Arc::new(AtomicBool::new(false));
+    let (req_tx, req_rx) = sync_channel::<Mutex<Option<EncodeReq>>>(4);
+    let (done_tx, done_rx) = sync_channel::<EncodeDone>(4);
+    let (_cmd_tx, cmd_rx) = sync_channel::<EncCmd>(4);
+    let enc_flag = Arc::new(AtomicBool::new(false));
+    let enc_wake = Arc::new((Mutex::new(0u64), Condvar::new()));
+
+    req_tx
+        .try_send(Mutex::new(Some(EncodeReq {
+            seq: rc_types::FrameSeq(1),
+            frame: dummy_captured_frame(1),
+            force_idr: true,
+            deadline: Timestamp(100_000),
+        })))
+        .expect("enqueue req");
+
+    let mut enc = AlwaysErrRecvEncoder {
+        cfg: EncoderConfig {
+            resolution: Resolution::new(16, 16),
+            fps: 60,
+            ..EncoderConfig::default()
+        },
+        submitted: Arc::clone(&submitted),
+    };
+    let flag_bg = Arc::clone(&enc_flag);
+    let wake_bg = Arc::clone(&enc_wake);
+    let worker = std::thread::spawn(move || {
+        run_pipelined_encode_loop(&mut enc, &req_rx, &done_tx, &cmd_rx, &flag_bg, &wake_bg, 1);
+    });
+
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while !submitted.load(Ordering::Acquire) {
+        assert!(
+            Instant::now() < wait_deadline,
+            "帧 1 应在 2s 内提交给编码器"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // 即使 recv_encoded 持续返回会话级 Err，显式停机也必须立即退出而非在内层 while 无限空转。
+    let stop_started = Instant::now();
+    enc_flag.store(true, Ordering::Release);
+    worker.join().expect("pipelined encode worker panicked");
+    let elapsed = stop_started.elapsed();
+    drop(req_tx);
+
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "recv_encoded 持续返回 Err 时显式停机不得死循环，实测 {elapsed:?}"
+    );
+    match done_rx.try_recv() {
+        Ok(EncodeDone::Err {
+            seq,
+            err: rc_types::Error::Encoder(_),
+        }) => assert_eq!(seq.0, 1),
+        Ok(EncodeDone::Err { seq, err }) => {
+            panic!("期望帧 1 返回 Encoder 错误，实际 seq={} err={err:?}", seq.0)
+        }
+        Ok(EncodeDone::Ok { seq, .. }) => panic!("期望错误回报，实际成功 seq={}", seq.0),
+        Err(err) => panic!("期望收到帧 1 错误回报，实际 {err:?}"),
+    }
+}
+
+#[test]
 fn natural_disconnect_drains_all_req_rx_frames_pipelined() {
     let submitted_tokens = Arc::new(Mutex::new(Vec::new()));
     let first_submitted = Arc::new(AtomicBool::new(false));
