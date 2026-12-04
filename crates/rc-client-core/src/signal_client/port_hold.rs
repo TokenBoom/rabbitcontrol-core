@@ -319,6 +319,10 @@ impl Transport for P2pHeldTransport {
         self.conn.set_pacing_rate(bps);
     }
 
+    fn set_tail_drop_non_idr(&mut self, enabled: bool) {
+        self.conn.set_tail_drop_non_idr(enabled);
+    }
+
     fn tx_queued_bytes(&self) -> usize {
         self.conn.tx_queued_bytes()
     }
@@ -329,6 +333,10 @@ impl Transport for P2pHeldTransport {
 
     fn tx_dropped_datagrams(&self) -> u64 {
         self.conn.tx_dropped_datagrams()
+    }
+
+    fn tx_abandoned_idr_frames(&self) -> u64 {
+        self.conn.tx_abandoned_idr_frames()
     }
 
     fn rx_loss_counters(&self) -> Option<(u64, u64)> {

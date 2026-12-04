@@ -562,3 +562,132 @@ fn relay_drain_plain_frames_batches_datagrams_preserving_channel_order() {
         ]
     );
 }
+
+#[test]
+fn relay_tx_queue_tracks_queued_idr_bytes_and_tail_drops_non_idr_when_enabled() {
+    let idr_f0 = TcpRelayTransport::build_frame(
+        CH_DATAGRAM,
+        &make_valid_media_payload(1, 0, 2, true, false, 64),
+    )
+    .unwrap();
+    let idr_f1 = TcpRelayTransport::build_frame(
+        CH_DATAGRAM,
+        &make_valid_media_payload(1, 1, 2, true, false, 64),
+    )
+    .unwrap();
+    let p1_f0 = TcpRelayTransport::build_frame(
+        CH_DATAGRAM,
+        &make_valid_media_payload(2, 0, 2, false, false, 64),
+    )
+    .unwrap();
+    let p1_f1 = TcpRelayTransport::build_frame(
+        CH_DATAGRAM,
+        &make_valid_media_payload(2, 1, 2, false, false, 64),
+    )
+    .unwrap();
+    let p2_f0 = TcpRelayTransport::build_frame(
+        CH_DATAGRAM,
+        &make_valid_media_payload(3, 0, 2, false, false, 64),
+    )
+    .unwrap();
+    let p2_f1 = TcpRelayTransport::build_frame(
+        CH_DATAGRAM,
+        &make_valid_media_payload(3, 1, 2, false, false, 64),
+    )
+    .unwrap();
+    let pkt_len = idr_f0.len();
+
+    // 上限仅容 4 包（正好装下 IDR(2) + P1(2)），开启 tail_drop_non_idr。
+    let q = TxQueue::new(4, pkt_len * 4, 8);
+    q.set_tail_drop_non_idr(true);
+    q.enqueue_datagram(idr_f0).unwrap();
+    q.enqueue_datagram(idr_f1).unwrap();
+    assert_eq!(q.queued_idr_bytes(), pkt_len * 2);
+
+    q.enqueue_datagram(p1_f0).unwrap();
+    q.enqueue_datagram(p1_f1).unwrap();
+    assert_eq!(q.queued_idr_bytes(), pkt_len * 2);
+    assert_eq!(q.dropped_datagrams(), 0);
+
+    // P2 入队溢出：必须保留队内 IDR + P1 完整，并整帧原子放弃 P2。
+    q.enqueue_datagram(p2_f0).unwrap();
+    q.enqueue_datagram(p2_f1).unwrap();
+    assert_eq!(q.dropped_datagrams(), 2);
+    assert_eq!(q.queued_idr_bytes(), pkt_len * 2);
+
+    let mut seqs = Vec::new();
+    for _ in 0..4 {
+        let raw = q.pop_next().unwrap();
+        seqs.push(extract_relay_media_frame_seq(&raw));
+    }
+    assert_eq!(seqs, vec![Some(1), Some(1), Some(2), Some(2)]);
+    assert_eq!(q.queued_idr_bytes(), 0);
+    assert_eq!(q.abandoned_idr_frames(), 0);
+}
+
+#[test]
+fn relay_tx_queue_promotes_idr_fec_parity_under_tail_drop_and_counts_abandoned_idr() {
+    let old_p0 = TcpRelayTransport::build_frame(
+        CH_DATAGRAM,
+        &make_valid_media_payload(1, 0, 2, false, false, 64),
+    )
+    .unwrap();
+    let old_p1 = TcpRelayTransport::build_frame(
+        CH_DATAGRAM,
+        &make_valid_media_payload(1, 1, 2, false, false, 64),
+    )
+    .unwrap();
+    let idr_d0 = TcpRelayTransport::build_frame(
+        CH_DATAGRAM,
+        &make_valid_media_payload(2, 0, 2, true, false, 64),
+    )
+    .unwrap();
+    let idr_d1 = TcpRelayTransport::build_frame(
+        CH_DATAGRAM,
+        &make_valid_media_payload(2, 1, 2, true, false, 64),
+    )
+    .unwrap();
+    // IDR 所属 FEC 冗余包：同 frame_seq=2，包头仅带 PARITY 不带 IDR 标志
+    let idr_parity = TcpRelayTransport::build_frame(
+        CH_DATAGRAM,
+        &make_valid_media_payload(2, 2, 3, false, true, 64),
+    )
+    .unwrap();
+    let pkt_len = idr_d0.len();
+
+    // 上限 3 包：先放 2 包旧 P 帧，再进 IDR(2 数据 + 1 FEC 冗余)。
+    // FEC 冗余包必须提升为 is_idr=true 并淘汰旧 P 帧，绝不可在 tail_drop_non_idr 下自毁 IDR。
+    let q = TxQueue::new(3, pkt_len * 3, 8);
+    q.set_tail_drop_non_idr(true);
+    q.enqueue_datagram(old_p0).unwrap();
+    q.enqueue_datagram(old_p1).unwrap();
+    q.enqueue_datagram(idr_d0).unwrap();
+    q.enqueue_datagram(idr_d1).unwrap();
+    q.enqueue_datagram(idr_parity).unwrap();
+
+    assert_eq!(q.abandoned_idr_frames(), 0);
+    assert_eq!(
+        q.queued_idr_bytes(),
+        pkt_len * 3,
+        "IDR 数据分片与所属 FEC 冗余包均须计入 queued_idr_bytes"
+    );
+    let mut seqs = Vec::new();
+    for _ in 0..3 {
+        seqs.push(extract_relay_media_frame_seq(&q.pop_next().unwrap()));
+    }
+    assert_eq!(seqs, vec![Some(2), Some(2), Some(2)]);
+    assert_eq!(q.queued_idr_bytes(), 0);
+
+    // 单帧 IDR 超过 datagram_max_bytes 自弃时，必须精确递增 abandoned_idr_frames。
+    let q_tiny = TxQueue::new(2, pkt_len * 2, 8);
+    q_tiny.set_tail_drop_non_idr(true);
+    for idx in 0..3u16 {
+        let pkt = TcpRelayTransport::build_frame(
+            CH_DATAGRAM,
+            &make_valid_media_payload(9, idx, 3, true, false, 64),
+        )
+        .unwrap();
+        q_tiny.enqueue_datagram(pkt).unwrap();
+    }
+    assert_eq!(q_tiny.abandoned_idr_frames(), 1);
+}

@@ -999,3 +999,39 @@ fn pacer_disables_coalescing_for_idr_packets_to_prevent_wifi_ap_bursts() {
     assert_eq!(out.len(), 1, "P 帧后紧随的 IDR 不得被前瞻合批提前拽出");
     assert!(!out[0].is_idr);
 }
+
+#[test]
+fn pacer_tail_drop_non_idr_preserves_older_p_frame_and_abandons_incoming_p_frame() {
+    // 8 Mbps 低速档稳态上限 = MIN_LOW_RATE_PACER_QUEUE_BYTES (64 KiB)
+    let mut p = Pacer::new(8_000_000);
+    p.set_tail_drop_non_idr(true);
+    let payload_len = 1_000;
+
+    // 先入队 P1（35 包 ≈ 36 KiB），全部完好入队
+    for i in 0..35u16 {
+        p.enqueue(make_media_pkt_with_payload(1, i, 35, false, payload_len));
+    }
+    assert_eq!(p.dropped_packets(), 0);
+    assert_eq!(p.queue.len(), 35);
+
+    // 再入队 P2（35 包 ≈ 36 KiB，总计 72 KiB > 64 KiB）：
+    // 开启 tail_drop_non_idr 后，绝不可淘汰更旧的 P1 来接纳 P2，必须保留 P1 完整并整帧放弃 P2。
+    for i in 0..35u16 {
+        p.enqueue(make_media_pkt_with_payload(2, i, 35, false, payload_len));
+    }
+    assert!(p.dropped_packets() > 0, "P2 溢出应被整帧放弃并记入丢包");
+    assert_eq!(p.queue.len(), 35, "更旧的 P1 必须 100% 完整保留");
+    assert!(
+        p.queue.iter().all(|q| q.frame_seq == Some(FrameSeq(1))),
+        "队列中绝不能混入缺前驱参考的 P2 分片"
+    );
+
+    // 新 IDR（seq=3）到达时仍应允许淘汰前方陈旧 P1 以确保关键帧优先恢复。
+    for i in 0..35u16 {
+        p.enqueue(make_media_pkt_with_payload(3, i, 35, true, payload_len));
+    }
+    assert!(
+        p.queue.iter().all(|q| q.frame_seq == Some(FrameSeq(3))),
+        "新 IDR 入队应干净替换陈旧 P1"
+    );
+}

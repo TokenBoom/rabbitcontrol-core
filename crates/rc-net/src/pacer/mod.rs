@@ -73,6 +73,8 @@ pub struct Pacer {
     dropped_packets: u64,
     /// 因队列满而整帧淘汰/放弃的帧计数（供 1Hz 帧级对账日志区分整帧弃帧与散包）。
     dropped_frames: u64,
+    /// 因单帧自身突破硬上限而被整帧自弃的 IDR 关键帧计数（供会话层零误报识别自弃 IDR，绝不误判正常淘汰旧 P 帧）。
+    abandoned_idr_frames: u64,
     /// 最近在溢出淘汰中被整帧放弃的 `frame_seq`，用于拒收同一残帧的后续尾片。
     abandoned_frame_seq: Option<FrameSeq>,
     /// 已开始弹出发送、队列中尚有后续分片的在途帧序号（绝不可在中途被淘汰，否则必成残帧丢包）。
@@ -80,6 +82,9 @@ pub struct Pacer {
     /// 最近入队的 IDR 帧序号：用于在 [`Self::enqueue`] 中把同一 IDR 帧的 FEC 冗余包（包头仅带 `PARITY` 未置 `IDR` 标志）
     /// 识别为同一 IDR 帧成员，避免被误当普通 P 帧淘汰而误删整帧 IDR。
     last_idr_frame_seq: Option<FrameSeq>,
+    /// 非 IDR 帧尾丢弃保护（默认 `false`）：开启时溢出严禁淘汰更旧未开传 P 帧来放行新 P 帧，
+    /// 而是整帧原子放弃当前入站 P 帧，杜绝缺前驱参考帧的后续 P 帧送达解码端。
+    tail_drop_non_idr: bool,
 }
 
 /// pacer 排队包数上限，避免带宽骤降时排队延迟无界膨胀（按 MTU≈1200B 约 ≤2.4 MiB）。
@@ -121,10 +126,17 @@ impl Pacer {
             enqueue_seq: 0,
             dropped_packets: 0,
             dropped_frames: 0,
+            abandoned_idr_frames: 0,
             abandoned_frame_seq: None,
             started_frame_seq: None,
             last_idr_frame_seq: None,
+            tail_drop_non_idr: false,
         }
+    }
+
+    /// 开启/关闭非 IDR 帧尾丢弃保护（供预编码透传模式防止队列淘汰旧 P 帧而放行新 P 帧）。
+    pub fn set_tail_drop_non_idr(&mut self, enabled: bool) {
+        self.tail_drop_non_idr = enabled;
     }
 
     fn is_started(&self, seq: Option<FrameSeq>) -> bool {
@@ -250,6 +262,27 @@ impl Pacer {
                 break;
             }
 
+            if self.tail_drop_non_idr && !incoming_is_idr {
+                if !hard_cap_hit
+                    && !self
+                        .queue
+                        .iter()
+                        .any(|queued| !is_same_media_frame(queued.frame_seq, incoming_seq))
+                {
+                    // 队内全为当前单帧且未触及 512 KiB/2048 包硬天花板：允许单帧完整入队。
+                    break;
+                }
+                // 预编码透传尾丢弃保护：绝不淘汰队列中更旧的 P 帧来接纳新 P 帧，
+                // 而是整帧原子放弃当前入站 P 帧（并拒收其后续尾片），保护前序 GOP 参考链 100% 完整。
+                if let Some(seq) = incoming_seq {
+                    self.purge_frame(seq);
+                    self.abandoned_frame_seq = Some(seq);
+                    self.dropped_frames = self.dropped_frames.saturating_add(1);
+                }
+                self.dropped_packets = self.dropped_packets.saturating_add(1);
+                return;
+            }
+
             let idx = if hard_cap_hit {
                 if let Some(i) = self
                     .queue
@@ -329,6 +362,9 @@ impl Pacer {
                 if Some(victim_seq) == incoming_seq {
                     self.abandoned_frame_seq = Some(victim_seq);
                     self.dropped_packets = self.dropped_packets.saturating_add(1);
+                    if incoming_is_idr {
+                        self.abandoned_idr_frames = self.abandoned_idr_frames.saturating_add(1);
+                    }
                     return;
                 }
             }
@@ -491,6 +527,11 @@ impl Pacer {
     /// 累计因溢出被整帧淘汰/放弃的帧数。
     pub fn dropped_frames(&self) -> u64 {
         self.dropped_frames
+    }
+
+    /// 累计因自身突破硬上限而被整帧自弃的 IDR 关键帧数。
+    pub fn abandoned_idr_frames(&self) -> u64 {
+        self.abandoned_idr_frames
     }
 
     /// 单调入队序号。

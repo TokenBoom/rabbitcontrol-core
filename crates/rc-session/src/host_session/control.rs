@@ -347,6 +347,10 @@ impl HostSession {
                     .map_or(0, |t| t.tx_dropped_datagrams());
                 let now_us = (self.clock)();
                 let suppress_static_watchdog = reason == crate::proto::IdrReason::WatchdogStall
+                    && !self
+                        .pipeline
+                        .as_ref()
+                        .is_some_and(rc_pipeline::HostPipeline::is_waiting_passthrough_idr)
                     && self.last_frame_sent_at.is_some_and(|last_sent| {
                         now_us.wrapping_sub(last_sent) >= STATIC_WATCHDOG_SUPPRESS_US
                             && current_tx_dropped == self.last_frame_sent_tx_dropped

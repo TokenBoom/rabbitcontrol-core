@@ -157,6 +157,10 @@ impl Transport for E2eeRelayTransport {
         self.inner.set_pacing_rate(bps);
     }
 
+    fn set_tail_drop_non_idr(&mut self, enabled: bool) {
+        self.inner.set_tail_drop_non_idr(enabled);
+    }
+
     fn tx_queued_bytes(&self) -> usize {
         self.inner.tx_queued_bytes()
     }
@@ -167,6 +171,10 @@ impl Transport for E2eeRelayTransport {
 
     fn tx_dropped_datagrams(&self) -> u64 {
         self.inner.tx_dropped_datagrams()
+    }
+
+    fn tx_abandoned_idr_frames(&self) -> u64 {
+        self.inner.tx_abandoned_idr_frames()
     }
 
     fn rx_loss_counters(&self) -> Option<(u64, u64)> {
@@ -377,8 +385,20 @@ impl Transport for TcpRelayTransport {
         self.tx.queued_bytes()
     }
 
+    fn tx_queued_idr_bytes(&self) -> usize {
+        self.tx.queued_idr_bytes()
+    }
+
+    fn set_tail_drop_non_idr(&mut self, enabled: bool) {
+        self.tx.set_tail_drop_non_idr(enabled);
+    }
+
     fn tx_dropped_datagrams(&self) -> u64 {
         self.tx.dropped_datagrams()
+    }
+
+    fn tx_abandoned_idr_frames(&self) -> u64 {
+        self.tx.abandoned_idr_frames()
     }
 
     fn tx_loss_rate(&self) -> f32 {

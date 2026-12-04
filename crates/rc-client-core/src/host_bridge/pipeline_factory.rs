@@ -557,6 +557,10 @@ impl Transport for CancellableHostTransport {
         self.inner.set_pacing_rate(bps);
     }
 
+    fn set_tail_drop_non_idr(&mut self, enabled: bool) {
+        self.inner.set_tail_drop_non_idr(enabled);
+    }
+
     fn tx_queued_bytes(&self) -> usize {
         self.inner.tx_queued_bytes()
     }
@@ -567,6 +571,10 @@ impl Transport for CancellableHostTransport {
 
     fn tx_dropped_datagrams(&self) -> u64 {
         self.inner.tx_dropped_datagrams()
+    }
+
+    fn tx_abandoned_idr_frames(&self) -> u64 {
+        self.inner.tx_abandoned_idr_frames()
     }
 
     fn rx_loss_counters(&self) -> Option<(u64, u64)> {

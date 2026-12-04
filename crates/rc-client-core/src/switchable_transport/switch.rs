@@ -61,6 +61,7 @@ impl SwitchableTransport {
             next_switch_id: switch_base,
             buffered_events: VecDeque::new(),
             pacing_rate_bps: 0,
+            tail_drop_non_idr: false,
             active_wake,
         };
         me.maybe_send_cap_probe(Instant::now());
@@ -221,6 +222,9 @@ impl SwitchableTransport {
         };
         if self.pacing_rate_bps > 0 {
             new_transport.set_pacing_rate(self.pacing_rate_bps);
+        }
+        if self.tail_drop_non_idr {
+            new_transport.set_tail_drop_non_idr(true);
         }
         let next_wake = new_transport.wake_handle();
         let old_transport = std::mem::replace(&mut self.active, new_transport);

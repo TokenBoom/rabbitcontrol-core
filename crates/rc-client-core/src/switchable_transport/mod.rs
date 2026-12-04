@@ -70,6 +70,7 @@ pub struct SwitchableTransport {
     pub(super) next_switch_id: u64,
     pub(super) buffered_events: VecDeque<NetEvent>,
     pub(super) pacing_rate_bps: u64,
+    pub(super) tail_drop_non_idr: bool,
     pub(super) active_wake: WakeHandleSlot,
 }
 
@@ -154,6 +155,14 @@ impl Transport for SwitchableTransport {
         }
     }
 
+    fn set_tail_drop_non_idr(&mut self, enabled: bool) {
+        self.tail_drop_non_idr = enabled;
+        self.active.set_tail_drop_non_idr(enabled);
+        if let Some(ref mut cand) = self.candidate {
+            cand.set_tail_drop_non_idr(enabled);
+        }
+    }
+
     fn tx_queued_bytes(&self) -> usize {
         self.active.tx_queued_bytes()
     }
@@ -164,6 +173,10 @@ impl Transport for SwitchableTransport {
 
     fn tx_dropped_datagrams(&self) -> u64 {
         self.active.tx_dropped_datagrams()
+    }
+
+    fn tx_abandoned_idr_frames(&self) -> u64 {
+        self.active.tx_abandoned_idr_frames()
     }
 
     fn rx_loss_counters(&self) -> Option<(u64, u64)> {

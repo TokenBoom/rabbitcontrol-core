@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -54,13 +54,15 @@ impl QueuedRelayDatagram {
     }
 }
 
-/// 原子移除 `guard.datagram[idx]` 及其同 `frame_seq` 全部分片并扣减 `datagram_bytes` 与 `non_idr_count`。
+/// 原子移除 `guard.datagram[idx]` 及其同 `frame_seq` 全部分片并扣减 `datagram_bytes`、`datagram_idr_bytes` 与 `non_idr_count`。
 fn evict_relay_frame_at(guard: &mut TxQueueInner, idx: usize) -> (Option<u64>, u64) {
     let Some(dropped) = guard.datagram.remove(idx) else {
         return (None, 0);
     };
     guard.datagram_bytes = guard.datagram_bytes.saturating_sub(dropped.frame.len());
-    if !dropped.is_idr {
+    if dropped.is_idr {
+        guard.datagram_idr_bytes = guard.datagram_idr_bytes.saturating_sub(dropped.frame.len());
+    } else {
         guard.non_idr_count = guard.non_idr_count.saturating_sub(1);
     }
     let mut removed = 1u64;
@@ -74,7 +76,10 @@ fn evict_relay_frame_at(guard: &mut TxQueueInner, idx: usize) -> (Option<u64>, u
                 }
                 let pkt = guard.datagram.pop_front().expect("front checked");
                 guard.datagram_bytes = guard.datagram_bytes.saturating_sub(pkt.frame.len());
-                if !pkt.is_idr {
+                if pkt.is_idr {
+                    guard.datagram_idr_bytes =
+                        guard.datagram_idr_bytes.saturating_sub(pkt.frame.len());
+                } else {
                     guard.non_idr_count = guard.non_idr_count.saturating_sub(1);
                 }
                 removed += 1;
@@ -83,11 +88,14 @@ fn evict_relay_frame_at(guard: &mut TxQueueInner, idx: usize) -> (Option<u64>, u
         // 仅当仍有同帧散落分片时回退全队清理（O(N) 只在极罕见交错场景触发）。
         if guard.datagram.iter().any(|d| d.frame_seq == Some(seq)) {
             let mut extra_bytes = 0usize;
+            let mut extra_idr_bytes = 0usize;
             let mut extra_non_idr = 0usize;
             guard.datagram.retain(|d| {
                 if d.frame_seq == Some(seq) {
                     extra_bytes = extra_bytes.saturating_add(d.frame.len());
-                    if !d.is_idr {
+                    if d.is_idr {
+                        extra_idr_bytes = extra_idr_bytes.saturating_add(d.frame.len());
+                    } else {
                         extra_non_idr += 1;
                     }
                     removed += 1;
@@ -97,10 +105,37 @@ fn evict_relay_frame_at(guard: &mut TxQueueInner, idx: usize) -> (Option<u64>, u
                 }
             });
             guard.datagram_bytes = guard.datagram_bytes.saturating_sub(extra_bytes);
+            guard.datagram_idr_bytes = guard.datagram_idr_bytes.saturating_sub(extra_idr_bytes);
             guard.non_idr_count = guard.non_idr_count.saturating_sub(extra_non_idr);
         }
     }
     (victim_seq, removed)
+}
+
+/// 按 `frame_seq` 原子清理队列中已入队的同帧前序分片（用于尾丢弃模式下整帧放弃入站 P 帧）。
+fn purge_relay_frame_seq(guard: &mut TxQueueInner, seq: u64) -> u64 {
+    let mut removed = 0u64;
+    let mut extra_bytes = 0usize;
+    let mut extra_idr_bytes = 0usize;
+    let mut extra_non_idr = 0usize;
+    guard.datagram.retain(|d| {
+        if d.frame_seq == Some(seq) {
+            extra_bytes = extra_bytes.saturating_add(d.frame.len());
+            if d.is_idr {
+                extra_idr_bytes = extra_idr_bytes.saturating_add(d.frame.len());
+            } else {
+                extra_non_idr += 1;
+            }
+            removed += 1;
+            false
+        } else {
+            true
+        }
+    });
+    guard.datagram_bytes = guard.datagram_bytes.saturating_sub(extra_bytes);
+    guard.datagram_idr_bytes = guard.datagram_idr_bytes.saturating_sub(extra_idr_bytes);
+    guard.non_idr_count = guard.non_idr_count.saturating_sub(extra_non_idr);
+    removed
 }
 
 #[derive(Debug)]
@@ -134,8 +169,10 @@ struct TxQueueInner {
     reliable: VecDeque<Vec<u8>>,
     datagram: VecDeque<QueuedRelayDatagram>,
     datagram_bytes: usize,
+    datagram_idr_bytes: usize,
     non_idr_count: usize,
     abandoned_frame_seq: Option<u64>,
+    last_idr_frame_seq: Option<u64>,
     flush_needed: bool,
     closed: bool,
     writer_exited: bool,
@@ -149,9 +186,12 @@ pub(super) struct TxQueue {
     datagram_max_bytes: usize,
     reliable_cap: usize,
     queued_datagram_bytes: AtomicUsize,
+    queued_idr_bytes: AtomicUsize,
     queued_reliable_len: AtomicUsize,
     enqueued_datagrams: AtomicU64,
     dropped_datagrams: AtomicU64,
+    abandoned_idr_frames: AtomicU64,
+    tail_drop_non_idr: AtomicBool,
     loss_window: Mutex<DropRateWindow>,
 }
 
@@ -163,8 +203,10 @@ impl TxQueue {
                 reliable: VecDeque::with_capacity(16),
                 datagram: VecDeque::with_capacity(datagram_cap.min(256)),
                 datagram_bytes: 0,
+                datagram_idr_bytes: 0,
                 non_idr_count: 0,
                 abandoned_frame_seq: None,
+                last_idr_frame_seq: None,
                 flush_needed: false,
                 closed: false,
                 writer_exited: false,
@@ -174,9 +216,12 @@ impl TxQueue {
             datagram_max_bytes,
             reliable_cap,
             queued_datagram_bytes: AtomicUsize::new(0),
+            queued_idr_bytes: AtomicUsize::new(0),
             queued_reliable_len: AtomicUsize::new(0),
             enqueued_datagrams: AtomicU64::new(0),
             dropped_datagrams: AtomicU64::new(0),
+            abandoned_idr_frames: AtomicU64::new(0),
+            tail_drop_non_idr: AtomicBool::new(false),
             loss_window: Mutex::new(DropRateWindow::new()),
         }
     }
@@ -185,12 +230,24 @@ impl TxQueue {
         self.queued_datagram_bytes.load(Ordering::Relaxed)
     }
 
+    pub(super) fn queued_idr_bytes(&self) -> usize {
+        self.queued_idr_bytes.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn set_tail_drop_non_idr(&self, enabled: bool) {
+        self.tail_drop_non_idr.store(enabled, Ordering::Release);
+    }
+
     pub(super) fn reliable_len(&self) -> usize {
         self.queued_reliable_len.load(Ordering::Relaxed)
     }
 
     pub(super) fn dropped_datagrams(&self) -> u64 {
         self.dropped_datagrams.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn abandoned_idr_frames(&self) -> u64 {
+        self.abandoned_idr_frames.load(Ordering::Relaxed)
     }
 
     pub(super) fn recent_loss_rate(&self) -> f32 {
@@ -244,14 +301,29 @@ impl TxQueue {
     }
 
     pub(super) fn enqueue_datagram(&self, frame: Vec<u8>) -> Result<()> {
-        let item = QueuedRelayDatagram::from_frame(frame);
+        let mut item = QueuedRelayDatagram::from_frame(frame);
         let frame_len = item.frame.len();
         let incoming_seq = item.frame_seq;
-        let incoming_is_idr = item.is_idr;
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.closed {
             return Err(Error::Network("relay transport closed".to_string()));
         }
+        // FEC 冗余包沿用所属帧 `frame_seq` 但包头不含 `HeaderFlags::IDR`；
+        // 对齐 `Pacer::enqueue` 语义：若属于当前/在途 IDR 帧则提升为 `is_idr = true`，
+        // 避免在 `tail_drop_non_idr` 模式下误将 IDR 冗余包当 P 帧整帧自毁 IDR 并漏计 `datagram_idr_bytes`。
+        if item.is_idr {
+            guard.last_idr_frame_seq = incoming_seq;
+        } else if incoming_seq.is_some()
+            && (guard.last_idr_frame_seq == incoming_seq
+                || guard
+                    .datagram
+                    .iter()
+                    .rev()
+                    .any(|d| d.is_idr && d.frame_seq == incoming_seq))
+        {
+            item.is_idr = true;
+        }
+        let incoming_is_idr = item.is_idr;
         self.enqueued_datagrams.fetch_add(1, Ordering::Relaxed);
         if incoming_seq.is_some() && guard.abandoned_frame_seq == incoming_seq {
             self.dropped_datagrams.fetch_add(1, Ordering::Relaxed);
@@ -264,13 +336,31 @@ impl TxQueue {
             if let Some(seq) = incoming_seq {
                 guard.abandoned_frame_seq = Some(seq);
             }
+            if incoming_is_idr {
+                self.abandoned_idr_frames.fetch_add(1, Ordering::Relaxed);
+            }
             self.dropped_datagrams.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
+        let tail_drop_non_idr = self.tail_drop_non_idr.load(Ordering::Acquire);
         let mut evicted_count = 0u64;
         while guard.datagram.len() >= self.datagram_cap
             || guard.datagram_bytes.saturating_add(frame_len) > self.datagram_max_bytes
         {
+            if tail_drop_non_idr && !incoming_is_idr {
+                // 预编码透传尾丢弃保护：溢出严禁淘汰更旧未发 P 帧，整帧原子放弃入站 P 帧保前序 GOP 完整。
+                let purged = incoming_seq.map_or(0, |seq| purge_relay_frame_seq(&mut guard, seq));
+                if let Some(seq) = incoming_seq {
+                    guard.abandoned_frame_seq = Some(seq);
+                }
+                self.queued_datagram_bytes
+                    .store(guard.datagram_bytes, Ordering::Relaxed);
+                self.queued_idr_bytes
+                    .store(guard.datagram_idr_bytes, Ordering::Relaxed);
+                self.dropped_datagrams
+                    .fetch_add(evicted_count + purged + 1, Ordering::Relaxed);
+                return Ok(());
+            }
             let evict_idx = if guard.non_idr_count == 0 {
                 if !incoming_is_idr {
                     // O(1) 快速放弃入站 P 帧（仅剩 IDR 时绝不挤掉在途 IDR）。
@@ -279,6 +369,8 @@ impl TxQueue {
                     }
                     self.queued_datagram_bytes
                         .store(guard.datagram_bytes, Ordering::Relaxed);
+                    self.queued_idr_bytes
+                        .store(guard.datagram_idr_bytes, Ordering::Relaxed);
                     self.dropped_datagrams
                         .fetch_add(evicted_count + 1, Ordering::Relaxed);
                     return Ok(());
@@ -299,20 +391,29 @@ impl TxQueue {
                 // 超大单帧自身耗尽队列上限时整帧放弃并拒收后续尾包，避免发出必废残片。
                 guard.abandoned_frame_seq = victim_seq;
                 evicted_count += 1;
+                if incoming_is_idr {
+                    self.abandoned_idr_frames.fetch_add(1, Ordering::Relaxed);
+                }
                 self.queued_datagram_bytes
                     .store(guard.datagram_bytes, Ordering::Relaxed);
+                self.queued_idr_bytes
+                    .store(guard.datagram_idr_bytes, Ordering::Relaxed);
                 self.dropped_datagrams
                     .fetch_add(evicted_count, Ordering::Relaxed);
                 return Ok(());
             }
         }
         guard.datagram_bytes = guard.datagram_bytes.saturating_add(frame_len);
-        if !incoming_is_idr {
+        if incoming_is_idr {
+            guard.datagram_idr_bytes = guard.datagram_idr_bytes.saturating_add(frame_len);
+        } else {
             guard.non_idr_count = guard.non_idr_count.saturating_add(1);
         }
         guard.datagram.push_back(item);
         self.queued_datagram_bytes
             .store(guard.datagram_bytes, Ordering::Relaxed);
+        self.queued_idr_bytes
+            .store(guard.datagram_idr_bytes, Ordering::Relaxed);
         if evicted_count > 0 {
             self.dropped_datagrams
                 .fetch_add(evicted_count, Ordering::Relaxed);
@@ -369,7 +470,10 @@ impl TxQueue {
                     }
                     let item = guard.datagram.pop_front().expect("front checked");
                     guard.datagram_bytes = guard.datagram_bytes.saturating_sub(item.frame.len());
-                    if !item.is_idr {
+                    if item.is_idr {
+                        guard.datagram_idr_bytes =
+                            guard.datagram_idr_bytes.saturating_sub(item.frame.len());
+                    } else {
                         guard.non_idr_count = guard.non_idr_count.saturating_sub(1);
                     }
                     payload_bytes += item.frame.len().saturating_sub(5) as u64;
@@ -377,6 +481,8 @@ impl TxQueue {
                 }
                 self.queued_datagram_bytes
                     .store(guard.datagram_bytes, Ordering::Relaxed);
+                self.queued_idr_bytes
+                    .store(guard.datagram_idr_bytes, Ordering::Relaxed);
                 return Some(TxBatch::Frames { payload_bytes });
             }
             if guard.flush_needed {
@@ -404,11 +510,16 @@ impl TxQueue {
             }
             if let Some(item) = guard.datagram.pop_front() {
                 guard.datagram_bytes = guard.datagram_bytes.saturating_sub(item.frame.len());
-                if !item.is_idr {
+                if item.is_idr {
+                    guard.datagram_idr_bytes =
+                        guard.datagram_idr_bytes.saturating_sub(item.frame.len());
+                } else {
                     guard.non_idr_count = guard.non_idr_count.saturating_sub(1);
                 }
                 self.queued_datagram_bytes
                     .store(guard.datagram_bytes, Ordering::Relaxed);
+                self.queued_idr_bytes
+                    .store(guard.datagram_idr_bytes, Ordering::Relaxed);
                 return Some(item.frame);
             }
             if guard.flush_needed {
@@ -425,6 +536,7 @@ impl TxQueue {
     pub(super) fn mark_closed(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.abandoned_frame_seq = None;
+        guard.last_idr_frame_seq = None;
         guard.closed = true;
         self.cv.notify_all();
     }
@@ -433,9 +545,12 @@ impl TxQueue {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.datagram.clear();
         guard.datagram_bytes = 0;
+        guard.datagram_idr_bytes = 0;
         guard.non_idr_count = 0;
         guard.abandoned_frame_seq = None;
+        guard.last_idr_frame_seq = None;
         self.queued_datagram_bytes.store(0, Ordering::Relaxed);
+        self.queued_idr_bytes.store(0, Ordering::Relaxed);
         guard.closed = true;
         self.cv.notify_all();
     }

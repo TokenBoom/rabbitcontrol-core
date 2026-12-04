@@ -194,6 +194,7 @@ impl HostSession {
         self.last_frame_sent_at = None;
         self.last_frame_sent_tx_dropped = 0;
         self.last_applied_pacing_bps = 0;
+        self.last_applied_tail_drop_non_idr = None;
         self.last_idr_sent_at = None;
         self.deferred_idr_request = false;
         self.bw_probe_pacing_boost = false;
@@ -464,9 +465,14 @@ impl HostSession {
             .send_reliable(&buf)?;
         if hit {
             // 复用管线 + 主动要 IDR（R4 双保险的 host 侧；client 侧还有
-            // IdrRequest{reason=2}，pending_idr 粘住语义幂等）。
+            // IdrRequest{reason=2}，pending_idr 粘住语义幂等）；
+            // 预编码透传模式额外置位 `passthrough_drop_until_idr`，拦断重连瞬间残留的旧 GOP 尾 P 帧。
             if let Some(p) = self.pipeline.as_mut() {
-                p.request_idr();
+                if p.is_pre_encoded_passthrough() {
+                    p.on_passthrough_downstream_drop(true);
+                } else {
+                    p.request_idr();
+                }
             }
             self.rstats.resumes += 1;
             self.state = SessionState::Streaming;
@@ -485,6 +491,7 @@ impl HostSession {
             self.last_frame_sent_at = None;
             self.last_frame_sent_tx_dropped = 0;
             self.last_applied_pacing_bps = 0;
+            self.last_applied_tail_drop_non_idr = None;
             self.last_idr_sent_at = None;
             self.deferred_idr_request = false;
             self.bw_probe_pacing_boost = false;
@@ -556,6 +563,7 @@ impl HostSession {
         self.last_frame_sent_at = None;
         self.last_frame_sent_tx_dropped = 0;
         self.last_applied_pacing_bps = 0;
+        self.last_applied_tail_drop_non_idr = None;
         self.last_idr_sent_at = None;
         self.deferred_idr_request = false;
         self.bw_probe_pacing_boost = false;
@@ -671,6 +679,7 @@ impl HostSession {
         self.last_frame_sent_at = None;
         self.last_frame_sent_tx_dropped = 0;
         self.last_applied_pacing_bps = 0;
+        self.last_applied_tail_drop_non_idr = None;
         self.last_idr_sent_at = None;
         self.deferred_idr_request = false;
         self.bw_probe_pacing_boost = false;

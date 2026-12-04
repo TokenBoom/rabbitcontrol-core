@@ -299,6 +299,10 @@ impl Transport for TcpP2pConnection {
         self.transport.set_pacing_rate(bps);
     }
 
+    fn set_tail_drop_non_idr(&mut self, enabled: bool) {
+        self.transport.set_tail_drop_non_idr(enabled);
+    }
+
     fn tx_queued_bytes(&self) -> usize {
         self.transport.tx_queued_bytes()
     }
@@ -309,6 +313,10 @@ impl Transport for TcpP2pConnection {
 
     fn tx_dropped_datagrams(&self) -> u64 {
         self.transport.tx_dropped_datagrams()
+    }
+
+    fn tx_abandoned_idr_frames(&self) -> u64 {
+        self.transport.tx_abandoned_idr_frames()
     }
 
     fn rx_loss_counters(&self) -> Option<(u64, u64)> {

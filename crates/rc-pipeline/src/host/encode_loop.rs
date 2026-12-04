@@ -218,6 +218,25 @@ pub(super) enum EncCmd {
     SetFecLossRate(f32),
 }
 
+/// 排空编码线程命令通道，并检查透传模式无锁 `enc_idr_pending` 合并标记执行 `Encoder::request_idr`：
+/// - 透传 `RequestIdr` 独立走 `AtomicBool` 零占用 8 槽 `enc_cmd`（绝不挤占 `SetBitrate` 且永不丢弃）；
+/// - 非透传路径传入 `None`，热路径零额外原子指令开销；
+/// - 透传路径无挂起请求时仅执行只读 `load(Acquire)`，不产生多余原子 RMW。
+pub(super) fn drain_enc_cmds(
+    encoder: &mut dyn rc_encode::Encoder,
+    enc_cmd_rx: &Receiver<EncCmd>,
+    enc_idr_pending: Option<&AtomicBool>,
+) {
+    while let Ok(cmd) = enc_cmd_rx.try_recv() {
+        apply_enc_cmd(encoder, cmd);
+    }
+    if let Some(pending) = enc_idr_pending {
+        if pending.load(Ordering::Acquire) && pending.swap(false, Ordering::AcqRel) {
+            encoder.request_idr();
+        }
+    }
+}
+
 /// 编码线程内应用一条命令：编码器侧拒绝只进 stderr——对齐本文件
 /// 「留 stderr 痕迹便于发现回归」的既有风格，不回传（会话层不该为一次
 /// 码率调整阻塞等待，见 [`HostPipeline::set_bitrate`] 文档）。
@@ -353,11 +372,35 @@ fn submit_pipelined_req(
     }
 }
 
+#[cfg(test)]
 pub(super) fn run_pipelined_encode_loop(
     encoder: &mut dyn rc_encode::Encoder,
     req_rx: &Receiver<Mutex<Option<EncodeReq>>>,
     done_tx: &SyncSender<EncodeDone>,
     enc_cmd_rx: &Receiver<EncCmd>,
+    enc_flag: &AtomicBool,
+    enc_wake: &(Mutex<u64>, Condvar),
+    max_in_flight: usize,
+) {
+    run_pipelined_encode_loop_with_idr(
+        encoder,
+        req_rx,
+        done_tx,
+        enc_cmd_rx,
+        None,
+        enc_flag,
+        enc_wake,
+        max_in_flight,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_pipelined_encode_loop_with_idr(
+    encoder: &mut dyn rc_encode::Encoder,
+    req_rx: &Receiver<Mutex<Option<EncodeReq>>>,
+    done_tx: &SyncSender<EncodeDone>,
+    enc_cmd_rx: &Receiver<EncCmd>,
+    enc_idr_pending: Option<&AtomicBool>,
     enc_flag: &AtomicBool,
     enc_wake: &(Mutex<u64>, Condvar),
     max_in_flight: usize,
@@ -368,10 +411,8 @@ pub(super) fn run_pipelined_encode_loop(
     let mut req_disconnected = false;
 
     while !enc_flag.load(Ordering::Acquire) && !req_disconnected {
-        // 1) 应用所有挂起命令（如码率调整）。
-        while let Ok(cmd) = enc_cmd_rx.try_recv() {
-            apply_enc_cmd(encoder, cmd);
-        }
+        // 1) 应用所有挂起命令（如码率调整、透传 IDR 请求）。
+        drain_enc_cmds(encoder, enc_cmd_rx, enc_idr_pending);
 
         let mut did_work = false;
 
@@ -485,9 +526,7 @@ pub(super) fn run_pipelined_encode_loop(
         return;
     }
     if !explicit_stop {
-        while let Ok(cmd) = enc_cmd_rx.try_recv() {
-            apply_enc_cmd(encoder, cmd);
-        }
+        drain_enc_cmds(encoder, enc_cmd_rx, enc_idr_pending);
     }
     let mut drain_timeout = if explicit_stop {
         EXPLICIT_STOP_DRAIN_TIMEOUT

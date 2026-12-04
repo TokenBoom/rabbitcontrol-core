@@ -134,6 +134,12 @@ pub trait Transport: Send {
     /// 动态调整媒体发包 pacing 上限（bps；`0` 表示不限速；不支持 pacing 的实现可忽略）。
     fn set_pacing_rate(&mut self, _bps: u64) {}
 
+    /// 开启/关闭「非 IDR 帧尾丢弃保护」（默认 `false`）：
+    /// 为 `true`（预编码透传模式）时，发送队列溢出严禁淘汰队列中更旧的未开传 P 帧来接纳新 P 帧，
+    /// 而是整帧原子放弃当前入站 P 帧，确保已入队前序 GOP 完整且绝不向对端发出缺前驱参考的后续 P 帧；
+    /// 新 IDR 入队仍允许淘汰前方陈旧 P 帧以快速恢复。
+    fn set_tail_drop_non_idr(&mut self, _enabled: bool) {}
+
     /// 当前发送端待发送媒体队列字节数（用于传输背压观测与自适应码率控制；默认 0）。
     fn tx_queued_bytes(&self) -> usize {
         0
@@ -146,6 +152,11 @@ pub trait Transport: Send {
 
     /// 累计因发送队列溢出而淘汰的媒体数据报数量（默认 0）。
     fn tx_dropped_datagrams(&self) -> u64 {
+        0
+    }
+
+    /// 累计因单帧超硬上限等原因被发送队列整帧自弃的 IDR 关键帧数量（默认 0，供透传模式零误报检测自弃 IDR）。
+    fn tx_abandoned_idr_frames(&self) -> u64 {
         0
     }
 

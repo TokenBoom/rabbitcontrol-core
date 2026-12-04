@@ -305,6 +305,8 @@ pub struct HostSession {
     fec_active: bool,
     /// 最近一次已下发给传输层 Pacer 的平滑发送速率（bps），避免每拍重复加锁刷新。
     last_applied_pacing_bps: u64,
+    /// 最近一次已同步给传输层的非 IDR 尾丢弃模式（`Some(true)` = 预编码透传模式开启），避免每拍重复加锁。
+    last_applied_tail_drop_non_idr: Option<bool>,
     /// 最近一次发出 IDR 关键帧的会话钟时刻（u32 微秒，用于防两张大 IDR 在 Pacer 中碰撞淘汰）。
     last_idr_sent_at: Option<u32>,
     /// 当 Pacer 仍有上一张在途大 IDR 尚未排空时收到重复 `IdrRequest`，先暂存合并待排空后再触发。
@@ -425,6 +427,7 @@ impl HostSession {
             last_tx_loss_rate: 0.0,
             fec_active: false,
             last_applied_pacing_bps: 0,
+            last_applied_tail_drop_non_idr: None,
             last_idr_sent_at: None,
             deferred_idr_request: false,
         })
@@ -526,6 +529,7 @@ impl HostSession {
             last_tx_loss_rate: 0.0,
             fec_active: false,
             last_applied_pacing_bps: 0,
+            last_applied_tail_drop_non_idr: None,
             last_idr_sent_at: None,
             deferred_idr_request: false,
         })
@@ -656,6 +660,16 @@ impl HostSession {
                     }
                     self.last_applied_pacing_bps = pacing_bps;
                 }
+                let is_passthrough = self
+                    .pipeline
+                    .as_ref()
+                    .is_some_and(HostPipeline::is_pre_encoded_passthrough);
+                if self.last_applied_tail_drop_non_idr != Some(is_passthrough) {
+                    if let Some(t) = self.transport.as_mut() {
+                        t.set_tail_drop_non_idr(is_passthrough);
+                    }
+                    self.last_applied_tail_drop_non_idr = Some(is_passthrough);
+                }
                 let queued_idr_bytes = self
                     .transport
                     .as_ref()
@@ -668,18 +682,20 @@ impl HostSession {
                             self.idr_requests_forwarded_total.saturating_add(1);
                     }
                 }
-                // 仅在具备实时 RTT 与 Pacer 的传输（QUIC）上启用编码前 12ms 排队背压（16–96 KiB）：
-                // 下限随低速丢包降速（12–20 Mbps，Pacer 队满墙 64–80 KiB）等比下探至 16 KiB，
-                // 确保 3-deep 硬件在途编码帧全部完整入队排空、绝不触碰 Pacer 淘汰墙破坏参考链；
-                // 在途大 IDR 尚未完全离队（queued_idr_bytes > 0）前暂缓新 P 帧，避免 P 帧追尾撞爆接收端 3 槽。
-                let tx_backpressure_threshold = ((pacing_bps / 8).saturating_mul(12) / 1000)
-                    .clamp(16 * 1024, 96 * 1024)
-                    as usize;
-                let tx_congested = self.transport.as_ref().is_some_and(|t| {
-                    t.has_live_rtt()
-                        && (t.tx_queued_bytes() >= tx_backpressure_threshold
-                            || queued_idr_bytes > 0)
-                });
+                // 仅在非透传且具备实时 RTT 与 Pacer 的传输（QUIC）上启用编码前 12ms 排队背压（16–96 KiB）：
+                // 透传模式忽略 `tx_queue_congested`，跳过 `tx_queued_bytes()` 减少不必要的 Pacer 加锁。
+                let tx_congested = if is_passthrough {
+                    false
+                } else {
+                    let tx_backpressure_threshold = ((pacing_bps / 8).saturating_mul(12) / 1000)
+                        .clamp(16 * 1024, 96 * 1024)
+                        as usize;
+                    self.transport.as_ref().is_some_and(|t| {
+                        t.has_live_rtt()
+                            && (t.tx_queued_bytes() >= tx_backpressure_threshold
+                                || queued_idr_bytes > 0)
+                    })
+                };
                 let produced = match self.pipeline.as_mut() {
                     Some(p) => {
                         p.set_max_packet_payload(effective_payload);
@@ -699,14 +715,82 @@ impl HostSession {
                         &mut self.last_sent_frame_seq,
                     );
                     // T16（W5）：先于 owned 发送提取 IDR frame_seq，随后零拷贝移交底层传输 pacer。
-                    let idr_seqs = crate::watchdog::idr_frame_seqs(&datagrams);
-                    report.datagrams_sent = self.send_datagrams_owned_best_effort(datagrams);
+                    let mut idr_seqs = crate::watchdog::idr_frame_seqs(&datagrams);
+                    let mut passthrough_p_dropped = false;
+                    let mut latest_tx_dropped: Option<u64> = None;
+                    if is_passthrough && !datagrams.is_empty() {
+                        // 按 `frame_seq` 逐帧投递：任一 P 帧在 Pacer/TxQueue 发生淘汰立即中止同拍后续 P 帧，
+                        // 配合 `tail_drop_non_idr` 从结构上保证绝不向解码端发出缺前驱参考的后续 P 帧。
+                        let mut total_sent = 0usize;
+                        let mut idr_sent_seqs = Vec::with_capacity(idr_seqs.len());
+                        let mut iter = datagrams.into_iter().peekable();
+                        while let Some(first) = iter.next() {
+                            let cur_seq = rc_proto::MediaHeader::parse(&first)
+                                .ok()
+                                .map(|h| h.frame_seq);
+                            let mut chunk = vec![first];
+                            while let Some(next) = iter.peek() {
+                                let next_seq =
+                                    rc_proto::MediaHeader::parse(next).ok().map(|h| h.frame_seq);
+                                if next_seq == cur_seq {
+                                    chunk.push(iter.next().expect("peeked"));
+                                } else {
+                                    break;
+                                }
+                            }
+                            let is_chunk_idr = cur_seq.is_some_and(|s| idr_seqs.contains(&s));
+                            if is_chunk_idr {
+                                let abandoned_idr_before = self
+                                    .transport
+                                    .as_ref()
+                                    .map_or(0, |t| t.tx_abandoned_idr_frames());
+                                let sent = self.send_datagrams_owned_best_effort(chunk);
+                                total_sent += sent;
+                                let abandoned_idr_after = self
+                                    .transport
+                                    .as_ref()
+                                    .map_or(0, |t| t.tx_abandoned_idr_frames());
+                                latest_tx_dropped = None;
+                                // 仅当底层队列明确记数“当前 IDR 自身被整帧自弃”时才抑制幽灵 IdrAck 并重触发恢复，
+                                // 零竞态、绝不把“正常淘汰旧 P 帧 + 发送线程快速排空”误判为自弃 IDR。
+                                if abandoned_idr_after > abandoned_idr_before {
+                                    passthrough_p_dropped = true;
+                                    break;
+                                }
+                                if let Some(s) = cur_seq {
+                                    idr_sent_seqs.push(s);
+                                }
+                            } else {
+                                let dropped_before = latest_tx_dropped.unwrap_or_else(|| {
+                                    self.transport
+                                        .as_ref()
+                                        .map_or(0, |t| t.tx_dropped_datagrams())
+                                });
+                                let sent = self.send_datagrams_owned_best_effort(chunk);
+                                total_sent += sent;
+                                let dropped_after = self
+                                    .transport
+                                    .as_ref()
+                                    .map_or(0, |t| t.tx_dropped_datagrams());
+                                latest_tx_dropped = Some(dropped_after);
+                                if dropped_after > dropped_before {
+                                    passthrough_p_dropped = true;
+                                    break;
+                                }
+                            }
+                        }
+                        idr_seqs = idr_sent_seqs;
+                        report.datagrams_sent = total_sent;
+                    } else {
+                        report.datagrams_sent = self.send_datagrams_owned_best_effort(datagrams);
+                    }
                     if report.datagrams_sent > 0 {
                         self.last_frame_sent_at = Some((self.clock)());
-                        self.last_frame_sent_tx_dropped = self
-                            .transport
-                            .as_ref()
-                            .map_or(0, |t| t.tx_dropped_datagrams());
+                        self.last_frame_sent_tx_dropped = latest_tx_dropped.unwrap_or_else(|| {
+                            self.transport
+                                .as_ref()
+                                .map_or(0, |t| t.tx_dropped_datagrams())
+                        });
                     }
                     // IDR 帧编码完成送出数据报的同一拍发 IdrAck
                     //（reliable 流，一个跨多片的 IDR 只一条）——client 据此做
@@ -727,6 +811,21 @@ impl HostSession {
                                 }
                                 None => break,
                             }
+                        }
+                    }
+                    // 预编码透传模式下若 Pacer 整帧淘汰了非 IDR 帧，控制端不会收到任何残片故无法自行断链：
+                    // 由发端立即置位 `passthrough_drop_until_idr` 拦截后续断链 P 帧；若在途 IDR 正在排空，
+                    // 借助 `deferred_idr_request` 待其离队后再发 `RequestIdr`，避免双 IDR 相撞。
+                    if passthrough_p_dropped {
+                        let idr_draining = self
+                            .transport
+                            .as_ref()
+                            .is_some_and(|t| t.tx_queued_idr_bytes() > 0);
+                        if let Some(p) = self.pipeline.as_mut() {
+                            p.on_passthrough_downstream_drop(!idr_draining);
+                        }
+                        if idr_draining {
+                            self.deferred_idr_request = true;
                         }
                     }
                 }

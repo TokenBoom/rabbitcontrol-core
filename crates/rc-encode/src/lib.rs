@@ -116,6 +116,17 @@ pub trait Encoder: Send {
     fn wants_idle_drain_for_pending_update(&self) -> bool {
         false
     }
+
+    /// 是否为「预编码透传」编码器（输入 `CapturedFrame` 在进入 `HostPipeline` 前已在外部完成硬件编码，
+    /// 如 Android `MediaProjection + MediaCodec` 预编码透传）。
+    ///
+    /// 默认返回 `false`（普通实时编码器：编码前丢弃未编码帧不会破坏编码/解码参考链）；
+    /// 返回 `true` 时，[`HostPipeline`](https://docs.rs) 启用预编码参考链完整性保护：
+    /// 禁止静默覆盖、禁止编码前背压/`Stale` 误丢已编码 P 帧，且一旦发生不可避免的丢帧即进入
+    /// 丢弃至下一 IDR 状态并通知编码器请求关键帧。
+    fn is_pre_encoded_passthrough(&self) -> bool {
+        false
+    }
 }
 
 /// 编码输出的一帧。

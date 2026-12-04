@@ -808,6 +808,14 @@ impl Transport for QuicTransport {
         QuicTransport::set_pacing_rate(self, bps);
     }
 
+    fn set_tail_drop_non_idr(&mut self, enabled: bool) {
+        self.shared
+            .pacer
+            .lock()
+            .expect("pacer")
+            .set_tail_drop_non_idr(enabled);
+    }
+
     fn tx_queued_bytes(&self) -> usize {
         self.shared.pacer.lock().expect("pacer").queued_bytes()
     }
@@ -819,6 +827,14 @@ impl Transport for QuicTransport {
     fn tx_dropped_datagrams(&self) -> u64 {
         let pacer_dropped = self.shared.pacer.lock().expect("pacer").dropped_packets();
         pacer_dropped.saturating_add(self.shared.datagram_send_errors.load(Ordering::Relaxed))
+    }
+
+    fn tx_abandoned_idr_frames(&self) -> u64 {
+        self.shared
+            .pacer
+            .lock()
+            .expect("pacer")
+            .abandoned_idr_frames()
     }
 
     fn rx_loss_counters(&self) -> Option<(u64, u64)> {

@@ -26,8 +26,10 @@
 mod encode_loop;
 
 use crate::{select_all, DiffMode, PipelineConfig};
+#[cfg(test)]
+use encode_loop::run_pipelined_encode_loop;
 use encode_loop::{
-    apply_enc_cmd, run_capture_rebuild, run_pipelined_encode_loop, send_cap_ctrl_msg,
+    drain_enc_cmds, run_capture_rebuild, run_pipelined_encode_loop_with_idr, send_cap_ctrl_msg,
     send_done_or_stop, signal_wake, CapCmd, CapMailbox, CapMsg, EncCmd, EncodeDone, EncodeReq,
 };
 use rc_capture::{
@@ -163,6 +165,14 @@ pub struct HostPipeline {
     enc_handle: Option<std::thread::JoinHandle<()>>,
     /// 编码线程命令通道（[`HostPipeline::set_bitrate`] 的转发路径，M2-10）。
     enc_cmd: SyncSender<EncCmd>,
+    /// 预编码透传模式下的合并 `RequestIdr` 标记（配合 `EncCmd::RequestIdr` 确保满通道不丢、不挤占 `SetBitrate`）。
+    enc_idr_pending: Arc<AtomicBool>,
+    /// 编码器是否为预编码透传模式（如 Android `MediaProjection + MediaCodec`）：
+    /// 进入管线的帧已提前硬件编码，需严格保护参考链完整性。
+    pre_encoded_passthrough: bool,
+    /// 预编码透传模式下参考链已断（或冷启等待首张真 IDR）：丢弃所有非关键帧不分配 `wire_seq`、
+    /// 不发往控制端，直至收到真正的 `is_keyframe == true` 输出帧后自动解除。
+    passthrough_drop_until_idr: bool,
     /// 会话时钟（见模块文档）。
     clock: Option<Arc<dyn Fn() -> u32 + Send + Sync>>,
     /// 下一帧应编成 IDR（丢帧恢复 / 控制端请求）。粘住直到提交或在途失败重试。
@@ -338,13 +348,19 @@ impl HostPipeline {
         cfg.validate()?;
         let still_source = capture.still_snapshot_source();
         let capture_diag = capture.diag_counters();
-        let max_in_flight = if cfg.fps > 240 {
+        let pre_encoded_passthrough = encoder.is_pre_encoded_passthrough();
+        let mut max_in_flight = if cfg.fps > 240 {
             4usize
         } else if cfg.fps >= 120 {
             3usize
         } else {
             2usize
         };
+        if pre_encoded_passthrough {
+            // 预编码透传编码线程仅做包体转发（无硬件编码耗时），放宽在途预算至 4 避免
+            // 线程调度抖动误触发 DropReason::Budget 撕裂 60s 长 GOP。
+            max_in_flight = max_in_flight.max(4);
+        }
         let sched_cfg = SchedulerConfig {
             // 铁律 1（Q3）：<120fps（含 60/90fps）严格维持在途上限 2；120..=240fps / >240fps 适度放宽到 3 / 4，
             // 避免 120/240/380fps 高分高刷下利特尔法则被双槽阻塞，同时总排队仍严格有界。
@@ -425,7 +441,8 @@ impl HostPipeline {
                     match capture.next_frame(timeout) {
                         Ok(Some(frame)) => {
                             let dirty_rects = capture.last_dirty_rects().to_vec();
-                            let overwrite_stale = !pace
+                            let overwrite_stale = !pre_encoded_passthrough
+                                && !pace
                                 && (realtime_capture_source
                                     || !matches!(frame.texture, FrameTexture::Cpu(_)));
                             if !cap_mailbox_tx.push_frame(
@@ -522,6 +539,8 @@ impl HostPipeline {
         // 命令通道（M2-10）：有界容量 8——满即向上报错而不无界堆积，
         // 对齐 rc-net URGENT_QUEUE_CAPACITY 的有界通道纪律。
         let (enc_cmd_tx, enc_cmd_rx) = sync_channel::<EncCmd>(8);
+        let enc_idr_pending = Arc::new(AtomicBool::new(false));
+        let enc_idr_flag = Arc::clone(&enc_idr_pending);
         let enc_stop = Arc::new(AtomicBool::new(false));
         let enc_flag = Arc::clone(&enc_stop);
         let enc_exit = Arc::new(ThreadExitSignal::new());
@@ -535,12 +554,14 @@ impl HostPipeline {
                 let mut encoder = encoder;
                 crate::promote_current_thread_qos();
 
+                let enc_idr_opt = pre_encoded_passthrough.then_some(enc_idr_flag.as_ref());
                 if encoder.supports_pipelined_encode() {
-                    run_pipelined_encode_loop(
+                    run_pipelined_encode_loop_with_idr(
                         encoder.as_mut(),
                         &req_rx,
                         &done_tx,
                         &enc_cmd_rx,
+                        enc_idr_opt,
                         &enc_flag,
                         &enc_wake,
                         max_in_flight,
@@ -551,9 +572,7 @@ impl HostPipeline {
                 while !enc_flag.load(Ordering::Acquire) {
                     // 每轮迭代先应用命令（含 5ms 超时醒来后的轮次：
                     // 空闲时命令最迟 5ms 生效）。
-                    while let Ok(cmd) = enc_cmd_rx.try_recv() {
-                        apply_enc_cmd(encoder.as_mut(), cmd);
-                    }
+                    drain_enc_cmds(encoder.as_mut(), &enc_cmd_rx, enc_idr_opt);
                     match req_rx.recv_timeout(Duration::from_millis(5)) {
                         Ok(slot) => {
                             if enc_flag.load(Ordering::Acquire) {
@@ -585,9 +604,7 @@ impl HostPipeline {
                 // 仅在自然源流断开且非显式停机时排空剩余命令与请求（P2：每帧都要有结局）；
                 // 显式 `shutdown()`（`enc_flag == true`）直接快速收尾退出，不再向编码器提交新帧。
                 if req_disconnected && !enc_flag.load(Ordering::Acquire) {
-                    while let Ok(cmd) = enc_cmd_rx.try_recv() {
-                        apply_enc_cmd(encoder.as_mut(), cmd);
-                    }
+                    drain_enc_cmds(encoder.as_mut(), &enc_cmd_rx, enc_idr_opt);
                     while let Ok(slot) = req_rx.try_recv() {
                         if enc_flag.load(Ordering::Acquire) {
                             break;
@@ -628,6 +645,9 @@ impl HostPipeline {
             enc_exit,
             enc_handle: Some(enc_handle),
             enc_cmd: enc_cmd_tx,
+            enc_idr_pending,
+            pre_encoded_passthrough,
+            passthrough_drop_until_idr: pre_encoded_passthrough,
             clock: None,
             pending_idr: false,
             idr_in_flight: None,
@@ -708,10 +728,36 @@ impl HostPipeline {
                             self.idr_in_flight = None;
                             self.pending_idr = true;
                         }
+                        if self.pre_encoded_passthrough {
+                            self.enter_passthrough_drop_until_idr(true);
+                        }
                         if let Some(f) = self.trace.get_mut(seq) {
                             f.finish(Outcome::DroppedBudget);
                         }
                         continue;
+                    }
+                    if self.idr_in_flight == Some(seq) {
+                        self.idr_in_flight = None;
+                        if !frame.is_keyframe {
+                            self.pending_idr = true;
+                        }
+                    }
+                    self.consecutive_encode_overloads = 0;
+                    if self.pre_encoded_passthrough {
+                        if frame.is_keyframe {
+                            self.passthrough_drop_until_idr = false;
+                            self.pending_idr = false;
+                            self.idr_in_flight = None;
+                        } else if self.passthrough_drop_until_idr {
+                            // 预编码透传参考链尚未经真 IDR 重建：绝不分配 wire_seq、绝不发往控制端，
+                            // 并完整闭合 trace 账目（unfinished == 0）。
+                            self.enc_done_dropped_post =
+                                self.enc_done_dropped_post.saturating_add(1);
+                            if let Some(f) = self.trace.get_mut(seq) {
+                                f.finish(Outcome::DroppedBudget);
+                            }
+                            continue;
+                        }
                     }
                     let encode_done_ts = self.now(now_us);
                     self.enc_done_ok = self.enc_done_ok.saturating_add(1);
@@ -723,13 +769,6 @@ impl HostPipeline {
                         self.no_idr_yet = false;
                         self.idr_sent = self.idr_sent.saturating_add(1);
                     }
-                    if self.idr_in_flight == Some(seq) {
-                        self.idr_in_flight = None;
-                        if !frame.is_keyframe {
-                            self.pending_idr = true;
-                        }
-                    }
-                    self.consecutive_encode_overloads = 0;
                     let extra_flags = HeaderFlags::empty().with_codec(self.cfg.codec);
                     let fec_loss_rate =
                         f32::from_bits(self.fec_loss_rate_bits.load(Ordering::Acquire));
@@ -773,6 +812,9 @@ impl HostPipeline {
                     if self.idr_in_flight == Some(seq) {
                         self.idr_in_flight = None;
                         self.pending_idr = true;
+                    }
+                    if self.pre_encoded_passthrough {
+                        self.enter_passthrough_drop_until_idr(true);
                     }
                     if let Some(f) = self.trace.get_mut(seq) {
                         // 编码器过载丢帧（EncoderDroppedFrame）：帧在编码器
@@ -822,6 +864,10 @@ impl HostPipeline {
                 CapMsg::Invalidated(reason) => {
                     self.capture_invalidation = Some(reason);
                     self.rebuild_retry_at = None;
+                    if self.pre_encoded_passthrough {
+                        self.passthrough_drop_until_idr = true;
+                        self.pending_idr = true;
+                    }
                     if reason.is_recoverable() {
                         if self.cap_cmd.try_send(CapCmd::Rebuild).is_err() {
                             self.rebuild_retry_at =
@@ -851,6 +897,9 @@ impl HostPipeline {
                     self.capture_invalidation = None;
                     self.rebuild_retry_at = None;
                     self.pending_idr = true;
+                    if self.pre_encoded_passthrough {
+                        self.enter_passthrough_drop_until_idr(true);
+                    }
                     self.diff.reset();
                 }
                 CapMsg::Frame(frame, dirty_rects) => {
@@ -891,6 +940,42 @@ impl HostPipeline {
     /// 控制端请求关键帧（经会话层转发）。
     pub fn request_idr(&mut self) {
         self.pending_idr = true;
+        self.notify_passthrough_request_idr();
+    }
+
+    /// 底层编码器是否为预编码透传模式（供会话层在下游 Pacer 整帧淘汰非 IDR 帧时联动参考链恢复）。
+    pub fn is_pre_encoded_passthrough(&self) -> bool {
+        self.pre_encoded_passthrough
+    }
+
+    /// 预编码透传模式是否正处于“等待新 IDR 重建参考链、持续拦截断链 P 帧”状态（供会话层禁止静屏看门狗误抑制）。
+    pub fn is_waiting_passthrough_idr(&self) -> bool {
+        self.pre_encoded_passthrough && self.passthrough_drop_until_idr
+    }
+
+    /// 预编码透传模式下，下游发送队列（如 QUIC `Pacer` / mTLS Relay `TxQueue`）整帧淘汰了非 IDR 帧时调用：
+    /// 立即拦断后续断链 P 帧直至新 IDR 抵达；`request_idr_now == true` 时同步触发编码器 `request_idr()`
+    /// （若旧 IDR 仍在队列排空，由调用方传 `false` 并走既有 `deferred_idr_request` 防双 IDR 相撞）。
+    pub fn on_passthrough_downstream_drop(&mut self, request_idr_now: bool) {
+        if self.pre_encoded_passthrough {
+            self.enter_passthrough_drop_until_idr(request_idr_now);
+        }
+    }
+
+    fn notify_passthrough_request_idr(&self) {
+        if self.pre_encoded_passthrough {
+            self.enc_idr_pending.store(true, Ordering::Release);
+        }
+    }
+
+    fn enter_passthrough_drop_until_idr(&mut self, request_idr_now: bool) {
+        self.passthrough_drop_until_idr = true;
+        if request_idr_now {
+            self.pending_idr = true;
+            self.notify_passthrough_request_idr();
+        } else {
+            self.pending_idr = false;
+        }
     }
 
     /// 运行期同步传输层当前允许的单个媒体包最大载荷字节数。
@@ -1156,9 +1241,15 @@ impl HostPipeline {
             self.first_capture = Some(std::time::Instant::now());
         }
         let submit_idr = (self.no_idr_yet && self.idr_in_flight.is_none()) || self.pending_idr;
-        // 传输层待发队列背压（如大 IDR 正在 Pacer 排空）：在 `TileDiff` 与编码提交之前直接丢弃非 IDR 帧，
-        // 既不污染 `TileDiff` 参考帧，也不送入硬件编码器破坏解码端参考链（零级联 IDR、零 Pacer 自淘汰）。
-        if !submit_idr && !frame.is_repeat && self.tx_queue_congested {
+        // 传输层待发队列背压（如大 IDR 正在 Pacer 排空）：
+        // - 普通实时编码器：在 `TileDiff` 与编码提交之前直接丢弃非 IDR 帧，既不污染参考帧也零级联 IDR；
+        // - 预编码透传模式：帧已完成硬件编码，若在此跳过 P1 反而撕裂参考链并诱发“IDR 排空→丢 P1→再发 IDR”
+        //   死循环，故交由 Pacer 动态 IDR 余量吸收，仅在 Pacer 真实淘汰时由会话层联动 `on_passthrough_downstream_drop`。
+        if !self.pre_encoded_passthrough
+            && !submit_idr
+            && !frame.is_repeat
+            && self.tx_queue_congested
+        {
             self.tx_backpressure_drops = self.tx_backpressure_drops.saturating_add(1);
             let seq = self.sched.alloc_seq();
             let f = self.trace.begin(seq);
@@ -1182,9 +1273,16 @@ impl HostPipeline {
             FrameKind::P
         };
 
+        // 预编码透传模式下编码耗时已付清，跳过 22ms 编码前 `DropReason::Stale` 丢弃（避免误撕参考链），
+        // trace 与输出包头仍保留真实 `frame.timestamp`，且零触碰 `rc-sched` 既有红线实现。
+        let sched_capture_ts = if self.pre_encoded_passthrough {
+            Timestamp(now_us)
+        } else {
+            frame.timestamp
+        };
         let decision = self
             .sched
-            .on_captured(seq, kind, is_repeat, frame.timestamp, now_us);
+            .on_captured(seq, kind, is_repeat, sched_capture_ts, now_us);
 
         // P3：每次 on_captured 后检查两个关键帧来源。
         let mut want_idr = false;
@@ -1197,6 +1295,9 @@ impl HostPipeline {
 
         match decision {
             Decision::Drop { reason, .. } => {
+                if self.pre_encoded_passthrough {
+                    self.enter_passthrough_drop_until_idr(true);
+                }
                 self.finish_drop(seq, reason);
                 Ok(None)
             }
@@ -1207,7 +1308,9 @@ impl HostPipeline {
                 let req = EncodeReq {
                     seq,
                     frame,
-                    force_idr: submit_idr,
+                    // 预编码透传模式所有关键帧请求均经由 `enc_idr_pending` → `Encoder::request_idr()`
+                    // 单一通道派发，避免每帧 `encode(force_idr = true)` 绕过延迟节流制造 IDR 风暴。
+                    force_idr: !self.pre_encoded_passthrough && submit_idr,
                     deadline: Timestamp(deadline_us),
                 };
                 // 提交（通道容量 2 == 在途上限；满了说明调度器算错了）。
@@ -1220,6 +1323,9 @@ impl HostPipeline {
                     // 提前退出——修的是根因，不是这里的兜底。
                     eprintln!("rc-pipeline: encode req rejected ({e:?}) despite scheduler budget");
                     self.sched.on_encoded(seq, now_us);
+                    if self.pre_encoded_passthrough {
+                        self.enter_passthrough_drop_until_idr(true);
+                    }
                     if let Some(f) = self.trace.get_mut(seq) {
                         f.finish(Outcome::DroppedBudget);
                     }
@@ -1234,6 +1340,9 @@ impl HostPipeline {
 
     /// 重复帧判定（见 [`DiffMode`]）。
     fn judge_repeat(&mut self, frame: &CapturedFrame) -> bool {
+        if self.pre_encoded_passthrough {
+            return false;
+        }
         if frame.is_repeat {
             return true;
         }
