@@ -163,12 +163,12 @@ impl SessionLoopCtx<'_> {
                 self.session_display_hidpi = self.session_max_res.width > switched_res.width
                     && self.session_max_res.height > switched_res.height;
                 self.auto_hidpi_active = true;
-                // 系统显示模式切换不改变物理面板；若 120ms 窗口后 WindowServer 瞬时返回 None，
-                // 保留同一主屏先前成功探测的面板原生像素，防止短暂失步退回超采样 5K。
-                let prev_native_panel = self.session_native_panel;
-                self.session_native_panel = self
-                    .display_native_resolution_for(None)
-                    .or(prev_native_panel);
+                // 系统显示模式切换不改变物理面板（朝向由 cap_supersampled_backing 对齐）；
+                // 已固定快照时直接复用，避免每次（含幂等）SetStream 额外发起同步 WindowServer IPC，
+                // 仅在先前未探测到面板原生像素时再尽力补查一次。
+                if self.session_native_panel.is_none() {
+                    self.session_native_panel = self.display_native_resolution_for(None);
+                }
                 let display_mode_changed = switched_res != prev_logical
                     || self.session_max_res != prev_max_res
                     || self.session_display_hidpi != prev_hidpi;
@@ -701,6 +701,7 @@ impl SessionLoopCtx<'_> {
             self.heartbeat_watchdog();
             match self.host.resume_media() {
                 Ok(()) => {
+                    self.heartbeat_watchdog();
                     let fell_back = self.handle_codec_fallback_hidpi(
                         prev_codec,
                         self.auto_hidpi_active,

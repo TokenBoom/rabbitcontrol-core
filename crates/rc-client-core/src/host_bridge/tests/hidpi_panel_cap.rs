@@ -408,22 +408,19 @@ fn switch_display_back_to_main_uses_target_display_native_panel_not_stale_second
     let _ = driver.join();
 }
 
+fn dispatch_ctrl(ctx: &mut SessionLoopCtx<'_>, msg: &DisplayControlMsg) {
+    let payload = display_ctrl::encode_display_ctrl(msg).expect("encode display_ctrl msg");
+    ctx.dispatch_display_ctrl_msg(payload);
+}
+
 #[test]
 fn compute_ceiling_key_isolates_supersampled_2k_from_4k_panel_sharing_5k_backing() {
     use super::super::compute_bwe::{
         process_monotonic_ms, with_compute_ceiling_memory, ComputeCeilingKey,
     };
 
-    struct CleanupGuard(ComputeCeilingKey);
-    impl Drop for CleanupGuard {
-        fn drop(&mut self) {
-            with_compute_ceiling_memory(|mem| {
-                mem.clear_key(&self.0);
-            });
-        }
-    }
-
     // 模拟此前 2K@120 超采样屏（backing=5120x2880, native=2560x1440）记录的算力上限：
+    // 使用线程局部 CeilingCleanupGuard 严格隔离，绝不读写进程全局表；
     // 有效建键为 (2560, 1440, 120, Hevc)，不应污染共享 5120x2880 backing 的 4K@120 面板。
     let key_2k = ComputeCeilingKey {
         backing_w: 2560,
@@ -431,14 +428,14 @@ fn compute_ceiling_key_isolates_supersampled_2k_from_4k_panel_sharing_5k_backing
         display_max_hz: 120,
         codec: rc_encode::Codec::Hevc,
     };
-    let _guard = CleanupGuard(key_2k);
+    let _guard = CeilingCleanupGuard::new([key_2k]);
     with_compute_ceiling_memory(|mem| {
         mem.record(key_2k, 2560, 1440, 60, process_monotonic_ms());
     });
 
     let clock: SessionClock = Arc::new(|| 10_000);
     let fail_hevc = Arc::new(AtomicBool::new(false));
-    let (host, in_tx, out_rx) =
+    let (mut host, _in_tx, out_rx) =
         build_hidpi_channel_host(Arc::clone(&clock), 2560, 1440, 120, 120, fail_hevc);
     let platform_mock = TestHostPlatformMock::new(
         Resolution::new(2560, 1440),
@@ -447,9 +444,9 @@ fn compute_ceiling_key_isolates_supersampled_2k_from_4k_panel_sharing_5k_backing
     )
     .with_native_panel(None, Resolution::new(3840, 2160));
 
-    let (stop_flag, driver) = spawn_hidpi_channel_driver(
-        host,
-        clock,
+    let mut deps = TestSessionLoopDeps::new(clock);
+    let mut ctx = deps.make_ctx(
+        &mut host,
         TestHostMediaOverride {
             native_res: Resolution::new(2560, 1440),
             max_res: Resolution::new(5120, 2880),
@@ -459,13 +456,10 @@ fn compute_ceiling_key_isolates_supersampled_2k_from_4k_panel_sharing_5k_backing
             platform: Some(platform_mock),
         },
     );
+    let _ = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
 
-    let _ = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
-        matches!(m, DisplayControlMsg::Capabilities { .. })
-    });
-
-    send_display_ctrl_event(
-        &in_tx,
+    dispatch_ctrl(
+        &mut ctx,
         &DisplayControlMsg::ClientMediaCaps {
             decode_caps: rc_pipeline::default_codec_capabilities(true),
             refinement_caps: None,
@@ -473,15 +467,7 @@ fn compute_ceiling_key_isolates_supersampled_2k_from_4k_panel_sharing_5k_backing
             supports_ext_codec_flags: true,
         },
     );
-    let hevc_msgs = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
-        matches!(
-            m,
-            DisplayControlMsg::Capabilities {
-                current_codec: Some(c),
-                ..
-            } if c == "hevc"
-        )
-    });
+    let hevc_msgs = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
     assert!(
         hevc_msgs.iter().any(|m| matches!(
             m,
@@ -496,9 +482,6 @@ fn compute_ceiling_key_isolates_supersampled_2k_from_4k_panel_sharing_5k_backing
         )),
         "4K 面板不应被 2K 面板的 30 分钟算力缓存误夹紧，实际: {hevc_msgs:?}"
     );
-
-    stop_flag.store(true, Ordering::Release);
-    let _ = driver.join();
 }
 
 #[test]
@@ -507,26 +490,17 @@ fn control_plane_messages_reuse_pinned_panel_snapshot_without_redundant_ffi_quer
         process_monotonic_ms, with_compute_ceiling_memory, ComputeCeilingKey,
     };
 
-    struct CleanupGuard(ComputeCeilingKey);
-    impl Drop for CleanupGuard {
-        fn drop(&mut self) {
-            with_compute_ceiling_memory(|mem| {
-                mem.clear_key(&self.0);
-            });
-        }
-    }
-
     let key_h264 = ComputeCeilingKey {
         backing_w: 2560,
         backing_h: 1440,
         display_max_hz: 60,
         codec: rc_encode::Codec::H264,
     };
-    let _guard = CleanupGuard(key_h264);
+    let _guard = CeilingCleanupGuard::new([key_h264]);
 
     let clock: SessionClock = Arc::new(|| 10_000);
     let fail_hevc = Arc::new(AtomicBool::new(false));
-    let (host, in_tx, out_rx) =
+    let (mut host, _in_tx, out_rx) =
         build_hidpi_channel_host(Arc::clone(&clock), 2560, 1440, 60, 60, fail_hevc);
     let platform_mock = TestHostPlatformMock::new(
         Resolution::new(2560, 1440),
@@ -534,11 +508,16 @@ fn control_plane_messages_reuse_pinned_panel_snapshot_without_redundant_ffi_quer
         Vec::new(),
     )
     .with_native_panel(None, Resolution::new(2560, 1440));
+    platform_mock.with_mode_switch(
+        (2560, 1440),
+        Resolution::new(2560, 1440),
+        Resolution::new(5120, 2880),
+    );
     let mock_ref = platform_mock.clone();
 
-    let (stop_flag, driver) = spawn_hidpi_channel_driver(
-        host,
-        clock,
+    let mut deps = TestSessionLoopDeps::new(clock);
+    let mut ctx = deps.make_ctx(
+        &mut host,
         TestHostMediaOverride {
             native_res: Resolution::new(2560, 1440),
             max_res: Resolution::new(5120, 2880),
@@ -548,20 +527,17 @@ fn control_plane_messages_reuse_pinned_panel_snapshot_without_redundant_ffi_quer
             platform: Some(platform_mock),
         },
     );
-
-    let _ = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
-        matches!(m, DisplayControlMsg::Capabilities { .. })
-    });
+    let _ = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
     assert_eq!(
         mock_ref.native_panel_query_count(),
         1,
         "会话初始化应仅查询一次原生面板分辨率"
     );
 
-    // 1) ClientMediaCaps + 隐私幕布开关 + 鼠标模式切换 + 媒体暂停/恢复（含幂等重复）：
+    // 1) ClientMediaCaps + 隐私幕布开关 + 鼠标模式切换 + 媒体恢复 + SetStream(w>0, h>0)：
     //    均复用会话固定快照，绝不触发额外 WindowServer FFI 枚举。
-    send_display_ctrl_event(
-        &in_tx,
+    dispatch_ctrl(
+        &mut ctx,
         &DisplayControlMsg::ClientMediaCaps {
             decode_caps: rc_pipeline::default_codec_capabilities(true),
             refinement_caps: None,
@@ -569,114 +545,86 @@ fn control_plane_messages_reuse_pinned_panel_snapshot_without_redundant_ffi_quer
             supports_ext_codec_flags: true,
         },
     );
-    let _ = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
-        matches!(
-            m,
-            DisplayControlMsg::Capabilities {
-                current_codec: Some(c),
-                ..
-            } if c == "hevc"
-        )
-    });
+    let _ = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
 
-    send_display_ctrl_event(
-        &in_tx,
+    dispatch_ctrl(
+        &mut ctx,
         &DisplayControlMsg::SetPrivacyMode {
             mode: "black".to_string(),
             preset: "preset-6".to_string(),
             custom_image_base64: None,
         },
     );
-    let _ = recv_display_ctrl_until(
-        &out_rx,
-        Duration::from_secs(2),
-        |m| matches!(m, DisplayControlMsg::PrivacyState { mode, .. } if mode == "black"),
-    );
-
-    send_display_ctrl_event(
-        &in_tx,
+    dispatch_ctrl(
+        &mut ctx,
         &DisplayControlMsg::SetPrivacyMode {
             mode: "off".to_string(),
             preset: "preset-6".to_string(),
             custom_image_base64: None,
         },
     );
-    let _ = recv_display_ctrl_until(
-        &out_rx,
-        Duration::from_secs(2),
-        |m| matches!(m, DisplayControlMsg::PrivacyState { mode, .. } if mode == "off"),
-    );
-
-    send_display_ctrl_event(
-        &in_tx,
+    dispatch_ctrl(
+        &mut ctx,
         &DisplayControlMsg::SetMouseMode {
             mode: "remote".to_string(),
         },
     );
-    let _ = recv_display_ctrl_until(
-        &out_rx,
-        Duration::from_secs(2),
-        |m| matches!(m, DisplayControlMsg::MouseModeState { mode } if mode == "remote"),
+    dispatch_ctrl(
+        &mut ctx,
+        &DisplayControlMsg::SetMediaPaused { paused: false },
     );
-
-    send_display_ctrl_event(&in_tx, &DisplayControlMsg::SetMediaPaused { paused: false });
-    let _ = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
-        matches!(m, DisplayControlMsg::Capabilities { .. })
-    });
+    dispatch_ctrl(
+        &mut ctx,
+        &DisplayControlMsg::SetStream {
+            width: 2560,
+            height: 1440,
+            fps: 60,
+            codec: None,
+        },
+    );
+    let _ = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
 
     // 2) 先验证手动 SetCodec("hevc") 幂等零新增 FFI，再模拟 HEVC 解码失败降级到 H.264 兜底态；
-    //    随后在算力记忆写入条目，再发匹配当前 H.264 的 CodecDecodeFailed：
+    //    随后在线程局部算力记忆写入条目，再发匹配当前 H.264 的 CodecDecodeFailed：
     //    必须短路回推 Capabilities，既不新增 FFI 查询，也不清空算力记忆。
-    send_display_ctrl_event(
-        &in_tx,
+    dispatch_ctrl(
+        &mut ctx,
         &DisplayControlMsg::SetCodec {
             codec: "hevc".to_string(),
         },
     );
-    let hevc_gen_msgs = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
-        matches!(
-            m,
-            DisplayControlMsg::Capabilities {
-                current_codec: Some(c),
-                ..
-            } if c == "hevc"
-        )
-    });
+    let hevc_gen_msgs = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
     let hevc_gen = hevc_gen_msgs
         .iter()
         .rev()
         .find_map(|m| match m {
             DisplayControlMsg::Capabilities {
-                codec_generation, ..
-            } => Some(*codec_generation),
+                current_codec: Some(c),
+                codec_generation,
+                ..
+            } if c == "hevc" => Some(*codec_generation),
             _ => None,
         })
         .expect("hevc capabilities must carry codec_generation");
 
-    send_display_ctrl_event(
-        &in_tx,
+    dispatch_ctrl(
+        &mut ctx,
         &DisplayControlMsg::CodecDecodeFailed {
             codec: "hevc".to_string(),
             generation: hevc_gen,
             reason: "trip hevc into h264 floor".to_string(),
         },
     );
-    let h264_msgs = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
-        matches!(
-            m,
-            DisplayControlMsg::Capabilities {
-                current_codec: Some(c),
-                ..
-            } if c == "h264"
-        )
-    });
+    let h264_msgs = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
     let cur_gen = h264_msgs
         .iter()
         .rev()
         .find_map(|m| match m {
             DisplayControlMsg::Capabilities {
-                codec_generation, ..
-            } => Some(*codec_generation),
+                current_codec: Some(c),
+                codec_generation,
+                ..
+            } if c == "h264" => Some(*codec_generation),
             _ => None,
         })
         .expect("h264 capabilities must carry codec_generation");
@@ -686,17 +634,15 @@ fn control_plane_messages_reuse_pinned_panel_snapshot_without_redundant_ffi_quer
         mem.record(key_h264, 1920, 1080, 60, now_ms);
     });
 
-    send_display_ctrl_event(
-        &in_tx,
+    dispatch_ctrl(
+        &mut ctx,
         &DisplayControlMsg::CodecDecodeFailed {
             codec: "h264".to_string(),
             generation: cur_gen,
             reason: "h264 floor decode fail storm test".to_string(),
         },
     );
-    let fb_msgs = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
-        matches!(m, DisplayControlMsg::Capabilities { .. })
-    });
+    let fb_msgs = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
     assert!(fb_msgs.iter().any(|m| matches!(
         m,
         DisplayControlMsg::Capabilities {
@@ -713,9 +659,6 @@ fn control_plane_messages_reuse_pinned_panel_snapshot_without_redundant_ffi_quer
     assert_eq!(
         mock_ref.native_panel_query_count(),
         1,
-        "上述全套控制面操作不应新增任何 display_native_resolution 查询"
+        "上述全套控制面操作（含 SetStream）不应新增任何 display_native_resolution 查询"
     );
-
-    stop_flag.store(true, Ordering::Release);
-    let _ = driver.join();
 }

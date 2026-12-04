@@ -833,6 +833,7 @@ impl SessionLoopCtx<'_> {
                     Some(self.session_max_res),
                     None,
                 );
+                self.heartbeat_watchdog();
                 let _ = self.handle_codec_fallback_hidpi(
                     prev_codec,
                     next_auto_hidpi,

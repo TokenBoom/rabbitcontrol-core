@@ -80,6 +80,7 @@ impl SessionLoopCtx<'_> {
             if let Some(anchor) = self.clock_anchor {
                 anchor.reset_pending();
             }
+            self.heartbeat_watchdog();
             self.host.reset_activity_clock(u64::from((self.clock)()));
             self.epoch_reanchored_in_detached = true;
         }
@@ -222,6 +223,7 @@ impl SessionLoopCtx<'_> {
                 anchor.reset_pending();
             }
         }
+        self.heartbeat_watchdog();
         self.host.reset_activity_clock(u64::from((self.clock)()));
         // M9：新控制端顶替旧会话时复位隐私幕布/被控端静音/虚拟屏、音频静音与全部会话级工具引擎，
         // 避免新客户端继承旧客户端的隐私/音频/虚拟屏状态、终端 PTY 或陈旧线帧。
@@ -246,6 +248,7 @@ impl SessionLoopCtx<'_> {
         self.adaptive_caps = AdaptiveCapsMeta::default();
         self.compute_bwe = ComputeBweController::new();
         self.display_mode_session.restore();
+        self.heartbeat_watchdog();
         let main_origin = if self.hw_display_ops_active {
             self.list_session_displays()
                 .into_iter()
@@ -343,6 +346,7 @@ impl SessionLoopCtx<'_> {
         let exceeds_main_fps = self.host.negotiated().is_some_and(|c| c.fps > main_max_fps);
         if had_privacy_curtain || exceeds_main_fps {
             if let Some(cur) = self.host.negotiated() {
+                self.heartbeat_watchdog();
                 let _ = self.host.force_reconfigure_stream(
                     cur.width,
                     cur.height,
@@ -350,6 +354,7 @@ impl SessionLoopCtx<'_> {
                     Some(self.session_max_res),
                     None,
                 );
+                self.heartbeat_watchdog();
             }
         }
         let presets = build_hardware_display_presets(
