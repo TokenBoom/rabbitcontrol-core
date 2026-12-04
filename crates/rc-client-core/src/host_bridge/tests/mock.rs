@@ -631,6 +631,114 @@ pub(super) fn build_hidpi_channel_host(
     (host, in_tx, out_reliable_rx)
 }
 
+pub(super) fn build_deferred_hidpi_channel_host(
+    clock: SessionClock,
+    caps_w: u32,
+    caps_h: u32,
+    init_fps: u32,
+    caps_fps: u32,
+    built_log: Arc<Mutex<Vec<(u32, u32, rc_encode::Codec)>>>,
+) -> (HostSession, mpsc::Sender<NetEvent>, mpsc::Receiver<Vec<u8>>) {
+    use rc_session::proto::{AuthMethod, ControlMessage, Hello, PROTOCOL_VERSION};
+
+    let requested = SessionParams {
+        width: caps_w,
+        height: caps_h,
+        fps: init_fps,
+        bitrate_bps: 30_000_000,
+    };
+    let hello_msg = ControlMessage::Hello(Hello {
+        version: PROTOCOL_VERSION,
+        session_id: 143,
+        requested,
+        auth_method: AuthMethod::None,
+        auth_payload: Vec::new(),
+    });
+    let mut hello_bytes = Vec::new();
+    hello_msg.encode(&mut hello_bytes);
+
+    let (in_tx, in_rx) = mpsc::channel::<NetEvent>();
+    let (out_reliable_tx, out_reliable_rx) = mpsc::channel::<Vec<u8>>();
+    let out_datagram_count = Arc::new(AtomicU64::new(0));
+    in_tx
+        .send(NetEvent::Reliable(hello_bytes))
+        .expect("queue hello");
+
+    let transport = ChannelTestTransport {
+        in_rx,
+        out_reliable_tx,
+        out_datagram_count,
+    };
+    let capture = rc_capture::FakeBackend::new(rc_capture::FakeBackendConfig {
+        display: rc_capture::DisplayInfo {
+            id: rc_types::DisplayId(0),
+            resolution: Resolution::new(caps_w, caps_h),
+            scale: 1.0,
+            hdr: false,
+        },
+        fps: init_fps,
+        content: rc_capture::FakeContent::Static,
+        dirty_rect: None,
+    })
+    .expect("fake capture");
+    let encoder = rc_encode::FakeEncoder::new(rc_encode::EncoderConfig {
+        resolution: Resolution::new(caps_w, caps_h),
+        fps: init_fps,
+        bitrate_bps: 30_000_000,
+        ..rc_encode::EncoderConfig::default()
+    })
+    .expect("fake encoder");
+
+    let cfg = HostSessionConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        mtu: rc_session::DEFAULT_SESSION_MTU,
+        caps: SessionParams {
+            width: caps_w,
+            height: caps_h,
+            fps: caps_fps,
+            bitrate_bps: 150_000_000,
+        },
+        pipeline: PipelineConfig {
+            resolution: Resolution::new(caps_w, caps_h),
+            fps: init_fps,
+            bitrate_bps: 30_000_000,
+            prefer_hardware: false,
+            target_latency_us: 22_000,
+            trace_capacity: 64,
+            diff: DiffMode::TrustPlatform,
+            clock_origin_us: None,
+            max_packet_payload: rc_pipeline::MAX_PAYLOAD,
+            ..PipelineConfig::default()
+        },
+        handshake_timeout: Duration::from_secs(5),
+        injector: Box::new(RecordingInjector::new()),
+        pace_capture: false,
+        auth: HostAuthConfig::default(),
+        approver: Box::new(AutoApprover),
+        tool_permissions: rc_session::ToolPermissions::all_allowed(),
+    };
+    let mut host = HostSession::with_parts(
+        cfg,
+        Box::new(transport),
+        Box::new(capture),
+        Box::new(encoder),
+        clock,
+    )
+    .expect("with_parts");
+    host.set_defer_initial_pipeline_start(true);
+    host.set_pipeline_factory_for(Box::new(move |pcfg| {
+        built_log
+            .lock()
+            .unwrap()
+            .push((pcfg.resolution.width, pcfg.resolution.height, pcfg.codec));
+        let (p, _) = fake_stack_anchored(pcfg, None)?;
+        Ok(p)
+    }));
+    host.handshake().expect("handshake");
+    assert_eq!(host.state(), SessionState::Streaming);
+    (host, in_tx, out_reliable_rx)
+}
+
 pub(super) fn spawn_hidpi_channel_driver(
     mut host: HostSession,
     clock: SessionClock,

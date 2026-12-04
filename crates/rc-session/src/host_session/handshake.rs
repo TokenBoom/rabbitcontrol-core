@@ -619,33 +619,38 @@ impl HostSession {
         // T17：重建工厂优先（饱和刷新 / 全新 Hello 的脚本化路径）；否则与
         // 首次握手同一构造路径（注入后端 → auto 工厂选择，坑 4 节流）。
         // T18：带裁定参数的工厂最优先（CLI 的 fake 静止栈 / real 严格后端）。
-        let mut pipeline = if let Some(f) = self.pipeline_factory_for.as_mut() {
-            f(&pcfg)?
+        let pipeline_opt = if self.defer_initial_pipeline_start {
+            None
         } else {
-            match self.pipeline_factory.as_mut() {
-                Some(f) => f()?,
-                None => {
-                    let (capture, encoder) = match self.backends.take() {
-                        Some(b) => b,
-                        None => (
-                            rc_pipeline::select_capture(&pcfg)?,
-                            rc_pipeline::select_encoder(&pcfg)?,
-                        ),
-                    };
-                    HostPipeline::with_backends_paced(
-                        pcfg,
-                        capture,
-                        encoder,
-                        self.cfg.pace_capture,
-                    )?
+            let mut pipeline = if let Some(f) = self.pipeline_factory_for.as_mut() {
+                f(&pcfg)?
+            } else {
+                match self.pipeline_factory.as_mut() {
+                    Some(f) => f()?,
+                    None => {
+                        let (capture, encoder) = match self.backends.take() {
+                            Some(b) => b,
+                            None => (
+                                rc_pipeline::select_capture(&pcfg)?,
+                                rc_pipeline::select_encoder(&pcfg)?,
+                            ),
+                        };
+                        HostPipeline::with_backends_paced(
+                            pcfg,
+                            capture,
+                            encoder,
+                            self.cfg.pace_capture,
+                        )?
+                    }
                 }
+            };
+            pipeline.set_clock(Arc::clone(&self.clock));
+            let effective_fps = pipeline.effective_fps();
+            if effective_fps > 0 {
+                granted.fps = effective_fps;
             }
+            Some(pipeline)
         };
-        pipeline.set_clock(Arc::clone(&self.clock));
-        let effective_fps = pipeline.effective_fps();
-        if effective_fps > 0 {
-            granted.fps = effective_fps;
-        }
 
         // T17（R6）/发现 6：饱和刷新后的新会话置 bit1（时钟纪元已重置）；
         // 普通全新连接为 0。**发出 Welcome 不即刻消费**——Welcome 可能随
@@ -673,13 +678,20 @@ impl HostSession {
         self.last_applied_pacing_bps = pacing_bps;
         self.send_control(&welcome)?;
 
-        self.pipeline = Some(pipeline);
+        let started_now = pipeline_opt.is_some();
+        self.pipeline = pipeline_opt;
         self.negotiated = Some(granted);
         self.negotiated_bitrate_cap = Some(granted.bitrate_bps);
         self.state = SessionState::Streaming;
-        // T17：新管线落成——代数 +1、存活标记置位；新会话允许重新发 Bye。
-        self.pipeline_generation = self.pipeline_generation.saturating_add(1);
-        self.pipeline_alive = true;
+        // T17：新管线落成——代数 +1、存活标记置位；延迟建流态暂不计代数，待首建落盘后递增。
+        if started_now {
+            self.pipeline_generation = self.pipeline_generation.saturating_add(1);
+            self.pipeline_alive = true;
+            self.pending_initial_pipeline = false;
+        } else {
+            self.pipeline_alive = false;
+            self.pending_initial_pipeline = true;
+        }
         self.bye_sent = false;
         // 发现 4：新会话落成即重锚刷新基准——第二纪元的会话钟由驱动器
         // 归零/重锚后从小值起算，wrapping 纪元差以本会话为零点起算，

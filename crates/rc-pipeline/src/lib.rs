@@ -308,6 +308,11 @@ pub fn register_platform_provider(provider: Arc<dyn PlatformMediaProvider>) -> b
     PLATFORM_MEDIA_PROVIDER.set(provider).is_ok()
 }
 
+/// 当前进程是否已注册平台硬件媒体提供者。
+pub fn has_platform_provider() -> bool {
+    PLATFORM_MEDIA_PROVIDER.get().is_some()
+}
+
 /// 若已注册平台硬件提供者，提升当前线程的调度服务质量。
 pub fn promote_current_thread_qos() {
     if let Some(p) = PLATFORM_MEDIA_PROVIDER.get() {

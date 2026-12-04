@@ -127,6 +127,9 @@ pub(super) const RELAY_DROP_BURST_THRESHOLD: u64 = 12;
 pub(super) const BACKGROUND_P2P_UPGRADE_WINDOW: Duration = Duration::from_secs(14);
 /// 默认双端同步 `Relay-first` 等待直连起跑窗口（400ms）。
 pub(super) const DEFAULT_RELAY_FIRST_AFTER_MS: u64 = 400;
+/// 硬件被控端握手后延迟首次建流的有界宽限上限（120ms）：等待首条 `ClientMediaCaps` / `SetMediaPaused`
+/// 到达后再一次性按最终编解码器与 HiDPI 分辨率建流；超时自动按默认 H.264 参数兜底起流，兼容旧客户端。
+pub(super) const DEFERRED_INITIAL_PIPELINE_GRACE: Duration = Duration::from_millis(120);
 
 /// 生成 8 位无歧义大写字母数字临时验证码（使用 OS 熵源，排除 `0`/`O`/`1`/`I`）。
 pub fn generate_temp_code() -> String {

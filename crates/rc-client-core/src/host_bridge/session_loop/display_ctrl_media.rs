@@ -104,6 +104,7 @@ impl SessionLoopCtx<'_> {
         let Some(cur) = self.host.negotiated() else {
             return;
         };
+        let initial_pending = self.host.is_initial_pipeline_pending();
         let max_caps_fps = self.host.caps().fps.max(1);
         let target_fps = (fps > 0).then(|| fps.min(max_caps_fps));
         let prev_codec = self.host.active_codec();
@@ -258,6 +259,7 @@ impl SessionLoopCtx<'_> {
                 );
             }
         }
+        self.sync_after_initial_pipeline_build(initial_pending);
         let actual_codec = self.host.active_codec();
         if let Some(req_c) = requested_codec {
             if actual_codec == req_c {
@@ -387,7 +389,9 @@ impl SessionLoopCtx<'_> {
                 }
                 _ => (unclipped_res, cur.fps, None),
             };
-            if plan.codec != prev_codec
+            let initial_pending = self.host.is_initial_pipeline_pending();
+            if initial_pending
+                || plan.codec != prev_codec
                 || (target_res.width, target_res.height) != prev_dims
                 || target_fps != prev_fps
             {
@@ -408,6 +412,8 @@ impl SessionLoopCtx<'_> {
                         false
                     }
                 };
+                self.heartbeat_watchdog();
+                self.sync_after_initial_pipeline_build(initial_pending);
                 let actual_codec = self.host.active_codec();
                 if actual_codec != plan.codec {
                     let net_hint = self.current_net_hint();
@@ -480,6 +486,63 @@ impl SessionLoopCtx<'_> {
                 self.compute_bwe.reset_for_stream_change(now_ms, false);
             }
         }
+        self.push_session_display_caps();
+    }
+
+    /// 延迟首次建流落盘后同步校正真实硬件后端态（若权限/初始化失败降级为 fake，立即同步收敛硬件开关）。
+    pub(super) fn sync_after_initial_pipeline_build(&mut self, was_initial_pending: bool) {
+        if !self.host.is_initial_pipeline_pending() {
+            self.initial_pipeline_deadline = None;
+        }
+        if !was_initial_pending {
+            return;
+        }
+        if self.hardware_video_active && self.current_capture_backend().as_deref() == Some("fake") {
+            self.hardware_video_active = false;
+            self.hardware_media_active = false;
+            self.hw_display_ops_active = false;
+            self.auto_hidpi_active = false;
+            self.session_display_hidpi = false;
+            self.base_hevc_supported = false;
+        }
+        if let Some(n) = self.host.negotiated() {
+            self.still_refine.on_stream_reset(n.width, n.height);
+        }
+    }
+
+    /// 延迟首次建流宽限期巡检：超过 `DEFERRED_INITIAL_PIPELINE_GRACE`（120ms）仍未收到
+    /// `ClientMediaCaps` / `SetMediaPaused` 时，自动按默认 `Welcome.granted` 起流并推送 `DisplayCaps`，
+    /// 保障不发能力消息的老版本客户端或高延迟链路零卡死。
+    pub(in crate::host_bridge) fn poll_deferred_initial_pipeline(&mut self) {
+        if !self.host.is_initial_pipeline_pending() {
+            self.initial_pipeline_deadline = None;
+            return;
+        }
+        let Some(deadline) = self.initial_pipeline_deadline else {
+            return;
+        };
+        if Instant::now() < deadline {
+            return;
+        }
+        self.initial_pipeline_deadline = None;
+        let Some(cur) = self.host.negotiated() else {
+            return;
+        };
+        self.heartbeat_watchdog();
+        if let Err(err) = self.host.start_initial_pipeline(
+            cur.width,
+            cur.height,
+            Some(cur.fps),
+            Some(self.session_max_res),
+            None,
+        ) {
+            eprintln!(
+                "[rc-ui-host] 延迟首次建流兜底启动 ({}x{}@{}fps) 失败: {err}",
+                cur.width, cur.height, cur.fps
+            );
+        }
+        self.heartbeat_watchdog();
+        self.sync_after_initial_pipeline_build(true);
         self.push_session_display_caps();
     }
 

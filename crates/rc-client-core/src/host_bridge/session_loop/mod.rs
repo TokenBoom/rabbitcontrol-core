@@ -350,6 +350,7 @@ pub(super) struct SessionLoopCtx<'a> {
     pub(super) relay_bitrate_ctrl: Option<RelayBitrateController>,
     pub(super) last_relay_bwe_at: Instant,
     pub(super) debug_tracker: crate::debug_log::HostDebugTracker,
+    pub(super) initial_pipeline_deadline: Option<Instant>,
 
     #[cfg(test)]
     pub(super) media_override: Option<TestHostMediaOverride>,
@@ -908,6 +909,9 @@ impl<'a> SessionLoopCtx<'a> {
         )
         .then(|| RelayBitrateController::new(host.current_bitrate_bps().max(1), Instant::now()));
         let still_last_idr_requests = host.idr_requests_forwarded();
+        let initial_pipeline_deadline = host
+            .is_initial_pipeline_pending()
+            .then(|| Instant::now() + super::types::DEFERRED_INITIAL_PIPELINE_GRACE);
 
         let mut ctx = Self {
             host,
@@ -1017,6 +1021,7 @@ impl<'a> SessionLoopCtx<'a> {
             relay_bitrate_ctrl,
             last_relay_bwe_at: Instant::now(),
             debug_tracker: crate::debug_log::HostDebugTracker::new(),
+            initial_pipeline_deadline,
             #[cfg(test)]
             media_override,
             #[cfg(test)]
@@ -1039,27 +1044,29 @@ impl<'a> SessionLoopCtx<'a> {
         {
             self.pending_display_tx.set_terminal_lock(term_lock_payload);
         }
-        let presets = build_hardware_display_presets(
-            self.prefer_hardware,
-            self.hardware_video_active,
-            self.original_native_res,
-        );
-        let capture_backend = self.current_capture_backend();
-        if let Some(payload) = encode_host_display_caps(
-            self.host,
-            self.original_native_res.unwrap_or(self.session_native_res),
-            self.session_native_res,
-            self.session_max_res,
-            self.session_display_hidpi,
-            presets,
-            self.host_hevc_available(),
-            &self.codec_negotiator,
-            self.hardware_media_active,
-            self.still_refine.stream_epoch(),
-            &self.adaptive_caps,
-            capture_backend,
-        ) {
-            self.pending_display_tx.set_caps(payload);
+        if !self.host.is_initial_pipeline_pending() {
+            let presets = build_hardware_display_presets(
+                self.prefer_hardware,
+                self.hardware_video_active,
+                self.original_native_res,
+            );
+            let capture_backend = self.current_capture_backend();
+            if let Some(payload) = encode_host_display_caps(
+                self.host,
+                self.original_native_res.unwrap_or(self.session_native_res),
+                self.session_native_res,
+                self.session_max_res,
+                self.session_display_hidpi,
+                presets,
+                self.host_hevc_available(),
+                &self.codec_negotiator,
+                self.hardware_media_active,
+                self.still_refine.stream_epoch(),
+                &self.adaptive_caps,
+                capture_backend,
+            ) {
+                self.pending_display_tx.set_caps(payload);
+            }
         }
         if self.hw_display_ops_active {
             if let Some(disp_payload) = self.encode_displays_state(self.active_display_id) {
@@ -1145,7 +1152,11 @@ impl<'a> SessionLoopCtx<'a> {
         // 3) & 4) 工具复用通道出站节流泵、静止补帧与系统音频泵。
         let audio_busy = self.flush_outgoing_tools_and_media(&mut tools_busy);
 
-        if !self.host.is_media_paused() && !self.host.has_pipeline() {
+        self.poll_deferred_initial_pipeline();
+        if !self.host.is_media_paused()
+            && !self.host.is_initial_pipeline_pending()
+            && !self.host.has_pipeline()
+        {
             self.drive_err = Some("硬件视频管线热重建失败且无法恢复，会话已终止".to_string());
             return LoopControl::Break;
         }

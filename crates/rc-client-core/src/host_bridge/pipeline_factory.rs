@@ -667,6 +667,7 @@ pub(super) fn build_host_session(
         ..rc_session::ReconnectConfig::default()
     });
     host.set_preserve_caps_aspect(preserve_aspect);
+    host.set_defer_initial_pipeline_start(prefer_hardware && rc_pipeline::has_platform_provider());
     host.set_pipeline_factory_for(factory);
     if clipboard_enabled {
         if let Some(cb) = create_clipboard_backend(prefer_hardware) {
@@ -759,6 +760,7 @@ pub(super) fn build_transport_host_session(
         ..rc_session::ReconnectConfig::default()
     });
     host.set_preserve_caps_aspect(preserve_aspect);
+    host.set_defer_initial_pipeline_start(prefer_hardware && rc_pipeline::has_platform_provider());
 
     let factory = make_host_pipeline_factory(
         prefer_hardware,

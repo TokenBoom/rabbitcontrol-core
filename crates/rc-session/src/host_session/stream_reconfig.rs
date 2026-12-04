@@ -55,6 +55,39 @@ const fn encoder_fallback_ladder(target: rc_encode::Codec) -> &'static [rc_encod
 }
 
 impl HostSession {
+    /// 配置握手通过后是否延迟首次媒体管线构建（默认 `false`）。
+    ///
+    /// 开启后，`finalize_session` 先发 `Welcome{Ok}` 进入 `Streaming` 态并标记
+    /// [`Self::is_initial_pipeline_pending`]，待上层收到首条 `ClientMediaCaps` /
+    /// `SetMediaPaused` 或有界宽限超时后再一次性按最终参数建流，避免「先建默认 H.264
+    /// → 数毫秒后强拆重建 HEVC/HiDPI」的二次冷启黑屏。
+    pub fn set_defer_initial_pipeline_start(&mut self, defer: bool) {
+        self.defer_initial_pipeline_start = defer;
+    }
+
+    /// 当前是否正等待延迟首次建流（已发 `Welcome{Ok}` 进入 `Streaming`，尚未构建首条管线）。
+    pub fn is_initial_pipeline_pending(&self) -> bool {
+        self.pending_initial_pipeline
+    }
+
+    /// 在延迟首次建流状态下按最终协商参数一次性启动初始媒体管线；
+    /// 若初始管线已启动则返回当前 `negotiated` 参数（幂等）。
+    pub fn start_initial_pipeline(
+        &mut self,
+        width: u32,
+        height: u32,
+        fps: Option<u32>,
+        max_resolution: Option<rc_types::Resolution>,
+        codec: Option<rc_encode::Codec>,
+    ) -> Result<SessionParams> {
+        if !self.pending_initial_pipeline {
+            return self.negotiated.ok_or_else(|| {
+                Error::InvalidConfig("start_initial_pipeline requires negotiated session".into())
+            });
+        }
+        self.reconfigure_stream_inner(width, height, fps, max_resolution, codec, true)
+    }
+
     /// 当前媒体管线是否处于按需暂停状态（纯工具模式）。
     pub fn is_media_paused(&self) -> bool {
         self.media_paused
@@ -69,6 +102,7 @@ impl HostSession {
             return;
         }
         self.media_paused = true;
+        self.pending_initial_pipeline = false;
         self.deferred_idr_request = false;
         self.last_idr_sent_at = None;
         if self.pipeline.is_some() {
@@ -196,21 +230,37 @@ impl HostSession {
         self.last_applied_pacing_bps = pacing_bps;
         self.deferred_idr_request = false;
         self.last_idr_sent_at = None;
+        let was_initial_pending = self.pending_initial_pipeline && self.pipeline.is_none();
         let now = (self.clock)();
-        if let Some(base) = self.refresh_base_us {
-            // 仅在真正回跳重置（模差超过刷新阈值，非正常 u32 回绕）时重锚，保留合法回绕语义。
-            if now < base && u64::from(now.wrapping_sub(base)) >= self.reconnect.refresh_guard_us {
-                self.refresh_base_us = Some(now);
-            }
-        }
-        let now_u64 = u64::from(now);
-        if let Some(last) = self.last_client_rx_us {
-            if now_u64 < last {
+        if was_initial_pending {
+            let jumped_back = self.refresh_base_us.is_some_and(|base| now < base);
+            self.refresh_base_us = Some(now);
+            let now_u64 = u64::from(now);
+            if self.last_client_rx_us.is_some() {
                 self.last_client_rx_us = Some(now_u64);
+            }
+            if jumped_back {
+                self.reset_clipboard_epoch();
+            }
+        } else {
+            if let Some(base) = self.refresh_base_us {
+                // 仅在真正回跳重置（模差超过刷新阈值，非正常 u32 回绕）时重锚，保留合法回绕语义。
+                if now < base
+                    && u64::from(now.wrapping_sub(base)) >= self.reconnect.refresh_guard_us
+                {
+                    self.refresh_base_us = Some(now);
+                }
+            }
+            let now_u64 = u64::from(now);
+            if let Some(last) = self.last_client_rx_us {
+                if now_u64 < last {
+                    self.last_client_rx_us = Some(now_u64);
+                }
             }
         }
         self.pipeline = Some(pipeline);
         self.pipeline_alive = true;
+        self.pending_initial_pipeline = false;
         self.pipeline_generation = self.pipeline_generation.saturating_add(1);
         self.media_paused = false;
         self.last_frame_sent_at = None;
@@ -313,7 +363,10 @@ impl HostSession {
         };
         let target_codec = codec.unwrap_or(self.active_codec);
 
+        let was_initial_pending = self.pending_initial_pipeline && self.pipeline.is_none();
+
         if !force
+            && !was_initial_pending
             && target_w == cur.width
             && target_h == cur.height
             && target_fps == cur.fps
@@ -363,12 +416,15 @@ impl HostSession {
         prev_pcfg.max_packet_payload = self.effective_max_packet_payload();
 
         // 先按 S6 红线拆除旧管线并释放句柄（确保旧 SCStream / VTEncoder 完全释放），
-        // 但保留 tool_rx / audio_ctrl_rx / audio_rx 以免中断并行的工具与音频流。
-        self.teardown_pipeline_only();
-        self.pipeline = None;
-        self.frame_seq_offset = self
-            .last_sent_frame_seq
-            .map_or(self.frame_seq_offset, |last| last.saturating_add(1));
+        // 但保留 tool_rx / audio_ctrl_rx / audio_rx 以免中断并行的工具与音频流；
+        // 延迟首次建流态尚无旧管线，直接跳过拆除并保持 frame_seq_offset 从 0 起步。
+        if self.pipeline.is_some() {
+            self.teardown_pipeline_only();
+            self.pipeline = None;
+            self.frame_seq_offset = self
+                .last_sent_frame_seq
+                .map_or(self.frame_seq_offset, |last| last.saturating_add(1));
+        }
 
         let mut actual_codec = target_codec;
         let build_pipeline =
@@ -465,7 +521,11 @@ impl HostSession {
                 match recovered {
                     Some(p) => p,
                     None => {
-                        try_restore_prev(self, Some(last_tried));
+                        if was_initial_pending {
+                            self.pending_initial_pipeline = false;
+                        } else {
+                            try_restore_prev(self, Some(last_tried));
+                        }
                         return Err(last_err);
                     }
                 }
@@ -495,17 +555,32 @@ impl HostSession {
         self.deferred_idr_request = false;
         self.last_idr_sent_at = None;
 
-        // 防御性守卫：仅在自定义工厂真正重置时钟零点（模差越过刷新守卫线，而非正常 u32 回绕）时重锚。
+        // 延迟首次建流从 Pending 时钟切入真实主机时钟零点时，无条件重锚刷新基准与失活看门狗，
+        // 防止 `now < pending_base` 触发 71.58 分钟回绕误判；常规热切换保留既有回绕守卫。
         let now = (self.clock)();
-        if let Some(base) = self.refresh_base_us {
-            if now < base && u64::from(now.wrapping_sub(base)) >= self.reconnect.refresh_guard_us {
-                self.refresh_base_us = Some(now);
-            }
-        }
-        let now_u64 = u64::from(now);
-        if let Some(last) = self.last_client_rx_us {
-            if now_u64 < last {
+        if was_initial_pending {
+            let jumped_back = self.refresh_base_us.is_some_and(|base| now < base);
+            self.refresh_base_us = Some(now);
+            let now_u64 = u64::from(now);
+            if self.last_client_rx_us.is_some() {
                 self.last_client_rx_us = Some(now_u64);
+            }
+            if jumped_back {
+                self.reset_clipboard_epoch();
+            }
+        } else {
+            if let Some(base) = self.refresh_base_us {
+                if now < base
+                    && u64::from(now.wrapping_sub(base)) >= self.reconnect.refresh_guard_us
+                {
+                    self.refresh_base_us = Some(now);
+                }
+            }
+            let now_u64 = u64::from(now);
+            if let Some(last) = self.last_client_rx_us {
+                if now_u64 < last {
+                    self.last_client_rx_us = Some(now_u64);
+                }
             }
         }
 
@@ -517,6 +592,7 @@ impl HostSession {
         };
         self.pipeline = Some(pipeline);
         self.pipeline_alive = true;
+        self.pending_initial_pipeline = false;
         self.pipeline_generation = self.pipeline_generation.saturating_add(1);
         self.negotiated = Some(new_params);
         self.last_frame_sent_at = None;
@@ -533,7 +609,7 @@ impl HostSession {
     pub fn on_set_bitrate(&mut self, bps: u32, reason: u8) -> Result<()> {
         let is_manual = reason == crate::proto::BitrateReason::Manual as u8;
         if !is_manual
-            && (self.pipeline.is_some() || self.media_paused)
+            && (self.pipeline.is_some() || self.media_paused || self.pending_initial_pipeline)
             && self.current_bitrate == Some(bps)
             && !self.bw_probe_pacing_boost
         {
@@ -545,7 +621,7 @@ impl HostSession {
             } else {
                 pipeline.set_bitrate(bps)?;
             }
-        } else if self.media_paused {
+        } else if self.media_paused || self.pending_initial_pipeline {
             if bps == 0 {
                 return Err(Error::InvalidConfig("bitrate must be > 0".into()));
             }

@@ -354,6 +354,8 @@ impl HostWorkerCtx {
             .map(|o| o.caller_device_id.clone());
         emit_peer_connected(&host, &remote_addr, &self.updates);
 
+        let initial_hw_active = hardware_video_active.load(Ordering::Acquire)
+            || (self.opts.prefer_hardware && host.is_initial_pipeline_pending());
         let outcome = drive_ui_host_session_with_switch_and_tracking(
             &mut host,
             &clock,
@@ -369,7 +371,7 @@ impl HostWorkerCtx {
             HostTransportKind::Lan,
             self.opts.prefer_hardware,
             self.opts.audio_enabled,
-            hardware_video_active.load(Ordering::Acquire),
+            initial_hw_active,
             &self.lock_screen_count,
             Some(self.auth_state.as_ref()),
             &mut self.owner_terminals,
@@ -574,6 +576,9 @@ impl HostWorkerCtx {
                                         .peer_meta_hint_for(did, RELAY_INCOMING_TTL)
                                 })
                                 .unwrap_or((None, None, None));
+                            let initial_hw_active = hardware_video_active.load(Ordering::Acquire)
+                                || (self.opts.prefer_hardware
+                                    && host.is_initial_pipeline_pending());
                             let outcome = drive_ui_host_session_with_switch_and_tracking(
                                 &mut host,
                                 &clock,
@@ -589,7 +594,7 @@ impl HostWorkerCtx {
                                 HostTransportKind::MtlsLan,
                                 self.opts.prefer_hardware,
                                 self.opts.audio_enabled,
-                                hardware_video_active.load(Ordering::Acquire),
+                                initial_hw_active,
                                 &self.lock_screen_count,
                                 Some(self.auth_state.as_ref()),
                                 &mut self.owner_terminals,

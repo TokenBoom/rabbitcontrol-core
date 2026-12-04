@@ -391,7 +391,12 @@ pub(super) fn run_pipelined_encode_loop(
         }
 
         // 3) 补满最多 `cap` 帧在途编码（铁律 1；高刷模式适度流水化重叠编码耗时）。
-        while in_vt < cap && !enc_flag.load(Ordering::Acquire) {
+        // 若编码器存在挂起配置更新需要短暂排空在途帧至 `in_vt == 0` 再落盘，仅在 `in_vt > 0`
+        // 期间暂停提交新帧（`in_vt == 0` 时绝不阻塞提交，杜绝饥饿死锁）。
+        while in_vt < cap
+            && !enc_flag.load(Ordering::Acquire)
+            && !(in_vt > 0 && encoder.wants_idle_drain_for_pending_update())
+        {
             match req_rx.try_recv() {
                 Ok(slot) => {
                     if enc_flag.load(Ordering::Acquire) {
@@ -423,8 +428,10 @@ pub(super) fn run_pipelined_encode_loop(
         // 4) 本轮未产生有效进展时再阻塞等待，避免空转。
         if !did_work && !req_disconnected && !enc_flag.load(Ordering::Acquire) {
             if in_vt > 0 {
-                // 当尚有空闲槽位时用 250µs 短等，避免 240/380fps 新帧在 req_rx 上被 1ms+ 定时器合并耽误。
-                let wait = if in_vt < cap {
+                // 当尚有空闲槽位且无需为挂起更新排空时用 250µs 短等，避免 240/380fps 新帧在 req_rx 上被
+                // 1ms+ 定时器合并耽误；正在排空在途帧以落盘配置更新时直接等 2ms 尽快收割完成帧。
+                let draining_for_update = encoder.wants_idle_drain_for_pending_update();
+                let wait = if in_vt < cap && !draining_for_update {
                     Duration::from_micros(250)
                 } else {
                     Duration::from_millis(2)

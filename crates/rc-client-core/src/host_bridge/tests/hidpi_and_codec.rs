@@ -1304,3 +1304,112 @@ fn t1_120hz_fps_clamp_hevc_native_hidpi_hard_dim_cap_and_h264_first_connect_guar
         );
     }
 }
+
+#[test]
+fn deferred_initial_pipeline_builds_once_on_client_media_caps_and_falls_back_on_grace_timeout() {
+    // 1) ClientMediaCaps(HEVC) 在宽限期内到达：仅构建 1 次 3024x1964 HEVC 管线，零抛弃 H.264。
+    let clock: SessionClock = Arc::new(|| 10_000);
+    let built = Arc::new(Mutex::new(Vec::<(u32, u32, rc_encode::Codec)>::new()));
+    let (mut host, _in_tx, out_rx) = build_deferred_hidpi_channel_host(
+        Arc::clone(&clock),
+        1512,
+        982,
+        60,
+        60,
+        Arc::clone(&built),
+    );
+    assert!(host.is_initial_pipeline_pending());
+    assert!(built.lock().unwrap().is_empty());
+
+    let mut deps = TestSessionLoopDeps::new(Arc::clone(&clock));
+    let mut ctx = deps.make_ctx(
+        &mut host,
+        TestHostMediaOverride {
+            native_res: Resolution::new(1512, 982),
+            max_res: Resolution::new(3024, 1964),
+            auto_hidpi: true,
+            hevc_available: true,
+            encode_caps: rc_pipeline::default_codec_capabilities(true),
+            platform: None,
+        },
+    );
+    // 等待期间 init_streaming_outbox 不应抢发过期的 1512x982 H.264 Capabilities
+    let early_msgs = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
+    assert!(
+        !early_msgs
+            .iter()
+            .any(|m| matches!(m, DisplayControlMsg::Capabilities { .. })),
+        "pending_initial_pipeline 期间不应提前发出过期 Capabilities: {early_msgs:?}"
+    );
+
+    let hevc_caps = display_ctrl::encode_display_ctrl(&DisplayControlMsg::ClientMediaCaps {
+        decode_caps: rc_pipeline::default_codec_capabilities(true),
+        refinement_caps: None,
+        pref: crate::codec_selector::CodecSelectionPref::Auto,
+        supports_ext_codec_flags: true,
+    })
+    .expect("encode ClientMediaCaps");
+    ctx.dispatch_display_ctrl_msg(hevc_caps);
+    let msgs = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
+    assert_eq!(
+        *built.lock().unwrap(),
+        vec![(3024, 1964, rc_encode::Codec::Hevc)],
+        "ClientMediaCaps 到达后必须一次性直建 3024x1964 HEVC，零抛弃 H.264"
+    );
+    assert!(
+        msgs.iter().any(|m| matches!(
+            m,
+            DisplayControlMsg::Capabilities {
+                current_width: 3024,
+                current_height: 1964,
+                current_codec: Some(c),
+                ..
+            } if c == "hevc"
+        )),
+        "首建完成后必须下发最终 Capabilities: {msgs:?}"
+    );
+
+    // 2) 老客户端不发 ClientMediaCaps：宽限期到期后自动按默认 1512x982 H.264 兜底起流并下发 Capabilities。
+    let built2 = Arc::new(Mutex::new(Vec::<(u32, u32, rc_encode::Codec)>::new()));
+    let (mut host2, _in_tx2, out_rx2) = build_deferred_hidpi_channel_host(
+        Arc::clone(&clock),
+        1512,
+        982,
+        60,
+        60,
+        Arc::clone(&built2),
+    );
+    let mut deps2 = TestSessionLoopDeps::new(clock);
+    let mut ctx2 = deps2.make_ctx(
+        &mut host2,
+        TestHostMediaOverride {
+            native_res: Resolution::new(1512, 982),
+            max_res: Resolution::new(3024, 1964),
+            auto_hidpi: true,
+            hevc_available: true,
+            encode_caps: rc_pipeline::default_codec_capabilities(true),
+            platform: None,
+        },
+    );
+    // 确定性推进截止时间（不依赖真实 sleep）
+    ctx2.initial_pipeline_deadline = Some(Instant::now() - Duration::from_millis(1));
+    ctx2.poll_deferred_initial_pipeline();
+    let msgs2 = flush_and_drain_display_ctrl(&mut ctx2, &out_rx2);
+    assert_eq!(
+        *built2.lock().unwrap(),
+        vec![(1512, 982, rc_encode::Codec::H264)],
+        "宽限超时后必须按默认 1512x982 H.264 兜底起流"
+    );
+    assert!(
+        msgs2.iter().any(|m| matches!(
+            m,
+            DisplayControlMsg::Capabilities {
+                current_width: 1512,
+                current_height: 982,
+                current_codec: Some(c),
+                ..
+            } if c == "h264"
+        )),
+        "兜底起流后必须补发 Capabilities: {msgs2:?}"
+    );
+}

@@ -1165,6 +1165,8 @@ pub(super) fn serve_relay_incoming(
         }
     };
 
+    let initial_hw_active = hardware_video_active.load(Ordering::Acquire)
+        || (opts.prefer_hardware && host.is_initial_pipeline_pending());
     let outcome = drive_ui_host_session_with_switch_and_tracking(
         &mut host,
         &clock,
@@ -1180,7 +1182,7 @@ pub(super) fn serve_relay_incoming(
         transport_kind,
         opts.prefer_hardware,
         opts.audio_enabled,
-        hardware_video_active.load(Ordering::Acquire),
+        initial_hw_active,
         lock_screen_count,
         Some(auth_state),
         owner_terminals,

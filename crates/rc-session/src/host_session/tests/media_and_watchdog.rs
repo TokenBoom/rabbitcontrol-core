@@ -1028,3 +1028,238 @@ fn host_request_idr_on_path_switch_respects_paused_and_inflight_idr() {
 
     host.close(ByeReason::Normal).expect("close");
 }
+
+#[test]
+fn deferred_initial_pipeline_builds_once_handles_bitrate_clock_reanchor_and_pause() {
+    use rc_capture::{FakeBackend, FakeBackendConfig};
+    use rc_encode::{Codec, EncoderConfig, FakeEncoder};
+    use rc_pipeline::HostPipeline;
+    use rc_types::{DisplayId, Resolution};
+    use std::sync::atomic::AtomicU32;
+    use std::sync::Mutex;
+
+    // 场景 A：开启延迟首次建流 → 握手发 Welcome 但不建管线 → 等待期 SetBitrate 合法记账 →
+    // 收到最终参数一次性按目标分辨率与 HEVC 建流，且时钟从 Pending(50_000us) 切回 HostClock(100us)
+    // 不得误触发 71.58 分钟刷新断线。
+    let (inj, _) = RecordingInjector::new();
+    let cfg = HostSessionConfig {
+        caps: SessionParams {
+            width: 3024,
+            height: 1964,
+            fps: 60,
+            bitrate_bps: 30_000_000,
+        },
+        ..host_cfg(Box::new(inj))
+    };
+    let mut transport = MockTransport::new();
+    transport.deliver_reliable(&hello_msg(
+        SessionParams {
+            width: 1512,
+            height: 982,
+            fps: 60,
+            bitrate_bps: 14_000_000,
+        },
+        proto::AuthMethod::None,
+    ));
+    let handle = transport.clone();
+
+    let clock_us = Arc::new(AtomicU32::new(50_000));
+    let clock_reader = Arc::clone(&clock_us);
+    let clock: SessionClock = Arc::new(move || clock_reader.load(Ordering::Acquire));
+
+    let mut host = HostSession::with_parts(
+        cfg,
+        Box::new(transport),
+        fake_capture(FakeContent::Static),
+        fake_encoder(),
+        clock,
+    )
+    .expect("with_parts");
+    host.set_defer_initial_pipeline_start(true);
+
+    let built_configs = Arc::new(Mutex::new(Vec::<(u32, u32, Codec, u32)>::new()));
+    let built_cb = Arc::clone(&built_configs);
+    let clock_for_factory = Arc::clone(&clock_us);
+    host.set_pipeline_factory_for(Box::new(move |pcfg| {
+        built_cb.lock().unwrap().push((
+            pcfg.resolution.width,
+            pcfg.resolution.height,
+            pcfg.codec,
+            pcfg.bitrate_bps,
+        ));
+        // 模拟真后端把 ClockOrigin 从 Pending(50_000) 切换为 HostClock 零点(100)
+        clock_for_factory.store(100, Ordering::Release);
+        let cap = FakeBackend::new(FakeBackendConfig {
+            display: DisplayInfo {
+                id: DisplayId(0),
+                resolution: pcfg.resolution,
+                scale: 1.0,
+                hdr: false,
+            },
+            fps: pcfg.fps,
+            content: FakeContent::Static,
+            dirty_rect: None,
+        })?;
+        let enc = FakeEncoder::new(EncoderConfig {
+            codec: pcfg.codec,
+            resolution: pcfg.resolution,
+            fps: pcfg.fps,
+            bitrate_bps: pcfg.bitrate_bps,
+            ..EncoderConfig::default()
+        })?;
+        HostPipeline::with_backends_paced(pcfg.clone(), Box::new(cap), Box::new(enc), true)
+    }));
+
+    let granted = host.handshake().expect("handshake");
+    assert_eq!((granted.width, granted.height), (1512, 982));
+    assert!(host.is_initial_pipeline_pending());
+    assert!(!host.has_pipeline());
+    assert!(!host.is_media_paused());
+    assert_eq!(host.pipeline_generation, 0);
+    assert!(
+        built_configs.lock().unwrap().is_empty(),
+        "延迟首次建流开启时，finalize_session 不得预先构建默认 H.264 管线"
+    );
+    assert!(
+        handle
+            .reliable_decoded()
+            .iter()
+            .any(|m| matches!(m, ControlMessage::Welcome(_))),
+        "Welcome 必须立即下发"
+    );
+
+    // 等待期收到 SetBitrate(Manual) 与 tick() 均不得报错
+    host.on_set_bitrate(10_000_000, proto::BitrateReason::Manual as u8)
+        .expect("SetBitrate during pending initial pipeline must succeed");
+    assert_eq!(host.current_bitrate_bps(), 10_000_000);
+    let _ = host.tick(Duration::ZERO).expect("tick while pending");
+
+    // 收到 ClientMediaCaps 触发一次性按 2048x1328 HEVC 首建
+    let built = host
+        .reconfigure_stream_with_codec(
+            2048,
+            1328,
+            Some(60),
+            Some(Resolution::new(3024, 1964)),
+            Some(Codec::Hevc),
+        )
+        .expect("initial deferred build");
+    assert_eq!((built.width, built.height), (2048, 1328));
+    assert!(!host.is_initial_pipeline_pending());
+    assert!(host.has_pipeline());
+    assert_eq!(host.pipeline_generation, 1);
+    assert_eq!(host.active_codec(), Codec::Hevc);
+    assert_eq!(
+        *built_configs.lock().unwrap(),
+        vec![(2048, 1328, Codec::Hevc, 10_000_000)],
+        "整个建连过程必须只构建 1 次目标管线，零抛弃旧管线"
+    );
+    // 时钟从 50_000 跳回 100 后必须重锚 refresh_base_us，下一拍 tick 绝不触发误刷新断开
+    assert_eq!(host.refresh_base_us, Some(100));
+    clock_us.store(1_000, Ordering::Release);
+    let r = host.tick(Duration::ZERO).expect("tick after reanchor");
+    assert!(r.closed.is_none(), "时钟重锚后不得误触发 Bye(Refresh)");
+    host.close(ByeReason::Normal).expect("close");
+
+    // 场景 B：目标参数与 Welcome.granted 完全一致（纯 H.264 非 HiDPI）也必须立即首建，不得幂等早退
+    let (inj_b, _) = RecordingInjector::new();
+    let mut transport_b = MockTransport::new();
+    transport_b.deliver_reliable(&hello_msg(caps(), proto::AuthMethod::None));
+    let mut host_b = HostSession::with_parts(
+        host_cfg(Box::new(inj_b)),
+        Box::new(transport_b),
+        fake_capture(FakeContent::Static),
+        fake_encoder(),
+        zero_clock(),
+    )
+    .expect("with_parts b");
+    host_b.set_defer_initial_pipeline_start(true);
+    let builds_b = Arc::new(AtomicU32::new(0));
+    let builds_b_cb = Arc::clone(&builds_b);
+    host_b.set_pipeline_factory_for(Box::new(move |pcfg| {
+        builds_b_cb.fetch_add(1, Ordering::AcqRel);
+        let cap = FakeBackend::new(FakeBackendConfig {
+            display: DisplayInfo {
+                id: DisplayId(0),
+                resolution: pcfg.resolution,
+                scale: 1.0,
+                hdr: false,
+            },
+            fps: pcfg.fps,
+            content: FakeContent::Static,
+            dirty_rect: None,
+        })?;
+        let enc = FakeEncoder::new(EncoderConfig {
+            codec: pcfg.codec,
+            resolution: pcfg.resolution,
+            fps: pcfg.fps,
+            bitrate_bps: pcfg.bitrate_bps,
+            ..EncoderConfig::default()
+        })?;
+        HostPipeline::with_backends_paced(pcfg.clone(), Box::new(cap), Box::new(enc), true)
+    }));
+    let granted_b = host_b.handshake().expect("handshake b");
+    assert!(host_b.is_initial_pipeline_pending());
+    host_b
+        .reconfigure_stream_with_codec(
+            granted_b.width,
+            granted_b.height,
+            Some(granted_b.fps),
+            None,
+            Some(Codec::H264),
+        )
+        .expect("same-params initial build must not early-return");
+    assert!(!host_b.is_initial_pipeline_pending());
+    assert!(host_b.has_pipeline());
+    assert_eq!(builds_b.load(Ordering::Acquire), 1);
+    host_b.close(ByeReason::Normal).expect("close b");
+
+    // 场景 C：等待期收到 pause_media（tools_only）→ 零管线构造直接进暂停态
+    let (inj_c, _) = RecordingInjector::new();
+    let mut transport_c = MockTransport::new();
+    transport_c.deliver_reliable(&hello_msg(caps(), proto::AuthMethod::None));
+    let mut host_c = HostSession::with_parts(
+        host_cfg(Box::new(inj_c)),
+        Box::new(transport_c),
+        fake_capture(FakeContent::Static),
+        fake_encoder(),
+        zero_clock(),
+    )
+    .expect("with_parts c");
+    host_c.set_defer_initial_pipeline_start(true);
+    let builds_c = Arc::new(AtomicU32::new(0));
+    let builds_c_cb = Arc::clone(&builds_c);
+    host_c.set_pipeline_factory_for(Box::new(move |pcfg| {
+        builds_c_cb.fetch_add(1, Ordering::AcqRel);
+        let cap = FakeBackend::new(FakeBackendConfig {
+            display: DisplayInfo {
+                id: DisplayId(0),
+                resolution: pcfg.resolution,
+                scale: 1.0,
+                hdr: false,
+            },
+            fps: pcfg.fps,
+            content: FakeContent::Static,
+            dirty_rect: None,
+        })?;
+        let enc = FakeEncoder::new(EncoderConfig {
+            codec: pcfg.codec,
+            resolution: pcfg.resolution,
+            fps: pcfg.fps,
+            bitrate_bps: pcfg.bitrate_bps,
+            ..EncoderConfig::default()
+        })?;
+        HostPipeline::with_backends_paced(pcfg.clone(), Box::new(cap), Box::new(enc), true)
+    }));
+    host_c.handshake().expect("handshake c");
+    host_c.pause_media();
+    assert!(!host_c.is_initial_pipeline_pending());
+    assert!(host_c.is_media_paused());
+    assert!(!host_c.has_pipeline());
+    assert_eq!(
+        builds_c.load(Ordering::Acquire),
+        0,
+        "tools_only 在等待期进入 pause_media 不得构造任何视频管线"
+    );
+    host_c.close(ByeReason::Normal).expect("close c");
+}

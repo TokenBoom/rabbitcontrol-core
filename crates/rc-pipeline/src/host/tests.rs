@@ -2255,3 +2255,215 @@ fn explicit_shutdown_skips_residual_req_rx_frames_sync() {
         "同步编码循环收到显式 shutdown() 后不得继续编码滞留在 req_rx 中的残留帧"
     );
 }
+
+/// 异步编码循环在编码器声明 `wants_idle_drain_for_pending_update() == true` 时：
+/// - `in_vt > 0` 期间必须暂停继续提交新帧，待在途帧自然排空至 `in_vt == 0` 并于空闲间隙落盘更新；
+/// - 落盘后立即恢复后续帧提交且严格保持 FIFO 顺序，绝不因 `in_vt == 0` 饥饿死锁。
+#[test]
+fn pipelined_encode_loop_drains_to_idle_before_submitting_when_update_pending() {
+    use std::sync::mpsc;
+
+    struct IdleDrainTestEncoder {
+        cfg: EncoderConfig,
+        in_flight: VecDeque<(u64, Timestamp)>,
+        pending_bitrate: Option<u32>,
+        cmd_observed: Arc<AtomicBool>,
+        applied_at_in_flight: Arc<Mutex<Vec<(u32, usize)>>>,
+        submitted_order: Arc<Mutex<Vec<u64>>>,
+        release_first: Arc<AtomicBool>,
+    }
+
+    impl rc_encode::Encoder for IdleDrainTestEncoder {
+        fn encode(
+            &mut self,
+            _frame: &CapturedFrame,
+            _force_idr: bool,
+            _deadline_ts: Timestamp,
+        ) -> rc_types::Result<rc_encode::EncodedFrame> {
+            unreachable!("pipelined test uses submit_encode/recv_encoded")
+        }
+
+        fn capabilities(&self) -> rc_encode::EncoderCaps {
+            rc_encode::EncoderCaps {
+                codec: rc_encode::Codec::H264,
+                hardware: true,
+                max_resolution: Resolution::new(3840, 2160),
+                bitstream_format: rc_encode::BitstreamFormat::AnnexB,
+                profiles: &[100],
+            }
+        }
+
+        fn set_bitrate(&mut self, bps: u32) -> rc_types::Result<()> {
+            if self.in_flight.is_empty() {
+                self.applied_at_in_flight.lock().unwrap().push((bps, 0));
+                self.cfg.bitrate_bps = bps;
+            } else {
+                self.pending_bitrate = Some(bps);
+            }
+            self.cmd_observed.store(true, Ordering::Release);
+            Ok(())
+        }
+
+        fn set_bitrate_manual(&mut self, bps: u32) -> rc_types::Result<()> {
+            self.set_bitrate(bps)
+        }
+
+        fn request_idr(&mut self) {}
+
+        fn flush(&mut self) -> rc_types::Result<Vec<rc_encode::EncodedFrame>> {
+            Ok(Vec::new())
+        }
+
+        fn supports_pipelined_encode(&self) -> bool {
+            true
+        }
+
+        fn submit_encode(
+            &mut self,
+            token: u64,
+            frame: &CapturedFrame,
+            _force_idr: bool,
+            _deadline_ts: Timestamp,
+        ) -> rc_types::Result<()> {
+            assert!(
+                !(self.pending_bitrate.is_some() && !self.in_flight.is_empty()),
+                "存在挂起更新且在途非空时不得继续提交新帧"
+            );
+            self.in_flight.push_back((token, frame.timestamp));
+            self.submitted_order.lock().unwrap().push(token);
+            Ok(())
+        }
+
+        fn recv_encoded(
+            &mut self,
+            timeout: Duration,
+        ) -> rc_types::Result<Option<(u64, rc_types::Result<rc_encode::EncodedFrame>)>> {
+            if self.in_flight.is_empty() {
+                return Ok(None);
+            }
+            if !self.release_first.load(Ordering::Acquire) {
+                if !timeout.is_zero() {
+                    std::thread::sleep(timeout.min(Duration::from_millis(1)));
+                }
+                return Ok(None);
+            }
+            let (token, ts) = self.in_flight.pop_front().unwrap();
+            if self.in_flight.is_empty() {
+                if let Some(bps) = self.pending_bitrate.take() {
+                    self.applied_at_in_flight
+                        .lock()
+                        .unwrap()
+                        .push((bps, self.in_flight.len()));
+                    self.cfg.bitrate_bps = bps;
+                }
+            }
+            Ok(Some((
+                token,
+                Ok(rc_encode::EncodedFrame {
+                    data: vec![0, 0, 0, 1, 0x65, token as u8],
+                    kind: rc_types::FrameKind::Idr,
+                    is_keyframe: true,
+                    encode_done_ts: ts,
+                }),
+            )))
+        }
+
+        fn in_flight_count(&self) -> usize {
+            self.in_flight.len()
+        }
+
+        fn wants_idle_drain_for_pending_update(&self) -> bool {
+            self.pending_bitrate.is_some() && !self.in_flight.is_empty()
+        }
+    }
+
+    let applied_at_in_flight = Arc::new(Mutex::new(Vec::new()));
+    let submitted_order = Arc::new(Mutex::new(Vec::new()));
+    let release_first = Arc::new(AtomicBool::new(false));
+    let cmd_observed = Arc::new(AtomicBool::new(false));
+    let mut enc = IdleDrainTestEncoder {
+        cfg: EncoderConfig::default(),
+        in_flight: VecDeque::new(),
+        pending_bitrate: None,
+        cmd_observed: Arc::clone(&cmd_observed),
+        applied_at_in_flight: Arc::clone(&applied_at_in_flight),
+        submitted_order: Arc::clone(&submitted_order),
+        release_first: Arc::clone(&release_first),
+    };
+
+    let (req_tx, req_rx) = mpsc::sync_channel::<Mutex<Option<EncodeReq>>>(4);
+    let (done_tx, done_rx) = mpsc::sync_channel::<EncodeDone>(8);
+    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<EncCmd>(4);
+    let enc_flag = Arc::new(AtomicBool::new(false));
+    let enc_wake = Arc::new((Mutex::new(0u64), Condvar::new()));
+
+    let flag_bg = Arc::clone(&enc_flag);
+    let wake_bg = Arc::clone(&enc_wake);
+    let handle = std::thread::spawn(move || {
+        run_pipelined_encode_loop(&mut enc, &req_rx, &done_tx, &cmd_rx, &flag_bg, &wake_bg, 2);
+    });
+
+    // 1) 提交第 1 帧进入在途（cap=2，但暂不放行输出）。
+    req_tx
+        .send(Mutex::new(Some(EncodeReq {
+            seq: rc_types::FrameSeq(1),
+            frame: dummy_captured_frame(1),
+            force_idr: true,
+            deadline: Timestamp(100_000),
+        })))
+        .unwrap();
+    let dl = Instant::now() + Duration::from_secs(2);
+    while submitted_order.lock().unwrap().is_empty() {
+        assert!(Instant::now() < dl, "第 1 帧应在 2s 内提交");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // 2) 下发手动码率调整并等待编码线程确定性消费，随后投入第 2 帧：在途未排空前不得提交第 2 帧。
+    cmd_tx
+        .send(EncCmd::SetBitrate {
+            bps: 16_000_000,
+            manual: true,
+        })
+        .unwrap();
+    let dl_cmd = Instant::now() + Duration::from_secs(2);
+    while !cmd_observed.load(Ordering::Acquire) {
+        assert!(Instant::now() < dl_cmd, "码率命令应在 2s 内被编码线程消费");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    req_tx
+        .send(Mutex::new(Some(EncodeReq {
+            seq: rc_types::FrameSeq(2),
+            frame: dummy_captured_frame(2),
+            force_idr: false,
+            deadline: Timestamp(200_000),
+        })))
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(10));
+    assert_eq!(
+        *submitted_order.lock().unwrap(),
+        vec![1],
+        "存在挂起码率更新且在途=1时，必须暂停提交第 2 帧直到排空"
+    );
+
+    // 3) 放行编码完成：第 1 帧排空后必须在 in_flight==0 落盘码率，随即恢复提交第 2 帧且 FIFO 交付。
+    release_first.store(true, Ordering::Release);
+    let mut done_seqs = Vec::new();
+    let dl2 = Instant::now() + Duration::from_secs(2);
+    while done_seqs.len() < 2 {
+        assert!(Instant::now() < dl2, "两帧应在 2s 内完成");
+        if let Ok(EncodeDone::Ok { seq, .. }) = done_rx.recv_timeout(Duration::from_millis(20)) {
+            done_seqs.push(seq.0);
+        }
+    }
+
+    enc_flag.store(true, Ordering::Release);
+    drop(req_tx);
+    handle.join().expect("encode loop exited cleanly");
+
+    assert_eq!(done_seqs, vec![1, 2], "输出必须严格保持 FIFO 顺序");
+    assert_eq!(
+        *applied_at_in_flight.lock().unwrap(),
+        vec![(16_000_000, 0)],
+        "挂起码率更新必须在 in_flight == 0 间隙落盘"
+    );
+}

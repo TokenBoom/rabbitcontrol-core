@@ -108,6 +108,14 @@ pub trait Encoder: Send {
     fn in_flight_count(&self) -> usize {
         0
     }
+
+    /// 编码器存在挂起的配置更新（如码率/QP 切换）需要短暂排空在途帧至 `in_flight == 0` 再落盘时返回 `true`。
+    ///
+    /// 异步编码循环仅在 `in_flight > 0` 时尊重该信号暂停提交新帧（约 1 帧间隔即排空），
+    /// 从结构上避免在硬件编码在途期同步写入属性触发底层死锁或管线停顿；默认返回 `false`。
+    fn wants_idle_drain_for_pending_update(&self) -> bool {
+        false
+    }
 }
 
 /// 编码输出的一帧。

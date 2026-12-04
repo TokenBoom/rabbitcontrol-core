@@ -343,8 +343,12 @@ impl SessionLoopCtx<'_> {
                 && self.session_max_res.height > self.session_native_res.height;
         }
         self.refresh_main_display_panel_snapshot();
+        self.initial_pipeline_deadline = self
+            .host
+            .is_initial_pipeline_pending()
+            .then(|| Instant::now() + super::super::types::DEFERRED_INITIAL_PIPELINE_GRACE);
         let exceeds_main_fps = self.host.negotiated().is_some_and(|c| c.fps > main_max_fps);
-        if had_privacy_curtain || exceeds_main_fps {
+        if (had_privacy_curtain || exceeds_main_fps) && !self.host.is_initial_pipeline_pending() {
             if let Some(cur) = self.host.negotiated() {
                 self.heartbeat_watchdog();
                 let _ = self.host.force_reconfigure_stream(

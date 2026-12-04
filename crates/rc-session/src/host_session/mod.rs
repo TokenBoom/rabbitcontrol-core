@@ -282,6 +282,12 @@ pub struct HostSession {
     live_shows_cursor: bool,
     /// 纯工具模式按需暂停媒体管线标记（`true` 时保持 `Streaming` 与控制/工具链路存活，零视频采集/编码）。
     media_paused: bool,
+    /// 握手通过后是否延迟首次媒体管线构建（默认 `false` 保持既有测试与 CLI 立即起流语义；
+    /// `host_bridge` 在真实硬件模式下开启，等待控制端首条 `ClientMediaCaps`/`SetMediaPaused` 或有界宽限窗口到期后再一次性建流，
+    /// 消除「先建默认 H.264 → 数毫秒后强拆重建 HEVC/HiDPI」的二次冷启黑屏）。
+    defer_initial_pipeline_start: bool,
+    /// 当前是否处于「已发 Welcome 进入 Streaming，等待首条能力协商或宽限到期再构建初始管线」状态。
+    pending_initial_pipeline: bool,
     /// 最近一次收到对端可靠控制或输入消息（或进入 `Streaming`/`Resumed`/`Replaced` 锚定）的会话钟时刻（微秒）。
     last_client_rx_us: Option<u64>,
     /// 应用层客户端失活看门狗超时阈值（微秒；`0` 表示默认禁用以兼容离线静默测试，
@@ -409,6 +415,8 @@ impl HostSession {
             live_display_id,
             live_shows_cursor,
             media_paused: false,
+            defer_initial_pipeline_start: false,
+            pending_initial_pipeline: false,
             last_client_rx_us: None,
             client_idle_timeout_us: 0,
             bw_probe_pacing_boost: false,
@@ -508,6 +516,8 @@ impl HostSession {
             live_display_id,
             live_shows_cursor,
             media_paused: false,
+            defer_initial_pipeline_start: false,
+            pending_initial_pipeline: false,
             last_client_rx_us: None,
             client_idle_timeout_us: 0,
             bw_probe_pacing_boost: false,

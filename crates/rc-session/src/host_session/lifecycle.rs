@@ -698,6 +698,7 @@ impl HostSession {
     /// ④ 末轮 tick 收编码完成并发送 → ⑤ 账目清点。反序（先 shutdown
     /// 再 tick）会把新提交发给已退出的编码线程，授权帧凭空消失。
     pub(super) fn teardown_pipeline_only(&mut self) {
+        self.pending_initial_pipeline = false;
         if !self.pipeline_alive {
             return;
         }
