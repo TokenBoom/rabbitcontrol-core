@@ -305,6 +305,8 @@ pub(super) struct SessionLoopCtx<'a> {
 
     pub(super) session_native_res: Resolution,
     pub(super) session_max_res: Resolution,
+    pub(super) session_main_display_id: Option<u32>,
+    pub(super) session_native_panel: Option<Resolution>,
     pub(super) session_display_hidpi: bool,
     pub(super) display_mode_session: HostDisplayModeSession,
     pub(super) original_native_res: Option<Resolution>,
@@ -370,24 +372,39 @@ impl<'a> SessionLoopCtx<'a> {
         &self,
         display_id: Option<u32>,
     ) -> Option<Resolution> {
+        let query_id = display_id.or(self.session_main_display_id);
         #[cfg(test)]
         {
             if let Some(ref tp) = self.test_platform {
-                return tp.native_panel_resolution(display_id);
+                return tp.native_panel_resolution(query_id);
             }
             if self.media_override.is_some() {
                 return None;
             }
         }
-        host_hardware_display_native(
-            self.prefer_hardware && self.hardware_video_active,
-            display_id,
-        )
+        host_hardware_display_native(self.prefer_hardware && self.hardware_video_active, query_id)
     }
 
-    pub(super) fn compute_session_hidpi_target_for_display(
+    pub(super) fn refresh_main_display_panel_snapshot(&mut self) {
+        if self.hw_display_ops_active {
+            self.session_main_display_id = self
+                .list_session_displays()
+                .into_iter()
+                .find(|d| d.is_main)
+                .map(|d| d.id);
+        } else {
+            self.session_main_display_id = None;
+        }
+        self.session_native_panel = if self.auto_hidpi_active {
+            self.display_native_resolution_for(None)
+        } else {
+            None
+        };
+    }
+
+    pub(super) fn compute_session_hidpi_target_with_panel(
         &self,
-        display_id: Option<u32>,
+        native_panel: Option<Resolution>,
         logical: Resolution,
         backing: Option<Resolution>,
         fps: u32,
@@ -396,7 +413,7 @@ impl<'a> SessionLoopCtx<'a> {
         super::pipeline_factory::compute_hidpi_stream_target_with_panel(
             logical,
             backing,
-            self.display_native_resolution_for(display_id),
+            native_panel,
             fps,
             codec,
             self.codec_negotiator.negotiated_max_dimensions(codec),
@@ -410,13 +427,38 @@ impl<'a> SessionLoopCtx<'a> {
         fps: u32,
         codec: rc_encode::Codec,
     ) -> Resolution {
-        self.compute_session_hidpi_target_for_display(
-            self.active_display_id,
+        self.compute_session_hidpi_target_with_panel(
+            self.session_native_panel,
             logical,
             backing,
             fps,
             codec,
         )
+    }
+
+    pub(super) fn handle_codec_fallback_hidpi(
+        &mut self,
+        prev_codec: rc_encode::Codec,
+        auto_hidpi_active: bool,
+        session_native_res: Resolution,
+        session_max_res: Resolution,
+    ) -> bool {
+        if self.host.active_codec() == prev_codec {
+            return false;
+        }
+        self.heartbeat_watchdog();
+        let fell_back = super::media_aux::handle_codec_fallback_hidpi(
+            self.host,
+            prev_codec,
+            auto_hidpi_active,
+            session_native_res,
+            session_max_res,
+            self.session_native_panel,
+            &mut self.hevc_runtime_failed,
+            &mut self.codec_negotiator,
+        );
+        self.heartbeat_watchdog();
+        fell_back
     }
 
     pub(super) fn query_display_max_fps(&self, display_id: Option<u32>) -> u32 {
@@ -437,9 +479,18 @@ impl<'a> SessionLoopCtx<'a> {
     }
 
     pub(super) fn current_compute_ceiling_key(&self, codec: rc_encode::Codec) -> ComputeCeilingKey {
+        let effective_backing = if self.auto_hidpi_active {
+            super::pipeline_factory::cap_supersampled_backing(
+                self.session_native_res,
+                self.session_max_res,
+                self.session_native_panel,
+            )
+        } else {
+            self.session_max_res
+        };
         ComputeCeilingKey {
-            backing_w: self.session_max_res.width,
-            backing_h: self.session_max_res.height,
+            backing_w: effective_backing.width,
+            backing_h: effective_backing.height,
             display_max_hz: self.host.caps().fps.max(1),
             codec,
         }
@@ -924,6 +975,8 @@ impl<'a> SessionLoopCtx<'a> {
             pending_update_tx: crate::updater::PendingUpdateTxQueue::new(),
             session_native_res,
             session_max_res,
+            session_main_display_id: None,
+            session_native_panel: None,
             session_display_hidpi,
             display_mode_session,
             original_native_res,
@@ -969,6 +1022,7 @@ impl<'a> SessionLoopCtx<'a> {
             #[cfg(test)]
             test_platform,
         };
+        ctx.refresh_main_display_panel_snapshot();
         ctx.init_streaming_outbox(initial_screen_locked);
         ctx
     }

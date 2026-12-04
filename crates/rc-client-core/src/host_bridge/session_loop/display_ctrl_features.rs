@@ -7,7 +7,7 @@ use crate::display_ctrl::{self, DisplayControlMsg};
 
 use super::super::media_aux::{
     build_hardware_display_presets, compute_host_display_bounds, encode_host_display_caps,
-    handle_codec_fallback_hidpi, is_valid_privacy_image_bytes, trigger_host_lock_screen,
+    is_valid_privacy_image_bytes, trigger_host_lock_screen,
 };
 use super::super::tools_worker::handle_terminal_unlock_request;
 use super::super::types::MAX_VIRTUAL_DISPLAYS_PER_SESSION;
@@ -145,7 +145,7 @@ impl SessionLoopCtx<'_> {
                 self.hw_cleanup.privacy_active = false;
                 if let Some(cur) = self.host.negotiated() {
                     let prev_codec = self.host.active_codec();
-                    let native_panel = self.display_native_resolution_for(self.active_display_id);
+                    self.heartbeat_watchdog();
                     if let Err(err) = self.host.force_reconfigure_stream(
                         cur.width,
                         cur.height,
@@ -154,15 +154,11 @@ impl SessionLoopCtx<'_> {
                         None,
                     ) {
                         eprintln!("[rc-ui-host] 关闭防窥隐私幕布后重建流失败: {err}");
-                    } else if handle_codec_fallback_hidpi(
-                        self.host,
+                    } else if self.handle_codec_fallback_hidpi(
                         prev_codec,
                         self.auto_hidpi_active,
                         self.session_native_res,
                         self.session_max_res,
-                        native_panel,
-                        &mut self.hevc_runtime_failed,
-                        &mut self.codec_negotiator,
                     ) {
                         hevc_fell_back = true;
                     }
@@ -206,8 +202,7 @@ impl SessionLoopCtx<'_> {
                     let mut reconfig_ok = true;
                     if let Some(cur) = self.host.negotiated() {
                         let prev_codec = self.host.active_codec();
-                        let native_panel =
-                            self.display_native_resolution_for(self.active_display_id);
+                        self.heartbeat_watchdog();
                         if let Err(err) = self.host.force_reconfigure_stream(
                             cur.width,
                             cur.height,
@@ -217,15 +212,11 @@ impl SessionLoopCtx<'_> {
                         ) {
                             eprintln!("[rc-ui-host] 开启防窥隐私幕布后重建流失败（回滚）: {err}");
                             reconfig_ok = false;
-                        } else if handle_codec_fallback_hidpi(
-                            self.host,
+                        } else if self.handle_codec_fallback_hidpi(
                             prev_codec,
                             self.auto_hidpi_active,
                             self.session_native_res,
                             self.session_max_res,
-                            native_panel,
-                            &mut self.hevc_runtime_failed,
-                            &mut self.codec_negotiator,
                         ) {
                             hevc_fell_back = true;
                         }
@@ -313,7 +304,7 @@ impl SessionLoopCtx<'_> {
                 .set_capture_options(self.active_display_id, self.shows_cursor);
             if let Some(cur) = self.host.negotiated() {
                 let prev_codec = self.host.active_codec();
-                let native_panel = self.display_native_resolution_for(self.active_display_id);
+                self.heartbeat_watchdog();
                 if let Err(err) = self.host.force_reconfigure_stream(
                     cur.width,
                     cur.height,
@@ -326,15 +317,11 @@ impl SessionLoopCtx<'_> {
                     self.mouse_mode = prev_mode;
                     self.host
                         .set_capture_options(self.active_display_id, self.shows_cursor);
-                } else if handle_codec_fallback_hidpi(
-                    self.host,
+                } else if self.handle_codec_fallback_hidpi(
                     prev_codec,
                     self.auto_hidpi_active,
                     self.session_native_res,
                     self.session_max_res,
-                    native_panel,
-                    &mut self.hevc_runtime_failed,
-                    &mut self.codec_negotiator,
                 ) {
                     hevc_fell_back = true;
                 }
@@ -457,11 +444,16 @@ impl SessionLoopCtx<'_> {
                 .set_capture_options(next_active, self.shows_cursor);
             self.host.update_caps_fps(next_max_fps);
             let prev_codec = self.host.active_codec();
+            let next_native_panel = if next_auto_hidpi {
+                self.display_native_resolution_for(Some(target.id))
+            } else {
+                None
+            };
             let reconfig_ok = if let Some(cur) = self.host.negotiated() {
                 let target_fps = cur.fps.min(next_max_fps);
                 let target_stream_res = if next_auto_hidpi {
-                    self.compute_session_hidpi_target_for_display(
-                        next_active,
+                    self.compute_session_hidpi_target_with_panel(
+                        next_native_panel,
                         disp_res,
                         Some(next_max),
                         target_fps,
@@ -470,6 +462,7 @@ impl SessionLoopCtx<'_> {
                 } else {
                     disp_res
                 };
+                self.heartbeat_watchdog();
                 self.host
                     .force_reconfigure_stream(
                         target_stream_res.width,
@@ -486,20 +479,19 @@ impl SessionLoopCtx<'_> {
                 self.audio_mgr
                     .reset_backoff_for_display_change(Instant::now());
                 self.active_display_id = next_active;
+                if target.is_main {
+                    self.session_main_display_id = Some(target.id);
+                }
                 self.session_native_res = disp_res;
                 self.session_max_res = next_max;
+                self.session_native_panel = next_native_panel;
                 self.auto_hidpi_active = next_auto_hidpi;
                 self.session_display_hidpi = next_display_hidpi;
-                let native_panel = self.display_native_resolution_for(next_active);
-                let _ = handle_codec_fallback_hidpi(
-                    self.host,
+                let _ = self.handle_codec_fallback_hidpi(
                     prev_codec,
                     next_auto_hidpi,
                     disp_res,
                     next_max,
-                    native_panel,
-                    &mut self.hevc_runtime_failed,
-                    &mut self.codec_negotiator,
                 );
                 self.reset_compute_bwe_for_change(Some(prev_ceiling_key), true);
                 self.host.set_injector_screen_bounds(
@@ -653,6 +645,7 @@ impl SessionLoopCtx<'_> {
                 let prev_codec = self.host.active_codec();
                 let switch_res = if let Some(cur) = self.host.negotiated() {
                     let target_fps = cur.fps.min(next_max_fps);
+                    self.heartbeat_watchdog();
                     self.host
                         .force_reconfigure_stream(
                             vres.width,
@@ -672,18 +665,10 @@ impl SessionLoopCtx<'_> {
                         self.active_display_id = Some(resolved.id);
                         self.session_native_res = vres;
                         self.session_max_res = next_max;
+                        self.session_native_panel = None;
                         self.session_display_hidpi = next_display_hidpi;
                         self.auto_hidpi_active = false;
-                        let _ = handle_codec_fallback_hidpi(
-                            self.host,
-                            prev_codec,
-                            false,
-                            vres,
-                            next_max,
-                            None,
-                            &mut self.hevc_runtime_failed,
-                            &mut self.codec_negotiator,
-                        );
+                        let _ = self.handle_codec_fallback_hidpi(prev_codec, false, vres, next_max);
                         self.reset_compute_bwe_for_change(Some(prev_ceiling_key), true);
                         self.host.set_injector_screen_bounds(
                             resolved.origin_x,
@@ -809,12 +794,18 @@ impl SessionLoopCtx<'_> {
             self.session_display_hidpi = next_auto_hidpi
                 && main_max.width > main_native.width
                 && main_max.height > main_native.height;
-            let main_origin = self
+            let (main_id, main_origin) = self
                 .list_session_displays()
                 .into_iter()
                 .find(|d| d.is_main)
-                .map(|d| (d.origin_x, d.origin_y))
-                .unwrap_or((0.0, 0.0));
+                .map(|d| (Some(d.id), (d.origin_x, d.origin_y)))
+                .unwrap_or((None, (0.0, 0.0)));
+            self.session_main_display_id = main_id;
+            self.session_native_panel = if next_auto_hidpi {
+                self.display_native_resolution_for(main_id)
+            } else {
+                None
+            };
             self.host.set_injector_screen_bounds(
                 main_origin.0,
                 main_origin.1,
@@ -834,6 +825,7 @@ impl SessionLoopCtx<'_> {
                 } else {
                     main_native
                 };
+                self.heartbeat_watchdog();
                 let _ = self.host.force_reconfigure_stream(
                     target_stream_res.width,
                     target_stream_res.height,
@@ -841,16 +833,11 @@ impl SessionLoopCtx<'_> {
                     Some(self.session_max_res),
                     None,
                 );
-                let native_panel = self.display_native_resolution_for(None);
-                let _ = handle_codec_fallback_hidpi(
-                    self.host,
+                let _ = self.handle_codec_fallback_hidpi(
                     prev_codec,
                     next_auto_hidpi,
                     main_native,
                     self.session_max_res,
-                    native_panel,
-                    &mut self.hevc_runtime_failed,
-                    &mut self.codec_negotiator,
                 );
             }
             self.reset_compute_bwe_for_change(Some(prev_ceiling_key), true);

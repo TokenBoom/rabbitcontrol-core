@@ -522,9 +522,9 @@ fn decide_step_down(
 /// 进程内算力上限记忆索引键（仅内存缓存，永不落盘）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ComputeCeilingKey {
-    /// 显示器物理宽度（backing pixels）。
+    /// 显示器有效采集上限宽度（像素，已纳入面板原生像素软封顶以隔离共享超采样帧缓冲的不同面板）。
     pub backing_w: u32,
-    /// 显示器物理高度（backing pixels）。
+    /// 显示器有效采集上限高度（像素，已纳入面板原生像素软封顶以隔离共享超采样帧缓冲的不同面板）。
     pub backing_h: u32,
     /// 显示器物理最高刷新率（Hz）。
     pub display_max_hz: u32,

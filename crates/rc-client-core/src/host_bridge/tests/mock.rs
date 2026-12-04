@@ -17,6 +17,7 @@ pub(in crate::host_bridge) struct TestHostPlatformMock {
     pub(in crate::host_bridge) initial_backing: Option<Resolution>,
     pub(in crate::host_bridge) native_panels:
         Arc<Mutex<std::collections::HashMap<Option<u32>, Resolution>>>,
+    pub(in crate::host_bridge) native_panel_queries: Arc<std::sync::atomic::AtomicUsize>,
     pub(in crate::host_bridge) privacy_curtain_ok: bool,
     pub(in crate::host_bridge) refinement_supported: bool,
     pub(in crate::host_bridge) cursor_snapshot:
@@ -48,6 +49,7 @@ impl TestHostPlatformMock {
             current_backing: Arc::new(Mutex::new(Some(main_backing))),
             initial_backing: Some(main_backing),
             native_panels: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            native_panel_queries: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             privacy_curtain_ok: true,
             refinement_supported: false,
             cursor_snapshot: Arc::new(Mutex::new(None)),
@@ -121,11 +123,39 @@ impl TestHostPlatformMock {
         &self,
         display_id: Option<u32>,
     ) -> Option<Resolution> {
-        self.native_panels
+        self.native_panel_queries
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let direct = self
+            .native_panels
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&display_id)
-            .copied()
+            .copied();
+        if direct.is_some() {
+            return direct;
+        }
+        if let Some(id) = display_id {
+            let is_main = self
+                .displays
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|d| d.id == id && d.is_main);
+            if is_main {
+                return self
+                    .native_panels
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&None)
+                    .copied();
+            }
+        }
+        None
+    }
+
+    pub(in crate::host_bridge) fn native_panel_query_count(&self) -> usize {
+        self.native_panel_queries
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(in crate::host_bridge) fn list_displays(

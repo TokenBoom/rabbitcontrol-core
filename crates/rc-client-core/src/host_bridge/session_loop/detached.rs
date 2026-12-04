@@ -339,6 +339,7 @@ impl SessionLoopCtx<'_> {
                 && self.session_max_res.width > self.session_native_res.width
                 && self.session_max_res.height > self.session_native_res.height;
         }
+        self.refresh_main_display_panel_snapshot();
         let exceeds_main_fps = self.host.negotiated().is_some_and(|c| c.fps > main_max_fps);
         if had_privacy_curtain || exceeds_main_fps {
             if let Some(cur) = self.host.negotiated() {

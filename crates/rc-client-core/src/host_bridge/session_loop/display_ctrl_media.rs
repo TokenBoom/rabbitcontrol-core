@@ -9,9 +9,7 @@ use super::super::compute_bwe::{
     process_monotonic_ms, with_compute_ceiling_memory, HostResolutionPolicy,
     ADAPTIVE_REASON_ENCODE_OVERLOAD_FPS, ADAPTIVE_REASON_ENCODE_OVERLOAD_RES,
 };
-use super::super::media_aux::{
-    clamp_display_max_res, handle_codec_fallback_hidpi, AdaptiveCapsMeta,
-};
+use super::super::media_aux::{clamp_display_max_res, AdaptiveCapsMeta};
 use super::super::queues::{build_active_controller_session, publish_active_controller};
 use super::super::types::HOST_ENCODE_OVERLOAD_TRIP_LIMIT;
 use super::SessionLoopCtx;
@@ -165,6 +163,12 @@ impl SessionLoopCtx<'_> {
                 self.session_display_hidpi = self.session_max_res.width > switched_res.width
                     && self.session_max_res.height > switched_res.height;
                 self.auto_hidpi_active = true;
+                // 系统显示模式切换不改变物理面板；若 120ms 窗口后 WindowServer 瞬时返回 None，
+                // 保留同一主屏先前成功探测的面板原生像素，防止短暂失步退回超采样 5K。
+                let prev_native_panel = self.session_native_panel;
+                self.session_native_panel = self
+                    .display_native_resolution_for(None)
+                    .or(prev_native_panel);
                 let display_mode_changed = switched_res != prev_logical
                     || self.session_max_res != prev_max_res
                     || self.session_display_hidpi != prev_hidpi;
@@ -212,6 +216,7 @@ impl SessionLoopCtx<'_> {
                     self.session_max_res.width,
                     self.session_max_res.height,
                 );
+                self.heartbeat_watchdog();
                 match self.host.reconfigure_stream_with_codec(
                     target_w,
                     target_h,
@@ -239,6 +244,7 @@ impl SessionLoopCtx<'_> {
             } else {
                 Resolution::new(cur.width, cur.height)
             };
+            self.heartbeat_watchdog();
             if let Err(err) = self.host.reconfigure_stream_with_codec(
                 target_res.width,
                 target_res.height,
@@ -286,6 +292,7 @@ impl SessionLoopCtx<'_> {
             );
             if let Some(n) = self.host.negotiated() {
                 if (fb_res.width, fb_res.height) != (n.width, n.height) {
+                    self.heartbeat_watchdog();
                     let _ = self.host.reconfigure_stream_with_codec(
                         fb_res.width,
                         fb_res.height,
@@ -293,6 +300,7 @@ impl SessionLoopCtx<'_> {
                         Some(self.session_max_res),
                         Some(actual_codec),
                     );
+                    self.heartbeat_watchdog();
                 }
             }
         }
@@ -383,6 +391,7 @@ impl SessionLoopCtx<'_> {
                 || (target_res.width, target_res.height) != prev_dims
                 || target_fps != prev_fps
             {
+                self.heartbeat_watchdog();
                 let reconfig_ok = match self.host.reconfigure_stream_with_codec(
                     target_res.width,
                     target_res.height,
@@ -421,6 +430,7 @@ impl SessionLoopCtx<'_> {
                         );
                         if let Some(n) = self.host.negotiated() {
                             if (fb_res.width, fb_res.height) != (n.width, n.height) {
+                                self.heartbeat_watchdog();
                                 let _ = self.host.reconfigure_stream_with_codec(
                                     fb_res.width,
                                     fb_res.height,
@@ -428,6 +438,7 @@ impl SessionLoopCtx<'_> {
                                     Some(self.session_max_res),
                                     Some(actual_codec),
                                 );
+                                self.heartbeat_watchdog();
                             }
                         }
                     }
@@ -505,6 +516,12 @@ impl SessionLoopCtx<'_> {
         if failed_codec == rc_encode::Codec::Hevc {
             self.hevc_runtime_failed = true;
         }
+        if fallback_plan.codec == prev_codec {
+            // 已处于最低兜底编解码器（如 H.264），短路避免重复流重建、反向抬高 ComputeBWE
+            // 已降档分辨率或清空 30 分钟算力上限记忆，仅回推权威 Capabilities。
+            self.push_session_display_caps();
+            return;
+        }
         let fb_res = if self.auto_hidpi_active {
             self.compute_session_hidpi_target(
                 self.session_native_res,
@@ -515,6 +532,7 @@ impl SessionLoopCtx<'_> {
         } else {
             Resolution::new(cur.width, cur.height)
         };
+        self.heartbeat_watchdog();
         let _ = self.host.reconfigure_stream_with_codec(
             fb_res.width,
             fb_res.height,
@@ -522,6 +540,7 @@ impl SessionLoopCtx<'_> {
             Some(self.session_max_res),
             Some(fallback_plan.codec),
         );
+        self.heartbeat_watchdog();
         // 若降级目标（如 HEVC）在编码侧同样构造失败并被 HostSession 内部顺延 H.264，
         // 同步记录熔断与 hevc_runtime_failed，并对齐回退编码器分辨率预算。
         let actual_codec = self.host.active_codec();
@@ -546,6 +565,7 @@ impl SessionLoopCtx<'_> {
                 );
                 if let Some(n) = self.host.negotiated() {
                     if (actual_res.width, actual_res.height) != (n.width, n.height) {
+                        self.heartbeat_watchdog();
                         let _ = self.host.reconfigure_stream_with_codec(
                             actual_res.width,
                             actual_res.height,
@@ -553,6 +573,7 @@ impl SessionLoopCtx<'_> {
                             Some(self.session_max_res),
                             Some(actual_codec),
                         );
+                        self.heartbeat_watchdog();
                     }
                 }
             }
@@ -599,6 +620,7 @@ impl SessionLoopCtx<'_> {
             } else {
                 Resolution::new(cur.width, cur.height)
             };
+            self.heartbeat_watchdog();
             if let Err(err) = self.host.reconfigure_stream_with_codec(
                 target_res.width,
                 target_res.height,
@@ -608,6 +630,7 @@ impl SessionLoopCtx<'_> {
             ) {
                 eprintln!("[rc-ui-host] 热切换编解码器 ({c:?}) 失败（保持当前管线）: {err}");
             }
+            self.heartbeat_watchdog();
             let actual_codec = self.host.active_codec();
             if c != rc_encode::Codec::H264 && actual_codec != c {
                 let fail_target = StreamTarget {
@@ -635,6 +658,7 @@ impl SessionLoopCtx<'_> {
                     );
                     if let Some(n) = self.host.negotiated() {
                         if (fb_res.width, fb_res.height) != (n.width, n.height) {
+                            self.heartbeat_watchdog();
                             let _ = self.host.reconfigure_stream_with_codec(
                                 fb_res.width,
                                 fb_res.height,
@@ -642,6 +666,7 @@ impl SessionLoopCtx<'_> {
                                 Some(self.session_max_res),
                                 Some(actual_codec),
                             );
+                            self.heartbeat_watchdog();
                         }
                     }
                 }
@@ -673,18 +698,14 @@ impl SessionLoopCtx<'_> {
             }
         } else {
             let prev_codec = self.host.active_codec();
+            self.heartbeat_watchdog();
             match self.host.resume_media() {
                 Ok(()) => {
-                    let native_panel = self.display_native_resolution_for(self.active_display_id);
-                    let fell_back = handle_codec_fallback_hidpi(
-                        self.host,
+                    let fell_back = self.handle_codec_fallback_hidpi(
                         prev_codec,
                         self.auto_hidpi_active,
                         self.session_native_res,
                         self.session_max_res,
-                        native_panel,
-                        &mut self.hevc_runtime_failed,
-                        &mut self.codec_negotiator,
                     );
                     self.reset_compute_bwe_for_change(None, fell_back);
                     if let Some(n) = self.host.negotiated() {
