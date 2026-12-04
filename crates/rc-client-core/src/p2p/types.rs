@@ -416,4 +416,8 @@ impl Transport for P2pQuicConnection {
     fn remote_addr(&self) -> Option<SocketAddr> {
         Transport::remote_addr(&self.transport)
     }
+
+    fn is_reliable_media(&self) -> bool {
+        self.transport.is_reliable_media()
+    }
 }

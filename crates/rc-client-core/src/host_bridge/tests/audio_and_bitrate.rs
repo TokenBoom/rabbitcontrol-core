@@ -846,3 +846,153 @@ fn pure_tool_epoch_refresh_stays_detached_reanchors_clock_and_preserves_watchdog
     );
     assert_eq!(plain_outcome.reason, "纯工具连接已断开");
 }
+
+#[test]
+fn switchable_and_cancellable_transports_delegate_is_reliable_media() {
+    use super::super::pipeline_factory::CancellableHostTransport;
+    use crate::switchable_transport::{SwitchableTransport, TransportPathKind};
+    use rc_net::{NetEvent, NetStats, Role, Transport};
+    use std::sync::atomic::AtomicBool;
+
+    struct FlagTransport(bool);
+    impl Transport for FlagTransport {
+        fn send_datagram(&mut self, _data: &[u8]) -> rc_types::Result<()> {
+            Ok(())
+        }
+        fn send_reliable(&mut self, _data: &[u8]) -> rc_types::Result<()> {
+            Ok(())
+        }
+        fn poll(&mut self, _timeout: Duration) -> rc_types::Result<Vec<NetEvent>> {
+            Ok(Vec::new())
+        }
+        fn stats(&self) -> NetStats {
+            NetStats::default()
+        }
+        fn is_reliable_media(&self) -> bool {
+            self.0
+        }
+    }
+
+    let (sw_tcp, _) = SwitchableTransport::new(
+        Box::new(FlagTransport(true)),
+        Role::Host,
+        TransportPathKind::Relay,
+        false,
+    );
+    assert!(sw_tcp.is_reliable_media());
+    let wrapped_tcp = CancellableHostTransport {
+        inner: Box::new(sw_tcp),
+        stop_flag: Arc::new(AtomicBool::new(false)),
+        disconnect_flag: Arc::new(AtomicBool::new(false)),
+        streaming_started: Arc::new(AtomicBool::new(true)),
+    };
+    assert!(
+        wrapped_tcp.is_reliable_media(),
+        "CancellableHostTransport(SwitchableTransport(TCP)) must delegate is_reliable_media() == true"
+    );
+
+    let (sw_udp, _) = SwitchableTransport::new(
+        Box::new(FlagTransport(false)),
+        Role::Host,
+        TransportPathKind::P2p,
+        false,
+    );
+    assert!(!sw_udp.is_reliable_media());
+    let wrapped_udp = CancellableHostTransport {
+        inner: Box::new(sw_udp),
+        stop_flag: Arc::new(AtomicBool::new(false)),
+        disconnect_flag: Arc::new(AtomicBool::new(false)),
+        streaming_started: Arc::new(AtomicBool::new(true)),
+    };
+    assert!(
+        !wrapped_udp.is_reliable_media(),
+        "CancellableHostTransport(SwitchableTransport(UDP)) must delegate is_reliable_media() == false"
+    );
+}
+
+#[test]
+fn relay_to_p2p_switch_before_poll_relay_bitrate_prevents_bitrate_clamp_oscillation() {
+    use super::mock::{build_hidpi_channel_host, TestHostMediaOverride, TestSessionLoopDeps};
+    use crate::signal_client::RelayIncoming;
+    use crate::switchable_transport::{SwitchHandle, SwitchPathEvent, TransportPathKind};
+    use rc_types::Resolution;
+
+    let clock: SessionClock = Arc::new(|| 100_000u32);
+    let fail_hevc = Arc::new(AtomicBool::new(false));
+    let (mut host, _in_tx, _out_rx) =
+        build_hidpi_channel_host(Arc::clone(&clock), 1920, 1080, 60, 60, fail_hevc);
+    let mut deps = TestSessionLoopDeps::new(clock);
+    let media = TestHostMediaOverride {
+        native_res: Resolution::new(1920, 1080),
+        max_res: Resolution::new(1920, 1080),
+        auto_hidpi: false,
+        hevc_available: true,
+        encode_caps: rc_pipeline::default_codec_capabilities(true),
+        platform: None,
+    };
+
+    let sw_handle = SwitchHandle::new_for_test(TransportPathKind::Relay, false);
+    sw_handle.push_test_path_event(SwitchPathEvent {
+        kind: TransportPathKind::P2p,
+        label: TransportPathKind::P2p.as_label(),
+        backend_suffix: TransportPathKind::P2p.backend_suffix(),
+        mtls_active: true,
+        peer_cert_fingerprint: None,
+        rtt_us: 15_000,
+        local_addr: None,
+        remote_addr: None,
+    });
+    let sw_rt = HostSwitchRuntime {
+        handle: sw_handle,
+        incoming: RelayIncoming {
+            session_id: "sess-sw-order".to_string(),
+            peer_id: "774686516".to_string(),
+            ..RelayIncoming::default()
+        },
+        mtls_bundle: None,
+        require_mtls: false,
+        skip_p2p_for_proxy: false,
+        updates: Arc::new(BoundedHostUpdateQueue::new(16)),
+        disconnect_flag: Arc::new(AtomicBool::new(false)),
+        stop_flag: Arc::new(AtomicBool::new(false)),
+        active_relay_interrupt: Arc::new(Mutex::new(None)),
+        bg_cancel: Arc::new(AtomicBool::new(false)),
+        signal_client: Arc::new(RwLock::new(None)),
+        reprobe_inflight: Arc::new(AtomicBool::new(false)),
+        relay_switch_inflight: Arc::new(AtomicBool::new(false)),
+        active_udp_workers: super::super::types::ActiveUdpWorkerTracker::new(),
+        initial_relay_used: true,
+        last_reprobe_started_at: None,
+        pending_relay_alloc_claims: std::collections::VecDeque::new(),
+        expired_relay_alloc_tombstones: std::collections::VecDeque::new(),
+    };
+
+    let mut ctx = deps.make_ctx(&mut host, media);
+    ctx.transport_kind = HostTransportKind::Relay;
+    ctx.negotiated_initial_bitrate_bps = 16_000_000;
+    ctx.relay_bitrate_ctrl = Some(super::super::audio_bwe::RelayBitrateController::new(
+        4_000_000,
+        Instant::now() - Duration::from_secs(5),
+    ));
+    ctx.switch_rt = Some(sw_rt);
+
+    // 模拟 step_streaming 新顺序：先 poll_path_switch_runtime()（消费 Relay->P2P 提交事件并清除
+    // relay_bitrate_ctrl + 恢复直连码率），再调用 poll_relay_bitrate() -> 不得再被旧 Relay 控制器压回 4M！
+    assert!(!ctx.poll_path_switch_runtime());
+    assert_eq!(ctx.transport_kind, HostTransportKind::P2p);
+    assert!(
+        ctx.relay_bitrate_ctrl.is_none(),
+        "Relay -> P2P commit must clear relay_bitrate_ctrl before poll_relay_bitrate runs"
+    );
+    let bitrate_after_switch = ctx.host.pipeline().config().bitrate_bps;
+    assert!(
+        bitrate_after_switch > 4_000_000,
+        "bitrate after Relay->P2P switch must recover above 4M, got {bitrate_after_switch}"
+    );
+    ctx.poll_relay_bitrate();
+    assert_eq!(
+        ctx.host.pipeline().config().bitrate_bps,
+        bitrate_after_switch,
+        "poll_relay_bitrate after switch must be a no-op and never clamp bitrate back to 4M"
+    );
+}

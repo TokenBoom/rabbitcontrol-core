@@ -620,6 +620,10 @@ impl Transport for CancellableHostTransport {
     fn remote_addr(&self) -> Option<SocketAddr> {
         self.inner.remote_addr()
     }
+
+    fn is_reliable_media(&self) -> bool {
+        self.inner.is_reliable_media()
+    }
 }
 
 /// 构造一轮直连 QUIC `HostSession`（优先硬件注入/采集/编码，无权限或非 macOS 自动降级假栈）。

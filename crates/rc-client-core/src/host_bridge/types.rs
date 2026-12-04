@@ -92,6 +92,16 @@ pub(super) const SWITCH_SIGNAL_PROTECT_WINDOW: Duration = Duration::from_millis(
 /// 运行期 `P2P -> Relay` 热切时，给同对端刚到达的 `is_relay_alloc == true` 令牌预留的默认抢占豁免窗（2s）。
 pub(super) const RELAY_ALLOC_PREEMPT_GRACE: Duration = Duration::from_secs(2);
 
+/// P2P 双向黑洞时带外认领同对端 `is_relay_alloc` 的最小直连静默门槛（1.5s，严格大于 1Hz `ProbePing` 间隔）。
+pub(super) const SILENT_DEGRADE_OOB_CLAIM_RX_SILENCE: Duration = Duration::from_millis(1_500);
+
+/// 带外静默降级认领的最大直连静默上界（5.5s，严格小于客户端 6s 断线重连窗口，超界交由抢占接纳新会话）。
+pub(super) const SILENT_DEGRADE_OOB_CLAIM_MAX_RX_SILENCE: Duration = Duration::from_millis(5_500);
+
+/// 带外静默降级认领的队列滞留延迟门槛（200ms）：优先让带内 `RelayAllocReady` 0ms 精确认领，
+/// 同时严格早于 `RELAY_ALLOC_PREEMPT_GRACE`（2s）避免误抢占拆流。
+pub(super) const SILENT_DEGRADE_OOB_CLAIM_DELAY: Duration = Duration::from_millis(200);
+
 /// 隧道内 `SwitchControlMsg::RelayAllocReady` 早于信令 `RelayReady` 到达时的暂存待认领有效期（12s）。
 /// 严格大于 `RELAY_CONNECT_TIMEOUT`（10s）及 5s 恢复观测 + 阶段超时，覆盖广域网信令抖动及宿主事件泵延迟。
 pub(super) const PENDING_RELAY_ALLOC_CLAIM_TTL: Duration = Duration::from_secs(12);
@@ -731,33 +741,71 @@ impl HostSwitchRuntime {
         })
     }
 
-    /// 单锁尝试从 `relay_q` 认领任意一条已登记的同对端 `is_relay_alloc` 令牌并获取热切并发守卫。
-    /// 队列为空或未命中时不触发 `relay_switch_inflight` 原子翻转与多余堆分配。
+    /// 单锁尝试从 `relay_q` 认领一条同对端 `is_relay_alloc` 令牌并获取热切并发守卫。
+    ///
+    /// 返回 `(RelayIncoming, AtomicFlagReset, claimed_oob)`：
+    /// - 路径 A（优先，`claimed_oob == false`）：按隧道内收到的 `pending_relay_alloc_claims` 精确匹配 `session_id`；
+    /// - 路径 B（兜底，`claimed_oob == true`）：当对端支持 `RCSW`、当前为直连路径且陷入 `[1.5s, 5.5s]` 双向静默
+    ///   （导致带内 `RelayAllocReady` 无法沿死 UDP 到达）时，认领在队列中滞留满 `>= 200ms` 且非墓碑的同对端非接管
+    ///   `is_relay_alloc` 令牌，由 `SwitchableTransport` 经新中继通道完成 `HealthPing + SwitchPrepare` 无损降级。
     pub(super) fn try_pop_claimable_relay_alloc(
         &mut self,
         relay_q: &BoundedRelayIncomingQueue,
         now: Instant,
-    ) -> Option<(RelayIncoming, AtomicFlagReset)> {
+    ) -> Option<(RelayIncoming, AtomicFlagReset, bool)> {
         self.prune_pending_relay_allocs(now, Some(relay_q), false);
-        if self.pending_relay_alloc_claims.is_empty()
-            || self.handle.is_switch_inflight()
+        if self.handle.is_switch_inflight()
             || self.relay_switch_inflight.load(Ordering::Acquire)
+            || relay_q.is_empty_fast()
         {
             return None;
         }
         let peer_id = self.incoming.peer_id.as_str();
-        let claims = &self.pending_relay_alloc_claims;
         let handle = &self.handle;
         let relay_inflight = &self.relay_switch_inflight;
-        let (fresh_inc, guard) = relay_q.pop_matching_relay_alloc_with_guard(
+
+        // 路径 A：带内精确认领（0ms 零延迟，优先命中）
+        if !self.pending_relay_alloc_claims.is_empty() {
+            let claims = &self.pending_relay_alloc_claims;
+            if let Some((fresh_inc, guard)) = relay_q
+                .pop_matching_relay_alloc_with_enqueued_and_guard(
+                    peer_id,
+                    now,
+                    RELAY_INCOMING_TTL,
+                    |sid, _| claims.iter().any(|(c, _)| c == sid),
+                    || Self::acquire_relay_alloc_guard(handle, relay_inflight),
+                )
+            {
+                self.pending_relay_alloc_claims
+                    .retain(|(sid, _)| sid != &fresh_inc.session_id);
+                return Some((fresh_inc, guard, false));
+            }
+        }
+
+        // 路径 B：双向静默黑洞下的有界带外降级认领
+        if !self.handle.is_switch_capable() || !self.handle.active_kind().is_direct() {
+            return None;
+        }
+        let rx_silence = self.handle.rx_silence();
+        if rx_silence < SILENT_DEGRADE_OOB_CLAIM_RX_SILENCE
+            || rx_silence > SILENT_DEGRADE_OOB_CLAIM_MAX_RX_SILENCE
+        {
+            return None;
+        }
+        let tombstones = &self.expired_relay_alloc_tombstones;
+        let (fresh_inc, guard) = relay_q.pop_matching_relay_alloc_with_enqueued_and_guard(
             peer_id,
+            now,
             RELAY_INCOMING_TTL,
-            |sid| claims.iter().any(|(c, _)| c == sid),
+            |sid, enqueued_at| {
+                now.saturating_duration_since(enqueued_at) >= SILENT_DEGRADE_OOB_CLAIM_DELAY
+                    && !tombstones.iter().any(|(t, _)| t == sid)
+            },
             || Self::acquire_relay_alloc_guard(handle, relay_inflight),
         )?;
         self.pending_relay_alloc_claims
             .retain(|(sid, _)| sid != &fresh_inc.session_id);
-        Some((fresh_inc, guard))
+        Some((fresh_inc, guard, true))
     }
 }
 

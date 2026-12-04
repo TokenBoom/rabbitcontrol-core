@@ -257,6 +257,20 @@ pub fn log_host_lifecycle_event(stage: &str, detail: &str) {
     );
 }
 
+/// 记录一条被控端主循环单拍超时卡顿拆解事件（`[STALL HOST]`），仅在调试日志开启且单拍超阈值时生效。
+///
+/// 关闭调试日志时零分配零锁。
+pub fn log_host_stall_event(detail: &str) {
+    if !is_debug_log_enabled() {
+        return;
+    }
+    let clean_detail = sanitize_single_line(detail);
+    enqueue_line(
+        DebugLogRole::Host,
+        format!("{} [STALL HOST] {}", format_wall_clock_now(), clean_detail),
+    );
+}
+
 /// 记录一条控制端离散控制事件（如 BWE 调速 / 路径切换 / `BwProbe` / `IdrRequest`），仅在调试日志开启时生效。
 pub fn log_client_event(msg: &str) {
     if !is_debug_log_enabled() {

@@ -1,5 +1,6 @@
 use super::async_worker::{
-    drain_pipelined_in_flight, AsyncSharedState, InFlightDecodeMeta, PIPELINED_DRAIN_TIMEOUT,
+    drain_pipelined_in_flight, AsyncSharedState, InFlightCounters, InFlightDecodeMeta,
+    PIPELINED_DRAIN_TIMEOUT,
 };
 use super::{ClockSlot, CodecDecodeFailure, DecoderSwapSlot};
 use crate::PipelineConfig;
@@ -7,7 +8,7 @@ use rc_decode::Decoder;
 use rc_render::Renderer;
 use rc_types::{FrameKind, Resolution, Timestamp};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 
 /// 常规单帧解码 deadline 余量（微秒；6ms 兼顾 Retina/1080p 硬解瞬态波动与 120fps 节拍）。
@@ -145,7 +146,8 @@ pub(super) fn maybe_swap_async_decoder_for_codec(
     renderer: &mut dyn Renderer,
     swap_factory: &DecoderSwapSlot,
     in_flight: &mut VecDeque<InFlightDecodeMeta>,
-    in_flight_len_w: &AtomicUsize,
+    counters: InFlightCounters<'_>,
+    held_idr: usize,
     clock_w: &ClockSlot,
     shared_w: &Mutex<AsyncSharedState>,
     need_kf_w: &AtomicBool,
@@ -185,8 +187,9 @@ pub(super) fn maybe_swap_async_decoder_for_codec(
             decoder.as_mut(),
             renderer,
             in_flight,
-            in_flight_len_w,
+            counters,
             1,
+            held_idr,
             clock_w,
             shared_w,
             need_kf_w,

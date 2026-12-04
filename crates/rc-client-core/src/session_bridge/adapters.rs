@@ -538,6 +538,10 @@ impl Transport for BridgeTransport {
     fn remote_addr(&self) -> Option<std::net::SocketAddr> {
         self.inner.remote_addr()
     }
+
+    fn is_reliable_media(&self) -> bool {
+        self.inner.is_reliable_media()
+    }
 }
 
 pub(in crate::session_bridge) struct LanQuicTransport {
@@ -624,6 +628,10 @@ impl Transport for LanQuicTransport {
 
     fn has_live_rtt(&self) -> bool {
         self.transport.has_live_rtt()
+    }
+
+    fn is_reliable_media(&self) -> bool {
+        self.transport.is_reliable_media()
     }
 
     fn wake_handle(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {

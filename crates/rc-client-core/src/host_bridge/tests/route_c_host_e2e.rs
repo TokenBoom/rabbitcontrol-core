@@ -615,9 +615,10 @@ fn relay_alloc_ready_before_signal_arrival_is_claimed_and_exempt_from_preempt() 
         takeover: false,
         ..RelayIncoming::default()
     });
-    let (claimed, guard) = rt
+    let (claimed, guard, claimed_oob) = rt
         .try_pop_claimable_relay_alloc(&q, t0 + Duration::from_millis(150))
         .expect("late-arriving same-peer RelayReady must be claimed on subsequent tick");
+    assert!(!claimed_oob, "in-band pending claim must take fast Path A");
     assert_eq!(claimed.session_id, "sid-late-relay");
     assert_eq!(claimed.relay_token, "tok-fresh");
     assert!(
@@ -1638,4 +1639,294 @@ fn host_dual_track_pre_probed_track_b_reuses_port_drops_parked_socket_without_re
     srv_stop.store(true, Ordering::Release);
     drop(sig);
     let _ = srv_thread.join();
+}
+
+#[test]
+fn silent_p2p_blackhole_oob_relay_alloc_claim_gates_and_queue_fast_len() {
+    use crate::switchable_transport::{SwitchHandle, TransportPathKind};
+
+    let make_rt = |kind: TransportPathKind, capable: bool, silence: Duration| HostSwitchRuntime {
+        handle: SwitchHandle::new_for_test_with_state(kind, false, capable, silence),
+        incoming: RelayIncoming {
+            session_id: "sess-active".to_string(),
+            relay_addr: "127.0.0.1:21117".to_string(),
+            relay_token: "tok-init".to_string(),
+            peer_id: "774686516".to_string(),
+            ..RelayIncoming::default()
+        },
+        mtls_bundle: None,
+        require_mtls: false,
+        skip_p2p_for_proxy: false,
+        updates: Arc::new(BoundedHostUpdateQueue::new(16)),
+        disconnect_flag: Arc::new(AtomicBool::new(false)),
+        stop_flag: Arc::new(AtomicBool::new(false)),
+        active_relay_interrupt: Arc::new(Mutex::new(None)),
+        bg_cancel: Arc::new(AtomicBool::new(false)),
+        signal_client: Arc::new(RwLock::new(None)),
+        reprobe_inflight: Arc::new(AtomicBool::new(false)),
+        relay_switch_inflight: Arc::new(AtomicBool::new(false)),
+        active_udp_workers: super::super::types::ActiveUdpWorkerTracker::new(),
+        initial_relay_used: true,
+        last_reprobe_started_at: None,
+        pending_relay_alloc_claims: std::collections::VecDeque::new(),
+        expired_relay_alloc_tombstones: std::collections::VecDeque::new(),
+    };
+
+    let now = Instant::now();
+    let enqueued_old = now - Duration::from_millis(250);
+    let make_alloc = |sid: &str, peer: &str, takeover: bool| RelayIncoming {
+        session_id: sid.to_string(),
+        peer_id: peer.to_string(),
+        relay_addr: "127.0.0.1:21117".to_string(),
+        relay_token: format!("tok-{sid}"),
+        is_relay_alloc: true,
+        takeover,
+        ..RelayIncoming::default()
+    };
+
+    // 1) 正向：P2P 双向静默 2.1s（在 [1.5s, 5.5s] 窗内）、对端支持 RCSW、未收到带内 RelayAllocReady、
+    //    信令面 RelayReady 已入队 250ms（>= 200ms）-> 经路径 B 带外认领成功且 claimed_oob == true
+    let q = BoundedRelayIncomingQueue::new(8);
+    assert!(q.is_empty_fast());
+    q.push_with_enqueued_at(make_alloc("sid-oob-ok", "774686516", false), enqueued_old);
+    assert!(!q.is_empty_fast());
+    let mut rt_ok = make_rt(TransportPathKind::P2p, true, Duration::from_millis(2_100));
+    let (claimed, guard, claimed_oob) = rt_ok
+        .try_pop_claimable_relay_alloc(&q, now)
+        .expect("silent P2P blackhole must claim same-peer relay_alloc OOB");
+    assert!(claimed_oob);
+    assert_eq!(claimed.session_id, "sid-oob-ok");
+    assert!(
+        q.is_empty_fast(),
+        "popped queue must sync fast_len back to 0"
+    );
+    drop(guard);
+
+    // 2) 负向门禁 A：队列停留 < 200ms 不抢跑带外路径（留给带内快路径精确认领）
+    q.push_with_enqueued_at(
+        make_alloc("sid-too-fresh", "774686516", false),
+        now - Duration::from_millis(100),
+    );
+    assert!(rt_ok.try_pop_claimable_relay_alloc(&q, now).is_none());
+    assert!(!q.is_empty_fast());
+
+    // 3) 负向门禁 B：老端 (!is_switch_capable) 绝不触发带外认领
+    q.push_with_enqueued_at(make_alloc("sid-legacy", "774686516", false), enqueued_old);
+    let mut rt_legacy = make_rt(TransportPathKind::P2p, false, Duration::from_millis(2_100));
+    assert!(rt_legacy.try_pop_claimable_relay_alloc(&q, now).is_none());
+
+    // 4) 负向门禁 C：当前非直连态 (Relay) 绝不触发 Relay->Relay 带外认领
+    let mut rt_relay = make_rt(TransportPathKind::Relay, true, Duration::from_millis(2_100));
+    assert!(rt_relay.try_pop_claimable_relay_alloc(&q, now).is_none());
+
+    // 5) 负向门禁 D：健康空闲 P2P（1100ms < 1500ms，覆盖 1Hz ProbePing 正常抖动）绝不误触
+    let mut rt_healthy = make_rt(TransportPathKind::P2p, true, Duration::from_millis(1_100));
+    assert!(rt_healthy.try_pop_claimable_relay_alloc(&q, now).is_none());
+
+    // 6) 负向门禁 E：超上界静默（6000ms > 5500ms）让渡给 check_preempt 接纳客户端 6s 重连
+    let mut rt_too_old = make_rt(TransportPathKind::P2p, true, Duration::from_millis(6_000));
+    assert!(rt_too_old.try_pop_claimable_relay_alloc(&q, now).is_none());
+
+    // 7) 负向门禁 F：跨 peer / takeover == true / 墓碑 sid 绝不认领
+    let q_neg = BoundedRelayIncomingQueue::new(8);
+    q_neg.push_with_enqueued_at(make_alloc("sid-other", "999999999", false), enqueued_old);
+    q_neg.push_with_enqueued_at(make_alloc("sid-takeover", "774686516", true), enqueued_old);
+    assert!(rt_ok.try_pop_claimable_relay_alloc(&q_neg, now).is_none());
+
+    let q_tomb = BoundedRelayIncomingQueue::new(8);
+    rt_ok.register_pending_relay_alloc("sid-tomb".to_string(), now - Duration::from_secs(15), None);
+    rt_ok.prune_pending_relay_allocs(now, None, false);
+    q_tomb.push_with_enqueued_at(make_alloc("sid-tomb", "774686516", false), enqueued_old);
+    assert!(rt_ok.try_pop_claimable_relay_alloc(&q_tomb, now).is_none());
+
+    // 8) BoundedRelayIncomingQueue::is_empty_fast() 全路径一致性校验
+    let q_sync = BoundedRelayIncomingQueue::new(4);
+    assert!(q_sync.is_empty_fast());
+    q_sync.push_with_enqueued_at(make_alloc("s1", "111", false), now);
+    assert!(!q_sync.is_empty_fast());
+    assert!(q_sync.cancel_session("s1", Duration::from_secs(20)));
+    assert!(q_sync.is_empty_fast());
+
+    q_sync.push_with_enqueued_at(make_alloc("s2", "111", false), now);
+    assert!(!q_sync.is_empty_fast());
+    assert!(q_sync
+        .pop_ready(Duration::from_secs(20), Duration::ZERO)
+        .is_some());
+    assert!(q_sync.is_empty_fast());
+
+    q_sync.push_with_enqueued_at(
+        make_alloc("s3", "111", false),
+        now - Duration::from_secs(30),
+    );
+    assert!(!q_sync.is_empty_fast());
+    q_sync.purge_expired(Duration::from_secs(20));
+    assert!(q_sync.is_empty_fast());
+
+    q_sync.push_with_enqueued_at(make_alloc("s4", "111", false), now);
+    q_sync.purge_relay_allocs_matching("111", Duration::from_secs(20), |s| s == "s4");
+    assert!(q_sync.is_empty_fast());
+
+    q_sync.push_with_enqueued_at(make_alloc("s5", "111", false), now - Duration::from_secs(2));
+    q_sync.purge_for_peer_before(Some("111"), now, Duration::from_secs(20));
+    assert!(q_sync.is_empty_fast());
+
+    q_sync.push_with_enqueued_at(
+        RelayIncoming {
+            session_id: "s6".to_string(),
+            peer_id: "111".to_string(),
+            is_relay_alloc: false,
+            ..RelayIncoming::default()
+        },
+        now - Duration::from_secs(1),
+    );
+    assert!(!q_sync.is_empty_fast());
+    q_sync.purge_stale_lan_punch_for_peer(Some("111"), now, Duration::from_secs(20));
+    assert!(q_sync.is_empty_fast());
+
+    // 9) 路径 A 优先级高于路径 B：即便处于 [1.5s, 5.5s] 静默窗口，只要带内 pending_relay_alloc_claims
+    //    精确匹配，仍走路径 A（claimed_oob == false）且 0ms 即时认领
+    let q_prio = BoundedRelayIncomingQueue::new(4);
+    rt_ok.register_pending_relay_alloc("sid-inband-win".to_string(), now, Some(&q_prio));
+    q_prio.push_with_enqueued_at(make_alloc("sid-inband-win", "774686516", false), now);
+    let (claimed_a, guard_a, claimed_oob_a) = rt_ok
+        .try_pop_claimable_relay_alloc(&q_prio, now)
+        .expect("in-band pending claim must win immediately even during silent window");
+    assert!(!claimed_oob_a, "Path A must take precedence over Path B");
+    assert_eq!(claimed_a.session_id, "sid-inband-win");
+    drop(guard_a);
+}
+
+#[test]
+fn poll_path_switch_runtime_releases_silent_zombie_but_protects_healthy_direct() {
+    use super::mock::{build_hidpi_channel_host, TestHostMediaOverride, TestSessionLoopDeps};
+    use crate::switchable_transport::{SwitchHandle, TransportPathKind};
+    use rc_session::SessionClock;
+    use rc_types::Resolution;
+
+    let make_host_and_ctx = |silence: Duration| {
+        let clock: SessionClock = Arc::new(|| 10_000u32);
+        let fail_hevc = Arc::new(AtomicBool::new(false));
+        let (host, _in_tx, _out_rx) =
+            build_hidpi_channel_host(Arc::clone(&clock), 640, 360, 60, 60, fail_hevc);
+        let handle =
+            SwitchHandle::new_for_test_with_state(TransportPathKind::P2p, false, true, silence);
+        let bg_cancel = Arc::new(AtomicBool::new(false));
+        let sw_rt = HostSwitchRuntime {
+            handle: handle.clone(),
+            incoming: RelayIncoming {
+                session_id: "sess-zombie".to_string(),
+                peer_id: "774686516".to_string(),
+                ..RelayIncoming::default()
+            },
+            mtls_bundle: None,
+            require_mtls: false,
+            skip_p2p_for_proxy: false,
+            updates: Arc::new(BoundedHostUpdateQueue::new(16)),
+            disconnect_flag: Arc::new(AtomicBool::new(false)),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            active_relay_interrupt: Arc::new(Mutex::new(None)),
+            bg_cancel: Arc::clone(&bg_cancel),
+            signal_client: Arc::new(RwLock::new(None)),
+            reprobe_inflight: Arc::new(AtomicBool::new(false)),
+            relay_switch_inflight: Arc::new(AtomicBool::new(false)),
+            active_udp_workers: super::super::types::ActiveUdpWorkerTracker::new(),
+            initial_relay_used: true,
+            last_reprobe_started_at: None,
+            pending_relay_alloc_claims: std::collections::VecDeque::new(),
+            expired_relay_alloc_tombstones: std::collections::VecDeque::new(),
+        };
+        let media = TestHostMediaOverride {
+            native_res: Resolution::new(640, 360),
+            max_res: Resolution::new(640, 360),
+            auto_hidpi: false,
+            hevc_available: false,
+            encode_caps: rc_pipeline::default_codec_capabilities(false),
+            platform: None,
+        };
+        (
+            host,
+            TestSessionLoopDeps::new(clock),
+            media,
+            handle,
+            bg_cancel,
+            sw_rt,
+        )
+    };
+
+    // 1) 静默直连（2s >= 1.5s）遇非 RCSW 候选中止 -> 立即返回 true 释放僵尸旧会话
+    let (mut host1, mut deps1, media1, handle1, bg_cancel1, sw_rt1) =
+        make_host_and_ctx(Duration::from_millis(2_000));
+    handle1.mark_test_non_rcsw_candidate_aborted();
+    let mut ctx1 = deps1.make_ctx(&mut host1, media1);
+    ctx1.transport_kind = HostTransportKind::P2p;
+    ctx1.switch_rt = Some(sw_rt1);
+    assert!(
+        ctx1.poll_path_switch_runtime(),
+        "silent direct session must release zombie immediately on non-RCSW candidate abort"
+    );
+    assert!(bg_cancel1.load(Ordering::Acquire));
+    assert!(ctx1.drive_err.is_some());
+    assert!(
+        !handle1.take_non_rcsw_candidate_abort(),
+        "abort flag must be consumed once"
+    );
+
+    // 2) 健康直连（500ms < 1.5s）遇非 RCSW 候选中止 -> 保护活跃会话不断流，且消费清零标志
+    let (mut host2, mut deps2, media2, handle2, bg_cancel2, sw_rt2) =
+        make_host_and_ctx(Duration::from_millis(500));
+    handle2.mark_test_non_rcsw_candidate_aborted();
+    let mut ctx2 = deps2.make_ctx(&mut host2, media2);
+    ctx2.transport_kind = HostTransportKind::P2p;
+    ctx2.switch_rt = Some(sw_rt2);
+    assert!(
+        !ctx2.poll_path_switch_runtime(),
+        "healthy direct session must never break on rogue non-RCSW candidate"
+    );
+    assert!(!bg_cancel2.load(Ordering::Acquire));
+    assert!(ctx2.drive_err.is_none());
+    assert!(
+        !handle2.take_non_rcsw_candidate_abort(),
+        "abort flag must still be cleared on healthy direct session"
+    );
+}
+
+#[test]
+fn step_stall_guard_emits_on_threshold_and_early_return_and_is_silent_when_disabled() {
+    use super::super::session_loop::stall_guard::StepStallGuard;
+
+    let t0 = Instant::now();
+
+    // 1) 关闭调试日志时无论耗时多久均零输出
+    let mut emitted = Vec::new();
+    let mut g_off = StepStallGuard::start_at(false, t0);
+    g_off.set_exit("preempt_or_force_disconnect");
+    g_off.finish_at(t0 + Duration::from_secs(8), |line| {
+        emitted.push(line.to_string());
+    });
+    assert!(emitted.is_empty(), "disabled guard must emit nothing");
+
+    // 2) 开启但低于 50ms 阈值 -> 零输出
+    let mut g_fast = StepStallGuard::start_at(true, t0);
+    g_fast.finish_at(t0 + Duration::from_millis(49), |line| {
+        emitted.push(line.to_string());
+    });
+    assert!(emitted.is_empty(), "sub-50ms tick must not emit stall log");
+
+    // 3) 开启且提前返回超阈值（如 preempt_or_force_disconnect）-> 精确输出各段与 exit 原因，且 finish 幂等只输出一次
+    let mut g_stall = StepStallGuard::start_at(true, t0);
+    g_stall.set_exit("preempt_or_force_disconnect");
+    g_stall.finish_at(t0 + Duration::from_millis(7_070), |line| {
+        emitted.push(line.to_string());
+    });
+    // 再次 finish / Drop（模拟进入 wait_event 后析构）绝不重复输出
+    g_stall.finish_at(t0 + Duration::from_millis(9_000), |line| {
+        emitted.push(line.to_string());
+    });
+    drop(g_stall);
+    assert_eq!(emitted.len(), 1);
+    assert!(emitted[0].contains("total_ms=7070"));
+    assert!(emitted[0].contains("exit=preempt_or_force_disconnect"));
+    assert!(emitted[0].contains("tick_ms="));
+    assert!(emitted[0].contains("switch_ms="));
+    assert!(emitted[0].contains("preempt_ms="));
 }

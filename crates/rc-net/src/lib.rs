@@ -246,6 +246,15 @@ pub trait Transport: Send {
     fn remote_addr(&self) -> Option<SocketAddr> {
         None
     }
+
+    /// 底层媒体通道是否运行在可靠传输（如 TCP Relay / TCP P2P）之上。
+    ///
+    /// 返回 `true` 时，发送侧将豁免无意义的 XOR FEC 冗余（避免把本地发送队列淘汰率误判为网络丢包
+    /// 并触发冗余雪崩），并启用面向 TCP 队列水位的编码前背压（384 KiB），同时保持 `RelayBitrateController`
+    /// 256 KiB 降码机制正常生效。默认返回 `false`（UDP/QUIC 不可靠数据报）。
+    fn is_reliable_media(&self) -> bool {
+        false
+    }
 }
 
 /// 传输层发送侧 1Hz 对账诊断快照。

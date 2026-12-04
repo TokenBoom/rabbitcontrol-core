@@ -682,8 +682,12 @@ impl HostSession {
                             self.idr_requests_forwarded_total.saturating_add(1);
                     }
                 }
-                // 仅在非透传且具备实时 RTT 与 Pacer 的传输（QUIC）上启用编码前 12ms 排队背压（16–96 KiB）：
-                // 透传模式忽略 `tx_queue_congested`，跳过 `tx_queued_bytes()` 减少不必要的 Pacer 加锁。
+                // 仅在非透传模式下启用编码前队列背压：
+                // - QUIC（`has_live_rtt() == true`）：12ms 动态水位（16–96 KiB）或有在途 IDR 排队；
+                // - 可靠 TCP 媒体（`is_reliable_media() == true`，如 TCP Relay / TCP P2P）：
+                //   384 KiB 固定水位（严格高于 `RELAY_QUEUE_HIGH_BYTES = 256 KiB` 保证降码控制器正常触发，
+                //   又严格低于 `RELAY_TX_DATAGRAM_MAX_BYTES = 768 KiB` 杜绝撞顶硬弃包撕裂参考链）或有在途 IDR 排队。
+                const TCP_MEDIA_BACKPRESSURE_BYTES: usize = 384 * 1024;
                 let tx_congested = if is_passthrough {
                     false
                 } else {
@@ -691,9 +695,14 @@ impl HostSession {
                         .clamp(16 * 1024, 96 * 1024)
                         as usize;
                     self.transport.as_ref().is_some_and(|t| {
-                        t.has_live_rtt()
-                            && (t.tx_queued_bytes() >= tx_backpressure_threshold
-                                || queued_idr_bytes > 0)
+                        if t.has_live_rtt() {
+                            t.tx_queued_bytes() >= tx_backpressure_threshold || queued_idr_bytes > 0
+                        } else if t.is_reliable_media() {
+                            t.tx_queued_bytes() >= TCP_MEDIA_BACKPRESSURE_BYTES
+                                || queued_idr_bytes > 0
+                        } else {
+                            false
+                        }
                     })
                 };
                 let produced = match self.pipeline.as_mut() {
@@ -1069,7 +1078,22 @@ impl HostSession {
         } else {
             0.0
         };
+        // 保持 `last_tx_loss_rate` 如实反映底层最新队列淘汰/丢包采样，确保 `still_refine`
+        // 在可靠 TCP 队列拥塞时仍能通过 `transport_tx_loss_rate()` 及时暂停静帧细化。
         self.last_tx_loss_rate = sample;
+
+        // 可靠 TCP 媒体（TCP Relay / TCP P2P）底层自带重传保序，其 `tx_loss_rate()` 反映的是本地拥塞队列淘汰率而非
+        // 网络随机丢包；在此开启 XOR FEC 只会徒增带宽与拥塞雪崩，必须立即清零并豁免 FEC（切回 UDP 时亦干净起步）。
+        if self
+            .transport
+            .as_ref()
+            .is_some_and(|t| t.is_reliable_media())
+        {
+            self.fec_smoothed_loss = 0.0;
+            self.fec_active = false;
+            return 0.0;
+        }
+
         self.fec_smoothed_loss =
             LOSS_EMA_ALPHA * sample + (1.0 - LOSS_EMA_ALPHA) * self.fec_smoothed_loss;
         if self.fec_active {

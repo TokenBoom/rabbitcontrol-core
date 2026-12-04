@@ -167,6 +167,7 @@ pub(super) struct SwitchSharedState {
     pub(super) active_kind: Mutex<TransportPathKind>,
     pub(super) switch_capable: AtomicBool,
     pub(super) switch_inflight: AtomicBool,
+    pub(super) non_rcsw_candidate_aborted: AtomicBool,
     pub(super) pending_candidate: Mutex<Option<PendingCandidateRequest>>,
     pub(super) outbound_control: Mutex<VecDeque<Vec<u8>>>,
     pub(super) inbound_control: Mutex<VecDeque<Vec<u8>>>,
@@ -181,10 +182,19 @@ pub(super) struct SwitchSharedState {
 
 impl SwitchSharedState {
     pub(super) fn new(initial_kind: TransportPathKind) -> Self {
+        Self::new_with_anchor(initial_kind, false, Instant::now())
+    }
+
+    pub(super) fn new_with_anchor(
+        initial_kind: TransportPathKind,
+        switch_capable: bool,
+        anchor: Instant,
+    ) -> Self {
         Self {
             active_kind: Mutex::new(initial_kind),
-            switch_capable: AtomicBool::new(false),
+            switch_capable: AtomicBool::new(switch_capable),
             switch_inflight: AtomicBool::new(false),
+            non_rcsw_candidate_aborted: AtomicBool::new(false),
             pending_candidate: Mutex::new(None),
             outbound_control: Mutex::new(VecDeque::new()),
             inbound_control: Mutex::new(VecDeque::new()),
@@ -194,7 +204,7 @@ impl SwitchSharedState {
             switches_aborted: AtomicU64::new(0),
             candidate_rejected_security: AtomicU64::new(0),
             candidate_rejected_busy: AtomicU64::new(0),
-            anchor: Instant::now(),
+            anchor,
         }
     }
 
@@ -381,20 +391,10 @@ impl SwitchHandle {
         self.shared.candidate_rejected_busy.load(Ordering::Acquire)
     }
 
-    #[cfg(test)]
-    pub(crate) fn new_for_test(initial_kind: TransportPathKind, require_mtls: bool) -> Self {
-        Self {
-            shared: Arc::new(SwitchSharedState::new(initial_kind)),
-            require_mtls,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn push_test_path_event(&self, evt: SwitchPathEvent) {
+    /// 消费并清零「响应方候选通道收到非 `RCSW` 原始可靠帧（如对端全新 `ClientHello`）并即时中止」标志。
+    pub fn take_non_rcsw_candidate_abort(&self) -> bool {
         self.shared
-            .path_events
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_back(evt);
+            .non_rcsw_candidate_aborted
+            .swap(false, Ordering::AcqRel)
     }
 }

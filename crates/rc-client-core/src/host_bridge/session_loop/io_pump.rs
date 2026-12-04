@@ -157,7 +157,7 @@ impl SessionLoopCtx<'_> {
         }
     }
 
-    pub(super) fn poll_relay_bitrate(&mut self) {
+    pub(in crate::host_bridge) fn poll_relay_bitrate(&mut self) {
         let Some(ref mut ctrl) = self.relay_bitrate_ctrl else {
             return;
         };
@@ -625,10 +625,29 @@ impl SessionLoopCtx<'_> {
         }
     }
 
-    pub(super) fn poll_path_switch_runtime(&mut self) {
+    pub(in crate::host_bridge) fn poll_path_switch_runtime(&mut self) -> bool {
         let Some(ref mut sw_rt) = self.switch_rt else {
-            return;
+            return false;
         };
+        if sw_rt.handle.take_non_rcsw_candidate_abort()
+            && sw_rt.handle.active_kind().is_direct()
+            && sw_rt.handle.rx_silence() >= super::super::types::SILENT_DEGRADE_OOB_CLAIM_RX_SILENCE
+        {
+            if is_debug_log_enabled() {
+                log_p2p_event(
+                    DebugLogRole::Host,
+                    &sw_rt.incoming.session_id,
+                    "SWITCH",
+                    &format!(
+                        "action=non_rcsw_candidate_release_zombie rx_silence_ms={}",
+                        sw_rt.handle.rx_silence().as_millis(),
+                    ),
+                );
+            }
+            sw_rt.bg_cancel.store(true, Ordering::Release);
+            self.drive_err = Some("对端已发起新连接，释放静默旧会话".to_string());
+            return true;
+        }
         for ev in sw_rt.handle.drain_path_events() {
             let prev_kind = self.transport_kind;
             let was_tcp_rate_controlled = matches!(
@@ -753,17 +772,24 @@ impl SessionLoopCtx<'_> {
         }
 
         if let Some(relay_q) = self.incoming_relay {
-            if let Some((fresh_inc, inflight_guard)) =
+            if let Some((fresh_inc, inflight_guard, claimed_oob)) =
                 sw_rt.try_pop_claimable_relay_alloc(relay_q, now_ctrl)
             {
                 if is_debug_log_enabled() {
+                    let action = if claimed_oob {
+                        "relay_alloc_claimed_oob"
+                    } else {
+                        "relay_alloc_claimed"
+                    };
                     log_p2p_event(
                         DebugLogRole::Host,
                         &sw_rt.incoming.session_id,
                         "SWITCH",
                         &format!(
-                            "action=relay_alloc_claimed relay_sid={} peer={}",
-                            fresh_inc.session_id, fresh_inc.peer_id,
+                            "action={action} relay_sid={} peer={} rx_silence_ms={}",
+                            fresh_inc.session_id,
+                            fresh_inc.peer_id,
+                            sw_rt.handle.rx_silence().as_millis(),
                         ),
                     );
                 }
@@ -781,6 +807,7 @@ impl SessionLoopCtx<'_> {
                 );
             }
         }
+        false
     }
 
     /// 定期巡检远程强制断开与入站抢占候选；返回 `true` 表示主循环应立即 `break`。

@@ -220,6 +220,10 @@ impl Transport for E2eeRelayTransport {
     fn remote_addr(&self) -> Option<SocketAddr> {
         self.inner.remote_addr()
     }
+
+    fn is_reliable_media(&self) -> bool {
+        self.inner.is_reliable_media()
+    }
 }
 
 impl TcpRelayTransport {
@@ -422,6 +426,10 @@ impl Transport for TcpRelayTransport {
 
     fn remote_addr(&self) -> Option<SocketAddr> {
         Some(self.peer_addr)
+    }
+
+    fn is_reliable_media(&self) -> bool {
+        true
     }
 }
 

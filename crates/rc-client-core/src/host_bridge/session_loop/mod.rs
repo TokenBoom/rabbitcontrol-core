@@ -2,6 +2,7 @@ mod detached;
 mod display_ctrl_features;
 mod display_ctrl_media;
 mod io_pump;
+pub(super) mod stall_guard;
 mod sys_probe;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1093,6 +1094,7 @@ impl<'a> SessionLoopCtx<'a> {
     }
 
     fn step_streaming(&mut self, busy_lan_worker: Option<&BusyLanRejectWorker>) -> LoopControl {
+        let mut stall_guard = stall_guard::StepStallGuard::start();
         if let Some(worker) = busy_lan_worker {
             worker.set_active();
         }
@@ -1106,13 +1108,17 @@ impl<'a> SessionLoopCtx<'a> {
         let r = match self.host.tick(poll_budget) {
             Ok(r) => r,
             Err(e) => {
+                stall_guard.mark_tick();
+                stall_guard.set_exit("tick_err");
                 self.drive_err = Some(format!("会话运行异常: {e}"));
                 return LoopControl::Break;
             }
         };
         self.heartbeat_watchdog();
+        stall_guard.mark_tick();
 
         if r.closed.is_some() {
+            stall_guard.set_exit("closed");
             for (channel, mut payload) in self.host.drain_tool_messages() {
                 if channel == TOOL_CHANNEL_DISPLAY_CTRL {
                     match display_ctrl::decode_display_ctrl(&payload) {
@@ -1130,43 +1136,59 @@ impl<'a> SessionLoopCtx<'a> {
             return LoopControl::Break;
         }
         if self.host.state() != SessionState::Streaming {
+            stall_guard.set_exit("non_streaming");
             return LoopControl::Continue;
         }
 
         self.sync_controller_meta();
+        if self.poll_path_switch_runtime() {
+            stall_guard.mark_switch();
+            stall_guard.set_exit("non_rcsw_zombie_release");
+            return LoopControl::Break;
+        }
+        stall_guard.mark_switch();
         self.update_still_refine_on_tick(&r);
         self.check_encode_overload_fallback();
         self.poll_compute_bwe();
         self.poll_relay_bitrate();
         self.poll_audio_and_wallpaper();
+        stall_guard.mark_aux();
 
         // 剪贴板本机侧轮询已由 `HostSession::tick()` 内统一泵送，这里不再重复调用避免冗余 NSPasteboard 探测。
 
         // 2) 工具复用通道入站分发与终端核验/更新/文件入站泵。
         let mut tools_busy = self.dispatch_incoming_tools();
+        stall_guard.mark_tools_in();
 
         // 2.5) 接收后台唤醒结果并节流巡检被控端锁屏与采集挂起态（250ms），以及智能鼠标光标形状轮询（40ms）。
         self.poll_screen_state_and_wake();
         self.poll_cursor_shape();
+        stall_guard.mark_sys();
 
         // 3) & 4) 工具复用通道出站节流泵、静止补帧与系统音频泵。
         let audio_busy = self.flush_outgoing_tools_and_media(&mut tools_busy);
 
         self.poll_deferred_initial_pipeline();
+        stall_guard.mark_tools_out();
         if !self.host.is_media_paused()
             && !self.host.is_initial_pipeline_pending()
             && !self.host.has_pipeline()
         {
+            stall_guard.set_exit("pipeline_lost");
             self.drive_err = Some("硬件视频管线热重建失败且无法恢复，会话已终止".to_string());
             return LoopControl::Break;
         }
 
-        self.poll_path_switch_runtime();
         self.poll_debug_log_1s();
 
         if self.check_preempt_and_force_disconnect(false) {
+            stall_guard.mark_preempt();
+            stall_guard.set_exit("preempt_or_force_disconnect");
             return LoopControl::Break;
         }
+        stall_guard.mark_preempt();
+        // 在进入空闲 wait_event / thread::sleep 之前完成结算，严禁把正常休眠计入主循环卡顿。
+        stall_guard.finish();
 
         self.last_busy = r.busy || tools_busy || audio_busy;
         if !self.last_busy && self.host.state() == SessionState::Streaming {

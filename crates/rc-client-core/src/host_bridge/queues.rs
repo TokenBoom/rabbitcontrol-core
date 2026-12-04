@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -72,6 +72,7 @@ struct RelayIncomingQueueInner {
 /// 入站中继请求有界队列（满载丢最旧，符合铁律 1，且按 TTL 自动过滤过期令牌）。
 pub(super) struct BoundedRelayIncomingQueue {
     cap: usize,
+    queue_len: AtomicUsize,
     inner: Mutex<RelayIncomingQueueInner>,
 }
 
@@ -79,12 +80,24 @@ impl BoundedRelayIncomingQueue {
     pub(super) fn new(cap: usize) -> Self {
         Self {
             cap,
+            queue_len: AtomicUsize::new(0),
             inner: Mutex::new(RelayIncomingQueueInner {
                 queue: VecDeque::with_capacity(cap),
                 cancelled_sessions: VecDeque::new(),
                 peer_meta_cache: VecDeque::new(),
             }),
         }
+    }
+
+    #[inline]
+    fn sync_len(&self, q: &VecDeque<(Instant, RelayIncoming)>) {
+        self.queue_len.store(q.len(), Ordering::Release);
+    }
+
+    /// 无锁快检当前队列是否为空（供 500µs 主循环热切认领短路，零加锁）。
+    #[inline]
+    pub(super) fn is_empty_fast(&self) -> bool {
+        self.queue_len.load(Ordering::Acquire) == 0
     }
 
     pub(super) fn push(&self, item: RelayIncoming) {
@@ -142,6 +155,7 @@ impl BoundedRelayIncomingQueue {
         } else {
             q.push_back((enqueued_at, item));
         }
+        self.sync_len(q);
     }
 
     /// 标记 `session_id` 已取消并同步移除队列中尚未消费的同 `session_id` 条目。
@@ -156,6 +170,7 @@ impl BoundedRelayIncomingQueue {
             .retain(|(ts, _)| ts.elapsed() <= ttl);
         let before = inner.queue.len();
         inner.queue.retain(|(_, item)| item.session_id != sid);
+        self.sync_len(&inner.queue);
         let removed = inner.queue.len() < before;
         if !inner
             .cancelled_sessions
@@ -250,6 +265,7 @@ impl BoundedRelayIncomingQueue {
         while let Some(front) = deferred.pop_back() {
             q.push_front(front);
         }
+        self.sync_len(q);
         picked
     }
 
@@ -258,6 +274,7 @@ impl BoundedRelayIncomingQueue {
         inner
             .queue
             .retain(|(enqueued_at, _)| enqueued_at.elapsed() <= ttl);
+        self.sync_len(&inner.queue);
         inner
             .cancelled_sessions
             .retain(|(ts, _)| ts.elapsed() <= ttl);
@@ -267,31 +284,36 @@ impl BoundedRelayIncomingQueue {
     }
 
     /// 单锁扫描并弹出首条匹配谓词的同对端、非接管 `RelayReady` (`is_relay_alloc == true`) 条目，
-    /// 仅在确实命中后才调用 `acquire_guard` 获取热切并发守卫（空队列零堆分配、零原子翻转）。
-    pub(super) fn pop_matching_relay_alloc_with_guard<G>(
+    /// 将入队时间戳 `enqueued_at` 传给谓词，且仅在确实命中后才调用 `acquire_guard` 获取热切并发守卫
+    /// （空队列零堆分配、零原子翻转）。TTL 判定统一使用传入 `now`，保障确定性单测与时钟一致。
+    pub(super) fn pop_matching_relay_alloc_with_enqueued_and_guard<G>(
         &self,
         peer_id: &str,
+        now: Instant,
         ttl: Duration,
-        matches_sid: impl Fn(&str) -> bool,
+        matches: impl Fn(&str, Instant) -> bool,
         acquire_guard: impl FnOnce() -> Option<G>,
     ) -> Option<(RelayIncoming, G)> {
-        if peer_id.is_empty() {
+        if peer_id.is_empty() || self.is_empty_fast() {
             return None;
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let q = &mut inner.queue;
         if q.is_empty() {
+            self.sync_len(q);
             return None;
         }
-        q.retain(|(enqueued_at, _)| enqueued_at.elapsed() <= ttl);
-        let pos = q.iter().position(|(_, item)| {
+        q.retain(|(enqueued_at, _)| now.saturating_duration_since(*enqueued_at) <= ttl);
+        self.sync_len(q);
+        let pos = q.iter().position(|(enqueued_at, item)| {
             item.is_relay_alloc
                 && !item.takeover
                 && item.peer_id == peer_id
-                && matches_sid(&item.session_id)
+                && matches(&item.session_id, *enqueued_at)
         })?;
         let guard = acquire_guard()?;
         let (_, item) = q.remove(pos)?;
+        self.sync_len(q);
         Some((item, guard))
     }
 
@@ -302,12 +324,13 @@ impl BoundedRelayIncomingQueue {
         ttl: Duration,
         matches_sid: impl Fn(&str) -> bool,
     ) {
-        if peer_id.is_empty() {
+        if peer_id.is_empty() || self.is_empty_fast() {
             return;
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let q = &mut inner.queue;
         if q.is_empty() {
+            self.sync_len(q);
             return;
         }
         q.retain(|(enqueued_at, item)| {
@@ -319,6 +342,7 @@ impl BoundedRelayIncomingQueue {
                 && item.peer_id == peer_id
                 && matches_sid(&item.session_id))
         });
+        self.sync_len(q);
     }
 
     pub(super) fn purge_for_peer_before(
@@ -332,6 +356,7 @@ impl BoundedRelayIncomingQueue {
             enqueued_at.elapsed() <= ttl
                 && (peer_device_id != Some(item.peer_id.as_str()) || *enqueued_at >= cutoff)
         });
+        self.sync_len(&inner.queue);
     }
 
     /// 主动清理当前 LAN / mTLS LAN 会话初始宽限期内到达的同对端陈旧 `PunchCoord`（`!is_relay_alloc`），
@@ -353,6 +378,7 @@ impl BoundedRelayIncomingQueue {
                     && !item.is_relay_alloc
                     && *enqueued_at <= lan_grace_cutoff)
         });
+        self.sync_len(&inner.queue);
     }
 
     pub(super) fn has_pending_takeover_or_same_peer(

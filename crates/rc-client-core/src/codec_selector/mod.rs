@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rc_encode::Codec;
 use rc_pipeline::{ChromaSubsampling, CodecCapability, LatencyTier, RefinementCapability};
@@ -31,6 +31,9 @@ pub const HARDWARE_CAPS_CACHE_SCHEMA_VERSION: u32 = 1;
 
 /// 硬件能力磁盘缓存文件允许的最大字节数（256 KiB，防止异常超大文件或 DoS 拖慢启动）。
 pub const MAX_HARDWARE_CAPS_CACHE_BYTES: u64 = 256 * 1024;
+
+/// 硬件能力缓存落盘遗留 `.tmp.*` 孤儿临时文件的安全清扫年龄门槛（5 分钟），避免误删并发写入中的活跃临时文件。
+const STALE_HARDWARE_CAPS_TMP_MAX_AGE: Duration = Duration::from_secs(300);
 
 /// 弱网带宽阈值（8 Mbps）：低于该值或处于中继链路时偏向压缩率更高的 `AV1(SCC) > HEVC > H264`。
 pub const WEAK_NETWORK_BITRATE_BPS: u32 = 8_000_000;
@@ -136,11 +139,63 @@ pub fn load_hardware_caps_cache(
     Some(entry)
 }
 
+/// 按 `<file_stem>.tmp.` 前缀安全清扫陈旧孤儿临时文件（跳过目录、符号链接与时钟倒拨/未来 mtime）。
+pub(crate) fn sweep_stale_tmp_files_at(cache_path: &Path, max_age: Duration, now: SystemTime) {
+    let Some(parent) = cache_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return;
+    };
+    let Some(stem) = cache_path.file_stem().and_then(|s| s.to_str()) else {
+        return;
+    };
+    if stem.is_empty() {
+        return;
+    }
+    let prefix = format!("{stem}.tmp.");
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(&prefix) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        let Ok(age) = now.duration_since(modified) else {
+            continue;
+        };
+        if age >= max_age {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+fn sweep_stale_tmp_files(cache_path: &Path) {
+    sweep_stale_tmp_files_at(
+        cache_path,
+        STALE_HARDWARE_CAPS_TMP_MAX_AGE,
+        SystemTime::now(),
+    );
+}
+
 /// 将硬件能力缓存条目以原子临时文件 + `rename` 方式写入磁盘（零半写损坏窗口）。
 pub fn save_hardware_caps_cache(path: &Path, entry: &HardwareCapsCacheEntry) -> Result<(), String> {
     let bytes =
         serde_json::to_vec_pretty(entry).map_err(|e| format!("序列化硬件能力缓存失败: {e}"))?;
-    config_paths::write_private_file(path, &bytes)
+    config_paths::write_private_file(path, &bytes)?;
+    sweep_stale_tmp_files(path);
+    Ok(())
 }
 
 /// 非阻塞后台硬件能力探测与内存/磁盘缓存管理器。
@@ -154,8 +209,9 @@ pub struct HardwareCapsStore {
 }
 
 impl HardwareCapsStore {
-    /// 启动时从磁盘加载匹配当前 `key` 的缓存条目（未命中时内存为空，不阻塞探测）。
+    /// 启动时从磁盘加载匹配当前 `key` 的缓存条目（未命中时内存为空，不阻塞探测），并顺带清扫陈旧孤儿 `.tmp.*`。
     pub fn new_from_disk(path: PathBuf, key: HardwareCapsCacheKey) -> Self {
+        sweep_stale_tmp_files(&path);
         let initial = load_hardware_caps_cache(&path, &key);
         Self {
             path,
@@ -235,7 +291,12 @@ fn process_hw_caps_store() -> &'static HardwareCapsStore {
 }
 
 /// 触发进程级后台硬件能力探测（非阻塞，适合在应用启动或空闲时调用）。
+///
+/// 若当前进程尚未注册真实平台硬件提供者（如纯测试进程），直接返回 `false` 绝不写盘污染共享缓存。
 pub fn trigger_default_hardware_caps_probe() -> bool {
+    if !rc_pipeline::has_platform_provider() {
+        return false;
+    }
     process_hw_caps_store().trigger_background_probe(|| {
         (
             rc_pipeline::platform_encode_capabilities(),
@@ -247,7 +308,7 @@ pub fn trigger_default_hardware_caps_probe() -> bool {
 
 /// 非阻塞读取本机编码能力（建连热路径只读缓存；未命中时返回零耗时默认能力并异步触发后台探测，绝不阻塞首帧）。
 pub fn cached_or_platform_encode_caps(prefer_hardware: bool) -> Vec<CodecCapability> {
-    if !prefer_hardware {
+    if !prefer_hardware || !rc_pipeline::has_platform_provider() {
         return rc_pipeline::default_software_codec_capabilities();
     }
     if let Some(entry) = process_hw_caps_store().cached_snapshot() {
@@ -261,7 +322,7 @@ pub fn cached_or_platform_encode_caps(prefer_hardware: bool) -> Vec<CodecCapabil
 
 /// 非阻塞读取本机解码能力（建连热路径只读缓存；未命中时返回零耗时默认能力并异步触发后台探测，绝不阻塞首帧）。
 pub fn cached_or_platform_decode_caps(prefer_hardware: bool) -> Vec<CodecCapability> {
-    if !prefer_hardware {
+    if !prefer_hardware || !rc_pipeline::has_platform_provider() {
         return rc_pipeline::default_software_codec_capabilities();
     }
     if let Some(entry) = process_hw_caps_store().cached_snapshot() {
@@ -275,7 +336,7 @@ pub fn cached_or_platform_decode_caps(prefer_hardware: bool) -> Vec<CodecCapabil
 
 /// 非阻塞读取本机静帧细化能力（建连热路径只读缓存；未命中时异步触发后台探测并返回默认不支持）。
 pub fn cached_or_platform_refinement_caps(prefer_hardware: bool) -> RefinementCapability {
-    if !prefer_hardware {
+    if !prefer_hardware || !rc_pipeline::has_platform_provider() {
         return RefinementCapability::default();
     }
     if let Some(entry) = process_hw_caps_store().cached_snapshot() {

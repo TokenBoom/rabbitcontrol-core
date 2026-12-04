@@ -296,6 +296,9 @@ impl SwitchableTransport {
         } else {
             req.stage_timeout.max(Duration::from_secs(8))
         };
+        self.shared
+            .non_rcsw_candidate_aborted
+            .store(false, Ordering::Release);
         self.candidate = Some(req.candidate.transport);
         self.switch_state = SwitchState::HealthProbing {
             switch_id,
@@ -667,6 +670,21 @@ impl SwitchableTransport {
                         }
                         _ => {}
                     }
+                } else if matches!(
+                    self.switch_state,
+                    SwitchState::HealthProbing {
+                        as_initiator: false,
+                        ..
+                    }
+                ) {
+                    // 合法热切候选在 SwitchCommit 前双方仅交换 RCSW 封装帧；若响应方探活阶段收到未封装原始
+                    // Reliable 帧（例如对端已放弃热切并经中继发起全新 ClientHello 会话），立即中止回滚并
+                    // 通知上层，避免空等 8s 探活超时。
+                    self.shared
+                        .non_rcsw_candidate_aborted
+                        .store(true, Ordering::Release);
+                    self.abort_switch_and_rollback();
+                    return CandEventOutcome::Aborted;
                 }
             }
             NetEvent::ReliableUrgent(bytes) => {

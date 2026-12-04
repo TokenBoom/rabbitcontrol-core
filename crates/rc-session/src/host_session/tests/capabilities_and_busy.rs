@@ -820,3 +820,197 @@ fn stamp_and_track_datagrams_preserves_odd_packet_fec_recovery() {
     assert_eq!(recovered.seq, FrameSeq(101));
     assert_eq!(recovered.data, payload);
 }
+
+#[test]
+fn reliable_tcp_media_exempts_fec_and_enables_384k_backpressure_above_256k_relay_threshold() {
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+
+    struct ReliableTcpMockTransport {
+        inner: MockTransport,
+        reliable: Arc<AtomicBool>,
+        loss_bits: Arc<AtomicU32>,
+        queued_bytes: Arc<AtomicUsize>,
+        queued_idr_bytes: Arc<AtomicUsize>,
+    }
+
+    impl Transport for ReliableTcpMockTransport {
+        fn send_datagram(&mut self, data: &[u8]) -> Result<()> {
+            self.inner.send_datagram(data)
+        }
+        fn send_reliable(&mut self, data: &[u8]) -> Result<()> {
+            self.inner.send_reliable(data)
+        }
+        fn send_reliable_urgent(&mut self, data: &[u8]) -> Result<()> {
+            self.inner.send_reliable_urgent(data)
+        }
+        fn poll(&mut self, timeout: Duration) -> Result<Vec<NetEvent>> {
+            self.inner.poll(timeout)
+        }
+        fn stats(&self) -> rc_net::NetStats {
+            rc_net::NetStats {
+                loss_rate: f32::from_bits(self.loss_bits.load(Ordering::Relaxed)),
+                ..rc_net::NetStats::default()
+            }
+        }
+        fn has_live_rtt(&self) -> bool {
+            false
+        }
+        fn is_reliable_media(&self) -> bool {
+            self.reliable.load(Ordering::Acquire)
+        }
+        fn tx_loss_rate(&self) -> f32 {
+            f32::from_bits(self.loss_bits.load(Ordering::Acquire))
+        }
+        fn tx_queued_bytes(&self) -> usize {
+            self.queued_bytes.load(Ordering::Acquire)
+        }
+        fn tx_queued_idr_bytes(&self) -> usize {
+            self.queued_idr_bytes.load(Ordering::Acquire)
+        }
+    }
+
+    let reliable = Arc::new(AtomicBool::new(false));
+    let loss_bits = Arc::new(AtomicU32::new(0.99_f32.to_bits()));
+    let queued_bytes = Arc::new(AtomicUsize::new(0));
+    let queued_idr_bytes = Arc::new(AtomicUsize::new(0));
+    let mut mock = MockTransport::new();
+    mock.deliver_reliable(&hello_msg(caps(), proto::AuthMethod::None));
+    let t_host = ReliableTcpMockTransport {
+        inner: mock,
+        reliable: Arc::clone(&reliable),
+        loss_bits: Arc::clone(&loss_bits),
+        queued_bytes: Arc::clone(&queued_bytes),
+        queued_idr_bytes: Arc::clone(&queued_idr_bytes),
+    };
+
+    let (inj, _events) = RecordingInjector::new();
+    let enc = Box::new(
+        rc_encode::FakeEncoder::with_tuning(
+            rc_encode::EncoderConfig {
+                resolution: rc_types::Resolution::new(64, 64),
+                fps: 30,
+                bitrate_bps: 4_000_000,
+                ..rc_encode::EncoderConfig::default()
+            },
+            100,
+            6_000,
+        )
+        .expect("fake enc"),
+    );
+    let mut host = HostSession::with_parts(
+        host_cfg(Box::new(inj)),
+        Box::new(t_host),
+        fake_capture(FakeContent::Dynamic),
+        enc,
+        zero_clock(),
+    )
+    .expect("with_parts");
+    host.handshake().expect("handshake");
+
+    // 1) UDP 不可靠路径且丢包 99% -> FEC 正常激活
+    for _ in 0..5 {
+        let _ = host.update_fec_loss_rate();
+    }
+    assert!(
+        host.fec_active(),
+        "UDP unreliable path must enable FEC on loss"
+    );
+
+    // 2) 切换到可靠 TCP 媒体（is_reliable_media == true）：即便 tx_loss_rate() == 0.99，
+    //    update_fec_loss_rate() 必须立即清零 FEC 并保持 fec_active == false，
+    //    同时 transport_tx_loss_rate() 仍如实保留 ~0.99 供 still_refine 暂停静帧细化！
+    reliable.store(true, Ordering::Release);
+    for _ in 0..10 {
+        let eff = host.update_fec_loss_rate();
+        assert_eq!(eff, 0.0, "reliable TCP media must always exempt FEC");
+        assert!(!host.fec_active());
+        assert_eq!(host.fec_smoothed_loss(), 0.0);
+        assert!(
+            (host.transport_tx_loss_rate() - 0.99).abs() < 1e-4,
+            "transport_tx_loss_rate must preserve live TCP queue drop ratio for still_refine, got {}",
+            host.transport_tx_loss_rate()
+        );
+    }
+
+    // 2b) 从可靠 TCP 切回洁净 UDP（loss = 0.0）：干净从 0.0 起步，不残留 TCP 队列淘汰率
+    reliable.store(false, Ordering::Release);
+    loss_bits.store(0.0_f32.to_bits(), Ordering::Release);
+    let eff_udp = host.update_fec_loss_rate();
+    assert_eq!(eff_udp, 0.0);
+    assert!(!host.fec_active());
+    assert_eq!(host.fec_smoothed_loss(), 0.0);
+    assert_eq!(host.transport_tx_loss_rate(), 0.0);
+    // 切回可靠 TCP 继续验证 384 KiB 编码前背压
+    reliable.store(true, Ordering::Release);
+
+    // 3) 先送出首帧 IDR（保证后续为非 IDR P 帧）
+    for _ in 0..20 {
+        let r = host.tick(Duration::ZERO).expect("tick idr");
+        if r.datagrams_sent > 0 {
+            break;
+        }
+        host.pipeline().wait_event(Duration::from_millis(5));
+    }
+    let bp_base = host
+        .pipeline_diag_snapshot()
+        .expect("diag")
+        .tx_backpressure_drops;
+
+    // 4) TCP 排队 300 KiB（位于 256 KiB 降码门槛与 384 KiB 背压门槛之间）：
+    //    不得拦截编码，使 RelayBitrateController 能观测 >256 KiB 正常降码
+    queued_bytes.store(300 * 1024, Ordering::Release);
+    for _ in 0..20 {
+        let r = host.tick(Duration::ZERO).expect("tick 300k");
+        if r.datagrams_sent > 0 {
+            break;
+        }
+        host.pipeline().wait_event(Duration::from_millis(5));
+    }
+    assert_eq!(
+        host.pipeline_diag_snapshot()
+            .expect("diag")
+            .tx_backpressure_drops,
+        bp_base,
+        "300 KiB (< 384 KiB) must not trigger pre-encode backpressure so RelayBitrateController can step down"
+    );
+
+    // 5) TCP 排队达到 384 KiB：必须触发编码前背压让路，防止撞顶 768 KiB 狂丢包撕裂参考链
+    queued_bytes.store(384 * 1024, Ordering::Release);
+    let mut bp_after_384k = bp_base;
+    for _ in 0..20 {
+        let _ = host.tick(Duration::ZERO).expect("tick 384k");
+        bp_after_384k = host
+            .pipeline_diag_snapshot()
+            .expect("diag")
+            .tx_backpressure_drops;
+        if bp_after_384k > bp_base {
+            break;
+        }
+        host.pipeline().wait_event(Duration::from_millis(5));
+    }
+    assert!(
+        bp_after_384k > bp_base,
+        "384 KiB queued on reliable TCP media must trigger pre-encode backpressure"
+    );
+
+    // 6) TCP 排队回落至 100 KiB 但有在途 IDR 字节（queued_idr_bytes > 0）：同样拦截非 IDR P 帧
+    queued_bytes.store(100 * 1024, Ordering::Release);
+    queued_idr_bytes.store(120 * 1024, Ordering::Release);
+    let mut bp_after_idr = bp_after_384k;
+    for _ in 0..20 {
+        let _ = host.tick(Duration::ZERO).expect("tick queued idr");
+        bp_after_idr = host
+            .pipeline_diag_snapshot()
+            .expect("diag")
+            .tx_backpressure_drops;
+        if bp_after_idr > bp_after_384k {
+            break;
+        }
+        host.pipeline().wait_event(Duration::from_millis(5));
+    }
+    assert!(
+        bp_after_idr > bp_after_384k,
+        "queued_idr_bytes > 0 on reliable TCP media must pause non-IDR P-frame encode"
+    );
+    host.close(ByeReason::Normal).expect("close");
+}

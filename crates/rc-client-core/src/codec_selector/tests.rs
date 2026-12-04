@@ -803,3 +803,89 @@ fn codec_selection_pref_wire_serde_preserved_and_negotiator_has_no_storm() {
         "tripped AV1 must NOT be re-selected on OfficeClear pref update"
     );
 }
+
+#[test]
+fn unregistered_platform_provider_short_circuits_default_hw_caps_read_and_write() {
+    // 单元测试进程未注册真实 PlatformMediaProvider：既不得启动后台探测写盘，也不得读取宿主机共享缓存
+    assert!(
+        !rc_pipeline::has_platform_provider(),
+        "rc-client-core unit test process must not have a registered hardware provider"
+    );
+    assert!(
+        !trigger_default_hardware_caps_probe(),
+        "unregistered process must not spawn background probe or pollute shared disk cache"
+    );
+    let sw_expected = rc_pipeline::default_software_codec_capabilities();
+    assert_eq!(cached_or_platform_encode_caps(true), sw_expected);
+    assert_eq!(cached_or_platform_decode_caps(true), sw_expected);
+    assert_eq!(
+        cached_or_platform_refinement_caps(true),
+        RefinementCapability::default()
+    );
+}
+
+#[test]
+fn sweep_stale_tmp_files_removes_old_orphans_and_preserves_fresh_future_and_symlinks() {
+    use std::fs;
+    use std::time::{Duration, SystemTime};
+
+    let dir = std::env::temp_dir().join(format!(
+        "rc-hw-caps-sweep-test-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+
+    let cache_path = dir.join("custom-caps-cache.json");
+    let stale_tmp = dir.join("custom-caps-cache.tmp.12345.deadbeef");
+    let unrelated_tmp = dir.join("other-file.tmp.12345.deadbeef");
+    let target_file = dir.join("do-not-delete-target.txt");
+    fs::write(&cache_path, b"{}").expect("write cache");
+    fs::write(&stale_tmp, b"orphan").expect("write stale tmp");
+    fs::write(&unrelated_tmp, b"other").expect("write unrelated");
+    fs::write(&target_file, b"keep").expect("write target");
+
+    #[cfg(unix)]
+    let symlink_tmp = dir.join("custom-caps-cache.tmp.99999.symlink");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target_file, &symlink_tmp).expect("create symlink");
+
+    // 1) 活跃窗口（age = 60s < 300s）：不得误删任何 .tmp.* 文件
+    let now_fresh = SystemTime::now() + Duration::from_secs(60);
+    sweep_stale_tmp_files_at(&cache_path, Duration::from_secs(300), now_fresh);
+    assert!(stale_tmp.exists(), "fresh tmp (<5min) must be preserved");
+
+    // 2) 时钟倒拨 / 未来 mtime（now < modified，duration_since 返回 Err）：按 fail-closed 跳过
+    if let Some(now_past) = SystemTime::now().checked_sub(Duration::from_secs(600)) {
+        sweep_stale_tmp_files_at(&cache_path, Duration::from_secs(300), now_past);
+        assert!(
+            stale_tmp.exists(),
+            "clock skew / future mtime must fail-closed and preserve tmp"
+        );
+    }
+
+    // 3) 超过 5 分钟（age >= 300s）：仅删除匹配 <file_stem>.tmp.* 的常规孤儿文件，
+    //    保留主缓存文件、其他前缀文件与 symlink（及其指向目标）。
+    let now_stale = SystemTime::now() + Duration::from_secs(600);
+    sweep_stale_tmp_files_at(&cache_path, Duration::from_secs(300), now_stale);
+    assert!(
+        !stale_tmp.exists(),
+        "stale orphan matching <file_stem>.tmp.* must be removed"
+    );
+    assert!(cache_path.exists(), "main cache file must be preserved");
+    assert!(
+        unrelated_tmp.exists(),
+        "unrelated .tmp.* prefix must be preserved"
+    );
+    assert!(target_file.exists(), "symlink target must never be deleted");
+    #[cfg(unix)]
+    assert!(
+        fs::symlink_metadata(&symlink_tmp).is_ok(),
+        "symlink matching .tmp.* must not be deleted or followed"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

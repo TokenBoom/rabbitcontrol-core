@@ -231,6 +231,10 @@ impl Transport for SwitchableTransport {
     fn remote_addr(&self) -> Option<std::net::SocketAddr> {
         self.active.remote_addr()
     }
+
+    fn is_reliable_media(&self) -> bool {
+        self.active.is_reliable_media()
+    }
 }
 
 impl Drop for SwitchableTransport {

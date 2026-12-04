@@ -382,4 +382,8 @@ impl Transport for P2pHeldTransport {
     fn remote_addr(&self) -> Option<std::net::SocketAddr> {
         self.conn.remote_addr()
     }
+
+    fn is_reliable_media(&self) -> bool {
+        self.conn.is_reliable_media()
+    }
 }

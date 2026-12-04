@@ -362,4 +362,8 @@ impl Transport for TcpP2pConnection {
     fn remote_addr(&self) -> Option<SocketAddr> {
         self.transport.remote_addr()
     }
+
+    fn is_reliable_media(&self) -> bool {
+        self.transport.is_reliable_media()
+    }
 }

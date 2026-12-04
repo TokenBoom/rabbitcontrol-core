@@ -31,6 +31,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
+/// 高刷（>=90fps）重型 IDR 刚解码出队后的有界排空尾窗（80ms，使用注入 `now_us` 时钟）：
+/// 防止刚用到 `+2` 瞬时恢复缓冲（6/8）时 IDR 一离队就悬崖跌落回 (4, 6) 在下一 P 帧立刻触发 `q_drop`；
+/// 队列自然回落至 `<= 4`、时钟回拨或超过 80ms 立即硬收口回 (4, 6)，严守铁律 1 与铁律 4。
+const HIGH_FPS_IDR_BURST_DRAIN_TAIL_US: u32 = 80_000;
+
 /// 控制端热切解码器失败或收到无法解码的编解码器时向上层上报的结构化诊断事件。
 ///
 /// 上层（如 `session_bridge`）通过 [`ControllerPipeline::take_decode_failure`] 消费后，
@@ -72,6 +77,7 @@ enum ControllerExecMode {
         failed_codec_code: Arc<AtomicU8>,
         displayed: Arc<AtomicU64>,
         in_flight_len: Arc<AtomicUsize>,
+        idr_in_flight: Arc<AtomicUsize>,
         worker: Option<JoinHandle<()>>,
     },
 }
@@ -136,6 +142,8 @@ pub struct ControllerPipeline {
     chain_broken_us_total: u64,
     /// 当前断链开始时刻（非断链时为 `None`）。
     chain_broken_since: Option<Instant>,
+    /// 高刷（>=90fps）最近一次观测到在途/排队 IDR 的注入时间戳（微秒），驱动有界 80ms 排空尾窗。
+    idr_burst_cushion_since_us: Option<u32>,
 }
 
 /// 控制端管线 1Hz 帧级对账诊断快照。
@@ -195,7 +203,7 @@ impl ControllerPipeline {
         let stream_resolution = Arc::new(AtomicU64::new(pack_resolution(cfg.resolution)));
         let active_codec = cfg.codec;
         let async_queue_cap = if cfg.fps >= 90 {
-            4
+            6
         } else {
             ASYNC_DECODE_QUEUE_CAP
         };
@@ -214,6 +222,7 @@ impl ControllerPipeline {
             let failed_codec_code = Arc::new(AtomicU8::new(0));
             let displayed = Arc::new(AtomicU64::new(0));
             let in_flight_len = Arc::new(AtomicUsize::new(0));
+            let idr_in_flight = Arc::new(AtomicUsize::new(0));
 
             let worker = spawn_decode_worker(
                 cfg.clone(),
@@ -230,6 +239,7 @@ impl ControllerPipeline {
                 Arc::clone(&failed_codec_code),
                 Arc::clone(&displayed),
                 Arc::clone(&in_flight_len),
+                Arc::clone(&idr_in_flight),
                 Arc::clone(&clock),
                 Arc::clone(&swap_factory),
             )?;
@@ -244,6 +254,7 @@ impl ControllerPipeline {
                 failed_codec_code,
                 displayed,
                 in_flight_len,
+                idr_in_flight,
                 worker: Some(worker),
             }
         } else {
@@ -290,6 +301,7 @@ impl ControllerPipeline {
             async_queue_dropped_p: 0,
             chain_broken_us_total: 0,
             chain_broken_since: None,
+            idr_burst_cushion_since_us: None,
         })
     }
 
@@ -319,6 +331,9 @@ impl ControllerPipeline {
             return;
         }
         self.cfg.fps = fps;
+        if fps < 90 {
+            self.idr_burst_cushion_since_us = None;
+        }
         let max_concurrent = if fps >= 90 {
             3
         } else {
@@ -363,6 +378,9 @@ impl ControllerPipeline {
     }
 
     fn set_chain_broken(&mut self, broken: bool) {
+        if broken {
+            self.idr_burst_cushion_since_us = None;
+        }
         update_chain_broken_state(
             &mut self.async_chain_broken,
             &mut self.chain_broken_since,
@@ -699,6 +717,7 @@ impl ControllerPipeline {
                 decoder_waiting_keyframe,
                 failed_codec_code,
                 in_flight_len,
+                idr_in_flight,
                 ..
             } => {
                 let received_ts = Timestamp(now_us);
@@ -738,15 +757,34 @@ impl ControllerPipeline {
                     kind,
                     codec,
                 };
-                let (async_queue_cap, async_total_cap) = if self.cfg.fps >= 90 {
-                    (4usize, 6usize)
-                } else {
-                    (ASYNC_DECODE_QUEUE_CAP, ASYNC_DECODE_TOTAL_CAP)
-                };
                 let dropped_frames: Vec<(FrameSeq, Timestamp, Timestamp)> = {
                     let (lock, cv) = &**slot;
                     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                     let cur_in_flight = in_flight_len.load(Ordering::Acquire);
+                    let (async_queue_cap, async_total_cap) = if self.cfg.fps >= 90 {
+                        let idr_active = kind == FrameKind::Idr
+                            || idr_in_flight.load(Ordering::Acquire) > 0
+                            || guard.iter().any(|f| f.kind == FrameKind::Idr);
+                        if idr_active {
+                            self.idr_burst_cushion_since_us = Some(now_us);
+                            (6usize, 8usize)
+                        } else if let Some(since_us) = self.idr_burst_cushion_since_us {
+                            let expired = now_us < since_us
+                                || now_us.saturating_sub(since_us)
+                                    >= HIGH_FPS_IDR_BURST_DRAIN_TAIL_US;
+                            if guard.len().saturating_add(cur_in_flight) <= 4 || expired {
+                                self.idr_burst_cushion_since_us = None;
+                                (4usize, 6usize)
+                            } else {
+                                (6usize, 8usize)
+                            }
+                        } else {
+                            (4usize, 6usize)
+                        }
+                    } else {
+                        self.idr_burst_cushion_since_us = None;
+                        (ASYNC_DECODE_QUEUE_CAP, ASYNC_DECODE_TOTAL_CAP)
+                    };
                     let mut dropped = Vec::new();
                     if kind == FrameKind::Idr {
                         while let Some(prev) = guard.pop_front() {
@@ -776,6 +814,7 @@ impl ControllerPipeline {
                     if kind != FrameKind::Idr {
                         self.async_queue_dropped_p =
                             self.async_queue_dropped_p.saturating_add(dropped_count);
+                        self.idr_burst_cushion_since_us = None;
                         update_chain_broken_state(
                             &mut self.async_chain_broken,
                             &mut self.chain_broken_since,
@@ -1002,5 +1041,7 @@ fn update_chain_broken_state(
     }
 }
 
+#[cfg(test)]
+mod idr_cushion_tests;
 #[cfg(test)]
 mod tests;

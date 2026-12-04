@@ -2969,3 +2969,119 @@ fn switchable_transport_drop_flushes_paused_reliable_bye_to_peer() {
         "peer must receive buffered reliable Bye flushed by SwitchableTransport::drop"
     );
 }
+
+#[test]
+fn responder_candidate_aborts_immediately_on_non_rcsw_reliable_frame_without_waiting_8s() {
+    let (init_c, init_h, _, _) = make_duplex_pair(false, false);
+    let (mut sw_c, h_c) =
+        SwitchableTransport::new(init_c, Role::Controller, TransportPathKind::P2p, false);
+    let (mut sw_h, h_h) =
+        SwitchableTransport::new(init_h, Role::Host, TransportPathKind::P2p, false);
+
+    for _ in 0..20 {
+        let _ = sw_c.poll(Duration::from_millis(1)).unwrap();
+        let _ = sw_h.poll(Duration::from_millis(1)).unwrap();
+        if h_c.is_switch_capable() && h_h.is_switch_capable() {
+            break;
+        }
+    }
+    assert!(h_c.is_switch_capable() && h_h.is_switch_capable());
+    assert!(!h_h.take_non_rcsw_candidate_abort());
+
+    // 模拟被控端经带外路径将一条新 Relay 挂载为响应方候选，而对端发来的是非 RCSW 原始 ClientHello
+    let (mut raw_client, cand_h, _, _) = make_duplex_pair(false, false);
+    h_h.accept_switch_candidate(CandidateTransport {
+        transport: cand_h,
+        kind: TransportPathKind::Relay,
+        mtls_verified: false,
+        peer_cert_fingerprint: None,
+    })
+    .unwrap();
+    let _ = sw_h.poll(Duration::from_millis(1)).unwrap();
+    assert!(h_h.is_switch_inflight());
+
+    raw_client
+        .send_reliable(b"raw-client-hello-not-rcsw-frame")
+        .unwrap();
+
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(200);
+    while Instant::now() < deadline && h_h.is_switch_inflight() {
+        let _ = sw_h.poll(Duration::from_millis(2)).unwrap();
+    }
+    assert!(
+        !h_h.is_switch_inflight(),
+        "responder must immediately abort candidate upon non-RCSW Reliable frame instead of waiting 8s"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "abort must happen immediately, elapsed={:?}",
+        started.elapsed()
+    );
+    assert_eq!(h_h.switches_aborted(), 1);
+    assert_eq!(h_h.switches_committed(), 0);
+    assert_eq!(h_h.active_kind(), TransportPathKind::P2p);
+    assert!(
+        h_h.take_non_rcsw_candidate_abort(),
+        "take_non_rcsw_candidate_abort must report true once"
+    );
+    assert!(
+        !h_h.take_non_rcsw_candidate_abort(),
+        "second take_non_rcsw_candidate_abort must return false"
+    );
+
+    // 活跃原 P2P 通道仍毫发无损（健康直连不会被误断）
+    sw_c.send_reliable(b"still-alive-on-p2p").unwrap();
+    let mut got_active = false;
+    let check_deadline = Instant::now() + Duration::from_millis(200);
+    while Instant::now() < check_deadline && !got_active {
+        for ev in sw_h.poll(Duration::from_millis(2)).unwrap() {
+            if ev == NetEvent::Reliable(b"still-alive-on-p2p".to_vec()) {
+                got_active = true;
+            }
+        }
+    }
+    assert!(
+        got_active,
+        "original active P2P must remain intact after candidate abort"
+    );
+}
+
+impl SwitchHandle {
+    pub(crate) fn new_for_test(initial_kind: TransportPathKind, require_mtls: bool) -> Self {
+        Self::new_for_test_with_state(initial_kind, require_mtls, false, Duration::ZERO)
+    }
+
+    pub(crate) fn new_for_test_with_state(
+        initial_kind: TransportPathKind,
+        require_mtls: bool,
+        switch_capable: bool,
+        rx_silence: Duration,
+    ) -> Self {
+        let anchor = Instant::now()
+            .checked_sub(rx_silence)
+            .unwrap_or_else(Instant::now);
+        Self {
+            shared: Arc::new(SwitchSharedState::new_with_anchor(
+                initial_kind,
+                switch_capable,
+                anchor,
+            )),
+            require_mtls,
+        }
+    }
+
+    pub(crate) fn push_test_path_event(&self, evt: SwitchPathEvent) {
+        self.shared
+            .path_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(evt);
+    }
+
+    pub(crate) fn mark_test_non_rcsw_candidate_aborted(&self) {
+        self.shared
+            .non_rcsw_candidate_aborted
+            .store(true, Ordering::Release);
+    }
+}
