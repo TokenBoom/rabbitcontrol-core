@@ -591,10 +591,22 @@ pub(in crate::session_bridge) fn collect_lan_candidate_addrs(
 ) -> Vec<SocketAddr> {
     let mut out = Vec::new();
     let mut probe_targets = Vec::new();
-    if let Some(addr) = cfg.lan_direct_addr {
-        out.push(addr);
-        probe_targets.push(addr);
+    for addr in cfg
+        .lan_direct_addr
+        .into_iter()
+        .chain(cfg.lan_direct_addrs.iter().copied())
+    {
+        if addr.port() == 0 {
+            continue;
+        }
+        if !out.contains(&addr) {
+            out.push(addr);
+        }
+        if !probe_targets.contains(&addr) {
+            probe_targets.push(addr);
+        }
     }
+    let has_explicit_lan = !out.is_empty();
     // 当未配置同局域网显式直连地址且双方同族公网 IP 已确认不同时，直接跳过 RFC 1918 `/24` 猜测，
     // 消除跨网 `192.168.1.0/24` 地址重名造成的黑洞等待；跨地址族返回 `None` 时不误杀。
     let self_pubs: Vec<&str> = grant.self_public_addr.as_deref().into_iter().collect();
@@ -604,9 +616,8 @@ pub(in crate::session_bridge) fn collect_lan_candidate_addrs(
         .into_iter()
         .chain(grant.peer_public_addrs.iter().map(String::as_str))
         .collect();
-    if cfg.lan_direct_addr.is_none()
-        && crate::nat::same_public_ip_any(&self_pubs, &peer_pubs) == Some(false)
-    {
+    let same_pub = crate::nat::same_public_ip_any(&self_pubs, &peer_pubs);
+    if !has_explicit_lan && same_pub == Some(false) {
         return out;
     }
     if let Ok(relay_addr) = grant.relay_addr.parse::<SocketAddr>() {
@@ -616,6 +627,7 @@ pub(in crate::session_bridge) fn collect_lan_candidate_addrs(
     }
     let local_ips = lan_discovery::detect_local_interface_ips_for_targets(&probe_targets);
     let local_v4s = local_ips.ipv4s;
+    let mut cross_subnet_private_fallbacks = Vec::new();
     for raw in &grant.peer_lan_addrs {
         let Ok(addr) = raw.parse::<SocketAddr>() else {
             continue;
@@ -626,17 +638,31 @@ pub(in crate::session_bridge) fn collect_lan_candidate_addrs(
         if !lan_discovery::is_usable_lan_ipv4(peer_ip) {
             continue;
         }
+        let candidate = SocketAddr::new(
+            std::net::IpAddr::V4(peer_ip),
+            crate::bridge_shared::DEFAULT_HOST_PORT,
+        );
         let same_subnet = local_v4s
             .iter()
             .any(|local_ip| peer_ip.octets()[..3] == local_ip.octets()[..3]);
         if same_subnet {
-            let candidate = SocketAddr::new(
-                std::net::IpAddr::V4(peer_ip),
-                crate::bridge_shared::DEFAULT_HOST_PORT,
-            );
             if !out.contains(&candidate) {
                 out.push(candidate);
             }
+        } else if same_pub == Some(true)
+            && peer_ip.is_private()
+            && !out.contains(&candidate)
+            && !cross_subnet_private_fallbacks.contains(&candidate)
+            && cross_subnet_private_fallbacks.len() < 2
+        {
+            // 同公网出口下的跨 `/24` 企业局域网（如 `/16`、`/22` 或多 VLAN）在 AP 隔离禁用多播时，
+            // 保留至多 2 个私网兜底候选交由 Happy Eyeballs 300ms 并发探测。
+            cross_subnet_private_fallbacks.push(candidate);
+        }
+    }
+    for candidate in cross_subnet_private_fallbacks {
+        if !out.contains(&candidate) {
+            out.push(candidate);
         }
     }
     out

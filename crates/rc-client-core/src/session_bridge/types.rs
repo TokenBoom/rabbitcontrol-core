@@ -149,9 +149,12 @@ pub struct UiSessionConfig {
     /// 同账号本人自控 `OwnerTicket` 签名器（存在时向被控端发起免密免审批 PoP 鉴权）。
     #[serde(skip)]
     pub owner_signer: Option<Arc<dyn OwnerTicketSigner>>,
-    /// 局域网多播发现命中的同局域网被控端直连地址（三阶路由 Tier 1 `UDP LAN` 优先探测）。
+    /// 局域网发现命中的同局域网被控端首选直连地址（三阶路由 Tier 1 `UDP LAN` 优先探测；保留以向后兼容）。
     #[serde(default)]
     pub lan_direct_addr: Option<SocketAddr>,
+    /// 局域网多源/多网卡发现命中的全部直连候选地址（与 `lan_direct_addr` 合并去重后进入 Happy Eyeballs 并发探测）。
+    #[serde(default)]
+    pub lan_direct_addrs: Vec<SocketAddr>,
     /// 可选信令客户端句柄（供运行期 `P2P -> Relay` 降级在初始 60s `relay_token` 过期后向服务端申请新 `RelayReady`）。
     #[serde(skip)]
     pub signal_client: Option<Arc<SignalClientHandle>>,
@@ -194,6 +197,7 @@ impl Default for UiSessionConfig {
             owner_grant: None,
             owner_signer: None,
             lan_direct_addr: None,
+            lan_direct_addrs: Vec::new(),
             signal_client: None,
             target_device_id: None,
             self_device_id: None,
@@ -237,6 +241,7 @@ impl fmt::Debug for UiSessionConfig {
             .field("has_owner_grant", &self.owner_grant.is_some())
             .field("has_owner_signer", &self.owner_signer.is_some())
             .field("lan_direct_addr", &self.lan_direct_addr)
+            .field("lan_direct_addrs", &self.lan_direct_addrs)
             .field("has_signal_client", &self.signal_client.is_some())
             .field("target_device_id", &self.target_device_id)
             .field("self_device_id", &self.self_device_id)

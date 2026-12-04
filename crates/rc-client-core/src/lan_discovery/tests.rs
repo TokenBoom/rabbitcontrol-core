@@ -1,4 +1,10 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::Duration;
+
 use super::*;
+
+#[path = "tests_mdns.rs"]
+mod tests_mdns;
 
 #[test]
 fn beacon_roundtrip_and_truncation() {

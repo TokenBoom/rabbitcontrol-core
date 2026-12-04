@@ -1,544 +1,177 @@
-//! 局域网设备发现（基于 `std::net::UdpSocket` + `socket2` 端口复用多播信标）。
+//! 局域网设备发现引擎（Bonjour / mDNS-SD + 强化版多网卡 `RCBC v1` 多播 + 宿主外部注入三源融合）。
 //!
 //! 本模块**严禁引入 `tauri` 类型**，全模块 `#![deny(unsafe_code)]`；
 //! 状态管理 [`PeerTable`] 遵循铁律 4（所有时间由调用方注入 `now_ms: u64`），
 //! 便于离线确定性单测。
 //!
-//! # 二进制信标格式
-//!
-//! ```text
-//! [0..4]   magic:       b"RCBC"
-//! [4]      version:     u8 = 1
-//! [5..13]  instance_id: u64 LE
-//! [13..15] listen_port: u16 LE
-//! [15]     flags:       u8 (bit0 = requires_password)
-//! [16]     name_len:    u8 (<= 64)
-//! [17..]   name:        UTF-8 字节（精确 name_len 字节）
-//! [可选尾部] did_len:   u8 (= 9，仅当存在合法 9 位数字设备码时附带)
-//! [可选尾部] device_id: 9 字节 ASCII 数字
-//! ```
+//! # 双栈兼容与 Apple 合规设计
+//! - **iOS**：通过 [`LanDiscoveryConfig::passive_only`] 关闭原始 UDP 多播与内置 mDNS 套接字，
+//!   由 Swift 宿主调用 Apple 官方 Bonjour 系统 API（`NWBrowser` + `dnssd`）发现 `_rabbitcontrol._udp`
+//!   并经 [`LanDiscoveryHandle::upsert_external_peer`] 注入统一 [`PeerTable`]，零 `multicast` 特殊授权；
+//! - **macOS**：`rc-platform-macos` 通过 [`register_mdns_provider`] 注入系统 `mDNSResponder`（`dns_sd.h`）
+//!   提供者，同时保留多网卡 `RCBC v1` 兼容老端；
+//! - **Windows / Linux / Android**：未注册原生 [`MdnsProvider`] 时自动启用内置纯安全 Rust RFC 6762/6763
+//!   mDNS-SD 引擎并与多网卡 `RCBC v1` 双栈并跑；Android 宿主亦可通过外部注入口叠加系统 `NsdManager`。
 
 #![deny(unsafe_code)]
 
-use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
-#[cfg(target_os = "macos")]
-use std::process::Command;
+use std::any::Any;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use socket2::{Domain, Protocol, SockRef, Socket, Type};
+mod beacon;
+mod iface_probe;
+mod mdns;
+mod mdns_builtin;
+mod multicast;
+mod peer_table;
 
-/// 局域网信标魔数。
-pub const BEACON_MAGIC: &[u8; 4] = b"RCBC";
+pub use beacon::{
+    decode_beacon, encode_beacon, encode_beacon_query, is_beacon_query, Beacon, BEACON_HEADER_LEN,
+    BEACON_MAGIC, BEACON_QUERY_MAGIC, BEACON_VERSION, DEFAULT_PEER_TTL_MS, FLAG_REQUIRES_PASSWORD,
+    MAX_BEACON_NAME_LEN, MULTICAST_ADDR, MULTICAST_PORT,
+};
+pub use iface_probe::{
+    detect_local_interface_ips, detect_local_interface_ips_for_targets, detect_local_lan_ipv4,
+    detect_local_lan_ipv4_for_targets, discover_local_lan_ipv4s, is_usable_lan_ipv4,
+    local_hostname, LocalInterfaceIps,
+};
+pub use mdns::{
+    decode_mdns_txt_record, encode_mdns_txt_record, format_mdns_instance_name,
+    format_mdns_synthetic_hostname, parse_mdns_instance_name, register_mdns_provider, MdnsEvent,
+    MdnsEventCallback, MdnsProvider, MdnsServiceRecord, ParsedMdnsTxt, MDNS_DOMAIN,
+    MDNS_MULTICAST_ADDR, MDNS_PORT, MDNS_SERVICE_FULL_TYPE, MDNS_SERVICE_TYPE, MDNS_TXT_VERSION,
+};
+pub use peer_table::{
+    is_acceptable_mdns_addr, DiscoverySource, ExternalLanPeer, LanPeer, PeerTable,
+    MAX_ADDRS_PER_PEER, MAX_PEERS,
+};
 
-/// 当前信标协议版本。
-pub const BEACON_VERSION: u8 = 1;
+use beacon::is_valid_beacon_device_id;
+use mdns::{current_mdns_os_tag, registered_mdns_provider};
+use mdns_builtin::BuiltinMdnsHandle;
+use multicast::run_discovery_loop;
 
-/// 信标固定头部长度（字节）：4 + 1 + 8 + 2 + 1 + 1 = 17。
-pub const BEACON_HEADER_LEN: usize = 17;
+#[cfg(test)]
+use iface_probe::{
+    parse_linux_ip_addr_show, parse_macos_ifconfig_output, parse_proc_if_inet6,
+    parse_windows_ipconfig_output,
+};
+#[cfg(test)]
+use multicast::DiscoverySocket;
 
-/// 设备名称编码字节上限（UTF-8 字符边界安全截断）。
-pub const MAX_BEACON_NAME_LEN: usize = 64;
-
-/// 标志位 bit 0：被控端是否启用访问密码。
-pub const FLAG_REQUIRES_PASSWORD: u8 = 0x01;
-
-/// 局域网多播组地址（本地管理段 `239.255.77.77`）。
-pub const MULTICAST_ADDR: Ipv4Addr = Ipv4Addr::new(239, 255, 77, 77);
-
-/// 局域网多播端口。
-pub const MULTICAST_PORT: u16 = 19999;
-
-/// 默认信标广播周期。
-const BROADCAST_INTERVAL: Duration = Duration::from_millis(1_500);
-
-/// 接收超时分片（兼顾低功耗、`clear_and_refresh()` 切网快速响应与 `stop()` 快速回收）。
-const RECV_POLL_TIMEOUT: Duration = Duration::from_millis(100);
-
-/// 多播网卡复检周期（检测局域网 IP 变化或补做首次加入失败的重试，U-M4）。
-const MULTICAST_IFACE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
-
-/// 默认局域网节点过期 TTL（毫秒；4 倍广播周期）。
-pub const DEFAULT_PEER_TTL_MS: u64 = 6_000;
-
-/// 9 位数字设备码固定长度。
-const BEACON_DEVICE_ID_LEN: usize = 9;
-
-/// 校验是否为合法的 9 位纯 ASCII 数字设备码。
-fn is_valid_beacon_device_id(id: &str) -> bool {
-    id.len() == BEACON_DEVICE_ID_LEN && id.bytes().all(|b| b.is_ascii_digit())
+/// 局域网发现句柄运行配置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LanDiscoveryConfig {
+    /// 是否启用传统 `RCBC v1` UDP 多播通道（`239.255.77.77:19999`；iOS 应设为 `false`）。
+    pub enable_legacy_multicast: bool,
+    /// 是否启用 mDNS-SD（优先使用已注册的平台 [`MdnsProvider`]，未注册时回退内置纯 Rust 引擎；iOS 应设为 `false`）。
+    pub enable_mdns: bool,
+    /// 是否在冷启动与切网时发送 5 字节 `RCBQ v1` 主动探测加速发现。
+    pub enable_active_probe: bool,
 }
 
-/// 解码后的局域网信标载荷。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Beacon {
-    /// 发送方随机实例 ID（用于过滤自身回环包与节点去重）。
-    pub instance_id: u64,
-    /// 被控端监听的 QUIC 端口。
-    pub listen_port: u16,
-    /// 是否启用了访问密码。
-    pub requires_password: bool,
-    /// 设备可读名称（编码上限 64 UTF-8 字节）。
-    pub name: String,
-    /// 可选 9 位纯数字设备码（用于局域网设备无缝回退中继连接）。
-    pub device_id: Option<String>,
-}
-
-/// 局域网发现的在线被控端节点（经 IPC 推送/拉取至前端列表）。
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct LanPeer {
-    /// 对端实例 ID。
-    pub instance_id: u64,
-    /// 对端设备可读名称。
-    pub name: String,
-    /// 对端直连地址（`ip:port`）。
-    pub addr: String,
-    /// 对端是否需要密码。
-    pub requires_password: bool,
-    /// 对端可选 9 位数字设备码。
-    pub device_id: Option<String>,
-}
-
-/// 将 `s` 按 UTF-8 字符边界安全截断至不超过 `max_bytes` 字节。
-fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
-
-/// 编码局域网信标为纯二进制报文。
-///
-/// 设备名超过 [`MAX_BEACON_NAME_LEN`] 字节时自动在 UTF-8 字符边界截断；
-/// 仅当 `device_id` 为合法 9 位数字时附带向后兼容尾部段。
-pub fn encode_beacon(beacon: &Beacon) -> Vec<u8> {
-    let name = truncate_utf8(&beacon.name, MAX_BEACON_NAME_LEN);
-    let name_bytes = name.as_bytes();
-    let flags = if beacon.requires_password {
-        FLAG_REQUIRES_PASSWORD
-    } else {
-        0
-    };
-    let valid_device_id = beacon
-        .device_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| is_valid_beacon_device_id(s));
-    let tail_len = if valid_device_id.is_some() {
-        1 + BEACON_DEVICE_ID_LEN
-    } else {
-        0
-    };
-    let mut out = Vec::with_capacity(BEACON_HEADER_LEN + name_bytes.len() + tail_len);
-    out.extend_from_slice(BEACON_MAGIC);
-    out.push(BEACON_VERSION);
-    out.extend_from_slice(&beacon.instance_id.to_le_bytes());
-    out.extend_from_slice(&beacon.listen_port.to_le_bytes());
-    out.push(flags);
-    out.push(name_bytes.len() as u8);
-    out.extend_from_slice(name_bytes);
-    if let Some(did) = valid_device_id {
-        out.push(BEACON_DEVICE_ID_LEN as u8);
-        out.extend_from_slice(did.as_bytes());
-    }
-    out
-}
-
-/// 解码局域网信标（严格校验魔数、版本、精确长度、名称上限与合法 UTF-8；兼容无尾部设备码的旧版 v1 报文）。
-pub fn decode_beacon(buf: &[u8]) -> Option<Beacon> {
-    if buf.len() < BEACON_HEADER_LEN {
-        return None;
-    }
-    if &buf[0..4] != BEACON_MAGIC {
-        return None;
-    }
-    if buf[4] != BEACON_VERSION {
-        return None;
-    }
-    let instance_id = u64::from_le_bytes(buf[5..13].try_into().ok()?);
-    let listen_port = u16::from_le_bytes(buf[13..15].try_into().ok()?);
-    let flags = buf[15];
-    let name_len = usize::from(buf[16]);
-    if name_len > MAX_BEACON_NAME_LEN {
-        return None;
-    }
-    let name_end = BEACON_HEADER_LEN + name_len;
-    if buf.len() < name_end {
-        return None;
-    }
-    let name = std::str::from_utf8(&buf[BEACON_HEADER_LEN..name_end])
-        .ok()?
-        .to_string();
-    let device_id = if buf.len() == name_end {
-        None
-    } else if buf.len() == name_end + 1 + BEACON_DEVICE_ID_LEN
-        && usize::from(buf[name_end]) == BEACON_DEVICE_ID_LEN
-    {
-        let did = std::str::from_utf8(&buf[name_end + 1..]).ok()?;
-        if !is_valid_beacon_device_id(did) {
-            return None;
-        }
-        Some(did.to_string())
-    } else {
-        return None;
-    };
-    Some(Beacon {
-        instance_id,
-        listen_port,
-        requires_password: (flags & FLAG_REQUIRES_PASSWORD) != 0,
-        name,
-        device_id,
-    })
-}
-
-/// 节点表内部条目。
-#[derive(Debug, Clone)]
-struct PeerEntry {
-    peer: LanPeer,
-    last_seen_ms: u64,
-}
-
-/// 局域网在线节点表（纯确定性状态机，所有时间戳由调用方注入 `now_ms`，铁律 4）。
-#[derive(Debug, Clone)]
-pub struct PeerTable {
-    self_instance_id: u64,
-    entries: BTreeMap<u64, PeerEntry>,
-}
-
-impl PeerTable {
-    /// 构造空节点表，指定本机 `self_instance_id` 以过滤自身回环广播。
-    pub fn new(self_instance_id: u64) -> Self {
+impl Default for LanDiscoveryConfig {
+    fn default() -> Self {
         Self {
-            self_instance_id,
-            entries: BTreeMap::new(),
+            enable_legacy_multicast: true,
+            enable_mdns: true,
+            enable_active_probe: true,
         }
     }
-
-    /// 插入或刷新一条局域网节点记录；自动忽略自身回环包与端口为 0 的无效包。
-    pub fn upsert(&mut self, peer_ip: IpAddr, beacon: Beacon, now_ms: u64) {
-        if beacon.instance_id == self.self_instance_id || beacon.listen_port == 0 {
-            return;
-        }
-        let addr = SocketAddr::new(peer_ip, beacon.listen_port).to_string();
-        let peer = LanPeer {
-            instance_id: beacon.instance_id,
-            name: beacon.name,
-            addr,
-            requires_password: beacon.requires_password,
-            device_id: beacon.device_id,
-        };
-        self.entries.insert(
-            beacon.instance_id,
-            PeerEntry {
-                peer,
-                last_seen_ms: now_ms,
-            },
-        );
-    }
-
-    /// 按注入时间 `now_ms` 淘汰超时未刷新（`now_ms - last_seen_ms >= ttl_ms`）的节点。
-    pub fn prune(&mut self, now_ms: u64, ttl_ms: u64) {
-        self.entries
-            .retain(|_, entry| now_ms.saturating_sub(entry.last_seen_ms) < ttl_ms);
-    }
-
-    /// 立刻清空所有已缓存的局域网节点（用于切网后清除旧网段缓存）。
-    pub fn clear(&mut self) {
-        self.entries.clear();
-    }
-
-    /// 导出当前在线节点快照（按名称、地址、实例 ID 稳定排序）。
-    pub fn snapshot(&self) -> Vec<LanPeer> {
-        let mut peers: Vec<LanPeer> = self.entries.values().map(|e| e.peer.clone()).collect();
-        peers.sort_by(|a, b| {
-            a.name
-                .cmp(&b.name)
-                .then_with(|| a.addr.cmp(&b.addr))
-                .then_with(|| a.instance_id.cmp(&b.instance_id))
-        });
-        peers
-    }
-
-    /// 按 9 位设备码（允许空格/短横线）查询最近活跃的局域网直连地址，供三阶路由优先尝试 `UDP LAN`。
-    pub fn lookup_addr(&self, device_id: &str) -> Option<SocketAddr> {
-        let normalized = crate::server_config::parse_device_id_input(device_id)?;
-        self.entries
-            .values()
-            .filter(|entry| entry.peer.device_id.as_deref() == Some(normalized.as_str()))
-            .max_by_key(|entry| (entry.last_seen_ms, entry.peer.instance_id))
-            .and_then(|entry| entry.peer.addr.parse::<SocketAddr>().ok())
-    }
 }
 
-/// 默认路由探测目标（RFC 5737 TEST-NET-1 与公共路由），用于兜底探测本机出向局域网 IPv4。
-const DEFAULT_ROUTE_PROBE_TARGETS: [SocketAddrV4; 2] = [
-    SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 9),
-    SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 80),
-];
-
-/// 判断 IPv4 地址是否为可向对端通告的本机局域网候选地址（排除未指定、回环、多播、链路本地、广播与代理 Fake-IP `198.18.0.0/15`）。
-pub fn is_usable_lan_ipv4(ip: Ipv4Addr) -> bool {
-    !ip.is_unspecified()
-        && !ip.is_loopback()
-        && !ip.is_multicast()
-        && !ip.is_link_local()
-        && !ip.is_broadcast()
-        && !crate::net_iface::is_proxy_fake_tun_ipv4(ip)
-}
-
-fn probe_route_local_ipv4(target: SocketAddrV4) -> Option<Ipv4Addr> {
-    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.connect(target).ok()?;
-    match sock.local_addr().ok()?.ip().to_canonical() {
-        IpAddr::V4(ip) if is_usable_lan_ipv4(ip) => Some(ip),
-        _ => None,
-    }
-}
-
-/// 探测本机出向局域网 IPv4 地址列表（纯标准库 UDP `connect` 路由表查询，发送 0 个报文）。
-///
-/// 先按顺序探测 `preferred_targets`（将 IPv4-mapped IPv6 规范化为 IPv4，跳过未指定/回环/多播/纯 IPv6 目标），
-/// 再探测默认路由目标 `192.0.2.1:9`（RFC 5737 TEST-NET-1）与 `8.8.8.8:80`；
-/// 返回经 [`is_usable_lan_ipv4`] 过滤并按探测顺序去重后的本机源 IPv4 列表。
-pub fn discover_local_lan_ipv4s(preferred_targets: &[SocketAddr]) -> Vec<Ipv4Addr> {
-    let mut out = Vec::new();
-    let mut push_unique = |target: SocketAddrV4| {
-        if let Some(ip) = probe_route_local_ipv4(target) {
-            if is_usable_lan_ipv4(ip) && !out.contains(&ip) {
-                out.push(ip);
-            }
-        }
-    };
-
-    for target in preferred_targets {
-        let v4_target = match target.ip().to_canonical() {
-            IpAddr::V4(v4) if !v4.is_unspecified() && !v4.is_loopback() && !v4.is_multicast() => {
-                let port = if target.port() == 0 { 9 } else { target.port() };
-                SocketAddrV4::new(v4, port)
-            }
-            _ => continue,
-        };
-        push_unique(v4_target);
-    }
-
-    for default_target in DEFAULT_ROUTE_PROBE_TARGETS {
-        push_unique(default_target);
-    }
-
-    out
-}
-
-/// 按给定目标列表探测首选本机出向局域网 IPv4 地址（纯标准库 UDP `connect` 路由表查询，发送 0 个报文）。
-pub fn detect_local_lan_ipv4_for_targets(preferred_targets: &[SocketAddr]) -> Option<Ipv4Addr> {
-    discover_local_lan_ipv4s(preferred_targets)
-        .into_iter()
-        .next()
-}
-
-/// 探测本机出向局域网 IPv4 地址（纯标准库 UDP `connect` 路由表查询，发送 0 个报文）。
-pub fn detect_local_lan_ipv4() -> Option<Ipv4Addr> {
-    detect_local_lan_ipv4_for_targets(&[])
-}
-
-/// 本机所有 UP 非回环网卡上的可用直连 IP 集合（多网卡/VPN IPv4 + 全球单播 IPv6）。
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct LocalInterfaceIps {
-    /// 可用于局域网/VPN 直连或候选通告的 IPv4 地址列表（首选出向路由排在最前，已去重）。
-    pub ipv4s: Vec<Ipv4Addr>,
-    /// 全球单播 IPv6 地址列表（仅保留 `2000::/3`，过滤 `::1` / `fe80::/10` / `fc00::/7` / `::`）。
-    pub global_ipv6s: Vec<Ipv6Addr>,
-}
-
-const DEFAULT_V6_ROUTE_PROBE_TARGETS: [Ipv6Addr; 2] = [
-    Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888),
-    Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111),
-];
-
-fn push_unique_global_v6(out: &mut Vec<Ipv6Addr>, ip: Ipv6Addr) {
-    if crate::nat::is_global_unicast_ipv6(ip) && !out.contains(&ip) {
-        out.push(ip);
-    }
-}
-
-fn probe_route_local_ipv6(target: SocketAddrV6) -> Option<Ipv6Addr> {
-    let sock = UdpSocket::bind("[::]:0").ok()?;
-    sock.connect(target).ok()?;
-    match sock.local_addr().ok()?.ip().to_canonical() {
-        IpAddr::V6(v6) if crate::nat::is_global_unicast_ipv6(v6) => Some(v6),
-        _ => None,
-    }
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn parse_macos_ifconfig_output(stdout: &str) -> LocalInterfaceIps {
-    let ifaces = crate::net_iface::parse_macos_ifconfig_verbose(stdout);
-    let snap = crate::net_iface::build_interface_snapshot(ifaces, None);
-    let (ipv4s, global_ipv6s) = crate::net_iface::rank_candidate_ips(&snap, &[], &[]);
-    LocalInterfaceIps {
-        ipv4s,
-        global_ipv6s,
-    }
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn parse_linux_ip_addr_show(stdout: &str) -> LocalInterfaceIps {
-    let ifaces = crate::net_iface::parse_linux_ip_addr_show(stdout, None);
-    let snap = crate::net_iface::build_interface_snapshot(ifaces, None);
-    let (ipv4s, global_ipv6s) = crate::net_iface::rank_candidate_ips(&snap, &[], &[]);
-    LocalInterfaceIps {
-        ipv4s,
-        global_ipv6s,
-    }
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn parse_proc_if_inet6(content: &str) -> Vec<Ipv6Addr> {
-    let mut out = Vec::new();
-    for line in content.lines() {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 6 {
-            continue;
-        }
-        let hex = cols[0].trim();
-        let ifname = cols[5].trim();
-        if hex.len() != 32 || ifname == "lo" {
-            continue;
-        }
-        // scope == "00" 表示 global scope，过滤链路本地/回环；flags bit 0x20 (IFA_F_DEPRECATED) 忽略已废弃地址
-        let flags = u8::from_str_radix(cols[4], 16).unwrap_or(0);
-        if (flags & 0x20) != 0 {
-            continue;
-        }
-        let mut raw = [0u8; 16];
-        let mut ok = true;
-        for (i, byte_slot) in raw.iter_mut().enumerate() {
-            let start = i * 2;
-            match u8::from_str_radix(&hex[start..start + 2], 16) {
-                Ok(b) => *byte_slot = b,
-                Err(_) => {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        if ok {
-            push_unique_global_v6(&mut out, Ipv6Addr::from(raw));
+impl LanDiscoveryConfig {
+    /// 纯被动融合模式（不打开任何原始 UDP 多播或 5353 套接字，专供 iOS 搭配 `NWBrowser` + `dnssd` 外部注入）。
+    pub const fn passive_only() -> Self {
+        Self {
+            enable_legacy_multicast: false,
+            enable_mdns: false,
+            enable_active_probe: false,
         }
     }
-    out
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn parse_windows_ipconfig_output(stdout: &str) -> LocalInterfaceIps {
-    let ifaces = crate::net_iface::parse_windows_ipconfig(stdout);
-    let snap = crate::net_iface::build_interface_snapshot(ifaces, None);
-    let (ipv4s, global_ipv6s) = crate::net_iface::rank_candidate_ips(&snap, &[], &[]);
-    LocalInterfaceIps {
-        ipv4s,
-        global_ipv6s,
-    }
-}
-
-/// 枚举本机全部 UP 非回环网卡上的可用 IPv4（含多网卡/VPN 网段）与全球单播 IPv6（`2000::/3`）。
-///
-/// 全实现基于纯安全 Rust（`#![deny(unsafe_code)]`、零第三方 crate），依托 [`crate::net_iface`]
-/// 四层网卡发现与排序：剔除代理 Fake-IP TUN（`198.18.0.0/15`）及容器/虚拟机/内部桥接接口，
-/// 优先保留物理网卡（首选出向/同子网优先）并次选真实 Overlay VPN，同时自动过滤回环、未指定、
-/// 链路本地、IPv6 ULA（`fc00::/7`）与多播/广播地址。
-pub fn detect_local_interface_ips_for_targets(
-    preferred_targets: &[SocketAddr],
-) -> LocalInterfaceIps {
-    let preferred_v4s = discover_local_lan_ipv4s(preferred_targets);
-
-    let mut preferred_v6s = Vec::new();
-    for target in preferred_targets {
-        if let IpAddr::V6(v6) = target.ip().to_canonical() {
-            if !v6.is_unspecified() && !v6.is_loopback() && !v6.is_multicast() {
-                let port = if target.port() == 0 { 9 } else { target.port() };
-                if let Some(src) = probe_route_local_ipv6(SocketAddrV6::new(v6, port, 0, 0)) {
-                    push_unique_global_v6(&mut preferred_v6s, src);
-                }
-            }
-        }
-    }
-    for v6_probe in DEFAULT_V6_ROUTE_PROBE_TARGETS {
-        if let Some(src) = probe_route_local_ipv6(SocketAddrV6::new(v6_probe, 80, 0, 0)) {
-            push_unique_global_v6(&mut preferred_v6s, src);
-        }
-    }
-
-    let snapshot = crate::net_iface::discover_interfaces();
-    let (ipv4s, global_ipv6s) =
-        crate::net_iface::rank_candidate_ips(&snapshot, &preferred_v4s, &preferred_v6s);
-
-    LocalInterfaceIps {
-        ipv4s,
-        global_ipv6s,
-    }
-}
-
-/// 枚举本机全部 UP 非回环网卡上的可用 IPv4（含多网卡/VPN 网段）与全球单播 IPv6。
-pub fn detect_local_interface_ips() -> LocalInterfaceIps {
-    detect_local_interface_ips_for_targets(&[])
-}
-
-/// 获取本机可读设备名（优先 macOS `scutil`，次选 `HOSTNAME` 环境变量，兜底 `"本机 Mac"`）。
-pub fn local_hostname() -> String {
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(output) = Command::new("scutil")
-            .args(["--get", "ComputerName"])
-            .output()
-        {
-            if output.status.success() {
-                if let Ok(name) = String::from_utf8(output.stdout) {
-                    let trimmed = name.trim();
-                    if !trimmed.is_empty() {
-                        return trimmed.to_string();
-                    }
-                }
-            }
-        }
-    }
-    if let Ok(name) = std::env::var("HOSTNAME") {
-        let trimmed = name.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    "本机 Mac".to_string()
 }
 
 /// 发现句柄与后台线程共享状态。
-struct DiscoveryShared {
-    advertising: Mutex<Option<(u16, bool)>>,
-    local_device_id: Mutex<Option<String>>,
-    advertising_dirty: AtomicBool,
-    peers: Mutex<PeerTable>,
-    refresh_gen: AtomicU64,
-    refresh_applied_gen: AtomicU64,
-    stop_flag: AtomicBool,
+pub(super) struct DiscoveryShared {
+    pub(super) advertising: Mutex<Option<(u16, bool)>>,
+    pub(super) local_device_id: Mutex<Option<String>>,
+    pub(super) advertising_dirty: AtomicBool,
+    pub(super) peers: Mutex<PeerTable>,
+    pub(super) refresh_gen: AtomicU64,
+    pub(super) refresh_applied_gen: AtomicU64,
+    pub(super) stop_flag: AtomicBool,
+    origin: Instant,
 }
 
-/// 局域网发现后台线程句柄。
+impl DiscoveryShared {
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn apply_mdns_event(&self, event: MdnsEvent) {
+        let now_ms = self.now_ms();
+        let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        match event {
+            MdnsEvent::Upsert {
+                instance_id,
+                name,
+                addrs,
+                requires_password,
+                device_id,
+            } => {
+                peers.upsert_sourced(
+                    DiscoverySource::Mdns,
+                    instance_id,
+                    name,
+                    addrs,
+                    requires_password,
+                    device_id,
+                    now_ms,
+                );
+            }
+            MdnsEvent::Remove { instance_id } => {
+                peers.remove_source(instance_id, DiscoverySource::Mdns);
+            }
+        }
+    }
+}
+
+enum ActiveMdnsBackend {
+    Platform {
+        provider: Arc<dyn MdnsProvider>,
+        _browse_guard: Option<Box<dyn Any + Send>>,
+    },
+    Builtin(BuiltinMdnsHandle),
+}
+
+/// 局域网发现句柄。
 ///
-/// 同时负责接收同网段其他 RabbitControl 实例的信标与按需广播本机被控端信息；
-/// 若多播端口 `19999` 被占用或多播不可用，自动静默降级，绝不 panic 或阻塞应用启动。
+/// 统一编排多网卡 `RCBC v1` 多播、Bonjour / mDNS-SD（原生 Provider 或内置纯 Rust 引擎）
+/// 与宿主外部注入三类发现源；任一底层套接字不可用时自动静默降级，绝不 panic 或阻塞应用启动。
 pub struct LanDiscoveryHandle {
+    instance_id: u64,
+    device_name: String,
     shared: Arc<DiscoveryShared>,
     thread: Option<JoinHandle<()>>,
+    mdns: Option<ActiveMdnsBackend>,
 }
 
 impl LanDiscoveryHandle {
-    /// 启动局域网发现后台线程（默认不广播，仅监听；调用 [`Self::set_advertising`] 开启广播）。
+    /// 启动局域网发现（默认同时开启多网卡 `RCBC v1` 与 mDNS-SD；默认仅监听不广播，调用 [`Self::set_advertising`] 开启广播）。
     pub fn spawn(instance_id: u64, device_name: String) -> Self {
+        Self::spawn_with_config(instance_id, device_name, LanDiscoveryConfig::default())
+    }
+
+    /// 按显式 [`LanDiscoveryConfig`] 启动局域网发现（例如 iOS 传入 [`LanDiscoveryConfig::passive_only`]）。
+    pub fn spawn_with_config(
+        instance_id: u64,
+        device_name: String,
+        config: LanDiscoveryConfig,
+    ) -> Self {
         let shared = Arc::new(DiscoveryShared {
             advertising: Mutex::new(None),
             local_device_id: Mutex::new(None),
@@ -547,23 +180,96 @@ impl LanDiscoveryHandle {
             refresh_gen: AtomicU64::new(0),
             refresh_applied_gen: AtomicU64::new(0),
             stop_flag: AtomicBool::new(false),
+            origin: Instant::now(),
         });
-        let t_shared = Arc::clone(&shared);
 
-        let handle = thread::Builder::new()
-            .name("rc-ui-lan-discovery".to_string())
-            .spawn(move || {
-                run_discovery_loop(instance_id, device_name, t_shared);
-            })
-            .expect("spawn rc-ui-lan-discovery thread");
+        let thread = if config.enable_legacy_multicast {
+            let t_shared = Arc::clone(&shared);
+            let t_name = device_name.clone();
+            let enable_probe = config.enable_active_probe;
+            Some(
+                thread::Builder::new()
+                    .name("rc-ui-lan-discovery".to_string())
+                    .spawn(move || {
+                        run_discovery_loop(instance_id, t_name, enable_probe, t_shared);
+                    })
+                    .expect("spawn rc-ui-lan-discovery thread"),
+            )
+        } else {
+            None
+        };
+
+        let mdns = if config.enable_mdns {
+            let cb_shared = Arc::clone(&shared);
+            let on_event: MdnsEventCallback = Arc::new(move |ev| {
+                cb_shared.apply_mdns_event(ev);
+            });
+            if let Some(provider) = registered_mdns_provider() {
+                let guard = provider.start_browsing(on_event).ok();
+                Some(ActiveMdnsBackend::Platform {
+                    provider,
+                    _browse_guard: guard,
+                })
+            } else {
+                Some(ActiveMdnsBackend::Builtin(BuiltinMdnsHandle::spawn(
+                    instance_id,
+                    on_event,
+                )))
+            }
+        } else {
+            None
+        };
 
         Self {
+            instance_id,
+            device_name,
             shared,
-            thread: Some(handle),
+            thread,
+            mdns,
         }
     }
 
-    /// 设置本机广播状态：`Some((listen_port, requires_password))` 开启广播，`None` 停止广播。
+    fn build_mdns_record(&self) -> Option<MdnsServiceRecord> {
+        let (listen_port, requires_password) = (*self
+            .shared
+            .advertising
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()))?;
+        if listen_port == 0 {
+            return None;
+        }
+        let device_id = self
+            .shared
+            .local_device_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        Some(MdnsServiceRecord {
+            instance_id: self.instance_id,
+            device_name: self.device_name.clone(),
+            listen_port,
+            requires_password,
+            device_id,
+            os_tag: Some(current_mdns_os_tag().to_string()),
+        })
+    }
+
+    fn sync_mdns_advertising(&self) {
+        let Some(ref backend) = self.mdns else {
+            return;
+        };
+        let record = self.build_mdns_record();
+        match backend {
+            ActiveMdnsBackend::Platform { provider, .. } => {
+                let _ = provider.set_advertising(self.instance_id, record);
+            }
+            ActiveMdnsBackend::Builtin(builtin) => {
+                builtin.set_advertising(record);
+            }
+        }
+    }
+
+    /// 设置本机广播状态：`Some((listen_port, requires_password))` 开启双栈广播，`None` 停止广播并发送 mDNS Goodbye。
     pub fn set_advertising(&self, target: Option<(u16, bool)>) {
         *self
             .shared
@@ -571,9 +277,10 @@ impl LanDiscoveryHandle {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = target;
         self.shared.advertising_dirty.store(true, Ordering::Release);
+        self.sync_mdns_advertising();
     }
 
-    /// 设置本机关联的 9 位数字设备码（仅合法 9 位数字会随局域网信标广播）。
+    /// 设置本机关联的 9 位数字设备码（仅合法 9 位数字会随 `RCBC` 信标与 mDNS TXT 广播）。
     pub fn set_local_device_id(&self, device_id: Option<String>) {
         let normalized = device_id
             .map(|s| s.trim().to_string())
@@ -584,6 +291,41 @@ impl LanDiscoveryHandle {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = normalized;
         self.shared.advertising_dirty.store(true, Ordering::Release);
+        self.sync_mdns_advertising();
+    }
+
+    /// 从宿主原生发现框架（如 iOS `NWBrowser` + `dnssd` 或 Android `NsdManager`）注入或刷新一个在线节点。
+    ///
+    /// 该节点以事件常驻租约写入 [`PeerTable`]（不受 6s 多播心跳 TTL 淘汰）；
+    /// 返回 `true` 表示记录有效并已写入。
+    pub fn upsert_external_peer(&self, peer: ExternalLanPeer) -> bool {
+        let addrs = peer.parsed_addrs();
+        if addrs.is_empty() {
+            return false;
+        }
+        let now_ms = self.shared.now_ms();
+        self.shared
+            .peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .upsert_sourced(
+                DiscoverySource::ExternalInjected,
+                peer.instance_id,
+                peer.name,
+                addrs,
+                peer.requires_password,
+                peer.device_id,
+                now_ms,
+            )
+    }
+
+    /// 从 [`PeerTable`] 摘除一条由宿主外部注入的节点记录（若同时存在其他活跃来源则保留其余来源）。
+    pub fn remove_external_peer(&self, instance_id: u64) {
+        self.shared
+            .peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove_source(instance_id, DiscoverySource::ExternalInjected);
     }
 
     /// 获取当前在线局域网节点快照。
@@ -595,7 +337,7 @@ impl LanDiscoveryHandle {
             .snapshot()
     }
 
-    /// 查询指定 9 位设备码最近活跃的局域网直连地址（`UDP LAN` 路由快查）。
+    /// 查询指定 9 位设备码最近活跃的首选局域网直连地址（`UDP LAN` 路由快查）。
     pub fn lookup_lan_addr(&self, device_id: &str) -> Option<SocketAddr> {
         self.shared
             .peers
@@ -604,24 +346,53 @@ impl LanDiscoveryHandle {
             .lookup_addr(device_id)
     }
 
-    /// 切网后立刻清空已缓存的局域网节点表，并通知后台线程重新探测多播网卡且立即重发发现广播。
-    ///
-    /// 用于在网络切换（如 Wi-Fi 切热点/蜂窝、切换子网或系统休眠唤醒）时立即丢弃旧网段 IP，
-    /// 避免残留的旧局域网地址误导 Tier 1 探测。
+    /// 查询指定 9 位设备码的全部局域网直连候选地址（多网卡 / 双栈排序，最多 4 个供 Happy Eyeballs 竞速）。
+    pub fn lookup_lan_addrs(&self, device_id: &str) -> Vec<SocketAddr> {
+        self.shared
+            .peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup_addrs(device_id)
+    }
+
+    /// 切网后立刻清空已缓存的局域网节点表，并通知所有活跃通道重新探测网卡、重发主动查询并刷新 mDNS 公告。
     pub fn clear_and_refresh(&self) {
-        // 先推进刷新代次再持锁清空，配合后台线程在持锁 upsert 前复检代次，
-        // 避免切网前在途收到的旧网段信标在清空后写回 peers 表。
-        self.shared.refresh_gen.fetch_add(1, Ordering::AcqRel);
+        let next_gen = self.shared.refresh_gen.fetch_add(1, Ordering::AcqRel) + 1;
         self.shared
             .peers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        if self.thread.is_none() {
+            self.shared
+                .refresh_applied_gen
+                .store(next_gen, Ordering::Release);
+        }
+        if let Some(ref backend) = self.mdns {
+            match backend {
+                ActiveMdnsBackend::Platform { provider, .. } => provider.refresh(),
+                ActiveMdnsBackend::Builtin(builtin) => builtin.refresh(),
+            }
+        }
     }
 
-    /// 停止发现线程并等待回收（幂等）。
+    /// 停止全部发现后台任务并发送 mDNS Goodbye（幂等）。
     pub fn stop(&mut self) {
         self.shared.stop_flag.store(true, Ordering::Release);
+        if let Some(backend) = self.mdns.take() {
+            match backend {
+                ActiveMdnsBackend::Platform {
+                    provider,
+                    _browse_guard,
+                } => {
+                    let _ = provider.set_advertising(self.instance_id, None);
+                    drop(_browse_guard);
+                }
+                ActiveMdnsBackend::Builtin(mut builtin) => {
+                    builtin.stop();
+                }
+            }
+        }
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -631,195 +402,6 @@ impl LanDiscoveryHandle {
 impl Drop for LanDiscoveryHandle {
     fn drop(&mut self) {
         self.stop();
-    }
-}
-
-/// 多播套接字与网卡加入状态（用于 U-M4 周期复检与重加组）。
-struct DiscoverySocket {
-    sock: UdpSocket,
-    can_recv: bool,
-    lan_iface: Option<Ipv4Addr>,
-    joined_ok: bool,
-}
-
-impl DiscoverySocket {
-    /// 绑定多播套接字：通过 `socket2` 开启 `SO_REUSEADDR`（Unix 下同时开启 `SO_REUSEPORT`）
-    /// 后绑定 `0.0.0.0:19999` 收发双向；绑定失败时降级为临时端口只发送（U-M3 / U-M4）。
-    fn bind() -> Option<Self> {
-        let lan_iface = detect_local_lan_ipv4();
-        let bind_addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, MULTICAST_PORT);
-
-        if let Ok(raw) = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) {
-            let _ = raw.set_reuse_address(true);
-            #[cfg(unix)]
-            let _ = raw.set_reuse_port(true);
-            if raw.bind(&bind_addr.into()).is_ok() {
-                let sock: UdpSocket = raw.into();
-                let _ = sock.set_read_timeout(Some(RECV_POLL_TIMEOUT));
-                // 开启多播回环，依靠 `PeerTable::self_instance_id` 过滤自身回环包，
-                // 从而支持同机多实例互发现（U-M3）。
-                let _ = sock.set_multicast_loop_v4(true);
-                if let Some(ip) = lan_iface {
-                    let _ = SockRef::from(&sock).set_multicast_if_v4(&ip);
-                }
-                let join_iface = lan_iface.unwrap_or(Ipv4Addr::UNSPECIFIED);
-                let joined_ok = sock.join_multicast_v4(&MULTICAST_ADDR, &join_iface).is_ok();
-                return Some(Self {
-                    sock,
-                    can_recv: true,
-                    lan_iface,
-                    joined_ok,
-                });
-            }
-        }
-
-        if let Ok(sock) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)) {
-            let _ = sock.set_read_timeout(Some(RECV_POLL_TIMEOUT));
-            let _ = sock.set_multicast_loop_v4(true);
-            if let Some(ip) = lan_iface {
-                let _ = SockRef::from(&sock).set_multicast_if_v4(&ip);
-            }
-            return Some(Self {
-                sock,
-                can_recv: false,
-                lan_iface,
-                joined_ok: false,
-            });
-        }
-        None
-    }
-
-    /// 检查本机局域网 IPv4 是否变化或首次入组失败；必要时重新设置出向网卡并重加多播组（U-M4）。
-    fn refresh_multicast_iface(&mut self) {
-        self.refresh_multicast_iface_inner(false);
-    }
-
-    /// 按需或强制（切网/唤醒触发）重新探测出向网卡并重加多播组。
-    fn refresh_multicast_iface_inner(&mut self, force: bool) {
-        let current_lan = detect_local_lan_ipv4();
-        let iface_changed = current_lan != self.lan_iface;
-        if !force && !iface_changed && (!self.can_recv || self.joined_ok) {
-            return;
-        }
-        if self.can_recv && self.joined_ok && (iface_changed || force) {
-            let old_iface = self.lan_iface.unwrap_or(Ipv4Addr::UNSPECIFIED);
-            let _ = self.sock.leave_multicast_v4(&MULTICAST_ADDR, &old_iface);
-            self.joined_ok = false;
-        }
-        self.lan_iface = current_lan;
-        if let Some(ip) = current_lan {
-            let _ = SockRef::from(&self.sock).set_multicast_if_v4(&ip);
-        }
-        if self.can_recv {
-            let join_iface = current_lan.unwrap_or(Ipv4Addr::UNSPECIFIED);
-            self.joined_ok = self
-                .sock
-                .join_multicast_v4(&MULTICAST_ADDR, &join_iface)
-                .is_ok();
-        }
-    }
-}
-
-fn run_discovery_loop(instance_id: u64, device_name: String, shared: Arc<DiscoveryShared>) {
-    let origin = Instant::now();
-    let target = SocketAddrV4::new(MULTICAST_ADDR, MULTICAST_PORT);
-    let mut socket_opt = DiscoverySocket::bind();
-    let mut last_broadcast: Option<Instant> = None;
-    let mut last_iface_check = Instant::now();
-    let mut seen_refresh_gen = 0u64;
-    let mut recv_buf = [0u8; 256];
-
-    while !shared.stop_flag.load(Ordering::Acquire) {
-        let now_ms = u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let current_refresh_gen = shared.refresh_gen.load(Ordering::Acquire);
-        let refresh_requested = current_refresh_gen != seen_refresh_gen;
-        if refresh_requested {
-            seen_refresh_gen = current_refresh_gen;
-            last_broadcast = None;
-            last_iface_check = Instant::now();
-            if let Some(ref mut ds) = socket_opt {
-                ds.refresh_multicast_iface_inner(true);
-            } else {
-                socket_opt = DiscoverySocket::bind();
-            }
-        }
-
-        if let Some(ref mut ds) = socket_opt {
-            if !refresh_requested && last_iface_check.elapsed() >= MULTICAST_IFACE_CHECK_INTERVAL {
-                last_iface_check = Instant::now();
-                ds.refresh_multicast_iface();
-            }
-
-            // 1) 定期或在状态变更 / 切网刷新时发送本机信标。
-            let adv = *shared.advertising.lock().unwrap_or_else(|e| e.into_inner());
-            let dirty = shared.advertising_dirty.swap(false, Ordering::AcqRel);
-            let should_send = dirty
-                || last_broadcast
-                    .map(|t| t.elapsed() >= BROADCAST_INTERVAL)
-                    .unwrap_or(true);
-            if should_send {
-                if let Some((listen_port, requires_password)) = adv {
-                    let device_id = shared
-                        .local_device_id
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
-                    let pkt = encode_beacon(&Beacon {
-                        instance_id,
-                        listen_port,
-                        requires_password,
-                        name: device_name.clone(),
-                        device_id,
-                    });
-                    let _ = ds.sock.send_to(&pkt, target);
-                    last_broadcast = Some(Instant::now());
-                } else {
-                    last_broadcast = None;
-                }
-            }
-
-            if refresh_requested {
-                shared
-                    .refresh_applied_gen
-                    .store(seen_refresh_gen, Ordering::Release);
-            }
-
-            // 2) 接收同网段信标（100ms 超时分片，兼顾切网快速响应与停机回收）。
-            if ds.can_recv {
-                match ds.sock.recv_from(&mut recv_buf) {
-                    Ok((len, src)) => {
-                        if let Some(beacon) = decode_beacon(&recv_buf[..len]) {
-                            let rx_ms =
-                                u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX);
-                            let mut guard = shared.peers.lock().unwrap_or_else(|e| e.into_inner());
-                            if shared.refresh_gen.load(Ordering::Acquire) == seen_refresh_gen {
-                                guard.upsert(src.ip(), beacon, rx_ms);
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        // 超时或临时网络错误静默忽略。
-                    }
-                }
-            } else {
-                thread::sleep(RECV_POLL_TIMEOUT);
-            }
-        } else {
-            if refresh_requested {
-                shared
-                    .refresh_applied_gen
-                    .store(seen_refresh_gen, Ordering::Release);
-            }
-            // 极端受限环境无法绑定任何 UDP 套接字：降级空转等待退出。
-            thread::sleep(RECV_POLL_TIMEOUT);
-        }
-
-        // 3) 清理过期节点。
-        shared
-            .peers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .prune(now_ms, DEFAULT_PEER_TTL_MS);
     }
 }
 

@@ -2397,3 +2397,46 @@ fn tcp_p2p_physical_policy_fake_tun_prefers_physical_and_falls_back_on_kill_swit
         Some("en0")
     );
 }
+
+#[test]
+fn collect_lan_candidate_addrs_merges_multi_direct_addrs_and_same_nat_cross_subnet_private() {
+    let direct1: SocketAddr = "192.168.1.10:9901".parse().unwrap();
+    let direct2: SocketAddr = "10.0.0.10:9905".parse().unwrap();
+    let cfg = UiSessionConfig {
+        lan_direct_addr: Some(direct1),
+        lan_direct_addrs: vec![direct1, direct2, "192.168.1.99:0".parse().unwrap()],
+        ..UiSessionConfig::default()
+    };
+    let grant = ConnectGrant {
+        session_id: "sess-lan-multi".to_string(),
+        target_id: "604928235".to_string(),
+        relay_addr: "203.0.113.1:21117".to_string(),
+        relay_token: "tok".to_string(),
+        self_public_addr: Some("198.51.100.10:40000".to_string()),
+        peer_public_addr: Some("198.51.100.10:41000".to_string()),
+        peer_lan_addrs: vec![
+            "172.31.200.5:51234".to_string(),
+            "172.31.201.6:51234".to_string(),
+            "172.31.202.7:51234".to_string(),
+            "203.0.113.88:51234".to_string(), // 公网 IP 不得进入跨 /24 私网兜底
+        ],
+        ..ConnectGrant::default()
+    };
+
+    let cands = collect_lan_candidate_addrs(&cfg, &grant);
+    assert_eq!(cands[0], direct1);
+    assert_eq!(cands[1], direct2);
+    assert!(cands.contains(&"172.31.200.5:9901".parse().unwrap()));
+    assert!(cands.contains(&"172.31.201.6:9901".parse().unwrap()));
+    assert!(
+        !cands.contains(&"172.31.202.7:9901".parse().unwrap()),
+        "跨 /24 同公网私网兜底最多保留 2 个候选"
+    );
+    assert!(!cands.contains(&"203.0.113.88:9901".parse().unwrap()));
+
+    // 公网 IP 不同且无显式 LAN 发现地址时，依然快速返回空列表不误试。
+    let mut diff_pub = grant;
+    diff_pub.peer_public_addr = Some("198.51.100.99:41000".to_string());
+    let empty_cfg = UiSessionConfig::default();
+    assert!(collect_lan_candidate_addrs(&empty_cfg, &diff_pub).is_empty());
+}
