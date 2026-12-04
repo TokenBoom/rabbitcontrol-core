@@ -146,6 +146,7 @@ def read_core_metadata(repo_root: pathlib.Path) -> dict[str, Any]:
     beacon_path = first_existing_path(
         (
             repo_root / "crates" / "rc-client-core" / "src" / "lan_discovery" / "mod.rs",
+            repo_root / "crates" / "rc-client-core" / "src" / "lan_discovery" / "beacon.rs",
             repo_root / "crates" / "rc-client-core" / "src" / "lan_discovery.rs",
         )
     )

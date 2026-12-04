@@ -5,14 +5,13 @@
 
 #![deny(unsafe_code)]
 
+use super::BEACON_VERSION;
+
 /// 局域网信标魔数。
 pub const BEACON_MAGIC: &[u8; 4] = b"RCBC";
 
 /// 局域网主动查询魔数（切网/冷启动加速唤醒新被控端，老端静默忽略）。
 pub const BEACON_QUERY_MAGIC: &[u8; 4] = b"RCBQ";
-
-/// 当前信标协议版本。
-pub const BEACON_VERSION: u8 = 1;
 
 /// 信标固定头部长度（字节）：4 + 1 + 8 + 2 + 1 + 1 = 17。
 pub const BEACON_HEADER_LEN: usize = 17;

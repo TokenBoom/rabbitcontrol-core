@@ -29,9 +29,12 @@ mod mdns_builtin;
 mod multicast;
 mod peer_table;
 
+/// 当前信标协议版本（同时由 `scripts/build-release-manifest.py` 直接读取）。
+pub const BEACON_VERSION: u8 = 1;
+
 pub use beacon::{
     decode_beacon, encode_beacon, encode_beacon_query, is_beacon_query, Beacon, BEACON_HEADER_LEN,
-    BEACON_MAGIC, BEACON_QUERY_MAGIC, BEACON_VERSION, DEFAULT_PEER_TTL_MS, FLAG_REQUIRES_PASSWORD,
+    BEACON_MAGIC, BEACON_QUERY_MAGIC, DEFAULT_PEER_TTL_MS, FLAG_REQUIRES_PASSWORD,
     MAX_BEACON_NAME_LEN, MULTICAST_ADDR, MULTICAST_PORT,
 };
 pub use iface_probe::{
