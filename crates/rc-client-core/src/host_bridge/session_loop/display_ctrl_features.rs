@@ -145,6 +145,7 @@ impl SessionLoopCtx<'_> {
                 self.hw_cleanup.privacy_active = false;
                 if let Some(cur) = self.host.negotiated() {
                     let prev_codec = self.host.active_codec();
+                    let native_panel = self.display_native_resolution_for(self.active_display_id);
                     if let Err(err) = self.host.force_reconfigure_stream(
                         cur.width,
                         cur.height,
@@ -159,6 +160,7 @@ impl SessionLoopCtx<'_> {
                         self.auto_hidpi_active,
                         self.session_native_res,
                         self.session_max_res,
+                        native_panel,
                         &mut self.hevc_runtime_failed,
                         &mut self.codec_negotiator,
                     ) {
@@ -204,6 +206,8 @@ impl SessionLoopCtx<'_> {
                     let mut reconfig_ok = true;
                     if let Some(cur) = self.host.negotiated() {
                         let prev_codec = self.host.active_codec();
+                        let native_panel =
+                            self.display_native_resolution_for(self.active_display_id);
                         if let Err(err) = self.host.force_reconfigure_stream(
                             cur.width,
                             cur.height,
@@ -219,6 +223,7 @@ impl SessionLoopCtx<'_> {
                             self.auto_hidpi_active,
                             self.session_native_res,
                             self.session_max_res,
+                            native_panel,
                             &mut self.hevc_runtime_failed,
                             &mut self.codec_negotiator,
                         ) {
@@ -308,6 +313,7 @@ impl SessionLoopCtx<'_> {
                 .set_capture_options(self.active_display_id, self.shows_cursor);
             if let Some(cur) = self.host.negotiated() {
                 let prev_codec = self.host.active_codec();
+                let native_panel = self.display_native_resolution_for(self.active_display_id);
                 if let Err(err) = self.host.force_reconfigure_stream(
                     cur.width,
                     cur.height,
@@ -326,6 +332,7 @@ impl SessionLoopCtx<'_> {
                     self.auto_hidpi_active,
                     self.session_native_res,
                     self.session_max_res,
+                    native_panel,
                     &mut self.hevc_runtime_failed,
                     &mut self.codec_negotiator,
                 ) {
@@ -453,7 +460,8 @@ impl SessionLoopCtx<'_> {
             let reconfig_ok = if let Some(cur) = self.host.negotiated() {
                 let target_fps = cur.fps.min(next_max_fps);
                 let target_stream_res = if next_auto_hidpi {
-                    self.compute_session_hidpi_target(
+                    self.compute_session_hidpi_target_for_display(
+                        next_active,
                         disp_res,
                         Some(next_max),
                         target_fps,
@@ -482,12 +490,14 @@ impl SessionLoopCtx<'_> {
                 self.session_max_res = next_max;
                 self.auto_hidpi_active = next_auto_hidpi;
                 self.session_display_hidpi = next_display_hidpi;
+                let native_panel = self.display_native_resolution_for(next_active);
                 let _ = handle_codec_fallback_hidpi(
                     self.host,
                     prev_codec,
                     next_auto_hidpi,
                     disp_res,
                     next_max,
+                    native_panel,
                     &mut self.hevc_runtime_failed,
                     &mut self.codec_negotiator,
                 );
@@ -670,6 +680,7 @@ impl SessionLoopCtx<'_> {
                             false,
                             vres,
                             next_max,
+                            None,
                             &mut self.hevc_runtime_failed,
                             &mut self.codec_negotiator,
                         );
@@ -830,12 +841,14 @@ impl SessionLoopCtx<'_> {
                     Some(self.session_max_res),
                     None,
                 );
+                let native_panel = self.display_native_resolution_for(None);
                 let _ = handle_codec_fallback_hidpi(
                     self.host,
                     prev_codec,
                     next_auto_hidpi,
                     main_native,
                     self.session_max_res,
+                    native_panel,
                     &mut self.hevc_runtime_failed,
                     &mut self.codec_negotiator,
                 );

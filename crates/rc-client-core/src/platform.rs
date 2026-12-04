@@ -246,8 +246,20 @@ pub trait ClientPlatformHooks: Send + Sync {
         None
     }
 
-    /// 读取当前主显示器物理像素分辨率。
+    /// 读取当前主显示器的合成帧缓冲像素分辨率（backing pixels）。
+    ///
+    /// 注意：返回的是窗口合成器/WindowServer 当前渲染帧缓冲尺寸，在 HiDPI 超采样或非整数缩放档位下
+    /// （如 2K/4K 外接屏开启「看起来像 2560×1440」时为 `5120×2880`）可能大于面板原生像素；
+    /// 若需尽力判断面板原生像素上限，请使用 [`Self::display_native_resolution`]。
     fn main_display_backing_resolution(&self) -> Option<Resolution> {
+        None
+    }
+
+    /// 查询指定显示器（`None` 表示主显示器）面板的原生像素分辨率（不受当前缩放/超采样模式影响）。
+    ///
+    /// 仅作尽力而为（best-effort）查询：在虚拟显示器、虚拟屏镜像、EDID 覆写或无原生标志的平台上
+    /// 返回 `None`，调用方应回退到 [`Self::main_display_backing_resolution`]。
+    fn display_native_resolution(&self, _display_id: Option<u32>) -> Option<Resolution> {
         None
     }
 
@@ -599,11 +611,31 @@ pub fn main_display_logical_resolution() -> Option<Resolution> {
         .and_then(|h| h.main_display_logical_resolution())
 }
 
-/// 查询主显示器物理像素分辨率。
+/// 查询主显示器的合成帧缓冲像素分辨率（backing pixels）。
+///
+/// 注意：返回的是窗口合成器/WindowServer 当前渲染帧缓冲尺寸，在 HiDPI 超采样下可能大于面板原生像素；
+/// 如需尽力查询面板原生像素分辨率，请使用 [`main_display_native_resolution`] 或 [`display_native_resolution`]。
 pub fn main_display_backing_resolution() -> Option<Resolution> {
     PLATFORM_HOOKS
         .get()
         .and_then(|h| h.main_display_backing_resolution())
+}
+
+/// 查询指定显示器（`None` 表示主显示器）面板的原生像素分辨率（已按偶数归一化，宽高 `< 2` 时清洗为 `None`）。
+///
+/// 仅作尽力而为（best-effort）查询：在虚拟显示器、虚拟屏镜像、EDID 覆写或平台未实现时返回 `None`，
+/// 调用方应回退到 [`main_display_backing_resolution`]。
+pub fn display_native_resolution(display_id: Option<u32>) -> Option<Resolution> {
+    PLATFORM_HOOKS
+        .get()
+        .and_then(|h| h.display_native_resolution(display_id))
+        .map(|r| r.to_even())
+        .filter(|r| r.width >= 2 && r.height >= 2)
+}
+
+/// 查询主显示器面板的原生像素分辨率（[`display_native_resolution`]`(None)` 快捷入口）。
+pub fn main_display_native_resolution() -> Option<Resolution> {
+    display_native_resolution(None)
 }
 
 /// 列举主显示器分辨率预设列表。

@@ -675,12 +675,14 @@ impl SessionLoopCtx<'_> {
             let prev_codec = self.host.active_codec();
             match self.host.resume_media() {
                 Ok(()) => {
+                    let native_panel = self.display_native_resolution_for(self.active_display_id);
                     let fell_back = handle_codec_fallback_hidpi(
                         self.host,
                         prev_codec,
                         self.auto_hidpi_active,
                         self.session_native_res,
                         self.session_max_res,
+                        native_panel,
                         &mut self.hevc_runtime_failed,
                         &mut self.codec_negotiator,
                     );

@@ -9,6 +9,7 @@ mod controller_tracking;
 mod display_and_session_state;
 mod display_refresh_and_bwe;
 mod hidpi_and_codec;
+mod hidpi_panel_cap;
 mod preempt_and_busy_lan_e2e;
 mod relay_and_preempt;
 mod route_c_host_e2e;
@@ -80,9 +81,10 @@ pub(super) use super::media_aux::{
 };
 pub(super) use super::pipeline_factory::{
     bind_mtls_lan_endpoint, build_host_session, build_transport_host_session,
-    collect_host_lan_addrs, compute_hidpi_stream_target, default_host_session_config,
-    fake_stack_anchored, format_display_addr, format_host_lan_addrs_from_ips,
-    host_hardware_display_backing, host_hardware_display_caps, make_host_pipeline_factory,
+    cap_supersampled_backing, collect_host_lan_addrs, compute_hidpi_stream_target,
+    compute_hidpi_stream_target_with_panel, default_host_session_config, fake_stack_anchored,
+    format_display_addr, format_host_lan_addrs_from_ips, host_hardware_display_backing,
+    host_hardware_display_caps, host_hardware_display_native, make_host_pipeline_factory,
     make_session_clock, BuiltUiHost, CancellableHostTransport, ClockOrigin, HostClockAnchor,
     HostListener, HostPipelineFactory,
 };

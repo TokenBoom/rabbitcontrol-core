@@ -106,12 +106,23 @@ pub(super) fn host_hardware_display_caps(prefer_hardware: bool) -> Option<Resolu
     crate::platform::main_display_logical_resolution()
 }
 
-/// 查询硬件主显示器物理像素分辨率（backing pixels；`prefer_hardware == true` 且平台钩子已注册时生效）。
+/// 查询硬件主显示器合成帧缓冲像素分辨率（backing pixels；`prefer_hardware == true` 且平台钩子已注册时生效）。
 pub(super) fn host_hardware_display_backing(prefer_hardware: bool) -> Option<Resolution> {
     if !prefer_hardware {
         return None;
     }
     crate::platform::main_display_backing_resolution()
+}
+
+/// 查询指定硬件显示器（`None` 表示主显示器）面板的原生像素分辨率（best-effort；`prefer_hardware == true` 且平台钩子已注册时生效）。
+pub(super) fn host_hardware_display_native(
+    prefer_hardware: bool,
+    display_id: Option<u32>,
+) -> Option<Resolution> {
+    if !prefer_hardware {
+        return None;
+    }
+    crate::platform::display_native_resolution(display_id)
 }
 
 /// 查询指定显示器（`None` 表示当前活动/主显示器）的真实物理最高刷新率（Hz，夹紧至 `1..=380`；
@@ -137,10 +148,54 @@ const fn default_codec_max_dimensions(codec: rc_encode::Codec) -> (u32, u32) {
     }
 }
 
-/// 计算 HiDPI 显示器在不改动系统逻辑分辨率的前提下，满足编码器硬尺寸上限的流采集目标分辨率。
+/// 当帧缓冲 `backing_even` 超出面板原生像素（HiDPI 超采样，如 2K/4K 屏渲染 5K 帧缓冲或 MBP「更多空间」）时，
+/// 按当前帧缓冲宽高比等比软封顶至面板原生像素，并严格遵守：
+/// - 竖屏旋转方向对齐（仅在双方均严格非正方形且朝向相反时交换面板原生宽高）；
+/// - 包络取 `min(backing_even, nat_aligned)`，绝不反向放大低于原生的缩放档；
+/// - 守住 `logical_even` 1× 逻辑清晰度底线（当面板原生小于逻辑分辨率时不跌破 1× 逻辑尺寸）；
+/// - `native_panel` 为 `None` 或退化值时原样返回 `backing_even`。
+pub(super) fn cap_supersampled_backing(
+    logical_even: Resolution,
+    backing_even: Resolution,
+    native_panel: Option<Resolution>,
+) -> Resolution {
+    let Some(nat) = native_panel.map(|r| r.to_even()) else {
+        return backing_even;
+    };
+    if nat.width < 2 || nat.height < 2 {
+        return backing_even;
+    }
+    let backing_landscape = backing_even.width > backing_even.height;
+    let backing_portrait = backing_even.height > backing_even.width;
+    let nat_landscape = nat.width > nat.height;
+    let nat_portrait = nat.height > nat.width;
+    let nat_aligned = if (backing_landscape && nat_portrait) || (backing_portrait && nat_landscape)
+    {
+        Resolution::new(nat.height, nat.width)
+    } else {
+        nat
+    };
+    if backing_even.width <= nat_aligned.width && backing_even.height <= nat_aligned.height {
+        return backing_even;
+    }
+    let bound_w = backing_even.width.min(nat_aligned.width);
+    let bound_h = backing_even.height.min(nat_aligned.height);
+    let (fw, fh) =
+        display_ctrl::fit_within_cap(bound_w, bound_h, backing_even.width, backing_even.height);
+    let fitted = Resolution::new(fw, fh).to_even();
+    if fitted.width <= logical_even.width || fitted.height <= logical_even.height {
+        logical_even
+    } else {
+        fitted
+    }
+}
+
+/// 计算 HiDPI 显示器在不改动系统逻辑分辨率的前提下，满足面板原生软上限与编码器硬尺寸上限的流采集目标分辨率。
 ///
-/// - HEVC / AV1 不再受静态 750M/500M 像素率预算缩放，默认 1:1 物理 `backing` 像素直出；
-/// - 仅在物理 `backing` 超出双端协商编码器硬尺寸上限（如 HEVC `5120×2880`、H.264 `4096×2304`）时，
+/// - HEVC / AV1 不再受静态 750M/500M 像素率预算缩放，默认按物理像素 1:1 直出；
+/// - 若平台能判定面板原生像素且当前 `backing` 处于超采样状态（`backing > native_panel`），
+///   先通过 [`cap_supersampled_backing`] 软封顶至面板原生像素（不反向放大、不跌破逻辑分辨率、保持宽高比）；
+/// - 仅在仍超出双端协商编码器硬尺寸上限（如 HEVC `5120×2880`、H.264 `4096×2304`）时，
 ///   按原始宽高比缩放并向下对齐至 16px 倍数；
 /// - 纯 H.264 首连保护：仅当协商编码器为 H.264 且 `fps >= 90` 处于 HiDPI 自动模式时，
 ///   起始使用 `1×` 逻辑分辨率，避免仅支持 H.264 的旧端在高刷首连时编码卡死；
@@ -152,13 +207,26 @@ pub(super) fn compute_hidpi_stream_target(
     fps: u32,
     codec: rc_encode::Codec,
 ) -> Resolution {
-    compute_hidpi_stream_target_with_dims(logical, backing, fps, codec, None)
+    compute_hidpi_stream_target_with_panel(logical, backing, None, fps, codec, None)
 }
 
-/// 带双端协商硬尺寸上限（`max_width × max_height`）钳制的 HiDPI 流分辨率选择。
+/// 带双端协商硬尺寸上限（`max_width × max_height`）钳制的 HiDPI 流分辨率选择（无面板原生封顶，仅供测试兼容）。
+#[cfg(test)]
 pub(super) fn compute_hidpi_stream_target_with_dims(
     logical: Resolution,
     backing: Option<Resolution>,
+    fps: u32,
+    codec: rc_encode::Codec,
+    negotiated_max_dims: Option<(u32, u32)>,
+) -> Resolution {
+    compute_hidpi_stream_target_with_panel(logical, backing, None, fps, codec, negotiated_max_dims)
+}
+
+/// 带面板原生像素软封顶与双端协商硬尺寸上限（`max_width × max_height`）钳制的 HiDPI 流分辨率选择。
+pub(super) fn compute_hidpi_stream_target_with_panel(
+    logical: Resolution,
+    backing: Option<Resolution>,
+    native_panel: Option<Resolution>,
     fps: u32,
     codec: rc_encode::Codec,
     negotiated_max_dims: Option<(u32, u32)>,
@@ -171,6 +239,12 @@ pub(super) fn compute_hidpi_stream_target_with_dims(
         || logical_even.height < 2
         || backing_even.width <= logical_even.width
         || backing_even.height <= logical_even.height
+    {
+        return logical_even;
+    }
+    let effective_backing = cap_supersampled_backing(logical_even, backing_even, native_panel);
+    if effective_backing.width <= logical_even.width
+        || effective_backing.height <= logical_even.height
     {
         return logical_even;
     }
@@ -188,11 +262,15 @@ pub(super) fn compute_hidpi_stream_target_with_dims(
         ),
         _ => (default_max_w, default_max_h),
     };
-    if backing_even.width <= cap_w && backing_even.height <= cap_h {
-        return backing_even;
+    if effective_backing.width <= cap_w && effective_backing.height <= cap_h {
+        return effective_backing;
     }
-    let (w, h) =
-        display_ctrl::fit_within_cap(cap_w, cap_h, backing_even.width, backing_even.height);
+    let (w, h) = display_ctrl::fit_within_cap(
+        cap_w,
+        cap_h,
+        effective_backing.width,
+        effective_backing.height,
+    );
     // 降采样输出向下对齐至 16px 宏块/CTU 边界，规避 VideoToolbox 串行转码拷贝开销。
     let aligned_w = w & !15;
     let aligned_h = h & !15;

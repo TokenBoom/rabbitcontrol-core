@@ -11,7 +11,7 @@ use crate::codec_selector::{self, HostCodecNegotiator, ResolutionTier};
 use crate::display_ctrl::{self, DisplayControlMsg, DisplayDescriptor, DisplayPreset};
 
 use super::pipeline_factory::{
-    compute_hidpi_stream_target_with_dims, host_hardware_display_backing,
+    compute_hidpi_stream_target_with_panel, host_hardware_display_backing,
     host_hardware_display_caps,
 };
 #[cfg(test)]
@@ -417,14 +417,16 @@ pub(super) fn build_session_display_caps_params(
 
 /// 当热重建或恢复后发生编码器回退（如 HEVC → H.264）时：
 /// 1. 若原编码器为 HEVC，置位 `hevc_runtime_failed`；
-/// 2. 若处于 `auto_hidpi_active`，按实际生效编码器的像素率预算重算目标分辨率并重建流；
+/// 2. 若处于 `auto_hidpi_active`，按实际生效编码器的面板原生软上限与硬尺寸预算重算目标分辨率并重建流；
 /// 3. 递增编解码协商代次 `codec_generation`。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn handle_codec_fallback_hidpi(
     host: &mut HostSession,
     prev_codec: rc_encode::Codec,
     auto_hidpi_active: bool,
     session_native_res: Resolution,
     session_max_res: Resolution,
+    native_panel: Option<Resolution>,
     hevc_runtime_failed: &mut bool,
     codec_negotiator: &mut HostCodecNegotiator,
 ) -> bool {
@@ -438,9 +440,10 @@ pub(super) fn handle_codec_fallback_hidpi(
     if auto_hidpi_active {
         if let Some(cur) = host.negotiated() {
             let negotiated_dims = codec_negotiator.negotiated_max_dimensions(actual_codec);
-            let fb_res = compute_hidpi_stream_target_with_dims(
+            let fb_res = compute_hidpi_stream_target_with_panel(
                 session_native_res,
                 Some(session_max_res),
+                native_panel,
                 cur.fps,
                 actual_codec,
                 negotiated_dims,

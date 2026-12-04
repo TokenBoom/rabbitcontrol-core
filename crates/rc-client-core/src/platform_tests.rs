@@ -205,6 +205,15 @@ impl ClientPlatformHooks for CustomHooks {
             Some(_) => None,
         }
     }
+
+    fn display_native_resolution(&self, display_id: Option<u32>) -> Option<Resolution> {
+        match display_id {
+            None => Some(Resolution::new(3024, 1964)),
+            Some(2) => Some(Resolution::new(2561, 1441)),
+            Some(3) => Some(Resolution::new(1, 1080)),
+            Some(_) => None,
+        }
+    }
 }
 
 #[test]
@@ -358,4 +367,39 @@ fn placeholder_mac_is_rejected_in_wol_and_cleared_in_hardware_info() {
         ..Default::default()
     };
     assert_eq!(valid_laa.sanitized().mac_address, "02:11:22:33:44:55");
+}
+
+#[test]
+fn display_native_resolution_defaults_and_sanitization() {
+    // 默认 trait 实现与未注册全局钩子均返回 None
+    assert_eq!(DefaultHooks.display_native_resolution(None), None);
+    assert_eq!(DefaultHooks.display_native_resolution(Some(2)), None);
+    assert_eq!(display_native_resolution(None), None);
+    assert_eq!(display_native_resolution(Some(2)), None);
+    assert_eq!(main_display_native_resolution(), None);
+
+    // 自定义 trait 实现按 display_id 返回对应面板原生分辨率
+    assert_eq!(
+        CustomHooks.display_native_resolution(None),
+        Some(Resolution::new(3024, 1964))
+    );
+    assert_eq!(
+        CustomHooks.display_native_resolution(Some(2)),
+        Some(Resolution::new(2561, 1441))
+    );
+    assert_eq!(CustomHooks.display_native_resolution(Some(99)), None);
+
+    // 验证与自由函数一致的偶数归一化及 < 2 退化过滤语义
+    let sanitize = |r: Option<Resolution>| {
+        r.map(|res| res.to_even())
+            .filter(|res| res.width >= 2 && res.height >= 2)
+    };
+    assert_eq!(
+        sanitize(CustomHooks.display_native_resolution(Some(2))),
+        Some(Resolution::new(2560, 1440))
+    );
+    assert_eq!(
+        sanitize(CustomHooks.display_native_resolution(Some(3))),
+        None
+    );
 }

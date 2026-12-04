@@ -34,7 +34,8 @@ use super::media_aux::{
     HostHardwareCleanupGuard, MidSessionWakeDriver, WakeGuardReleaser,
 };
 use super::pipeline_factory::{
-    host_hardware_display_backing, host_hardware_display_max_fps, HostClockAnchor,
+    host_hardware_display_backing, host_hardware_display_max_fps, host_hardware_display_native,
+    HostClockAnchor,
 };
 use super::queues::{
     build_active_controller_session, clear_active_controllers, publish_active_controller,
@@ -365,6 +366,43 @@ impl<'a> SessionLoopCtx<'a> {
         !self.hevc_runtime_failed && self.base_hevc_supported
     }
 
+    pub(super) fn display_native_resolution_for(
+        &self,
+        display_id: Option<u32>,
+    ) -> Option<Resolution> {
+        #[cfg(test)]
+        {
+            if let Some(ref tp) = self.test_platform {
+                return tp.native_panel_resolution(display_id);
+            }
+            if self.media_override.is_some() {
+                return None;
+            }
+        }
+        host_hardware_display_native(
+            self.prefer_hardware && self.hardware_video_active,
+            display_id,
+        )
+    }
+
+    pub(super) fn compute_session_hidpi_target_for_display(
+        &self,
+        display_id: Option<u32>,
+        logical: Resolution,
+        backing: Option<Resolution>,
+        fps: u32,
+        codec: rc_encode::Codec,
+    ) -> Resolution {
+        super::pipeline_factory::compute_hidpi_stream_target_with_panel(
+            logical,
+            backing,
+            self.display_native_resolution_for(display_id),
+            fps,
+            codec,
+            self.codec_negotiator.negotiated_max_dimensions(codec),
+        )
+    }
+
     pub(super) fn compute_session_hidpi_target(
         &self,
         logical: Resolution,
@@ -372,12 +410,12 @@ impl<'a> SessionLoopCtx<'a> {
         fps: u32,
         codec: rc_encode::Codec,
     ) -> Resolution {
-        super::pipeline_factory::compute_hidpi_stream_target_with_dims(
+        self.compute_session_hidpi_target_for_display(
+            self.active_display_id,
             logical,
             backing,
             fps,
             codec,
-            self.codec_negotiator.negotiated_max_dimensions(codec),
         )
     }
 

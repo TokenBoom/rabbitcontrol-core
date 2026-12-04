@@ -15,6 +15,8 @@ pub(in crate::host_bridge) struct TestHostPlatformMock {
     pub(in crate::host_bridge) mode_switches: Arc<Mutex<Vec<TestModeSwitchEntry>>>,
     pub(in crate::host_bridge) current_backing: Arc<Mutex<Option<Resolution>>>,
     pub(in crate::host_bridge) initial_backing: Option<Resolution>,
+    pub(in crate::host_bridge) native_panels:
+        Arc<Mutex<std::collections::HashMap<Option<u32>, Resolution>>>,
     pub(in crate::host_bridge) privacy_curtain_ok: bool,
     pub(in crate::host_bridge) refinement_supported: bool,
     pub(in crate::host_bridge) cursor_snapshot:
@@ -45,6 +47,7 @@ impl TestHostPlatformMock {
             mode_switches: Arc::new(Mutex::new(Vec::new())),
             current_backing: Arc::new(Mutex::new(Some(main_backing))),
             initial_backing: Some(main_backing),
+            native_panels: Arc::new(Mutex::new(std::collections::HashMap::new())),
             privacy_curtain_ok: true,
             refinement_supported: false,
             cursor_snapshot: Arc::new(Mutex::new(None)),
@@ -100,6 +103,29 @@ impl TestHostPlatformMock {
             .current_backing
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(in crate::host_bridge) fn with_native_panel(
+        self,
+        display_id: Option<u32>,
+        res: Resolution,
+    ) -> Self {
+        self.native_panels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(display_id, res);
+        self
+    }
+
+    pub(in crate::host_bridge) fn native_panel_resolution(
+        &self,
+        display_id: Option<u32>,
+    ) -> Option<Resolution> {
+        self.native_panels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&display_id)
+            .copied()
     }
 
     pub(in crate::host_bridge) fn list_displays(
