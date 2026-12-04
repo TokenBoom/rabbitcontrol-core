@@ -591,14 +591,19 @@ pub(in crate::session_bridge) fn collect_lan_candidate_addrs(
 ) -> Vec<SocketAddr> {
     let mut out = Vec::new();
     let mut probe_targets = Vec::new();
-    for addr in cfg
+    for raw_addr in cfg
         .lan_direct_addr
         .into_iter()
         .chain(cfg.lan_direct_addrs.iter().copied())
     {
-        if addr.port() == 0 {
+        if raw_addr.port() == 0 {
             continue;
         }
+        let ip = raw_addr.ip().to_canonical();
+        if ip.is_unspecified() || ip.is_multicast() {
+            continue;
+        }
+        let addr = SocketAddr::new(ip, raw_addr.port());
         if !out.contains(&addr) {
             out.push(addr);
         }
@@ -607,6 +612,10 @@ pub(in crate::session_bridge) fn collect_lan_candidate_addrs(
         }
     }
     let has_explicit_lan = !out.is_empty();
+    // 无需查信令侧 LAN 列表或已凑足 Happy Eyeballs 4 路显式候选时提前返回，避免派生本地网卡探测子进程。
+    if grant.peer_lan_addrs.is_empty() || out.len() >= 4 {
+        return out;
+    }
     // 当未配置同局域网显式直连地址且双方同族公网 IP 已确认不同时，直接跳过 RFC 1918 `/24` 猜测，
     // 消除跨网 `192.168.1.0/24` 地址重名造成的黑洞等待；跨地址族返回 `None` 时不误杀。
     let self_pubs: Vec<&str> = grant.self_public_addr.as_deref().into_iter().collect();

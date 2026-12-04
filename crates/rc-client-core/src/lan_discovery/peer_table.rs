@@ -219,17 +219,25 @@ impl MultiSourcePeerEntry {
     }
 
     fn merged_addrs(&self) -> Vec<SocketAddr> {
-        let mut out = Vec::new();
+        let mut with_ts: Vec<(SocketAddr, u64)> = Vec::new();
         for rec in self.sources.values() {
             for &addr in &rec.addrs {
-                if !out.contains(&addr) {
-                    out.push(addr);
+                if let Some(existing) = with_ts.iter_mut().find(|(a, _)| *a == addr) {
+                    existing.1 = existing.1.max(rec.last_seen_ms);
+                } else {
+                    with_ts.push((addr, rec.last_seen_ms));
                 }
             }
         }
-        sort_lan_addrs(&mut out);
-        out.truncate(MAX_ADDRS_PER_PEER);
-        out
+        with_ts.sort_by(|(a, ts_a), (b, ts_b)| {
+            addr_priority(*a)
+                .cmp(&addr_priority(*b))
+                .then_with(|| ts_b.cmp(ts_a))
+                .then_with(|| a.ip().cmp(&b.ip()))
+                .then_with(|| a.port().cmp(&b.port()))
+        });
+        with_ts.truncate(MAX_ADDRS_PER_PEER);
+        with_ts.into_iter().map(|(a, _)| a).collect()
     }
 
     fn to_lan_peer(&self, instance_id: u64) -> Option<LanPeer> {
@@ -280,15 +288,21 @@ impl PeerTable {
         }
     }
 
-    /// 插入或刷新一条来自 `RCBC v1` 多播信标的节点记录；自动忽略自身回环包与端口为 0 的无效包。
+    /// 插入或刷新一条来自 `RCBC v1` 多播信标的节点记录；自动忽略自身回环包、实例 ID 为 0 与端口为 0 的无效包。
     pub fn upsert(&mut self, peer_ip: IpAddr, beacon: Beacon, now_ms: u64) {
-        if beacon.instance_id == self.self_instance_id || beacon.listen_port == 0 {
+        if beacon.instance_id == 0
+            || beacon.instance_id == self.self_instance_id
+            || beacon.listen_port == 0
+        {
             return;
         }
         let addr = canonicalize_socket_addr(SocketAddr::new(peer_ip, beacon.listen_port));
+        if addr.ip().is_unspecified() || addr.ip().is_multicast() {
+            return;
+        }
         self.evict_if_full(beacon.instance_id);
         let rec = SourceRecord {
-            name: beacon.name,
+            name: sanitize_peer_name(&beacon.name),
             addrs: vec![addr],
             requires_password: beacon.requires_password,
             device_id: beacon

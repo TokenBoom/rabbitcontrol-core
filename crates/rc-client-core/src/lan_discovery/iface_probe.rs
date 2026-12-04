@@ -243,7 +243,7 @@ pub(crate) fn active_multicast_ipv4s() -> Vec<Ipv4Addr> {
     out
 }
 
-/// 获取本机可读设备名（优先 macOS `scutil`，次选 `HOSTNAME` 环境变量，兜底 `"本机 Mac"`）。
+/// 获取本机可读设备名（优先 macOS `scutil`，次选 `COMPUTERNAME` / `HOSTNAME` 环境变量）。
 pub fn local_hostname() -> String {
     #[cfg(target_os = "macos")]
     {
@@ -261,11 +261,25 @@ pub fn local_hostname() -> String {
             }
         }
     }
+    #[cfg(target_os = "windows")]
+    if let Ok(name) = std::env::var("COMPUTERNAME") {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
     if let Ok(name) = std::env::var("HOSTNAME") {
         let trimmed = name.trim();
         if !trimmed.is_empty() {
             return trimmed.to_string();
         }
     }
-    "本机 Mac".to_string()
+    #[cfg(target_os = "macos")]
+    {
+        "本机 Mac".to_string()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "RabbitControl".to_string()
+    }
 }

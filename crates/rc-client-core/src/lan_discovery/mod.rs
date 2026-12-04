@@ -26,6 +26,7 @@ mod beacon;
 mod iface_probe;
 mod mdns;
 mod mdns_builtin;
+mod mdns_cache;
 mod multicast;
 mod peer_table;
 
@@ -98,10 +99,16 @@ impl LanDiscoveryConfig {
     }
 }
 
+/// 广播配置状态（合并 `advertising` 与 `local_device_id`，保证单锁原子一致性与去重）。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct AdvertisingState {
+    pub(super) advertising: Option<(u16, bool)>,
+    pub(super) local_device_id: Option<String>,
+}
+
 /// 发现句柄与后台线程共享状态。
 pub(super) struct DiscoveryShared {
-    pub(super) advertising: Mutex<Option<(u16, bool)>>,
-    pub(super) local_device_id: Mutex<Option<String>>,
+    pub(super) adv_state: Mutex<AdvertisingState>,
     pub(super) advertising_dirty: AtomicBool,
     pub(super) peers: Mutex<PeerTable>,
     pub(super) refresh_gen: AtomicU64,
@@ -111,13 +118,18 @@ pub(super) struct DiscoveryShared {
 }
 
 impl DiscoveryShared {
-    fn now_ms(&self) -> u64 {
+    pub(super) fn now_ms(&self) -> u64 {
         u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    fn apply_mdns_event(&self, event: MdnsEvent) {
+    pub(super) fn apply_mdns_event_checked(&self, event: MdnsEvent, expected_gen: Option<u64>) {
         let now_ms = self.now_ms();
         let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(gen) = expected_gen {
+            if self.refresh_gen.load(Ordering::Acquire) != gen {
+                return;
+            }
+        }
         match event {
             MdnsEvent::Upsert {
                 instance_id,
@@ -146,7 +158,8 @@ impl DiscoveryShared {
 enum ActiveMdnsBackend {
     Platform {
         provider: Arc<dyn MdnsProvider>,
-        _browse_guard: Option<Box<dyn Any + Send>>,
+        /// 以 `Mutex` 包装 `!Sync` 的平台浏览守卫，确保 [`LanDiscoveryHandle`] 保持 `Send + Sync`。
+        browse_guard: Mutex<Option<Box<dyn Any + Send>>>,
     },
     Builtin(BuiltinMdnsHandle),
 }
@@ -159,6 +172,8 @@ pub struct LanDiscoveryHandle {
     instance_id: u64,
     device_name: String,
     shared: Arc<DiscoveryShared>,
+    /// 串行化 `set_advertising` / `set_local_device_id` 对 mDNS 后端的同步，防止并发乱序覆盖脑裂。
+    mdns_sync_lock: Mutex<()>,
     thread: Option<JoinHandle<()>>,
     mdns: Option<ActiveMdnsBackend>,
 }
@@ -176,8 +191,7 @@ impl LanDiscoveryHandle {
         config: LanDiscoveryConfig,
     ) -> Self {
         let shared = Arc::new(DiscoveryShared {
-            advertising: Mutex::new(None),
-            local_device_id: Mutex::new(None),
+            adv_state: Mutex::new(AdvertisingState::default()),
             advertising_dirty: AtomicBool::new(false),
             peers: Mutex::new(PeerTable::new(instance_id)),
             refresh_gen: AtomicU64::new(0),
@@ -203,20 +217,20 @@ impl LanDiscoveryHandle {
         };
 
         let mdns = if config.enable_mdns {
-            let cb_shared = Arc::clone(&shared);
-            let on_event: MdnsEventCallback = Arc::new(move |ev| {
-                cb_shared.apply_mdns_event(ev);
-            });
             if let Some(provider) = registered_mdns_provider() {
+                let cb_shared = Arc::clone(&shared);
+                let on_event: MdnsEventCallback = Arc::new(move |ev| {
+                    cb_shared.apply_mdns_event_checked(ev, None);
+                });
                 let guard = provider.start_browsing(on_event).ok();
                 Some(ActiveMdnsBackend::Platform {
                     provider,
-                    _browse_guard: guard,
+                    browse_guard: Mutex::new(guard),
                 })
             } else {
                 Some(ActiveMdnsBackend::Builtin(BuiltinMdnsHandle::spawn(
                     instance_id,
-                    on_event,
+                    Arc::clone(&shared),
                 )))
             }
         } else {
@@ -227,41 +241,31 @@ impl LanDiscoveryHandle {
             instance_id,
             device_name,
             shared,
+            mdns_sync_lock: Mutex::new(()),
             thread,
             mdns,
         }
     }
 
-    fn build_mdns_record(&self) -> Option<MdnsServiceRecord> {
-        let (listen_port, requires_password) = (*self
-            .shared
-            .advertising
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()))?;
+    fn build_mdns_record_from(&self, state: &AdvertisingState) -> Option<MdnsServiceRecord> {
+        let (listen_port, requires_password) = state.advertising?;
         if listen_port == 0 {
             return None;
         }
-        let device_id = self
-            .shared
-            .local_device_id
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
         Some(MdnsServiceRecord {
             instance_id: self.instance_id,
             device_name: self.device_name.clone(),
             listen_port,
             requires_password,
-            device_id,
+            device_id: state.local_device_id.clone(),
             os_tag: Some(current_mdns_os_tag().to_string()),
         })
     }
 
-    fn sync_mdns_advertising(&self) {
+    fn sync_mdns_record(&self, record: Option<MdnsServiceRecord>) {
         let Some(ref backend) = self.mdns else {
             return;
         };
-        let record = self.build_mdns_record();
         match backend {
             ActiveMdnsBackend::Platform { provider, .. } => {
                 let _ = provider.set_advertising(self.instance_id, record);
@@ -273,28 +277,57 @@ impl LanDiscoveryHandle {
     }
 
     /// 设置本机广播状态：`Some((listen_port, requires_password))` 开启双栈广播，`None` 停止广播并发送 mDNS Goodbye。
+    ///
+    /// 幂等去重：目标状态未变化时直接短路，避免重复触发 mDNS / `RCBC` 公告。
     pub fn set_advertising(&self, target: Option<(u16, bool)>) {
-        *self
-            .shared
-            .advertising
+        let _sync_guard = self
+            .mdns_sync_lock
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = target;
-        self.shared.advertising_dirty.store(true, Ordering::Release);
-        self.sync_mdns_advertising();
+            .unwrap_or_else(|e| e.into_inner());
+        let record = {
+            let mut state = self
+                .shared
+                .adv_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if state.advertising == target {
+                return;
+            }
+            state.advertising = target;
+            self.shared.advertising_dirty.store(true, Ordering::Release);
+            self.build_mdns_record_from(&state)
+        };
+        self.sync_mdns_record(record);
     }
 
     /// 设置本机关联的 9 位数字设备码（仅合法 9 位数字会随 `RCBC` 信标与 mDNS TXT 广播）。
+    ///
+    /// 幂等去重：设备码未变化时直接短路；未处于广播状态时仅记录状态而不触发多余网络公告。
     pub fn set_local_device_id(&self, device_id: Option<String>) {
         let normalized = device_id
             .map(|s| s.trim().to_string())
             .filter(|s| is_valid_beacon_device_id(s));
-        *self
-            .shared
-            .local_device_id
+        let _sync_guard = self
+            .mdns_sync_lock
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = normalized;
-        self.shared.advertising_dirty.store(true, Ordering::Release);
-        self.sync_mdns_advertising();
+            .unwrap_or_else(|e| e.into_inner());
+        let record = {
+            let mut state = self
+                .shared
+                .adv_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if state.local_device_id == normalized {
+                return;
+            }
+            state.local_device_id = normalized;
+            if state.advertising.is_none() {
+                return;
+            }
+            self.shared.advertising_dirty.store(true, Ordering::Release);
+            self.build_mdns_record_from(&state)
+        };
+        self.sync_mdns_record(record);
     }
 
     /// 从宿主原生发现框架（如 iOS `NWBrowser` + `dnssd` 或 Android `NsdManager`）注入或刷新一个在线节点。
@@ -386,10 +419,14 @@ impl LanDiscoveryHandle {
             match backend {
                 ActiveMdnsBackend::Platform {
                     provider,
-                    _browse_guard,
+                    browse_guard,
                 } => {
                     let _ = provider.set_advertising(self.instance_id, None);
-                    drop(_browse_guard);
+                    let guard = browse_guard
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    drop(guard);
                 }
                 ActiveMdnsBackend::Builtin(mut builtin) => {
                     builtin.stop();

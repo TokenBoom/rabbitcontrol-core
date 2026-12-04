@@ -36,6 +36,15 @@ const ACTIVE_PROBE_RETRY_DELAY: Duration = Duration::from_millis(200);
 /// 响应 `RCBQ` 主动探测的最小限频间隔（防多播放大）。
 const MIN_PROBE_REPLY_INTERVAL: Duration = Duration::from_millis(500);
 
+/// 连续 `clear_and_refresh` 触发 `RCBQ` 主动探测的最小间隔。
+const MIN_ACTIVE_PROBE_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
+
+/// 切网后排空内核 UDP 接收队列的报文上限。
+const MAX_DRAIN_PACKETS: usize = 512;
+
+/// 连续非超时 `recv_from` 错误触发重绑套接字的阈值。
+const MAX_CONSECUTIVE_RECV_ERRORS: u32 = 20;
+
 /// 多播套接字与多网卡加入状态（用于 U-M3 / U-M4 周期复检与重加组）。
 pub(super) struct DiscoverySocket {
     pub(super) sock: UdpSocket,
@@ -153,6 +162,23 @@ impl DiscoverySocket {
         }
     }
 
+    /// 排空内核 UDP 接收缓冲区中切网前滞留的旧子网数据报（有界上限防无限循环）。
+    fn drain_stale_queue(&self) {
+        if !self.can_recv {
+            return;
+        }
+        let mut sink = [0u8; 256];
+        if self.sock.set_nonblocking(true).is_ok() {
+            for _ in 0..MAX_DRAIN_PACKETS {
+                if self.sock.recv_from(&mut sink).is_err() {
+                    break;
+                }
+            }
+            let _ = self.sock.set_nonblocking(false);
+            let _ = self.sock.set_read_timeout(Some(RECV_POLL_TIMEOUT));
+        }
+    }
+
     /// 在所有活跃物理网卡上发送多播报文（无特定网卡列表时走默认出向路由）。
     fn send_multicast_all(&self, pkt: &[u8], target: SocketAddrV4) {
         let send_ifaces: Vec<Ipv4Addr> = self
@@ -178,32 +204,40 @@ pub(super) fn run_discovery_loop(
     enable_active_probe: bool,
     shared: Arc<DiscoveryShared>,
 ) {
-    let origin = Instant::now();
     let target = SocketAddrV4::new(MULTICAST_ADDR, MULTICAST_PORT);
     let mut socket_opt = DiscoverySocket::bind();
     let mut last_broadcast: Option<Instant> = None;
     let mut last_iface_check = Instant::now();
     let mut last_probe_reply: Option<Instant> = None;
+    let mut last_active_probe_burst: Option<Instant> = None;
     let mut active_probes_remaining: u8 = if enable_active_probe { 2 } else { 0 };
     let mut next_probe_at = Instant::now();
     let mut seen_refresh_gen = 0u64;
+    let mut consecutive_recv_errors: u32 = 0;
     let mut recv_buf = [0u8; 256];
     let query_pkt = encode_beacon_query();
 
     while !shared.stop_flag.load(Ordering::Acquire) {
-        let now_ms = u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let now_ms = shared.now_ms();
         let current_refresh_gen = shared.refresh_gen.load(Ordering::Acquire);
         let refresh_requested = current_refresh_gen != seen_refresh_gen;
         if refresh_requested {
             seen_refresh_gen = current_refresh_gen;
             last_broadcast = None;
             last_iface_check = Instant::now();
-            if enable_active_probe {
+            consecutive_recv_errors = 0;
+            if enable_active_probe
+                && last_active_probe_burst
+                    .map(|t| t.elapsed() >= MIN_ACTIVE_PROBE_REFRESH_INTERVAL)
+                    .unwrap_or(true)
+            {
                 active_probes_remaining = 2;
                 next_probe_at = Instant::now();
+                last_active_probe_burst = Some(Instant::now());
             }
             if let Some(ref mut ds) = socket_opt {
                 ds.refresh_multicast_iface_inner(true);
+                ds.drain_stale_queue();
             } else {
                 socket_opt = DiscoverySocket::bind();
             }
@@ -222,20 +256,18 @@ pub(super) fn run_discovery_loop(
                 next_probe_at = Instant::now() + ACTIVE_PROBE_RETRY_DELAY;
             }
 
-            // 2) 定期或在状态变更 / 切网刷新时发送本机 RCBC v1 信标。
-            let adv = *shared.advertising.lock().unwrap_or_else(|e| e.into_inner());
+            // 2) 定期或在状态变更 / 切网刷新时发送本机 RCBC v1 信标（先清脏位再快照状态，防丢更新）。
             let dirty = shared.advertising_dirty.swap(false, Ordering::AcqRel);
+            let (adv, device_id) = {
+                let s = shared.adv_state.lock().unwrap_or_else(|e| e.into_inner());
+                (s.advertising, s.local_device_id.clone())
+            };
             let should_send = dirty
                 || last_broadcast
                     .map(|t| t.elapsed() >= BROADCAST_INTERVAL)
                     .unwrap_or(true);
             if should_send {
                 if let Some((listen_port, requires_password)) = adv {
-                    let device_id = shared
-                        .local_device_id
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
                     let pkt = encode_beacon(&Beacon {
                         instance_id,
                         listen_port,
@@ -260,42 +292,60 @@ pub(super) fn run_discovery_loop(
             if ds.can_recv {
                 match ds.sock.recv_from(&mut recv_buf) {
                     Ok((len, src)) => {
+                        consecutive_recv_errors = 0;
                         let slice = &recv_buf[..len];
                         if let Some(beacon) = decode_beacon(slice) {
-                            let rx_ms =
-                                u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            let rx_ms = shared.now_ms();
                             let mut guard = shared.peers.lock().unwrap_or_else(|e| e.into_inner());
                             if shared.refresh_gen.load(Ordering::Acquire) == seen_refresh_gen {
                                 guard.upsert(src.ip(), beacon, rx_ms);
                             }
                         } else if is_beacon_query(slice) {
-                            let can_reply = last_probe_reply
-                                .map(|t| t.elapsed() >= MIN_PROBE_REPLY_INTERVAL)
-                                .unwrap_or(true);
-                            if can_reply {
-                                if let Some((listen_port, requires_password)) =
-                                    *shared.advertising.lock().unwrap_or_else(|e| e.into_inner())
-                                {
-                                    let device_id = shared
-                                        .local_device_id
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .clone();
+                            let recent_reply = last_probe_reply
+                                .map(|t| t.elapsed() < MIN_PROBE_REPLY_INTERVAL)
+                                .unwrap_or(false);
+                            let recent_bcast = last_broadcast
+                                .map(|t| t.elapsed() < MIN_PROBE_REPLY_INTERVAL)
+                                .unwrap_or(false);
+                            if !recent_reply && !recent_bcast {
+                                // 先快照并释放锁，绝不持锁执行多播系统调用（修复 Rust 2021 if-let 临时锁）。
+                                let (reply_adv, reply_did) = {
+                                    let s =
+                                        shared.adv_state.lock().unwrap_or_else(|e| e.into_inner());
+                                    (s.advertising, s.local_device_id.clone())
+                                };
+                                if let Some((listen_port, requires_password)) = reply_adv {
                                     let pkt = encode_beacon(&Beacon {
                                         instance_id,
                                         listen_port,
                                         requires_password,
                                         name: device_name.clone(),
-                                        device_id,
+                                        device_id: reply_did,
                                     });
                                     ds.send_multicast_all(&pkt, target);
-                                    last_probe_reply = Some(Instant::now());
+                                    let now = Instant::now();
+                                    last_probe_reply = Some(now);
+                                    last_broadcast = Some(now);
                                 }
                             }
                         }
                     }
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        consecutive_recv_errors = 0;
+                    }
                     Err(_) => {
-                        // 超时或临时网络错误静默忽略。
+                        // 非超时错误退避休眠，避免休眠唤醒/网卡卸载/WSAECONNRESET 触发 100% CPU 忙等。
+                        consecutive_recv_errors = consecutive_recv_errors.saturating_add(1);
+                        thread::sleep(RECV_POLL_TIMEOUT);
+                        if consecutive_recv_errors >= MAX_CONSECUTIVE_RECV_ERRORS {
+                            consecutive_recv_errors = 0;
+                            socket_opt = DiscoverySocket::bind();
+                        }
                     }
                 }
             } else {

@@ -2,7 +2,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use super::mdns_builtin::{
     decode_mdns_packet, encode_mdns_announcement, encode_mdns_ptr_query, encode_mdns_query,
-    query_matches_record, MdnsPeerCache, DNS_TYPE_A, DNS_TYPE_PTR, DNS_TYPE_SRV, DNS_TYPE_TXT,
+    query_matches_record, FollowupRateLimiter, MdnsPeerCache, DNS_TYPE_A, DNS_TYPE_PTR,
+    DNS_TYPE_SRV, DNS_TYPE_TXT,
 };
 use super::*;
 
@@ -61,10 +62,11 @@ fn peer_table_separates_heartbeat_ttl_from_event_leased_mdns_and_external_source
         2_000,
     ));
 
+    // 同优先级（私网 IPv4）内较新的 mDNS 刷新（1_500ms）优先于较旧的 RCBC（1_000ms），且均优先于 IPv6。
     let addrs_201 = table.lookup_addrs("604 928 235");
     assert_eq!(
         addrs_201,
-        vec!["192.168.1.10:9901".parse().unwrap(), addr_mdns, addr_v6,]
+        vec![addr_mdns, "192.168.1.10:9901".parse().unwrap(), addr_v6,]
     );
 
     // 推进时钟超过 6s TTL：仅 RCBC 来源被淘汰，mDNS 与 ExternalInjected 均存活！
@@ -204,7 +206,7 @@ fn mdns_builtin_announcement_codec_and_cache_reassembly_and_goodbye() {
     assert_eq!(decoded.aaaa_records.len(), 1);
 
     let mut cache = MdnsPeerCache::default();
-    let (events, followups) = cache.ingest_response(&decoded, 999);
+    let (events, followups) = cache.ingest_response(&decoded, 999, 1_000);
     assert!(followups.is_empty());
     assert_eq!(events.len(), 1);
     match &events[0] {
@@ -230,7 +232,7 @@ fn mdns_builtin_announcement_codec_and_cache_reassembly_and_goodbye() {
     // 停服 Goodbye (TTL = 0) 应立即产生 Remove 事件。
     let goodbye = encode_mdns_announcement(&rec, &v4s, &v6s, 0);
     let decoded_bye = decode_mdns_packet(&goodbye).expect("decode goodbye");
-    let (bye_events, _) = cache.ingest_response(&decoded_bye, 999);
+    let (bye_events, _) = cache.ingest_response(&decoded_bye, 999, 2_000);
     assert_eq!(
         bye_events,
         vec![MdnsEvent::Remove {
@@ -262,7 +264,7 @@ fn mdns_builtin_announcement_codec_and_cache_reassembly_and_goodbye() {
         )],
         ..Default::default()
     };
-    let (ev2, fu2) = cache.ingest_response(&ptr_only_pkt, 999);
+    let (ev2, fu2) = cache.ingest_response(&ptr_only_pkt, 999, 3_000);
     assert!(ev2.is_empty());
     assert!(fu2.iter().any(|(_, t)| *t == DNS_TYPE_SRV));
     assert!(fu2.iter().any(|(_, t)| *t == DNS_TYPE_TXT));
@@ -321,4 +323,162 @@ fn passive_only_handle_supports_external_peer_lifecycle_without_multicast_socket
     assert!(handle.peers().is_empty());
 
     handle.stop();
+}
+
+#[test]
+fn lan_discovery_handle_is_send_and_sync_and_rejects_stale_refresh_gen() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<LanDiscoveryHandle>();
+
+    let handle = LanDiscoveryHandle::spawn_with_config(
+        100,
+        "iPhone".to_string(),
+        LanDiscoveryConfig::passive_only(),
+    );
+    let gen0 = handle.shared.refresh_gen.load(Ordering::Acquire);
+    handle.clear_and_refresh();
+    // 旧代际的迟到 mDNS 回调不得污染已清空的 PeerTable。
+    handle.shared.apply_mdns_event_checked(
+        MdnsEvent::Upsert {
+            instance_id: 888,
+            name: "Stale".to_string(),
+            addrs: vec!["192.168.1.9:9901".parse().unwrap()],
+            requires_password: false,
+            device_id: Some("123456789".to_string()),
+        },
+        Some(gen0),
+    );
+    assert!(handle.peers().is_empty());
+
+    // 幂等设置设备码与广播状态（未开启广播时不置脏）。
+    handle.set_local_device_id(Some("123456789".to_string()));
+    assert!(!handle.shared.advertising_dirty.load(Ordering::Acquire));
+    handle.set_advertising(Some((9901, true)));
+    assert!(handle
+        .shared
+        .advertising_dirty
+        .swap(false, Ordering::AcqRel));
+    // 重复设置完全相同的广播状态必须短路不置脏。
+    handle.set_advertising(Some((9901, true)));
+    assert!(!handle.shared.advertising_dirty.load(Ordering::Acquire));
+    handle.set_local_device_id(Some("123456789".to_string()));
+    assert!(!handle.shared.advertising_dirty.load(Ordering::Acquire));
+}
+
+#[test]
+fn mdns_cache_resists_unrelated_a_flood_self_loopback_ttl_expiry_and_cache_flush() {
+    let self_iid = 0x1111_2222_3333_4444u64;
+    let peer_iid = 0x5555_6666_7777_8888u64;
+    let mut cache = MdnsPeerCache::default();
+
+    // 1) 自身回环公告必须 0 事件、0 follow-up（消除 TXT 自激查询）。
+    let self_rec = MdnsServiceRecord {
+        instance_id: self_iid,
+        device_name: "Self".to_string(),
+        listen_port: 9901,
+        requires_password: true,
+        device_id: Some("111222333".to_string()),
+        os_tag: Some("win".to_string()),
+    };
+    let self_pkt = decode_mdns_packet(&encode_mdns_announcement(
+        &self_rec,
+        &[Ipv4Addr::new(192, 168, 1, 10)],
+        &[],
+        120,
+    ))
+    .unwrap();
+    let (ev_self, fu_self) = cache.ingest_response(&self_pkt, self_iid, 1_000);
+    assert!(ev_self.is_empty());
+    assert!(fu_self.is_empty());
+
+    // 2) 单包灌入 300 条无关局域网设备 A 记录不得耗尽缓存或阻断真实 RabbitControl 节点。
+    let mut flood_pkt = super::mdns_builtin::DecodedMdnsPacket {
+        is_response: true,
+        ..Default::default()
+    };
+    for i in 0..300u16 {
+        flood_pkt.a_records.push((
+            format!("printer-{i}.local."),
+            Ipv4Addr::new(192, 168, (i / 250) as u8 + 2, (i % 250) as u8 + 1),
+            120,
+            true,
+        ));
+    }
+    let (ev_flood, fu_flood) = cache.ingest_response(&flood_pkt, self_iid, 2_000);
+    assert!(ev_flood.is_empty());
+    assert!(fu_flood.is_empty());
+
+    // 3) 随后真实节点到达仍能正常解析；DHCP cache-flush 替换旧 IP 而非累积死 IP。
+    let peer_rec = MdnsServiceRecord {
+        instance_id: peer_iid,
+        device_name: "Real Peer".to_string(),
+        listen_port: 9901,
+        requires_password: false,
+        device_id: Some("604928235".to_string()),
+        os_tag: Some("macos".to_string()),
+    };
+    let pkt1 = decode_mdns_packet(&encode_mdns_announcement(
+        &peer_rec,
+        &[Ipv4Addr::new(192, 168, 1, 20)],
+        &[],
+        15,
+    ))
+    .unwrap();
+    let (ev1, fu1) = cache.ingest_response(&pkt1, self_iid, 3_000);
+    assert!(fu1.is_empty());
+    assert_eq!(ev1.len(), 1);
+
+    let pkt2 = decode_mdns_packet(&encode_mdns_announcement(
+        &peer_rec,
+        &[Ipv4Addr::new(192, 168, 1, 21)],
+        &[],
+        15,
+    ))
+    .unwrap();
+    let (ev2, _) = cache.ingest_response(&pkt2, self_iid, 5_000);
+    match &ev2[0] {
+        MdnsEvent::Upsert { addrs, .. } => {
+            assert_eq!(addrs, &vec!["192.168.1.21:9901".parse().unwrap()]);
+        }
+        other => panic!("expected Upsert, got {other:?}"),
+    }
+
+    // 4) 超过 TTL (15s) 未续期时，prune_expired 自动发射 Remove 消除幽灵节点。
+    assert!(cache.prune_expired(19_999, self_iid).is_empty());
+    assert_eq!(
+        cache.prune_expired(20_000, self_iid),
+        vec![MdnsEvent::Remove {
+            instance_id: peer_iid
+        }]
+    );
+}
+
+#[test]
+fn followup_rate_limiter_and_txt_binary_extension_tolerance() {
+    let mut lim = FollowupRateLimiter::default();
+    assert!(lim.allow("a.local.", DNS_TYPE_A, 1_000));
+    assert!(!lim.allow("a.local.", DNS_TYPE_A, 2_000)); // 3s 冷却期内抑制
+    assert!(lim.allow("a.local.", DNS_TYPE_A, 4_000)); // 冷却到期放行
+                                                       // 全局每秒最多 8 次（当前窗口 4_000 已用 1 次，还剩 7 次）。
+    for i in 0..7 {
+        assert!(lim.allow(&format!("h{i}.local."), DNS_TYPE_A, 4_100));
+    }
+    assert!(!lim.allow("overflow.local.", DNS_TYPE_A, 4_100));
+
+    // RFC 6763：大小写不敏感已知键 + 含非 UTF-8 二进制值的未知键应安全容忍。
+    let mut raw = Vec::new();
+    for item in [
+        b"V=1".as_slice(),
+        b"IID=0123456789abcdef".as_slice(),
+        b"PW=1".as_slice(),
+        b"N=Mac".as_slice(),
+        b"bin=\xff\xfe\x00".as_slice(),
+    ] {
+        raw.push(item.len() as u8);
+        raw.extend_from_slice(item);
+    }
+    let parsed = decode_mdns_txt_record(&raw).expect("binary unknown key should be ignored");
+    assert_eq!(parsed.instance_id, 0x0123_4567_89ab_cdef);
+    assert!(parsed.requires_password);
+    assert_eq!(parsed.name, "Mac");
 }

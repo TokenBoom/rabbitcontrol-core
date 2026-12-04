@@ -10,7 +10,6 @@
 
 #![deny(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,13 +18,16 @@ use std::time::{Duration, Instant};
 
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
-use super::iface_probe::{active_multicast_ipv4s, detect_local_interface_ips, is_usable_lan_ipv4};
+use super::iface_probe::{active_multicast_ipv4s, detect_local_interface_ips, LocalInterfaceIps};
 use super::mdns::{
-    decode_mdns_txt_record, encode_mdns_txt_record, format_mdns_instance_name,
-    format_mdns_synthetic_hostname, parse_mdns_instance_name, MdnsEvent, MdnsEventCallback,
-    MdnsServiceRecord, ParsedMdnsTxt, MDNS_MULTICAST_ADDR, MDNS_PORT, MDNS_SERVICE_FULL_TYPE,
+    encode_mdns_txt_record, format_mdns_instance_name, format_mdns_synthetic_hostname,
+    MdnsServiceRecord, MDNS_MULTICAST_ADDR, MDNS_PORT, MDNS_SERVICE_FULL_TYPE,
 };
+#[cfg(test)]
+pub(crate) use super::mdns_cache::FollowupRateLimiter;
+pub(crate) use super::mdns_cache::MdnsPeerCache;
 use super::peer_table::is_acceptable_mdns_addr;
+use super::DiscoveryShared;
 
 /// DNS 记录类型常量（RFC 1035 / RFC 2782 / RFC 3596）。
 pub(crate) const DNS_TYPE_A: u16 = 1;
@@ -42,14 +44,17 @@ const DNS_FLAGS_RESPONSE_AA: u16 = 0x8400;
 const MAX_COMPRESSION_JUMPS: usize = 16;
 const MAX_DNS_NAME_LEN: usize = 255;
 const MDNS_RECORD_TTL_SEC: u32 = 120;
-const MAX_CACHE_ENTRIES: usize = 256;
 
 const RECV_POLL_TIMEOUT: Duration = Duration::from_millis(100);
 const ANNOUNCE_REFRESH_INTERVAL: Duration = Duration::from_secs(45);
 const QUERY_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const SECOND_BURST_DELAY: Duration = Duration::from_secs(1);
-const MIN_QUERY_REPLY_INTERVAL: Duration = Duration::from_millis(250);
+const MIN_MULTICAST_QUERY_REPLY_INTERVAL: Duration = Duration::from_secs(1);
+const MIN_UNICAST_QUERY_REPLY_INTERVAL: Duration = Duration::from_millis(250);
 const IFACE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+const CACHE_PRUNE_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_DRAIN_PACKETS: usize = 512;
+const MAX_CONSECUTIVE_RECV_ERRORS: u32 = 20;
 
 /// 解码后的 DNS Question。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,8 +72,8 @@ pub(crate) struct DecodedMdnsPacket {
     pub ptrs: Vec<(String, String, u32)>,
     pub srvs: Vec<(String, u16, String, u32)>,
     pub txts: Vec<(String, Vec<u8>, u32)>,
-    pub a_records: Vec<(String, Ipv4Addr, u32)>,
-    pub aaaa_records: Vec<(String, Ipv6Addr, u32)>,
+    pub a_records: Vec<(String, Ipv4Addr, u32, bool)>,
+    pub aaaa_records: Vec<(String, Ipv6Addr, u32, bool)>,
 }
 
 fn encode_dns_name(name: &str, out: &mut Vec<u8>) -> bool {
@@ -209,13 +214,13 @@ pub(crate) fn encode_mdns_announcement(
     let usable_v4s: Vec<Ipv4Addr> = local_v4s
         .iter()
         .copied()
-        .filter(|&ip| is_usable_lan_ipv4(ip))
+        .filter(|&ip| is_acceptable_mdns_addr(SocketAddr::new(IpAddr::V4(ip), 9901)))
         .take(4)
         .collect();
     let usable_v6s: Vec<Ipv6Addr> = local_v6s
         .iter()
         .copied()
-        .filter(|&ip| crate::nat::is_global_unicast_ipv6(ip))
+        .filter(|&ip| is_acceptable_mdns_addr(SocketAddr::new(IpAddr::V6(ip), 9901)))
         .take(2)
         .collect();
 
@@ -333,7 +338,8 @@ pub(crate) fn decode_mdns_packet(buf: &[u8]) -> Option<DecodedMdnsPacket> {
             return None;
         }
         let rtype = u16::from_be_bytes([buf[next_pos], buf[next_pos + 1]]);
-        let _rclass = u16::from_be_bytes([buf[next_pos + 2], buf[next_pos + 3]]);
+        let rclass = u16::from_be_bytes([buf[next_pos + 2], buf[next_pos + 3]]);
+        let cache_flush = (rclass & 0x8000) != 0;
         let ttl = u32::from_be_bytes([
             buf[next_pos + 4],
             buf[next_pos + 5],
@@ -349,14 +355,18 @@ pub(crate) fn decode_mdns_packet(buf: &[u8]) -> Option<DecodedMdnsPacket> {
 
         match rtype {
             DNS_TYPE_PTR => {
-                if let Some((target, _)) = decode_dns_name(buf, rdata_start) {
-                    pkt.ptrs.push((owner, target, ttl));
+                if let Some((target, end_pos)) = decode_dns_name(buf, rdata_start) {
+                    if end_pos <= rdata_end {
+                        pkt.ptrs.push((owner, target, ttl));
+                    }
                 }
             }
             DNS_TYPE_SRV if rdlen >= 6 => {
                 let port = u16::from_be_bytes([buf[rdata_start + 4], buf[rdata_start + 5]]);
-                if let Some((target, _)) = decode_dns_name(buf, rdata_start + 6) {
-                    pkt.srvs.push((owner, port, target, ttl));
+                if let Some((target, end_pos)) = decode_dns_name(buf, rdata_start + 6) {
+                    if end_pos <= rdata_end {
+                        pkt.srvs.push((owner, port, target, ttl));
+                    }
                 }
             }
             DNS_TYPE_TXT => {
@@ -370,12 +380,13 @@ pub(crate) fn decode_mdns_packet(buf: &[u8]) -> Option<DecodedMdnsPacket> {
                     buf[rdata_start + 2],
                     buf[rdata_start + 3],
                 );
-                pkt.a_records.push((owner, ip, ttl));
+                pkt.a_records.push((owner, ip, ttl, cache_flush));
             }
             DNS_TYPE_AAAA if rdlen == 16 => {
                 let mut octets = [0u8; 16];
                 octets.copy_from_slice(&buf[rdata_start..rdata_end]);
-                pkt.aaaa_records.push((owner, Ipv6Addr::from(octets), ttl));
+                pkt.aaaa_records
+                    .push((owner, Ipv6Addr::from(octets), ttl, cache_flush));
             }
             _ => {}
         }
@@ -384,210 +395,6 @@ pub(crate) fn decode_mdns_packet(buf: &[u8]) -> Option<DecodedMdnsPacket> {
     }
 
     Some(pkt)
-}
-
-#[derive(Debug, Default, Clone)]
-struct CachedService {
-    srv: Option<(u16, String)>,
-    txt: Option<ParsedMdnsTxt>,
-}
-
-/// 确定性 mDNS 记录拼装缓存：支持 PTR / SRV / TXT / A / AAAA 跨包到达（兼容 Apple `mDNSResponder` 分包响应）。
-#[derive(Debug, Default)]
-pub(crate) struct MdnsPeerCache {
-    services: BTreeMap<String, CachedService>,
-    hosts_v4: BTreeMap<String, Vec<Ipv4Addr>>,
-    hosts_v6: BTreeMap<String, Vec<Ipv6Addr>>,
-}
-
-impl MdnsPeerCache {
-    pub(crate) fn clear(&mut self) {
-        self.services.clear();
-        self.hosts_v4.clear();
-        self.hosts_v6.clear();
-    }
-
-    /// 吸收一个 mDNS 响应包，输出增量 [`MdnsEvent`] 以及需要补发的 follow-up 查询列表 `(name, qtype)`。
-    pub(crate) fn ingest_response(
-        &mut self,
-        pkt: &DecodedMdnsPacket,
-        self_instance_id: u64,
-    ) -> (Vec<MdnsEvent>, Vec<(String, u16)>) {
-        if !pkt.is_response {
-            return (Vec::new(), Vec::new());
-        }
-        let mut events = Vec::new();
-        let mut followups = Vec::new();
-        let mut removed_iids: BTreeSet<u64> = BTreeSet::new();
-        let mut touched_instances: BTreeSet<String> = BTreeSet::new();
-        let mut touched_hosts: BTreeSet<String> = BTreeSet::new();
-
-        for (owner, target, ttl) in &pkt.ptrs {
-            if owner != MDNS_SERVICE_FULL_TYPE {
-                continue;
-            }
-            if *ttl == 0 {
-                let removed_iid = self
-                    .services
-                    .remove(target)
-                    .and_then(|s| s.txt.map(|t| t.instance_id))
-                    .or_else(|| parse_mdns_instance_name(target));
-                if let Some(iid) = removed_iid.filter(|&id| id != self_instance_id) {
-                    if removed_iids.insert(iid) {
-                        events.push(MdnsEvent::Remove { instance_id: iid });
-                    }
-                }
-            } else if self.services.len() < MAX_CACHE_ENTRIES || self.services.contains_key(target)
-            {
-                self.services.entry(target.clone()).or_default();
-                touched_instances.insert(target.clone());
-            }
-        }
-
-        for (owner, port, target, ttl) in &pkt.srvs {
-            if !owner.ends_with(&format!(".{MDNS_SERVICE_FULL_TYPE}")) {
-                continue;
-            }
-            if *ttl == 0 || *port == 0 {
-                let removed_iid = self
-                    .services
-                    .remove(owner)
-                    .and_then(|s| s.txt.map(|t| t.instance_id))
-                    .or_else(|| parse_mdns_instance_name(owner));
-                if let Some(iid) = removed_iid.filter(|&id| id != self_instance_id) {
-                    if removed_iids.insert(iid) {
-                        events.push(MdnsEvent::Remove { instance_id: iid });
-                    }
-                }
-            } else if self.services.len() < MAX_CACHE_ENTRIES || self.services.contains_key(owner) {
-                let entry = self.services.entry(owner.clone()).or_default();
-                entry.srv = Some((*port, target.clone()));
-                touched_instances.insert(owner.clone());
-            }
-        }
-
-        for (owner, raw_txt, ttl) in &pkt.txts {
-            if !owner.ends_with(&format!(".{MDNS_SERVICE_FULL_TYPE}")) {
-                continue;
-            }
-            if *ttl == 0 {
-                if let Some(entry) = self.services.get_mut(owner) {
-                    entry.txt = None;
-                }
-            } else if let Some(parsed) = decode_mdns_txt_record(raw_txt) {
-                if parsed.instance_id != self_instance_id
-                    && (self.services.len() < MAX_CACHE_ENTRIES
-                        || self.services.contains_key(owner))
-                {
-                    let entry = self.services.entry(owner.clone()).or_default();
-                    entry.txt = Some(parsed);
-                    touched_instances.insert(owner.clone());
-                }
-            }
-        }
-
-        for (owner, ip, ttl) in &pkt.a_records {
-            if *ttl == 0 {
-                if let Some(list) = self.hosts_v4.get_mut(owner) {
-                    list.retain(|x| x != ip);
-                    if list.is_empty() {
-                        self.hosts_v4.remove(owner);
-                    }
-                    touched_hosts.insert(owner.clone());
-                }
-            } else if is_usable_lan_ipv4(*ip)
-                && (self.hosts_v4.len() < MAX_CACHE_ENTRIES || self.hosts_v4.contains_key(owner))
-            {
-                let list = self.hosts_v4.entry(owner.clone()).or_default();
-                if !list.contains(ip) && list.len() < 8 {
-                    list.push(*ip);
-                }
-                touched_hosts.insert(owner.clone());
-            }
-        }
-
-        for (owner, ip, ttl) in &pkt.aaaa_records {
-            if *ttl == 0 {
-                if let Some(list) = self.hosts_v6.get_mut(owner) {
-                    list.retain(|x| x != ip);
-                    if list.is_empty() {
-                        self.hosts_v6.remove(owner);
-                    }
-                    touched_hosts.insert(owner.clone());
-                }
-            } else if (ip.segments()[0] & 0xffc0) != 0xfe80
-                && (self.hosts_v6.len() < MAX_CACHE_ENTRIES || self.hosts_v6.contains_key(owner))
-            {
-                let list = self.hosts_v6.entry(owner.clone()).or_default();
-                if !list.contains(ip) && list.len() < 8 {
-                    list.push(*ip);
-                }
-                touched_hosts.insert(owner.clone());
-            }
-        }
-
-        if !touched_hosts.is_empty() {
-            for (inst_name, svc) in &self.services {
-                if let Some((_, ref target_host)) = svc.srv {
-                    if touched_hosts.contains(target_host) {
-                        touched_instances.insert(inst_name.clone());
-                    }
-                }
-            }
-        }
-
-        for inst_name in touched_instances {
-            let Some(svc) = self.services.get(&inst_name) else {
-                continue;
-            };
-            let Some((port, ref host_target)) = svc.srv else {
-                followups.push((inst_name.clone(), DNS_TYPE_SRV));
-                if svc.txt.is_none() {
-                    followups.push((inst_name.clone(), DNS_TYPE_TXT));
-                }
-                continue;
-            };
-            if svc.txt.is_none() {
-                followups.push((inst_name.clone(), DNS_TYPE_TXT));
-            }
-            let mut addrs = Vec::new();
-            if let Some(v4s) = self.hosts_v4.get(host_target) {
-                for &ip in v4s {
-                    let sa = SocketAddr::new(IpAddr::V4(ip), port);
-                    if is_acceptable_mdns_addr(sa) && !addrs.contains(&sa) {
-                        addrs.push(sa);
-                    }
-                }
-            }
-            if let Some(v6s) = self.hosts_v6.get(host_target) {
-                for &ip in v6s {
-                    let sa = SocketAddr::new(IpAddr::V6(ip), port);
-                    if is_acceptable_mdns_addr(sa) && !addrs.contains(&sa) {
-                        addrs.push(sa);
-                    }
-                }
-            }
-            if addrs.is_empty() {
-                followups.push((host_target.clone(), DNS_TYPE_A));
-                continue;
-            }
-            let Some(ref txt) = svc.txt else {
-                continue;
-            };
-            if txt.instance_id == self_instance_id {
-                continue;
-            }
-            events.push(MdnsEvent::Upsert {
-                instance_id: txt.instance_id,
-                name: txt.name.clone(),
-                addrs,
-                requires_password: txt.requires_password,
-                device_id: txt.device_id.clone(),
-            });
-        }
-
-        (events, followups)
-    }
 }
 
 /// 判断收到的 mDNS 查询包是否匹配本机正在公告的服务。
@@ -678,6 +485,22 @@ impl MdnsSocket {
         }
     }
 
+    fn drain_stale_queue(&self) {
+        if !self.can_recv {
+            return;
+        }
+        let mut sink = [0u8; 4096];
+        if self.sock.set_nonblocking(true).is_ok() {
+            for _ in 0..MAX_DRAIN_PACKETS {
+                if self.sock.recv_from(&mut sink).is_err() {
+                    break;
+                }
+            }
+            let _ = self.sock.set_nonblocking(false);
+            let _ = self.sock.set_read_timeout(Some(RECV_POLL_TIMEOUT));
+        }
+    }
+
     fn send_multicast(&self, pkt: &[u8]) {
         let target = SocketAddrV4::new(MDNS_MULTICAST_ADDR, MDNS_PORT);
         if self.joined_ifaces.is_empty() {
@@ -724,7 +547,7 @@ pub(crate) struct BuiltinMdnsHandle {
 }
 
 impl BuiltinMdnsHandle {
-    pub(crate) fn spawn(self_instance_id: u64, on_event: MdnsEventCallback) -> Self {
+    pub(crate) fn spawn(self_instance_id: u64, discovery_shared: Arc<DiscoveryShared>) -> Self {
         let shared = Arc::new(BuiltinMdnsShared {
             advertising: Mutex::new(None),
             advertising_dirty: AtomicBool::new(false),
@@ -735,7 +558,7 @@ impl BuiltinMdnsHandle {
         let handle = thread::Builder::new()
             .name("rc-mdns-builtin".to_string())
             .spawn(move || {
-                run_builtin_mdns_loop(self_instance_id, t_shared, on_event);
+                run_builtin_mdns_loop(self_instance_id, t_shared, discovery_shared);
             })
             .expect("spawn rc-mdns-builtin thread");
         Self {
@@ -771,50 +594,78 @@ impl Drop for BuiltinMdnsHandle {
     }
 }
 
-fn send_announcement_packet(sock: &MdnsSocket, record: &MdnsServiceRecord, ttl: u32) {
-    let ips = detect_local_interface_ips();
-    let v4s = if ips.ipv4s.is_empty() {
-        active_multicast_ipv4s()
-    } else {
-        ips.ipv4s
-    };
-    let pkt = encode_mdns_announcement(record, &v4s, &ips.global_ipv6s, ttl);
+fn refresh_cached_local_ips() -> LocalInterfaceIps {
+    let mut ips = detect_local_interface_ips();
+    if ips.ipv4s.is_empty() {
+        ips.ipv4s = active_multicast_ipv4s();
+    }
+    ips
+}
+
+fn send_announcement_packet(
+    sock: &MdnsSocket,
+    record: &MdnsServiceRecord,
+    cached_ips: &LocalInterfaceIps,
+    ttl: u32,
+) {
+    let pkt = encode_mdns_announcement(record, &cached_ips.ipv4s, &cached_ips.global_ipv6s, ttl);
     sock.send_multicast(&pkt);
 }
 
 fn run_builtin_mdns_loop(
     self_instance_id: u64,
     shared: Arc<BuiltinMdnsShared>,
-    on_event: MdnsEventCallback,
+    discovery_shared: Arc<DiscoveryShared>,
 ) {
     let mut sock_opt = MdnsSocket::bind();
+    let mut cached_ips = refresh_cached_local_ips();
     let mut cache = MdnsPeerCache::default();
+    let mut followup_limiter = super::mdns_cache::FollowupRateLimiter::default();
     let mut active_record: Option<MdnsServiceRecord> = None;
     let mut seen_refresh_gen = 0u64;
+    let mut seen_discovery_gen = discovery_shared.refresh_gen.load(Ordering::Acquire);
     let mut last_iface_check = Instant::now();
+    let mut last_prune_check = Instant::now();
     let mut last_query: Option<Instant> = None;
     let mut second_query_at: Option<Instant> = None;
     let mut last_announce: Option<Instant> = None;
     let mut second_announce_at: Option<Instant> = None;
-    let mut last_reply_at: Option<Instant> = None;
-    let mut recv_buf = [0u8; 2048];
+    let mut last_multicast_reply_at: Option<Instant> = None;
+    let mut last_unicast_reply_at: Option<Instant> = None;
+    let mut consecutive_recv_errors: u32 = 0;
+    let mut recv_buf = [0u8; 4096];
     let ptr_query_pkt = encode_mdns_ptr_query();
 
     while !shared.stop_flag.load(Ordering::Acquire) {
         let cur_refresh = shared.refresh_gen.load(Ordering::Acquire);
-        let refresh_requested = cur_refresh != seen_refresh_gen;
+        let cur_disc_gen = discovery_shared.refresh_gen.load(Ordering::Acquire);
+        let refresh_requested =
+            cur_refresh != seen_refresh_gen || cur_disc_gen != seen_discovery_gen;
         if refresh_requested {
             seen_refresh_gen = cur_refresh;
+            seen_discovery_gen = cur_disc_gen;
             cache.clear();
+            followup_limiter.clear();
             last_query = None;
             second_query_at = None;
             last_announce = None;
             second_announce_at = None;
             last_iface_check = Instant::now();
+            consecutive_recv_errors = 0;
+            cached_ips = refresh_cached_local_ips();
             if let Some(ref mut ds) = sock_opt {
                 ds.refresh_ifaces(true);
+                ds.drain_stale_queue();
             } else {
                 sock_opt = MdnsSocket::bind();
+            }
+        }
+
+        if last_prune_check.elapsed() >= CACHE_PRUNE_INTERVAL {
+            last_prune_check = Instant::now();
+            let now_ms = discovery_shared.now_ms();
+            for ev in cache.prune_expired(now_ms, self_instance_id) {
+                discovery_shared.apply_mdns_event_checked(ev, Some(seen_discovery_gen));
             }
         }
 
@@ -822,9 +673,10 @@ fn run_builtin_mdns_loop(
             if !refresh_requested && last_iface_check.elapsed() >= IFACE_CHECK_INTERVAL {
                 last_iface_check = Instant::now();
                 ds.refresh_ifaces(false);
+                cached_ips = refresh_cached_local_ips();
             }
 
-            // 1) 同步本机服务公告状态（变更或停服时先发 Goodbye）。
+            // 1) 同步本机服务公告状态（变更或停服时使用缓存 IP 立即发送 Goodbye，不派生子进程）。
             if shared.advertising_dirty.swap(false, Ordering::AcqRel) {
                 let desired = shared
                     .advertising
@@ -839,7 +691,7 @@ fn run_builtin_mdns_loop(
                         }
                     };
                     if port_or_id_changed {
-                        send_announcement_packet(ds, prev, 0);
+                        send_announcement_packet(ds, prev, &cached_ips, 0);
                     }
                 }
                 active_record = desired;
@@ -847,7 +699,7 @@ fn run_builtin_mdns_loop(
                 second_announce_at = None;
             }
 
-            // 2) 发送本机服务公告（启动双发 + 45s 周期续期）。
+            // 2) 发送本机服务公告（启动双发 + 45s 周期续期，复用缓存 IP）。
             if let Some(ref rec) = active_record {
                 let need_announce = last_announce
                     .map(|t| t.elapsed() >= ANNOUNCE_REFRESH_INTERVAL)
@@ -855,7 +707,7 @@ fn run_builtin_mdns_loop(
                     || second_announce_at.is_some_and(|t| Instant::now() >= t);
                 if need_announce {
                     let is_first = last_announce.is_none();
-                    send_announcement_packet(ds, rec, MDNS_RECORD_TTL_SEC);
+                    send_announcement_packet(ds, rec, &cached_ips, MDNS_RECORD_TTL_SEC);
                     last_announce = Some(Instant::now());
                     second_announce_at = if is_first {
                         Some(Instant::now() + SECOND_BURST_DELAY)
@@ -865,61 +717,92 @@ fn run_builtin_mdns_loop(
                 }
             }
 
-            // 3) 发送 PTR 发现查询（冷启动/切网双发 + 60s 低频刷新）。
-            let need_query = last_query
-                .map(|t| t.elapsed() >= QUERY_REFRESH_INTERVAL)
-                .unwrap_or(true)
-                || second_query_at.is_some_and(|t| Instant::now() >= t);
-            if need_query {
-                let is_first = last_query.is_none();
-                ds.send_multicast(&ptr_query_pkt);
-                last_query = Some(Instant::now());
-                second_query_at = if is_first {
-                    Some(Instant::now() + SECOND_BURST_DELAY)
-                } else {
-                    None
-                };
+            // 3) 仅在可接收端口就绪时发送 PTR 发现查询（冷启动/切网双发 + 60s 低频刷新）。
+            if ds.can_recv {
+                let need_query = last_query
+                    .map(|t| t.elapsed() >= QUERY_REFRESH_INTERVAL)
+                    .unwrap_or(true)
+                    || second_query_at.is_some_and(|t| Instant::now() >= t);
+                if need_query {
+                    let is_first = last_query.is_none();
+                    ds.send_multicast(&ptr_query_pkt);
+                    last_query = Some(Instant::now());
+                    second_query_at = if is_first {
+                        Some(Instant::now() + SECOND_BURST_DELAY)
+                    } else {
+                        None
+                    };
+                }
             }
 
             // 4) 接收同网段 mDNS 查询与响应（100ms 分片，停机快速回收）。
             if ds.can_recv {
-                if let Ok((len, src)) = ds.sock.recv_from(&mut recv_buf) {
-                    if let Some(pkt) = decode_mdns_packet(&recv_buf[..len]) {
-                        if pkt.is_response {
-                            let (events, followups) = cache.ingest_response(&pkt, self_instance_id);
-                            for ev in events {
-                                on_event(ev);
-                            }
-                            for (qname, qtype) in followups.into_iter().take(4) {
-                                let q = encode_mdns_query(&qname, qtype);
-                                ds.send_multicast(&q);
-                            }
-                        } else if let Some(ref rec) = active_record {
-                            if let Some(unicast_only) = query_matches_record(&pkt, rec) {
-                                let allow_reply = last_reply_at
-                                    .map(|t| t.elapsed() >= MIN_QUERY_REPLY_INTERVAL)
-                                    .unwrap_or(true);
-                                if allow_reply {
-                                    let ips = detect_local_interface_ips();
-                                    let v4s = if ips.ipv4s.is_empty() {
-                                        active_multicast_ipv4s()
-                                    } else {
-                                        ips.ipv4s
-                                    };
-                                    let resp = encode_mdns_announcement(
-                                        rec,
-                                        &v4s,
-                                        &ips.global_ipv6s,
-                                        MDNS_RECORD_TTL_SEC,
-                                    );
-                                    if unicast_only {
-                                        let _ = ds.sock.send_to(&resp, src);
-                                    } else {
-                                        ds.send_multicast(&resp);
+                match ds.sock.recv_from(&mut recv_buf) {
+                    Ok((len, src)) => {
+                        consecutive_recv_errors = 0;
+                        if let Some(pkt) = decode_mdns_packet(&recv_buf[..len]) {
+                            let now_ms = discovery_shared.now_ms();
+                            if pkt.is_response {
+                                let (events, followups) =
+                                    cache.ingest_response(&pkt, self_instance_id, now_ms);
+                                for ev in events {
+                                    discovery_shared
+                                        .apply_mdns_event_checked(ev, Some(seen_discovery_gen));
+                                }
+                                for (qname, qtype) in followups.into_iter().take(4) {
+                                    if followup_limiter.allow(&qname, qtype, now_ms) {
+                                        let q = encode_mdns_query(&qname, qtype);
+                                        ds.send_multicast(&q);
                                     }
-                                    last_reply_at = Some(Instant::now());
+                                }
+                            } else if let Some(ref rec) = active_record {
+                                if let Some(unicast_only) = query_matches_record(&pkt, rec) {
+                                    let allow_reply = if unicast_only {
+                                        last_unicast_reply_at
+                                            .map(|t| {
+                                                t.elapsed() >= MIN_UNICAST_QUERY_REPLY_INTERVAL
+                                            })
+                                            .unwrap_or(true)
+                                    } else {
+                                        last_multicast_reply_at
+                                            .map(|t| {
+                                                t.elapsed() >= MIN_MULTICAST_QUERY_REPLY_INTERVAL
+                                            })
+                                            .unwrap_or(true)
+                                    };
+                                    if allow_reply {
+                                        let resp = encode_mdns_announcement(
+                                            rec,
+                                            &cached_ips.ipv4s,
+                                            &cached_ips.global_ipv6s,
+                                            MDNS_RECORD_TTL_SEC,
+                                        );
+                                        if unicast_only {
+                                            let _ = ds.sock.send_to(&resp, src);
+                                            last_unicast_reply_at = Some(Instant::now());
+                                        } else {
+                                            ds.send_multicast(&resp);
+                                            last_multicast_reply_at = Some(Instant::now());
+                                        }
+                                    }
                                 }
                             }
+                        }
+                    }
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        consecutive_recv_errors = 0;
+                    }
+                    Err(_) => {
+                        consecutive_recv_errors = consecutive_recv_errors.saturating_add(1);
+                        thread::sleep(RECV_POLL_TIMEOUT);
+                        if consecutive_recv_errors >= MAX_CONSECUTIVE_RECV_ERRORS {
+                            consecutive_recv_errors = 0;
+                            sock_opt = MdnsSocket::bind();
                         }
                     }
                 }
@@ -931,8 +814,8 @@ fn run_builtin_mdns_loop(
         }
     }
 
-    // 优雅退出：发送 Goodbye (TTL=0) 通知 iOS/macOS/Android 立即摘除离线节点。
+    // 优雅退出：复用缓存 IP 发送 Goodbye (TTL=0)，绝不在 Drop/stop 期间派生 OS 子进程阻塞调用方。
     if let (Some(ref ds), Some(ref rec)) = (&sock_opt, &active_record) {
-        send_announcement_packet(ds, rec, 0);
+        send_announcement_packet(ds, rec, &cached_ips, 0);
     }
 }

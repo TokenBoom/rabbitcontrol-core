@@ -158,36 +158,52 @@ pub fn decode_mdns_txt_record(raw: &[u8]) -> Option<ParsedMdnsTxt> {
         let Some(eq_pos) = item.iter().position(|&b| b == b'=') else {
             continue;
         };
-        let key = std::str::from_utf8(&item[..eq_pos]).ok()?;
-        let val = std::str::from_utf8(&item[eq_pos + 1..]).ok()?;
-        match key {
+        let Ok(key_raw) = std::str::from_utf8(&item[..eq_pos]) else {
+            continue;
+        };
+        let key = key_raw.to_ascii_lowercase();
+        let val_bytes = &item[eq_pos + 1..];
+        match key.as_str() {
             "v" => {
-                version = val.trim().parse::<u8>().ok();
+                if let Ok(val) = std::str::from_utf8(val_bytes) {
+                    version = val.trim().parse::<u8>().ok();
+                }
             }
             "iid" => {
-                let trimmed = val.trim();
-                if trimmed.len() == 16 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    instance_id = u64::from_str_radix(trimmed, 16).ok().filter(|&id| id != 0);
+                if let Ok(val) = std::str::from_utf8(val_bytes) {
+                    let trimmed = val.trim();
+                    if trimmed.len() == 16 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        instance_id = u64::from_str_radix(trimmed, 16).ok().filter(|&id| id != 0);
+                    }
                 }
             }
             "did" => {
-                let trimmed = val.trim();
-                if is_valid_beacon_device_id(trimmed) {
-                    device_id = Some(trimmed.to_string());
+                if let Ok(val) = std::str::from_utf8(val_bytes) {
+                    let trimmed = val.trim();
+                    if is_valid_beacon_device_id(trimmed) {
+                        device_id = Some(trimmed.to_string());
+                    }
                 }
             }
             "pw" => {
-                requires_password = matches!(val.trim(), "1" | "true");
-            }
-            "n" => {
-                name = sanitize_peer_name(val);
-            }
-            "os" => {
-                let trimmed = val.trim();
-                if !trimmed.is_empty() && trimmed.len() <= 16 {
-                    os_tag = Some(trimmed.to_string());
+                if let Ok(val) = std::str::from_utf8(val_bytes) {
+                    requires_password = matches!(val.trim(), "1" | "true");
                 }
             }
+            "n" => {
+                if let Ok(val) = std::str::from_utf8(val_bytes) {
+                    name = sanitize_peer_name(val);
+                }
+            }
+            "os" => {
+                if let Ok(val) = std::str::from_utf8(val_bytes) {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() && trimmed.len() <= 16 {
+                        os_tag = Some(trimmed.to_string());
+                    }
+                }
+            }
+            // RFC 6763 §6.5：未知扩展键可能携带任意二进制值，必须忽略而不能拒收整条 TXT。
             _ => {}
         }
     }
