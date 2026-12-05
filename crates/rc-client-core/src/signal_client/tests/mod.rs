@@ -2,6 +2,7 @@
 
 mod addr_and_port_hold;
 mod connect_and_dispatch;
+mod connect_error_and_stop;
 mod nat_classification;
 mod physical_bypass;
 mod policy_and_wol;

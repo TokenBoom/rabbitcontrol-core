@@ -489,6 +489,18 @@ pub(super) struct FileHostWorker {
 
 impl FileHostWorker {
     pub(super) fn spawn(default_receive_dir: SharedFileTransferDir) -> Self {
+        match Self::try_spawn(default_receive_dir) {
+            Ok(worker) => worker,
+            Err(_) => Self {
+                in_tx: None,
+                out_rx: None,
+                cancel: Arc::new(AtomicBool::new(true)),
+                thread: None,
+            },
+        }
+    }
+
+    pub(super) fn try_spawn(default_receive_dir: SharedFileTransferDir) -> std::io::Result<Self> {
         let (in_tx, in_rx) = mpsc::sync_channel::<Vec<u8>>(FILE_HOST_WORKER_CHAN_CAP);
         let (out_tx, out_rx) = mpsc::sync_channel::<Vec<u8>>(FILE_HOST_WORKER_CHAN_CAP);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -614,15 +626,14 @@ impl FileHostWorker {
                         }
                     }
                 }
-            })
-            .expect("spawn rc-file-host-worker thread");
+            })?;
 
-        Self {
+        Ok(Self {
             in_tx: Some(in_tx),
             out_rx: Some(out_rx),
             cancel,
             thread: Some(handle),
-        }
+        })
     }
 
     pub(super) fn try_send_incoming(

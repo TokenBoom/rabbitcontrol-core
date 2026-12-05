@@ -560,10 +560,10 @@ impl BuiltinMdnsHandle {
             .spawn(move || {
                 run_builtin_mdns_loop(self_instance_id, t_shared, discovery_shared);
             })
-            .expect("spawn rc-mdns-builtin thread");
+            .ok();
         Self {
             shared,
-            thread: Some(handle),
+            thread: handle,
         }
     }
 

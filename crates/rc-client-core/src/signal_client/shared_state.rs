@@ -607,16 +607,23 @@ impl SharedState {
     }
 
     pub(super) fn fail_all_pending(&self, reason: &str) {
+        self.fail_all_pending_typed(
+            super::connect_error::SignalConnectError::from_legacy_reason(reason),
+        );
+    }
+
+    pub(super) fn fail_all_pending_typed(&self, err: super::connect_error::SignalConnectError) {
+        use crate::ui_error::IntoUiError;
+
         let mut pending = self
             .pending_connects
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         for (_, waiter) in pending.drain() {
-            let _ = waiter.tx.try_send(Err(reason.to_string()));
+            let _ = waiter.tx.try_send(Err(err.clone()));
         }
         drop(pending);
-        let ui_err =
-            crate::ui_error::classify_signal_error(reason, crate::ui_error::current_platform());
+        let ui_err = err.to_ui_error(crate::ui_error::current_platform());
         let mut pending_wols = self.pending_wols.lock().unwrap_or_else(|e| e.into_inner());
         for (_, tx) in pending_wols.drain() {
             let _ = tx.try_send(Err(ui_err.clone()));

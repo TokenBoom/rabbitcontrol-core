@@ -50,7 +50,7 @@ pub(crate) use tcp_routing::{
     probe_tcp_p2p_with_physical_policy, probe_tcp_p2p_with_physical_policy_using,
     probe_tcp_p2p_with_physical_policy_with_snapshot, TcpP2pProbeSelection,
 };
-pub use tools::ToolClientHandle;
+pub use tools::{ToolClientError, ToolClientHandle};
 pub use types::{
     ConnectPhase, SessionCommand, SessionUpdate, UiSessionConfig, COMMAND_CHANNEL_CAP,
     INPUT_CHANNEL_CAP, SESSION_SWITCHING_REASON, UPDATE_CHANNEL_CAP,

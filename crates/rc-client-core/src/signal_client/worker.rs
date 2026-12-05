@@ -136,6 +136,34 @@ pub(super) fn worker_loop(
                     on_status,
                 );
             }
+            ConnectionOutcome::AuthTokenFailed {
+                raw_error,
+                display_message,
+            } => {
+                let ui_err = super::connect_error::resolve_auth_token_failure_ui_error(
+                    &raw_error,
+                    &display_message,
+                    crate::ui_error::current_platform(),
+                );
+                shared.clear_active_writer();
+                shared.fail_all_pending_typed(super::connect_error::SignalConnectError::new(
+                    ui_err.code.clone(),
+                    display_message.clone(),
+                ));
+                if shared.stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut snap = build_snapshot(
+                    &cfg,
+                    ServerConnectionState::Error,
+                    cached_device_id.clone(),
+                    Some(display_message),
+                    Some(default_signal_addr.clone()),
+                    Some(default_relay_addr.clone()),
+                );
+                snap.ui_error = Some(ui_err);
+                shared.set_status(snap, on_status);
+            }
             ConnectionOutcome::ConnectFailed(reason) => {
                 shared.clear_active_writer();
                 shared.fail_all_pending(&reason);

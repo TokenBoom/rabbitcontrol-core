@@ -169,11 +169,24 @@ impl SessionHandle {
         Self::spawn_with_surface(cfg, None)
     }
 
+    /// 尝试启动会话线程；线程创建失败时返回 `Err`（供 FFI 边界零 panic 消费）。
+    pub fn try_spawn(cfg: UiSessionConfig) -> std::io::Result<Self> {
+        Self::try_spawn_with_surface(cfg, None)
+    }
+
     /// 启动会话线程并可选传入平台主线程预分配的渲染表面（例如 macOS `CAMetalLayer`）。
     pub fn spawn_with_surface(
         cfg: UiSessionConfig,
         preallocated_surface: Option<PreallocatedRenderSurface>,
     ) -> Self {
+        Self::try_spawn_with_surface(cfg, preallocated_surface).expect("spawn rc-ui-session thread")
+    }
+
+    /// 尝试启动会话线程并可选传入平台主线程预分配的渲染表面；线程创建失败时自动清理已建工作线程并返回 `Err`。
+    pub fn try_spawn_with_surface(
+        cfg: UiSessionConfig,
+        preallocated_surface: Option<PreallocatedRenderSurface>,
+    ) -> std::io::Result<Self> {
         let cmd_tx = Arc::new(BoundedQueue::new(COMMAND_CHANNEL_CAP));
         let display_ctrl_tx = Arc::new(BoundedQueue::new(COMMAND_CHANNEL_CAP));
         let input_tx = Arc::new(BoundedInputQueue::new(INPUT_CHANNEL_CAP));
@@ -183,7 +196,7 @@ impl SessionHandle {
         let portmap_latest: Arc<Mutex<Option<Vec<PortMapRuleSnapshot>>>> =
             Arc::new(Mutex::new(None));
         let tools_hub = Arc::new(Mutex::new(ToolClientHub::new()));
-        let (file_worker, file_handle) = FileClientWorker::spawn(Arc::clone(&file_event_rx));
+        let (file_worker, file_handle) = FileClientWorker::try_spawn(Arc::clone(&file_event_rx))?;
         let disconnect_flag = Arc::new(AtomicBool::new(false));
         let lock_on_disconnect = Arc::new(AtomicBool::new(false));
         let relay_interrupt: Arc<Mutex<Option<ActiveRelayInterrupt>>> = Arc::new(Mutex::new(None));
@@ -293,10 +306,9 @@ impl SessionHandle {
                     recoverable: auto_reconnect_eligible,
                     ui_error,
                 });
-            })
-            .expect("spawn rc-ui-session thread");
+            })?;
 
-        Self {
+        Ok(Self {
             cmd_tx,
             display_ctrl_tx,
             input_tx,
@@ -320,7 +332,7 @@ impl SessionHandle {
             upgrade_surface,
             external_network_gen,
             thread: Some(handle),
-        }
+        })
     }
 
     /// 通知会话运行期路径切换监控器底层网络接口或路由已发生变化（无锁原子递增，

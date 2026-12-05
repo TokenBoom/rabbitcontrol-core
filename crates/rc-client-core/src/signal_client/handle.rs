@@ -21,10 +21,10 @@ use super::shared_state::SharedState;
 use super::transport::random_hex;
 use super::types::{
     ActiveControllerSummary, ConnectCancelEvent, ConnectGrant, DeviceStatusEvent,
-    DeviceWolCapabilityEvent, ForceDisconnectEvent, OutgoingSignalMsg, PendingConnect,
-    RelayIncoming, SignalClientOptions, SignalTiming, TcpPunchCoordIncoming,
-    TcpPunchRequestIncoming, WolAckResult, ASSIST_FALSE, ASSIST_TRUE, REMOTE_CTRL_FALSE,
-    REMOTE_CTRL_TRUE, WOL_FALSE, WOL_TRUE,
+    DeviceWolCapabilityEvent, ForceDisconnectEvent, OutgoingSignalMsg, RelayIncoming,
+    SignalClientOptions, SignalTiming, TcpPunchCoordIncoming, TcpPunchRequestIncoming,
+    WolAckResult, ASSIST_FALSE, ASSIST_TRUE, REMOTE_CTRL_FALSE, REMOTE_CTRL_TRUE, WOL_FALSE,
+    WOL_TRUE,
 };
 use super::udp_probe::probe_udp_external_addr_on_interface_keep_socket_inner;
 use super::upnp::spawn_upnp_map_task;
@@ -44,7 +44,7 @@ pub(crate) type P2pReprobeSnapshotWithIface = (
 /// 在 `Drop` 时自动停止后台线程并释放套接字，不留僵尸线程。
 pub struct SignalClientHandle {
     pub(super) shared: Arc<SharedState>,
-    worker: Option<JoinHandle<()>>,
+    pub(super) worker: Option<JoinHandle<()>>,
 }
 
 impl SignalClientHandle {
@@ -249,108 +249,11 @@ impl SignalClientHandle {
         takeover: bool,
         connection_mode: Option<&str>,
     ) -> Result<ConnectGrant, String> {
-        if !self.shared.enabled {
-            return Err("未启用信令服务器，请先在「设置 → 网络」中配置服务器".to_string());
-        }
-        let normalized = parse_device_id_input(target_id)
-            .ok_or_else(|| "目标设备码格式无效，请输入 9 位数字设备码".to_string())?;
-
-        let session_id = random_hex(16);
-        let (tx, rx) = mpsc::sync_channel(1);
-
-        {
-            let mut pending = self
-                .shared
-                .pending_connects
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if self.shared.stop_flag.load(Ordering::Acquire) {
-                return Err("信令客户端已停止".to_string());
-            }
-            pending.insert(
-                session_id.clone(),
-                PendingConnect {
-                    target_id: normalized.clone(),
-                    tx,
-                },
-            );
-        }
-
-        let msg = if force_relay {
-            OutgoingSignalMsg::RelayAlloc {
-                target_id: normalized,
-                session_id: session_id.clone(),
-                takeover,
-            }
-        } else {
-            self.shared.trigger_lightweight_probe_refresh();
-            let nonce = random_hex(8);
-            let local_udp_port = self.shared.local_udp_port.load(Ordering::Acquire);
-            let local_udp_is_ipv6 = self.shared.local_udp_is_ipv6.load(Ordering::Acquire);
-            let (nat_type, nat_port_delta, nat_port_range) = self.shared.current_nat_wire_fields();
-            let connection_mode = connection_mode
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            OutgoingSignalMsg::ConnectRequest {
-                target_id: normalized,
-                session_id: session_id.clone(),
-                lan_addrs: self.shared.current_effective_lan_addrs(
-                    &self.shared.lan_addrs,
-                    local_udp_port,
-                    local_udp_is_ipv6,
-                ),
-                nonce,
-                nat_type,
-                nat_port_delta,
-                nat_port_range,
-                takeover,
-                connection_mode,
-            }
-        };
-
-        if let Err(err) = self.shared.send_msg(&msg) {
-            let mut pending = self
-                .shared
-                .pending_connects
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            pending.remove(&session_id);
-            return Err(err);
-        }
-
-        match rx.recv_timeout(timeout) {
-            Ok(result) => result,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                {
-                    let mut pending = self
-                        .shared
-                        .pending_connects
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    pending.remove(&session_id);
-                }
-                if self
-                    .shared
-                    .try_acquire_timeout_reconnect_slot(Instant::now())
-                {
-                    self.trigger_reconnect_inner("connect_request_timeout", false);
-                }
-                Err("等待服务器下发连接凭据超时".to_string())
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                let mut pending = self
-                    .shared
-                    .pending_connects
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                pending.remove(&session_id);
-                Err("信令连接已断开".to_string())
-            }
-        }
+        self.request_connect_inner_typed(target_id, timeout, force_relay, takeover, connection_mode)
+            .map_err(String::from)
     }
 
-    fn trigger_reconnect_inner(&self, reason: &str, reset_backoff: bool) {
+    pub(super) fn trigger_reconnect_inner(&self, reason: &str, reset_backoff: bool) {
         if !self.shared.enabled || self.shared.stop_flag.load(Ordering::Acquire) {
             return;
         }

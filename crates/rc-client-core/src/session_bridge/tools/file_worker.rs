@@ -4,12 +4,20 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use rc_session::TOOL_CHANNEL_FILE;
 use rc_tools::{FileClientEngine, FileEvent, TransferDirection, TransferItem, TransferStatus};
 
 use super::super::queues::BoundedQueue;
 use super::super::types::{
     FILE_CLIENT_WORKER_CHAN_CAP, MAX_TOOL_FRAMES_PER_TICK, UPLOAD_PROGRESS_EMIT_INTERVAL,
 };
+use super::ToolClientError;
+
+/// 文件工作线程命令入队超时上限（防止慢磁盘 I/O 撑满 64 槽队列时永久卡死调用线程）。
+pub(in crate::session_bridge) const FILE_CMD_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// 文件工作线程命令应答超时上限（防止慢文件系统 / FileProvider 阻塞导致 FFI 线程永久挂起）。
+pub(in crate::session_bridge) const FILE_CMD_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 轻量条件变量唤醒器，用于 `rc-file-client-worker` 零空转低延迟响应命令、线帧与停机。
 #[derive(Clone)]
@@ -93,18 +101,70 @@ pub(in crate::session_bridge) struct FileClientHandle {
 }
 
 impl FileClientHandle {
+    #[cfg(test)]
+    pub(in crate::session_bridge) fn from_cmd_tx_for_test(
+        cmd_tx: mpsc::SyncSender<FileWorkerCmd>,
+    ) -> Self {
+        let cached_transfers = Arc::new(Mutex::new(Vec::new()));
+        Self {
+            cmd_tx,
+            cached_transfers,
+            wake: WorkerWake::new(),
+        }
+    }
+
     pub(in crate::session_bridge) fn send_cmd<R>(
         &self,
         make_cmd: impl FnOnce(mpsc::SyncSender<Result<R, String>>) -> FileWorkerCmd,
-    ) -> Result<R, String> {
+    ) -> Result<R, ToolClientError> {
+        self.send_cmd_with_timeout(make_cmd, FILE_CMD_ENQUEUE_TIMEOUT, FILE_CMD_REPLY_TIMEOUT)
+    }
+
+    pub(in crate::session_bridge) fn send_cmd_with_timeout<R>(
+        &self,
+        make_cmd: impl FnOnce(mpsc::SyncSender<Result<R, String>>) -> FileWorkerCmd,
+        enqueue_timeout: Duration,
+        reply_timeout: Duration,
+    ) -> Result<R, ToolClientError> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.cmd_tx
-            .send(make_cmd(reply_tx))
-            .map_err(|_| "请先建立远控会话".to_string())?;
+        let mut cmd = make_cmd(reply_tx);
+        let enqueue_deadline = Instant::now() + enqueue_timeout;
+        loop {
+            match self.cmd_tx.try_send(cmd) {
+                Ok(()) => break,
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    return Err(ToolClientError::Disconnected(
+                        "请先建立远控会话".to_string(),
+                    ));
+                }
+                Err(mpsc::TrySendError::Full(returned)) => {
+                    self.wake.notify();
+                    let now = Instant::now();
+                    if now >= enqueue_deadline {
+                        return Err(ToolClientError::Timeout(
+                            "文件工作线程命令队列繁忙，入队超时".to_string(),
+                        ));
+                    }
+                    cmd = returned;
+                    let remaining = enqueue_deadline.saturating_duration_since(now);
+                    thread::sleep(remaining.min(Duration::from_millis(2)));
+                }
+            }
+        }
         self.wake.notify();
-        reply_rx
-            .recv()
-            .map_err(|_| "请先建立远控会话".to_string())?
+        match reply_rx.recv_timeout(reply_timeout) {
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err(message)) => Err(ToolClientError::Failed {
+                channel: TOOL_CHANNEL_FILE,
+                message,
+            }),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(ToolClientError::Timeout(
+                "等待文件工作线程响应超时".to_string(),
+            )),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(ToolClientError::Disconnected(
+                "请先建立远控会话".to_string(),
+            )),
+        }
     }
 }
 
@@ -122,9 +182,16 @@ pub(in crate::session_bridge) struct FileClientWorker {
 }
 
 impl FileClientWorker {
+    #[cfg(test)]
     pub(in crate::session_bridge) fn spawn(
-        file_events: Arc<BoundedQueue<FileEvent>>,
+        e: Arc<BoundedQueue<FileEvent>>,
     ) -> (Self, FileClientHandle) {
+        Self::try_spawn(e).expect("spawn rc-file-client-worker thread")
+    }
+
+    pub(in crate::session_bridge) fn try_spawn(
+        file_events: Arc<BoundedQueue<FileEvent>>,
+    ) -> std::io::Result<(Self, FileClientHandle)> {
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<FileWorkerCmd>(FILE_CLIENT_WORKER_CHAN_CAP);
         let (wire_in_tx, wire_in_rx) = mpsc::sync_channel::<Vec<u8>>(FILE_CLIENT_WORKER_CHAN_CAP);
         let (wire_out_tx, wire_out_rx) = mpsc::sync_channel::<Vec<u8>>(FILE_CLIENT_WORKER_CHAN_CAP);
@@ -337,8 +404,7 @@ impl FileClientWorker {
                         t_wake.wait_if_unchanged(wake_seq, Duration::from_millis(20));
                     }
                 }
-            })
-            .expect("spawn rc-file-client-worker thread");
+            })?;
 
         let client_handle = FileClientHandle {
             cmd_tx: cmd_tx.clone(),
@@ -355,7 +421,7 @@ impl FileClientWorker {
             cached_transfers,
             thread: Some(handle),
         };
-        (worker, client_handle)
+        Ok((worker, client_handle))
     }
 
     /// 立即中止所有在途上传/下载任务、清理 `.rcpart` 并丢弃已排队的出站线帧（非阻塞，不受命令队列背压影响）。

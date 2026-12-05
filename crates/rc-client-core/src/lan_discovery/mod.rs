@@ -204,14 +204,12 @@ impl LanDiscoveryHandle {
             let t_shared = Arc::clone(&shared);
             let t_name = device_name.clone();
             let enable_probe = config.enable_active_probe;
-            Some(
-                thread::Builder::new()
-                    .name("rc-ui-lan-discovery".to_string())
-                    .spawn(move || {
-                        run_discovery_loop(instance_id, t_name, enable_probe, t_shared);
-                    })
-                    .expect("spawn rc-ui-lan-discovery thread"),
-            )
+            thread::Builder::new()
+                .name("rc-ui-lan-discovery".to_string())
+                .spawn(move || {
+                    run_discovery_loop(instance_id, t_name, enable_probe, t_shared);
+                })
+                .ok()
         } else {
             None
         };

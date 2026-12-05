@@ -2,9 +2,11 @@ use std::collections::{BTreeSet, VecDeque};
 
 use rc_tools::{PortMapClientEngine, TerminalClientEngine, TerminalEvent};
 
+pub(in crate::session_bridge) mod error;
 pub(in crate::session_bridge) mod file_worker;
 pub(in crate::session_bridge) mod handle;
 
+pub use error::ToolClientError;
 pub(in crate::session_bridge) use file_worker::{FileClientHandle, FileClientWorker};
 pub use handle::ToolClientHandle;
 

@@ -10,6 +10,7 @@
 #![deny(missing_docs)]
 
 mod addr;
+mod connect_error;
 mod dispatch;
 mod handle;
 mod physical_bypass;
@@ -25,6 +26,7 @@ mod worker;
 mod tests;
 
 pub(crate) use addr::split_public_and_lan_addrs;
+pub use connect_error::SignalConnectError;
 pub use dispatch::{classify_auth_revocation_kick, classify_kicked_reason};
 pub use handle::SignalClientHandle;
 pub(crate) use port_hold::P2pHeldTransport;

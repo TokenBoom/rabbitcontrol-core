@@ -353,14 +353,17 @@ pub(super) fn handle_incoming_message(
             target_id,
             session_id,
         } => {
-            let err_msg = format!("目标设备 {} 当前不在线", format_device_id(&target_id));
+            let err = super::connect_error::SignalConnectError::new(
+                crate::ui_error::codes::SIGNAL_PEER_OFFLINE,
+                format!("目标设备 {} 当前不在线", format_device_id(&target_id)),
+            );
             let mut pending = shared
                 .pending_connects
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if !session_id.is_empty() {
                 if let Some(waiter) = pending.remove(&session_id) {
-                    let _ = waiter.tx.try_send(Err(err_msg));
+                    let _ = waiter.tx.try_send(Err(err));
                 }
             } else if let Some(key) = pending
                 .iter()
@@ -368,7 +371,7 @@ pub(super) fn handle_incoming_message(
                 .map(|(k, _)| k.clone())
             {
                 if let Some(waiter) = pending.remove(&key) {
-                    let _ = waiter.tx.try_send(Err(err_msg));
+                    let _ = waiter.tx.try_send(Err(err));
                 }
             }
             IncomingAction::Continue
@@ -438,7 +441,9 @@ pub(super) fn handle_incoming_message(
                 let is_optional_tcp_punch_cap_err =
                     code == "invalid_payload" && message.contains("tcp_punch");
                 if !is_optional_tcp_punch_cap_err {
-                    shared.fail_all_pending(&detail);
+                    shared.fail_all_pending_typed(
+                        super::connect_error::SignalConnectError::from_wire_code(&code, detail),
+                    );
                 }
             }
             IncomingAction::Continue

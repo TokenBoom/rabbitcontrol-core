@@ -652,3 +652,139 @@ fn tool_hub_revocation_resets_terminal_and_portmap_state_cleanly() {
     assert!(hub_arc.lock().unwrap().portmap.list_rules().is_empty());
     drop(fw);
 }
+
+#[test]
+fn file_client_handle_send_cmd_times_out_on_stalled_worker_and_full_queue() {
+    use super::super::tools::file_worker::{FileClientHandle, FileWorkerCmd};
+    use super::super::tools::ToolClientError;
+    use crate::ui_error::{codes, ErrorPlatform, IntoUiError};
+    use std::sync::mpsc;
+
+    // 1) 队列未满但工作线程不消费 -> 应答超时（返回 ToolClientError::Timeout，绝不永久阻塞）
+    let (tx, _rx) = mpsc::sync_channel::<FileWorkerCmd>(1);
+    let fh = FileClientHandle::from_cmd_tx_for_test(tx);
+    let err = fh
+        .send_cmd_with_timeout(
+            |reply| FileWorkerCmd::ListRemote { path: None, reply },
+            Duration::from_millis(20),
+            Duration::from_millis(20),
+        )
+        .expect_err("stalled worker must time out on reply_rx");
+    assert!(matches!(err, ToolClientError::Timeout(_)));
+    assert_eq!(
+        err.to_ui_error(ErrorPlatform::Ios).code,
+        codes::NETWORK_TIMEOUT
+    );
+
+    // 2) 队列已满且工作线程不消费 -> 入队超时（同样返回 ToolClientError::Timeout，绝不永久阻塞）
+    let err_full = fh
+        .send_cmd_with_timeout(
+            |reply| FileWorkerCmd::ListRemote { path: None, reply },
+            Duration::from_millis(20),
+            Duration::from_millis(20),
+        )
+        .expect_err("full command queue must time out on enqueue");
+    assert!(matches!(err_full, ToolClientError::Timeout(_)));
+
+    // 3) 接收端已关闭 -> 立即返回 ToolClientError::Disconnected
+    drop(_rx);
+    let err_disc = fh
+        .send_cmd_with_timeout(
+            |reply| FileWorkerCmd::ListRemote { path: None, reply },
+            Duration::from_millis(20),
+            Duration::from_millis(20),
+        )
+        .expect_err("dropped receiver must return Disconnected");
+    assert!(matches!(err_disc, ToolClientError::Disconnected(_)));
+    assert_eq!(
+        err_disc.to_ui_error(ErrorPlatform::Ios).code,
+        codes::SESSION_DISCONNECTED
+    );
+}
+
+#[test]
+fn tool_client_handle_typed_methods_return_structured_errors() {
+    use super::super::tools::ToolClientError;
+    use crate::ui_error::{codes, ErrorPlatform, IntoUiError};
+    use rc_session::{TOOL_CHANNEL_FILE, TOOL_CHANNEL_PORTMAP, TOOL_CHANNEL_TERMINAL};
+
+    let running = Arc::new(AtomicBool::new(true));
+    let perms = Arc::new(Mutex::new(ToolPermissions {
+        allow_file_transfer: false,
+        allow_terminal: true,
+        allow_port_map: false,
+    }));
+    let hub_arc = Arc::new(Mutex::new(ToolClientHub::new()));
+    let portmap_latest = Arc::new(Mutex::new(None));
+    let update_tx = Arc::new(BoundedUpdateQueue::new(16));
+    let (fw, fh) = FileClientWorker::spawn(Arc::new(BoundedQueue::new(16)));
+    let handle = ToolClientHandle {
+        running: Arc::clone(&running),
+        tool_permissions: Arc::clone(&perms),
+        file: fh,
+        hub: Arc::clone(&hub_arc),
+        portmap_latest: Arc::clone(&portmap_latest),
+        update_tx: Arc::clone(&update_tx),
+    };
+
+    // Forbidden -> tool.forbidden with exact channel
+    let file_err = handle.file_list_remote_typed(None).unwrap_err();
+    assert!(matches!(
+        file_err,
+        ToolClientError::Forbidden {
+            channel: TOOL_CHANNEL_FILE,
+            ..
+        }
+    ));
+    let file_ui = file_err.to_ui_error(ErrorPlatform::Ios);
+    assert_eq!(file_ui.code, codes::TOOL_FORBIDDEN);
+    assert!(file_ui.message.contains("文件传输"));
+
+    let pm_err = handle
+        .portmap_add_with_enabled_typed("web".into(), 18081, "127.0.0.1".into(), 8080, true)
+        .unwrap_err();
+    assert!(matches!(
+        pm_err,
+        ToolClientError::Forbidden {
+            channel: TOOL_CHANNEL_PORTMAP,
+            ..
+        }
+    ));
+    assert_eq!(
+        pm_err.to_ui_error(ErrorPlatform::Ios).code,
+        codes::TOOL_FORBIDDEN
+    );
+
+    // InvalidInput -> validation.invalid_input
+    let bad_dims = handle.terminal_open_typed(0, 24).unwrap_err();
+    assert!(matches!(bad_dims, ToolClientError::InvalidInput(_)));
+    assert_eq!(
+        bad_dims.to_ui_error(ErrorPlatform::Ios).code,
+        codes::VALIDATION_INVALID_INPUT
+    );
+
+    // NotFound -> tool.terminal_failed
+    let missing_term = handle.terminal_input_typed(999, b"ls\n").unwrap_err();
+    assert!(matches!(
+        missing_term,
+        ToolClientError::NotFound {
+            channel: TOOL_CHANNEL_TERMINAL,
+            ..
+        }
+    ));
+    assert_eq!(
+        missing_term.to_ui_error(ErrorPlatform::Ios).code,
+        codes::TOOL_TERMINAL_FAILED
+    );
+
+    // Disconnected -> session.disconnected
+    running.store(false, std::sync::atomic::Ordering::Release);
+    let disc = handle.terminal_list_typed().unwrap_err();
+    assert!(matches!(disc, ToolClientError::Disconnected(_)));
+    assert_eq!(
+        disc.to_ui_error(ErrorPlatform::Ios).code,
+        codes::SESSION_DISCONNECTED
+    );
+
+    drop(fw);
+}

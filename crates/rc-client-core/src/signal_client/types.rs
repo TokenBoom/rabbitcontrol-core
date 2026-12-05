@@ -888,7 +888,7 @@ impl Default for SignalTiming {
 
 pub(super) struct PendingConnect {
     pub(super) target_id: String,
-    pub(super) tx: mpsc::SyncSender<Result<ConnectGrant, String>>,
+    pub(super) tx: mpsc::SyncSender<Result<ConnectGrant, super::connect_error::SignalConnectError>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -900,6 +900,10 @@ pub(super) enum SleepWake {
 
 pub(super) enum ConnectionOutcome {
     Stopped,
+    AuthTokenFailed {
+        raw_error: String,
+        display_message: String,
+    },
     ConnectFailed(String),
     ConnectedThenDropped {
         reason: String,

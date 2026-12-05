@@ -43,18 +43,22 @@ pub(super) fn establish_connection_transport(
             Ok(token) => Some(token),
             Err(err) => {
                 *expired_token = Some(stale);
-                return Err(ConnectionOutcome::ConnectFailed(format!(
-                    "刷新失效信令认证令牌失败：{err}"
-                )));
+                let display_message = format!("刷新失效信令认证令牌失败：{err}");
+                return Err(ConnectionOutcome::AuthTokenFailed {
+                    raw_error: err,
+                    display_message,
+                });
             }
         },
         _ => match &shared.token_provider {
             Some(provider) => match provider() {
                 Ok(token) => Some(token),
                 Err(err) => {
-                    return Err(ConnectionOutcome::ConnectFailed(format!(
-                        "获取信令认证令牌失败：{err}"
-                    )));
+                    let display_message = format!("获取信令认证令牌失败：{err}");
+                    return Err(ConnectionOutcome::AuthTokenFailed {
+                        raw_error: err,
+                        display_message,
+                    });
                 }
             },
             None => None,
