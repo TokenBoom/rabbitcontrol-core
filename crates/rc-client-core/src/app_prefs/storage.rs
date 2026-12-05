@@ -1,9 +1,5 @@
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Component, Path, PathBuf};
-
-use rand::rngs::OsRng;
-use rand::RngCore;
 
 use crate::display_ctrl::base64_encode;
 
@@ -372,64 +368,7 @@ pub(crate) fn atomic_write_bytes(
     bytes: &[u8],
     append_newline: bool,
 ) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("创建目录 {} 失败：{e}", parent.display()))?;
-        }
-    }
-
-    let mut rand_suffix = [0u8; 6];
-    OsRng.fill_bytes(&mut rand_suffix);
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("prefs.tmp");
-    let tmp_name = format!(
-        ".{file_name}.tmp.{}.{}",
-        std::process::id(),
-        encode_hex_lower(&rand_suffix)
-    );
-    let tmp_path = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
-        _ => PathBuf::from(tmp_name),
-    };
-
-    #[cfg(unix)]
-    let mode = crate::config_paths::file_mode_for(path);
-    let write_res = (|| -> std::io::Result<()> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(mode);
-        }
-        let mut file = opts.open(&tmp_path)?;
-        file.write_all(bytes)?;
-        if append_newline {
-            file.write_all(b"\n")?;
-        }
-        file.sync_all()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode));
-        }
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("写入临时文件失败：{err}"));
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("原子替换文件 {} 失败：{err}", path.display()));
-    }
-
-    Ok(())
+    crate::config_paths::write_private_file_with_newline(path, bytes, append_newline)
 }
 
 /// 将应用偏好原子写入指定路径（先写同目录临时文件并落盘，再 `rename` 覆盖）。

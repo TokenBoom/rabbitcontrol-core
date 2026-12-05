@@ -6,8 +6,7 @@
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -496,64 +495,8 @@ pub fn load_from_path(path: &Path) -> ServerConfig {
 ///
 /// 会自动创建缺失的父目录；在 Unix 平台上将文件权限收紧为 `0600`（保护 `device_key`）。
 pub fn save_to_path(path: &Path, cfg: &ServerConfig) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("创建配置目录 {} 失败：{e}", parent.display()))?;
-        }
-    }
-
     let json = serde_json::to_vec_pretty(cfg).map_err(|e| format!("序列化服务器配置失败：{e}"))?;
-
-    let mut rand_suffix = [0u8; 6];
-    OsRng.fill_bytes(&mut rand_suffix);
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("server.json");
-    let tmp_name = format!(
-        ".{file_name}.tmp.{}.{}",
-        std::process::id(),
-        encode_hex_lower(&rand_suffix)
-    );
-    let tmp_path = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
-        _ => PathBuf::from(tmp_name),
-    };
-
-    #[cfg(unix)]
-    let mode = crate::config_paths::file_mode_for(path);
-    let write_res = (|| -> std::io::Result<()> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(mode);
-        }
-        let mut file = opts.open(&tmp_path)?;
-        file.write_all(&json)?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode));
-        }
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("写入临时配置文件失败：{err}"));
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("原子替换配置文件 {} 失败：{err}", path.display()));
-    }
-
-    Ok(())
+    crate::config_paths::write_private_file_with_newline(path, &json, true)
 }
 
 #[cfg(test)]

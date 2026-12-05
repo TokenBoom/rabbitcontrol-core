@@ -24,6 +24,9 @@ pub const ENV_DAEMON_MODE: &str = "RC_DAEMON_MODE";
 /// 覆盖 macOS 系统配置根目录的环境变量名（主要用于测试或打包验证）。
 pub const ENV_SYSTEM_CONFIG_DIR: &str = "RC_SYSTEM_CONFIG_DIR";
 
+/// 系统后台服务绑定桌面用户 UID 的环境变量名（由 `root:wheel 0644` launchd plist 注入）。
+pub const ENV_SERVICE_OWNER_UID: &str = "RC_SERVICE_OWNER_UID";
+
 /// 返回用户态默认配置根目录：`$HOME/.config/rabbitcontrol`。
 pub fn user_config_dir() -> PathBuf {
     let home = std::env::var_os("HOME")
@@ -123,7 +126,7 @@ pub fn ipc_secret_path() -> PathBuf {
     run_dir().join("ipc.secret")
 }
 
-/// 判断路径是否处于系统托管目录之下（需要与登录用户共享 `0660`/`2770` 组权限）。
+/// 判断路径是否处于系统托管目录之下（由系统服务绑定用户 `U:wheel` 以 `0700`/`0600` 独占，root 写入时须同步属主）。
 pub fn is_shared_system_path(path: &Path) -> bool {
     if !is_service_managed() {
         return false;
@@ -132,36 +135,208 @@ pub fn is_shared_system_path(path: &Path) -> bool {
     path.starts_with(&sys_dir)
 }
 
-/// 返回落盘私有文件应使用的 Unix 权限位（系统共享目录 `0660`，用户态目录 `0600`）。
-pub fn file_mode_for(path: &Path) -> u32 {
-    if is_shared_system_path(path) {
-        0o660
-    } else {
-        0o600
+/// 解析系统后台服务绑定的非 root 桌面用户 UID。
+///
+/// 优先级：
+/// 1. `RC_SERVICE_OWNER_UID` 环境变量（由受 `root:wheel 0644` 保护的 launchd plist 注入，拒绝 `0`）；
+/// 2. 兼容存量旧 plist 回退：在 Unix 上对 [`system_config_dir`] 执行 `symlink_metadata`，
+///    仅当其为非符号链接目录且属主 `uid > 0` 时采用该属主 UID。
+pub fn resolve_service_owner_uid() -> Option<u32> {
+    if let Some(raw) = std::env::var_os(ENV_SERVICE_OWNER_UID) {
+        if let Ok(uid) = raw.to_string_lossy().trim().parse::<u32>() {
+            if uid > 0 {
+                return Some(uid);
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let sys_dir = system_config_dir();
+        if let Ok(meta) = fs::symlink_metadata(&sys_dir) {
+            if !meta.file_type().is_symlink() && meta.file_type().is_dir() && meta.uid() > 0 {
+                return Some(meta.uid());
+            }
+        }
+    }
+    None
+}
+
+/// 当 root 进程在系统托管目录内创建新文件、目录或 Socket 时，将其属主原子归属为绑定桌面用户 `U:wheel`（gid `0`）。
+///
+/// 使用 `lchown` 绝不跟随符号链接；普通用户写入时 `meta.uid() != 0` 直接早退跳过，不触发 `EPERM`。
+pub fn sync_shared_system_ownership(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if !is_shared_system_path(path) {
+            return;
+        }
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return;
+        };
+        if meta.uid() != 0 {
+            return;
+        }
+        let Some(owner_uid) = resolve_service_owner_uid() else {
+            return;
+        };
+        let _ = std::os::unix::fs::lchown(path, Some(owner_uid), Some(0));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
     }
 }
 
-/// 返回私有目录应使用的 Unix 权限位（系统共享目录 `2770` 继承 `staff` 组，用户态目录 `0700`）。
-pub fn dir_mode_for(path: &Path) -> u32 {
-    if is_shared_system_path(path) {
-        0o2770
-    } else {
-        0o700
-    }
+/// 返回落盘私有文件应使用的 Unix 权限位（统一收紧为 `0600`，零组/其他权限）。
+pub fn file_mode_for(_path: &Path) -> u32 {
+    0o600
 }
 
-/// 原子创建并写入私有文件（使用 `create_new + 0o600/0o660` 权限，消除默认 umask 暴露窗口）。
-pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+/// 返回私有目录应使用的 Unix 权限位（统一收紧为 `0700`，零 `setgid` 与组/其他权限）。
+pub fn dir_mode_for(_path: &Path) -> u32 {
+    0o700
+}
+
+#[cfg(unix)]
+fn is_managed_private_dir(dir: &Path) -> bool {
+    if dir.starts_with(config_dir()) || dir.starts_with(user_config_dir()) {
+        return true;
+    }
+    is_shared_system_path(dir)
+}
+
+#[cfg(unix)]
+fn reject_symlink_ancestors_within_managed(dir: &Path) -> Result<(), String> {
+    let mut cursor = Some(dir);
+    while let Some(cur) = cursor {
+        if !is_managed_private_dir(cur) {
+            break;
+        }
+        if let Ok(meta) = fs::symlink_metadata(cur) {
+            if meta.file_type().is_symlink() {
+                return Err(format!("拒绝穿透托管符号链接目录: {}", cur.display()));
+            }
+        }
+        cursor = cur.parent();
+    }
+    Ok(())
+}
+
+/// 确保私有目录存在并具备严格 `0700` 权限与正确属主（拒绝符号链接目录，且绝不误改 `/tmp` 等外部既有目录权限）。
+pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!("拒绝使用符号链接作为私有目录: {}", dir.display()));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(format!("目标路径不是目录: {}", dir.display()));
+            }
+            #[cfg(unix)]
+            if is_managed_private_dir(dir) {
+                reject_symlink_ancestors_within_managed(dir)?;
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(dir_mode_for(dir)));
+                sync_shared_system_ownership(dir);
+            }
+            return Ok(());
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!("检查目录失败 {}: {err}", dir.display()));
+        }
+    }
+
+    // 自顶向下收集尚不存在的祖先目录，逐级以原子 `0700` 创建，消除 `create_dir_all` 的默认 umask 窗口。
+    let mut missing = Vec::new();
+    let mut cursor = Some(dir);
+    while let Some(cur) = cursor {
+        if cur.as_os_str().is_empty() {
+            break;
+        }
+        match fs::symlink_metadata(cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    // 仅对托管目录子树内的符号链接祖先 fail-closed；允许 macOS `/var` -> `/private/var` 等系统级祖先链接。
+                    #[cfg(unix)]
+                    let reject = is_managed_private_dir(cur);
+                    #[cfg(not(unix))]
+                    let reject = false;
+                    if reject {
+                        return Err(format!("拒绝穿透托管符号链接目录: {}", cur.display()));
+                    }
+                }
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(cur.to_path_buf());
+                cursor = cur.parent();
+            }
+            Err(err) => {
+                return Err(format!("检查父目录失败 {}: {err}", cur.display()));
+            }
+        }
+    }
+
+    for sub in missing.into_iter().rev() {
+        #[cfg(unix)]
+        let create_res = {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(dir_mode_for(&sub)).create(&sub)
+        };
+        #[cfg(not(unix))]
+        let create_res = fs::create_dir(&sub);
+
+        match create_res {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        fs::set_permissions(&sub, fs::Permissions::from_mode(dir_mode_for(&sub)));
+                    sync_shared_system_ownership(&sub);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = fs::symlink_metadata(&sub)
+                    .map_err(|e| format!("检查并发创建目录失败 {}: {e}", sub.display()))?;
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(format!("目标路径不是合法目录: {}", sub.display()));
+                }
+                #[cfg(unix)]
+                if is_managed_private_dir(&sub) {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        fs::set_permissions(&sub, fs::Permissions::from_mode(dir_mode_for(&sub)));
+                    sync_shared_system_ownership(&sub);
+                }
+            }
+            Err(err) => {
+                return Err(format!("创建目录失败 {}: {err}", sub.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 原子创建并写入私有文件（`create_new + 0o600` + `sync_all` + root 侧 `lchown` 后再 `rename`），可选追加末尾换行符。
+pub(crate) fn write_private_file_with_newline(
+    path: &Path,
+    bytes: &[u8],
+    append_newline: bool,
+) -> Result<(), String> {
     use rand::rngs::OsRng;
     use rand::RngCore;
 
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("创建目录失败 {}: {e}", parent.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(dir_mode_for(parent)));
+        if !parent.as_os_str().is_empty() {
+            ensure_private_dir(parent)?;
         }
     }
 
@@ -171,7 +346,15 @@ pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     for b in suffix {
         hex.push_str(&format!("{b:02x}"));
     }
-    let tmp_path = path.with_extension(format!("tmp.{}.{hex}", std::process::id()));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("private.tmp");
+    let tmp_name = format!(".{file_name}.tmp.{}.{hex}", std::process::id());
+    let tmp_path = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    };
     #[cfg(unix)]
     let mode = file_mode_for(path);
 
@@ -185,11 +368,15 @@ pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
         }
         let mut file = opts.open(&tmp_path)?;
         file.write_all(bytes)?;
+        if append_newline {
+            file.write_all(b"\n")?;
+        }
         file.sync_all()?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode));
+            sync_shared_system_ownership(&tmp_path);
         }
         Ok(())
     })();
@@ -207,6 +394,11 @@ pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
         return Err(format!("原子落盘私有文件失败 {}: {err}", path.display()));
     }
     Ok(())
+}
+
+/// 原子创建并写入私有文件（使用 `create_new + 0o600` 权限与 root 属主同步，消除默认 umask 暴露窗口）。
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_private_file_with_newline(path, bytes, false)
 }
 
 /// 跨进程文件互斥锁守卫（基于 `O_CREAT | O_EXCL` 锁文件，析构时校验 `(dev, ino)` 身份后释放，无需 `unsafe`）。
@@ -258,11 +450,8 @@ pub fn acquire_file_lock(target: &Path, timeout: std::time::Duration) -> Option<
     let lock_path = target.with_file_name(format!("{file_name}.lock"));
     let stale_breaker_path = target.with_file_name(format!("{file_name}.stale.lock"));
     if let Some(parent) = lock_path.parent() {
-        let _ = fs::create_dir_all(parent);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(dir_mode_for(parent)));
+        if !parent.as_os_str().is_empty() {
+            let _ = ensure_private_dir(parent);
         }
     }
 
@@ -281,6 +470,7 @@ pub fn acquire_file_lock(target: &Path, timeout: std::time::Duration) -> Option<
         match opts.open(&lock_path) {
             Ok(mut file) => {
                 let _ = writeln!(file, "{}", std::process::id());
+                sync_shared_system_ownership(&lock_path);
                 return Some(FileLockGuard::from_open_file(lock_path, &file));
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -305,6 +495,7 @@ pub fn acquire_file_lock(target: &Path, timeout: std::time::Duration) -> Option<
                     }
                     match b_opts.open(&stale_breaker_path) {
                         Ok(breaker_file) => {
+                            sync_shared_system_ownership(&stale_breaker_path);
                             let _breaker = FileLockGuard::from_open_file(
                                 stale_breaker_path.clone(),
                                 &breaker_file,
@@ -323,6 +514,7 @@ pub fn acquire_file_lock(target: &Path, timeout: std::time::Duration) -> Option<
                                     // 立刻尝试抢锁一次；若仍失败则走下方的超时与退避分支，防止移除失败时死循环空转。
                                     if let Ok(mut file) = opts.open(&lock_path) {
                                         let _ = writeln!(file, "{}", std::process::id());
+                                        sync_shared_system_ownership(&lock_path);
                                         return Some(FileLockGuard::from_open_file(
                                             lock_path, &file,
                                         ));
@@ -369,101 +561,5 @@ fn non_empty_env_path(name: &str) -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Mutex;
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-    struct TestDir(PathBuf);
-
-    impl TestDir {
-        fn new(tag: &str) -> Self {
-            use rand::rngs::OsRng;
-            use rand::RngCore;
-            let mut b = [0u8; 8];
-            OsRng.fill_bytes(&mut b);
-            let dir = std::env::temp_dir().join(format!(
-                "rc-ui-paths-{tag}-{}",
-                crate::app_prefs::encode_hex_lower(&b)
-            ));
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl Drop for TestDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn resolves_override_before_service_and_user() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        let dir = TestDir::new("override");
-        let marker_root = dir.0.join("sys");
-        std::fs::create_dir_all(&marker_root).unwrap();
-        std::fs::write(marker_root.join(SERVICE_MANAGED_MARKER), b"1").unwrap();
-
-        let custom_root = dir.0.join("custom");
-        std::env::set_var(ENV_SYSTEM_CONFIG_DIR, &marker_root);
-        std::env::set_var(ENV_CONFIG_DIR, &custom_root);
-
-        assert_eq!(config_dir(), custom_root);
-        assert_eq!(agent_socket_path(), custom_root.join("run/agent.sock"));
-        assert_eq!(daemon_socket_path(), custom_root.join("run/daemon.sock"));
-        assert_eq!(manual_stop_path(), custom_root.join("run/manual-stop"));
-        assert_eq!(boot_marker_path(), custom_root.join("run/boot-marker"));
-        assert_eq!(ipc_secret_path(), custom_root.join("run/ipc.secret"));
-
-        std::env::remove_var(ENV_CONFIG_DIR);
-        #[cfg(target_os = "macos")]
-        {
-            assert!(is_service_managed());
-            assert_eq!(config_dir(), marker_root);
-        }
-
-        std::env::set_var(ENV_DAEMON_MODE, "1");
-        assert!(is_service_managed());
-        assert_eq!(config_dir(), marker_root);
-
-        std::env::remove_var(ENV_DAEMON_MODE);
-        std::env::remove_var(ENV_SYSTEM_CONFIG_DIR);
-    }
-
-    #[test]
-    fn falls_back_to_user_config_dir_when_unmanaged() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        let dir = TestDir::new("unmanaged");
-        std::env::set_var(ENV_SYSTEM_CONFIG_DIR, dir.0.join("nonexistent"));
-        std::env::remove_var(ENV_CONFIG_DIR);
-        std::env::remove_var(ENV_DAEMON_MODE);
-
-        assert!(!is_service_managed());
-        assert_eq!(config_dir(), user_config_dir());
-
-        std::env::remove_var(ENV_SYSTEM_CONFIG_DIR);
-    }
-
-    #[test]
-    fn file_lock_guard_excludes_concurrent_acquire_until_dropped() {
-        let dir = TestDir::new("filelock");
-        let target = dir.0.join("prefs.json");
-        let lock_file = dir.0.join("prefs.json.lock");
-
-        let guard = acquire_file_lock(&target, std::time::Duration::from_millis(200))
-            .expect("首次加锁应立即成功");
-        assert!(lock_file.exists());
-        assert!(
-            acquire_file_lock(&target, std::time::Duration::from_millis(45)).is_none(),
-            "持锁期间再次加锁应超时返回 None"
-        );
-        drop(guard);
-        assert!(!lock_file.exists(), "Drop 后应自动释放锁文件");
-        assert!(
-            acquire_file_lock(&target, std::time::Duration::from_millis(100)).is_some(),
-            "释放后应可重新获取锁"
-        );
-    }
-}
+#[path = "config_paths_tests.rs"]
+mod tests;

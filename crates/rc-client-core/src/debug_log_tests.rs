@@ -335,3 +335,44 @@ fn p2p_fail_cause_as_str_values_are_unique_and_non_empty() {
     assert_eq!(P2pFailCause::TcpRcptFailed.as_str(), "tcp_rcpt_failed");
     assert_eq!(P2pFailCause::CancelledByUser.as_str(), "cancelled_by_user");
 }
+
+#[cfg(unix)]
+#[test]
+fn write_line_enforces_0600_0700_and_refuses_symlinks() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = std::env::temp_dir().join(format!(
+        "rc-debug-log-sec-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let log_dir = base.join("logs");
+    let log_path = log_dir.join("debug-host.log");
+
+    write_line_with_rotation(&log_path, "safe-entry", 1024);
+    let dir_mode = fs::symlink_metadata(&log_dir).unwrap().permissions().mode() & 0o7777;
+    let file_mode = fs::symlink_metadata(&log_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777;
+    assert_eq!(dir_mode, 0o700);
+    assert_eq!(file_mode, 0o600);
+
+    // 将日志路径替换为指向外部受害文件的符号链接，必须拒绝追加写入。
+    let victim = base.join("victim.txt");
+    fs::write(&victim, b"untouched").unwrap();
+    let sym_log = log_dir.join("debug-symlink.log");
+    std::os::unix::fs::symlink(&victim, &sym_log).unwrap();
+    write_line_with_rotation(&sym_log, "injected-line", 1024);
+    assert_eq!(
+        fs::read_to_string(&victim).unwrap(),
+        "untouched",
+        "debug_log 必须拒绝跟随符号链接写入外部文件"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}

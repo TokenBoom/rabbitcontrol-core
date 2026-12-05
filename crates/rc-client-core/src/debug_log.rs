@@ -298,22 +298,67 @@ fn enqueue_line(role: DebugLogRole, line: String) {
     let _ = tx.try_send((path, line));
 }
 
+#[cfg(target_os = "macos")]
+const OPEN_NOFOLLOW_NONBLOCK_FLAGS: i32 = 0x0100 | 0x0004; // O_NOFOLLOW | O_NONBLOCK
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+const OPEN_NOFOLLOW_NONBLOCK_FLAGS: i32 = 0x20000 | 0x0800; // O_NOFOLLOW | O_NONBLOCK
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const OPEN_NOFOLLOW_NONBLOCK_FLAGS: i32 = 0x10000 | 0x0800; // O_NOFOLLOW | O_NONBLOCK
+
 fn write_line_with_rotation(path: &Path, line: &str, max_bytes: u64) {
     if let Some(parent) = path.parent() {
-        if fs::create_dir_all(parent).is_err() {
+        if !parent.as_os_str().is_empty() && config_paths::ensure_private_dir(parent).is_err() {
             return;
         }
     }
-    if let Ok(meta) = fs::metadata(path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return;
+        }
         if meta.len() >= max_bytes {
             let mut backup = path.as_os_str().to_os_string();
             backup.push(".1");
             let backup_path = PathBuf::from(backup);
+            if let Ok(bak_meta) = fs::symlink_metadata(&backup_path) {
+                if bak_meta.file_type().is_symlink() || bak_meta.file_type().is_dir() {
+                    return;
+                }
+            }
             let _ = fs::remove_file(&backup_path);
             let _ = fs::rename(path, &backup_path);
+            config_paths::sync_shared_system_ownership(&backup_path);
         }
     }
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(config_paths::file_mode_for(path));
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+            )
+        ))]
+        opts.custom_flags(OPEN_NOFOLLOW_NONBLOCK_FLAGS);
+    }
+    if let Ok(mut file) = opts.open(path) {
+        if !file.metadata().is_ok_and(|m| m.file_type().is_file()) {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(
+                path,
+                fs::Permissions::from_mode(config_paths::file_mode_for(path)),
+            );
+            config_paths::sync_shared_system_ownership(path);
+        }
         let _ = writeln!(file, "{line}");
     }
 }

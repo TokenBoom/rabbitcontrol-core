@@ -685,16 +685,8 @@ impl OwnerTicketVerifier for RcOwnerTicketVerifier {
 // ─────────────────────────────────────────────────────────────────
 
 fn ensure_dir_0700(dir: &Path) -> Result<(), String> {
-    fs::create_dir_all(dir).map_err(|e| format!("创建证书目录 {} 失败：{e}", dir.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(
-            dir,
-            fs::Permissions::from_mode(crate::config_paths::dir_mode_for(dir)),
-        );
-    }
-    Ok(())
+    crate::config_paths::ensure_private_dir(dir)
+        .map_err(|e| format!("创建证书目录 {} 失败：{e}", dir.display()))
 }
 
 fn load_or_create_ed25519(path: &Path) -> Result<(Vec<u8>, [u8; 32], String), String> {
