@@ -67,6 +67,7 @@ fn detach_and_abort_returns_within_bounded_max_wait_for_stuck_thread() {
         layer_lease: Arc::new(Mutex::new(None)),
         upgrade_surface: Arc::new(Mutex::new(None)),
         external_network_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        window_shared: Arc::new(crate::session_bridge::window_mode::WindowBridgeShared::new()),
         thread: Some(stuck_thread),
     };
 
@@ -305,6 +306,7 @@ fn detach_and_abort_waits_graceful_window_before_triggering_force_disconnect() {
         layer_lease: Arc::new(Mutex::new(None)),
         upgrade_surface: Arc::new(Mutex::new(None)),
         external_network_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        window_shared: Arc::new(crate::session_bridge::window_mode::WindowBridgeShared::new()),
         thread: Some(graceful_thread),
     };
 
@@ -374,6 +376,7 @@ fn detach_and_abort_waits_graceful_window_before_triggering_force_disconnect() {
         layer_lease: Arc::new(Mutex::new(None)),
         upgrade_surface: Arc::new(Mutex::new(None)),
         external_network_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        window_shared: Arc::new(crate::session_bridge::window_mode::WindowBridgeShared::new()),
         thread: Some(force_thread),
     };
 
@@ -978,6 +981,7 @@ fn session_loop_auth_phase_isolation_bitrate_cache_rebuilt_replay_path_switch_an
         )),
         scroll_state: Arc::new(ScrollDispatchState::new()),
         external_network_gen: Arc::new(AtomicU64::new(0)),
+        window_shared: Arc::new(crate::session_bridge::window_mode::WindowBridgeShared::new()),
     };
 
     let est = EstablishedSession {
@@ -1052,6 +1056,12 @@ fn session_loop_auth_phase_isolation_bitrate_cache_rebuilt_replay_path_switch_an
         requested_fps: None,
         capture_backend: None,
         encoder_hardware: None,
+        supports_window_mode: false,
+        max_window_streams: 0,
+        supports_unicode_text_input: false,
+        supports_app_audio: false,
+        supports_window_notifications: false,
+        supports_window_file_drop: false,
     };
 
     // 1) Set custom stream params + bitrate while Streaming, then trigger path switch and check Negotiated.
@@ -1335,6 +1345,7 @@ fn session_command_request_idr_sends_idr_when_streaming_and_ignores_otherwise() 
         )),
         scroll_state: Arc::new(ScrollDispatchState::new()),
         external_network_gen: Arc::new(AtomicU64::new(0)),
+        window_shared: Arc::new(crate::session_bridge::window_mode::WindowBridgeShared::new()),
     };
 
     let est = EstablishedSession {
@@ -1534,6 +1545,7 @@ fn capabilities_adaptive_overload_converges_existing_fps_without_synthesizing_ph
         )),
         scroll_state: Arc::new(ScrollDispatchState::new()),
         external_network_gen: Arc::new(AtomicU64::new(0)),
+        window_shared: Arc::new(crate::session_bridge::window_mode::WindowBridgeShared::new()),
     };
     let est = EstablishedSession {
         client,
@@ -1612,6 +1624,12 @@ fn capabilities_adaptive_overload_converges_existing_fps_without_synthesizing_ph
             requested_fps: reason.map(|_| 120),
             capture_backend: None,
             encoder_hardware: None,
+            supports_window_mode: false,
+            max_window_streams: 0,
+            supports_unicode_text_input: false,
+            supports_app_audio: false,
+            supports_window_notifications: false,
+            supports_window_file_drop: false,
         })
         .unwrap()
     };
@@ -1796,6 +1814,7 @@ fn t8_controller_reconnect_does_not_replay_stale_higher_fps_or_physical_resoluti
         )),
         scroll_state: Arc::new(ScrollDispatchState::new()),
         external_network_gen: Arc::new(AtomicU64::new(0)),
+        window_shared: Arc::new(crate::session_bridge::window_mode::WindowBridgeShared::new()),
     };
     let est = EstablishedSession {
         client,
@@ -1874,6 +1893,12 @@ fn t8_controller_reconnect_does_not_replay_stale_higher_fps_or_physical_resoluti
             requested_fps: reason.map(|_| 120),
             capture_backend: None,
             encoder_hardware: None,
+            supports_window_mode: false,
+            max_window_streams: 0,
+            supports_unicode_text_input: false,
+            supports_app_audio: false,
+            supports_window_notifications: false,
+            supports_window_file_drop: false,
         })
         .unwrap()
     };
@@ -2116,6 +2141,7 @@ fn codec_selection_pref_initial_runtime_set_and_reconnect_replay() {
         )),
         scroll_state: Arc::new(ScrollDispatchState::new()),
         external_network_gen: Arc::new(AtomicU64::new(0)),
+        window_shared: Arc::new(crate::session_bridge::window_mode::WindowBridgeShared::new()),
     };
     let est = EstablishedSession {
         client,

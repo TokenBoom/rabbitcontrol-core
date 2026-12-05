@@ -2,7 +2,7 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rc_audio::{encode_ima_adpcm, AudioCapture, AudioSilenceGate};
+use rc_audio::{encode_ima_adpcm, AppAudioFilter, AudioCapture, AudioSilenceGate};
 use rc_session::{AudioFramePacket, HostSession, AUDIO_CODEC_IMA_ADPCM};
 
 use super::types::{
@@ -47,30 +47,52 @@ where
 pub(super) type AudioCaptureCreator =
     Arc<dyn Fn() -> Result<Box<dyn AudioCapture>, String> + Send + Sync>;
 
+/// 单应用音频采集工厂类型（用于单测注入 Process Tap / SCK 替身）。
+#[cfg(test)]
+pub(super) type AppAudioCaptureCreator =
+    Arc<dyn Fn(&AppAudioFilter) -> Result<Box<dyn AudioCapture>, String> + Send + Sync>;
+
+/// 被控端音频采集来源模式：系统混音（默认全屏）、单应用定向采集或关闭。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum HostAudioSourceMode {
+    /// 采集系统级全局混音（既有默认桌面模式）。
+    SystemMix,
+    /// 按共享应用 PID / app_id 列表采集单应用音频（优先 Process Tap，回退 SCK）。
+    AppFilter(AppAudioFilter),
+    /// 暂停/禁用音频采集（如 `WindowAudioMode::Muted` 或无共享应用）。
+    Disabled,
+}
+
 /// 被控端音频采集生命周期与有界退避自愈管理器（`300ms -> 1s -> 2s`）：
 /// - 检测底层 `AudioCapture::is_stopped()`（如 macOS 改物理分辨率或切屏导致 SCStream 中止）时立即停止并重建；
 /// - 异步初始化失败（如锁屏期无音频流）按有界退避重试；
-/// - 纯工具态 `media_paused == true` 时主动停流且禁止拉起自愈。
+/// - 纯工具态且无活跃窗口流（`!has_active_media`）或 `HostAudioSourceMode::Disabled` 时主动停流且禁止拉起自愈。
 pub(super) struct HostAudioManager {
     enabled: bool,
+    source_mode: HostAudioSourceMode,
     pub(super) capture: Option<Box<dyn AudioCapture>>,
     started_at: Option<Instant>,
     init_rx: Option<mpsc::Receiver<Box<dyn AudioCapture>>>,
     pub(super) retry_at: Option<Instant>,
     pub(super) retry_backoff: Duration,
     creator: Option<AudioCaptureCreator>,
+    #[cfg(test)]
+    app_creator: Option<AppAudioCaptureCreator>,
 }
 
 impl HostAudioManager {
     pub(super) fn new(enabled: bool) -> Self {
         let mut mgr = Self {
             enabled,
+            source_mode: HostAudioSourceMode::SystemMix,
             capture: None,
             started_at: None,
             init_rx: None,
             retry_at: None,
             retry_backoff: AUDIO_RECOVERY_INITIAL_BACKOFF,
             creator: None,
+            #[cfg(test)]
+            app_creator: None,
         };
         if enabled {
             mgr.start_init();
@@ -87,12 +109,14 @@ impl HostAudioManager {
         let started_at = initial_capture.as_ref().map(|_| Instant::now());
         let mut mgr = Self {
             enabled,
+            source_mode: HostAudioSourceMode::SystemMix,
             capture: initial_capture,
             started_at,
             init_rx: None,
             retry_at: None,
             retry_backoff: AUDIO_RECOVERY_INITIAL_BACKOFF,
             creator: Some(creator),
+            app_creator: None,
         };
         if enabled && mgr.capture.is_none() {
             mgr.start_init();
@@ -100,16 +124,89 @@ impl HostAudioManager {
         mgr
     }
 
-    fn start_init(&mut self) {
-        if !self.enabled {
+    #[cfg(test)]
+    pub(super) fn set_app_creator(&mut self, app_creator: AppAudioCaptureCreator) {
+        self.app_creator = Some(app_creator);
+    }
+
+    /// 切换音频采集源（系统混音 / 单应用过滤 / 禁用）；仅当源配置实质变更时重建采集器。
+    pub(super) fn set_source_mode(
+        &mut self,
+        mode: HostAudioSourceMode,
+        has_active_media: bool,
+        silence_gate: &mut AudioSilenceGate,
+    ) {
+        if self.source_mode == mode {
+            if has_active_media
+                && self.enabled
+                && !matches!(self.source_mode, HostAudioSourceMode::Disabled)
+                && self.capture.is_none()
+                && self.init_rx.is_none()
+                && self.retry_at.is_none()
+            {
+                self.start_init();
+            }
             return;
         }
-        let rx = match &self.creator {
-            Some(factory) => {
-                let f = Arc::clone(factory);
-                spawn_audio_capture_init_with(move || f())
+        self.source_mode = mode;
+        self.stop_all();
+        silence_gate.reset();
+        self.retry_backoff = AUDIO_RECOVERY_INITIAL_BACKOFF;
+        if self.enabled
+            && has_active_media
+            && !matches!(self.source_mode, HostAudioSourceMode::Disabled)
+        {
+            self.start_init();
+        }
+    }
+
+    /// 返回当前已激活的底层音频采集器是否正由硬件 Process Tap（`CATapMutedWhenTapped`）接管单应用静音。
+    pub(super) fn is_hardware_tap_muting(&self) -> bool {
+        self.capture
+            .as_ref()
+            .is_some_and(|c| c.is_hardware_tap_muting())
+    }
+
+    /// 返回当前是否已有运行中的音频采集实例。
+    pub(super) fn has_active_capture(&self) -> bool {
+        self.capture.is_some()
+    }
+
+    /// 返回当前采集源模式只读引用（单测断言用）。
+    #[cfg(test)]
+    pub(super) fn source_mode(&self) -> &HostAudioSourceMode {
+        &self.source_mode
+    }
+
+    fn start_init(&mut self) {
+        if !self.enabled || matches!(self.source_mode, HostAudioSourceMode::Disabled) {
+            return;
+        }
+        let rx = match &self.source_mode {
+            HostAudioSourceMode::Disabled => return,
+            HostAudioSourceMode::SystemMix => match &self.creator {
+                Some(factory) => {
+                    let f = Arc::clone(factory);
+                    spawn_audio_capture_init_with(move || f())
+                }
+                None => spawn_audio_capture_init(),
+            },
+            HostAudioSourceMode::AppFilter(filter) => {
+                let filter_cloned = filter.clone();
+                #[cfg(test)]
+                if let Some(app_factory) = &self.app_creator {
+                    let f = Arc::clone(app_factory);
+                    spawn_audio_capture_init_with(move || f(&filter_cloned))
+                } else {
+                    spawn_audio_capture_init_with(move || {
+                        rc_audio::create_app_audio_capture(&filter_cloned)
+                    })
+                }
+                #[cfg(not(test))]
+                spawn_audio_capture_init_with(move || {
+                    rc_audio::create_app_audio_capture(&filter_cloned)
+                })
             }
-            None => spawn_audio_capture_init(),
         };
         self.init_rx = Some(rx);
     }
@@ -121,7 +218,7 @@ impl HostAudioManager {
     }
 
     pub(super) fn resume(&mut self, silence_gate: &mut AudioSilenceGate) {
-        if !self.enabled {
+        if !self.enabled || matches!(self.source_mode, HostAudioSourceMode::Disabled) {
             return;
         }
         silence_gate.reset();
@@ -146,7 +243,10 @@ impl HostAudioManager {
         media_paused: bool,
         silence_gate: &mut AudioSilenceGate,
     ) {
-        if !self.enabled || media_paused {
+        if !self.enabled
+            || media_paused
+            || matches!(self.source_mode, HostAudioSourceMode::Disabled)
+        {
             return;
         }
 

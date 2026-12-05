@@ -56,8 +56,8 @@ pub use auth::{
     VerifiedOwnerTicket, DEFAULT_AUTH_ITERATIONS, DEFAULT_AUTH_TIMEOUT_US,
 };
 pub use client_session::{
-    ClientRunSummary, ClientSession, ClientSessionConfig, ClientTickReport, ProbeSnapshot,
-    ReconnectOutcome,
+    ClientRunSummary, ClientSession, ClientSessionConfig, ClientTickReport,
+    ClientWindowStreamStats, ProbeSnapshot, ReconnectOutcome, WindowEncodedFrame, WindowFrameSink,
 };
 pub use clipboard::{
     create_system_clipboard, register_clipboard_provider, ClipboardAction, ClipboardBackend,
@@ -66,8 +66,11 @@ pub use clipboard::{
 };
 pub use host_session::{
     reject_transport_busy_controlled, reject_transport_busy_controlled_cancelable,
-    send_bye_and_drain, DetachOutcome, HostRunSummary, HostSession, HostSessionConfig,
-    HostTickReport,
+    send_bye_and_drain, ClosedWindowStream, DetachOutcome, HostRunSummary, HostSession,
+    HostSessionConfig, HostTickReport, WindowBitrateAllocator, WindowBitrateInput,
+    WindowInputHandler, WindowStreamConfig, MAX_WINDOW_STREAMS, MIN_NORMAL_WINDOW_BITRATE_BPS,
+    POPOVER_MAX_BITRATE_BPS, POPOVER_MIN_BITRATE_BPS, WINDOW_BITRATE_ACTIVE_WINDOW_US,
+    WINDOW_BITRATE_CHANGE_THRESHOLD_PCT,
 };
 pub use proto::{
     AudioFramePacket, AuthMethod, ControlMessage, ControllerMeta, ToolPermissions,

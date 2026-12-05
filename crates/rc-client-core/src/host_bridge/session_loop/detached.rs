@@ -59,7 +59,7 @@ impl SessionLoopCtx<'_> {
             }
             HostTransportKind::Lan => {}
         }
-        if self.host.is_media_paused() && !self.host.is_pending_epoch_reset() {
+        if !self.host.has_active_media() && !self.host.is_pending_epoch_reset() {
             self.detached_reason = Some("纯工具连接已断开".to_string());
             return LoopControl::Break;
         }
@@ -196,6 +196,10 @@ impl SessionLoopCtx<'_> {
             self.allow_assist_file_transfer.load(Ordering::Acquire),
         );
         self.host.set_tool_permissions(self.current_tool_perms);
+        self.window_mode.sync_drop_permissions(
+            self.current_tool_perms.allow_file_transfer,
+            self.is_watch_only(),
+        );
         if !self.current_tool_perms.allow_file_transfer {
             self.pending_file_in.clear();
             self.pending_file_tx.clear();
@@ -212,7 +216,7 @@ impl SessionLoopCtx<'_> {
         emit_peer_connected(self.host, &self.host.peer_addr().to_string(), self.updates);
     }
 
-    fn on_detached_replaced(&mut self, factory_consumed_reanchor: bool) {
+    pub(in crate::host_bridge) fn on_detached_replaced(&mut self, factory_consumed_reanchor: bool) {
         // 新会话落成（含 70 分钟 Bye(Refresh) 跨纪元重建）：确保时钟原点已重锚
         // 且被控端 8s 失活看门狗与刷新基准以新纪元零点起算。
         self.epoch_reanchored_in_detached = false;
@@ -230,7 +234,8 @@ impl SessionLoopCtx<'_> {
         // `finalize_session` 已基于 `cfg.pipeline` 基线模板在主屏上启动新管线，
         // 仅当旧会话曾启用隐私幕布时需在清理幕布后重建一次 SCK 过滤器。
         let had_privacy_curtain = self.hw_cleanup.privacy_active;
-        self.hw_cleanup.cleanup_now();
+        // 严格有序退场回收：停全部窗口流 → 停应用音频 → 先救窗（+100ms）再毁虚拟屏与恢复整机静音 → 停监控器与拖放引擎。
+        self.cleanup_and_reset_window_mode_on_replace();
         self.active_display_id = None;
         self.virtual_display_hidpi.clear();
         self.shows_cursor = false;
@@ -380,6 +385,7 @@ impl SessionLoopCtx<'_> {
             self.still_refine.stream_epoch(),
             &self.adaptive_caps,
             capture_backend,
+            self.window_mode.capabilities(),
         ) {
             self.pending_display_tx.set_caps(payload);
         }
@@ -448,6 +454,10 @@ impl SessionLoopCtx<'_> {
             self.allow_assist_file_transfer.load(Ordering::Acquire),
         );
         self.host.set_tool_permissions(self.current_tool_perms);
+        self.window_mode.sync_drop_permissions(
+            self.current_tool_perms.allow_file_transfer,
+            self.is_watch_only(),
+        );
         self.last_tool_denied_sent = [None; 8];
         if let Some(perm_payload) = encode_tool_permissions_state(self.current_tool_perms) {
             self.pending_display_tx.set_tool_perms(perm_payload);

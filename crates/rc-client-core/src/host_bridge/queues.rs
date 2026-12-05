@@ -653,10 +653,10 @@ pub(super) fn build_active_controller_session(
         .unwrap_or("")
         .to_string();
     let mode = meta.map(|m| m.mode_str().to_string()).unwrap_or_else(|| {
-        if host.is_media_paused() {
-            "tools".to_string()
-        } else {
+        if host.has_active_media() {
             "remote_control".to_string()
+        } else {
+            "tools".to_string()
         }
     });
     ActiveControllerSession {

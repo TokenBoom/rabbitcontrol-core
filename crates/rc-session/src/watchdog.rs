@@ -578,6 +578,35 @@ impl IdrController {
         }
     }
 
+    /// 单应用窗口流 IDR 闭环兜底（根治 C-P0-5 `InFlight` 死锁）：
+    ///
+    /// 当收到请求之后本流新到达/新解码的同流 IDR 帧时：
+    /// - `AwaitFrame { seq }` 态且 `frame.seq >= seq` 直接闭环；
+    /// - `InFlight { sent_at }` 态且 `frame.at_us` 不早于 `sent_at`（回绕安全）直接兜底闭环，
+    ///   即使 `WindowIdrAck` 延迟或丢失也绝不卡死在 `InFlight` 态 10Hz 无限重发。
+    pub fn on_window_idr_decoded(&mut self, frame: DeliveredFrame) {
+        if !frame.is_idr {
+            return;
+        }
+        self.last_completed_idr = Some(frame);
+        match self.state {
+            IdrState::AwaitFrame { seq, .. } if frame.seq >= seq => {
+                self.close_loop();
+            }
+            IdrState::InFlight { sent_at, .. }
+                if frame.at_us.wrapping_sub(sent_at) < 0x8000_0000 =>
+            {
+                self.close_loop();
+            }
+            _ => {}
+        }
+    }
+
+    /// 当前是否正处于在途等待 `IdrAck` 或等待目标 IDR 帧到达状态（诊断用）。
+    pub fn is_active(&self) -> bool {
+        !matches!(self.state, IdrState::Idle)
+    }
+
     /// 每拍超时复核与**唯一发送出口**（`request` 只记意图，发送全部经此）。
     /// `rtt_us` 注入自 `NetStats::rtt_us`（不依赖 T15 的 ProbePing）。
     pub fn poll(&mut self, now_us: u32, rtt_us: u32) -> Option<SendIdrRequest> {

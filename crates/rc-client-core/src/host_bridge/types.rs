@@ -475,6 +475,7 @@ pub(super) struct HostWorkerOptions {
     pub(super) forbid_passwordless_auto_approve: bool,
     pub(super) ephemeral_listen_port: bool,
     pub(super) allow_assist_file_transfer: Arc<AtomicBool>,
+    pub(super) window_mode_allowed: Arc<AtomicBool>,
     pub(super) signal_client: SharedSignalClient,
 }
 

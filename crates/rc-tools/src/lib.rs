@@ -4,6 +4,7 @@
 //! - [`fonts`]：跨平台系统字体安全扫描与 `.ttc`/`.otc` 单面提取，供远程终端本机/远端字体选择使用。
 //! - [`terminal`]（及 Unix 底层 [`pty_unix`]）：W3 真实 PTY 远程终端引擎（多标签并发 Shell、窗口尺寸同步、优雅退出回收）。
 //! - [`portmap`]：W4 TCP 端口映射引擎（本地端口监听、隧道多路复用代理、实时流量统计）。
+//! - [`window_drop_wire`]：单应用窗口双向文件拖放线协议（复用 `TOOL_CHANNEL_FILE`，首字节 `0x10..=0x13` + 滑动信用窗口流控）。
 //!
 //! 所有引擎均完全解耦于传输层，仅以 `handle_incoming(&mut self, frame: &[u8])` 与
 //! `poll_outgoing(&mut self, max_frames: usize) -> Vec<Vec<u8>>` 交换二进制线帧，
@@ -18,6 +19,7 @@ pub mod portmap;
 #[cfg(unix)]
 pub mod pty_unix;
 pub mod terminal;
+pub mod window_drop_wire;
 
 pub use file_transfer::{
     create_local_dir, default_home_dir, delete_local_path, list_local_dir, rename_local_path,
@@ -38,4 +40,11 @@ pub use terminal::{
     validate_terminal_name, TerminalClientEngine, TerminalEvent, TerminalHostEngine,
     TerminalSessionInfo, TerminalWireMsg, MAX_CONCURRENT_TERMINALS, MAX_TERMINAL_NAME_CHARS,
     MAX_TERMINAL_SCROLLBACK_BYTES, MAX_TERMINAL_WIRE_FRAME_BYTES, TERMINAL_DATA_CHUNK_SIZE,
+};
+pub use window_drop_wire::{
+    is_window_drop_frame, validate_drop_filename, WindowDropDirection, WindowDropFinishState,
+    WindowDropWireMsg, DEFAULT_WINDOW_DROP_CREDIT_BYTES, DEFAULT_WINDOW_DROP_CREDIT_CHUNKS,
+    MAX_WINDOW_DROP_CREDIT_BYTES, MAX_WINDOW_DROP_ERROR_BYTES, MAX_WINDOW_DROP_FILENAME_BYTES,
+    MAX_WINDOW_DROP_FILE_BYTES, MAX_WINDOW_DROP_WIRE_FRAME_BYTES, WINDOW_DROP_CHUNK_SIZE,
+    WINDOW_DROP_KIND_ACK, WINDOW_DROP_KIND_CHUNK, WINDOW_DROP_KIND_FINISH, WINDOW_DROP_KIND_START,
 };

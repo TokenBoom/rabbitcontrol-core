@@ -9,7 +9,10 @@ use rc_session::ToolPermissions;
 use crate::app_prefs::ConnectionMode;
 use crate::cert_manager::OwnerGrantPayload;
 use crate::codec_selector::CodecSelectionPref;
-use crate::display_ctrl::{DisplayDescriptor, DisplayPreset, HighRefreshAdvisory, StreamCodec};
+use crate::display_ctrl::{
+    DisplayDescriptor, DisplayPreset, HighRefreshAdvisory, RemoteAppIcon, RemoteAppInfo,
+    StreamCodec, WindowModeCapabilities, WindowTopologyItem,
+};
 use crate::hud::HudSnapshot;
 use crate::relay_transport::SessionMtlsBundle;
 use crate::signal_client::{ConnectGrant, SignalClientHandle};
@@ -602,6 +605,83 @@ pub enum SessionUpdate {
         /// 防爆破冷却剩余秒数。
         retry_after_secs: u32,
     },
+    /// 被控端通告的单应用无缝窗口模式 6 项能力摘要（独立于 [`Self::DisplayConfig`]，零破坏下游仓）。
+    WindowModeCapabilities(WindowModeCapabilities),
+    /// 被控端返回的可用应用程序元数据列表（不含 Base64 图标数据）。
+    WindowAppsList {
+        /// 应用元数据列表。
+        apps: Vec<RemoteAppInfo>,
+    },
+    /// 被控端按批返回的应用静态图标列表（每批 ≤ 8、总载荷 ≤ 160 KiB）。
+    WindowAppIcons {
+        /// 静态图标载荷列表。
+        icons: Vec<RemoteAppIcon>,
+    },
+    /// 被控端推送的单窗动态 Dock 图标（Helper / 小程序动态图标）。
+    WindowLiveIcon {
+        /// 目标窗口唯一标识。
+        window_id: u32,
+        /// 所属应用唯一标识。
+        app_id: String,
+        /// 动态图标内容摘要哈希。
+        live_icon_hash: String,
+        /// 图片 MIME 类型（通常 `"image/png"`）。
+        mime: String,
+        /// Base64 编码 PNG 字节。
+        png_base64: String,
+    },
+    /// 被控端对 `WindowOpenAppReq` 的结果响应（携带最新窗口拓扑与 `stream_id` 分配）。
+    WindowOpenResult {
+        /// 请求的应用唯一标识。
+        app_id: String,
+        /// 是否成功打开并纳入共享。
+        ok: bool,
+        /// 失败时的错误原因。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        /// 打开后的应用窗口拓扑项列表。
+        #[serde(default)]
+        windows: Vec<WindowTopologyItem>,
+    },
+    /// 被控端推送的最新权威四态窗口拓扑快照。
+    WindowTopology {
+        /// 单调递增修订号。
+        revision: u64,
+        /// 当前权威窗口快照列表。
+        windows: Vec<WindowTopologyItem>,
+    },
+    /// 被控端共享应用触发的系统通知横幅事件（供控制端本地推送通知与点击抢焦）。
+    WindowNotification {
+        /// 来源应用唯一标识。
+        app_id: String,
+        /// 可选关联窗口 ID。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_id: Option<u32>,
+        /// 通知标题。
+        title: String,
+        /// 可选副标题。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subtitle: Option<String>,
+        /// 通知正文。
+        body: String,
+        /// 去重指纹。
+        fingerprint: String,
+        /// 捕获时刻 UNIX 毫秒时间戳。
+        timestamp_ms: u64,
+    },
+    /// 被控端共享应用 Dock 未读红点角标更新。
+    WindowBadge {
+        /// 目标应用唯一标识。
+        app_id: String,
+        /// 未读角标文案（`None` 表示角标已清空）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        badge_label: Option<String>,
+        /// 可选未读数字计数。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        count: Option<u32>,
+    },
+    /// 单应用窗口双向文件拖放状态与落盘完成通知。
+    WindowDropEvent(super::window_mode::WindowDropUpdateEvent),
     /// 会话断连结构化通知（紧邻 `Ended` 之前推送，透传接管、目标被控中与自动重连资格）。
     Disconnected {
         /// 人类可读的断开原因。

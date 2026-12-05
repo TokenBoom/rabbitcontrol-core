@@ -30,6 +30,7 @@ mod session_loop;
 mod tcp_routing;
 mod tools;
 mod types;
+mod window_mode;
 
 #[cfg(test)]
 mod tests;
@@ -57,3 +58,4 @@ pub use types::{
     UiSessionConfig, COMMAND_CHANNEL_CAP, INPUT_CHANNEL_CAP, SESSION_SWITCHING_REASON,
     UPDATE_CHANNEL_CAP,
 };
+pub use window_mode::WindowDropUpdateEvent;

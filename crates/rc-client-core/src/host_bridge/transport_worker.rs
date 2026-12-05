@@ -1198,6 +1198,7 @@ pub(super) fn serve_relay_incoming(
         wake_guard,
         Arc::clone(file_transfer_dir),
         &opts.allow_assist_file_transfer,
+        &opts.window_mode_allowed,
         Some(incoming_relay),
         active_peer_id_for_session,
         session_started_at,

@@ -73,20 +73,18 @@ impl HostSession {
         while !stop() && self.state != SessionState::Closed {
             match self.state {
                 SessionState::Streaming => {
-                    let budget = if self.media_paused {
-                        Duration::from_millis(10)
-                    } else {
+                    let budget = if self.has_active_media() {
                         Duration::from_millis(1)
+                    } else {
+                        Duration::from_millis(10)
                     };
                     let r = self.tick(budget)?;
                     if r.closed.is_some() {
                         break; // Bye 已在 tick 内完成停机
                     }
-                    if !r.busy && self.pipeline_alive {
-                        if let Some(p) = self.pipeline.as_ref() {
-                            // 将独立 run() 空闲等待收敛至 1ms（原 10ms 对传输层入站鼠标拖拽失明），避免拖拽首包卡顿。
-                            p.wait_event(Duration::from_millis(1));
-                        }
+                    if !r.busy && (self.pipeline_alive || self.has_active_window_streams()) {
+                        // 全屏与全部窗口管线共享 `shared_wake`，任一路到帧微秒级唤醒（消除 3-8ms 轮询抖动）。
+                        self.wait_media_event(Duration::from_millis(1));
                     }
                 }
                 // T17：断线保持窗口内的驱动拍（accept 阻塞 ≤ 短超时，不自旋）。
@@ -198,6 +196,8 @@ impl HostSession {
         self.last_idr_sent_at = None;
         self.deferred_idr_request = false;
         self.bw_probe_pacing_boost = false;
+        self.stream_b_target_window = 0;
+        self.pending_window_idr_acks.clear();
         self.state = SessionState::Detached;
     }
 
@@ -241,8 +241,10 @@ impl HostSession {
         //    刷新（无连接时 Bye 发不出去——对端 resume 会 miss，同样收敛
         //    到全新 Hello 路径；刷新在途期间不重复触发，见 check_refresh）。
         self.check_refresh(now_us)?;
-        // ② 窗口过期 → 拆管线（幂等：拆过即不重复）。
-        if !self.resume_window.is_open(now_us) && self.pipeline_alive {
+        // ② 窗口过期 → 拆管线与全部窗口流（幂等：拆过即不重复）。
+        if !self.resume_window.is_open(now_us)
+            && (self.pipeline_alive || self.has_active_window_streams())
+        {
             self.teardown_pipeline();
             return Ok(DetachOutcome::TornDown);
         }
@@ -430,7 +432,7 @@ impl HostSession {
             && req.resume
             && self.session_id == Some(req.session_id)
             && self.resume_window.is_open(now_us)
-            && self.pipeline_alive;
+            && (self.pipeline_alive || self.has_active_window_streams());
         // 发现 6：resume 命中也是刷新 bit1 的消费点之一（对端
         // ReconnectRequest 到达 = 会话仍被对端持有，且此刻对端可能从未
         // 收到过带 bit1 的 Welcome——若 bit1 仍待决，本条 Welcome 补带）。
@@ -474,6 +476,13 @@ impl HostSession {
                     p.request_idr();
                 }
             }
+            for ws in self.window_streams.values_mut() {
+                ws.pipeline.request_idr();
+                ws.deferred_idr_request = false;
+                ws.staggered_idr_at_us = None;
+            }
+            self.stream_b_target_window = 0;
+            self.pending_window_idr_acks.clear();
             self.rstats.resumes += 1;
             self.state = SessionState::Streaming;
             self.detached_candidate_deadline_us = None;
@@ -542,7 +551,7 @@ impl HostSession {
             .encode(&mut buf);
             let _ = t.send_reliable(&buf);
         }
-        if self.pipeline_alive {
+        if self.pipeline_alive || self.has_active_window_streams() {
             self.teardown_pipeline();
         }
         // **不立即 drop 旧连接**：QUIC 的 CONNECTION_CLOSE 会吞掉尚未 ACK
@@ -567,6 +576,8 @@ impl HostSession {
         self.last_idr_sent_at = None;
         self.deferred_idr_request = false;
         self.bw_probe_pacing_boost = false;
+        self.stream_b_target_window = 0;
+        self.pending_window_idr_acks.clear();
         self.state = SessionState::Detached;
         Ok(true)
     }
@@ -612,8 +623,8 @@ impl HostSession {
             } => {
                 self.pending_auth = None;
                 self.detached_candidate_deadline_us = None;
-                // 确认全新会话且鉴权已通过（A6 / 发现 3）：此时才拆旧管线。
-                if self.pipeline_alive {
+                // 确认全新会话且鉴权已通过（A6 / 发现 3）：此时才拆旧管线与全部窗口流。
+                if self.pipeline_alive || self.has_active_window_streams() {
                     self.teardown_pipeline();
                 }
                 let prev_sid = self.session_id;
@@ -689,8 +700,9 @@ impl HostSession {
         self.transport = None;
     }
 
-    /// S6 停机红线的管线拆除段（同时清空工具/音频接收队列；幂等）。
+    /// S6 停机红线的管线拆除段（同时清空工具/音频接收队列与全部窗口流；幂等）。
     pub(super) fn teardown_pipeline(&mut self) {
+        self.close_all_window_streams();
         self.tool_rx.clear();
         self.rejected_tool_channels.clear();
         self.audio_ctrl_rx = None;
@@ -722,13 +734,18 @@ impl HostSession {
         // 借用分字段共存，不整 self 借用）。
         let mut quiet = 0u32;
         let mut rounds = 0u32;
+        let seq_offset = if p.uses_shared_frame_seq() {
+            0
+        } else {
+            self.frame_seq_offset
+        };
         while quiet < DRAIN_QUIET_ROUNDS && rounds < DRAIN_HARD_ROUNDS {
             rounds += 1;
             match p.tick((self.clock)()) {
                 Ok(Some(mut datagrams)) => {
                     stamp_and_track_datagrams(
                         &mut datagrams,
-                        self.frame_seq_offset,
+                        seq_offset,
                         &mut self.last_sent_frame_seq,
                     );
                     quiet = 0;
@@ -760,11 +777,7 @@ impl HostSession {
             .saturating_add(p.encoded_frame_count());
         // ④ 末轮 tick 收编码完成并发送。
         if let Ok(Some(mut datagrams)) = p.tick((self.clock)()) {
-            stamp_and_track_datagrams(
-                &mut datagrams,
-                self.frame_seq_offset,
-                &mut self.last_sent_frame_seq,
-            );
+            stamp_and_track_datagrams(&mut datagrams, seq_offset, &mut self.last_sent_frame_seq);
             if let Some(t) = self.transport.as_mut() {
                 for d in &datagrams {
                     if t.send_datagram(d).is_err() {

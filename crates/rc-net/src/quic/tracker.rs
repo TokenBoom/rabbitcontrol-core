@@ -1,5 +1,5 @@
 // ─────────────────────────────────────────────────────────────────
-// 帧到达跟踪（丢包估计的输入侧，N8）
+// 帧到达跟踪（丢包估计的输入侧，N8；支持按 layer_id 分槽隔离，C-P1-1）
 // ─────────────────────────────────────────────────────────────────
 
 use std::collections::{HashMap, HashSet};
@@ -27,66 +27,32 @@ struct TrackedFrame {
     first_seen_us: u32,
 }
 
-/// 帧到达跟踪表：把「应到 / 实到」喂给 [`LossEstimator`]。
+/// 单个媒体流（按 `layer_id` 隔离）的结案水位与 `wire_seq` 追踪槽位。
 ///
-/// 修复的两处失真：
-/// - **主动结算**：未凑齐的帧在 [`TRACK_STALE_US`]（500ms，对齐重组层
-///   放弃线）后立即按「实到记 arrival、缺失记 nack」结算——不再等
-///   跟踪表攒满 [`RECV_TRACK_LIMIT`]。旧逻辑在 60fps / 3% 丢包下要
-///   30-60 分钟才首次产生 nack，期间 `stats().loss_rate` 恒 0.0，
-///   FEC 与拥塞控制全部失明；
-/// - **分片去重**：到达按 `packet_idx` 记录，重复投递同一分片不会
-///   把缺包帧误判完整（凑齐的判定因此可信）。
-///
-/// 时间由调用方注入（u32 微秒自然回绕，经过时间用 [`u32::wrapping_sub`]
-/// 计算，与重组层 [`crate::reassemble::FrameAssembler::gc`] 同一纪律）。
-pub(super) struct ArrivalTracker {
-    /// 在途未结算帧，key = `frame_seq.0`
-    frames: HashMap<u64, TrackedFrame>,
-    /// 已结案（凑齐或结算缺失）的最大帧序号：**不在途**的更老帧的迟到
-    /// 分片直接忽略，否则已结案的帧会被迟到分片「复活」成一条假丢包
-    /// 记录。所有结案路径（凑齐 / `settle_one` / `evict_oldest`）都先
-    /// 把帧从在途表移除再推进本值，因此 [`ArrivalTracker::observe`] 中
-    /// 排在在途表查找**之后**的本拦截只命中真正已结案的帧——在途帧
-    /// 不受它影响（在途优先于结案拦截，与重组层同一纪律：乱序网络下
-    /// 更新的帧可能先结案，不得饿死仍在途的老帧）。
+/// 按 `layer_id` 分槽维护彻底消除三大跨流失真（C-P1-1）：
+/// 1. 多窗并发总帧率不再互相挤压击穿 `WIRE_SEQ_REORDER_WINDOW = 16`；
+/// 2. 1 包小弹窗与 30–50 包主窗各自独立估计 `avg_pkts_per_frame_q4`，不再互相扭曲整帧丢包折算权重；
+/// 3. 窗口流切回全屏流时不会因跨流 `highest_retired` / `highest_wire_seq` 序号回退导致失明。
+struct LayerTrackState {
+    /// 本流已结案（凑齐或结算缺失）的最大帧序号：**不在途**的本流更老帧迟到分片直接忽略。
     highest_retired: Option<u64>,
-    /// 已观测到的最高线缆发送帧序号（仅对带 `HeaderFlags::HAS_WIRE_SEQ` 的包启用）。
+    /// 本流已观测到的最高线缆发送帧序号（仅对带 `HeaderFlags::HAS_WIRE_SEQ` 的包启用）。
     highest_wire_seq: Option<u16>,
-    /// 尚未收到任何分片的空洞 `wire_seq` → 首次发现时刻（用于精确捕获整帧/单包完全消失）。
+    /// 本流尚未收到任何分片的空洞 `wire_seq` → 首次发现时刻（用于精确捕获整帧/单包完全消失）。
     /// 一旦该 `wire_seq` 的任意分片到达即立刻移出，改由 `frames` 按精确分片数记账，杜绝重复计 NACK。
     missing_wire: HashMap<u16, u32>,
-    /// 最近完整到达帧的分片数 Q4 定点 EMA（用于将整帧丢失按真实包数折算进 `LossEstimator`，
-    /// 避免 3K@120 单帧 50 包整帧消失仅记 1 包导致丢包率被低估 50 倍）。
+    /// 本流最近完整到达帧的分片数 Q4 定点 EMA（用于将本流整帧丢失按真实包数折算进 `LossEstimator`）。
     avg_pkts_per_frame_q4: u32,
-    /// 累计因部分缺片而结算的 NACK 数（区别于整帧 `wire_seq` 空洞）。
-    nacks_partial: u64,
-    /// 累计因整帧 `wire_seq` 空洞折算计入的 NACK 数。
-    nacks_wire_hole: u64,
-    /// 累计已结算的整帧 `wire_seq` 空洞帧数。
-    wire_holes_settled: u64,
 }
 
-impl ArrivalTracker {
-    pub(super) fn new() -> Self {
+impl LayerTrackState {
+    fn new() -> Self {
         Self {
-            frames: HashMap::new(),
             highest_retired: None,
             highest_wire_seq: None,
             missing_wire: HashMap::new(),
             avg_pkts_per_frame_q4: 0,
-            nacks_partial: 0,
-            nacks_wire_hole: 0,
-            wire_holes_settled: 0,
         }
-    }
-
-    pub(super) fn nacks_breakdown(&self) -> (u64, u64, u64) {
-        (
-            self.nacks_partial,
-            self.nacks_wire_hole,
-            self.wire_holes_settled,
-        )
     }
 
     fn record_frame_packets(&mut self, packet_cnt: u16) {
@@ -110,76 +76,14 @@ impl ArrivalTracker {
         }
     }
 
-    /// 当前跟踪的未结算帧数（诊断 / 测试用）。
-    pub(super) fn tracked_frames(&self) -> usize {
-        self.frames.len()
-    }
-
-    /// 记录一个数据分片到达（冗余分片由调用方过滤）。
-    ///
-    /// 帧凑齐时立即全部记到达并结案；重复分片被忽略（不重复计数）。
-    ///
-    /// **在途优先于结案拦截**：先查在途表、再比对 `highest_retired`
-    /// （与重组层 [`crate::reassemble::FrameAssembler::insert_packet`]
-    /// 同一纪律）。乱序网络下单片帧（如 seq=10）可能抢在多片帧（如
-    /// seq=9）凑齐之前结案、把结案线推到更高——此时在途帧的剩余分片
-    /// 仍必须照常入账。若把结案拦截放在在途查找之前，seq=9 的最后
-    /// 一片会被 `9 <= 10` 直接吞掉，帧永远凑不齐，500ms 后被
-    /// [`ArrivalTracker::settle`] 结算成幻影丢包（loss_rate 虚高）。
-    pub(super) fn observe(&mut self, h: &MediaHeader, now_us: u32, loss: &mut LossEstimator) {
-        let cnt = h.packet_cnt;
-        if cnt == 0 || h.packet_idx >= cnt {
-            return; // 非法头不参与统计（parse 已挡，双保险）
-        }
-        let was_missing_wire = if h.flags.has_wire_seq() {
-            self.observe_wire_seq(h.wire_seq, now_us)
-        } else {
-            false
-        };
-        let seq = h.frame_seq.0;
-        if let Some(f) = self.frames.get_mut(&seq) {
-            // 仍在途的帧：分片照常入账，哪怕更新的帧已把结案线推到
-            // seq 之上（在途优先，见方法文档）。
-            // 同一帧的分片以首片的 expected 为准（协议保证一致）。
-            if !f.seen.insert(h.packet_idx) {
-                return; // 重复分片：缺包帧不得被判完整
-            }
-            if f.seen.len() >= f.expected as usize {
-                let f = self.frames.remove(&seq).expect("just borrowed");
-                self.record_frame_packets(f.expected);
-                loss.observe_arrival(f.expected as u64);
-                self.note_retired(seq);
-            }
-            return;
-        }
-        if !was_missing_wire && self.highest_retired.is_some_and(|r| seq <= r) {
-            return; // 已结案且不在途的帧：迟到分片直接忽略
-        }
-        if cnt == 1 {
-            // 单片帧：首片即凑齐，无需进表。
-            self.record_frame_packets(1);
-            loss.observe_arrival(1);
-            self.note_retired(seq);
-            return;
-        }
-        let mut seen = HashSet::with_capacity(4);
-        seen.insert(h.packet_idx);
-        self.frames.insert(
-            seq,
-            TrackedFrame {
-                expected: cnt,
-                seen,
-                first_seen_us: now_us,
-            },
-        );
-        // 上界保护：异常 / 恶意流量不得让跟踪表无限增长（与 N10 同一精神）。
-        if self.frames.len() > RECV_TRACK_LIMIT {
-            self.evict_oldest(loss);
+    fn note_retired(&mut self, seq: u64) {
+        if self.highest_retired.map_or(true, |h| seq > h) {
+            self.highest_retired = Some(seq);
         }
     }
 
-    /// 记录连续线缆帧序号，追踪完全未收到任何分片的整帧空洞。
-    /// 返回 `true` 表示该 `wire_seq` 此前处于缺失空洞表（乱序补到，尚未结案）。
+    /// 记录本流连续线缆帧序号，追踪完全未收到任何分片的整帧空洞。
+    /// 返回 `true` 表示该 `wire_seq` 此前处于本流缺失空洞表（乱序补到，尚未结案）。
     fn observe_wire_seq(&mut self, wire_seq: u16, now_us: u32) -> bool {
         let was_missing = self.missing_wire.remove(&wire_seq).is_some();
         match self.highest_wire_seq {
@@ -190,7 +94,7 @@ impl ArrivalTracker {
                 let diff = wire_seq.wrapping_sub(hi) as i16;
                 if !(-MAX_WIRE_GAP_RECORD..=MAX_WIRE_GAP_RECORD).contains(&diff) {
                     // 极大不连续跳变（例如 HostPipeline 切码/重连重建导致 `wire_seq` 归零）：
-                    // 重新锚定流起点并清空旧代次空洞，避免误灌 256 条假丢包。
+                    // 重新锚定本流起点并清空旧代次空洞，避免误灌 256 条假丢包。
                     self.missing_wire.clear();
                     self.highest_wire_seq = Some(wire_seq);
                 } else if diff > 0 {
@@ -209,79 +113,257 @@ impl ArrivalTracker {
         was_missing
     }
 
-    /// 主动结算过期未凑齐帧与整帧丢失空洞：实到记 arrival、缺失记 nack。
+    /// 结算本流过期或超出乱序深度的 `wire_seq` 整帧空洞，返回 `(settled_holes, weighted_nacks)`。
+    fn settle_missing_wire(&mut self, now_us: u32, loss: &mut LossEstimator) -> (u64, u64) {
+        if self.missing_wire.is_empty() {
+            return (0, 0);
+        }
+        let hi = self.highest_wire_seq;
+        let mut settled_missing = 0u64;
+        self.missing_wire.retain(|&ws, &mut detected_at| {
+            let stale_time = now_us.wrapping_sub(detected_at) > TRACK_STALE_US;
+            let stale_depth = hi.is_some_and(|h| {
+                let behind = h.wrapping_sub(ws) as i16;
+                behind >= WIRE_SEQ_REORDER_WINDOW
+            });
+            if stale_time || stale_depth {
+                settled_missing = settled_missing.saturating_add(1);
+                false
+            } else {
+                true
+            }
+        });
+        if settled_missing == 0 {
+            return (0, 0);
+        }
+        let weighted = settled_missing.saturating_mul(self.estimated_pkts_per_frame());
+        loss.observe_nack(weighted);
+        (settled_missing, weighted)
+    }
+}
+
+/// 帧到达跟踪表：把「应到 / 实到」喂给 [`LossEstimator`]。
+///
+/// 修复的两处失真：
+/// - **主动结算**：未凑齐的帧在 [`TRACK_STALE_US`]（500ms，对齐重组层
+///   放弃线）后立即按「实到记 arrival、缺失记 nack」结算——不再等
+///   跟踪表攒满 [`RECV_TRACK_LIMIT`]；
+/// - **分片去重与多流隔离**：到达按 `(layer_id, frame_seq)` 与 `packet_idx` 记录，
+///   且 `highest_wire_seq` / `missing_wire` / `highest_retired` / `avg_pkts_per_frame_q4`
+///   按 `layer_id` 独立分槽（`layer_id == 0` 内联零额外查找与堆分配，窗口流 `layer_id >= 1`
+///   按需懒创建），所有槽位结算出的真实到达与丢包统一汇总至共享 [`LossEstimator`]。
+///
+/// 时间由调用方注入（u32 微秒自然回绕，经过时间用 [`u32::wrapping_sub`]
+/// 计算，与重组层 [`crate::reassemble::FrameAssembler::gc`] 同一纪律）。
+pub(super) struct ArrivalTracker {
+    /// 在途未结算帧，key = `(layer_id, frame_seq.0)`
+    frames: HashMap<(u8, u64), TrackedFrame>,
+    /// 全屏主视频流（`layer_id == 0`）内联槽位：单流路径零额外查找与堆分配。
+    layer0: LayerTrackState,
+    /// 窗口流（`layer_id >= 1`）按需懒创建的独立追踪槽位。
+    window_layers: HashMap<u8, LayerTrackState>,
+    /// 累计因部分缺片而结算的 NACK 数（区别于整帧 `wire_seq` 空洞）。
+    nacks_partial: u64,
+    /// 累计因整帧 `wire_seq` 空洞折算计入的 NACK 数。
+    nacks_wire_hole: u64,
+    /// 累计已结算的整帧 `wire_seq` 空洞帧数。
+    wire_holes_settled: u64,
+}
+
+impl ArrivalTracker {
+    pub(super) fn new() -> Self {
+        Self {
+            frames: HashMap::new(),
+            layer0: LayerTrackState::new(),
+            window_layers: HashMap::new(),
+            nacks_partial: 0,
+            nacks_wire_hole: 0,
+            wire_holes_settled: 0,
+        }
+    }
+
+    pub(super) fn nacks_breakdown(&self) -> (u64, u64, u64) {
+        (
+            self.nacks_partial,
+            self.nacks_wire_hole,
+            self.wire_holes_settled,
+        )
+    }
+
+    /// 当前跟踪的未结算帧数（诊断 / 测试用）。
+    pub(super) fn tracked_frames(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// 当前已创建的窗口流（`layer_id >= 1`）槽位数（单测验证单流零开销用）。
+    #[cfg(test)]
+    pub(super) fn active_window_layers(&self) -> usize {
+        self.window_layers.len()
+    }
+
+    fn layer_ref(&self, layer_id: u8) -> Option<&LayerTrackState> {
+        if layer_id == 0 {
+            Some(&self.layer0)
+        } else {
+            self.window_layers.get(&layer_id)
+        }
+    }
+
+    fn layer_mut(&mut self, layer_id: u8) -> &mut LayerTrackState {
+        if layer_id == 0 {
+            &mut self.layer0
+        } else {
+            self.window_layers
+                .entry(layer_id)
+                .or_insert_with(LayerTrackState::new)
+        }
+    }
+
+    /// 记录一个数据分片到达（冗余分片由调用方过滤）。
+    ///
+    /// 帧凑齐时立即全部记到达并结案；重复分片被忽略（不重复计数）。
+    ///
+    /// **在途优先于结案拦截**：先查在途表、再比对本流 `highest_retired`
+    /// （与重组层 [`crate::reassemble::FrameAssembler::insert_packet`] 同一纪律）。
+    pub(super) fn observe(&mut self, h: &MediaHeader, now_us: u32, loss: &mut LossEstimator) {
+        let cnt = h.packet_cnt;
+        if cnt == 0 || h.packet_idx >= cnt {
+            return; // 非法头不参与统计（parse 已挡，双保险）
+        }
+        let layer_id = h.layer_id;
+        let was_missing_wire = if h.flags.has_wire_seq() {
+            self.layer_mut(layer_id)
+                .observe_wire_seq(h.wire_seq, now_us)
+        } else {
+            false
+        };
+        let seq = h.frame_seq.0;
+        let key = (layer_id, seq);
+        if let Some(f) = self.frames.get_mut(&key) {
+            // 仍在途的帧：分片照常入账，哪怕本流更新的帧已把结案线推到 seq 之上。
+            if !f.seen.insert(h.packet_idx) {
+                return; // 重复分片：缺包帧不得被判完整
+            }
+            if f.seen.len() >= f.expected as usize {
+                let f = self.frames.remove(&key).expect("just borrowed");
+                let layer = self.layer_mut(layer_id);
+                layer.record_frame_packets(f.expected);
+                loss.observe_arrival(f.expected as u64);
+                layer.note_retired(seq);
+            }
+            return;
+        }
+        if !was_missing_wire
+            && self
+                .layer_ref(layer_id)
+                .and_then(|l| l.highest_retired)
+                .is_some_and(|r| seq <= r)
+        {
+            return; // 本流已结案且不在途的帧：迟到分片直接忽略
+        }
+        if cnt == 1 {
+            // 单片帧：首片即凑齐，无需进表。
+            let layer = self.layer_mut(layer_id);
+            layer.record_frame_packets(1);
+            loss.observe_arrival(1);
+            layer.note_retired(seq);
+            return;
+        }
+        let mut seen = HashSet::with_capacity(4);
+        seen.insert(h.packet_idx);
+        self.frames.insert(
+            key,
+            TrackedFrame {
+                expected: cnt,
+                seen,
+                first_seen_us: now_us,
+            },
+        );
+        // 上界保护：异常 / 恶意流量不得让跟踪表无限增长（与 N10 同一精神）。
+        if self.frames.len() > RECV_TRACK_LIMIT {
+            self.evict_oldest(loss);
+        }
+    }
+
+    /// 主动结算过期未凑齐帧与各流整帧丢失空洞：实到记 arrival、缺失记 nack。
     ///
     /// 每次事件循环都应调用（时间注入），这样丢包几秒内就反映进
     /// `loss_rate`——FEC 的冗余率与拥塞控制据此行动。
     pub(super) fn settle(&mut self, now_us: u32, loss: &mut LossEstimator) {
         if !self.frames.is_empty() {
-            let doomed: Vec<u64> = self
+            let doomed: Vec<(u8, u64)> = self
                 .frames
                 .iter()
                 .filter(|(_, f)| now_us.wrapping_sub(f.first_seen_us) > TRACK_STALE_US)
-                .map(|(s, _)| *s)
+                .map(|(k, _)| *k)
                 .collect();
-            for s in doomed {
-                self.settle_one(s, loss);
+            for key in doomed {
+                self.settle_one(key, loss);
             }
         }
-        if !self.missing_wire.is_empty() {
-            let hi = self.highest_wire_seq;
-            let mut settled_missing = 0u64;
-            self.missing_wire.retain(|&ws, &mut detected_at| {
-                let stale_time = now_us.wrapping_sub(detected_at) > TRACK_STALE_US;
-                let stale_depth = hi.is_some_and(|h| {
-                    let behind = h.wrapping_sub(ws) as i16;
-                    behind >= WIRE_SEQ_REORDER_WINDOW
-                });
-                if stale_time || stale_depth {
-                    settled_missing = settled_missing.saturating_add(1);
-                    false
-                } else {
-                    true
-                }
-            });
-            if settled_missing > 0 {
-                let weighted = settled_missing.saturating_mul(self.estimated_pkts_per_frame());
-                self.wire_holes_settled = self.wire_holes_settled.saturating_add(settled_missing);
+        let (holes0, weighted0) = self.layer0.settle_missing_wire(now_us, loss);
+        self.wire_holes_settled = self.wire_holes_settled.saturating_add(holes0);
+        self.nacks_wire_hole = self.nacks_wire_hole.saturating_add(weighted0);
+
+        if !self.window_layers.is_empty() {
+            for layer in self.window_layers.values_mut() {
+                let (holes, weighted) = layer.settle_missing_wire(now_us, loss);
+                self.wire_holes_settled = self.wire_holes_settled.saturating_add(holes);
                 self.nacks_wire_hole = self.nacks_wire_hole.saturating_add(weighted);
-                loss.observe_nack(weighted);
             }
         }
     }
 
     /// 结算单个帧（从表中移除并记账）。
-    fn settle_one(&mut self, seq: u64, loss: &mut LossEstimator) {
-        if let Some(f) = self.frames.remove(&seq) {
+    fn settle_one(&mut self, key: (u8, u64), loss: &mut LossEstimator) {
+        let (layer_id, seq) = key;
+        if let Some(f) = self.frames.remove(&key) {
             let arrived = f.seen.len() as u64;
             loss.observe_arrival(arrived);
             // 饱和防御：恶意的不一致包头（同帧不同 cnt）不得让缺失数为负。
             let missing = (f.expected as u64).saturating_sub(arrived);
             self.nacks_partial = self.nacks_partial.saturating_add(missing);
             loss.observe_nack(missing);
-            self.note_retired(seq);
+            self.layer_mut(layer_id).note_retired(seq);
         }
     }
 
-    /// 表超上限时的兜底：按帧序号窗口强制结算最老一批（防恶意增长）。
-    /// 正常流量在 500ms 主动结算下到不了上限。
+    /// 表超上限时的兜底：优先按每流帧序号窗口强制结算最老一批，若跨多流摊薄仍超上限再按到达时间兜底裁剪。
     fn evict_oldest(&mut self, loss: &mut LossEstimator) {
-        let max_seq = self.frames.keys().copied().max().unwrap_or(0);
-        let cutoff = max_seq.saturating_sub(512);
-        let doomed: Vec<u64> = self
+        let mut max_by_layer: HashMap<u8, u64> = HashMap::new();
+        for &(layer_id, seq) in self.frames.keys() {
+            max_by_layer
+                .entry(layer_id)
+                .and_modify(|m| *m = (*m).max(seq))
+                .or_insert(seq);
+        }
+        let doomed: Vec<(u8, u64)> = self
             .frames
             .keys()
-            .filter(|s| **s < cutoff)
+            .filter(|&&(layer_id, seq)| {
+                let cutoff = max_by_layer
+                    .get(&layer_id)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_sub(512);
+                seq < cutoff
+            })
             .copied()
             .collect();
-        for s in doomed {
-            self.settle_one(s, loss);
+        for key in doomed {
+            self.settle_one(key, loss);
         }
-    }
-
-    fn note_retired(&mut self, seq: u64) {
-        if self.highest_retired.map_or(true, |h| seq > h) {
-            self.highest_retired = Some(seq);
+        if self.frames.len() > RECV_TRACK_LIMIT {
+            let excess = self.frames.len() - RECV_TRACK_LIMIT;
+            let mut by_age: Vec<((u8, u64), u32)> = self
+                .frames
+                .iter()
+                .map(|(&k, f)| (k, f.first_seen_us))
+                .collect();
+            by_age.sort_by_key(|&((layer, seq), ts)| (ts, seq, layer));
+            for (key, _) in by_age.into_iter().take(excess) {
+                self.settle_one(key, loss);
+            }
         }
     }
 }
@@ -291,7 +373,8 @@ impl std::fmt::Debug for ArrivalTracker {
         // 不展开分片集合（可能很大），只给拓扑信息（与重组层 Debug 同一模式）。
         f.debug_struct("ArrivalTracker")
             .field("tracked", &self.tracked_frames())
-            .field("highest_retired", &self.highest_retired)
+            .field("highest_retired_layer0", &self.layer0.highest_retired)
+            .field("window_layers", &self.window_layers.len())
             .finish()
     }
 }

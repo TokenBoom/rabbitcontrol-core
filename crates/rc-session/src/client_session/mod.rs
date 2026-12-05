@@ -29,8 +29,11 @@ mod control;
 mod handshake;
 mod media_and_probes;
 mod reconnect;
+mod window_streams;
 
-use std::collections::VecDeque;
+pub use window_streams::{ClientWindowStreamStats, WindowEncodedFrame, WindowFrameSink};
+
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 #[cfg(test)]
 use std::sync::Arc;
@@ -281,6 +284,15 @@ pub struct ClientSession {
     /// 纯工具模式媒体暂停标记（`true` 时静默丢弃视频媒体数据报并暂停 `StallWatchdog` IDR 请求，
     /// 依然刷新 `last_peer_rx_us`）。
     media_paused: bool,
+    // ── 单应用无缝窗口模式旁路接收与 Stream B 目标窗追踪 ──
+    /// 旁路单应用窗口流接收状态机（key = `stream_id` in `1..=255`），与全屏彻底隔离。
+    window_streams: HashMap<u8, window_streams::ClientWindowStream>,
+    /// 单应用窗口完整压缩帧同步快路径回调。
+    window_frame_sink: Option<WindowFrameSink>,
+    /// 待发送给被控端的窗口 IDR 请求 `(stream_id, reason)` 队列。
+    pending_window_idr_requests: Vec<(u8, u8)>,
+    /// Stream B 最近一次发送的目标窗口 ID（`0` = 全屏桌面，`> 0` = 单应用窗口）。
+    last_sent_target_window: u32,
 }
 
 /// 握手期鉴权子态（私有状态机，不改动公开的 [`SessionState`]）。
@@ -487,6 +499,10 @@ impl ClientSession {
             fast_probe_armed_at_instant: None,
             fast_probe_id_next: media_and_probes::FAST_PROBE_ID_BASE,
             media_paused: false,
+            window_streams: HashMap::new(),
+            window_frame_sink: None,
+            pending_window_idr_requests: Vec::new(),
+            last_sent_target_window: 0,
         }
     }
 
@@ -827,6 +843,13 @@ impl ClientSession {
             ),
             session_id: self.session_id_current,
         }
+    }
+
+    /// 查询底层传输当前可靠控制流队列积压帧数（供窗口文件拖放滑动信用流控背压让渡）。
+    pub fn transport_reliable_tx_queued_len(&self) -> usize {
+        self.transport
+            .as_ref()
+            .map_or(0, |t| t.reliable_tx_queued_len())
     }
 }
 

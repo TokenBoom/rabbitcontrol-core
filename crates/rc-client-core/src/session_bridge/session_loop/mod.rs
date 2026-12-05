@@ -44,6 +44,7 @@ use super::tools::{FileClientWorker, ToolClientHub};
 use super::types::{
     ConnectPhase, NetworkStageTiming, SessionCommand, SessionEnd, SessionUpdate, UiSessionConfig,
 };
+use super::window_mode::{SessionWindowModeState, WindowBridgeShared};
 
 mod commands;
 mod path_switch;
@@ -72,6 +73,7 @@ pub(in crate::session_bridge) struct SessionThreadArgs<'a> {
         Arc<Mutex<crate::still_refine::StillRefineMetrics>>,
     pub(in crate::session_bridge) scroll_state: Arc<ScrollDispatchState>,
     pub(in crate::session_bridge) external_network_gen: Arc<AtomicU64>,
+    pub(in crate::session_bridge) window_shared: Arc<WindowBridgeShared>,
 }
 
 /// 单拍驱动循环控制流指令（精确对应主 `while` 循环中的继续 / `continue` / `break` / 早退 `return Err`）。
@@ -235,6 +237,8 @@ pub(in crate::session_bridge) struct SessionLoopState<'a> {
     pub(super) peer_tool_perms: ToolPermissions,
     pub(super) last_local_tool_denied: [Option<Instant>; 8],
     pub(super) debug_tracker: crate::debug_log::ClientDebugTracker,
+    pub(super) window_shared: Arc<WindowBridgeShared>,
+    pub(super) window_mode: SessionWindowModeState,
 }
 
 pub(in crate::session_bridge) fn run_session_thread(
@@ -556,7 +560,8 @@ impl<'a> SessionLoopState<'a> {
             .is_some()
             .then_some(est.grant_obtained_at);
 
-        Self {
+        let initial_window_mode = SessionWindowModeState::new(live_wo);
+        let mut this = Self {
             cfg: args.cfg,
             t0,
             clock_anchor,
@@ -696,7 +701,11 @@ impl<'a> SessionLoopState<'a> {
             peer_tool_perms: ToolPermissions::all_allowed(),
             last_local_tool_denied: [None; 8],
             debug_tracker: crate::debug_log::ClientDebugTracker::new(),
-        }
+            window_shared: args.window_shared,
+            window_mode: initial_window_mode,
+        };
+        this.init_window_mode_on_established();
+        this
     }
 
     pub(super) fn record_diag_network_changed(&mut self) {
@@ -862,6 +871,7 @@ impl<'a> SessionLoopState<'a> {
     }
 
     fn shutdown(mut self) -> SessionEnd {
+        self.shutdown_window_mode();
         if let Some(ref mut player) = self.audio_player {
             player.stop();
         }

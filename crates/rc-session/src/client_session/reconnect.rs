@@ -123,6 +123,7 @@ impl ClientSession {
         self.tool_rx.clear();
         self.audio_ctrl_rx = None;
         self.audio_rx.clear();
+        self.last_sent_target_window = 0;
         self.clear_peer_liveness();
         self.state = SessionState::Reconnecting;
         self.refresh_pending = false;
@@ -296,6 +297,8 @@ impl ClientSession {
         self.tool_rx.clear();
         self.audio_ctrl_rx = None;
         self.audio_rx.clear();
+        self.clear_window_streams();
+        self.last_sent_target_window = 0;
         self.clear_peer_liveness();
         self.session_id_current = self.session_id_current.wrapping_add(1);
         self.refresh_pending = true;
@@ -384,6 +387,8 @@ impl ClientSession {
                     self.tool_rx.clear();
                     self.audio_ctrl_rx = None;
                     self.audio_rx.clear();
+                    self.last_sent_target_window = 0;
+                    self.on_window_streams_resumed(u32::try_from(now_us).unwrap_or(u32::MAX));
                     self.note_peer_rx(now_us);
                     if let Err(e) = self.maybe_send_controller_meta() {
                         let stop = StopReason::Disconnected(format!(
@@ -538,6 +543,8 @@ impl ClientSession {
                         self.audio_ctrl_rx = None;
                         self.tool_rx_overflow_dropped = 0;
                         self.audio_rx.clear();
+                        self.clear_window_streams();
+                        self.last_sent_target_window = 0;
                         self.net_stats_cache = rc_net::NetStats::default();
                         self.last_net_stats_at = None;
                         self.note_peer_rx(now_us);
@@ -732,10 +739,12 @@ impl ClientSession {
                 let mut link_active = false;
                 for ev in events {
                     if let NetEvent::Datagram(data) = ev {
-                        // T15（B4）：停机排空期到达的探测块（首字节 0x09）
-                        // 直接丢弃——不进 push_datagram（会 Protocol 错误
-                        // 中断排空）；会话已 Closing，晚到的结算无消费者。
-                        if data.first() == Some(&proto::TYPE_BW_PROBE_DATA) {
+                        // T15（B4）：停机排空期到达的探测块与单应用窗口流数据报直接跳过，
+                        // 避免塞进全屏 `ControllerPipeline` 污染全屏 trace。
+                        if data.first() == Some(&proto::TYPE_BW_PROBE_DATA)
+                            || rc_proto::peek_stream_id(&data)
+                                .is_some_and(|sid| sid != rc_proto::DESKTOP_STREAM_ID)
+                        {
                             link_active = true;
                             continue;
                         }
@@ -761,6 +770,8 @@ impl ClientSession {
         self.tool_rx.clear();
         self.audio_ctrl_rx = None;
         self.audio_rx.clear();
+        self.clear_window_streams();
+        self.last_sent_target_window = 0;
         self.clear_peer_liveness();
         if let Some(t) = self.transport.as_ref() {
             self.net_stats_cache = t.stats();

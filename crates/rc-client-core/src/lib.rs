@@ -37,6 +37,9 @@ pub mod ui_error;
 pub mod updater;
 pub mod upnp;
 pub mod version;
+pub mod window_drop;
+pub mod window_drop_worker;
+pub mod window_platform;
 pub mod wol;
 
 pub use version::{core_build_info, core_version, CoreBuildInfo, CORE_ABI_VERSION};

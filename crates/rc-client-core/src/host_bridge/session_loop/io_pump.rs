@@ -32,7 +32,8 @@ use super::super::types::{
 use super::{HostMouseMode, SessionLoopCtx};
 
 impl SessionLoopCtx<'_> {
-    pub(super) fn sync_runtime_tool_permissions(&mut self) {
+    pub(in crate::host_bridge) fn sync_runtime_tool_permissions(&mut self) {
+        self.sync_runtime_window_mode_allowed();
         // 运行期工具通道权限热更新（不中断会话；撤销文件传输权限时立即中止在途传输并丢弃待投递帧）。
         let desired_tool_perms = compute_effective_tool_permissions(
             self.host.authenticated_owner().is_some(),
@@ -43,6 +44,10 @@ impl SessionLoopCtx<'_> {
                 && !desired_tool_perms.allow_file_transfer;
             self.current_tool_perms = desired_tool_perms;
             self.host.set_tool_permissions(self.current_tool_perms);
+            self.window_mode.sync_drop_permissions(
+                self.current_tool_perms.allow_file_transfer,
+                self.is_watch_only(),
+            );
             if file_revoked {
                 self.pending_file_in.clear();
                 self.pending_file_tx.clear();
@@ -54,13 +59,24 @@ impl SessionLoopCtx<'_> {
         }
     }
 
-    pub(super) fn sync_controller_meta(&mut self) {
+    pub(in crate::host_bridge) fn sync_controller_meta(&mut self) {
         // 若对端上报或更新了 ControllerMeta，立即刷新 ActiveControllerSession 并推送更新。
         let cur_meta_gen = self.host.controller_meta_gen();
         if cur_meta_gen == self.last_controller_meta_gen {
             return;
         }
         self.last_controller_meta_gen = cur_meta_gen;
+        let watch_only = self.is_watch_only();
+        self.window_mode
+            .sync_watch_only(watch_only, self.current_tool_perms.allow_file_transfer);
+        if watch_only {
+            if self.window_mode.audio_ctrl.mute_host {
+                self.window_mode.audio_ctrl.mute_host = false;
+                self.sync_window_audio_and_mute();
+            } else if self.window_mode.window_audio_applied_host_mute {
+                self.reconcile_window_audio_mute();
+            }
+        }
         if let Some(ref tr) = self.controller_tracking {
             let updated_ctrl = build_active_controller_session(
                 self.host,
@@ -190,13 +206,14 @@ impl SessionLoopCtx<'_> {
         }
     }
 
-    pub(super) fn poll_audio_and_wallpaper(&mut self) {
+    pub(in crate::host_bridge) fn poll_audio_and_wallpaper(&mut self) {
         // 0) 非阻塞检查后台音频采集初始化/自愈重建（H13）与桌面壁纸初始化是否就绪。
         self.audio_mgr.poll_and_recover(
             Instant::now(),
-            self.host.is_media_paused(),
+            !self.host.has_active_media(),
             &mut self.audio_silence_gate,
         );
+        self.reconcile_window_audio_mute();
         if let Some(ref rx) = self.wallpaper_rx {
             match rx.try_recv() {
                 Ok(jpeg) => {
@@ -219,7 +236,7 @@ impl SessionLoopCtx<'_> {
         }
     }
 
-    pub(super) fn dispatch_incoming_tools(&mut self) -> bool {
+    pub(in crate::host_bridge) fn dispatch_incoming_tools(&mut self) -> bool {
         // 2) 工具复用通道入站分发（W2 文件异步交由专用工作线程 / W3 终端 / W4 端口映射 / 音频控制）。
         let incoming_tools = self.host.drain_tool_messages();
         let rejected_channels = self.host.drain_rejected_tool_channels();
@@ -260,7 +277,9 @@ impl SessionLoopCtx<'_> {
         for (channel, payload) in incoming_tools {
             match channel {
                 TOOL_CHANNEL_FILE => {
-                    if self.current_tool_perms.allow_file_transfer {
+                    if rc_tools::is_window_drop_frame(&payload) {
+                        self.handle_incoming_window_drop_frame(payload);
+                    } else if self.current_tool_perms.allow_file_transfer {
                         self.pending_file_in.push_back(payload);
                     }
                 }
@@ -398,7 +417,7 @@ impl SessionLoopCtx<'_> {
             }
         }
 
-        if !self.host.is_media_paused()
+        if self.host.has_active_media()
             && self.prefer_hardware
             && capture_suspended
             && display_asleep
@@ -417,7 +436,7 @@ impl SessionLoopCtx<'_> {
         const CURSOR_POLL_INTERVAL: Duration = Duration::from_millis(40);
         const MAX_SENT_CURSOR_SHAPE_IDS: usize = 64;
 
-        let active = !self.host.is_media_paused()
+        let active = self.host.has_active_media()
             && self.mouse_mode == HostMouseMode::Smart
             && !self.shows_cursor;
         if let Some(ref probe) = self.sys_probe {
@@ -545,8 +564,12 @@ impl SessionLoopCtx<'_> {
         } else {
             self.pending_portmap_tx.clear();
         }
+        if self.flush_window_drop_outbound() {
+            *tools_busy = true;
+        }
         //    M9：当文件/端口映射/更新中转通道存在背压待重试帧或 Stream A 发送队列深度达高水位时，提前让渡跳过音频与静态补帧避免加剧 Stream A 拥塞。
         let stream_a_congested = !self.pending_file_tx.is_empty()
+            || !self.window_mode.pending_drop_tx_is_empty()
             || !self.pending_portmap_tx.is_empty()
             || !self.pending_update_tx.is_empty()
             || self.host.transport_reliable_tx_queued_len() >= 16;
@@ -612,8 +635,8 @@ impl SessionLoopCtx<'_> {
             *tools_busy = true;
         }
 
-        // 4) 系统音频采集 → IMA-ADPCM 编码 → AudioFramePacket 发送。
-        if self.host.is_media_paused() {
+        // 4) 系统/单应用音频采集 → IMA-ADPCM 编码 → AudioFramePacket 发送（按 has_active_media 驱动，C-P0-6）。
+        if !self.host.has_active_media() {
             false
         } else {
             match self.audio_mgr.capture_mut() {

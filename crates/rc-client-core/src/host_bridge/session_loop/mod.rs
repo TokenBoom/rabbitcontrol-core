@@ -1,14 +1,17 @@
+mod bwe_ops;
 mod detached;
 mod display_ctrl_features;
 mod display_ctrl_media;
+mod display_helpers;
 mod io_pump;
 pub(super) mod stall_guard;
 mod sys_probe;
+mod watchdog;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use rc_audio::AudioSilenceGate;
@@ -20,24 +23,17 @@ use rc_session::{
 use rc_tools::{PortMapHostEngine, TerminalHostEngine};
 use rc_types::Resolution;
 
-use crate::codec_selector::{self, HostCodecNegotiator, NetworkHint};
+use crate::codec_selector::{self, HostCodecNegotiator};
 use crate::display_ctrl::{self, DisplayControlMsg};
 
 use super::audio_bwe::{HostAudioManager, RelayBitrateController};
-use super::compute_bwe::{
-    process_monotonic_ms, with_compute_ceiling_memory, ComputeBweController,
-    ComputeBweStreamContext, ComputeCeilingKey, HostResolutionPolicy,
-};
-use super::handle::{HostThreadExitGuard, HostThreadExitSignal};
+use super::compute_bwe::{ComputeBweController, HostResolutionPolicy};
 use super::media_aux::{
-    build_hardware_display_presets, build_session_display_caps_params, compute_host_display_bounds,
-    encode_host_display_caps, encode_host_displays_state, AdaptiveCapsMeta, HostDisplayModeSession,
-    HostHardwareCleanupGuard, MidSessionWakeDriver, WakeGuardReleaser,
+    build_hardware_display_presets, compute_host_display_bounds, encode_host_display_caps,
+    AdaptiveCapsMeta, HostDisplayModeSession, HostHardwareCleanupGuard, MidSessionWakeDriver,
+    WakeGuardReleaser,
 };
-use super::pipeline_factory::{
-    host_hardware_display_backing, host_hardware_display_max_fps, host_hardware_display_native,
-    HostClockAnchor,
-};
+use super::pipeline_factory::HostClockAnchor;
 use super::queues::{
     build_active_controller_session, clear_active_controllers, publish_active_controller,
     unix_now_ms, BoundedHostUpdateQueue, BoundedRelayIncomingQueue, BusyLanRejectWorker,
@@ -51,159 +47,11 @@ use super::tools_worker::{
 };
 use super::types::{
     AuthRuntimeState, DriveSessionOutcome, HostControllerTracking, HostSwitchRuntime,
-    HostTransportKind, SharedActiveControllers, SharedFileTransferDir, SharedSignalClient,
-    SharedWakeGuard, SESSION_STALL_WATCHDOG_CHECK_INTERVAL, SESSION_STALL_WATCHDOG_THRESHOLD,
+    HostTransportKind, SharedFileTransferDir, SharedWakeGuard,
 };
+use super::window_mode::HostWindowModeState;
 
-/// `SessionStallWatchdog::drop()` 等待看门狗线程退出的有界超时上限（200ms）：
-/// 避免看门狗触发 `clear_active_controllers` → 信令写超时（最长 10s）时卡死 `finish()` 并击穿 `HostHandle::stop()` 3s 预算。
-const WATCHDOG_DROP_JOIN_TIMEOUT: Duration = Duration::from_millis(200);
-
-/// 会话循环卡死兜底看门狗（RAII）：
-/// 当主循环长时间未调用 [`Self::heartbeat`]（默认 10s）且 `active_controllers` 仍非空时，
-/// 单次触发 `clear_active_controllers` 并立即退出，避免主循环卡死导致「被控中」状态永远残留。
-pub(super) struct SessionStallWatchdog {
-    started_at: Instant,
-    last_tick_ms: Arc<AtomicU64>,
-    cancelled: Arc<(Mutex<bool>, Condvar)>,
-    exit_signal: Arc<HostThreadExitSignal>,
-    handle: Option<JoinHandle<()>>,
-}
-
-impl SessionStallWatchdog {
-    pub(super) fn start(
-        active_controllers: SharedActiveControllers,
-        updates: Arc<BoundedHostUpdateQueue>,
-        signal_client: Option<SharedSignalClient>,
-    ) -> Self {
-        Self::start_with_config(
-            active_controllers,
-            updates,
-            signal_client,
-            SESSION_STALL_WATCHDOG_THRESHOLD,
-            SESSION_STALL_WATCHDOG_CHECK_INTERVAL,
-        )
-    }
-
-    pub(super) fn start_with_config(
-        active_controllers: SharedActiveControllers,
-        updates: Arc<BoundedHostUpdateQueue>,
-        signal_client: Option<SharedSignalClient>,
-        stall_threshold: Duration,
-        check_interval: Duration,
-    ) -> Self {
-        let started_at = Instant::now();
-        let last_tick_ms = Arc::new(AtomicU64::new(0));
-        let cancelled = Arc::new((Mutex::new(false), Condvar::new()));
-        let exit_signal = Arc::new(HostThreadExitSignal::new());
-        let stall_threshold_ms = u64::try_from(stall_threshold.as_millis())
-            .unwrap_or(u64::MAX)
-            .max(1);
-        let check_interval = if check_interval.is_zero() {
-            Duration::from_millis(1)
-        } else {
-            check_interval
-        };
-
-        let t_last_tick_ms = Arc::clone(&last_tick_ms);
-        let t_cancelled = Arc::clone(&cancelled);
-        let t_exit_signal = Arc::clone(&exit_signal);
-        let handle = thread::Builder::new()
-            .name("rc-host-watchdog".to_string())
-            .spawn(move || {
-                // 首行绑定 RAII 退出守卫，并将全部捕获资源显式绑定在其后，确保资源全部析构后才通知退出。
-                let _exit_guard = HostThreadExitGuard::new(t_exit_signal);
-                let (active_controllers, updates, signal_client, t_last_tick_ms, t_cancelled) = (
-                    active_controllers,
-                    updates,
-                    signal_client,
-                    t_last_tick_ms,
-                    t_cancelled,
-                );
-                let (lock, cvar) = &*t_cancelled;
-                loop {
-                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if *guard {
-                        break;
-                    }
-                    let (guard, _) = cvar
-                        .wait_timeout(guard, check_interval)
-                        .unwrap_or_else(|e| e.into_inner());
-                    if *guard {
-                        break;
-                    }
-                    // 绝不持 cancelled 锁访问 active_controllers、队列或日志 I/O，确保 Drop < 1ms 收敛。
-                    drop(guard);
-
-                    let now_ms =
-                        u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    let last_ms = t_last_tick_ms.load(Ordering::Acquire);
-                    let elapsed_since_tick = now_ms.saturating_sub(last_ms);
-                    if elapsed_since_tick >= stall_threshold_ms {
-                        let has_active = !active_controllers
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .is_empty();
-                        if has_active {
-                            clear_active_controllers(
-                                &active_controllers,
-                                &updates,
-                                signal_client.as_ref(),
-                            );
-                            crate::debug_log::log_host_lifecycle_event(
-                                "watchdog_stalled_clear",
-                                &format!(
-                                    "stalled_ms={elapsed_since_tick} threshold_ms={stall_threshold_ms}"
-                                ),
-                            );
-                            eprintln!(
-                                "[rc-ui-host] 会话循环看门狗超时（{elapsed_since_tick}ms >= {stall_threshold_ms}ms），已强制清空 active_controllers"
-                            );
-                            // 严格单次触发，零风暴。
-                            break;
-                        }
-                    }
-                }
-            })
-            .ok();
-
-        Self {
-            started_at,
-            last_tick_ms,
-            cancelled,
-            exit_signal,
-            handle,
-        }
-    }
-
-    /// 零锁零分配喂狗：单次 `Release` 原子写入相对 `started_at` 的单调毫秒数。
-    pub(super) fn heartbeat(&self) {
-        let now_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-        self.last_tick_ms.store(now_ms, Ordering::Release);
-    }
-}
-
-impl Drop for SessionStallWatchdog {
-    fn drop(&mut self) {
-        let (lock, cvar) = &*self.cancelled;
-        {
-            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = true;
-            cvar.notify_all();
-        }
-        if let Some(handle) = self.handle.take() {
-            if self.exit_signal.wait_timeout(WATCHDOG_DROP_JOIN_TIMEOUT) {
-                let _ = handle.join();
-            } else {
-                crate::debug_log::log_host_lifecycle_event(
-                    "watchdog_drop_join_timeout",
-                    &format!("timeout_ms={}", WATCHDOG_DROP_JOIN_TIMEOUT.as_millis()),
-                );
-                drop(handle);
-            }
-        }
-    }
-}
+pub(super) use watchdog::SessionStallWatchdog;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LoopControl {
@@ -260,6 +108,7 @@ pub(super) struct SessionLoopCtx<'a> {
     pub(super) wake_guard: SharedWakeGuard,
     pub(super) file_transfer_dir: SharedFileTransferDir,
     pub(super) allow_assist_file_transfer: &'a AtomicBool,
+    pub(super) window_mode_allowed: &'a AtomicBool,
     pub(super) incoming_relay: Option<&'a Arc<BoundedRelayIncomingQueue>>,
     pub(super) active_peer_id: Option<String>,
     pub(super) session_started_at: Instant,
@@ -352,6 +201,7 @@ pub(super) struct SessionLoopCtx<'a> {
     pub(super) last_relay_bwe_at: Instant,
     pub(super) debug_tracker: crate::debug_log::HostDebugTracker,
     pub(super) initial_pipeline_deadline: Option<Instant>,
+    pub(super) window_mode: HostWindowModeState,
 
     #[cfg(test)]
     pub(super) media_override: Option<TestHostMediaOverride>,
@@ -363,334 +213,6 @@ impl<'a> SessionLoopCtx<'a> {
     pub(super) fn heartbeat_watchdog(&self) {
         if let Some(ref wd) = self.stall_watchdog {
             wd.heartbeat();
-        }
-    }
-
-    pub(super) fn host_hevc_available(&self) -> bool {
-        !self.hevc_runtime_failed && self.base_hevc_supported
-    }
-
-    pub(super) fn display_native_resolution_for(
-        &self,
-        display_id: Option<u32>,
-    ) -> Option<Resolution> {
-        let query_id = display_id.or(self.session_main_display_id);
-        #[cfg(test)]
-        {
-            if let Some(ref tp) = self.test_platform {
-                return tp.native_panel_resolution(query_id);
-            }
-            if self.media_override.is_some() {
-                return None;
-            }
-        }
-        host_hardware_display_native(self.prefer_hardware && self.hardware_video_active, query_id)
-    }
-
-    pub(super) fn refresh_main_display_panel_snapshot(&mut self) {
-        if self.hw_display_ops_active {
-            self.session_main_display_id = self
-                .list_session_displays()
-                .into_iter()
-                .find(|d| d.is_main)
-                .map(|d| d.id);
-        } else {
-            self.session_main_display_id = None;
-        }
-        self.session_native_panel = if self.auto_hidpi_active {
-            self.display_native_resolution_for(None)
-        } else {
-            None
-        };
-    }
-
-    pub(super) fn compute_session_hidpi_target_with_panel(
-        &self,
-        native_panel: Option<Resolution>,
-        logical: Resolution,
-        backing: Option<Resolution>,
-        fps: u32,
-        codec: rc_encode::Codec,
-    ) -> Resolution {
-        super::pipeline_factory::compute_hidpi_stream_target_with_panel(
-            logical,
-            backing,
-            native_panel,
-            fps,
-            codec,
-            self.codec_negotiator.negotiated_max_dimensions(codec),
-        )
-    }
-
-    pub(super) fn compute_session_hidpi_target(
-        &self,
-        logical: Resolution,
-        backing: Option<Resolution>,
-        fps: u32,
-        codec: rc_encode::Codec,
-    ) -> Resolution {
-        self.compute_session_hidpi_target_with_panel(
-            self.session_native_panel,
-            logical,
-            backing,
-            fps,
-            codec,
-        )
-    }
-
-    pub(super) fn handle_codec_fallback_hidpi(
-        &mut self,
-        prev_codec: rc_encode::Codec,
-        auto_hidpi_active: bool,
-        session_native_res: Resolution,
-        session_max_res: Resolution,
-    ) -> bool {
-        if self.host.active_codec() == prev_codec {
-            return false;
-        }
-        self.heartbeat_watchdog();
-        let fell_back = super::media_aux::handle_codec_fallback_hidpi(
-            self.host,
-            prev_codec,
-            auto_hidpi_active,
-            session_native_res,
-            session_max_res,
-            self.session_native_panel,
-            &mut self.hevc_runtime_failed,
-            &mut self.codec_negotiator,
-        );
-        self.heartbeat_watchdog();
-        fell_back
-    }
-
-    pub(super) fn query_display_max_fps(&self, display_id: Option<u32>) -> u32 {
-        if let Some(hz) = host_hardware_display_max_fps(self.prefer_hardware, display_id) {
-            return hz;
-        }
-        #[cfg(test)]
-        if self.test_platform.is_some() {
-            if let Some(hz) = crate::platform::display_max_refresh_hz(display_id) {
-                return hz.clamp(1, 380);
-            }
-        }
-        if self.prefer_hardware {
-            380
-        } else {
-            self.host.caps().fps.max(1)
-        }
-    }
-
-    pub(super) fn current_compute_ceiling_key(&self, codec: rc_encode::Codec) -> ComputeCeilingKey {
-        let effective_backing = if self.auto_hidpi_active {
-            super::pipeline_factory::cap_supersampled_backing(
-                self.session_native_res,
-                self.session_max_res,
-                self.session_native_panel,
-            )
-        } else {
-            self.session_max_res
-        };
-        ComputeCeilingKey {
-            backing_w: effective_backing.width,
-            backing_h: effective_backing.height,
-            display_max_hz: self.host.caps().fps.max(1),
-            codec,
-        }
-    }
-
-    pub(super) fn reset_compute_bwe_for_change(
-        &mut self,
-        extra_clear_key: Option<ComputeCeilingKey>,
-        clear_cooldown: bool,
-    ) {
-        let now_ms = process_monotonic_ms();
-        self.compute_bwe
-            .reset_for_stream_change(now_ms, clear_cooldown);
-        if clear_cooldown {
-            self.adaptive_caps = AdaptiveCapsMeta::default();
-            let cur_key = self.current_compute_ceiling_key(self.host.active_codec());
-            with_compute_ceiling_memory(|mem| {
-                mem.clear_key(&cur_key);
-                if let Some(other) = extra_clear_key {
-                    if other != cur_key {
-                        mem.clear_key(&other);
-                    }
-                }
-            });
-        }
-    }
-
-    pub(super) fn poll_compute_bwe(&mut self) {
-        if self.host.is_media_paused() || !self.host.has_pipeline() {
-            return;
-        }
-        let Some((pipeline_gen, snap)) = self.host.compute_bwe_snapshot() else {
-            return;
-        };
-        self.poll_compute_bwe_with_sample(pipeline_gen, snap, process_monotonic_ms());
-    }
-
-    pub(super) fn poll_compute_bwe_with_sample(
-        &mut self,
-        pipeline_gen: u64,
-        snap: rc_pipeline::HostComputeBweSnapshot,
-        now_ms: u64,
-    ) {
-        let Some(cur) = self.host.negotiated() else {
-            return;
-        };
-        let stream_ctx = ComputeBweStreamContext {
-            cur_width: cur.width,
-            cur_height: cur.height,
-            cur_fps: cur.fps,
-            native_logical_width: self.session_native_res.width,
-            native_logical_height: self.session_native_res.height,
-            is_hidpi: self.session_display_hidpi,
-            policy: self.resolution_policy,
-        };
-        let Some(step) = self
-            .compute_bwe
-            .poll(pipeline_gen, snap, now_ms, stream_ctx)
-        else {
-            return;
-        };
-        let prev_codec = self.host.active_codec();
-        let prev_ceiling_key = self.current_compute_ceiling_key(prev_codec);
-        let req_w = self.adaptive_caps.requested_width.unwrap_or(cur.width);
-        let req_h = self.adaptive_caps.requested_height.unwrap_or(cur.height);
-        let req_fps = self.adaptive_caps.requested_fps.unwrap_or(cur.fps);
-        self.heartbeat_watchdog();
-        let reconfig_res = self.host.reconfigure_stream(
-            step.target_width,
-            step.target_height,
-            Some(step.target_fps),
-            Some(self.session_max_res),
-        );
-        self.heartbeat_watchdog();
-        match reconfig_res {
-            Ok(actual) => {
-                let actual_codec = self.host.active_codec();
-                if actual_codec != prev_codec {
-                    let fail_target = crate::codec_selector::StreamTarget {
-                        width: step.target_width,
-                        height: step.target_height,
-                        fps: step.target_fps,
-                    };
-                    let net_hint = self.current_net_hint();
-                    let _ = self.codec_negotiator.on_encode_failure(
-                        prev_codec,
-                        "compute bwe step-down encoder fallback",
-                        actual_codec,
-                        fail_target,
-                        net_hint,
-                    );
-                    if prev_codec == rc_encode::Codec::Hevc {
-                        self.hevc_runtime_failed = true;
-                    }
-                    self.codec_negotiator.bump_generation();
-                    self.reset_compute_bwe_for_change(Some(prev_ceiling_key), true);
-                } else {
-                    self.adaptive_caps = AdaptiveCapsMeta {
-                        adaptive_reason: Some(step.reason.to_string()),
-                        requested_width: Some(req_w),
-                        requested_height: Some(req_h),
-                        requested_fps: Some(req_fps),
-                    };
-                    let key = self.current_compute_ceiling_key(actual_codec);
-                    with_compute_ceiling_memory(|mem| {
-                        mem.record(key, actual.width, actual.height, actual.fps, now_ms);
-                    });
-                }
-                self.still_refine
-                    .on_stream_reset(actual.width, actual.height);
-                self.push_session_display_caps();
-            }
-            Err(err) => {
-                eprintln!(
-                    "[rc-ui-host] 算力自适应降档 ({}x{}@{}fps, {}) 失败: {err}",
-                    step.target_width, step.target_height, step.target_fps, step.reason
-                );
-            }
-        }
-    }
-
-    pub(super) fn current_net_hint(&self) -> NetworkHint {
-        NetworkHint {
-            is_relay: self.transport_kind == HostTransportKind::Relay,
-            is_lan: self.transport_kind == HostTransportKind::Lan,
-            estimated_bitrate_bps: self.host.current_bitrate_bps(),
-            rtt_us: 0,
-        }
-    }
-
-    pub(super) fn encode_displays_state(&self, active_id: Option<u32>) -> Option<Vec<u8>> {
-        #[cfg(test)]
-        if let Some(ref tp) = self.test_platform {
-            return super::media_aux::encode_host_displays_state_from_list(
-                active_id,
-                tp.list_displays(),
-            );
-        }
-        encode_host_displays_state(active_id)
-    }
-
-    pub(super) fn list_session_displays(&self) -> Vec<crate::platform::PlatformDisplayInfo> {
-        #[cfg(test)]
-        if let Some(ref tp) = self.test_platform {
-            return tp.list_displays();
-        }
-        crate::platform::list_displays()
-    }
-
-    pub(super) fn current_main_backing(&self) -> Option<Resolution> {
-        #[cfg(test)]
-        if let Some(ref tp) = self.test_platform {
-            return tp.backing_resolution();
-        }
-        host_hardware_display_backing(true)
-    }
-
-    pub(super) fn poll_session_cursor_shape(&self) -> Option<crate::platform::HostCursorSnapshot> {
-        #[cfg(test)]
-        if let Some(ref tp) = self.test_platform {
-            return tp.poll_cursor_shape();
-        }
-        crate::platform::poll_host_cursor_shape()
-    }
-
-    pub(super) fn current_capture_backend(&self) -> Option<String> {
-        let raw = self
-            .backend_label
-            .map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).clone())
-            .unwrap_or_default();
-        super::media_aux::normalize_capture_backend(&raw, self.hardware_media_active)
-    }
-
-    pub(super) fn push_session_display_caps(&mut self) {
-        let (caps_native, presets) = build_session_display_caps_params(
-            self.active_display_id,
-            self.session_native_res,
-            self.session_max_res,
-            self.original_native_res,
-            self.prefer_hardware,
-            self.hardware_video_active,
-        );
-        let capture_backend = self.current_capture_backend();
-        if let Some(caps_payload) = encode_host_display_caps(
-            self.host,
-            caps_native,
-            self.session_native_res,
-            self.session_max_res,
-            self.session_display_hidpi,
-            presets,
-            self.host_hevc_available(),
-            &self.codec_negotiator,
-            self.hardware_media_active,
-            self.still_refine.stream_epoch(),
-            &self.adaptive_caps,
-            capture_backend,
-        ) {
-            self.pending_display_tx.set_caps(caps_payload);
         }
     }
 
@@ -716,6 +238,7 @@ impl<'a> SessionLoopCtx<'a> {
         wake_guard: SharedWakeGuard,
         file_transfer_dir: SharedFileTransferDir,
         allow_assist_file_transfer: &'a AtomicBool,
+        window_mode_allowed: &'a AtomicBool,
         incoming_relay: Option<&'a Arc<BoundedRelayIncomingQueue>>,
         active_peer_id: Option<&str>,
         session_started_at: Instant,
@@ -914,6 +437,33 @@ impl<'a> SessionLoopCtx<'a> {
             .is_initial_pipeline_pending()
             .then(|| Instant::now() + super::types::DEFERRED_INITIAL_PIPELINE_GRACE);
 
+        let initial_watch_only = host
+            .controller_meta()
+            .is_some_and(|m| m.mode == rc_session::CONTROLLER_MODE_WATCH_ONLY);
+        let initial_window_mode_allowed = window_mode_allowed.load(Ordering::Acquire);
+        #[cfg(test)]
+        let window_mode = {
+            let test_hooks = test_platform
+                .as_ref()
+                .and_then(|tp| tp.window_hooks.clone())
+                .or_else(crate::window_platform::window_platform_hooks);
+            let test_cap_factory = test_platform
+                .as_ref()
+                .and_then(|tp| tp.window_capture_factory.clone());
+            HostWindowModeState::with_hooks(
+                initial_window_mode_allowed,
+                current_tool_perms.allow_file_transfer,
+                initial_watch_only,
+                test_hooks,
+                test_cap_factory,
+            )
+        };
+        #[cfg(not(test))]
+        let window_mode = HostWindowModeState::new(
+            initial_window_mode_allowed,
+            current_tool_perms.allow_file_transfer,
+            initial_watch_only,
+        );
         let mut ctx = Self {
             host,
             clock,
@@ -938,6 +488,7 @@ impl<'a> SessionLoopCtx<'a> {
             wake_guard,
             file_transfer_dir,
             allow_assist_file_transfer,
+            window_mode_allowed,
             incoming_relay,
             active_peer_id: active_peer_id.map(str::to_string),
             session_started_at,
@@ -1023,6 +574,7 @@ impl<'a> SessionLoopCtx<'a> {
             last_relay_bwe_at: Instant::now(),
             debug_tracker: crate::debug_log::HostDebugTracker::new(),
             initial_pipeline_deadline,
+            window_mode,
             #[cfg(test)]
             media_override,
             #[cfg(test)]
@@ -1065,6 +617,7 @@ impl<'a> SessionLoopCtx<'a> {
                 self.still_refine.stream_epoch(),
                 &self.adaptive_caps,
                 capture_backend,
+                self.window_mode.capabilities(),
             ) {
                 self.pending_display_tx.set_caps(payload);
             }
@@ -1156,8 +709,11 @@ impl<'a> SessionLoopCtx<'a> {
 
         // 剪贴板本机侧轮询已由 `HostSession::tick()` 内统一泵送，这里不再重复调用避免冗余 NSPasteboard 探测。
 
-        // 2) 工具复用通道入站分发与终端核验/更新/文件入站泵。
+        // 2) 工具复用通道入站分发与终端核验/更新/文件入站泵，及单应用窗口模式轮询。
         let mut tools_busy = self.dispatch_incoming_tools();
+        if self.poll_window_mode_tick() {
+            tools_busy = true;
+        }
         stall_guard.mark_tools_in();
 
         // 2.5) 接收后台唤醒结果并节流巡检被控端锁屏与采集挂起态（250ms），以及智能鼠标光标形状轮询（40ms）。
@@ -1192,67 +748,27 @@ impl<'a> SessionLoopCtx<'a> {
 
         self.last_busy = r.busy || tools_busy || audio_busy;
         if !self.last_busy && self.host.state() == SessionState::Streaming {
+            let has_active_media = self.host.has_active_media();
             let wait_budget = if self.pending_file_in.is_empty()
                 && self.pending_display_tx.is_empty()
                 && self.pending_update_tx.is_empty()
+                && !self.window_mode.has_pending_outbound()
             {
-                if self.host.is_media_paused() {
-                    Duration::from_millis(3)
-                } else {
+                if has_active_media {
                     Duration::from_micros(500)
+                } else {
+                    Duration::from_millis(3)
                 }
             } else {
                 Duration::from_micros(500)
             };
-            if self.host.has_pipeline() {
-                self.host.pipeline().wait_event(wait_budget);
-            } else if self.host.is_media_paused() {
+            if has_active_media {
+                self.host.wait_media_event(wait_budget);
+            } else {
                 thread::sleep(wait_budget);
             }
         }
         LoopControl::Continue
-    }
-
-    fn poll_debug_log_1s(&mut self) {
-        if !crate::debug_log::is_debug_log_enabled() {
-            return;
-        }
-        self.debug_tracker
-            .observe_tx_queued_bytes(self.host.transport_tx_queued_bytes());
-        let now = Instant::now();
-        if !self.debug_tracker.should_sample(now) {
-            return;
-        }
-        let Some(pipe) = self.host.pipeline_diag_snapshot() else {
-            return;
-        };
-        let (width, height, fps_cfg) = if self.host.has_pipeline() {
-            let pcfg = self.host.pipeline().config();
-            (pcfg.resolution.width, pcfg.resolution.height, pcfg.fps)
-        } else {
-            (0, 0, 0)
-        };
-        let path_label = match self.transport_kind {
-            HostTransportKind::Lan => "UDP_LAN",
-            HostTransportKind::MtlsLan => "UDP_LAN_MTLS",
-            HostTransportKind::P2p => "UDP_P2P",
-            HostTransportKind::TcpP2p => "TCP_P2P",
-            HostTransportKind::Relay => "TCP_RELAY",
-        };
-        let sample = crate::debug_log::HostDebugSample {
-            pipe,
-            tx: self.host.transport_tx_diag(),
-            idr_req_rx: self.host.idr_requests_received(),
-            idr_req_fwd: self.host.idr_requests_forwarded(),
-            bitrate_bps: self.host.current_bitrate_bps(),
-            fec_active: self.host.fec_active(),
-            fec_smoothed_loss: self.host.fec_smoothed_loss(),
-            width,
-            height,
-            fps_cfg,
-            path_label,
-        };
-        let _ = self.debug_tracker.record_sample(now, sample);
     }
 
     fn finish(mut self, busy_lan_worker: Option<BusyLanRejectWorker>) -> DriveSessionOutcome {
@@ -1293,8 +809,8 @@ impl<'a> SessionLoopCtx<'a> {
         // 先停止后台系统探测线程，避免在收尾恢复显示或退出锁屏期间继续触发 OS 查询。
         self.sys_probe = None;
         log_step("after_sys_probe");
-        // 停止并释放音频采集器与在途初始化接收端（H13）。
-        self.audio_mgr.stop_all();
+        // 严格有序退场回收：停全部窗口流 → 停应用/系统音频 → 先救窗（+100ms）再毁虚拟屏与恢复整机静音 → 停监控器与拖放引擎。
+        self.cleanup_window_mode_on_finish();
         drop(self.audio_mgr);
         log_step("after_audio");
         drop(self.file_worker);
@@ -1382,6 +898,7 @@ pub(super) fn drive_ui_host_session_with_switch_and_tracking(
     wake_guard: SharedWakeGuard,
     file_transfer_dir: SharedFileTransferDir,
     allow_assist_file_transfer: &AtomicBool,
+    window_mode_allowed: &AtomicBool,
     incoming_relay: Option<&Arc<BoundedRelayIncomingQueue>>,
     active_peer_id: Option<&str>,
     session_started_at: Instant,
@@ -1414,6 +931,7 @@ pub(super) fn drive_ui_host_session_with_switch_and_tracking(
         wake_guard,
         file_transfer_dir,
         allow_assist_file_transfer,
+        window_mode_allowed,
         incoming_relay,
         active_peer_id,
         session_started_at,
@@ -1450,6 +968,7 @@ pub(super) fn drive_ui_host_session_core(
     wake_guard: SharedWakeGuard,
     file_transfer_dir: SharedFileTransferDir,
     allow_assist_file_transfer: &AtomicBool,
+    window_mode_allowed: &AtomicBool,
     incoming_relay: Option<&Arc<BoundedRelayIncomingQueue>>,
     active_peer_id: Option<&str>,
     session_started_at: Instant,
@@ -1491,6 +1010,7 @@ pub(super) fn drive_ui_host_session_core(
         wake_guard,
         file_transfer_dir,
         allow_assist_file_transfer,
+        window_mode_allowed,
         incoming_relay,
         active_peer_id,
         session_started_at,

@@ -54,9 +54,21 @@ impl ClientSession {
         }
         let batch = self.input.poll(now);
         if !batch.is_empty() {
-            // 连接将死的发送失败：尽力而为（T17 同纪律），批记账跳过。
-            // 返回值口径与 pump_sender 一致：发出的全部消息字节数。
-            if let Ok(n) = rc_input::channel::send_events(transport, &batch) {
+            // 向全屏发输入时若上次 Stream B 目标非 0，自动前置 `TargetWindow(0)` 归零；
+            // 上次本就是 0 时走既有 `send_events` 零开销路径（对旧端逐字节兼容）。
+            let send_res = if self.last_sent_target_window == 0 {
+                rc_input::channel::send_events(transport, &batch)
+            } else {
+                let mut wire_batch = Vec::with_capacity(batch.len() + 1);
+                wire_batch.push(rc_input::StreamBEvent::TargetWindow(0));
+                wire_batch.extend(batch.iter().copied().map(rc_input::StreamBEvent::Input));
+                let res = rc_input::send_stream_b_events(transport, &wire_batch);
+                if res.is_ok() {
+                    self.last_sent_target_window = 0;
+                }
+                res
+            };
+            if let Ok(n) = send_res {
                 sent = n;
                 if crate::testkit::batch_is_key(&batch) {
                     self.key_batch_seq_next += 1;

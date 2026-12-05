@@ -338,6 +338,7 @@ pub(super) fn encode_host_display_caps(
     still_stream_epoch: u64,
     adaptive: &AdaptiveCapsMeta,
     capture_backend: Option<String>,
+    window_caps: display_ctrl::WindowModeCapabilities,
 ) -> Option<Vec<u8>> {
     let cur = host.negotiated()?;
     let tier = ResolutionTier::from_dimensions(cur.width, cur.height);
@@ -381,6 +382,12 @@ pub(super) fn encode_host_display_caps(
         requested_fps: adaptive.requested_fps,
         capture_backend,
         encoder_hardware,
+        supports_window_mode: window_caps.supports_window_mode,
+        max_window_streams: window_caps.max_window_streams,
+        supports_unicode_text_input: window_caps.supports_unicode_text_input,
+        supports_app_audio: window_caps.supports_app_audio,
+        supports_window_notifications: window_caps.supports_window_notifications,
+        supports_window_file_drop: window_caps.supports_window_file_drop,
     })
 }
 

@@ -15,6 +15,7 @@ mod relay_and_preempt;
 mod route_c_host_e2e;
 mod still_refine_e2e;
 mod tools_and_terminal;
+mod window_mode;
 
 pub(super) use std::collections::VecDeque;
 pub(super) use std::net::{Ipv4Addr, SocketAddr};

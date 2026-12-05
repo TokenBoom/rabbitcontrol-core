@@ -145,9 +145,27 @@ pub trait Transport: Send {
         0
     }
 
+    /// 当前发送端待发送媒体队列中指定流（`layer_id`）的积压字节数（默认仅 `layer_id == 0` 回退 [`Self::tx_queued_bytes`]）。
+    fn tx_queued_bytes_for_stream(&self, layer_id: u8) -> usize {
+        if layer_id == 0 {
+            self.tx_queued_bytes()
+        } else {
+            0
+        }
+    }
+
     /// 当前发送端 Pacer 中尚未排空的在途 IDR 字节数（默认 0）。
     fn tx_queued_idr_bytes(&self) -> usize {
         0
+    }
+
+    /// 当前发送端 Pacer 中指定流（`layer_id`）尚未排空的在途 IDR 字节数（默认仅 `layer_id == 0` 回退 [`Self::tx_queued_idr_bytes`]）。
+    fn tx_queued_idr_bytes_for_stream(&self, layer_id: u8) -> usize {
+        if layer_id == 0 {
+            self.tx_queued_idr_bytes()
+        } else {
+            0
+        }
     }
 
     /// 累计因发送队列溢出而淘汰的媒体数据报数量（默认 0）。

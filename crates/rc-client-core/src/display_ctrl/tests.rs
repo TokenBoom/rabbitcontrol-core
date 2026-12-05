@@ -148,6 +148,12 @@ fn encode_decode_roundtrip_and_size_limit() {
         requested_fps: Some(120),
         capture_backend: Some("SCK".to_string()),
         encoder_hardware: Some(true),
+        supports_window_mode: false,
+        max_window_streams: 0,
+        supports_unicode_text_input: false,
+        supports_app_audio: false,
+        supports_window_notifications: false,
+        supports_window_file_drop: false,
     };
     let encoded_caps = encode_display_ctrl(&caps).expect("encode capabilities");
     assert_eq!(decode_display_ctrl(&encoded_caps), Some(caps));
@@ -197,6 +203,12 @@ fn encode_decode_roundtrip_and_size_limit() {
             requested_fps: None,
             capture_backend: None,
             encoder_hardware: None,
+            supports_window_mode: false,
+            max_window_streams: 0,
+            supports_unicode_text_input: false,
+            supports_app_audio: false,
+            supports_window_notifications: false,
+            supports_window_file_drop: false,
         }
     );
 
@@ -238,6 +250,12 @@ fn encode_decode_roundtrip_and_size_limit() {
         }),
         pref: crate::codec_selector::CodecSelectionPref::OfficeClear,
         supports_ext_codec_flags: true,
+        supports_window_mode: false,
+        max_window_streams: 0,
+        supports_unicode_text_input: false,
+        supports_app_audio: false,
+        supports_window_notifications: false,
+        supports_window_file_drop: false,
     };
     let enc_client_caps = encode_display_ctrl(&client_caps).expect("encode client_media_caps");
     assert_eq!(decode_display_ctrl(&enc_client_caps), Some(client_caps));
@@ -834,6 +852,12 @@ fn capabilities_capture_backend_and_encoder_hardware_serde_compat() {
         requested_fps: None,
         capture_backend: Some("SCK".to_string()),
         encoder_hardware: Some(true),
+        supports_window_mode: false,
+        max_window_streams: 0,
+        supports_unicode_text_input: false,
+        supports_app_audio: false,
+        supports_window_notifications: false,
+        supports_window_file_drop: false,
     };
     let enc_hw = encode_display_ctrl(&hw_caps).expect("encode hw caps");
     let val_hw: serde_json::Value = serde_json::from_slice(&enc_hw).unwrap();

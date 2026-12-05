@@ -7,3 +7,4 @@ mod routing_and_rtt;
 mod still_refine_e2e;
 mod tier_fallback;
 mod tools_and_permissions;
+mod window_mode;

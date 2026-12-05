@@ -29,6 +29,7 @@ use rc_types::FrameSeq;
 pub(crate) struct QueuedPacket {
     pub(crate) data: Vec<u8>,
     pub(crate) frame_seq: Option<FrameSeq>,
+    pub(crate) layer_id: u8,
     pub(crate) is_idr: bool,
     pub(crate) is_last_non_parity: bool,
 }
@@ -37,15 +38,39 @@ impl QueuedPacket {
     fn new(data: Vec<u8>) -> Self {
         let parsed = MediaHeader::parse(&data).ok();
         let frame_seq = parsed.map(|h| h.frame_seq);
+        let layer_id = parsed.map_or(0, |h| h.layer_id);
         let is_idr = parsed.is_some_and(|h| h.flags.is_idr());
         let is_last_non_parity = parsed.is_some_and(|h| h.is_last() && !h.flags.is_parity());
         Self {
             data,
             frame_seq,
+            layer_id,
             is_idr,
             is_last_non_parity,
         }
     }
+}
+
+/// 单个窗口流（`layer_id > 0`）的独立在途追踪状态，确保多流按整帧入队与背压互不串扰。
+#[derive(Debug, Clone, Copy, Default)]
+struct StreamPacerState {
+    layer_id: u8,
+    queued_bytes: usize,
+    queued_idr_bytes: usize,
+    abandoned_frame_seq: Option<FrameSeq>,
+    started_frame_seq: Option<FrameSeq>,
+    last_idr_frame_seq: Option<FrameSeq>,
+}
+
+/// 队列溢出时的淘汰动作决策。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EvictAction {
+    /// 淘汰指定下标所在的整帧（或非媒体单包）。
+    Evict(usize),
+    /// 整帧原子放弃当前入站非 IDR 帧（含已入队头片与后续尾片）。
+    AbandonIncoming,
+    /// 停止淘汰并放行当前入站包（如仅触及软上限且无同流可淘汰旧帧）。
+    Stop,
 }
 
 /// 平滑发送队列。
@@ -63,8 +88,12 @@ pub struct Pacer {
     queue: VecDeque<QueuedPacket>,
     /// 队列总字节数（增量维护，O(1) 查询）
     queued_bytes: usize,
-    /// 队列中在途 IDR 帧字节数（增量维护，仅在有 IDR 排队时动态叠加 [`IDR_HEADROOM_BYTES`] 保护紧随的 P1/P2，稳态零膨胀）
+    /// 队列中在途 IDR 帧总字节数（增量维护，仅在有 IDR 排队时动态叠加 [`MIN_IDR_HEADROOM_BYTES`]..=[`MAX_IDR_HEADROOM_BYTES`] 保护紧随的 P 帧，稳态零膨胀）
     queued_idr_bytes: usize,
+    /// 全屏流（`layer_id == 0`）队列字节数（内联 O(1) 维护，单流零额外堆分配）。
+    layer0_queued_bytes: usize,
+    /// 全屏流（`layer_id == 0`）在途 IDR 字节数（内联 O(1) 维护，单流零额外堆分配）。
+    layer0_idr_bytes: usize,
     /// 下一个包的最早放行时刻。`None` 表示队列空闲过，下一个包可立即发。
     next_release: Option<Instant>,
     /// 单调递增入队序号（用于 `pacer_worker` 检测持锁外发送期间的并发入队，防止丢失唤醒）。
@@ -75,13 +104,15 @@ pub struct Pacer {
     dropped_frames: u64,
     /// 因单帧自身突破硬上限而被整帧自弃的 IDR 关键帧计数（供会话层零误报识别自弃 IDR，绝不误判正常淘汰旧 P 帧）。
     abandoned_idr_frames: u64,
-    /// 最近在溢出淘汰中被整帧放弃的 `frame_seq`，用于拒收同一残帧的后续尾片。
+    /// 全屏流（`layer_id == 0`）最近在溢出淘汰中被整帧放弃的 `frame_seq`，用于拒收同一残帧的后续尾片。
     abandoned_frame_seq: Option<FrameSeq>,
-    /// 已开始弹出发送、队列中尚有后续分片的在途帧序号（绝不可在中途被淘汰，否则必成残帧丢包）。
+    /// 全屏流（`layer_id == 0`）已开始弹出发送、队列中尚有后续分片的在途帧序号（绝不可在中途被淘汰，否则必成残帧丢包）。
     started_frame_seq: Option<FrameSeq>,
-    /// 最近入队的 IDR 帧序号：用于在 [`Self::enqueue`] 中把同一 IDR 帧的 FEC 冗余包（包头仅带 `PARITY` 未置 `IDR` 标志）
+    /// 全屏流（`layer_id == 0`）最近入队的 IDR 帧序号：用于在 [`Self::enqueue`] 中把同一 IDR 帧的 FEC 冗余包（包头仅带 `PARITY` 未置 `IDR` 标志）
     /// 识别为同一 IDR 帧成员，避免被误当普通 P 帧淘汰而误删整帧 IDR。
     last_idr_frame_seq: Option<FrameSeq>,
+    /// 窗口流（`layer_id > 0`）独立状态槽（按需懒创建；单流 `layer_id == 0` 路径始终为空、零堆分配）。
+    window_streams: Vec<StreamPacerState>,
     /// 非 IDR 帧尾丢弃保护（默认 `false`）：开启时溢出严禁淘汰更旧未开传 P 帧来放行新 P 帧，
     /// 而是整帧原子放弃当前入站 P 帧，杜绝缺前驱参考帧的后续 P 帧送达解码端。
     tail_drop_non_idr: bool,
@@ -108,9 +139,14 @@ const MAX_IDR_HEADROOM_BYTES: usize = 192 * 1024;
 /// pacer 绝对硬天花板（512 KiB，保护超大单帧 HiDPI IDR 完整入队且防 OOM）。
 const MAX_PACER_QUEUE_BYTES: usize = 512 * 1024;
 
-/// 两个媒体包是否属于同一 `frame_seq`（非媒体包 `None` 互不视作同帧）。
-fn is_same_media_frame(pkt_seq: Option<FrameSeq>, incoming_seq: Option<FrameSeq>) -> bool {
-    matches!((pkt_seq, incoming_seq), (Some(a), Some(b)) if a == b)
+/// 两个媒体包是否属于同一流的同一 `frame_seq`（非媒体包 `None` 互不视作同帧）。
+fn is_same_media_frame(
+    pkt_layer: u8,
+    pkt_seq: Option<FrameSeq>,
+    incoming_layer: u8,
+    incoming_seq: Option<FrameSeq>,
+) -> bool {
+    pkt_layer == incoming_layer && matches!((pkt_seq, incoming_seq), (Some(a), Some(b)) if a == b)
 }
 
 impl Pacer {
@@ -122,6 +158,8 @@ impl Pacer {
             queue: VecDeque::new(),
             queued_bytes: 0,
             queued_idr_bytes: 0,
+            layer0_queued_bytes: 0,
+            layer0_idr_bytes: 0,
             next_release: None,
             enqueue_seq: 0,
             dropped_packets: 0,
@@ -130,6 +168,7 @@ impl Pacer {
             abandoned_frame_seq: None,
             started_frame_seq: None,
             last_idr_frame_seq: None,
+            window_streams: Vec::new(),
             tail_drop_non_idr: false,
         }
     }
@@ -139,8 +178,131 @@ impl Pacer {
         self.tail_drop_non_idr = enabled;
     }
 
-    fn is_started(&self, seq: Option<FrameSeq>) -> bool {
-        matches!((self.started_frame_seq, seq), (Some(s), Some(q)) if s == q)
+    fn window_stream(&self, layer_id: u8) -> Option<&StreamPacerState> {
+        self.window_streams.iter().find(|s| s.layer_id == layer_id)
+    }
+
+    fn window_stream_mut(&mut self, layer_id: u8) -> &mut StreamPacerState {
+        if let Some(pos) = self
+            .window_streams
+            .iter()
+            .position(|s| s.layer_id == layer_id)
+        {
+            return &mut self.window_streams[pos];
+        }
+        self.window_streams.push(StreamPacerState {
+            layer_id,
+            ..StreamPacerState::default()
+        });
+        self.window_streams.last_mut().expect("just pushed")
+    }
+
+    fn abandoned_frame_seq_for(&self, layer_id: u8) -> Option<FrameSeq> {
+        if layer_id == 0 {
+            self.abandoned_frame_seq
+        } else {
+            self.window_stream(layer_id)
+                .and_then(|s| s.abandoned_frame_seq)
+        }
+    }
+
+    fn set_abandoned_frame_seq(&mut self, layer_id: u8, seq: Option<FrameSeq>) {
+        if layer_id == 0 {
+            self.abandoned_frame_seq = seq;
+        } else if seq.is_some() {
+            self.window_stream_mut(layer_id).abandoned_frame_seq = seq;
+        } else if let Some(slot) = self
+            .window_streams
+            .iter_mut()
+            .find(|s| s.layer_id == layer_id)
+        {
+            slot.abandoned_frame_seq = None;
+        }
+    }
+
+    fn started_frame_seq_for(&self, layer_id: u8) -> Option<FrameSeq> {
+        if layer_id == 0 {
+            self.started_frame_seq
+        } else {
+            self.window_stream(layer_id)
+                .and_then(|s| s.started_frame_seq)
+        }
+    }
+
+    fn set_started_frame_seq(&mut self, layer_id: u8, seq: Option<FrameSeq>) {
+        if layer_id == 0 {
+            self.started_frame_seq = seq;
+        } else if seq.is_some() {
+            self.window_stream_mut(layer_id).started_frame_seq = seq;
+        } else if let Some(slot) = self
+            .window_streams
+            .iter_mut()
+            .find(|s| s.layer_id == layer_id)
+        {
+            slot.started_frame_seq = None;
+        }
+    }
+
+    fn last_idr_frame_seq_for(&self, layer_id: u8) -> Option<FrameSeq> {
+        if layer_id == 0 {
+            self.last_idr_frame_seq
+        } else {
+            self.window_stream(layer_id)
+                .and_then(|s| s.last_idr_frame_seq)
+        }
+    }
+
+    fn set_last_idr_frame_seq(&mut self, layer_id: u8, seq: Option<FrameSeq>) {
+        if layer_id == 0 {
+            self.last_idr_frame_seq = seq;
+        } else {
+            self.window_stream_mut(layer_id).last_idr_frame_seq = seq;
+        }
+    }
+
+    fn is_started(&self, layer_id: u8, seq: Option<FrameSeq>) -> bool {
+        matches!((self.started_frame_seq_for(layer_id), seq), (Some(s), Some(q)) if s == q)
+    }
+
+    fn add_stream_bytes(&mut self, layer_id: u8, bytes: usize, idr_bytes: usize) {
+        self.queued_bytes = self.queued_bytes.saturating_add(bytes);
+        if idr_bytes > 0 {
+            self.queued_idr_bytes = self.queued_idr_bytes.saturating_add(idr_bytes);
+        }
+        if layer_id == 0 {
+            self.layer0_queued_bytes = self.layer0_queued_bytes.saturating_add(bytes);
+            if idr_bytes > 0 {
+                self.layer0_idr_bytes = self.layer0_idr_bytes.saturating_add(idr_bytes);
+            }
+        } else {
+            let slot = self.window_stream_mut(layer_id);
+            slot.queued_bytes = slot.queued_bytes.saturating_add(bytes);
+            if idr_bytes > 0 {
+                slot.queued_idr_bytes = slot.queued_idr_bytes.saturating_add(idr_bytes);
+            }
+        }
+    }
+
+    fn sub_stream_bytes(&mut self, layer_id: u8, bytes: usize, idr_bytes: usize) {
+        self.queued_bytes = self.queued_bytes.saturating_sub(bytes);
+        if idr_bytes > 0 {
+            self.queued_idr_bytes = self.queued_idr_bytes.saturating_sub(idr_bytes);
+        }
+        if layer_id == 0 {
+            self.layer0_queued_bytes = self.layer0_queued_bytes.saturating_sub(bytes);
+            if idr_bytes > 0 {
+                self.layer0_idr_bytes = self.layer0_idr_bytes.saturating_sub(idr_bytes);
+            }
+        } else if let Some(slot) = self
+            .window_streams
+            .iter_mut()
+            .find(|s| s.layer_id == layer_id)
+        {
+            slot.queued_bytes = slot.queued_bytes.saturating_sub(bytes);
+            if idr_bytes > 0 {
+                slot.queued_idr_bytes = slot.queued_idr_bytes.saturating_sub(idr_bytes);
+            }
+        }
     }
 
     /// 实际生效发送速率（取配置速率与 `cwnd_rate_cap` 的较小值；`rate_bps == 0` 保持不限速）。
@@ -190,13 +352,13 @@ impl Pacer {
         })
     }
 
-    /// 从队列中原子清除指定 `frame_seq` 的全部已入队分片并同步账目。
-    fn purge_frame(&mut self, seq: FrameSeq) {
+    /// 从队列中原子清除指定流（`layer_id`）及 `frame_seq` 的全部已入队分片并同步账目。
+    fn purge_frame(&mut self, layer_id: u8, seq: FrameSeq) {
         let mut removed_bytes = 0usize;
         let mut removed_idr_bytes = 0usize;
         let mut removed_pkts = 0u64;
         self.queue.retain(|pkt| {
-            if pkt.frame_seq == Some(seq) {
+            if pkt.layer_id == layer_id && pkt.frame_seq == Some(seq) {
                 removed_bytes = removed_bytes.saturating_add(pkt.data.len());
                 if pkt.is_idr {
                     removed_idr_bytes = removed_idr_bytes.saturating_add(pkt.data.len());
@@ -207,11 +369,167 @@ impl Pacer {
                 true
             }
         });
-        self.queued_bytes = self.queued_bytes.saturating_sub(removed_bytes);
-        self.queued_idr_bytes = self.queued_idr_bytes.saturating_sub(removed_idr_bytes);
+        self.sub_stream_bytes(layer_id, removed_bytes, removed_idr_bytes);
         self.dropped_packets = self.dropped_packets.saturating_add(removed_pkts);
-        if self.started_frame_seq == Some(seq) {
-            self.started_frame_seq = None;
+        if self.started_frame_seq_for(layer_id) == Some(seq) {
+            self.set_started_frame_seq(layer_id, None);
+        }
+    }
+
+    /// 溢出时按 `layer_id` 隔离原则选择淘汰目标（修复多流跨窗 IDR 误杀 C-P0-4）。
+    ///
+    /// - 当新入队帧为 IDR（`incoming_is_idr == true`）时：
+    ///   1. 优先仅淘汰**同一 `layer_id`** 的最旧未开传非 IDR（P 帧）；
+    ///   2. 其次淘汰**同一 `layer_id`** 的最旧未开传旧 IDR；
+    ///   3. 仅触及软字节上限（`!hard_cap_hit`）且无同流旧帧可清时立即停止淘汰，绝不让窗口 B 的 IDR 误杀窗口 A 的在途 IDR 或 P 帧；
+    ///   4. 仅当触及硬天花板（`hard_cap_hit`）时，先淘汰同流已开传旧帧（保护重试 IDR），仍无同流旧帧再按最旧非保护帧兜底（先其他流未开传 P 帧，再其他流未开传帧，最后其他帧或自弃防 OOM）。
+    /// - 当新入队帧为非 IDR（`incoming_is_idr == false`）时：
+    ///   优先淘汰同流未开传非 IDR，其次其他流未开传非 IDR，绝不破坏任何流的在途 IDR 或已开传帧。
+    fn pick_eviction_victim(
+        &self,
+        hard_cap_hit: bool,
+        incoming_layer: u8,
+        incoming_seq: Option<FrameSeq>,
+        incoming_is_idr: bool,
+    ) -> EvictAction {
+        if hard_cap_hit {
+            if incoming_is_idr {
+                if let Some(i) = self.queue.iter().position(|q| {
+                    q.layer_id == incoming_layer
+                        && !q.is_idr
+                        && !self.is_started(q.layer_id, q.frame_seq)
+                        && !is_same_media_frame(
+                            q.layer_id,
+                            q.frame_seq,
+                            incoming_layer,
+                            incoming_seq,
+                        )
+                }) {
+                    EvictAction::Evict(i)
+                } else if let Some(i) = self.queue.iter().position(|q| {
+                    q.layer_id == incoming_layer
+                        && !self.is_started(q.layer_id, q.frame_seq)
+                        && !is_same_media_frame(
+                            q.layer_id,
+                            q.frame_seq,
+                            incoming_layer,
+                            incoming_seq,
+                        )
+                }) {
+                    EvictAction::Evict(i)
+                } else if let Some(i) = self.queue.iter().position(|q| {
+                    q.layer_id == incoming_layer
+                        && !is_same_media_frame(
+                            q.layer_id,
+                            q.frame_seq,
+                            incoming_layer,
+                            incoming_seq,
+                        )
+                }) {
+                    // 同流重试 IDR 触及硬上限且队内仅剩同流已开传旧帧：优先淘汰已被取代的同流旧帧，
+                    // 避免误伤其他窗口流，也避免自毁重试 IDR（发出幽灵 IdrAck）。
+                    EvictAction::Evict(i)
+                } else if let Some(i) = self.queue.iter().position(|q| {
+                    !q.is_idr
+                        && !self.is_started(q.layer_id, q.frame_seq)
+                        && !is_same_media_frame(
+                            q.layer_id,
+                            q.frame_seq,
+                            incoming_layer,
+                            incoming_seq,
+                        )
+                }) {
+                    // 无同流旧帧可清且触及硬上限：兜底淘汰最旧未开传非 IDR 帧，优先保住其他流 IDR。
+                    EvictAction::Evict(i)
+                } else if let Some(i) = self.queue.iter().position(|q| {
+                    !self.is_started(q.layer_id, q.frame_seq)
+                        && !is_same_media_frame(
+                            q.layer_id,
+                            q.frame_seq,
+                            incoming_layer,
+                            incoming_seq,
+                        )
+                }) {
+                    EvictAction::Evict(i)
+                } else {
+                    let i = self
+                        .queue
+                        .iter()
+                        .position(|q| {
+                            !is_same_media_frame(
+                                q.layer_id,
+                                q.frame_seq,
+                                incoming_layer,
+                                incoming_seq,
+                            )
+                        })
+                        .unwrap_or(0);
+                    EvictAction::Evict(i)
+                }
+            } else if let Some(i) = self.queue.iter().position(|q| {
+                q.layer_id == incoming_layer
+                    && !q.is_idr
+                    && !self.is_started(q.layer_id, q.frame_seq)
+                    && !is_same_media_frame(q.layer_id, q.frame_seq, incoming_layer, incoming_seq)
+            }) {
+                EvictAction::Evict(i)
+            } else if let Some(i) = self.queue.iter().position(|q| {
+                !q.is_idr
+                    && !self.is_started(q.layer_id, q.frame_seq)
+                    && !is_same_media_frame(q.layer_id, q.frame_seq, incoming_layer, incoming_seq)
+            }) {
+                EvictAction::Evict(i)
+            } else if let Some(i) = self.queue.iter().position(|q| {
+                q.layer_id == incoming_layer
+                    && !q.is_idr
+                    && !self.is_started(q.layer_id, q.frame_seq)
+            }) {
+                // 单帧非 IDR 自身突破硬上限（如 2048 包）：触发自淘汰并计入 dropped_packets。
+                EvictAction::Evict(i)
+            } else {
+                EvictAction::AbandonIncoming
+            }
+        } else if incoming_is_idr {
+            // 仅触及软字节上限：严格只淘汰同一 layer_id 的未开传旧 P 帧或旧 IDR，绝不误杀其他流在途帧。
+            if let Some(i) = self.queue.iter().position(|q| {
+                q.layer_id == incoming_layer
+                    && !q.is_idr
+                    && !self.is_started(q.layer_id, q.frame_seq)
+                    && !is_same_media_frame(q.layer_id, q.frame_seq, incoming_layer, incoming_seq)
+            }) {
+                EvictAction::Evict(i)
+            } else if let Some(i) = self.queue.iter().position(|q| {
+                q.layer_id == incoming_layer
+                    && !self.is_started(q.layer_id, q.frame_seq)
+                    && !is_same_media_frame(q.layer_id, q.frame_seq, incoming_layer, incoming_seq)
+            }) {
+                EvictAction::Evict(i)
+            } else {
+                EvictAction::Stop
+            }
+        } else if let Some(i) = self.queue.iter().position(|q| {
+            q.layer_id == incoming_layer
+                && !q.is_idr
+                && !self.is_started(q.layer_id, q.frame_seq)
+                && !is_same_media_frame(q.layer_id, q.frame_seq, incoming_layer, incoming_seq)
+        }) {
+            EvictAction::Evict(i)
+        } else if let Some(i) = self.queue.iter().position(|q| {
+            !q.is_idr
+                && !self.is_started(q.layer_id, q.frame_seq)
+                && !is_same_media_frame(q.layer_id, q.frame_seq, incoming_layer, incoming_seq)
+        }) {
+            EvictAction::Evict(i)
+        } else if self
+            .queue
+            .iter()
+            .any(|q| !is_same_media_frame(q.layer_id, q.frame_seq, incoming_layer, incoming_seq))
+        {
+            // 队列中仅剩其他流的在途 IDR 或已开传帧：整帧原子放弃当前入站 P 帧，绝不切半已开传帧或破坏 IDR。
+            EvictAction::AbandonIncoming
+        } else {
+            // 队列中所有分片均属于正在入队的同一帧：允许该单帧完成入队（仍受硬天花板约束）。
+            EvictAction::Stop
         }
     }
 
@@ -219,35 +537,35 @@ impl Pacer {
     ///
     /// 入队不判速率——速率只影响 [`Self::poll`] 的放行节奏，同时按 [`Self::max_queued_bytes`]
     /// 约束多帧排队字节以防低码率场景下 2,048 包积压出数百毫秒 bufferbloat。
-    /// 当队列达到 [`MAX_PACER_QUEUE_PACKETS`] 或速率字节上限时，优先按 `frame_seq` 整帧原子淘汰最旧非 IDR 帧，
-    /// 保护在途 IDR 并避免只弹出单包留下必废残帧尾片；仅触发字节上限（未触及包数硬上限）时绝不自毁
-    /// 队列中唯一的当前入队帧（如超大高清晰度 IDR）。
+    /// 当队列达到 [`MAX_PACER_QUEUE_PACKETS`] 或速率字节上限时，按 `layer_id` 隔离并按 `frame_seq`
+    /// 整帧原子淘汰最旧可淘汰帧，保护在途 IDR、跨流帧与已开传帧；仅触发字节上限（未触及硬上限）时
+    /// 绝不自毁队列中唯一的当前入队帧（如超大高清晰度 IDR）。
     pub fn enqueue(&mut self, data: Vec<u8>) {
         let mut pkt = QueuedPacket::new(data);
         let incoming_seq = pkt.frame_seq;
-        // FEC 冗余包沿用所属帧的 `frame_seq` 但包头不含 `HeaderFlags::IDR`；若属于当前/在途 IDR 帧，
-        // 必须在进入上限与淘汰逻辑前提升为 `is_idr = true`，避免 P 帧溢出误选该冗余包并连带整帧清除 IDR。
+        let incoming_layer = pkt.layer_id;
+        // FEC 冗余包沿用所属帧的 `frame_seq` 与 `layer_id` 但包头不含 `HeaderFlags::IDR`；
+        // 若属于同流当前/在途 IDR 帧，必须在进入上限与淘汰逻辑前提升为 `is_idr = true`，
+        // 避免 P 帧溢出误选该冗余包并连带整帧清除 IDR。
         if pkt.is_idr {
-            self.last_idr_frame_seq = incoming_seq;
+            self.set_last_idr_frame_seq(incoming_layer, incoming_seq);
         } else if incoming_seq.is_some()
-            && (self.last_idr_frame_seq == incoming_seq
-                || self
-                    .queue
-                    .iter()
-                    .rev()
-                    .any(|q| q.is_idr && q.frame_seq == incoming_seq))
+            && (self.last_idr_frame_seq_for(incoming_layer) == incoming_seq
+                || self.queue.iter().rev().any(|q| {
+                    q.is_idr && q.layer_id == incoming_layer && q.frame_seq == incoming_seq
+                }))
         {
             pkt.is_idr = true;
         }
         let incoming_is_idr = pkt.is_idr;
         let incoming_len = pkt.data.len();
 
-        if incoming_seq.is_some() && self.abandoned_frame_seq == incoming_seq {
+        if incoming_seq.is_some() && self.abandoned_frame_seq_for(incoming_layer) == incoming_seq {
             self.dropped_packets = self.dropped_packets.saturating_add(1);
             return;
         }
-        if incoming_seq.is_some() && self.abandoned_frame_seq != incoming_seq {
-            self.abandoned_frame_seq = None;
+        if incoming_seq.is_some() && self.abandoned_frame_seq_for(incoming_layer) != incoming_seq {
+            self.set_abandoned_frame_seq(incoming_layer, None);
         }
 
         let max_bytes = self.max_queued_bytes();
@@ -264,10 +582,14 @@ impl Pacer {
 
             if self.tail_drop_non_idr && !incoming_is_idr {
                 if !hard_cap_hit
-                    && !self
-                        .queue
-                        .iter()
-                        .any(|queued| !is_same_media_frame(queued.frame_seq, incoming_seq))
+                    && !self.queue.iter().any(|queued| {
+                        !is_same_media_frame(
+                            queued.layer_id,
+                            queued.frame_seq,
+                            incoming_layer,
+                            incoming_seq,
+                        )
+                    })
                 {
                     // 队内全为当前单帧且未触及 512 KiB/2048 包硬天花板：允许单帧完整入队。
                     break;
@@ -275,92 +597,47 @@ impl Pacer {
                 // 预编码透传尾丢弃保护：绝不淘汰队列中更旧的 P 帧来接纳新 P 帧，
                 // 而是整帧原子放弃当前入站 P 帧（并拒收其后续尾片），保护前序 GOP 参考链 100% 完整。
                 if let Some(seq) = incoming_seq {
-                    self.purge_frame(seq);
-                    self.abandoned_frame_seq = Some(seq);
+                    self.purge_frame(incoming_layer, seq);
+                    self.set_abandoned_frame_seq(incoming_layer, Some(seq));
                     self.dropped_frames = self.dropped_frames.saturating_add(1);
                 }
                 self.dropped_packets = self.dropped_packets.saturating_add(1);
                 return;
             }
 
-            let idx = if hard_cap_hit {
-                if let Some(i) = self
-                    .queue
-                    .iter()
-                    .position(|queued| !queued.is_idr && !self.is_started(queued.frame_seq))
-                {
-                    i
-                } else if !incoming_is_idr {
-                    // 队列中仅剩 IDR 或已开传在途帧：直接原子放弃入站非 IDR 帧，保护在途 IDR 与已开传帧尾片。
+            let idx = match self.pick_eviction_victim(
+                hard_cap_hit,
+                incoming_layer,
+                incoming_seq,
+                incoming_is_idr,
+            ) {
+                EvictAction::Evict(i) => i,
+                EvictAction::AbandonIncoming => {
                     if let Some(seq) = incoming_seq {
-                        self.purge_frame(seq);
-                        self.abandoned_frame_seq = Some(seq);
+                        self.purge_frame(incoming_layer, seq);
+                        self.set_abandoned_frame_seq(incoming_layer, Some(seq));
                         self.dropped_frames = self.dropped_frames.saturating_add(1);
                     }
                     self.dropped_packets = self.dropped_packets.saturating_add(1);
                     return;
-                } else if let Some(i) = self.queue.iter().position(|queued| {
-                    !self.is_started(queued.frame_seq)
-                        && !is_same_media_frame(queued.frame_seq, incoming_seq)
-                }) {
-                    i
-                } else {
-                    // 新重试 IDR 触及 512 KiB 硬天花板且队内仅剩已开传的旧 IDR/P 帧：
-                    // 优先淘汰已被新 IDR 取代的旧帧，绝不自毁正在入队的重试 IDR（避免发出幽灵 IdrAck）；
-                    // 仅当整条队列全为当前入站单帧且本身突破 512 KiB 硬天花板时回退 `0` 自淘汰防 OOM。
-                    self.queue
-                        .iter()
-                        .position(|queued| !is_same_media_frame(queued.frame_seq, incoming_seq))
-                        .unwrap_or(0)
                 }
-            } else {
-                // 仅触及字节上限：绝不淘汰已开传帧（started_frame_seq），也不自毁正在入队的唯一单帧。
-                let other_non_idr = self.queue.iter().position(|queued| {
-                    !queued.is_idr
-                        && !self.is_started(queued.frame_seq)
-                        && !is_same_media_frame(queued.frame_seq, incoming_seq)
-                });
-                if let Some(i) = other_non_idr {
-                    i
-                } else if incoming_is_idr {
-                    match self.queue.iter().position(|queued| {
-                        !self.is_started(queued.frame_seq)
-                            && !is_same_media_frame(queued.frame_seq, incoming_seq)
-                    }) {
-                        Some(i) => i,
-                        None => break,
-                    }
-                } else if self
-                    .queue
-                    .iter()
-                    .any(|queued| !is_same_media_frame(queued.frame_seq, incoming_seq))
-                {
-                    // 队列中存在其他帧（如已开传帧或在途 IDR）：整帧原子放弃当前 P 帧，绝不切半已开传帧。
-                    if let Some(seq) = incoming_seq {
-                        self.purge_frame(seq);
-                        self.abandoned_frame_seq = Some(seq);
-                        self.dropped_frames = self.dropped_frames.saturating_add(1);
-                    }
-                    self.dropped_packets = self.dropped_packets.saturating_add(1);
-                    return;
-                } else {
-                    // 队列中所有分片均属于正在入队的同一帧：允许该单帧完成入队（仍受 MAX_PACER_QUEUE_PACKETS 硬约束）。
-                    break;
-                }
+                EvictAction::Stop => break,
             };
             let Some(victim) = self.queue.remove(idx) else {
                 break;
             };
-            self.queued_bytes = self.queued_bytes.saturating_sub(victim.data.len());
-            if victim.is_idr {
-                self.queued_idr_bytes = self.queued_idr_bytes.saturating_sub(victim.data.len());
-            }
+            let victim_len = victim.data.len();
+            self.sub_stream_bytes(
+                victim.layer_id,
+                victim_len,
+                if victim.is_idr { victim_len } else { 0 },
+            );
             self.dropped_packets = self.dropped_packets.saturating_add(1);
             if let Some(victim_seq) = victim.frame_seq {
-                self.purge_frame(victim_seq);
+                self.purge_frame(victim.layer_id, victim_seq);
                 self.dropped_frames = self.dropped_frames.saturating_add(1);
-                if Some(victim_seq) == incoming_seq {
-                    self.abandoned_frame_seq = Some(victim_seq);
+                if victim.layer_id == incoming_layer && Some(victim_seq) == incoming_seq {
+                    self.set_abandoned_frame_seq(incoming_layer, Some(victim_seq));
                     self.dropped_packets = self.dropped_packets.saturating_add(1);
                     if incoming_is_idr {
                         self.abandoned_idr_frames = self.abandoned_idr_frames.saturating_add(1);
@@ -369,10 +646,11 @@ impl Pacer {
                 }
             }
         }
-        self.queued_bytes += incoming_len;
-        if incoming_is_idr {
-            self.queued_idr_bytes += incoming_len;
-        }
+        self.add_stream_bytes(
+            incoming_layer,
+            incoming_len,
+            if incoming_is_idr { incoming_len } else { 0 },
+        );
         self.queue.push_back(pkt);
         self.enqueue_seq = self.enqueue_seq.wrapping_add(1);
     }
@@ -410,13 +688,10 @@ impl Pacer {
             self.next_release = release.checked_add(interval).or(Some(now));
             let pkt = self.queue.pop_front().expect("front checked above");
             let pkt_len = pkt.data.len();
-            self.queued_bytes -= pkt_len;
-            if pkt.is_idr {
-                self.queued_idr_bytes = self.queued_idr_bytes.saturating_sub(pkt_len);
-            }
+            self.sub_stream_bytes(pkt.layer_id, pkt_len, if pkt.is_idr { pkt_len } else { 0 });
             *emitted_bytes = emitted_bytes.saturating_add(pkt_len);
             if pkt.frame_seq.is_some() {
-                self.started_frame_seq = pkt.frame_seq;
+                self.set_started_frame_seq(pkt.layer_id, pkt.frame_seq);
             }
             out.push(pkt);
         }
@@ -504,14 +779,33 @@ impl Pacer {
         self.rate_bps = bps;
     }
 
-    /// 队列积压字节数。
+    /// 队列积压总字节数。
     pub fn queued_bytes(&self) -> usize {
         self.queued_bytes
     }
 
-    /// 队列中尚未发完的在途 IDR 字节数（含归属于该 IDR 的 FEC 冗余包）。
+    /// 指定媒体流（`layer_id`：`0` = 全屏，`1..=255` = 窗口流）当前在队列中的积压字节数。
+    pub fn queued_bytes_for_stream(&self, layer_id: u8) -> usize {
+        if layer_id == 0 {
+            self.layer0_queued_bytes
+        } else {
+            self.window_stream(layer_id).map_or(0, |s| s.queued_bytes)
+        }
+    }
+
+    /// 队列中尚未发完的在途 IDR 总字节数（含归属于该 IDR 的 FEC 冗余包）。
     pub fn queued_idr_bytes(&self) -> usize {
         self.queued_idr_bytes
+    }
+
+    /// 指定媒体流（`layer_id`：`0` = 全屏，`1..=255` = 窗口流）尚未发完的在途 IDR 字节数（含归属于该 IDR 的 FEC 冗余包）。
+    pub fn queued_idr_bytes_for_stream(&self, layer_id: u8) -> usize {
+        if layer_id == 0 {
+            self.layer0_idr_bytes
+        } else {
+            self.window_stream(layer_id)
+                .map_or(0, |s| s.queued_idr_bytes)
+        }
     }
 
     /// 队列是否为空。
@@ -562,5 +856,7 @@ fn send_interval(rate_bps: u64, len: usize) -> Duration {
     Duration::from_micros(us)
 }
 
+#[cfg(test)]
+mod multistream_tests;
 #[cfg(test)]
 mod tests;

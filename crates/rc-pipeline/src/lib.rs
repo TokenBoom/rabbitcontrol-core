@@ -21,9 +21,13 @@
 
 pub mod controller;
 pub mod host;
+pub mod window;
 
 pub use controller::{CodecDecodeFailure, ControllerDiagSnapshot, ControllerPipeline};
-pub use host::{HostComputeBweSnapshot, HostPipeline, HostPipelineDiagSnapshot};
+pub use host::{
+    HostComputeBweSnapshot, HostPipeline, HostPipelineDiagSnapshot, HostPipelineOptions,
+};
+pub use window::{ContentInsetCallback, RectF, SharedWake, WindowCaptureConfig};
 
 use rc_capture::{CaptureBackend, FakeBackend, FakeBackendConfig, FakeContent};
 use rc_decode::{Decoder, FakeDecoder, FakeDecoderConfig};
@@ -299,6 +303,25 @@ pub trait PlatformMediaProvider: Send + Sync {
             "no hardware renderer backend registered".into(),
         ))
     }
+
+    /// 按目标窗口 ID 与配置创建单应用窗口采集后端（默认返回未实现错误，零破坏既有平台实现）。
+    fn create_window_capture(
+        &self,
+        _window_id: u32,
+        _cfg: &WindowCaptureConfig,
+    ) -> Result<Box<dyn CaptureBackend>> {
+        Err(Error::InvalidConfig(
+            "window capture not implemented".into(),
+        ))
+    }
+
+    /// 为单应用动态窗口流创建硬件编码器及其诊断标签（默认回退 [`Self::create_encoder`]）。
+    fn create_window_encoder(
+        &self,
+        cfg: &PipelineConfig,
+    ) -> Result<(Box<dyn Encoder>, &'static str)> {
+        self.create_encoder(cfg)
+    }
 }
 
 static PLATFORM_MEDIA_PROVIDER: OnceLock<Arc<dyn PlatformMediaProvider>> = OnceLock::new();
@@ -444,6 +467,33 @@ pub fn select_encoder_labeled(cfg: &PipelineConfig) -> Result<(Box<dyn Encoder>,
     ))
 }
 
+/// 按 P8 为单应用动态窗口流选择编码后端（优先调用 [`PlatformMediaProvider::create_window_encoder`]）。
+pub fn select_window_encoder(cfg: &PipelineConfig) -> Result<Box<dyn Encoder>> {
+    Ok(select_window_encoder_labeled(cfg)?.0)
+}
+
+/// 同 [`select_window_encoder`]，附带实际选中的诊断标签。
+pub fn select_window_encoder_labeled(
+    cfg: &PipelineConfig,
+) -> Result<(Box<dyn Encoder>, &'static str)> {
+    if cfg.prefer_hardware {
+        if let Some(provider) = PLATFORM_MEDIA_PROVIDER.get() {
+            match provider.create_window_encoder(cfg) {
+                Ok(pair) => return Ok(pair),
+                Err(e) => {
+                    eprintln!(
+                        "rc-pipeline: hardware window encoder unavailable, falling back to fake: {e}"
+                    )
+                }
+            }
+        }
+    }
+    Ok((
+        Box::new(FakeEncoder::new(default_encoder_config(cfg))?),
+        "fake",
+    ))
+}
+
 /// 按 P8 选择解码后端。
 pub fn select_decoder(cfg: &PipelineConfig) -> Result<Box<dyn Decoder>> {
     Ok(select_decoder_labeled(cfg)?.0)
@@ -571,6 +621,25 @@ pub fn platform_refinement_capability() -> RefinementCapability {
         .get()
         .map(|provider| provider.refinement_capability())
         .unwrap_or_default()
+}
+
+/// 通过已注册平台硬件提供者创建单应用窗口采集后端。
+pub fn create_window_capture(
+    window_id: u32,
+    cfg: &WindowCaptureConfig,
+) -> Result<Box<dyn CaptureBackend>> {
+    let provider = PLATFORM_MEDIA_PROVIDER
+        .get()
+        .ok_or_else(|| Error::InvalidConfig("no hardware capture backend registered".into()))?;
+    provider.create_window_capture(window_id, cfg)
+}
+
+/// 通过已注册平台硬件提供者创建单应用窗口硬件编码后端及其诊断标签。
+pub fn create_window_encoder(cfg: &PipelineConfig) -> Result<(Box<dyn Encoder>, &'static str)> {
+    let provider = PLATFORM_MEDIA_PROVIDER
+        .get()
+        .ok_or_else(|| Error::InvalidConfig("no hardware encoder backend registered".into()))?;
+    provider.create_window_encoder(cfg)
 }
 
 /// 由 [`PipelineConfig`] 构造低延迟编码器标准配置（零 B 帧、按需 IDR；

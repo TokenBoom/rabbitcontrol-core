@@ -52,6 +52,8 @@ mod workers;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tracker_tests;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -820,8 +822,24 @@ impl Transport for QuicTransport {
         self.shared.pacer.lock().expect("pacer").queued_bytes()
     }
 
+    fn tx_queued_bytes_for_stream(&self, layer_id: u8) -> usize {
+        self.shared
+            .pacer
+            .lock()
+            .expect("pacer")
+            .queued_bytes_for_stream(layer_id)
+    }
+
     fn tx_queued_idr_bytes(&self) -> usize {
         self.shared.pacer.lock().expect("pacer").queued_idr_bytes()
+    }
+
+    fn tx_queued_idr_bytes_for_stream(&self, layer_id: u8) -> usize {
+        self.shared
+            .pacer
+            .lock()
+            .expect("pacer")
+            .queued_idr_bytes_for_stream(layer_id)
     }
 
     fn tx_dropped_datagrams(&self) -> u64 {

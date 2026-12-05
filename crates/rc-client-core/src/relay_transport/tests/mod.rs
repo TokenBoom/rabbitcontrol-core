@@ -1,3 +1,4 @@
+mod multistream;
 mod queues_and_framing;
 mod roundtrip_and_mtls;
 

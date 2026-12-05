@@ -36,12 +36,23 @@ impl SessionLoopCtx<'_> {
                 refinement_caps,
                 pref,
                 supports_ext_codec_flags,
-            }) => self.handle_client_media_caps(
-                decode_caps,
-                refinement_caps,
-                pref,
-                supports_ext_codec_flags,
-            ),
+                supports_window_mode,
+                supports_unicode_text_input,
+                supports_window_file_drop,
+                ..
+            }) => {
+                self.on_client_window_caps(
+                    supports_window_mode,
+                    supports_unicode_text_input,
+                    supports_window_file_drop,
+                );
+                self.handle_client_media_caps(
+                    decode_caps,
+                    refinement_caps,
+                    pref,
+                    supports_ext_codec_flags,
+                );
+            }
             Some(DisplayControlMsg::StillRefineConfig { enabled }) => {
                 self.still_refine.on_still_refine_config(enabled);
             }
@@ -109,7 +120,10 @@ impl SessionLoopCtx<'_> {
                     &mut self.pending_display_tx,
                 );
             }
-            _ => {}
+            Some(other) => {
+                let _ = self.handle_window_display_ctrl_msg(other);
+            }
+            None => {}
         }
         self.heartbeat_watchdog();
     }
@@ -143,24 +157,26 @@ impl SessionLoopCtx<'_> {
                     crate::platform::clear_privacy_curtain();
                 }
                 self.hw_cleanup.privacy_active = false;
-                if let Some(cur) = self.host.negotiated() {
-                    let prev_codec = self.host.active_codec();
-                    self.heartbeat_watchdog();
-                    if let Err(err) = self.host.force_reconfigure_stream(
-                        cur.width,
-                        cur.height,
-                        Some(cur.fps),
-                        Some(self.session_max_res),
-                        None,
-                    ) {
-                        eprintln!("[rc-ui-host] 关闭防窥隐私幕布后重建流失败: {err}");
-                    } else if self.handle_codec_fallback_hidpi(
-                        prev_codec,
-                        self.auto_hidpi_active,
-                        self.session_native_res,
-                        self.session_max_res,
-                    ) {
-                        hevc_fell_back = true;
+                if !self.host.is_media_paused() {
+                    if let Some(cur) = self.host.negotiated() {
+                        let prev_codec = self.host.active_codec();
+                        self.heartbeat_watchdog();
+                        if let Err(err) = self.host.force_reconfigure_stream(
+                            cur.width,
+                            cur.height,
+                            Some(cur.fps),
+                            Some(self.session_max_res),
+                            None,
+                        ) {
+                            eprintln!("[rc-ui-host] 关闭防窥隐私幕布后重建流失败: {err}");
+                        } else if self.handle_codec_fallback_hidpi(
+                            prev_codec,
+                            self.auto_hidpi_active,
+                            self.session_native_res,
+                            self.session_max_res,
+                        ) {
+                            hevc_fell_back = true;
+                        }
                     }
                 }
             }
@@ -198,27 +214,31 @@ impl SessionLoopCtx<'_> {
             match curtain_res {
                 Ok(()) => {
                     self.hw_cleanup.privacy_active = true;
-                    // 重建 SCK 流使 SCContentFilter 立即排除新创建的幕布窗口。
+                    // 重建 SCK 流使 SCContentFilter 立即排除新创建的幕布窗口（纯窗口/暂停桌面态跳过全屏流重建）。
                     let mut reconfig_ok = true;
-                    if let Some(cur) = self.host.negotiated() {
-                        let prev_codec = self.host.active_codec();
-                        self.heartbeat_watchdog();
-                        if let Err(err) = self.host.force_reconfigure_stream(
-                            cur.width,
-                            cur.height,
-                            Some(cur.fps),
-                            Some(self.session_max_res),
-                            None,
-                        ) {
-                            eprintln!("[rc-ui-host] 开启防窥隐私幕布后重建流失败（回滚）: {err}");
-                            reconfig_ok = false;
-                        } else if self.handle_codec_fallback_hidpi(
-                            prev_codec,
-                            self.auto_hidpi_active,
-                            self.session_native_res,
-                            self.session_max_res,
-                        ) {
-                            hevc_fell_back = true;
+                    if !self.host.is_media_paused() {
+                        if let Some(cur) = self.host.negotiated() {
+                            let prev_codec = self.host.active_codec();
+                            self.heartbeat_watchdog();
+                            if let Err(err) = self.host.force_reconfigure_stream(
+                                cur.width,
+                                cur.height,
+                                Some(cur.fps),
+                                Some(self.session_max_res),
+                                None,
+                            ) {
+                                eprintln!(
+                                    "[rc-ui-host] 开启防窥隐私幕布后重建流失败（回滚）: {err}"
+                                );
+                                reconfig_ok = false;
+                            } else if self.handle_codec_fallback_hidpi(
+                                prev_codec,
+                                self.auto_hidpi_active,
+                                self.session_native_res,
+                                self.session_max_res,
+                            ) {
+                                hevc_fell_back = true;
+                            }
                         }
                     }
                     if reconfig_ok {
@@ -267,14 +287,29 @@ impl SessionLoopCtx<'_> {
         }
     }
 
-    fn handle_set_host_mute(&mut self, muted: bool, restore_on_exit: bool) {
+    pub(in crate::host_bridge) fn handle_set_host_mute(
+        &mut self,
+        muted: bool,
+        restore_on_exit: bool,
+    ) {
         self.hw_cleanup.restore_audio_on_exit = restore_on_exit;
         let (eff_muted, supported) = if !self.prefer_hardware {
             (false, false)
         } else {
-            match crate::platform::set_host_system_muted(muted) {
+            #[cfg(test)]
+            let mute_res = if let Some(ref tp) = self.test_platform {
+                tp.set_host_muted(muted)
+            } else {
+                crate::platform::set_host_system_muted(muted)
+            };
+            #[cfg(not(test))]
+            let mute_res = crate::platform::set_host_system_muted(muted);
+            match mute_res {
                 Ok(actual) => {
                     self.hw_cleanup.host_audio_modified = true;
+                    if !actual {
+                        self.window_mode.window_audio_applied_host_mute = false;
+                    }
                     (actual, true)
                 }
                 Err(err) => {
@@ -538,6 +573,7 @@ impl SessionLoopCtx<'_> {
                     self.still_refine.stream_epoch(),
                     &self.adaptive_caps,
                     capture_backend,
+                    self.window_mode.capabilities(),
                 ) {
                     self.pending_display_tx.set_caps(cp);
                 }
@@ -699,6 +735,7 @@ impl SessionLoopCtx<'_> {
                             self.still_refine.stream_epoch(),
                             &self.adaptive_caps,
                             capture_backend,
+                            self.window_mode.capabilities(),
                         ) {
                             self.pending_display_tx.set_caps(cp);
                         }
@@ -864,6 +901,7 @@ impl SessionLoopCtx<'_> {
                 self.still_refine.stream_epoch(),
                 &self.adaptive_caps,
                 capture_backend,
+                self.window_mode.capabilities(),
             ) {
                 self.pending_display_tx.set_caps(cp);
             }

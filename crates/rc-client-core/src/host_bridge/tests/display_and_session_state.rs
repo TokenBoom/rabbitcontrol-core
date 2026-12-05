@@ -240,6 +240,12 @@ fn switch_display_and_virtual_display_preserve_accurate_display_hidpi_and_auto_h
             refinement_caps: None,
             pref: crate::codec_selector::CodecSelectionPref::OfficeClear,
             supports_ext_codec_flags: true,
+            supports_window_mode: false,
+            max_window_streams: 0,
+            supports_unicode_text_input: false,
+            supports_app_audio: false,
+            supports_window_notifications: false,
+            supports_window_file_drop: false,
         },
     );
     let _ = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
@@ -687,6 +693,12 @@ fn detach_outcome_replaced_resets_display_and_auto_hidpi_state() {
                 refinement_caps: None,
                 pref: crate::codec_selector::CodecSelectionPref::OfficeClear,
                 supports_ext_codec_flags: true,
+                supports_window_mode: false,
+                max_window_streams: 0,
+                supports_unicode_text_input: false,
+                supports_app_audio: false,
+                supports_window_notifications: false,
+                supports_window_file_drop: false,
             })
             .unwrap(),
         )
@@ -1431,6 +1443,12 @@ fn set_stream_hevc_upgrade_syncs_codec_negotiator_manual_pref() {
             refinement_caps: None,
             pref: crate::codec_selector::CodecSelectionPref::Auto,
             supports_ext_codec_flags: true,
+            supports_window_mode: false,
+            max_window_streams: 0,
+            supports_unicode_text_input: false,
+            supports_app_audio: false,
+            supports_window_notifications: false,
+            supports_window_file_drop: false,
         },
     );
     let after_caps = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
@@ -1841,6 +1859,12 @@ fn client_media_caps_emits_adaptive_caps_when_ceiling_matches_cur_and_clamped_se
             refinement_caps: None,
             pref: crate::codec_selector::CodecSelectionPref::Auto,
             supports_ext_codec_flags: true,
+            supports_window_mode: false,
+            max_window_streams: 0,
+            supports_unicode_text_input: false,
+            supports_app_audio: false,
+            supports_window_notifications: false,
+            supports_window_file_drop: false,
         },
     );
     let caps1 = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {

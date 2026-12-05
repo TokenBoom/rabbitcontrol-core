@@ -23,14 +23,24 @@
 //! （[`HostPipeline::set_clock`]），不信任后端内部时钟。未注入时钟时
 //! 退化为 `now_us`（分段退化为 0，诚实可解释）。
 
+mod diag;
 mod encode_loop;
 
-use crate::{select_all, DiffMode, PipelineConfig};
+#[cfg(test)]
+pub(crate) use diag::effective_host_target_latency_us;
+pub use diag::{HostComputeBweSnapshot, HostPipelineDiagSnapshot, HostPipelineOptions};
+
+use crate::window::SharedWake;
+use crate::{select_all, select_window_encoder, DiffMode, PipelineConfig};
+use diag::{
+    effective_host_target_latency_us as compute_target_latency_us, join_with_timeout,
+    ThreadExitSignal,
+};
 #[cfg(test)]
 use encode_loop::run_pipelined_encode_loop;
 use encode_loop::{
-    drain_enc_cmds, run_capture_rebuild, run_pipelined_encode_loop_with_idr, send_cap_ctrl_msg,
-    send_done_or_stop, signal_wake, CapCmd, CapMailbox, CapMsg, EncCmd, EncodeDone, EncodeReq,
+    signal_wake, spawn_capture_thread, spawn_encode_thread, CapCmd, CapMailbox, CapMsg, EncCmd,
+    EncodeDone, EncodeReq,
 };
 use rc_capture::{
     CaptureBackend, CaptureDiagCounters, CaptureDiagSnapshot, CapturedFrame, FrameTexture,
@@ -39,13 +49,15 @@ use rc_capture::{
 use rc_diff::{DiffResult, TileDiff};
 use rc_fec::FecConfig;
 use rc_net::fec_adapter::FecSender;
-use rc_proto::{split_frame_with_wire_seq, HeaderFlags, MediaHeader, HEADER_LEN};
+use rc_proto::{
+    split_frame_with_wire_seq_and_stream, HeaderFlags, MediaHeader, DESKTOP_STREAM_ID, HEADER_LEN,
+};
 use rc_sched::{Decision, DropReason, Scheduler, SchedulerConfig, SchedulerStats};
 use rc_trace::{Mark, Outcome, TraceCollector};
 use rc_types::{Error, FrameKind, Result, Timestamp};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// 采集恢复重建失败后的有界重试退避间隔（冷路径，不影响正常出帧热路径）。
@@ -54,98 +66,13 @@ const CAPTURE_REBUILD_RETRY_BACKOFF: Duration = Duration::from_millis(500);
 /// `HostPipeline::shutdown()` / `stop_capture()` 等待工作线程退出的默认有界超时。
 const DEFAULT_SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_millis(1_500);
 
-/// 轻量线程退出完成信号（用于有界 `join_with_timeout`，零忙等且覆盖正常退出与 unwind）。
-struct ThreadExitSignal {
-    done: Mutex<bool>,
-    cvar: Condvar,
-}
-
-impl ThreadExitSignal {
-    fn new() -> Self {
-        Self {
-            done: Mutex::new(false),
-            cvar: Condvar::new(),
-        }
-    }
-
-    fn mark_exited(&self) {
-        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
-        *done = true;
-        self.cvar.notify_all();
-    }
-
-    fn wait_timeout(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now().checked_add(timeout);
-        let mut guard = self.done.lock().unwrap_or_else(|e| e.into_inner());
-        while !*guard {
-            let Some(deadline) = deadline else {
-                guard = self
-                    .cvar
-                    .wait_while(guard, |done| !*done)
-                    .unwrap_or_else(|e| e.into_inner());
-                continue;
-            };
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                return false;
-            }
-            let (next_guard, res) = self
-                .cvar
-                .wait_timeout_while(guard, rem, |done| !*done)
-                .unwrap_or_else(|e| e.into_inner());
-            guard = next_guard;
-            if *guard {
-                return true;
-            }
-            if res.timed_out() {
-                return false;
-            }
-        }
-        true
-    }
-}
-
-/// RAII 线程退出守卫：作为工作线程体首个局部绑定，确保在 `encoder`/`capture` 析构完成后
-/// （包括正常退出与 panic unwind）再置位退出信号并唤醒等待方。
-struct ThreadExitGuard {
-    signal: Arc<ThreadExitSignal>,
-}
-
-impl ThreadExitGuard {
-    fn new(signal: Arc<ThreadExitSignal>) -> Self {
-        Self { signal }
-    }
-}
-
-impl Drop for ThreadExitGuard {
-    fn drop(&mut self) {
-        self.signal.mark_exited();
-    }
-}
-
-/// 在有界超时内等待工作线程发出退出完成信号并 `join()`；超时则打印诊断日志并分离线程。
-fn join_with_timeout(
-    handle: std::thread::JoinHandle<()>,
-    done: &ThreadExitSignal,
-    timeout: Duration,
-    name: &str,
-) -> bool {
-    if done.wait_timeout(timeout) {
-        let _ = handle.join();
-        true
-    } else {
-        eprintln!(
-            "[rc-pipeline] {name} shutdown join timed out after {}ms; detaching thread",
-            timeout.as_millis()
-        );
-        drop(handle);
-        false
-    }
-}
-
 /// 被控端管线。
 pub struct HostPipeline {
     cfg: PipelineConfig,
+    /// 媒体包头流标识（`0` = 全屏桌面，`1..=255` = 单应用窗口流）。
+    stream_id: u8,
+    /// 可选连接级全局单调 `frame_seq` 分配器（与全屏及其他窗口流共享，防热切序号归零失明）。
+    shared_frame_seq: Option<Arc<AtomicU64>>,
     trace: TraceCollector,
     diff: TileDiff,
     sched: Scheduler,
@@ -194,7 +121,9 @@ pub struct HostPipeline {
     /// 锚在别处（如首个数据报产出）会把管线延迟整体吃进零点偏移。
     first_capture: Option<std::time::Instant>,
     /// 事件唤醒信号（采集帧到达或编码完成时递增并 notify），消除调用方轮询 sleep 延迟。
-    wake: Arc<(Mutex<u64>, Condvar)>,
+    wake: SharedWake,
+    /// 可选附加外部连接级共享唤醒信号（供工厂构造后由会话层无锁挂载）。
+    external_wake: Arc<OnceLock<SharedWake>>,
     /// 最近一次 `tick()` 开始前观测到的事件代次（防丢失唤醒）。
     last_wake_gen: u64,
     /// 当前采集失效/挂起原因（正常采集时为 `None`，挂起/重建期间为 `Some`）。
@@ -226,91 +155,12 @@ pub struct HostPipeline {
     enc_req_rejected: u64,
     /// 实际编码并封包发出的 IDR 关键帧数（累计）。
     idr_sent: u64,
+    /// 最近一次实际编码并封包发出的 IDR 帧序号（供单应用窗口 `WindowIdrAck` 对账）。
+    last_idr_frame_seq: Option<u64>,
     /// 累计编码输出字节数。
     enc_bytes_sum: u64,
     /// 本诊断窗口内观测到的最大单帧编码字节数（`diag_snapshot` 读取时清零）。
     enc_frame_bytes_max: AtomicU64,
-}
-
-/// 被控端管线 1Hz 帧级对账诊断快照。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct HostPipelineDiagSnapshot {
-    /// 采集层诊断计数（SCK 回调 / 过滤 / 邮箱覆盖 / 交付）。
-    pub capture: CaptureDiagSnapshot,
-    /// `CapMailbox` 交接单槽覆盖帧数。
-    pub cap_mailbox_overwrites: u64,
-    /// 传输层队列背压导致的编码前跳过帧数。
-    pub tx_backpressure_drops: u64,
-    /// 调度器核心统计（不含 `tx_backpressure_drops`，各项互不重叠）。
-    pub sched_raw: SchedulerStats,
-    /// 编码请求通道拒绝次数。
-    pub enc_req_rejected: u64,
-    /// 编码成功并封包交付发送的帧数。
-    pub enc_done_ok: u64,
-    /// 编码完成后被调度器判定无效丢弃的帧数。
-    pub enc_done_dropped_post: u64,
-    /// 编码器报错/超时/丢帧次数。
-    pub enc_done_err: u64,
-    /// 实际编码并封包发出的 IDR 关键帧数。
-    pub idr_sent: u64,
-    /// 累计编码输出总字节数。
-    pub enc_bytes_sum: u64,
-    /// 自上次快照以来观测到的最大单帧编码字节数。
-    pub enc_frame_bytes_max_window: u64,
-    /// 当前在途编码帧数。
-    pub in_flight_len: usize,
-}
-
-/// 被控端管线供算力自适应控制面（Compute-BWE）使用的纯只读单调计数快照。
-///
-/// 全部计数字段在单个 [`HostPipeline`] 生命周期内严格单调不减，且通过
-/// [`HostPipeline::compute_bwe_snapshot`] 读取时零副作用（绝不清零
-/// `enc_frame_bytes_max` 等 1Hz 调试日志窗口统计，且全程无锁）。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct HostComputeBweSnapshot {
-    /// 采集端（如 SCK）单槽邮箱旧帧覆盖累计计数（与 `CaptureDiagSnapshot::mailbox_overwrites` 同源）。
-    pub sck_overwritten: u64,
-    /// 管线 `CapMailbox` 单槽交接邮箱旧帧覆盖累计计数。
-    pub cap_mailbox_overwrites: u64,
-    /// 调度器原始接收帧总数（不含 `tx_backpressure_drops`，与 `diag_snapshot().sched_raw.captured` 同源）。
-    pub sched_captured: u64,
-    /// 调度器因重复帧丢弃累计计数（与 `diag_snapshot().sched_raw.dropped_repeat` 同源）。
-    pub sched_dropped_repeat: u64,
-    /// 调度器因编码在途预算满丢弃累计计数（仅算力侧背压，不含 `tx_backpressure_drops`）。
-    pub sched_dropped_budget: u64,
-    /// 调度器因超期丢弃累计计数（与 `diag_snapshot().sched_raw.dropped_stale` 同源）。
-    pub sched_dropped_stale: u64,
-    /// 编码完成并成功封包帧数（累计）。
-    pub enc_done_ok: u64,
-    /// 编码器实时过载主动丢帧数（`Error::EncoderDroppedFrame` 累计，独立于硬错误熔断计数）。
-    pub enc_done_dropped_overload: u64,
-    /// 传输层队列背压导致的编码前跳过非 IDR 帧数（仅网络侧背压，与 `sched_dropped_budget` 互斥）。
-    pub tx_backpressure_drops: u64,
-    /// 当前采集是否处于挂起/待恢复态（如锁屏、熄屏或重建退避期）。
-    pub is_capture_suspended: bool,
-}
-
-/// 高分物理像素流（`> 2.6M px`，如 `3024×1964` / `3456×2234` / `3840×2160`）在硬件 3-deep 流水线下
-/// P95/Max 单帧编码耗时约 23–35ms；适度放宽调度 deadline 至 45ms 避免假阳性超时触发 IDR 风暴，
-/// 同时 `<= 2.6M px`（1080p/1200p/逻辑 Retina）严格维持原始 22ms 红线不变。
-pub(crate) const HIGH_RES_HOST_TARGET_LATENCY_US: u32 = 45_000;
-/// 触发高分物理像素流 deadline 放宽的像素阈值（> 2.6M 像素）。
-pub(crate) const HIGH_RES_PIXEL_THRESHOLD: u64 = 2_600_000;
-
-/// 按流分辨率计算被控端调度器的有效单帧 deadline 预算（微秒）。
-pub(crate) const fn effective_host_target_latency_us(
-    resolution: rc_types::Resolution,
-    target_latency_us: u32,
-) -> u32 {
-    let pixels = (resolution.width as u64) * (resolution.height as u64);
-    if pixels > HIGH_RES_PIXEL_THRESHOLD
-        && target_latency_us > 0
-        && target_latency_us < HIGH_RES_HOST_TARGET_LATENCY_US
-    {
-        HIGH_RES_HOST_TARGET_LATENCY_US
-    } else {
-        target_latency_us
-    }
 }
 
 impl HostPipeline {
@@ -323,6 +173,58 @@ impl HostPipeline {
             labels.capture, labels.encoder
         );
         Self::with_backends(cfg, capture, encoder)
+    }
+
+    /// 由外部窗口采集后端构造单应用窗口管线（`stream_id` 必须为 `1..=255`）。
+    ///
+    /// 自动选用单应用窗口编码器（[`select_window_encoder`]），并注入窗口 `stream_id`、连接级全局单调
+    /// `shared_frame_seq` 与可选共享唤醒信号 `shared_wake`。
+    pub fn new_window_pipeline(
+        cfg: PipelineConfig,
+        stream_id: u8,
+        capture: Box<dyn CaptureBackend>,
+        shared_frame_seq: Arc<AtomicU64>,
+        shared_wake: Option<SharedWake>,
+    ) -> Result<Self> {
+        cfg.validate()?;
+        let encoder = select_window_encoder(&cfg)?;
+        Self::new_window_pipeline_with_encoder(
+            cfg,
+            stream_id,
+            capture,
+            encoder,
+            false,
+            shared_frame_seq,
+            shared_wake,
+        )
+    }
+
+    /// 同 [`Self::new_window_pipeline`]，允许显式注入编码后端与假采集节流开关。
+    pub fn new_window_pipeline_with_encoder(
+        cfg: PipelineConfig,
+        stream_id: u8,
+        capture: Box<dyn CaptureBackend>,
+        encoder: Box<dyn rc_encode::Encoder>,
+        pace_capture: bool,
+        shared_frame_seq: Arc<AtomicU64>,
+        shared_wake: Option<SharedWake>,
+    ) -> Result<Self> {
+        if stream_id == DESKTOP_STREAM_ID {
+            return Err(Error::InvalidConfig(
+                "window pipeline stream_id must be in 1..=255 (0 is reserved for desktop)".into(),
+            ));
+        }
+        Self::with_backends_options(
+            cfg,
+            capture,
+            encoder,
+            HostPipelineOptions {
+                stream_id,
+                pace_capture,
+                shared_frame_seq: Some(shared_frame_seq),
+                shared_wake,
+            },
+        )
     }
 
     /// 注入指定后端（测试 / 会话层显式控制）。
@@ -345,6 +247,24 @@ impl HostPipeline {
         encoder: Box<dyn rc_encode::Encoder>,
         pace_capture: bool,
     ) -> Result<Self> {
+        Self::with_backends_options(
+            cfg,
+            capture,
+            encoder,
+            HostPipelineOptions {
+                pace_capture,
+                ..HostPipelineOptions::default()
+            },
+        )
+    }
+
+    /// 同 [`Self::with_backends_paced`]，支持注入 `stream_id`、共享 `frame_seq` 分配器与共享唤醒通知。
+    pub fn with_backends_options(
+        cfg: PipelineConfig,
+        capture: Box<dyn CaptureBackend>,
+        encoder: Box<dyn rc_encode::Encoder>,
+        opts: HostPipelineOptions,
+    ) -> Result<Self> {
         cfg.validate()?;
         let still_source = capture.still_snapshot_source();
         let capture_diag = capture.diag_counters();
@@ -365,23 +285,21 @@ impl HostPipeline {
             // 铁律 1（Q3）：<120fps（含 60/90fps）严格维持在途上限 2；120..=240fps / >240fps 适度放宽到 3 / 4，
             // 避免 120/240/380fps 高分高刷下利特尔法则被双槽阻塞，同时总排队仍严格有界。
             max_in_flight,
-            target_latency_us: effective_host_target_latency_us(
-                cfg.resolution,
-                cfg.target_latency_us,
-            ),
+            target_latency_us: compute_target_latency_us(cfg.resolution, cfg.target_latency_us),
             ..SchedulerConfig::default()
         };
         let sched = Scheduler::new(sched_cfg)
             .map_err(|e| Error::InvalidConfig(format!("scheduler config: {e}")))?;
 
         // ── 采集线程 ──────────────────────────────────────────
-        // 单槽交接邮箱（Q3 队列上限 ≤1）：
-        // - 实时硬件源（`is_realtime_source() == true` 或 GPU 纹理帧且 `!pace`）：
-        //   直接覆盖未消费旧帧并立即释放旧纹理句柄，消除 2–3 帧陈旧排队与池耗尽；
-        // - 逻辑时钟假后端（`pace == true` 或非实时 CPU 源）：保持原有单槽背压语义。
-        let wake = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let wake = opts
+            .shared_wake
+            .unwrap_or_else(|| Arc::new((Mutex::new(0u64), Condvar::new())));
+        let external_wake = Arc::new(OnceLock::new());
         let cap_wake = Arc::clone(&wake);
         let enc_wake = Arc::clone(&wake);
+        let cap_ext_wake = Arc::clone(&external_wake);
+        let enc_ext_wake = Arc::clone(&external_wake);
         let cap_space = Arc::new((Mutex::new(0u64), Condvar::new()));
         let cap_space_tx = Arc::clone(&cap_space);
         let cap_mailbox = Arc::new(CapMailbox::new());
@@ -392,152 +310,26 @@ impl HostPipeline {
         let cap_exit = Arc::new(ThreadExitSignal::new());
         let cap_exit_tx = Arc::clone(&cap_exit);
         let fps = cfg.fps;
-        let pace = pace_capture;
+        let pace = opts.pace_capture;
         let realtime_capture_source = capture.is_realtime_source();
-        let cap_handle = std::thread::Builder::new()
-            .name("rc-host-capture".into())
-            .spawn(move || {
-                // 严格按声明逆序 drop：先绑定 `_exit_guard`，再将 `capture` 移入局部绑定，
-                // 确保 `capture` 完全析构之后才触发 `ThreadExitGuard::drop` 通知退出完成。
-                let _exit_guard = ThreadExitGuard::new(cap_exit_tx);
-                let mut capture = capture;
-                let timeout = Duration::from_millis(16); // C10
-                let interval = Duration::from_micros(u64::from(1_000_000u32 / fps.max(1)));
-                let mut next_emit = std::time::Instant::now();
-                let mut invalidated = false;
-                while !stop_flag.load(Ordering::Acquire) {
-                    // 失效/挂起态：不空转也不重复刷屏 Invalidated，阻塞等待调用方发 Rebuild。
-                    if invalidated {
-                        match cmd_rx.recv_timeout(Duration::from_millis(20)) {
-                            Ok(CapCmd::Rebuild) => {
-                                if !run_capture_rebuild(
-                                    capture.as_mut(),
-                                    &mut invalidated,
-                                    &cap_mailbox_tx,
-                                    &stop_flag,
-                                    &cap_wake,
-                                ) {
-                                    return;
-                                }
-                            }
-                            Err(RecvTimeoutError::Timeout) => {}
-                            Err(RecvTimeoutError::Disconnected) => return,
-                        }
-                        continue;
-                    }
-                    // 处理重建命令（非阻塞；无命令继续采集）。
-                    if let Ok(CapCmd::Rebuild) = cmd_rx.try_recv() {
-                        if !run_capture_rebuild(
-                            capture.as_mut(),
-                            &mut invalidated,
-                            &cap_mailbox_tx,
-                            &stop_flag,
-                            &cap_wake,
-                        ) {
-                            return;
-                        }
-                        continue;
-                    }
-                    match capture.next_frame(timeout) {
-                        Ok(Some(frame)) => {
-                            let dirty_rects = capture.last_dirty_rects().to_vec();
-                            let overwrite_stale = !pre_encoded_passthrough
-                                && !pace
-                                && (realtime_capture_source
-                                    || !matches!(frame.texture, FrameTexture::Cpu(_)));
-                            if !cap_mailbox_tx.push_frame(
-                                Box::new(frame),
-                                dirty_rects,
-                                overwrite_stale,
-                                &stop_flag,
-                                &cap_space_tx,
-                                &cap_wake,
-                            ) {
-                                return;
-                            }
-                            if pace {
-                                next_emit += interval;
-                                let mut now = std::time::Instant::now();
-                                if next_emit + interval * 2 < now {
-                                    // 仅在极端调度卡顿落后超 2 帧时重锚，避免单次微抖动拖垮长时均帧率。
-                                    next_emit = now;
-                                }
-                                while next_emit > now && !stop_flag.load(Ordering::Acquire) {
-                                    let rem = next_emit - now;
-                                    if rem > Duration::from_millis(2) {
-                                        // 分片短睡（≤2ms）规避 macOS XNU 定时器合并把 16.7ms 拉长至 ~40ms，
-                                        // 同时使 stop_capture() 能在 ≤2ms 内及时退出。
-                                        std::thread::sleep(
-                                            (rem - Duration::from_millis(1))
-                                                .min(Duration::from_millis(2)),
-                                        );
-                                    } else if rem > Duration::from_micros(300) {
-                                        std::thread::sleep(Duration::from_micros(200));
-                                    } else {
-                                        std::thread::yield_now();
-                                    }
-                                    now = std::time::Instant::now();
-                                }
-                            }
-                        }
-                        Ok(None) => {
-                            // C1/P1：无变化，但若后端上报了挂起/失效（如锁屏/熄屏），发一次通知并切入待重建态。
-                            if let Some(reason) = capture.poll_invalidation() {
-                                invalidated = true;
-                                if !send_cap_ctrl_msg(
-                                    CapMsg::Invalidated(reason),
-                                    &cap_mailbox_tx,
-                                    &stop_flag,
-                                    &cap_wake,
-                                ) {
-                                    return;
-                                }
-                                if !reason.is_recoverable() {
-                                    return;
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            let reason = capture.poll_invalidation().unwrap_or_else(|| {
-                                if !e.is_fatal() {
-                                    rc_capture::InvalidationReason::AccessLost
-                                } else {
-                                    rc_capture::InvalidationReason::Unknown
-                                }
-                            });
-                            let recoverable = !e.is_fatal() && reason.is_recoverable();
-                            let effective_reason = if recoverable {
-                                reason
-                            } else {
-                                rc_capture::InvalidationReason::Unknown
-                            };
-                            invalidated = true;
-                            if !send_cap_ctrl_msg(
-                                CapMsg::Invalidated(effective_reason),
-                                &cap_mailbox_tx,
-                                &stop_flag,
-                                &cap_wake,
-                            ) {
-                                return;
-                            }
-                            if !recoverable {
-                                return;
-                            }
-                        }
-                    }
-                }
-            })
-            .map_err(|e| Error::InvalidConfig(format!("spawn capture thread: {e}")))?;
+        let cap_handle = spawn_capture_thread(
+            capture,
+            cap_mailbox_tx,
+            cmd_rx,
+            stop_flag,
+            cap_space_tx,
+            cap_wake,
+            cap_ext_wake,
+            cap_exit_tx,
+            fps,
+            pace,
+            pre_encoded_passthrough,
+            realtime_capture_source,
+        )?;
 
         // ── 编码线程 ──────────────────────────────────────────
-        // 请求通道容量 = max_in_flight(2) + 孤儿余量(2)：调度器驱逐在途帧
-        // 时只释放自己的槽位，受害帧的编码请求仍占物理槽位直到完成。
-        // 余量不足会让后续合法提交 try_send 假满（受害帧完成时由
-        // `on_encoded == false` 识别并丢弃产出）。
         let (req_tx, req_rx) = sync_channel::<Mutex<Option<EncodeReq>>>(max_in_flight + 2);
         let (done_tx, done_rx) = sync_channel::<EncodeDone>(max_in_flight * 2 + 4);
-        // 命令通道（M2-10）：有界容量 8——满即向上报错而不无界堆积，
-        // 对齐 rc-net URGENT_QUEUE_CAPACITY 的有界通道纪律。
         let (enc_cmd_tx, enc_cmd_rx) = sync_channel::<EncCmd>(8);
         let enc_idr_pending = Arc::new(AtomicBool::new(false));
         let enc_idr_flag = Arc::clone(&enc_idr_pending);
@@ -545,94 +337,27 @@ impl HostPipeline {
         let enc_flag = Arc::clone(&enc_stop);
         let enc_exit = Arc::new(ThreadExitSignal::new());
         let enc_exit_tx = Arc::clone(&enc_exit);
-        let enc_handle = std::thread::Builder::new()
-            .name("rc-host-encode".into())
-            .spawn(move || {
-                // 严格按声明逆序 drop：先绑定 `_exit_guard`，再将 `encoder` 移入局部绑定，
-                // 确保 `encoder`（如 VideoToolbox 会话）完全析构之后才通知退出完成。
-                let _exit_guard = ThreadExitGuard::new(enc_exit_tx);
-                let mut encoder = encoder;
-                crate::promote_current_thread_qos();
-
-                let enc_idr_opt = pre_encoded_passthrough.then_some(enc_idr_flag.as_ref());
-                if encoder.supports_pipelined_encode() {
-                    run_pipelined_encode_loop_with_idr(
-                        encoder.as_mut(),
-                        &req_rx,
-                        &done_tx,
-                        &enc_cmd_rx,
-                        enc_idr_opt,
-                        &enc_flag,
-                        &enc_wake,
-                        max_in_flight,
-                    );
-                    return;
-                }
-                let mut req_disconnected = false;
-                while !enc_flag.load(Ordering::Acquire) {
-                    // 每轮迭代先应用命令（含 5ms 超时醒来后的轮次：
-                    // 空闲时命令最迟 5ms 生效）。
-                    drain_enc_cmds(encoder.as_mut(), &enc_cmd_rx, enc_idr_opt);
-                    match req_rx.recv_timeout(Duration::from_millis(5)) {
-                        Ok(slot) => {
-                            if enc_flag.load(Ordering::Acquire) {
-                                break;
-                            }
-                            let req = slot.lock().expect("req lock").take();
-                            if let Some(r) = req {
-                                let out = encoder.encode(&r.frame, r.force_idr, r.deadline);
-                                let msg = match out {
-                                    Ok(f) => EncodeDone::Ok {
-                                        seq: r.seq,
-                                        capture_ts: r.frame.timestamp,
-                                        frame: f,
-                                    },
-                                    Err(e) => EncodeDone::Err { seq: r.seq, err: e },
-                                };
-                                if !send_done_or_stop(&done_tx, msg, &enc_flag, &enc_wake) {
-                                    return;
-                                }
-                            }
-                        }
-                        Err(RecvTimeoutError::Timeout) => continue,
-                        Err(RecvTimeoutError::Disconnected) => {
-                            req_disconnected = true;
-                            break;
-                        }
-                    }
-                }
-                // 仅在自然源流断开且非显式停机时排空剩余命令与请求（P2：每帧都要有结局）；
-                // 显式 `shutdown()`（`enc_flag == true`）直接快速收尾退出，不再向编码器提交新帧。
-                if req_disconnected && !enc_flag.load(Ordering::Acquire) {
-                    drain_enc_cmds(encoder.as_mut(), &enc_cmd_rx, enc_idr_opt);
-                    while let Ok(slot) = req_rx.try_recv() {
-                        if enc_flag.load(Ordering::Acquire) {
-                            break;
-                        }
-                        if let Some(r) = slot.lock().expect("req lock").take() {
-                            let out = encoder.encode(&r.frame, r.force_idr, r.deadline);
-                            let msg = match out {
-                                Ok(f) => EncodeDone::Ok {
-                                    seq: r.seq,
-                                    capture_ts: r.frame.timestamp,
-                                    frame: f,
-                                },
-                                Err(e) => EncodeDone::Err { seq: r.seq, err: e },
-                            };
-                            if !send_done_or_stop(&done_tx, msg, &enc_flag, &enc_wake) {
-                                break;
-                            }
-                        }
-                    }
-                }
-            })
-            .map_err(|e| Error::InvalidConfig(format!("spawn encode thread: {e}")))?;
+        let enc_handle = spawn_encode_thread(
+            encoder,
+            req_rx,
+            done_tx,
+            enc_cmd_rx,
+            enc_idr_flag,
+            enc_flag,
+            enc_wake,
+            enc_ext_wake,
+            enc_exit_tx,
+            pre_encoded_passthrough,
+            max_in_flight,
+        )?;
 
         Ok(Self {
             diff: TileDiff::with_defaults(),
             trace: TraceCollector::new(cfg.trace_capacity),
             sched,
             cfg,
+            stream_id: opts.stream_id,
+            shared_frame_seq: opts.shared_frame_seq,
             cap_mailbox,
             cap_cmd: cmd_tx,
             cap_stop,
@@ -658,6 +383,7 @@ impl HostPipeline {
             pace_capture: pace,
             first_capture: None,
             wake,
+            external_wake,
             last_wake_gen: 0,
             capture_invalidation: None,
             rebuild_retry_at: None,
@@ -673,9 +399,55 @@ impl HostPipeline {
             enc_done_dropped_overload: 0,
             enc_req_rejected: 0,
             idr_sent: 0,
+            last_idr_frame_seq: None,
             enc_bytes_sum: 0,
             enc_frame_bytes_max: AtomicU64::new(0),
         })
+    }
+
+    /// 本管线使用的流标识（`0` = 全屏桌面，`1..=255` = 单应用窗口流）。
+    pub fn stream_id(&self) -> u8 {
+        self.stream_id
+    }
+
+    /// 注入连接级全局单调 `frame_seq` 分配器（用于工厂构造后的全屏流与多窗口流统一编号）。
+    pub fn set_shared_frame_seq(&mut self, shared_frame_seq: Arc<AtomicU64>) {
+        self.shared_frame_seq = Some(shared_frame_seq);
+    }
+
+    /// 本管线是否已接入连接级全局 `frame_seq` 分配器。
+    pub fn uses_shared_frame_seq(&self) -> bool {
+        self.shared_frame_seq.is_some()
+    }
+
+    /// 附加连接级共享唤醒信号（若与当前内部 `wake` 相同则无操作；供工厂构造后的全屏流挂载）。
+    pub fn attach_shared_wake(&mut self, wake: SharedWake) {
+        if !Arc::ptr_eq(&self.wake, &wake) {
+            let _ = self.external_wake.set(wake);
+        }
+    }
+
+    /// 获取本管线内部事件唤醒信号句柄。
+    pub fn wake_handle(&self) -> SharedWake {
+        Arc::clone(&self.wake)
+    }
+
+    /// 最近一次实际编码并封包发出的 IDR 帧序号。
+    pub fn last_idr_frame_seq(&self) -> Option<u64> {
+        self.last_idr_frame_seq
+    }
+
+    /// 是否存在尚未编出的待发 IDR 请求（`pending_idr` 或 `idr_in_flight`）。
+    pub fn is_idr_pending(&self) -> bool {
+        self.pending_idr || self.idr_in_flight.is_some()
+    }
+
+    fn alloc_frame_seq(&mut self) -> rc_types::FrameSeq {
+        if let Some(shared) = self.shared_frame_seq.as_ref() {
+            rc_types::FrameSeq(shared.fetch_add(1, Ordering::Relaxed))
+        } else {
+            self.sched.alloc_seq()
+        }
     }
 
     /// 注入会话时钟（微秒，与帧 `timestamp` 同基准）。见模块文档。
@@ -768,6 +540,7 @@ impl HostPipeline {
                     if frame.is_keyframe {
                         self.no_idr_yet = false;
                         self.idr_sent = self.idr_sent.saturating_add(1);
+                        self.last_idr_frame_seq = Some(seq.0);
                     }
                     let extra_flags = HeaderFlags::empty().with_codec(self.cfg.codec);
                     let fec_loss_rate =
@@ -784,10 +557,11 @@ impl HostPipeline {
                     };
                     let wire_seq = self.next_wire_seq;
                     self.next_wire_seq = self.next_wire_seq.wrapping_add(1);
-                    let datagrams = split_frame_with_wire_seq(
+                    let datagrams = split_frame_with_wire_seq_and_stream(
                         seq,
                         frame.kind,
                         extra_flags,
+                        self.stream_id,
                         capture_ts,
                         encode_done_ts,
                         0,
@@ -874,10 +648,9 @@ impl HostPipeline {
                                 Some(Instant::now() + CAPTURE_REBUILD_RETRY_BACKOFF);
                         }
                     } else {
-                        return Err(Error::Capture {
-                            recoverable: false,
-                            msg: format!("fatal invalidation: {reason:?}"),
-                        });
+                        return Err(
+                            reason.to_capture_error(format!("fatal invalidation: {reason:?}"))
+                        );
                     }
                 }
                 CapMsg::RebuildFailed(reason) => {
@@ -1251,7 +1024,7 @@ impl HostPipeline {
             && self.tx_queue_congested
         {
             self.tx_backpressure_drops = self.tx_backpressure_drops.saturating_add(1);
-            let seq = self.sched.alloc_seq();
+            let seq = self.alloc_frame_seq();
             let f = self.trace.begin(seq);
             f.mark(Mark::Captured, frame.timestamp);
             f.mark(Mark::Diffed, Timestamp(now_us));
@@ -1259,7 +1032,7 @@ impl HostPipeline {
             return Ok(None);
         }
         let is_repeat = self.judge_repeat(&frame);
-        let seq = self.sched.alloc_seq();
+        let seq = self.alloc_frame_seq();
         {
             // 坑 3：Captured 打内容变化时刻，不是采集返回时刻。
             let f = self.trace.begin(seq);

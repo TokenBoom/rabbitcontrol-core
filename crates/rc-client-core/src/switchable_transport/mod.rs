@@ -167,8 +167,16 @@ impl Transport for SwitchableTransport {
         self.active.tx_queued_bytes()
     }
 
+    fn tx_queued_bytes_for_stream(&self, layer_id: u8) -> usize {
+        self.active.tx_queued_bytes_for_stream(layer_id)
+    }
+
     fn tx_queued_idr_bytes(&self) -> usize {
         self.active.tx_queued_idr_bytes()
+    }
+
+    fn tx_queued_idr_bytes_for_stream(&self, layer_id: u8) -> usize {
+        self.active.tx_queued_idr_bytes_for_stream(layer_id)
     }
 
     fn tx_dropped_datagrams(&self) -> u64 {

@@ -68,10 +68,16 @@ impl FecSender {
             return out;
         }
 
-        let is_idr = out
-            .first()
-            .and_then(|p| MediaHeader::parse(p).ok())
-            .is_some_and(|h| h.flags.is_idr());
+        let first_hdr = out.first().and_then(|p| MediaHeader::parse(p).ok());
+        let is_idr = first_hdr.is_some_and(|h| h.flags.is_idr());
+        let layer_id = first_hdr
+            .map(|h| h.layer_id)
+            .or_else(|| {
+                out.first()
+                    .filter(|p| p.len() >= HEADER_LEN && p[0..4] == MAGIC.to_le_bytes())
+                    .map(|p| p[27])
+            })
+            .unwrap_or(0);
         // IDR 帧跨 150–300 包，采用跨步交织（Stride Interleaving）抗 Wi-Fi AP / 广域网连续多包尾丢：
         // - 将相邻数据包分散到 `stride = 8` 个独立 XOR 组（零额外带宽即可扛住连续 8 包突发尾丢）；
         // - 0–3% 丢包下维持 `<1%:10, 1–3%:8`（10%–12.5% 轻量冗余），不膨胀 LAN / 轻丢包 IDR；
@@ -160,7 +166,7 @@ impl FecSender {
                         f.set(HF::PARITY);
                         f
                     },
-                    layer_id: 0,
+                    layer_id,
                     payload_len: parity.len() as u16,
                     wire_seq: 0,
                 };
@@ -255,6 +261,8 @@ fn partition_fec_chunks(n: usize, block_size: usize, min_g: usize) -> Vec<(usize
 struct GroupEntry {
     /// 属于哪一帧（组号回绕时用于消歧，坑 7）
     seq: u64,
+    /// 所属媒体流标识（`0` = 全屏，`1..=255` = 窗口流），确保多流隔离不串扰。
+    layer_id: u8,
     /// 子组在整帧内的起始全局分片序号（由冗余包 `capture_ts.0` 携带）
     start_idx: Option<usize>,
     /// 子组内分片的全局序号步长（由冗余包 `encode_done_ts.0` 携带，`0` 或 `1` 表示步长 1）
@@ -303,17 +311,22 @@ impl FecReceiver {
     pub fn observe(&mut self, header: &MediaHeader, payload: &[u8]) {
         let group = header.fec_group;
         let seq = header.frame_seq.0;
+        let layer_id = header.layer_id;
 
         if header.flags.is_parity() && header.packet_cnt == 0 {
             return;
         }
 
         let entries = self.groups.entry(group).or_default();
-        let entry = match entries.iter_mut().find(|e| e.seq == seq) {
+        let entry = match entries
+            .iter_mut()
+            .find(|e| e.seq == seq && e.layer_id == layer_id)
+        {
             Some(e) => e,
             None => {
                 entries.push(GroupEntry {
                     seq,
+                    layer_id,
                     start_idx: None,
                     stride: 1,
                     chunk_len: None,
@@ -458,289 +471,5 @@ impl std::fmt::Debug for FecReceiver {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use rc_proto::split_frame;
-    use rc_types::FrameKind;
-
-    /// 5 片、每片 100B 的帧分片（450B 负载 → 4×100 + 50，最后一片短，
-    /// 正好覆盖「恢复后需要按 payload_len 截断」的路径）。
-    fn frame_packets(seq: u64) -> Vec<Vec<u8>> {
-        let payload: Vec<u8> = (0..450u32).map(|i| (i % 251) as u8).collect();
-        split_frame(
-            FrameSeq(seq),
-            FrameKind::Idr,
-            Timestamp(10),
-            Timestamp(20),
-            0,
-            &payload,
-            100,
-        )
-    }
-
-    #[test]
-    fn fec_wraps_frame_with_parity() {
-        let mut s = FecSender::new(FecConfig::default());
-        let pkts = frame_packets(1);
-        assert_eq!(pkts.len(), 5, "450B / 100B 片 = 5 片");
-
-        let out = s.wrap_frame(FrameSeq(1), pkts.clone(), 0.03);
-        assert_eq!(out.len(), 6, "5 数据包 + 1 冗余包");
-
-        // 数据包：组号被写进包头，且未被改动其他字节。
-        let group = {
-            let (h, _) = MediaHeader::parse_datagram(&out[0]).unwrap();
-            h.fec_group
-        };
-        for p in &out[..5] {
-            let (h, _) = MediaHeader::parse_datagram(p).unwrap();
-            assert_eq!(h.fec_group, group, "组内数据包共享组号");
-            assert!(!h.flags.is_parity());
-        }
-
-        // 冗余包：PARITY 标志、同组、负载非空。
-        let (h, parity) = MediaHeader::parse_datagram(&out[5]).unwrap();
-        assert!(h.flags.is_parity(), "第 6 包必须是冗余包");
-        assert_eq!(h.fec_group, group);
-        assert!(!parity.is_empty());
-
-        // XOR 不变量：parity ^ 所有数据报 = 全零（这正是单丢可恢复的原因）。
-        let max_len = out[..5].iter().map(|p| p.len()).max().unwrap();
-        let mut acc = vec![0u8; max_len];
-        acc.copy_from_slice(parity);
-        for p in &out[..5] {
-            for (i, b) in p.iter().enumerate() {
-                acc[i] ^= b;
-            }
-        }
-        assert!(
-            acc.iter().all(|&b| b == 0),
-            "parity 与全部数据的异或必须为零"
-        );
-    }
-
-    #[test]
-    fn fec_no_parity_when_loss_is_zero() {
-        // 丢包率 0 → 冗余率 0 → 不加冗余（不浪费带宽）。
-        let mut s = FecSender::new(FecConfig::default());
-        let out = s.wrap_frame(FrameSeq(1), frame_packets(1), 0.0);
-        assert_eq!(out.len(), 5, "零丢包时不产生冗余包");
-    }
-
-    #[test]
-    fn fec_receiver_recovers_single_loss() {
-        let mut s = FecSender::new(FecConfig::default());
-        let pkts = frame_packets(2);
-        let out = s.wrap_frame(FrameSeq(2), pkts.clone(), 0.03);
-
-        // 丢最后一个（短）数据分片：idx 4，50B 负载。
-        let lost_idx = 4usize;
-        let mut rx = FecReceiver::new();
-        rx.gc(0);
-        for (i, p) in out.iter().enumerate() {
-            if i != lost_idx {
-                let (h, body) = MediaHeader::parse_datagram(p).unwrap();
-                rx.observe(&h, body);
-            }
-        }
-        assert_eq!(rx.tracked_groups(), 1);
-
-        let group = {
-            let (h, _) = MediaHeader::parse_datagram(&out[0]).unwrap();
-            h.fec_group
-        };
-        let (idx, wire) = rx
-            .try_recover(group)
-            .expect("缺 1 包 + 冗余已到 → 必须恢复");
-        assert_eq!(idx as usize, lost_idx);
-        assert_eq!(
-            &wire, &out[lost_idx],
-            "恢复出的数据报与原包逐字节相同（含截断）"
-        );
-        // 恢复后条目被消费，不会重复恢复。
-        assert_eq!(rx.tracked_groups(), 0);
-        assert!(rx.try_recover(group).is_none());
-    }
-
-    #[test]
-    fn fec_receiver_gives_up_on_two_losses() {
-        // N7：缺 ≥2 直接放弃；gc 在 500ms 内清掉条目，不无限等待。
-        let mut s = FecSender::new(FecConfig::default());
-        let out = s.wrap_frame(FrameSeq(3), frame_packets(3), 0.03);
-
-        let mut rx = FecReceiver::new();
-        rx.gc(0);
-        for (i, p) in out.iter().enumerate() {
-            if i != 1 && i != 3 {
-                let (h, body) = MediaHeader::parse_datagram(p).unwrap();
-                rx.observe(&h, body);
-            }
-        }
-        let group = {
-            let (h, _) = MediaHeader::parse_datagram(&out[0]).unwrap();
-            h.fec_group
-        };
-        assert!(rx.try_recover(group).is_none(), "缺 2 包不可恢复，立即放弃");
-        assert!(rx.try_recover(group).is_none(), "放弃就是放弃，重试也不给");
-
-        assert_eq!(rx.tracked_groups(), 1, "放弃 ≠ 清理；条目由 gc 回收");
-        // 恰好 500ms 不清；超过即清（不无限等待）。
-        rx.gc(500_000);
-        assert_eq!(rx.tracked_groups(), 1);
-        rx.gc(500_001);
-        assert_eq!(rx.tracked_groups(), 0, "500ms 内必须清掉，防内存增长");
-    }
-
-    #[test]
-    fn fec_gc_survives_u32_microsecond_wraparound() {
-        // u32 微秒 ~71.5 分钟回绕（8 小时 soak 必踩）：跨回绕的
-        // last_seen/now 对，超时判定仍必须正确（saturating_sub 版本
-        // 在回绕点算出经过时间 ~0，条目永远清不掉）。
-        let mut rx = FecReceiver::new();
-        let t0 = u32::MAX - 5_000; // 回绕前 5ms
-        rx.gc(t0);
-        let p = frame_packets(11);
-        let (h, body) = MediaHeader::parse_datagram(&p[0]).unwrap();
-        rx.observe(&h, body);
-        assert_eq!(rx.tracked_groups(), 1);
-
-        // 跨回绕后恰好 500ms：不清（<= 才清）。
-        rx.gc(t0.wrapping_add(FEC_GROUP_STALE_US));
-        assert_eq!(rx.tracked_groups(), 1, "恰好 500ms 不清，回绕不得影响判定");
-        // 501ms：必须清。
-        rx.gc(t0.wrapping_add(FEC_GROUP_STALE_US).wrapping_add(1));
-        assert_eq!(rx.tracked_groups(), 0, "跨回绕的超时清理仍正确");
-    }
-
-    #[test]
-    fn fec_group_ids_wrap_and_disambiguate_by_frame_seq() {
-        // 坑 7：组号回绕后，同组号的新旧帧靠 frame_seq 区分。
-        let mut s = FecSender::new(FecConfig {
-            // 极端配置：让 4 片的帧也敢加冗余需要 ratio > 0 —— 用小 min_group_size
-            min_group_size: 4,
-            ..FecConfig::default()
-        });
-        s.next_group = u16::MAX; // 下一组立即回绕到 0
-
-        let out1 = s.wrap_frame(FrameSeq(100), frame_packets(100), 0.03);
-        let out2 = s.wrap_frame(FrameSeq(200), frame_packets(200), 0.03);
-        let g1 = {
-            let (h, _) = MediaHeader::parse_datagram(&out1[0]).unwrap();
-            h.fec_group
-        };
-        let g2 = {
-            let (h, _) = MediaHeader::parse_datagram(&out2[0]).unwrap();
-            h.fec_group
-        };
-        assert_eq!(g1, u16::MAX);
-        assert_eq!(g2, 0, "组号已回绕");
-
-        // 两帧同用（回绕相邻的）不同组号正常；真正同组号的场景：
-        let mut rx = FecReceiver::new();
-        rx.gc(0);
-        // 人为把帧 200 的组号改成与帧 100 相同（模拟回绕撞号）。
-        for p in &out2 {
-            let mut q = p.clone();
-            if q.len() >= HEADER_LEN {
-                q[24..26].copy_from_slice(&g1.to_le_bytes());
-            }
-            let (h, body) = MediaHeader::parse_datagram(&q).unwrap();
-            rx.observe(&h, body);
-        }
-        assert_eq!(rx.tracked_groups(), 1, "同组号两条帧 → 两个条目并存");
-        // 帧序号消歧：恢复的是帧 200 的缺失（我们只喂了帧 200）。
-        // 丢帧 200 的 idx2：
-        // （上面喂了全部，先重建一个只缺 idx2 的接收器）
-        let mut rx2 = FecReceiver::new();
-        rx2.gc(0);
-        for (i, p) in out2.iter().enumerate() {
-            if i == 2 {
-                continue;
-            }
-            let mut q = p.clone();
-            if q.len() >= HEADER_LEN {
-                q[24..26].copy_from_slice(&g1.to_le_bytes());
-            }
-            let (h, body) = MediaHeader::parse_datagram(&q).unwrap();
-            rx2.observe(&h, body);
-        }
-        let (idx, wire) = rx2.try_recover(g1).expect("缺 1 可恢复");
-        assert_eq!(idx, 2);
-        assert_eq!(&wire, &out2[2]);
-    }
-
-    #[test]
-    fn stride_interleaved_fec_recovers_8_consecutive_idr_drops() {
-        let mut sender = FecSender::new(FecConfig::default());
-        let payload: Vec<u8> = (0..80 * 100u32).map(|i| ((i * 31) % 251) as u8).collect();
-        let raw = split_frame(
-            FrameSeq(9),
-            FrameKind::Idr,
-            Timestamp(1_000),
-            Timestamp(2_000),
-            0,
-            &payload,
-            100,
-        );
-        assert_eq!(raw.len(), 80);
-
-        let wrapped = sender.wrap_frame(FrameSeq(9), raw, 0.04);
-        let mut rx = FecReceiver::new();
-        rx.gc(1_000);
-
-        // 丢弃连续 8 个相邻数据包（idx 16..24），模拟 Wi-Fi AP 突发尾丢。
-        let mut dropped_groups = Vec::new();
-        let mut expected_by_idx = HashMap::new();
-        for pkt in &wrapped {
-            let (h, body) = MediaHeader::parse_datagram(pkt).unwrap();
-            if !h.flags.is_parity() && (16..24).contains(&h.packet_idx) {
-                dropped_groups.push(h.fec_group);
-                expected_by_idx.insert(h.packet_idx, pkt.clone());
-                continue;
-            }
-            rx.observe(&h, body);
-        }
-        assert_eq!(expected_by_idx.len(), 8);
-
-        let mut recovered = 0usize;
-        for g in dropped_groups {
-            let (idx, wire) = rx
-                .try_recover(g)
-                .expect("stride=8 跨步交织必须 100% 恢复连续 8 包尾丢");
-            assert_eq!(expected_by_idx.get(&idx), Some(&wire));
-            recovered += 1;
-        }
-        assert_eq!(recovered, 8);
-    }
-
-    #[test]
-    fn idr_fec_tightens_block_size_at_3pct_while_preserving_stride_and_low_loss() {
-        let payload: Vec<u8> = (0..128 * 100u32).map(|i| ((i * 17) % 251) as u8).collect();
-        let make_idr = || {
-            split_frame(
-                FrameSeq(42),
-                FrameKind::Idr,
-                Timestamp(1_000),
-                Timestamp(2_000),
-                0,
-                &payload,
-                100,
-            )
-        };
-        let count_parity = |pkts: &[Vec<u8>]| {
-            pkts.iter()
-                .filter(|p| MediaHeader::parse(p).is_ok_and(|h| h.flags.is_parity()))
-                .count()
-        };
-
-        // 2% 轻丢包：IDR 保持 block=8（128 / 8 = 16 个校验包），对 D2 2.5% 无膨胀。
-        let mut s_low = FecSender::new(FecConfig::default());
-        let wrapped_low = s_low.wrap_frame(FrameSeq(42), make_idr(), 0.02);
-        assert_eq!(count_parity(&wrapped_low), 16);
-
-        // 3.5% 广域网丢包：IDR 收紧至 block=4（128 / 4 = 32 个校验包，4+1 组且保持 stride=8）。
-        let mut s_wan = FecSender::new(FecConfig::default());
-        let wrapped_wan = s_wan.wrap_frame(FrameSeq(42), make_idr(), 0.035);
-        assert_eq!(count_parity(&wrapped_wan), 32);
-    }
-}
+#[path = "fec_adapter_tests.rs"]
+mod tests;

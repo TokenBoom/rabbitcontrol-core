@@ -29,6 +29,7 @@ mod tools_worker;
 mod transport_dial;
 mod transport_worker;
 mod types;
+mod window_mode;
 mod worker;
 
 #[cfg(test)]

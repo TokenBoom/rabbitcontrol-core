@@ -1,6 +1,6 @@
 //! 被控端握手、能力通告、鉴权状态机与忙时拒收。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -596,6 +596,8 @@ impl HostSession {
         session_id: u64,
         mut granted: SessionParams,
     ) -> Result<SessionParams> {
+        self.close_all_window_streams();
+        self.shared_frame_seq = Arc::new(AtomicU64::new(0));
         self.session_id = Some(session_id);
 
         // 裁定管线配置（模板 + 裁定值覆盖），先建管线再回 Welcome——
@@ -645,6 +647,8 @@ impl HostSession {
                 }
             };
             pipeline.set_clock(Arc::clone(&self.clock));
+            pipeline.set_shared_frame_seq(Arc::clone(&self.shared_frame_seq));
+            pipeline.attach_shared_wake(Arc::clone(&self.shared_wake));
             let effective_fps = pipeline.effective_fps();
             if effective_fps > 0 {
                 granted.fps = effective_fps;
@@ -735,13 +739,17 @@ impl HostSession {
         self.audio_rx.clear();
         self.controller_meta = None;
         self.media_paused = false;
+        self.allow_stream_b_window_events = false;
+        self.allow_stream_b_unicode_text = false;
+        self.stream_b_target_window = 0;
         self.last_client_rx_us = Some(u64::from((self.clock)()));
         Ok(granted)
     }
 
-    /// 握手失败的收尾：撤销在途审批、关闭连接并返回原错误（auth 拒绝路径已自关）。
+    /// 握手失败的收尾：撤销在途审批、清理全部窗口流、关闭连接并返回原错误（auth 拒绝路径已自关）。
     fn handshake_fail(&mut self, e: Error) -> Error {
         self.cfg.approver.cancel();
+        self.close_all_window_streams();
         self.pending_auth = None;
         self.detached_candidate_deadline_us = None;
         self.last_client_rx_us = None;

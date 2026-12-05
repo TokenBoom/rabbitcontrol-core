@@ -750,10 +750,17 @@ impl SessionLoopCtx<'_> {
 
     pub(super) fn handle_set_media_paused(&mut self, paused: bool) {
         let was_paused = self.host.is_media_paused();
+        let was_initial_pending = self.host.is_initial_pipeline_pending();
         if paused {
             self.still_refine.on_input_event();
             self.host.pause_media();
-            self.audio_mgr.pause(&mut self.audio_silence_gate);
+            if !self.host.has_active_media() {
+                self.audio_mgr.pause(&mut self.audio_silence_gate);
+            }
+            if was_initial_pending {
+                self.initial_pipeline_deadline = None;
+                self.push_session_display_caps();
+            }
             if let Some(mp) =
                 display_ctrl::encode_display_ctrl(&DisplayControlMsg::MediaState { paused: true })
             {

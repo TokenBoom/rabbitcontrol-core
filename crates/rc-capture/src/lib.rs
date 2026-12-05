@@ -286,6 +286,10 @@ pub enum InvalidationReason {
     DeviceRemoved,
     /// HDR 状态切换，色彩空间需要重新协商。
     HdrToggled,
+    /// 单应用窗口已被关闭或销毁（不可恢复，上层应直接拆除该单窗流，绝不触发 500ms 无限重建）。
+    WindowClosed,
+    /// 单应用窗口已最小化/挂起（可恢复：窗口恢复可见后可继续采集，不视为致命退出）。
+    WindowMinimized,
     /// 未知失效。按不可恢复处理，避免不可诊断的无限重建循环。
     Unknown,
 }
@@ -293,11 +297,14 @@ pub enum InvalidationReason {
 impl InvalidationReason {
     /// 该失效是否可通过 [`CaptureBackend::rebuild`] 恢复。
     ///
-    /// 所有**已知**失效（分辨率/拓扑/锁屏/权限/设备/HDR）都定义了明确的
-    /// 重建路径，因此可恢复；只有 [`InvalidationReason::Unknown`] 按致命
-    /// 处理——原因不明时盲目重建可能陷入死循环。
+    /// 已知可恢复失效（分辨率/拓扑/锁屏/权限/设备/HDR/窗口最小化）返回 `true`；
+    /// [`InvalidationReason::WindowClosed`]（窗口已永久销毁）与 [`InvalidationReason::Unknown`]
+    /// 返回 `false`，防止上层管线对已关闭窗口陷入 500ms 无限重建死循环。
     pub fn is_recoverable(self) -> bool {
-        !matches!(self, InvalidationReason::Unknown)
+        !matches!(
+            self,
+            InvalidationReason::Unknown | InvalidationReason::WindowClosed
+        )
     }
 
     /// 把失效原因映射成带 `recoverable` 标志的采集错误（契约 C4）。

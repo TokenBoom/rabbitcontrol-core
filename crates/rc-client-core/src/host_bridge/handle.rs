@@ -145,6 +145,7 @@ pub struct HostHandle {
     lock_screen_count: Arc<AtomicU64>,
     pub(super) file_transfer_dir: SharedFileTransferDir,
     allow_assist_file_transfer: Arc<AtomicBool>,
+    window_mode_allowed: Arc<AtomicBool>,
     pub(super) signal_client: SharedSignalClient,
     thread_exit: Arc<HostThreadExitSignal>,
     thread: Option<JoinHandle<()>>,
@@ -430,6 +431,9 @@ impl HostHandle {
         let file_transfer_dir: SharedFileTransferDir =
             Arc::new(RwLock::new(cfg.file_transfer_dir.clone()));
         let allow_assist_file_transfer = Arc::new(AtomicBool::new(cfg.allow_assist_file_transfer));
+        // `LoginWindow` 无头服务（`forbid_passwordless_auto_approve == true`）默认 fail-closed 禁用窗口模式；
+        // 上层可按需调用 `HostHandle::set_window_mode_allowed` 运行期动态覆盖。
+        let window_mode_allowed = Arc::new(AtomicBool::new(!cfg.forbid_passwordless_auto_approve));
 
         let (first_listener, actual_addr) =
             bind_initial_listener(&cfg, &shared_owner_replay, &approver, &updates)?;
@@ -445,6 +449,7 @@ impl HostHandle {
             forbid_passwordless_auto_approve: cfg.forbid_passwordless_auto_approve,
             ephemeral_listen_port: cfg.listen_addr.port() == 0,
             allow_assist_file_transfer: Arc::clone(&allow_assist_file_transfer),
+            window_mode_allowed: Arc::clone(&window_mode_allowed),
             signal_client: Arc::clone(&shared_signal_client),
         };
 
@@ -572,6 +577,7 @@ impl HostHandle {
             lock_screen_count,
             file_transfer_dir,
             allow_assist_file_transfer,
+            window_mode_allowed,
             signal_client: shared_signal_client,
             thread_exit,
             thread: Some(handle),
@@ -729,6 +735,19 @@ impl HostHandle {
     /// 查询当前「他人远程协助时是否允许文件传输」配置开关。
     pub fn allow_assist_file_transfer(&self) -> bool {
         self.allow_assist_file_transfer.load(Ordering::Acquire)
+    }
+
+    /// 运行期切换是否允许本机启用单应用无缝窗口模式。
+    ///
+    /// 默认以 `!cfg.forbid_passwordless_auto_approve` 初始化（保证 `LoginWindow` 无头服务天然 fail-closed）；
+    /// 运行期关闭时会立即向当前活跃会话同步撤除窗口模式能力、停止窗口流并回收资源，对后续会话同样生效。
+    pub fn set_window_mode_allowed(&self, allowed: bool) {
+        self.window_mode_allowed.store(allowed, Ordering::Release);
+    }
+
+    /// 查询当前是否允许本机启用单应用无缝窗口模式。
+    pub fn window_mode_allowed(&self) -> bool {
+        self.window_mode_allowed.load(Ordering::Acquire)
     }
 
     /// 查询当前正在接入本机的活跃控制端会话快照列表。

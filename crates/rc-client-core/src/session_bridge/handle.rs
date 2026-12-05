@@ -1,14 +1,15 @@
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use rc_input::InputEvent;
-use rc_session::{ToolPermissions, TOOL_CHANNEL_TERMINAL};
-use rc_tools::{FileEvent, PortMapRuleSnapshot, TerminalEvent};
+use rc_input::{InputEvent, StreamBEvent};
+use rc_session::{ToolPermissions, WindowFrameSink, TOOL_CHANNEL_TERMINAL};
+use rc_tools::{FileEvent, PortMapRuleSnapshot, TerminalEvent, WindowDropDirection};
 
-use crate::display_ctrl::DisplayControlMsg;
+use crate::display_ctrl::{DisplayControlMsg, WindowModeCapabilities};
 use crate::platform::PreallocatedRenderSurface;
 
 use super::adapters::{ActiveRelayInterrupt, LayerLease};
@@ -19,6 +20,9 @@ use super::types::{
     SessionCommand, SessionEnd, SessionUpdate, UiSessionConfig, COMMAND_CHANNEL_CAP,
     FILE_EVENT_CHANNEL_CAP, INPUT_CHANNEL_CAP, SESSION_SWITCHING_REASON,
     TERMINAL_EVENT_CHANNEL_CAP, UPDATE_CHANNEL_CAP,
+};
+use super::window_mode::{
+    is_window_write_control_msg, split_unicode_text_chunks, WindowBridgeShared,
 };
 
 // ─────────────────────────────────────────────────────────────────
@@ -158,6 +162,7 @@ pub struct SessionHandle {
     pub(in crate::session_bridge) layer_lease: Arc<Mutex<Option<LayerLease>>>,
     pub(in crate::session_bridge) upgrade_surface: Arc<Mutex<Option<PreallocatedRenderSurface>>>,
     pub(in crate::session_bridge) external_network_gen: Arc<AtomicU64>,
+    pub(in crate::session_bridge) window_shared: Arc<WindowBridgeShared>,
     pub(in crate::session_bridge) thread: Option<JoinHandle<()>>,
 }
 
@@ -210,6 +215,7 @@ impl SessionHandle {
             crate::still_refine::StillRefineMetrics::default(),
         ));
         let scroll_state = Arc::new(ScrollDispatchState::new());
+        let window_shared = Arc::new(WindowBridgeShared::new());
         let encrypt_connection = cfg.encrypt_connection;
         let base_config = cfg.clone();
 
@@ -231,6 +237,7 @@ impl SessionHandle {
         let t_layer = Arc::clone(&layer_lease);
         let t_upgrade_surface = Arc::clone(&upgrade_surface);
         let t_external_network_gen = Arc::clone(&external_network_gen);
+        let t_window_shared = Arc::clone(&window_shared);
 
         let handle = thread::Builder::new()
             .name("rc-ui-session".to_string())
@@ -259,6 +266,7 @@ impl SessionHandle {
                         still_refine_metrics: t_still_refine_metrics,
                         scroll_state: t_scroll_state,
                         external_network_gen: t_external_network_gen,
+                        window_shared: t_window_shared,
                     })
                 }));
                 let end = match res {
@@ -331,6 +339,7 @@ impl SessionHandle {
             layer_lease,
             upgrade_surface,
             external_network_gen,
+            window_shared,
             thread: Some(handle),
         })
     }
@@ -488,7 +497,107 @@ impl SessionHandle {
         self.watch_only.store(enabled, Ordering::Release);
         if enabled {
             self.scroll_state.reset_accumulator();
+            self.window_shared.window_input_tx.clear();
+            self.window_shared
+                .window_drop
+                .set_permissions_allowed(false);
         }
+    }
+
+    /// 注册或清除单应用窗口压缩帧同步快路径回调（零主线程跳转直推 `DockProxyIPCServer`）。
+    pub fn set_window_frame_sink(&self, sink: Option<WindowFrameSink>) {
+        self.window_shared.set_window_frame_sink(sink);
+    }
+
+    /// 向指定远端单应用窗口高速投递键鼠输入事件（原子绑定 `window_id`；`watch_only` 或已结束时静默丢弃）。
+    pub fn send_window_input_fast(&self, window_id: u32, ev: InputEvent) {
+        if window_id == 0 || self.watch_only.load(Ordering::Acquire) || !self.is_running() {
+            return;
+        }
+        self.window_shared
+            .window_input_tx
+            .push(window_id, StreamBEvent::Input(ev));
+    }
+
+    /// 向指定远端单应用窗口直接发送 UTF-8 Unicode 文本（本地 IME 直打；自动按 512B 码点安全分片；
+    /// `watch_only` 或已结束时静默丢弃）。
+    pub fn send_window_unicode_text(&self, window_id: u32, text: String) {
+        if self.watch_only.load(Ordering::Acquire) || !self.is_running() || text.is_empty() {
+            return;
+        }
+        for chunk in split_unicode_text_chunks(&text) {
+            self.window_shared
+                .window_input_tx
+                .push(window_id, StreamBEvent::UnicodeText(chunk));
+        }
+    }
+
+    /// 发送单应用窗口模式控制消息（`watch_only` 态自动拦截窗口写操作，读操作与音频控制放行）。
+    pub fn send_window_ctrl(&self, msg: DisplayControlMsg) {
+        if !self.is_running() {
+            return;
+        }
+        if self.watch_only.load(Ordering::Acquire) && is_window_write_control_msg(&msg) {
+            return;
+        }
+        self.send_display_ctrl(msg);
+    }
+
+    /// 发起一次控制端向远端共享窗口坐标 `(x, y)` 的单文件拖入传输（`<= 512 MiB`、512 KiB 信用流控）；
+    /// 成功返回唯一 `blob_id`。
+    pub fn start_window_file_drop(
+        &self,
+        window_id: u32,
+        x: i32,
+        y: i32,
+        source_path: PathBuf,
+        override_filename: Option<String>,
+    ) -> Result<u64, String> {
+        if !self.is_running() {
+            return Err("请先建立远控会话".to_string());
+        }
+        if self.watch_only.load(Ordering::Acquire) {
+            return Err("观看模式下禁止窗口文件拖放".to_string());
+        }
+        if !self.tool_permissions().allow_file_transfer {
+            return Err("目标设备已禁用文件传输权限".to_string());
+        }
+        if !self
+            .peer_window_mode_capabilities()
+            .supports_window_file_drop
+        {
+            return Err("目标设备不支持窗口内文件拖放".to_string());
+        }
+        self.window_shared.window_drop.start_send_file(
+            WindowDropDirection::DragIn,
+            window_id,
+            x,
+            y,
+            source_path,
+            override_filename,
+        )
+    }
+
+    /// 主动取消指定 `blob_id` 的在途窗口文件拖放传输并清理临时文件；若存在在途传输返回 `true`。
+    pub fn cancel_window_file_drop(&self, blob_id: u64) -> bool {
+        self.window_shared
+            .window_drop
+            .cancel_transfer(blob_id, "cancelled by controller")
+    }
+
+    /// 通知会话层某单应用窗口流已成功解码一帧新 IDR 关键帧（用于 `IdrController` 兜底闭环，C-P0-5）。
+    pub fn notify_window_idr_decoded(&self, stream_id: u8, frame_seq: u64) {
+        if stream_id == 0 || !self.is_running() {
+            return;
+        }
+        self.window_shared
+            .window_idr_decoded_tx
+            .push_drop_oldest((stream_id, frame_seq));
+    }
+
+    /// 查询对端被控端当前通告的 6 项单应用窗口模式能力摘要。
+    pub fn peer_window_mode_capabilities(&self) -> WindowModeCapabilities {
+        self.window_shared.peer_window_caps()
     }
 
     /// 查询对端是否支持像素级连续滚轮（`HostFlags::SUPPORTS_PIXEL_SCROLL`）。

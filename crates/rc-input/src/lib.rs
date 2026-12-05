@@ -55,8 +55,13 @@
 
 pub mod batch;
 pub mod channel;
+pub mod stream_b;
 
 pub use batch::{InputBatcher, ModifierState, DEFAULT_WINDOW};
+pub use stream_b::{
+    decode_stream_b_events, encode_stream_b_events, send_stream_b_events, stream_b_event_wire_size,
+    StreamBEvent, MAX_UNICODE_TEXT_BYTES, TYPE_TARGET_WINDOW, TYPE_UNICODE_TEXT,
+};
 
 use rc_types::{Error, Result};
 use std::time::Duration;
@@ -185,7 +190,7 @@ pub fn encode_events(events: &[InputEvent], out: &mut Vec<u8>) {
 }
 
 /// 编码单个事件（不含消息级长度前缀）。
-fn encode_one(ev: &InputEvent, out: &mut Vec<u8>) {
+pub(crate) fn encode_one(ev: &InputEvent, out: &mut Vec<u8>) {
     match ev {
         InputEvent::MouseMove { x, y } => {
             out.push(TYPE_MOUSE_MOVE);
@@ -282,7 +287,7 @@ pub fn decode_events(buf: &[u8]) -> Result<Vec<InputEvent>> {
 }
 
 /// 解码 `body[off..]` 处的一个事件，返回事件与占用字节数。
-fn decode_one(body: &[u8], off: usize) -> Result<(InputEvent, usize)> {
+pub(crate) fn decode_one(body: &[u8], off: usize) -> Result<(InputEvent, usize)> {
     let reject = |msg: String| Error::Protocol { offset: off, msg };
     let need = |n: usize| -> Result<()> {
         if body.len() - off < n {
@@ -407,6 +412,12 @@ pub trait InputInjector: Send {
     /// 默认回退为只更新宽高。
     fn set_screen_bounds(&mut self, _origin_x: f64, _origin_y: f64, w: u32, h: u32) {
         self.set_screen_size(w, h);
+    }
+    /// 直接注入 UTF-8 Unicode 文本（用于单应用窗口模式本地 IME 直打）。
+    ///
+    /// 默认返回 `Ok(())`，保持所有既有平台 `InputInjector` 零改动编译通过。
+    fn inject_unicode_text(&mut self, _text: &str) -> Result<()> {
+        Ok(())
     }
 }
 

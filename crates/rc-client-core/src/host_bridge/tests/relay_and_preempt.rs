@@ -1002,6 +1002,7 @@ fn race_incoming_hello_aborts_immediately_on_connect_cancel() {
         forbid_passwordless_auto_approve: false,
         ephemeral_listen_port: true,
         allow_assist_file_transfer: Arc::new(AtomicBool::new(false)),
+        window_mode_allowed: Arc::new(AtomicBool::new(true)),
         signal_client: Arc::new(RwLock::new(Some(Arc::clone(&sig_arc)))),
     };
     let updates = Arc::new(BoundedHostUpdateQueue::new(32));
@@ -1117,6 +1118,7 @@ fn race_incoming_hello_wins_via_lan_endpoint_without_waiting_16s() {
         forbid_passwordless_auto_approve: false,
         ephemeral_listen_port: true,
         allow_assist_file_transfer: Arc::new(AtomicBool::new(false)),
+        window_mode_allowed: Arc::new(AtomicBool::new(true)),
         signal_client: Arc::new(RwLock::new(None)),
     };
     let updates = Arc::new(BoundedHostUpdateQueue::new(32));

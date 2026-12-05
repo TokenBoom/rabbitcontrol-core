@@ -71,33 +71,53 @@ impl HostSession {
                     // 后续证据，消费饱和刷新 bit1 的待决态（消费点语义见
                     // `pending_epoch_reset` 字段文档）。
                     self.maybe_consume_epoch_reset();
-                    // T18：改为 decode + inject 内联（语义与
-                    // rc_input::channel::inject_message 等价），以便对**关键批**
-                    // （testkit::batch_is_key 共享口径）回发 InputAck——
-                    // client 据此换算输入单向延迟。ack 尽力而为：连接将死时
-                    // 的发送失败由 poll 的断线信号接管（与 pong 同纪律）。
-                    match rc_input::decode_events(&msg).and_then(|events| {
-                        self.cfg.injector.inject(&events)?;
-                        Ok(events)
-                    }) {
-                        Ok(events) => {
-                            report.events_injected += events.len();
-                            report.busy = true;
-                            if crate::testkit::batch_is_key(&events) {
-                                self.key_batches_total += 1;
-                                let ack = ControlMessage::InputAck {
-                                    key_batch_seq: self.key_batches_total,
-                                    inject_done_us: u64::from((self.clock)()),
-                                };
-                                let mut buf = Vec::new();
-                                ack.encode(&mut buf);
-                                if let Some(t) = self.transport.as_mut() {
-                                    let _ = t.send_reliable(&buf);
+                    if self.allow_stream_b_window_events || self.allow_stream_b_unicode_text {
+                        match self.handle_extended_stream_b(&msg) {
+                            Ok((injected, has_key)) => {
+                                report.events_injected += injected;
+                                report.busy = true;
+                                if has_key {
+                                    self.key_batches_total += 1;
+                                    let ack = ControlMessage::InputAck {
+                                        key_batch_seq: self.key_batches_total,
+                                        inject_done_us: u64::from((self.clock)()),
+                                    };
+                                    let mut buf = Vec::new();
+                                    ack.encode(&mut buf);
+                                    if let Some(t) = self.transport.as_mut() {
+                                        let _ = t.send_reliable(&buf);
+                                    }
                                 }
                             }
+                            Err(e) => {
+                                outcome.first_err.get_or_insert(e);
+                            }
                         }
-                        Err(e) => {
-                            outcome.first_err.get_or_insert(e);
+                    } else {
+                        // T18：既有全屏快速路径（未协商窗口/Unicode 扩展时逐字节零开销）。
+                        match rc_input::decode_events(&msg).and_then(|events| {
+                            self.cfg.injector.inject(&events)?;
+                            Ok(events)
+                        }) {
+                            Ok(events) => {
+                                report.events_injected += events.len();
+                                report.busy = true;
+                                if crate::testkit::batch_is_key(&events) {
+                                    self.key_batches_total += 1;
+                                    let ack = ControlMessage::InputAck {
+                                        key_batch_seq: self.key_batches_total,
+                                        inject_done_us: u64::from((self.clock)()),
+                                    };
+                                    let mut buf = Vec::new();
+                                    ack.encode(&mut buf);
+                                    if let Some(t) = self.transport.as_mut() {
+                                        let _ = t.send_reliable(&buf);
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                outcome.first_err.get_or_insert(e);
+                            }
                         }
                     }
                 }
@@ -130,6 +150,74 @@ impl HostSession {
             }
         }
         Ok(())
+    }
+
+    /// 解析并分发协商启用后的 Stream B 扩展事件（`0x07 TargetWindow` / `0x08 UnicodeText`）。
+    ///
+    /// - 全屏目标（`window_id == 0`）沿用既有 `self.cfg.injector` 批量注入与错误传播；
+    /// - 单应用窗口目标（`window_id > 0`）转发至 `self.window_input_handler`；窗口已关闭或未注册
+    ///   处理器时静默忽略返回 `Ok(...)`，**严禁**向 `HostSession::tick` 返回 `Err` 杀死会话（C-P1-3）。
+    fn handle_extended_stream_b(&mut self, msg: &[u8]) -> Result<(usize, bool)> {
+        let events = rc_input::decode_stream_b_events(
+            msg,
+            self.allow_stream_b_window_events,
+            self.allow_stream_b_unicode_text,
+        )?;
+        let mut desktop_batch: Vec<rc_input::InputEvent> = Vec::new();
+        let mut injected = 0usize;
+        let mut has_key = false;
+        let is_watch_only = self
+            .controller_meta
+            .as_ref()
+            .is_some_and(|m| m.mode == crate::proto::CONTROLLER_MODE_WATCH_ONLY);
+
+        for ev in events {
+            match ev {
+                rc_input::StreamBEvent::TargetWindow(wid) => {
+                    if !desktop_batch.is_empty() {
+                        self.cfg.injector.inject(&desktop_batch)?;
+                        desktop_batch.clear();
+                    }
+                    self.stream_b_target_window = wid;
+                }
+                rc_input::StreamBEvent::Input(inner) => {
+                    if self.stream_b_target_window == 0 {
+                        injected += 1;
+                        has_key |= crate::testkit::batch_is_key(&[inner]);
+                        desktop_batch.push(inner);
+                    } else if !is_watch_only {
+                        injected += 1;
+                        has_key |= crate::testkit::batch_is_key(&[inner]);
+                        if let Some(handler) = self.window_input_handler.as_mut() {
+                            handler.on_window_input(self.stream_b_target_window, inner);
+                        }
+                    }
+                }
+                rc_input::StreamBEvent::UnicodeText(text) => {
+                    if !desktop_batch.is_empty() {
+                        self.cfg.injector.inject(&desktop_batch)?;
+                        desktop_batch.clear();
+                    }
+                    if is_watch_only {
+                        continue;
+                    }
+                    injected += 1;
+                    if self.stream_b_target_window == 0 {
+                        if let Err(e) = self.cfg.injector.inject_unicode_text(&text) {
+                            eprintln!(
+                                "rc-session host: desktop inject_unicode_text 失败（不拆会话）: {e}"
+                            );
+                        }
+                    } else if let Some(handler) = self.window_input_handler.as_mut() {
+                        handler.on_unicode_text(self.stream_b_target_window, &text);
+                    }
+                }
+            }
+        }
+        if !desktop_batch.is_empty() {
+            self.cfg.injector.inject(&desktop_batch)?;
+        }
+        Ok((injected, has_key))
     }
 
     // ─────────────────────────────────────────────────────────────
@@ -355,13 +443,11 @@ impl HostSession {
                         now_us.wrapping_sub(last_sent) >= STATIC_WATCHDOG_SUPPRESS_US
                             && current_tx_dropped == self.last_frame_sent_tx_dropped
                     });
-                let idr_draining_in_pacer = self
-                    .transport
-                    .as_ref()
-                    .is_some_and(|t| t.tx_queued_idr_bytes() > 0)
-                    && self.last_idr_sent_at.is_some_and(|sent_at| {
-                        now_us.wrapping_sub(sent_at) < IN_FLIGHT_IDR_DEFER_MAX_US
-                    });
+                let idr_draining_in_pacer = self.transport.as_ref().is_some_and(|t| {
+                    t.tx_queued_idr_bytes_for_stream(rc_proto::DESKTOP_STREAM_ID) > 0
+                }) && self.last_idr_sent_at.is_some_and(|sent_at| {
+                    now_us.wrapping_sub(sent_at) < IN_FLIGHT_IDR_DEFER_MAX_US
+                });
                 if !suppress_static_watchdog {
                     if idr_draining_in_pacer {
                         // 上一张巨型 IDR 仍在 Pacer 中积极排空：暂存请求待排空后再触发，

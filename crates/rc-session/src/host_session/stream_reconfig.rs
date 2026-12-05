@@ -106,13 +106,19 @@ impl HostSession {
         self.deferred_idr_request = false;
         self.last_idr_sent_at = None;
         if self.pipeline.is_some() {
+            let used_shared = self
+                .pipeline
+                .as_ref()
+                .is_some_and(HostPipeline::uses_shared_frame_seq);
             self.teardown_pipeline_only();
             if let Some(mut p) = self.pipeline.take() {
                 p.shutdown();
             }
-            self.frame_seq_offset = self
-                .last_sent_frame_seq
-                .map_or(self.frame_seq_offset, |last| last.saturating_add(1));
+            if !used_shared {
+                self.frame_seq_offset = self
+                    .last_sent_frame_seq
+                    .map_or(self.frame_seq_offset, |last| last.saturating_add(1));
+            }
         }
     }
 
@@ -208,6 +214,8 @@ impl HostSession {
             }
         };
         pipeline.set_clock(Arc::clone(&self.clock));
+        pipeline.set_shared_frame_seq(Arc::clone(&self.shared_frame_seq));
+        pipeline.attach_shared_wake(Arc::clone(&self.shared_wake));
         pipeline.request_idr();
         pipeline.set_fec_loss_rate(if self.fec_active {
             self.fec_smoothed_loss
@@ -419,11 +427,17 @@ impl HostSession {
         // 但保留 tool_rx / audio_ctrl_rx / audio_rx 以免中断并行的工具与音频流；
         // 延迟首次建流态尚无旧管线，直接跳过拆除并保持 frame_seq_offset 从 0 起步。
         if self.pipeline.is_some() {
+            let used_shared = self
+                .pipeline
+                .as_ref()
+                .is_some_and(HostPipeline::uses_shared_frame_seq);
             self.teardown_pipeline_only();
             self.pipeline = None;
-            self.frame_seq_offset = self
-                .last_sent_frame_seq
-                .map_or(self.frame_seq_offset, |last| last.saturating_add(1));
+            if !used_shared {
+                self.frame_seq_offset = self
+                    .last_sent_frame_seq
+                    .map_or(self.frame_seq_offset, |last| last.saturating_add(1));
+            }
         }
 
         let mut actual_codec = target_codec;
@@ -460,6 +474,8 @@ impl HostSession {
                     session.cfg.pace_capture,
                 ) {
                     restored.set_clock(Arc::clone(&session.clock));
+                    restored.set_shared_frame_seq(Arc::clone(&session.shared_frame_seq));
+                    restored.attach_shared_wake(Arc::clone(&session.shared_wake));
                     restored.request_idr();
                     restored.set_fec_loss_rate(if session.fec_active {
                         session.fec_smoothed_loss
@@ -532,6 +548,8 @@ impl HostSession {
             }
         };
         pipeline.set_clock(Arc::clone(&self.clock));
+        pipeline.set_shared_frame_seq(Arc::clone(&self.shared_frame_seq));
+        pipeline.attach_shared_wake(Arc::clone(&self.shared_wake));
         pipeline.request_idr();
         pipeline.set_fec_loss_rate(if self.fec_active {
             self.fec_smoothed_loss
@@ -609,7 +627,10 @@ impl HostSession {
     pub fn on_set_bitrate(&mut self, bps: u32, reason: u8) -> Result<()> {
         let is_manual = reason == crate::proto::BitrateReason::Manual as u8;
         if !is_manual
-            && (self.pipeline.is_some() || self.media_paused || self.pending_initial_pipeline)
+            && (self.pipeline.is_some()
+                || !self.window_streams.is_empty()
+                || self.media_paused
+                || self.pending_initial_pipeline)
             && self.current_bitrate == Some(bps)
             && !self.bw_probe_pacing_boost
         {
@@ -621,7 +642,10 @@ impl HostSession {
             } else {
                 pipeline.set_bitrate(bps)?;
             }
-        } else if self.media_paused || self.pending_initial_pipeline {
+        } else if !self.window_streams.is_empty()
+            || self.media_paused
+            || self.pending_initial_pipeline
+        {
             if bps == 0 {
                 return Err(Error::InvalidConfig("bitrate must be > 0".into()));
             }
@@ -642,6 +666,8 @@ impl HostSession {
             t.set_pacing_rate(pacing_bps);
         }
         self.last_applied_pacing_bps = pacing_bps;
+        let now_us = u64::from((self.clock)());
+        self.rebalance_window_bitrates(now_us, is_manual);
         eprintln!("rc-session host: SetBitrate {bps}bps (reason={reason}) 已下发编码线程");
         Ok(())
     }

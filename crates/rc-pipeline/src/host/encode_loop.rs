@@ -1,9 +1,10 @@
+use crate::window::SharedWake;
 use rc_capture::{CaptureBackend, CapturedFrame};
 use rc_types::{Error, Result, Timestamp};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// 采集交接槽合并脏区上限：超过此数量直接退化为空切片（全帧脏区），避免多次覆盖后脏区表膨胀。
@@ -55,7 +56,30 @@ impl CapMailbox {
     }
 
     /// 向交接邮箱投递一帧；返回 `false` 表示停机退出。
+    #[cfg(test)]
     pub(super) fn push_frame(
+        &self,
+        frame: Box<CapturedFrame>,
+        dirty_rects: Vec<rc_types::Rect>,
+        overwrite_stale: bool,
+        stop_flag: &AtomicBool,
+        cap_space: &(Mutex<u64>, Condvar),
+        cap_wake: &(Mutex<u64>, Condvar),
+    ) -> bool {
+        self.push_frame_ext(
+            frame,
+            dirty_rects,
+            overwrite_stale,
+            stop_flag,
+            cap_space,
+            cap_wake,
+            None,
+        )
+    }
+
+    /// 同 [`Self::push_frame`]，支持附加连接级共享唤醒信号。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn push_frame_ext(
         &self,
         mut frame: Box<CapturedFrame>,
         mut dirty_rects: Vec<rc_types::Rect>,
@@ -63,6 +87,7 @@ impl CapMailbox {
         stop_flag: &AtomicBool,
         cap_space: &(Mutex<u64>, Condvar),
         cap_wake: &(Mutex<u64>, Condvar),
+        external_wake: Option<&OnceLock<SharedWake>>,
     ) -> bool {
         if stop_flag.load(Ordering::Acquire) {
             return false;
@@ -110,7 +135,7 @@ impl CapMailbox {
             };
             // 在锁外释放旧帧（含原生 CVPixelBuffer / GPU 句柄），缩短临界区至纳秒级。
             drop(stale_drop);
-            signal_wake(cap_wake);
+            signal_wake_ext(cap_wake, external_wake);
             return true;
         }
 
@@ -123,7 +148,7 @@ impl CapMailbox {
                 if guard.latest_frame.is_none() {
                     guard.latest_frame = Some((frame, dirty_rects));
                     drop(guard);
-                    signal_wake(cap_wake);
+                    signal_wake_ext(cap_wake, external_wake);
                     return true;
                 }
             } else {
@@ -139,11 +164,23 @@ impl CapMailbox {
     }
 
     /// 无阻塞投递控制消息；收到 `Invalidated` 时顺带丢弃此前尚未消费的过期帧。
+    #[cfg(test)]
     pub(super) fn push_ctrl(
         &self,
         msg: CapMsg,
         stop_flag: &AtomicBool,
         cap_wake: &(Mutex<u64>, Condvar),
+    ) -> bool {
+        self.push_ctrl_ext(msg, stop_flag, cap_wake, None)
+    }
+
+    /// 同 [`Self::push_ctrl`]，支持附加连接级共享唤醒信号。
+    pub(super) fn push_ctrl_ext(
+        &self,
+        msg: CapMsg,
+        stop_flag: &AtomicBool,
+        cap_wake: &(Mutex<u64>, Condvar),
+        external_wake: Option<&OnceLock<SharedWake>>,
     ) -> bool {
         if stop_flag.load(Ordering::Acquire) {
             return false;
@@ -160,7 +197,7 @@ impl CapMailbox {
             return false;
         };
         drop(stale_drop);
-        signal_wake(cap_wake);
+        signal_wake_ext(cap_wake, external_wake);
         true
     }
 
@@ -279,11 +316,12 @@ pub(super) fn send_done_or_stop(
     mut msg: EncodeDone,
     enc_flag: &AtomicBool,
     enc_wake: &(Mutex<u64>, Condvar),
+    external_wake: Option<&OnceLock<SharedWake>>,
 ) -> bool {
     loop {
         match done_tx.try_send(msg) {
             Ok(()) => {
-                signal_wake(enc_wake);
+                signal_wake_ext(enc_wake, external_wake);
                 return true;
             }
             Err(TrySendError::Full(returned)) => {
@@ -307,6 +345,7 @@ fn handle_pipelined_recv(
     done_tx: &SyncSender<EncodeDone>,
     enc_flag: &AtomicBool,
     enc_wake: &(Mutex<u64>, Condvar),
+    external_wake: Option<&OnceLock<SharedWake>>,
 ) -> Option<bool> {
     let msg = match res {
         Ok(None) => return None,
@@ -345,9 +384,16 @@ fn handle_pipelined_recv(
             }
         }
     };
-    Some(send_done_or_stop(done_tx, msg, enc_flag, enc_wake))
+    Some(send_done_or_stop(
+        done_tx,
+        msg,
+        enc_flag,
+        enc_wake,
+        external_wake,
+    ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn submit_pipelined_req(
     encoder: &mut dyn rc_encode::Encoder,
     r: EncodeReq,
@@ -356,6 +402,7 @@ fn submit_pipelined_req(
     done_tx: &SyncSender<EncodeDone>,
     enc_flag: &AtomicBool,
     enc_wake: &(Mutex<u64>, Condvar),
+    external_wake: Option<&OnceLock<SharedWake>>,
 ) -> bool {
     match encoder.submit_encode(r.seq.0, &r.frame, r.force_idr, r.deadline) {
         Ok(()) => {
@@ -368,6 +415,7 @@ fn submit_pipelined_req(
             EncodeDone::Err { seq: r.seq, err },
             enc_flag,
             enc_wake,
+            external_wake,
         ),
     }
 }
@@ -390,6 +438,7 @@ pub(super) fn run_pipelined_encode_loop(
         None,
         enc_flag,
         enc_wake,
+        None,
         max_in_flight,
     );
 }
@@ -403,6 +452,7 @@ pub(super) fn run_pipelined_encode_loop_with_idr(
     enc_idr_pending: Option<&AtomicBool>,
     enc_flag: &AtomicBool,
     enc_wake: &(Mutex<u64>, Condvar),
+    external_wake: Option<&OnceLock<SharedWake>>,
     max_in_flight: usize,
 ) {
     let cap = max_in_flight.clamp(1, 4);
@@ -424,6 +474,7 @@ pub(super) fn run_pipelined_encode_loop_with_idr(
             done_tx,
             enc_flag,
             enc_wake,
+            external_wake,
         ) {
             if !ok {
                 return;
@@ -453,6 +504,7 @@ pub(super) fn run_pipelined_encode_loop_with_idr(
                             done_tx,
                             enc_flag,
                             enc_wake,
+                            external_wake,
                         ) {
                             return;
                         }
@@ -484,6 +536,7 @@ pub(super) fn run_pipelined_encode_loop_with_idr(
                     done_tx,
                     enc_flag,
                     enc_wake,
+                    external_wake,
                 ) {
                     return;
                 }
@@ -502,6 +555,7 @@ pub(super) fn run_pipelined_encode_loop_with_idr(
                                 done_tx,
                                 enc_flag,
                                 enc_wake,
+                                external_wake,
                             ) {
                                 return;
                             }
@@ -542,6 +596,7 @@ pub(super) fn run_pipelined_encode_loop_with_idr(
             done_tx,
             enc_flag,
             enc_wake,
+            external_wake,
         ) {
             if !ok {
                 return;
@@ -572,6 +627,7 @@ pub(super) fn run_pipelined_encode_loop_with_idr(
                             done_tx,
                             enc_flag,
                             enc_wake,
+                            external_wake,
                         ) {
                             return;
                         }
@@ -600,6 +656,7 @@ pub(super) fn run_pipelined_encode_loop_with_idr(
                     },
                     enc_flag,
                     enc_wake,
+                    external_wake,
                 ) {
                     return;
                 }
@@ -614,6 +671,7 @@ pub(super) fn run_pipelined_encode_loop_with_idr(
                 done_tx,
                 enc_flag,
                 enc_wake,
+                external_wake,
             ) {
                 return;
             }
@@ -629,14 +687,27 @@ pub(super) fn signal_wake(wake: &(Mutex<u64>, Condvar)) {
     }
 }
 
+pub(super) fn signal_wake_ext(
+    wake: &(Mutex<u64>, Condvar),
+    external_wake: Option<&OnceLock<SharedWake>>,
+) {
+    signal_wake(wake);
+    if let Some(ext) = external_wake.and_then(OnceLock::get) {
+        if !std::ptr::eq(wake, Arc::as_ptr(ext)) {
+            signal_wake(ext);
+        }
+    }
+}
+
 /// 冷/错误路径向调用方线程投递采集控制消息（有序且永不因帧满而阻塞）。
 pub(super) fn send_cap_ctrl_msg(
     msg: CapMsg,
     cap_mailbox: &CapMailbox,
     stop_flag: &AtomicBool,
     cap_wake: &(Mutex<u64>, Condvar),
+    external_wake: Option<&OnceLock<SharedWake>>,
 ) -> bool {
-    cap_mailbox.push_ctrl(msg, stop_flag, cap_wake)
+    cap_mailbox.push_ctrl_ext(msg, stop_flag, cap_wake, external_wake)
 }
 
 /// 在采集线程内执行一次 `capture.rebuild()` 并汇报结果；返回 `true` 表示线程继续运行，`false` 表示退出。
@@ -646,35 +717,307 @@ pub(super) fn run_capture_rebuild(
     cap_mailbox: &CapMailbox,
     stop_flag: &AtomicBool,
     cap_wake: &(Mutex<u64>, Condvar),
+    external_wake: Option<&OnceLock<SharedWake>>,
 ) -> bool {
     match capture.rebuild() {
         Ok(()) => {
             *invalidated = false;
-            send_cap_ctrl_msg(CapMsg::Rebuilt, cap_mailbox, stop_flag, cap_wake)
+            send_cap_ctrl_msg(
+                CapMsg::Rebuilt,
+                cap_mailbox,
+                stop_flag,
+                cap_wake,
+                external_wake,
+            )
         }
         Err(e) => {
-            let recoverable = !e.is_fatal();
+            let polled = capture.poll_invalidation();
+            let recoverable = !e.is_fatal() && polled.map_or(true, |r| r.is_recoverable());
             *invalidated = true;
             if recoverable {
-                let reason = capture
-                    .poll_invalidation()
-                    .filter(|r| r.is_recoverable())
-                    .unwrap_or(rc_capture::InvalidationReason::AccessLost);
+                let reason = polled.unwrap_or(rc_capture::InvalidationReason::AccessLost);
                 send_cap_ctrl_msg(
                     CapMsg::RebuildFailed(reason),
                     cap_mailbox,
                     stop_flag,
                     cap_wake,
+                    external_wake,
                 )
             } else {
+                let reason = polled
+                    .filter(|r| !r.is_recoverable())
+                    .unwrap_or(rc_capture::InvalidationReason::Unknown);
                 let _ = send_cap_ctrl_msg(
-                    CapMsg::Invalidated(rc_capture::InvalidationReason::Unknown),
+                    CapMsg::Invalidated(reason),
                     cap_mailbox,
                     stop_flag,
                     cap_wake,
+                    external_wake,
                 );
                 false
             }
         }
     }
+}
+
+/// 启动被控端采集工作线程（支持窗口 `WindowClosed` 非可恢复失效干净退出，绝不 500ms 无限重建）。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_capture_thread(
+    capture: Box<dyn CaptureBackend>,
+    cap_mailbox_tx: Arc<CapMailbox>,
+    cmd_rx: Receiver<CapCmd>,
+    stop_flag: Arc<AtomicBool>,
+    cap_space_tx: Arc<(Mutex<u64>, Condvar)>,
+    cap_wake: Arc<(Mutex<u64>, Condvar)>,
+    external_wake: Arc<OnceLock<SharedWake>>,
+    cap_exit_tx: Arc<super::diag::ThreadExitSignal>,
+    fps: u32,
+    pace: bool,
+    pre_encoded_passthrough: bool,
+    realtime_capture_source: bool,
+) -> Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("rc-host-capture".into())
+        .spawn(move || {
+            // 严格按声明逆序 drop：先绑定 `_exit_guard`，再将 `capture` 移入局部绑定，
+            // 确保 `capture` 完全析构之后才触发 `ThreadExitGuard::drop` 通知退出完成。
+            let _exit_guard = super::diag::ThreadExitGuard::new(cap_exit_tx);
+            let mut capture = capture;
+            let timeout = Duration::from_millis(16); // C10
+            let interval = Duration::from_micros(u64::from(1_000_000u32 / fps.max(1)));
+            let mut next_emit = Instant::now();
+            let mut invalidated = false;
+            while !stop_flag.load(Ordering::Acquire) {
+                // 失效/挂起态：不空转也不重复刷屏 Invalidated，阻塞等待调用方发 Rebuild。
+                if invalidated {
+                    match cmd_rx.recv_timeout(Duration::from_millis(20)) {
+                        Ok(CapCmd::Rebuild) => {
+                            if !run_capture_rebuild(
+                                capture.as_mut(),
+                                &mut invalidated,
+                                &cap_mailbox_tx,
+                                &stop_flag,
+                                &cap_wake,
+                                Some(&external_wake),
+                            ) {
+                                return;
+                            }
+                        }
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                    continue;
+                }
+                // 处理重建命令（非阻塞；无命令继续采集）。
+                if let Ok(CapCmd::Rebuild) = cmd_rx.try_recv() {
+                    if !run_capture_rebuild(
+                        capture.as_mut(),
+                        &mut invalidated,
+                        &cap_mailbox_tx,
+                        &stop_flag,
+                        &cap_wake,
+                        Some(&external_wake),
+                    ) {
+                        return;
+                    }
+                    continue;
+                }
+                match capture.next_frame(timeout) {
+                    Ok(Some(frame)) => {
+                        let dirty_rects = capture.last_dirty_rects().to_vec();
+                        let overwrite_stale = !pre_encoded_passthrough
+                            && !pace
+                            && (realtime_capture_source
+                                || !matches!(frame.texture, rc_capture::FrameTexture::Cpu(_)));
+                        if !cap_mailbox_tx.push_frame_ext(
+                            Box::new(frame),
+                            dirty_rects,
+                            overwrite_stale,
+                            &stop_flag,
+                            &cap_space_tx,
+                            &cap_wake,
+                            Some(&external_wake),
+                        ) {
+                            return;
+                        }
+                        if pace {
+                            next_emit += interval;
+                            let mut now = Instant::now();
+                            if next_emit + interval * 2 < now {
+                                next_emit = now;
+                            }
+                            while next_emit > now && !stop_flag.load(Ordering::Acquire) {
+                                let rem = next_emit - now;
+                                if rem > Duration::from_millis(2) {
+                                    std::thread::sleep(
+                                        (rem - Duration::from_millis(1))
+                                            .min(Duration::from_millis(2)),
+                                    );
+                                } else if rem > Duration::from_micros(300) {
+                                    std::thread::sleep(Duration::from_micros(200));
+                                } else {
+                                    std::thread::yield_now();
+                                }
+                                now = Instant::now();
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        // C1/P1：无变化，但若后端上报了挂起/失效（如锁屏/熄屏/关窗），发一次通知。
+                        if let Some(reason) = capture.poll_invalidation() {
+                            invalidated = true;
+                            if !send_cap_ctrl_msg(
+                                CapMsg::Invalidated(reason),
+                                &cap_mailbox_tx,
+                                &stop_flag,
+                                &cap_wake,
+                                Some(&external_wake),
+                            ) {
+                                return;
+                            }
+                            if !reason.is_recoverable() {
+                                return;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let reason = capture.poll_invalidation().unwrap_or_else(|| {
+                            if !e.is_fatal() {
+                                rc_capture::InvalidationReason::AccessLost
+                            } else {
+                                rc_capture::InvalidationReason::Unknown
+                            }
+                        });
+                        let recoverable = !e.is_fatal() && reason.is_recoverable();
+                        let effective_reason = if recoverable
+                            || reason == rc_capture::InvalidationReason::WindowClosed
+                        {
+                            reason
+                        } else {
+                            rc_capture::InvalidationReason::Unknown
+                        };
+                        invalidated = true;
+                        if !send_cap_ctrl_msg(
+                            CapMsg::Invalidated(effective_reason),
+                            &cap_mailbox_tx,
+                            &stop_flag,
+                            &cap_wake,
+                            Some(&external_wake),
+                        ) {
+                            return;
+                        }
+                        if !recoverable {
+                            return;
+                        }
+                    }
+                }
+            }
+        })
+        .map_err(|e| Error::InvalidConfig(format!("spawn capture thread: {e}")))
+}
+
+/// 启动被控端编码工作线程（兼容串行与流水线编码器，并支持连接级共享唤醒信号）。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_encode_thread(
+    encoder: Box<dyn rc_encode::Encoder>,
+    req_rx: Receiver<Mutex<Option<EncodeReq>>>,
+    done_tx: SyncSender<EncodeDone>,
+    enc_cmd_rx: Receiver<EncCmd>,
+    enc_idr_flag: Arc<AtomicBool>,
+    enc_flag: Arc<AtomicBool>,
+    enc_wake: Arc<(Mutex<u64>, Condvar)>,
+    enc_ext_wake: Arc<OnceLock<SharedWake>>,
+    enc_exit_tx: Arc<super::diag::ThreadExitSignal>,
+    pre_encoded_passthrough: bool,
+    max_in_flight: usize,
+) -> Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("rc-host-encode".into())
+        .spawn(move || {
+            let _exit_guard = super::diag::ThreadExitGuard::new(enc_exit_tx);
+            let mut encoder = encoder;
+            crate::promote_current_thread_qos();
+
+            let enc_idr_opt = pre_encoded_passthrough.then_some(enc_idr_flag.as_ref());
+            if encoder.supports_pipelined_encode() {
+                run_pipelined_encode_loop_with_idr(
+                    encoder.as_mut(),
+                    &req_rx,
+                    &done_tx,
+                    &enc_cmd_rx,
+                    enc_idr_opt,
+                    &enc_flag,
+                    &enc_wake,
+                    Some(&enc_ext_wake),
+                    max_in_flight,
+                );
+                return;
+            }
+            let mut req_disconnected = false;
+            while !enc_flag.load(Ordering::Acquire) {
+                drain_enc_cmds(encoder.as_mut(), &enc_cmd_rx, enc_idr_opt);
+                match req_rx.recv_timeout(Duration::from_millis(5)) {
+                    Ok(slot) => {
+                        if enc_flag.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let req = slot.lock().expect("req lock").take();
+                        if let Some(r) = req {
+                            let out = encoder.encode(&r.frame, r.force_idr, r.deadline);
+                            let msg = match out {
+                                Ok(f) => EncodeDone::Ok {
+                                    seq: r.seq,
+                                    capture_ts: r.frame.timestamp,
+                                    frame: f,
+                                },
+                                Err(e) => EncodeDone::Err { seq: r.seq, err: e },
+                            };
+                            if !send_done_or_stop(
+                                &done_tx,
+                                msg,
+                                &enc_flag,
+                                &enc_wake,
+                                Some(&enc_ext_wake),
+                            ) {
+                                return;
+                            }
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => {
+                        req_disconnected = true;
+                        break;
+                    }
+                }
+            }
+            if req_disconnected && !enc_flag.load(Ordering::Acquire) {
+                drain_enc_cmds(encoder.as_mut(), &enc_cmd_rx, enc_idr_opt);
+                while let Ok(slot) = req_rx.try_recv() {
+                    if enc_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if let Some(r) = slot.lock().expect("req lock").take() {
+                        let out = encoder.encode(&r.frame, r.force_idr, r.deadline);
+                        let msg = match out {
+                            Ok(f) => EncodeDone::Ok {
+                                seq: r.seq,
+                                capture_ts: r.frame.timestamp,
+                                frame: f,
+                            },
+                            Err(e) => EncodeDone::Err { seq: r.seq, err: e },
+                        };
+                        if !send_done_or_stop(
+                            &done_tx,
+                            msg,
+                            &enc_flag,
+                            &enc_wake,
+                            Some(&enc_ext_wake),
+                        ) {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .map_err(|e| Error::InvalidConfig(format!("spawn encode thread: {e}")))
 }

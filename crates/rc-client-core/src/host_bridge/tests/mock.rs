@@ -22,6 +22,11 @@ pub(in crate::host_bridge) struct TestHostPlatformMock {
     pub(in crate::host_bridge) refinement_supported: bool,
     pub(in crate::host_bridge) cursor_snapshot:
         Arc<Mutex<Option<crate::platform::HostCursorSnapshot>>>,
+    pub(in crate::host_bridge) host_mute_events: Arc<Mutex<Vec<String>>>,
+    pub(in crate::host_bridge) window_hooks:
+        Option<Arc<dyn crate::window_platform::WindowPlatformHooks>>,
+    pub(in crate::host_bridge) window_capture_factory:
+        Option<crate::host_bridge::window_mode::TestWindowCaptureFactory>,
 }
 
 impl TestHostPlatformMock {
@@ -53,6 +58,9 @@ impl TestHostPlatformMock {
             privacy_curtain_ok: true,
             refinement_supported: false,
             cursor_snapshot: Arc::new(Mutex::new(None)),
+            host_mute_events: Arc::new(Mutex::new(Vec::new())),
+            window_hooks: None,
+            window_capture_factory: None,
         }
     }
 
@@ -213,6 +221,21 @@ impl TestHostPlatformMock {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+
+    pub(in crate::host_bridge) fn set_host_muted(&self, muted: bool) -> Result<bool, String> {
+        self.host_mute_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(format!("mute:{muted}"));
+        Ok(muted)
+    }
+
+    pub(in crate::host_bridge) fn restore_host_audio(&self) {
+        self.host_mute_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push("restore".to_string());
+    }
 }
 
 #[derive(Clone)]
@@ -365,6 +388,7 @@ pub(super) fn drive_ui_host_session_with_switch(
 ) -> DriveSessionOutcome {
     let audio_mgr =
         HostAudioManager::new(audio_enabled && prefer_hardware && hardware_video_active);
+    let window_mode_allowed = AtomicBool::new(true);
     drive_ui_host_session_core(
         host,
         clock,
@@ -386,6 +410,7 @@ pub(super) fn drive_ui_host_session_with_switch(
         wake_guard,
         file_transfer_dir,
         allow_assist_file_transfer,
+        &window_mode_allowed,
         incoming_relay,
         active_peer_id,
         session_started_at,
@@ -427,6 +452,7 @@ pub(super) fn drive_ui_host_session_with_media_override(
     media_override: TestHostMediaOverride,
 ) -> DriveSessionOutcome {
     let audio_mgr = HostAudioManager::new(false);
+    let window_mode_allowed = AtomicBool::new(true);
     drive_ui_host_session_core(
         host,
         clock,
@@ -448,6 +474,7 @@ pub(super) fn drive_ui_host_session_with_media_override(
         wake_guard,
         file_transfer_dir,
         allow_assist_file_transfer,
+        &window_mode_allowed,
         incoming_relay,
         active_peer_id,
         session_started_at,
@@ -489,6 +516,7 @@ pub(super) fn drive_ui_host_session_with_audio(
     audio_mgr: HostAudioManager,
     switch_rt: Option<HostSwitchRuntime>,
 ) -> DriveSessionOutcome {
+    let window_mode_allowed = AtomicBool::new(true);
     drive_ui_host_session_core(
         host,
         clock,
@@ -510,6 +538,7 @@ pub(super) fn drive_ui_host_session_with_audio(
         wake_guard,
         file_transfer_dir,
         allow_assist_file_transfer,
+        &window_mode_allowed,
         incoming_relay,
         active_peer_id,
         session_started_at,
@@ -1119,6 +1148,7 @@ pub(super) struct TestSessionLoopDeps {
     pub(super) wake_guard: SharedWakeGuard,
     pub(super) file_transfer_dir: SharedFileTransferDir,
     pub(super) allow_assist_file_transfer: AtomicBool,
+    pub(super) window_mode_allowed: AtomicBool,
 }
 
 impl TestSessionLoopDeps {
@@ -1136,6 +1166,7 @@ impl TestSessionLoopDeps {
             wake_guard: Arc::new(Mutex::new(None)),
             file_transfer_dir: Arc::new(RwLock::new(None)),
             allow_assist_file_transfer: AtomicBool::new(true),
+            window_mode_allowed: AtomicBool::new(true),
         }
     }
 
@@ -1165,6 +1196,7 @@ impl TestSessionLoopDeps {
             Arc::clone(&self.wake_guard),
             Arc::clone(&self.file_transfer_dir),
             &self.allow_assist_file_transfer,
+            &self.window_mode_allowed,
             None,
             None,
             Instant::now(),

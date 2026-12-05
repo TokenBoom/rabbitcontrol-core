@@ -20,7 +20,7 @@
 //! 22     2    packet_cnt       该帧总包数（>=1）
 //! 24     2    fec_group         FEC 组号
 //! 26     1    flags             见 [`HeaderFlags`]
-//! 27     1    layer_id          分层编码预留，P0 恒为 0
+//! 27     1    layer_id          流/分层标识：0 = 全屏桌面流，1..=255 = 单应用窗口流 `stream_id`
 //! 28     2    payload_len       负载字节数
 //! 30     2    reserved          保留，必须写 0，读时忽略
 //! ```
@@ -52,6 +52,28 @@ pub const HEADER_LEN: usize = 32;
 ///
 /// 1200 是 QUIC 的安全值（避免 IP 分片），也是 WebRTC 的惯例。
 pub const MAX_PAYLOAD: usize = 1200;
+
+/// 全屏桌面流固定占用的 [`MediaHeader::layer_id`] 值（向后兼容旧协议）。
+pub const DESKTOP_STREAM_ID: u8 = 0;
+
+/// 单连接并发单应用窗口流的默认建议上限（协议线格式 `layer_id` 支持 `1..=255`）。
+pub const MAX_WINDOW_STREAMS: usize = 8;
+
+/// 从原始媒体数据报缓冲的固定偏移（27）零开销窥视流标识 `stream_id`（即 `layer_id`）。
+///
+/// 仅在缓冲长度 `>= HEADER_LEN` 且魔数匹配 `RCV1` 时返回 `Some(buf[27])`，否则返回 `None`。
+/// 适用于接收/中继/FEC 热路径在不做全量包头解析前按流分流。
+#[inline]
+#[must_use]
+pub fn peek_stream_id(buf: &[u8]) -> Option<u8> {
+    if buf.len() < HEADER_LEN {
+        return None;
+    }
+    if buf[0..4] != MAGIC.to_le_bytes() {
+        return None;
+    }
+    Some(buf[27])
+}
 
 /// 包头标志位。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -183,7 +205,7 @@ pub struct MediaHeader {
     pub fec_group: u16,
     /// 标志位
     pub flags: HeaderFlags,
-    /// 分层预留
+    /// 流/分层标识（偏移 27）：`0`（[`DESKTOP_STREAM_ID`]）= 全屏桌面流，`1..=255` = 单应用窗口流 `stream_id`。
     pub layer_id: u8,
     /// 负载长度
     pub payload_len: u16,
@@ -352,6 +374,31 @@ impl MediaHeader {
     pub const fn is_last(&self) -> bool {
         self.flags.is_last()
     }
+
+    /// 返回当前数据报所属流标识（偏移 27 的 `layer_id`：`0` = 全屏桌面流，`1..=255` = 窗口流）。
+    #[inline]
+    pub const fn stream_id(&self) -> u8 {
+        self.layer_id
+    }
+
+    /// 是否属于单应用窗口流（`layer_id != 0`）。
+    #[inline]
+    pub const fn is_window_stream(&self) -> bool {
+        self.layer_id != DESKTOP_STREAM_ID
+    }
+
+    /// 是否属于全屏桌面流（`layer_id == 0`）。
+    #[inline]
+    pub const fn is_desktop_stream(&self) -> bool {
+        self.layer_id == DESKTOP_STREAM_ID
+    }
+
+    /// 返回写入指定流标识 `stream_id`（偏移 27 `layer_id`）后的新 [`MediaHeader`]。
+    #[inline]
+    pub const fn with_stream_id(mut self, stream_id: u8) -> Self {
+        self.layer_id = stream_id;
+        self
+    }
 }
 
 /// 把一个完整帧负载切分成多个数据报（头 + 负载）。
@@ -418,11 +465,73 @@ pub fn split_frame_with_flags(
 }
 
 /// 把一个完整帧负载切分成多个数据报（头 + 负载），可选写入连续线缆帧序号 `wire_seq`（自动置位 [`HeaderFlags::HAS_WIRE_SEQ`]）。
+///
+/// 本函数固定写入 `layer_id = 0`（[`DESKTOP_STREAM_ID`]），与历史全屏行为逐字节一致。
 #[allow(clippy::too_many_arguments)]
 pub fn split_frame_with_wire_seq(
     frame_seq: FrameSeq,
     kind: FrameKind,
     extra_flags: HeaderFlags,
+    capture_ts: Timestamp,
+    encode_done_ts: Timestamp,
+    fec_group: u16,
+    wire_seq: Option<u16>,
+    payload: &[u8],
+    max_payload: usize,
+) -> Vec<Vec<u8>> {
+    split_frame_with_wire_seq_and_stream(
+        frame_seq,
+        kind,
+        extra_flags,
+        DESKTOP_STREAM_ID,
+        capture_ts,
+        encode_done_ts,
+        fec_group,
+        wire_seq,
+        payload,
+        max_payload,
+    )
+}
+
+/// 把一个完整帧负载切分成多个数据报（头 + 负载），并写入指定流标识 `stream_id`（偏移 27 的 `layer_id`）。
+///
+/// 当 `stream_id == 0`（[`DESKTOP_STREAM_ID`]）时，输出与 [`split_frame_with_flags`] 逐字节一致。
+#[allow(clippy::too_many_arguments)]
+pub fn split_frame_with_stream(
+    frame_seq: FrameSeq,
+    kind: FrameKind,
+    extra_flags: HeaderFlags,
+    stream_id: u8,
+    capture_ts: Timestamp,
+    encode_done_ts: Timestamp,
+    fec_group: u16,
+    payload: &[u8],
+    max_payload: usize,
+) -> Vec<Vec<u8>> {
+    split_frame_with_wire_seq_and_stream(
+        frame_seq,
+        kind,
+        extra_flags,
+        stream_id,
+        capture_ts,
+        encode_done_ts,
+        fec_group,
+        None,
+        payload,
+        max_payload,
+    )
+}
+
+/// 把一个完整帧负载切分成多个数据报（头 + 负载），同时支持指定流标识 `stream_id`（偏移 27 的 `layer_id`）
+/// 与可选连续线缆帧序号 `wire_seq`（自动置位 [`HeaderFlags::HAS_WIRE_SEQ`]）。
+///
+/// 当 `stream_id == 0`（[`DESKTOP_STREAM_ID`]）时，输出与 [`split_frame_with_wire_seq`] 逐字节一致。
+#[allow(clippy::too_many_arguments)]
+pub fn split_frame_with_wire_seq_and_stream(
+    frame_seq: FrameSeq,
+    kind: FrameKind,
+    extra_flags: HeaderFlags,
+    stream_id: u8,
     capture_ts: Timestamp,
     encode_done_ts: Timestamp,
     fec_group: u16,
@@ -465,7 +574,7 @@ pub fn split_frame_with_wire_seq(
             packet_cnt: packet_cnt as u16,
             fec_group,
             flags,
-            layer_id: 0,
+            layer_id: stream_id,
             payload_len: chunk.len() as u16,
             wire_seq: wire_seq_val,
         };

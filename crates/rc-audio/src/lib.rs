@@ -113,6 +113,26 @@ pub trait AudioCapture: Send {
     fn is_stopped(&self) -> bool {
         false
     }
+
+    /// 查询当前采集后端是否正通过 OS/硬件级进程 Tap 自动静音被共享应用的宿主本地扬声器输出
+    /// （例如 macOS 14.2+ CoreAudio Process Tap 的 `CATapMutedWhenTapped`）。
+    ///
+    /// 返回 `true` 时，上层静音状态机不得再叠加整机系统静音，避免与硬件 Tap 静音互踩导致宿主机永久无声；
+    /// 默认返回 `false`。
+    fn is_hardware_tap_muting(&self) -> bool {
+        false
+    }
+}
+
+/// 跨平台单应用音频采集过滤条件（用于单应用无缝窗口模式）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AppAudioFilter {
+    /// 需要纳入采集的目标应用进程 PID 列表（含主进程与多进程 Helper）。
+    pub pids: Vec<u32>,
+    /// 需要纳入采集的目标应用标识列表（如 macOS Bundle ID、Windows AUMID / 可执行名）。
+    pub app_ids: Vec<String>,
+    /// 是否请求在支持进程级硬件 Tap 静音的平台上仅静音被共享应用在宿主机的本地输出。
+    pub mute_host: bool,
 }
 
 /// 跨平台音频播放接口（低延迟非阻塞推送式）。
@@ -322,6 +342,16 @@ pub trait AudioBackendProvider: Send + Sync {
         sample_rate: u32,
         channels: u8,
     ) -> Result<Box<dyn AudioPlayer>, String>;
+
+    /// 创建按应用/进程隔离的单应用音频采集器（用于单应用无缝窗口模式）。
+    ///
+    /// 默认返回不支持错误，保持既有全屏音频后端零改动编译通过。
+    fn create_app_audio_capture(
+        &self,
+        _filter: &AppAudioFilter,
+    ) -> Result<Box<dyn AudioCapture>, String> {
+        Err("app audio capture not supported".to_string())
+    }
 }
 
 static AUDIO_BACKEND_PROVIDER: OnceLock<Arc<dyn AudioBackendProvider>> = OnceLock::new();
@@ -338,6 +368,16 @@ pub fn create_system_audio_capture() -> Result<Box<dyn AudioCapture>, String> {
     match AUDIO_BACKEND_PROVIDER.get() {
         Some(p) => p.create_system_audio_capture(),
         None => Err("no system audio capture backend registered on this platform".to_string()),
+    }
+}
+
+/// 创建平台原生的单应用音频采集器。
+///
+/// 未注册平台音频提供者或当前平台不支持时返回可读错误。
+pub fn create_app_audio_capture(filter: &AppAudioFilter) -> Result<Box<dyn AudioCapture>, String> {
+    match AUDIO_BACKEND_PROVIDER.get() {
+        Some(p) => p.create_app_audio_capture(filter),
+        None => Err("no app audio capture backend registered on this platform".to_string()),
     }
 }
 

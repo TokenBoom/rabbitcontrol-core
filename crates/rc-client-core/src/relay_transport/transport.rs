@@ -165,8 +165,16 @@ impl Transport for E2eeRelayTransport {
         self.inner.tx_queued_bytes()
     }
 
+    fn tx_queued_bytes_for_stream(&self, layer_id: u8) -> usize {
+        self.inner.tx_queued_bytes_for_stream(layer_id)
+    }
+
     fn tx_queued_idr_bytes(&self) -> usize {
         self.inner.tx_queued_idr_bytes()
+    }
+
+    fn tx_queued_idr_bytes_for_stream(&self, layer_id: u8) -> usize {
+        self.inner.tx_queued_idr_bytes_for_stream(layer_id)
     }
 
     fn tx_dropped_datagrams(&self) -> u64 {
@@ -389,8 +397,16 @@ impl Transport for TcpRelayTransport {
         self.tx.queued_bytes()
     }
 
+    fn tx_queued_bytes_for_stream(&self, layer_id: u8) -> usize {
+        self.tx.queued_bytes_for_stream(layer_id)
+    }
+
     fn tx_queued_idr_bytes(&self) -> usize {
         self.tx.queued_idr_bytes()
+    }
+
+    fn tx_queued_idr_bytes_for_stream(&self, layer_id: u8) -> usize {
+        self.tx.queued_idr_bytes_for_stream(layer_id)
     }
 
     fn set_tail_drop_non_idr(&mut self, enabled: bool) {

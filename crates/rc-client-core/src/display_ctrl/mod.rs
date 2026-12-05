@@ -189,6 +189,10 @@ impl Default for HighRefreshAdvisory {
     }
 }
 
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
 fn is_zero_u16(v: &u16) -> bool {
     *v == 0
 }
@@ -348,6 +352,24 @@ pub enum DisplayControlMsg {
         /// 被控端当前生效视频编码器是否使用硬件加速（`true` = 硬编、`false` = 软编；旧版被控端未上报时为 `None`）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         encoder_hardware: Option<bool>,
+        /// 被控端是否支持单应用无缝窗口模式（`LoginWindow` 阶段恒为 `false`；旧端缺省为 `false`）。
+        #[serde(default)]
+        supports_window_mode: bool,
+        /// 被控端允许的最大并发窗口视频流数（macOS 上报 `8`；旧端缺省为 `0`）。
+        #[serde(default, skip_serializing_if = "is_zero_u8")]
+        max_window_streams: u8,
+        /// 被控端是否支持 Stream B `0x08 UnicodeText` 本地 IME 文本直打（旧端缺省为 `false`）。
+        #[serde(default)]
+        supports_unicode_text_input: bool,
+        /// 被控端是否支持单应用独立音频采集（旧端缺省为 `false`）。
+        #[serde(default)]
+        supports_app_audio: bool,
+        /// 被控端是否支持系统通知横幅与未读红点角标同步（旧端缺省为 `false`）。
+        #[serde(default)]
+        supports_window_notifications: bool,
+        /// 被控端是否支持窗口内双向文件拖放（`TOOL_CHANNEL_FILE` `0x10..=0x13`；旧端缺省为 `false`）。
+        #[serde(default)]
+        supports_window_file_drop: bool,
     },
     /// 控制端 → 被控端：握手入流后上报本端非对称解码能力、细化能力、选型偏好与扩展包头位支持标志。
     ClientMediaCaps {
@@ -363,6 +385,24 @@ pub enum DisplayControlMsg {
         /// 控制端是否支持解析 32B 媒体头扩展 codec 位（`HeaderFlags::CODEC_EXT` / `bit5`）。
         #[serde(default)]
         supports_ext_codec_flags: bool,
+        /// 控制端是否支持单应用无缝窗口模式（旧端缺省为 `false`）。
+        #[serde(default)]
+        supports_window_mode: bool,
+        /// 控制端允许的最大并发窗口视频流数（旧端缺省为 `0`）。
+        #[serde(default, skip_serializing_if = "is_zero_u8")]
+        max_window_streams: u8,
+        /// 控制端是否支持发送 Stream B `0x08 UnicodeText`（旧端缺省为 `false`）。
+        #[serde(default)]
+        supports_unicode_text_input: bool,
+        /// 控制端是否支持接收单应用独立音频（旧端缺省为 `false`）。
+        #[serde(default)]
+        supports_app_audio: bool,
+        /// 控制端是否支持接收系统通知横幅与未读红点角标（旧端缺省为 `false`）。
+        #[serde(default)]
+        supports_window_notifications: bool,
+        /// 控制端是否支持窗口内双向文件拖放（旧端缺省为 `false`）。
+        #[serde(default)]
+        supports_window_file_drop: bool,
     },
     /// 控制端 → 被控端：上报当前代次编解码器解码/热切失败，触发被控端熔断并无黑屏顺延下一档。
     CodecDecodeFailed {
@@ -713,6 +753,173 @@ pub enum DisplayControlMsg {
         #[serde(default)]
         retry_after_secs: u32,
     },
+    /// 控制端 → 被控端：请求枚举被控端可供拉窗的应用程序元数据列表（不含图标载荷）。
+    WindowListAppsReq,
+    /// 被控端 → 控制端：返回应用程序元数据与 `icon_hash` 列表（图标经 `WindowGetAppIconsReq` 分批拉取）。
+    WindowListAppsResp {
+        /// 应用元数据清单。
+        #[serde(default)]
+        apps: Vec<RemoteAppInfo>,
+    },
+    /// 控制端 → 被控端：按 `app_id` 列表分批拉取静态应用图标（每批 `<= MAX_APP_ICONS_PER_REQUEST` = 8）。
+    WindowGetAppIconsReq {
+        /// 待拉取图标的应用 ID 列表。
+        #[serde(default)]
+        app_ids: Vec<String>,
+    },
+    /// 被控端 → 控制端：返回一批 `128×128` PNG Base64 应用图标（单包建议 `<= 160 KiB`）。
+    WindowGetAppIconsResp {
+        /// 图标载荷清单。
+        #[serde(default)]
+        icons: Vec<RemoteAppIcon>,
+    },
+    /// 被控端 → 控制端：单窗推送 Helper/小程序剥离背景后的动态 Dock 图标（`128×128` PNG Base64）。
+    WindowLiveIconResp {
+        /// 目标窗口 ID。
+        window_id: u32,
+        /// 所属应用 ID。
+        app_id: String,
+        /// 动态图标内容哈希（与 `WindowTopologyItem::live_icon_hash` 对应）。
+        live_icon_hash: String,
+        /// MIME 类型（通常 `"image/png"`）。
+        #[serde(default)]
+        mime: String,
+        /// Base64 编码的 PNG 图标字节。
+        png_base64: String,
+    },
+    /// 控制端 → 被控端：请求启动或拉取指定应用的窗口流。
+    WindowOpenAppReq {
+        /// 目标应用 ID。
+        app_id: String,
+        /// 期望的宿主机窗口采集显示方案（默认物理屏直采）。
+        #[serde(default)]
+        display_scheme: WindowDisplaySchemeMode,
+    },
+    /// 被控端 → 控制端：返回打开/共享指定应用的结果及初始窗口拓扑列表。
+    WindowOpenAppResp {
+        /// 目标应用 ID。
+        app_id: String,
+        /// 是否成功开启共享。
+        #[serde(default)]
+        ok: bool,
+        /// 失败时的可读错误原因。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        /// 当前已打开的窗口拓扑项列表。
+        #[serde(default)]
+        windows: Vec<WindowTopologyItem>,
+    },
+    /// 控制端 → 被控端：请求安全关闭单个远端窗口（受 `watch_only` 门控）。
+    WindowCloseReq {
+        /// 待关闭远端窗口 ID。
+        window_id: u32,
+    },
+    /// 控制端 → 被控端：停止共享指定应用的全部窗口（可选通知被控端优雅退出该应用）。
+    WindowCloseAppReq {
+        /// 目标应用 ID。
+        app_id: String,
+        /// 是否同时请求退出被控端对应应用进程（默认 `false`，仅停止共享窗口流）。
+        #[serde(default)]
+        quit_app: bool,
+    },
+    /// 被控端 → 控制端：权威推送当前所有共享窗口的最新拓扑快照（含主窗、次级窗、弹窗与四态状态）。
+    WindowTopologyUpdate {
+        /// 单调递增的拓扑修订版本号（控制端据此忽略陈旧乱序快照）。
+        revision: u64,
+        /// 当前共享窗口全量快照。
+        #[serde(default)]
+        windows: Vec<WindowTopologyItem>,
+    },
+    /// 控制端 → 被控端：请求经 AX/窗口 API 调整远端窗口逻辑尺寸及可选位置（最小 `160×120`）。
+    WindowResizeReq {
+        /// 目标远端窗口 ID。
+        window_id: u32,
+        /// 目标逻辑宽度（点）。
+        width: u32,
+        /// 目标逻辑高度（点）。
+        height: u32,
+        /// 可选目标左上角逻辑 X（点）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        x: Option<i32>,
+        /// 可选目标左上角逻辑 Y（点）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        y: Option<i32>,
+    },
+    /// 控制端 → 被控端：请求前置聚焦指定远端窗口，并同步切换焦点码率权重。
+    WindowFocusReq {
+        /// 目标远端窗口 ID。
+        window_id: u32,
+    },
+    /// 控制端 → 被控端：动态控制单应用远程音频开关、采集范围与宿主静音策略。
+    WindowAudioControl {
+        /// 是否开启远程单应用音频推送。
+        #[serde(default)]
+        enabled: bool,
+        /// 是否静音被控端对应应用/宿主本地发声。
+        #[serde(default)]
+        mute_host: bool,
+        /// 音频采集范围模式。
+        #[serde(default)]
+        mode: WindowAudioMode,
+    },
+    /// 控制端 → 被控端：切换窗口采集显示方案（物理屏直采 vs 虚拟屏隔离）或一键将虚拟屏窗口救回主屏。
+    WindowDisplayScheme {
+        /// 目标显示方案。
+        #[serde(default)]
+        scheme: WindowDisplaySchemeMode,
+        /// 为 `true` 时立即将所有共享窗口救回主物理屏并释放隔离虚拟屏。
+        #[serde(default)]
+        rescue_to_main: bool,
+    },
+    /// 控制端 → 被控端：请求指定窗口流（`stream_id = 1..=255`）立即发送 IDR 关键帧（修复 C-P0-5）。
+    WindowRequestIdr {
+        /// 目标窗口媒体流标识（`MediaHeader.layer_id`，`1..=255`）。
+        stream_id: u8,
+        /// 触发原因码（对齐 `IdrReason` 线编码）。
+        #[serde(default)]
+        reason: u8,
+    },
+    /// 被控端 → 控制端：与 [`Self::WindowRequestIdr`] 严格配对的确认应答，同 tick 回传最新发出或待发 IDR 帧号（根治 C-P0-5 `InFlight` 死锁）。
+    WindowIdrAck {
+        /// 目标窗口媒体流标识（`1..=255`）。
+        stream_id: u8,
+        /// 被控端为该窗口流发出的 IDR 帧序号（连接级全局单调 `frame_seq`）。
+        frame_seq: u64,
+    },
+    /// 被控端 → 控制端：推送被控端捕获的共享应用系统通知横幅（供控制端本地推送并支持点击抢焦）。
+    WindowNotificationEvent {
+        /// 来源应用 ID。
+        app_id: String,
+        /// 可选关联窗口 ID（点击通知优先聚焦该窗口）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_id: Option<u32>,
+        /// 通知标题。
+        #[serde(default)]
+        title: String,
+        /// 可选副标题。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subtitle: Option<String>,
+        /// 通知正文。
+        #[serde(default)]
+        body: String,
+        /// 清洗时间戳后的边沿去重指纹。
+        #[serde(default)]
+        fingerprint: String,
+        /// 捕获时刻 UNIX 毫秒时间戳（`0` 表示未上报）。
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        timestamp_ms: u64,
+    },
+    /// 被控端 → 控制端：同步共享应用在 Dock 上的未读红点角标文案或计数。
+    WindowBadgeUpdate {
+        /// 目标应用 ID。
+        app_id: String,
+        /// 未读角标原始文案（如 `"5"` / `"•"`；`None` 表示清除角标）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        badge_label: Option<String>,
+        /// 解析出的数值未读计数（非数字或清除时为 `None`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        count: Option<u32>,
+    },
 }
 
 const BASE64_ALPHABET: &[u8; 64] =
@@ -804,6 +1011,8 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
 
 mod advisory;
 pub use advisory::*;
+mod window_msgs;
+pub use window_msgs::*;
 
 /// 将 [`DisplayControlMsg`] 序列化为 JSON 字节；超限（`> MAX_DISPLAY_CTRL_BYTES`）或序列化失败返回 `None`。
 pub fn encode_display_ctrl(msg: &DisplayControlMsg) -> Option<Vec<u8>> {
@@ -821,3 +1030,5 @@ pub fn decode_display_ctrl(bytes: &[u8]) -> Option<DisplayControlMsg> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod window_tests;

@@ -94,6 +94,7 @@ impl SessionLoopState<'_> {
         self.last_emitted_reconnect_attempt = 0;
         self.streaming_started.store(true, Ordering::Release);
         refresh_after_reconnect_outcome(&mut self.client, &self.input_rx, &self.scroll_state);
+        self.on_window_mode_reconnect(outcome);
         if matches!(outcome, ReconnectOutcome::Rebuilt) {
             self.backend = self
                 .backend_label

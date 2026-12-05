@@ -33,27 +33,42 @@ mod control;
 mod handshake;
 mod lifecycle;
 mod stream_reconfig;
+mod types;
+mod window_streams;
 
 pub use handshake::{
     reject_transport_busy_controlled, reject_transport_busy_controlled_cancelable,
     send_bye_and_drain,
 };
+pub use types::{
+    DetachOutcome, HostRunSummary, HostSessionConfig, HostTickReport, PipelineFactoryFor,
+};
+pub use window_streams::{
+    ClosedWindowStream, WindowBitrateAllocator, WindowBitrateInput, WindowInputHandler,
+    WindowStreamConfig, MAX_WINDOW_STREAMS, MIN_NORMAL_WINDOW_BITRATE_BPS, POPOVER_MAX_BITRATE_BPS,
+    POPOVER_MIN_BITRATE_BPS, WINDOW_BITRATE_ACTIVE_WINDOW_US, WINDOW_BITRATE_CHANGE_THRESHOLD_PCT,
+};
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use rc_capture::CaptureBackend;
 use rc_encode::Encoder;
-use rc_net::quic::{QuicEndpoint, DEFAULT_MTU};
+use rc_net::quic::QuicEndpoint;
+#[cfg(test)]
+use rc_net::quic::DEFAULT_MTU;
 use rc_net::{NetConfig, Role, Transport};
-use rc_pipeline::{HostPipeline, PipelineConfig};
+use rc_pipeline::HostPipeline;
+#[cfg(test)]
+use rc_pipeline::PipelineConfig;
 use rc_types::{Error, Result};
 
-use crate::auth::{
-    AutoApprover, ConnectionApprover, HostAuthConfig, OwnerReplayCache, VerifiedOwnerTicket,
-};
+#[cfg(test)]
+use crate::auth::{AutoApprover, ConnectionApprover, HostAuthConfig};
+use crate::auth::{OwnerReplayCache, VerifiedOwnerTicket};
 use crate::clipboard::{ClipboardBackend, ClipboardChannel};
 use crate::proto::{
     AudioFramePacket, ControlMessage, ControllerMeta, SessionParams, ToolPermissions,
@@ -66,60 +81,13 @@ use handshake::PendingAuth;
 #[cfg(test)]
 use stream_reconfig::compute_pacing_rate_bps;
 use stream_reconfig::{compute_pacing_rate_bps_for_loss, stamp_and_track_datagrams};
+use window_streams::HostWindowStream;
 
 /// 被控端应用层客户端失活看门狗推荐超时（微秒）：8s 无任何对端可靠控制/输入消息即判为断链。
 ///
 /// 控制端在静屏与纯工具模式下均每 1s 发送 `ProbePing` 心跳，8s 在容忍短暂抖动的同时
 /// 早于 QUIC 10s 空闲超时释放被控端会话。
 pub const HOST_CLIENT_IDLE_TIMEOUT_US: u64 = 8_000_000;
-
-/// 被控端会话配置。
-pub struct HostSessionConfig {
-    /// 监听地址（`0.0.0.0:9901` / `127.0.0.1:0` 均可）。
-    pub listen_addr: SocketAddr,
-    /// 路径 MTU 预算，默认 `rc_net::quic::DEFAULT_MTU`。
-    pub mtu: usize,
-    /// host 能力上界：Welcome 裁定时把 client 请求逐字段 min 夹紧到此。
-    pub caps: SessionParams,
-    /// 管线配置模板；resolution/fps/bitrate 在握手后以裁定值覆盖。
-    pub pipeline: PipelineConfig,
-    /// accept 后等 Hello 的上限，默认 5s。
-    pub handshake_timeout: Duration,
-    /// 输入注入器（真机 = rc-input-macos 的 CGEvent 桥；测试 = 记录型替身）。
-    pub injector: Box<dyn rc_input::InputInjector>,
-    /// 假采集节流：假后端必须 true（坑 4），真采集 false。
-    pub pace_capture: bool,
-    /// T19：host 侧鉴权配置（默认无密码 / `DEFAULT_AUTH_ITERATIONS` /
-    /// `DEFAULT_AUTH_TIMEOUT_US`）。
-    pub auth: HostAuthConfig,
-    /// T19：连接审批人（全项目唯一审批挂点，默认 [`AutoApprover`]；
-    /// T22 托盘弹窗从此处注入）。
-    pub approver: Box<dyn ConnectionApprover>,
-    /// 被控端工具复用通道按操作类型权限位（默认全允许保持兼容）。
-    pub tool_permissions: ToolPermissions,
-}
-
-impl HostSessionConfig {
-    /// 以监听地址、能力上界与注入器构造（其余字段取默认值）。
-    pub fn new(
-        listen_addr: SocketAddr,
-        caps: SessionParams,
-        injector: Box<dyn rc_input::InputInjector>,
-    ) -> Self {
-        Self {
-            listen_addr,
-            mtu: DEFAULT_MTU,
-            caps,
-            pipeline: PipelineConfig::default(),
-            handshake_timeout: Duration::from_secs(5),
-            injector,
-            pace_capture: false,
-            auth: HostAuthConfig::default(),
-            approver: Box::new(AutoApprover),
-            tool_permissions: ToolPermissions::all_allowed(),
-        }
-    }
-}
 
 /// 内存测试替身无真实网络地址时的回退对端地址。
 pub(super) const FALLBACK_PEER_ADDR: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(
@@ -311,6 +279,33 @@ pub struct HostSession {
     last_idr_sent_at: Option<u32>,
     /// 当 Pacer 仍有上一张在途大 IDR 尚未排空时收到重复 `IdrRequest`，先暂存合并待排空后再触发。
     deferred_idr_request: bool,
+    // ── 单应用无缝窗口模式多流引擎（全屏与全部窗口流共享连接级全局序号与唤醒）──
+    /// 连接级全局单调 `frame_seq` 分配器（全屏 `layer_id == 0` 与全部窗口流 `1..=255` 统一共享）。
+    shared_frame_seq: Arc<AtomicU64>,
+    /// 连接级共享事件唤醒信号（全屏管线与全部窗口管线统一唤醒会话主循环）。
+    shared_wake: rc_pipeline::SharedWake,
+    /// 最近一次 `tick()` 开始前观测到的共享唤醒代次（防丢失唤醒）。
+    last_shared_wake_gen: u64,
+    /// 旁路单应用窗口流表（key = `stream_id` in `1..=255`，上限 [`MAX_WINDOW_STREAMS`]）。
+    window_streams: HashMap<u8, HostWindowStream>,
+    /// 下一个待分配的窗口流 ID 游标（`1..=255` 循环跳过已占用 ID）。
+    next_window_stream_id: u8,
+    /// 当前焦点窗口流 ID（`WindowBitrateAllocator` 赋予 2.0× 面积权重）。
+    focused_window_stream: Option<u8>,
+    /// 本拍已发出窗口 IDR 的 `(stream_id, frame_seq)` 待回报队列（供上层同拍发送 `WindowIdrAck`）。
+    pending_window_idr_acks: Vec<(u8, u64)>,
+    /// 因采集不可恢复失效（如 `WindowClosed`）自动停止的窗口流上报队列。
+    closed_window_streams: Vec<ClosedWindowStream>,
+    /// 上一次窗口码率周期性重平衡的会话钟时刻（微秒）。
+    last_window_rebalance_us: Option<u64>,
+    /// 平台注入的单应用窗口输入与 Unicode 文本处理器。
+    window_input_handler: Option<Box<dyn WindowInputHandler>>,
+    /// Stream B 是否允许解码 `0x07 TargetWindow`（由能力协商开启）。
+    allow_stream_b_window_events: bool,
+    /// Stream B 是否允许解码 `0x08 UnicodeText`（由能力协商开启）。
+    allow_stream_b_unicode_text: bool,
+    /// Stream B 当前生效的目标窗口 ID（`0` = 全屏桌面，`> 0` = 目标窗口）。
+    stream_b_target_window: u32,
 }
 
 impl Drop for HostSession {
@@ -332,11 +327,6 @@ impl HostSession {
         key_pem: &str,
         clock: SessionClock,
     ) -> Result<Self> {
-        let owner_replay_cache = cfg
-            .auth
-            .replay_cache
-            .clone()
-            .unwrap_or_else(|| Arc::new(Mutex::new(OwnerReplayCache::default())));
         let identity = rc_net::quic::Identity::from_pem(cert_pem, key_pem)?;
         let net = NetConfig {
             role: Role::Host,
@@ -345,92 +335,14 @@ impl HostSession {
             mtu: cfg.mtu,
         };
         let endpoint = QuicEndpoint::new(&net, &identity)?;
-        let active_codec = cfg.pipeline.codec;
-        let target_display_id = cfg.pipeline.display_id;
-        let target_shows_cursor = cfg.pipeline.shows_cursor;
-        let live_display_id = cfg.pipeline.display_id;
-        let live_shows_cursor = cfg.pipeline.shows_cursor;
-        let tool_permissions = cfg.tool_permissions;
-        Ok(Self {
+        Ok(Self::init_common(
             cfg,
-            endpoint: Some(endpoint),
-            transport: None,
-            backends: None,
-            pipeline: None,
+            Some(endpoint),
+            None,
+            None,
             clock,
-            state: SessionState::Init,
-            session_id: None,
-            negotiated: None,
-            negotiated_bitrate_cap: None,
-            current_bitrate: None,
-            last_manual_bitrate: None,
-            last_manual_bitrate_gen: 0,
-            last_remote_probe_bitrate: None,
-            last_frame_sent_at: None,
-            last_frame_sent_tx_dropped: 0,
-            bye_sent: false,
-            closed_reason: None,
-            early_events_dropped: 0,
-            logged_ignore: Vec::new(),
-            datagrams_sent_total: 0,
-            events_injected_total: 0,
-            sent_unresolved: 0,
-            key_batches_total: 0,
-            idr_requests_received_total: 0,
-            idr_requests_forwarded_total: 0,
-            in_flight_peak: 0,
-            reconnect: ReconnectConfig::default(),
-            resume_window: ResumeWindow::new(DEFAULT_RESUME_TTL),
-            rstats: ReconnectStats::default(),
-            pipeline_generation: 0,
-            pipeline_alive: false,
-            pipeline_factory: None,
-            pipeline_factory_for: None,
-            pending_epoch_reset: false,
-            refresh_base_us: None,
-            dirty_candidates_total: 0,
-            accept_errors_total: 0,
-            probe_datagrams_sent_total: 0,
-            peer_addr: FALLBACK_PEER_ADDR,
-            pending_auth: None,
-            authenticated_owner: None,
-            owner_replay_cache,
-            detached_candidate_deadline_us: None,
-            clipboard: None,
-            clipboard_received_while_disabled: 0,
-            tool_rx: VecDeque::new(),
-            tool_permissions,
-            rejected_tool_channels: VecDeque::new(),
-            audio_ctrl_rx: None,
-            tool_rx_overflow_dropped: 0,
-            audio_rx: VecDeque::new(),
-            preserve_caps_aspect: false,
-            supports_pixel_scroll: false,
-            supports_controller_meta: false,
-            controller_meta: None,
-            controller_meta_gen: 0,
-            frame_seq_offset: 0,
-            last_sent_frame_seq: None,
-            active_codec,
-            target_display_id,
-            target_shows_cursor,
-            live_display_id,
-            live_shows_cursor,
-            media_paused: false,
-            defer_initial_pipeline_start: false,
-            pending_initial_pipeline: false,
-            last_client_rx_us: None,
-            client_idle_timeout_us: 0,
-            bw_probe_pacing_boost: false,
-            encoded_frames_offset: 0,
-            fec_smoothed_loss: 0.0,
-            last_tx_loss_rate: 0.0,
-            fec_active: false,
-            last_applied_pacing_bps: 0,
-            last_applied_tail_drop_non_idr: None,
-            last_idr_sent_at: None,
-            deferred_idr_request: false,
-        })
+            SessionState::Init,
+        ))
     }
 
     /// 测试注入：transport 已连通（Connected），媒体后端由调用方给定
@@ -442,6 +354,24 @@ impl HostSession {
         encoder: Box<dyn Encoder>,
         clock: SessionClock,
     ) -> Result<Self> {
+        Ok(Self::init_common(
+            cfg,
+            None,
+            Some(transport),
+            Some((capture, encoder)),
+            clock,
+            SessionState::Connected,
+        ))
+    }
+
+    fn init_common(
+        cfg: HostSessionConfig,
+        endpoint: Option<QuicEndpoint>,
+        transport: Option<Box<dyn Transport>>,
+        backends: Option<(Box<dyn CaptureBackend>, Box<dyn Encoder>)>,
+        clock: SessionClock,
+        state: SessionState,
+    ) -> Self {
         let owner_replay_cache = cfg
             .auth
             .replay_cache
@@ -453,14 +383,14 @@ impl HostSession {
         let live_display_id = cfg.pipeline.display_id;
         let live_shows_cursor = cfg.pipeline.shows_cursor;
         let tool_permissions = cfg.tool_permissions;
-        Ok(Self {
+        Self {
             cfg,
-            endpoint: None,
-            transport: Some(transport),
-            backends: Some((capture, encoder)),
+            endpoint,
+            transport,
+            backends,
             pipeline: None,
             clock,
-            state: SessionState::Connected,
+            state,
             session_id: None,
             negotiated: None,
             negotiated_bitrate_cap: None,
@@ -532,7 +462,20 @@ impl HostSession {
             last_applied_tail_drop_non_idr: None,
             last_idr_sent_at: None,
             deferred_idr_request: false,
-        })
+            shared_frame_seq: Arc::new(AtomicU64::new(0)),
+            shared_wake: Arc::new((Mutex::new(0u64), Condvar::new())),
+            last_shared_wake_gen: 0,
+            window_streams: HashMap::new(),
+            next_window_stream_id: 1,
+            focused_window_stream: None,
+            pending_window_idr_acks: Vec::new(),
+            closed_window_streams: Vec::new(),
+            last_window_rebalance_us: None,
+            window_input_handler: None,
+            allow_stream_b_window_events: false,
+            allow_stream_b_unicode_text: false,
+            stream_b_target_window: 0,
+        }
     }
 
     /// 获取对端控制端在当前会话中上报的元数据（若旧端未上报或尚未收到则返回 `None`）。
@@ -645,9 +588,12 @@ impl HostSession {
             }
         }
 
-        // ② 管线一拍：产出的数据报当拍发完（S7）；纯工具模式暂停期间跳过采集/编码。
+        // ② 管线一拍：产出的数据报当拍发完（S7）；按 has_active_media() 统一驱动 FEC 与 Pacing（C-P0-6）。
+        if let Ok(g) = self.shared_wake.0.lock() {
+            self.last_shared_wake_gen = *g;
+        }
         if !poll_outcome.dirty && poll_outcome.bye.is_none() && !poll_outcome.disconnected {
-            if !self.media_paused {
+            if self.has_active_media() {
                 let effective_fec_loss = self.update_fec_loss_rate();
                 let effective_payload = self.effective_max_packet_payload();
                 let pacing_bps = compute_pacing_rate_bps_for_loss(
@@ -660,184 +606,182 @@ impl HostSession {
                     }
                     self.last_applied_pacing_bps = pacing_bps;
                 }
-                let is_passthrough = self
-                    .pipeline
-                    .as_ref()
-                    .is_some_and(HostPipeline::is_pre_encoded_passthrough);
-                if self.last_applied_tail_drop_non_idr != Some(is_passthrough) {
-                    if let Some(t) = self.transport.as_mut() {
-                        t.set_tail_drop_non_idr(is_passthrough);
-                    }
-                    self.last_applied_tail_drop_non_idr = Some(is_passthrough);
-                }
-                let queued_idr_bytes = self
-                    .transport
-                    .as_ref()
-                    .map_or(0, |t| t.tx_queued_idr_bytes());
-                if self.deferred_idr_request && queued_idr_bytes == 0 {
-                    self.deferred_idr_request = false;
-                    if let Some(p) = self.pipeline.as_mut() {
-                        p.request_idr();
-                        self.idr_requests_forwarded_total =
-                            self.idr_requests_forwarded_total.saturating_add(1);
-                    }
-                }
-                // 仅在非透传模式下启用编码前队列背压：
-                // - QUIC（`has_live_rtt() == true`）：12ms 动态水位（16–96 KiB）或有在途 IDR 排队；
-                // - 可靠 TCP 媒体（`is_reliable_media() == true`，如 TCP Relay / TCP P2P）：
-                //   384 KiB 固定水位（严格高于 `RELAY_QUEUE_HIGH_BYTES = 256 KiB` 保证降码控制器正常触发，
-                //   又严格低于 `RELAY_TX_DATAGRAM_MAX_BYTES = 768 KiB` 杜绝撞顶硬弃包撕裂参考链）或有在途 IDR 排队。
-                const TCP_MEDIA_BACKPRESSURE_BYTES: usize = 384 * 1024;
-                let tx_congested = if is_passthrough {
-                    false
-                } else {
-                    let tx_backpressure_threshold = ((pacing_bps / 8).saturating_mul(12) / 1000)
-                        .clamp(16 * 1024, 96 * 1024)
-                        as usize;
-                    self.transport.as_ref().is_some_and(|t| {
-                        if t.has_live_rtt() {
-                            t.tx_queued_bytes() >= tx_backpressure_threshold || queued_idr_bytes > 0
-                        } else if t.is_reliable_media() {
-                            t.tx_queued_bytes() >= TCP_MEDIA_BACKPRESSURE_BYTES
-                                || queued_idr_bytes > 0
-                        } else {
-                            false
+                if !self.media_paused {
+                    let is_passthrough = self
+                        .pipeline
+                        .as_ref()
+                        .is_some_and(HostPipeline::is_pre_encoded_passthrough);
+                    if self.last_applied_tail_drop_non_idr != Some(is_passthrough) {
+                        if let Some(t) = self.transport.as_mut() {
+                            t.set_tail_drop_non_idr(is_passthrough);
                         }
-                    })
-                };
-                let produced = match self.pipeline.as_mut() {
-                    Some(p) => {
-                        p.set_max_packet_payload(effective_payload);
-                        p.set_fec_loss_rate(effective_fec_loss);
-                        p.set_tx_queue_congested(tx_congested);
-                        p.tick((self.clock)())?
+                        self.last_applied_tail_drop_non_idr = Some(is_passthrough);
                     }
-                    None => None,
-                };
-                if let Some(mut datagrams) = produced {
-                    // `Some(vec![])` 表示本拍已消费采集帧并提交编码（异步编码完成将在后续 tick 到达），
-                    // 同样标记本拍活跃，避免立刻落入 500µs 空闲尾轮询拖慢下一帧交接。
-                    report.busy = true;
-                    stamp_and_track_datagrams(
-                        &mut datagrams,
-                        self.frame_seq_offset,
-                        &mut self.last_sent_frame_seq,
-                    );
-                    // T16（W5）：先于 owned 发送提取 IDR frame_seq，随后零拷贝移交底层传输 pacer。
-                    let mut idr_seqs = crate::watchdog::idr_frame_seqs(&datagrams);
-                    let mut passthrough_p_dropped = false;
-                    let mut latest_tx_dropped: Option<u64> = None;
-                    if is_passthrough && !datagrams.is_empty() {
-                        // 按 `frame_seq` 逐帧投递：任一 P 帧在 Pacer/TxQueue 发生淘汰立即中止同拍后续 P 帧，
-                        // 配合 `tail_drop_non_idr` 从结构上保证绝不向解码端发出缺前驱参考的后续 P 帧。
-                        let mut total_sent = 0usize;
-                        let mut idr_sent_seqs = Vec::with_capacity(idr_seqs.len());
-                        let mut iter = datagrams.into_iter().peekable();
-                        while let Some(first) = iter.next() {
-                            let cur_seq = rc_proto::MediaHeader::parse(&first)
-                                .ok()
-                                .map(|h| h.frame_seq);
-                            let mut chunk = vec![first];
-                            while let Some(next) = iter.peek() {
-                                let next_seq =
-                                    rc_proto::MediaHeader::parse(next).ok().map(|h| h.frame_seq);
-                                if next_seq == cur_seq {
-                                    chunk.push(iter.next().expect("peeked"));
+                    let queued_idr_bytes = self.transport.as_ref().map_or(0, |t| {
+                        t.tx_queued_idr_bytes_for_stream(rc_proto::DESKTOP_STREAM_ID)
+                    });
+                    if self.deferred_idr_request && queued_idr_bytes == 0 {
+                        self.deferred_idr_request = false;
+                        if let Some(p) = self.pipeline.as_mut() {
+                            p.request_idr();
+                            self.idr_requests_forwarded_total =
+                                self.idr_requests_forwarded_total.saturating_add(1);
+                        }
+                    }
+                    const TCP_MEDIA_BACKPRESSURE_BYTES: usize = 384 * 1024;
+                    let tx_congested = if is_passthrough {
+                        false
+                    } else {
+                        let tx_backpressure_threshold = ((pacing_bps / 8).saturating_mul(12) / 1000)
+                            .clamp(16 * 1024, 96 * 1024)
+                            as usize;
+                        self.transport.as_ref().is_some_and(|t| {
+                            if t.has_live_rtt() {
+                                t.tx_queued_bytes() >= tx_backpressure_threshold
+                                    || queued_idr_bytes > 0
+                            } else if t.is_reliable_media() {
+                                t.tx_queued_bytes() >= TCP_MEDIA_BACKPRESSURE_BYTES
+                                    || queued_idr_bytes > 0
+                            } else {
+                                false
+                            }
+                        })
+                    };
+                    let (produced, desktop_uses_shared_seq) = match self.pipeline.as_mut() {
+                        Some(p) => {
+                            p.set_max_packet_payload(effective_payload);
+                            p.set_fec_loss_rate(effective_fec_loss);
+                            p.set_tx_queue_congested(tx_congested);
+                            (p.tick((self.clock)())?, p.uses_shared_frame_seq())
+                        }
+                        None => (None, true),
+                    };
+                    if let Some(mut datagrams) = produced {
+                        report.busy = true;
+                        let seq_offset = if desktop_uses_shared_seq {
+                            0
+                        } else {
+                            self.frame_seq_offset
+                        };
+                        stamp_and_track_datagrams(
+                            &mut datagrams,
+                            seq_offset,
+                            &mut self.last_sent_frame_seq,
+                        );
+                        let mut idr_seqs = crate::watchdog::idr_frame_seqs(&datagrams);
+                        let mut passthrough_p_dropped = false;
+                        let mut latest_tx_dropped: Option<u64> = None;
+                        if is_passthrough && !datagrams.is_empty() {
+                            let mut total_sent = 0usize;
+                            let mut idr_sent_seqs = Vec::with_capacity(idr_seqs.len());
+                            let mut iter = datagrams.into_iter().peekable();
+                            while let Some(first) = iter.next() {
+                                let cur_seq = rc_proto::MediaHeader::parse(&first)
+                                    .ok()
+                                    .map(|h| h.frame_seq);
+                                let mut chunk = vec![first];
+                                while let Some(next) = iter.peek() {
+                                    let next_seq = rc_proto::MediaHeader::parse(next)
+                                        .ok()
+                                        .map(|h| h.frame_seq);
+                                    if next_seq == cur_seq {
+                                        chunk.push(iter.next().expect("peeked"));
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                let is_chunk_idr = cur_seq.is_some_and(|s| idr_seqs.contains(&s));
+                                if is_chunk_idr {
+                                    let abandoned_idr_before = self
+                                        .transport
+                                        .as_ref()
+                                        .map_or(0, |t| t.tx_abandoned_idr_frames());
+                                    let sent = self.send_datagrams_owned_best_effort(chunk);
+                                    total_sent += sent;
+                                    let abandoned_idr_after = self
+                                        .transport
+                                        .as_ref()
+                                        .map_or(0, |t| t.tx_abandoned_idr_frames());
+                                    latest_tx_dropped = None;
+                                    if abandoned_idr_after > abandoned_idr_before {
+                                        passthrough_p_dropped = true;
+                                        break;
+                                    }
+                                    if let Some(s) = cur_seq {
+                                        idr_sent_seqs.push(s);
+                                    }
                                 } else {
-                                    break;
+                                    let dropped_before = latest_tx_dropped.unwrap_or_else(|| {
+                                        self.transport
+                                            .as_ref()
+                                            .map_or(0, |t| t.tx_dropped_datagrams())
+                                    });
+                                    let sent = self.send_datagrams_owned_best_effort(chunk);
+                                    total_sent += sent;
+                                    let dropped_after = self
+                                        .transport
+                                        .as_ref()
+                                        .map_or(0, |t| t.tx_dropped_datagrams());
+                                    latest_tx_dropped = Some(dropped_after);
+                                    if dropped_after > dropped_before {
+                                        passthrough_p_dropped = true;
+                                        break;
+                                    }
                                 }
                             }
-                            let is_chunk_idr = cur_seq.is_some_and(|s| idr_seqs.contains(&s));
-                            if is_chunk_idr {
-                                let abandoned_idr_before = self
-                                    .transport
-                                    .as_ref()
-                                    .map_or(0, |t| t.tx_abandoned_idr_frames());
-                                let sent = self.send_datagrams_owned_best_effort(chunk);
-                                total_sent += sent;
-                                let abandoned_idr_after = self
-                                    .transport
-                                    .as_ref()
-                                    .map_or(0, |t| t.tx_abandoned_idr_frames());
-                                latest_tx_dropped = None;
-                                // 仅当底层队列明确记数“当前 IDR 自身被整帧自弃”时才抑制幽灵 IdrAck 并重触发恢复，
-                                // 零竞态、绝不把“正常淘汰旧 P 帧 + 发送线程快速排空”误判为自弃 IDR。
-                                if abandoned_idr_after > abandoned_idr_before {
-                                    passthrough_p_dropped = true;
-                                    break;
-                                }
-                                if let Some(s) = cur_seq {
-                                    idr_sent_seqs.push(s);
-                                }
-                            } else {
-                                let dropped_before = latest_tx_dropped.unwrap_or_else(|| {
+                            idr_seqs = idr_sent_seqs;
+                            report.datagrams_sent = total_sent;
+                        } else {
+                            report.datagrams_sent =
+                                self.send_datagrams_owned_best_effort(datagrams);
+                        }
+                        if report.datagrams_sent > 0 {
+                            self.last_frame_sent_at = Some((self.clock)());
+                            self.last_frame_sent_tx_dropped =
+                                latest_tx_dropped.unwrap_or_else(|| {
                                     self.transport
                                         .as_ref()
                                         .map_or(0, |t| t.tx_dropped_datagrams())
                                 });
-                                let sent = self.send_datagrams_owned_best_effort(chunk);
-                                total_sent += sent;
-                                let dropped_after = self
-                                    .transport
-                                    .as_ref()
-                                    .map_or(0, |t| t.tx_dropped_datagrams());
-                                latest_tx_dropped = Some(dropped_after);
-                                if dropped_after > dropped_before {
-                                    passthrough_p_dropped = true;
-                                    break;
-                                }
+                        }
+                        if report.datagrams_sent > 0 {
+                            if !idr_seqs.is_empty() {
+                                self.last_idr_sent_at = Some((self.clock)());
+                                self.deferred_idr_request = false;
                             }
-                        }
-                        idr_seqs = idr_sent_seqs;
-                        report.datagrams_sent = total_sent;
-                    } else {
-                        report.datagrams_sent = self.send_datagrams_owned_best_effort(datagrams);
-                    }
-                    if report.datagrams_sent > 0 {
-                        self.last_frame_sent_at = Some((self.clock)());
-                        self.last_frame_sent_tx_dropped = latest_tx_dropped.unwrap_or_else(|| {
-                            self.transport
-                                .as_ref()
-                                .map_or(0, |t| t.tx_dropped_datagrams())
-                        });
-                    }
-                    // IDR 帧编码完成送出数据报的同一拍发 IdrAck
-                    //（reliable 流，一个跨多片的 IDR 只一条）——client 据此做
-                    // 去抖与超时复核。只有实际送出数据报才发 Ack，连接已死时后续 ack 无处可去，停止。
-                    if report.datagrams_sent > 0 {
-                        if !idr_seqs.is_empty() {
-                            self.last_idr_sent_at = Some((self.clock)());
-                            self.deferred_idr_request = false;
-                        }
-                        for seq in idr_seqs {
-                            let mut buf = Vec::new();
-                            ControlMessage::IdrAck { frame_seq: seq.0 }.encode(&mut buf);
-                            match self.transport.as_mut() {
-                                Some(t) => {
-                                    if t.send_reliable(&buf).is_err() {
-                                        break; // 连接已死：后续 ack 无处可去
+                            for seq in idr_seqs {
+                                let mut buf = Vec::new();
+                                ControlMessage::IdrAck { frame_seq: seq.0 }.encode(&mut buf);
+                                match self.transport.as_mut() {
+                                    Some(t) => {
+                                        if t.send_reliable(&buf).is_err() {
+                                            break;
+                                        }
                                     }
+                                    None => break,
                                 }
-                                None => break,
                             }
                         }
-                    }
-                    // 预编码透传模式下若 Pacer 整帧淘汰了非 IDR 帧，控制端不会收到任何残片故无法自行断链：
-                    // 由发端立即置位 `passthrough_drop_until_idr` 拦截后续断链 P 帧；若在途 IDR 正在排空，
-                    // 借助 `deferred_idr_request` 待其离队后再发 `RequestIdr`，避免双 IDR 相撞。
-                    if passthrough_p_dropped {
-                        let idr_draining = self
-                            .transport
-                            .as_ref()
-                            .is_some_and(|t| t.tx_queued_idr_bytes() > 0);
-                        if let Some(p) = self.pipeline.as_mut() {
-                            p.on_passthrough_downstream_drop(!idr_draining);
-                        }
-                        if idr_draining {
-                            self.deferred_idr_request = true;
+                        if passthrough_p_dropped {
+                            let idr_draining = self.transport.as_ref().is_some_and(|t| {
+                                t.tx_queued_idr_bytes_for_stream(rc_proto::DESKTOP_STREAM_ID) > 0
+                            });
+                            if let Some(p) = self.pipeline.as_mut() {
+                                p.on_passthrough_downstream_drop(!idr_draining);
+                            }
+                            if idr_draining {
+                                self.deferred_idr_request = true;
+                            }
                         }
                     }
                 }
+                // 旁路多窗口流同拍单线程整帧原子发包与隔离背压（C-P0-4）。
+                self.tick_window_streams(
+                    effective_payload,
+                    effective_fec_loss,
+                    pacing_bps,
+                    &mut report,
+                );
             }
             // ③ T20 剪贴板泵（仅 Streaming 态；未启用时空操作、零开销）。
             if self.clipboard.is_some() {
@@ -866,7 +810,7 @@ impl HostSession {
             && poll_outcome.bye.is_none()
             && !poll_outcome.disconnected
             && !poll_budget.is_zero()
-            && !self.pipeline.as_ref().is_some_and(|p| p.has_pending_work())
+            && !self.has_pending_pipeline_work()
         {
             self.poll_and_dispatch_transport(
                 poll_budget.min(MAX_IDLE_TAIL_POLL),
@@ -980,11 +924,15 @@ impl HostSession {
         self.pipeline.is_some()
     }
 
-    /// 管线是否有尚未被 `tick` 消费的挂起事件（采集到达或编码完成）。
+    /// 管线（全屏或任一活跃窗口流）是否有尚未被 `tick` 消费的挂起事件（采集到达或编码完成）。
     pub fn has_pending_pipeline_work(&self) -> bool {
         self.pipeline
             .as_ref()
             .is_some_and(HostPipeline::has_pending_work)
+            || self
+                .window_streams
+                .values()
+                .any(|w| w.pipeline.has_pending_work())
     }
 
     /// 当前活动媒体管线的采集失效/挂起原因（无管线或正常采集时为 `None`）。
@@ -1051,7 +999,7 @@ impl HostSession {
 
     /// 底层传输层即时观测发送丢包率（`0.0..=1.0`；常规流式态直接返回本拍缓存采样，避免重复获取 Quinn 全局锁）。
     pub fn transport_tx_loss_rate(&self) -> f32 {
-        if !self.media_paused && self.pipeline.is_some() {
+        if self.has_active_media() && (self.pipeline.is_some() || !self.window_streams.is_empty()) {
             return self.last_tx_loss_rate;
         }
         let raw = self.transport.as_ref().map_or(0.0, |t| t.tx_loss_rate());
@@ -1120,24 +1068,25 @@ impl HostSession {
         self.transport.as_ref().map_or(0, |t| t.stats().rtt_us)
     }
 
-    /// 运行期底层路径切换提交后主动触发一张干净 IDR（若当前已有 IDR 在途排队则延后到排空后发出），
-    /// 避免接收端在新路径上白等看门狗超时 500–1000ms 才开始请求关键帧。
+    /// 运行期底层路径切换提交后主动触发一张干净 IDR（全屏若未暂停立即触发，
+    /// 全部活跃单应用窗口流同步错峰触发），避免接收端在新路径上白等看门狗超时。
     pub fn request_idr_on_path_switch(&mut self) {
-        if self.state != SessionState::Streaming || self.media_paused {
+        if self.state != SessionState::Streaming {
             return;
         }
-        let queued_idr_bytes = self
-            .transport
-            .as_ref()
-            .map_or(0, |t| t.tx_queued_idr_bytes());
-        if queued_idr_bytes > 0 {
-            self.deferred_idr_request = true;
-            return;
+        if !self.media_paused {
+            let queued_idr_bytes = self.transport.as_ref().map_or(0, |t| {
+                t.tx_queued_idr_bytes_for_stream(rc_proto::DESKTOP_STREAM_ID)
+            });
+            if queued_idr_bytes > 0 {
+                self.deferred_idr_request = true;
+            } else if let Some(p) = self.pipeline.as_mut() {
+                p.request_idr();
+                self.idr_requests_forwarded_total =
+                    self.idr_requests_forwarded_total.saturating_add(1);
+            }
         }
-        if let Some(p) = self.pipeline.as_mut() {
-            p.request_idr();
-            self.idr_requests_forwarded_total = self.idr_requests_forwarded_total.saturating_add(1);
-        }
+        self.schedule_window_idrs_on_path_switch();
     }
 
     /// 当前底层传输层累计因背压淘汰的数据报总数（无活跃传输层时返回 0）。
@@ -1182,7 +1131,7 @@ impl HostSession {
 
     /// 逐帧批量发送数据报（尽力，零拷贝移交所有权）：单锁入队整帧并合并唤醒；连接已断时停止（S7）。
     /// 返回成功发出的条数。
-    fn send_datagrams_owned_best_effort(&mut self, datagrams: Vec<Vec<u8>>) -> usize {
+    pub(super) fn send_datagrams_owned_best_effort(&mut self, datagrams: Vec<Vec<u8>>) -> usize {
         let transport = match self.transport.as_mut() {
             Some(t) => t,
             None => return 0,
@@ -1191,82 +1140,6 @@ impl HostSession {
         self.datagrams_sent_total += sent;
         sent
     }
-}
-
-/// T18：带裁定参数的管线工厂类型（CLI 组合根注入；[`HostSession::
-/// set_pipeline_factory_for`]）。
-pub type PipelineFactoryFor = Box<dyn FnMut(&PipelineConfig) -> Result<HostPipeline> + Send>;
-
-/// Detached 期一拍驱动的迁移结果（[`HostSession::tick_detached`] 返回值，
-/// 测试断言点）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DetachOutcome {
-    /// 窗口内继续等待（本拍 accept 无连接 / 首条消息未到）。
-    Waiting,
-    /// 窗口过期，旧管线已按停机红线拆除（stop_capture → tick 排空 →
-    /// shutdown）；后续拍继续 accept 等全新会话。
-    TornDown,
-    /// 收到 ReconnectRequest 且命中：管线复用（FrameSeq 延续），回到
-    /// Streaming。
-    Resumed,
-    /// 收到全新 Hello：旧管线拆除、新会话建立（FrameSeq / 时钟归零，
-    /// 管线代数 +1）。
-    Replaced,
-}
-
-/// 一拍的摘要（[`HostSession::tick`] 返回值）。
-///
-/// 注：任务卡给本结构标了 `Copy`，但 `closed: Option<StopReason>` 含
-/// `String`（`StopReason::Disconnected`）不可 `Copy`——按实际字段降为
-/// `Clone`（任务卡 API 契约与 StopReason 定义自相矛盾处的最小修正）。
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct HostTickReport {
-    /// 本拍发出的媒体数据报数。
-    pub datagrams_sent: usize,
-    /// 本拍注入的输入事件数。
-    pub events_injected: usize,
-    /// 本拍处理的控制消息数（含 S8 忽略路径）。
-    pub control_msgs_handled: usize,
-    /// 本拍有任何事件/产出；run 在 !busy 时挂起等待（坑 2）。
-    pub busy: bool,
-    /// 本拍内进入 Closed 的原因（停机序列已完成）。
-    pub closed: Option<StopReason>,
-}
-
-/// 会话运行摘要（[`HostSession::close`]/[`HostSession::run`] 返回值）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HostRunSummary {
-    /// 结束原因。
-    pub stop_reason: StopReason,
-    /// 全程发出的媒体数据报数（发送成功计；**不含**带宽探测块——发现 10
-    /// 拆分后本字段回到纯媒体口径）。
-    pub datagrams_sent: usize,
-    /// 全程发出的带宽探测数据报数（BwProbe 块；发现 10 增字段，CLI 摘要
-    /// 的打印由并行卡接入）。
-    pub probe_datagrams_sent: usize,
-    /// 全程注入的输入事件数。
-    pub events_injected: u64,
-    /// 调度器授权编码数（== 有结局帧数，S6 断言）。
-    pub frames_encoded: u64,
-    /// 停机后 trace 未结帧数（扣除「已发出、判定权在对端」的帧），
-    /// 必须为 0（S5/S6 断言）：非 0 = 有帧在发出前凭空消失。已编码发出
-    /// 帧的最终结局由接收侧 trace 经 `rc_pipeline::merge_traces` 收口。
-    pub unfinished_traces: u64,
-    // ── 调度器帧去向（2026-11-21 localhost 真后端排查增补：30s 会话
-    //    0 帧编码时因缺这几项盲飞，现停机时从 `pipeline.sched_stats()`
-    //    透传；多代会话只报末代管线，与 frames_encoded 同口径）──
-    /// 调度器看到的帧总数（进 `on_captured` 即计）。
-    pub captured: u64,
-    /// 因超期丢弃数（deadline = capture_ts + target_latency 已过——
-    /// 飙升通常意味着会话钟与采集时间戳零点错位，见 rc-cli host 的
-    /// real_host_stack 顺序红线）。
-    pub dropped_stale: u64,
-    /// 因重复帧丢弃数（铁律 2：静止屏零编码属正常）。
-    pub dropped_repeat: u64,
-    /// 因在途预算满丢弃数（铁律 1：编码器吞吐跟不上时出现）。
-    pub dropped_budget: u64,
-    /// T20：剪贴板同步报告段（嵌入 host 报告 `session.clipboard`）。
-    pub clipboard: crate::report::ClipboardReport,
 }
 
 // ─────────────────────────────────────────────────────────────────

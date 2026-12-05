@@ -265,6 +265,12 @@ fn host_loop_still_refine_zero_motion_overhead_dwell_and_fake_renderer_apply() {
             }),
             pref: CodecSelectionPref::Auto,
             supports_ext_codec_flags: true,
+            supports_window_mode: false,
+            max_window_streams: 0,
+            supports_unicode_text_input: false,
+            supports_app_audio: false,
+            supports_window_notifications: false,
+            supports_window_file_drop: false,
         },
     );
     let ack_caps = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
@@ -375,6 +381,12 @@ fn host_loop_disabled_still_refine_or_active_input_never_snapshots() {
             }),
             pref: CodecSelectionPref::Auto,
             supports_ext_codec_flags: true,
+            supports_window_mode: false,
+            max_window_streams: 0,
+            supports_unicode_text_input: false,
+            supports_app_audio: false,
+            supports_window_notifications: false,
+            supports_window_file_drop: false,
         },
     );
     // 先让首帧编码产出后再关闭运行期开关，随后切静屏超过 700ms：snapshot_calls 必须恒为 0！

@@ -1,0 +1,581 @@
+//! 控制端旁路多窗口媒体流接收重组、同步快路径帧交付、IDR 闭环与 Stream B 窗口输入发送。
+//!
+//! 职责边界（红队 C-P0-5 / C-P0-6 / C-P1-3 / P2-3）：
+//! - 每个注册窗口流（`stream_id` in `1..=255`）持有完全独立的 [`FrameAssembler`]（内置独立
+//!   `FecReceiver`）、[`DeliveryTracker`]、[`StallWatchdog`] 与 [`IdrController`]，
+//!   绝不污染全屏桌面流的 `frame_headers`、`tracker`、`watchdog` 或 `ControllerPipeline`；
+//! - 完整压缩帧经可选同步快路径回调 [`WindowFrameSink`] 直接交付上层（供控制端零主线程跳转直推
+//!   `DockProxyIPCServer`）；
+//! - 结合配对 `WindowIdrAck` 与“请求后新到达/新解码同流 IDR 兜底闭环”，彻底消除 `InFlight` 态
+//!   10Hz 无限重发死锁（C-P0-5）；
+//! - Stream B 发送侧单线程追踪 `last_sent_target_window`，按需插入最小化 `TargetWindow(wid)`，
+//!   并在向全屏发输入时若上次非 `0` 自动先发 `TargetWindow(0)`。
+
+use std::sync::Arc;
+
+use rc_net::reassemble::{AssembledFrame, FrameAssembler, DEFAULT_MAX_CONCURRENT_FRAMES};
+use rc_proto::{MediaHeader, DESKTOP_STREAM_ID};
+use rc_types::{Error, FrameKind, FrameSeq, Result, Timestamp};
+
+use crate::proto::IdrReason;
+use crate::watchdog::{
+    DeliveredFrame, DeliveryTracker, IdrController, IdrControllerConfig, StallWatchdog,
+    DEFAULT_STALL_US,
+};
+use crate::SessionState;
+
+use super::{ClientSession, ClientTickReport};
+
+/// 控制端在途关键批回执表上限（与 `control.rs` 一致）。
+const PENDING_WINDOW_KEY_ACK_CAP: usize = 8192;
+
+/// 控制端旁路重组产出的单应用窗口完整压缩帧。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowEncodedFrame {
+    /// 窗口流 ID（`1..=255`）。
+    pub stream_id: u8,
+    /// 帧序号（连接级全局单调 `frame_seq`）。
+    pub frame_seq: FrameSeq,
+    /// 是否为关键帧（IDR）。
+    pub is_idr: bool,
+    /// 视频编码格式（H.264 / HEVC / AV1）。
+    pub codec: rc_encode::Codec,
+    /// 被控端采集时刻（微秒）。
+    pub capture_ts: Timestamp,
+    /// 被控端编码完成时刻（微秒）。
+    pub encode_done_ts: Timestamp,
+    /// 重组完整的压缩码流负载。
+    pub data: Vec<u8>,
+}
+
+/// 单应用窗口压缩帧同步快路径回调（重组完成后当拍同步交付，零主线程跳转）。
+pub type WindowFrameSink = Arc<dyn Fn(WindowEncodedFrame) + Send + Sync>;
+
+/// 单路控制端窗口流的只读诊断统计快照。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClientWindowStreamStats {
+    /// 已重组交付给上层的完整帧数。
+    pub frames_delivered: u64,
+    /// 已交付的 IDR 关键帧数。
+    pub idrs_delivered: u64,
+    /// 经本流独立 XOR FEC 恢复的分片数。
+    pub fec_recovered_pkts: u64,
+    /// 因丢片/超期/超容量淘汰的残帧数。
+    pub frames_lost: u64,
+    /// 本流发出的 `WindowRequestIdr` 次数。
+    pub idr_requests_sent: u64,
+    /// 本流消费的 `WindowIdrAck` 次数。
+    pub idr_acks_received: u64,
+    /// 本流成功闭环解决的 IDR 恢复次数。
+    pub idr_resolved: u64,
+}
+
+/// 单路控制端窗口流独立接收状态机。
+pub(super) struct ClientWindowStream {
+    stream_id: u8,
+    assembler: FrameAssembler,
+    tracker: DeliveryTracker,
+    watchdog: StallWatchdog,
+    idr: IdrController,
+    highest_delivered: Option<FrameSeq>,
+    highest_evicted: Option<FrameSeq>,
+    has_received_idr: bool,
+    chain_broken: bool,
+    highest_seq_at_idr_request: Option<FrameSeq>,
+    frames_delivered: u64,
+    idrs_delivered: u64,
+    fec_recovered_pkts: u64,
+    frames_lost: u64,
+}
+
+impl ClientWindowStream {
+    fn new(stream_id: u8, now_us: u32, rtt_us: u32) -> Self {
+        let mut assembler = FrameAssembler::with_fec(DEFAULT_MAX_CONCURRENT_FRAMES, true);
+        assembler.set_rtt_us(rtt_us);
+        let mut watchdog = StallWatchdog::new(DEFAULT_STALL_US);
+        watchdog.arm(now_us);
+        Self {
+            stream_id,
+            assembler,
+            tracker: DeliveryTracker::new(),
+            watchdog,
+            idr: IdrController::new(IdrControllerConfig::default()),
+            highest_delivered: None,
+            highest_evicted: None,
+            has_received_idr: false,
+            chain_broken: true,
+            highest_seq_at_idr_request: None,
+            frames_delivered: 0,
+            idrs_delivered: 0,
+            fec_recovered_pkts: 0,
+            frames_lost: 0,
+        }
+    }
+
+    fn note_evicted(&mut self, evicted: &[(FrameSeq, Timestamp)], cause_is_idr: bool, now_us: u32) {
+        if evicted.is_empty() {
+            return;
+        }
+        for &(ev_seq, _) in evicted {
+            if self.highest_evicted.map_or(true, |prev| ev_seq > prev) {
+                self.highest_evicted = Some(ev_seq);
+            }
+            self.frames_lost = self.frames_lost.saturating_add(1);
+        }
+        if !cause_is_idr {
+            self.chain_broken = true;
+            self.idr.request(IdrReason::DecoderNeedKeyframe, now_us);
+        }
+    }
+
+    fn is_newer_than_idr_request(&self, seq: FrameSeq) -> bool {
+        self.highest_seq_at_idr_request
+            .map_or(true, |req_hi| seq > req_hi)
+    }
+
+    fn accept_assembled(
+        &mut self,
+        frame: AssembledFrame,
+        now_us: u32,
+        out: &mut Vec<WindowEncodedFrame>,
+    ) {
+        let is_idr = frame.kind == FrameKind::Idr;
+        if self.highest_delivered.map_or(true, |hi| frame.seq > hi) {
+            self.highest_delivered = Some(frame.seq);
+        }
+        self.tracker
+            .mark_delivered_external(frame.seq, is_idr, now_us);
+        self.watchdog.on_frame_complete(now_us);
+
+        if is_idr {
+            self.chain_broken = false;
+            self.has_received_idr = true;
+            self.idrs_delivered = self.idrs_delivered.saturating_add(1);
+            if self.is_newer_than_idr_request(frame.seq) {
+                self.idr.on_window_idr_decoded(DeliveredFrame {
+                    seq: frame.seq,
+                    is_idr: true,
+                    at_us: now_us,
+                });
+            }
+        } else if self.chain_broken {
+            self.idr.request(IdrReason::DecoderNeedKeyframe, now_us);
+            return;
+        }
+
+        self.frames_delivered = self.frames_delivered.saturating_add(1);
+        out.push(WindowEncodedFrame {
+            stream_id: self.stream_id,
+            frame_seq: frame.seq,
+            is_idr,
+            codec: frame.codec,
+            capture_ts: frame.capture_ts,
+            encode_done_ts: frame.encode_done_ts,
+            data: frame.data,
+        });
+    }
+
+    fn stats(&self) -> ClientWindowStreamStats {
+        let idr_stats = self.idr.stats();
+        ClientWindowStreamStats {
+            frames_delivered: self.frames_delivered,
+            idrs_delivered: self.idrs_delivered,
+            fec_recovered_pkts: self.fec_recovered_pkts,
+            frames_lost: self.frames_lost,
+            idr_requests_sent: idr_stats.requests_sent,
+            idr_acks_received: idr_stats.acks_received,
+            idr_resolved: idr_stats.resolved_by_idr,
+        }
+    }
+}
+
+fn idr_reason_from_u8(reason: u8) -> IdrReason {
+    match reason {
+        0 => IdrReason::DecoderNeedKeyframe,
+        2 => IdrReason::ReconnectRecovery,
+        _ => IdrReason::WatchdogStall,
+    }
+}
+
+impl ClientSession {
+    /// 设置单应用窗口完整压缩帧同步快路径回调（传 `None` 清除）。
+    pub fn set_window_frame_sink(&mut self, sink: Option<WindowFrameSink>) {
+        self.window_frame_sink = sink;
+    }
+
+    /// 注册一路单应用窗口接收流（`stream_id` 必须在 `1..=255`）。
+    ///
+    /// 若该 `stream_id` 已存在则显式重置其重组与 IDR 恢复状态机；若只需幂等确保已注册且不破坏既有参考链，
+    /// 请调用 [`Self::ensure_window_stream`]。
+    pub fn register_window_stream(&mut self, stream_id: u8) -> Result<()> {
+        if stream_id == DESKTOP_STREAM_ID {
+            return Err(Error::InvalidConfig(
+                "window stream_id must be in 1..=255 (0 is reserved for desktop)".into(),
+            ));
+        }
+        let now = (self.clock)();
+        let rtt_us = self.net_stats_cache.rtt_us;
+        self.window_streams
+            .insert(stream_id, ClientWindowStream::new(stream_id, now, rtt_us));
+        Ok(())
+    }
+
+    /// 幂等确保一路单应用窗口接收流已注册（`stream_id` 必须在 `1..=255`）。
+    ///
+    /// 若该 `stream_id` 已经存在则保持其重组器、到达追踪器与 IDR 参考链原封不动并返回 `Ok(false)`；
+    /// 仅当首次注册时创建新流状态机并返回 `Ok(true)`（防止拓扑更新引发全窗口断链与 IDR 风暴）。
+    pub fn ensure_window_stream(&mut self, stream_id: u8) -> Result<bool> {
+        if stream_id == DESKTOP_STREAM_ID {
+            return Err(Error::InvalidConfig(
+                "window stream_id must be in 1..=255 (0 is reserved for desktop)".into(),
+            ));
+        }
+        if self.window_streams.contains_key(&stream_id) {
+            return Ok(false);
+        }
+        let now = (self.clock)();
+        let rtt_us = self.net_stats_cache.rtt_us;
+        self.window_streams
+            .insert(stream_id, ClientWindowStream::new(stream_id, now, rtt_us));
+        Ok(true)
+    }
+
+    /// 注销一路单应用窗口接收流并清理该流挂起的 IDR 请求；存在并移除返回 `true`。
+    pub fn unregister_window_stream(&mut self, stream_id: u8) -> bool {
+        self.pending_window_idr_requests
+            .retain(|(sid, _)| *sid != stream_id);
+        self.window_streams.remove(&stream_id).is_some()
+    }
+
+    /// 清空全部已注册单应用窗口接收流与待发窗口 IDR 请求（停机/重建时调用）。
+    pub fn clear_window_streams(&mut self) {
+        self.window_streams.clear();
+        self.pending_window_idr_requests.clear();
+    }
+
+    /// 当前是否已注册至少一路单应用窗口接收流。
+    pub fn has_registered_window_streams(&self) -> bool {
+        !self.window_streams.is_empty()
+    }
+
+    /// 已注册的全部单应用窗口接收流 `stream_id` 升序列表。
+    pub fn registered_window_stream_ids(&self) -> Vec<u8> {
+        let mut ids: Vec<u8> = self.window_streams.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// 查询指定窗口接收流的诊断统计快照。
+    pub fn window_stream_stats(&self, stream_id: u8) -> Option<ClientWindowStreamStats> {
+        self.window_streams
+            .get(&stream_id)
+            .map(ClientWindowStream::stats)
+    }
+
+    /// 消费被控端回发的配对 `WindowIdrAck { stream_id, frame_seq }`（C-P0-5）。
+    pub fn on_window_idr_ack(&mut self, stream_id: u8, frame_seq: u64) {
+        let now = (self.clock)();
+        let Some(ws) = self.window_streams.get_mut(&stream_id) else {
+            return;
+        };
+        let static_tail_completed = ws.tracker.in_flight() == 0
+            && !ws.chain_broken
+            && ws
+                .tracker
+                .last_complete()
+                .is_some_and(|f| f.seq == FrameSeq(frame_seq) && !f.is_idr);
+        ws.idr
+            .on_ack_with_delivery(FrameSeq(frame_seq), now, static_tail_completed);
+    }
+
+    /// 通知控制端某单应用窗口流已在外部代理进程解码成功一张 IDR 帧（C-P0-5 兜底闭环）。
+    pub fn notify_window_idr_decoded(&mut self, stream_id: u8, frame_seq: u64) {
+        let now = (self.clock)();
+        let Some(ws) = self.window_streams.get_mut(&stream_id) else {
+            return;
+        };
+        if ws.is_newer_than_idr_request(FrameSeq(frame_seq)) {
+            ws.idr.on_window_idr_decoded(DeliveredFrame {
+                seq: FrameSeq(frame_seq),
+                is_idr: true,
+                at_us: now,
+            });
+        }
+    }
+
+    /// 外部解码代理主动为指定窗口流请求关键帧（经该流独立 [`IdrController`] 去抖后由
+    /// [`Self::take_pending_window_idr_requests`] 产出）。
+    pub fn request_window_idr(&mut self, stream_id: u8, reason: u8) {
+        let now = (self.clock)();
+        if let Some(ws) = self.window_streams.get_mut(&stream_id) {
+            ws.idr.request(idr_reason_from_u8(reason), now);
+        }
+    }
+
+    /// 取出全部待发送给被控端的 `(stream_id, reason)` 窗口 IDR 请求列表。
+    pub fn take_pending_window_idr_requests(&mut self) -> Vec<(u8, u8)> {
+        std::mem::take(&mut self.pending_window_idr_requests)
+    }
+
+    /// 查询 Stream B 最近一次发送的目标窗口 ID（`0` = 全屏桌面，`> 0` = 单应用窗口）。
+    pub fn last_sent_target_window(&self) -> u32 {
+        self.last_sent_target_window
+    }
+
+    /// 向指定目标窗口发送一批 Stream B 扩展事件（`0` = 全屏桌面，`> 0` = 目标窗口）。
+    ///
+    /// 内部单线程追踪 `last_sent_target_window`，仅当目标窗口发生变化时才自动前置插入
+    /// 最小化 `StreamBEvent::TargetWindow(target_window_id)`，消除多线程串窗与冗余前缀。
+    pub fn send_stream_b_events_for_window(
+        &mut self,
+        target_window_id: u32,
+        events: &[rc_input::StreamBEvent],
+    ) -> Result<usize> {
+        match self.state {
+            SessionState::Streaming => {}
+            other => {
+                return Err(Error::InvalidConfig(format!(
+                    "send_stream_b_events_for_window requires Streaming state, got {other:?}"
+                )))
+            }
+        }
+        if events.is_empty() {
+            return Ok(0);
+        }
+        let mut wire_batch: Vec<rc_input::StreamBEvent> = Vec::with_capacity(events.len() + 1);
+        let mut active_target = self.last_sent_target_window;
+        if active_target != target_window_id {
+            wire_batch.push(rc_input::StreamBEvent::TargetWindow(target_window_id));
+            active_target = target_window_id;
+        }
+        let mut has_key = false;
+        for ev in events {
+            match ev {
+                rc_input::StreamBEvent::TargetWindow(wid) => {
+                    if *wid != active_target {
+                        wire_batch.push(rc_input::StreamBEvent::TargetWindow(*wid));
+                        active_target = *wid;
+                    }
+                }
+                rc_input::StreamBEvent::Input(inner) => {
+                    has_key |= crate::testkit::batch_is_key(&[*inner]);
+                    wire_batch.push(rc_input::StreamBEvent::Input(*inner));
+                }
+                rc_input::StreamBEvent::UnicodeText(text) => {
+                    wire_batch.push(rc_input::StreamBEvent::UnicodeText(text.clone()));
+                }
+            }
+        }
+        let transport = self.transport.as_mut().ok_or_else(|| {
+            Error::InvalidConfig("send_stream_b_events_for_window requires live transport".into())
+        })?;
+        let sent = rc_input::send_stream_b_events(transport.as_mut(), &wire_batch)?;
+        self.last_sent_target_window = active_target;
+        self.input_bytes_total += u64::try_from(sent).unwrap_or(u64::MAX);
+        if has_key {
+            self.key_batch_seq_next += 1;
+            self.pending_input_acks
+                .push_back((self.key_batch_seq_next, u64::from((self.clock)())));
+            while self.pending_input_acks.len() > PENDING_WINDOW_KEY_ACK_CAP {
+                self.pending_input_acks.pop_front();
+            }
+        }
+        Ok(sent)
+    }
+
+    /// 便捷入口：向指定目标窗口发送一条 UTF-8 Unicode 文本事件（自动处理 `TargetWindow` 前缀）。
+    pub fn send_unicode_text_for_window(
+        &mut self,
+        target_window_id: u32,
+        text: &str,
+    ) -> Result<usize> {
+        self.send_stream_b_events_for_window(
+            target_window_id,
+            &[rc_input::StreamBEvent::UnicodeText(text.to_owned())],
+        )
+    }
+
+    /// 处理一条 `layer_id >= 1` 的窗口媒体数据报（不经过全屏 `media_paused` 门控与 `frame_headers`）。
+    pub(super) fn handle_window_datagram(
+        &mut self,
+        stream_id: u8,
+        data: &[u8],
+        report: &mut ClientTickReport,
+    ) -> Result<()> {
+        if !self.window_streams.contains_key(&stream_id) {
+            // 未注册或刚关闭窗口的在途尾包：静默丢弃，绝不断连。
+            return Ok(());
+        }
+        let (header, payload) = MediaHeader::parse_datagram(data)?;
+        if header.flags.codec().is_none() {
+            return Err(Error::Protocol {
+                offset: 26,
+                msg: format!(
+                    "unsupported reserved codec flags on window stream {stream_id} (flags=0x{:02x})",
+                    header.flags.0
+                ),
+            });
+        }
+        let now = (self.clock)();
+        let mut ready_frames: Vec<WindowEncodedFrame> = Vec::new();
+        let mut fec_recovered_headers: Vec<MediaHeader> = Vec::new();
+
+        {
+            let ws = self
+                .window_streams
+                .get_mut(&stream_id)
+                .expect("checked contains_key");
+            let seq = header.frame_seq;
+            ws.tracker.observe(data, now)?;
+
+            let stale_by_delivered = ws.highest_delivered.is_some_and(|hi| seq <= hi);
+            let stale_by_evicted =
+                !ws.assembler.has_partial(seq) && ws.highest_evicted.is_some_and(|ev| seq <= ev);
+
+            if !stale_by_delivered && !stale_by_evicted {
+                let stale_gc = ws.assembler.gc_with_capture_ts(now);
+                ws.note_evicted(&stale_gc, false, now);
+                for ready in ws.assembler.drain_ready() {
+                    ws.accept_assembled(ready, now, &mut ready_frames);
+                }
+
+                let (direct_frame, evicted) = ws.assembler.push_evicting(&header, payload)?;
+                let direct_is_idr = direct_frame
+                    .as_ref()
+                    .is_some_and(|f| f.kind == FrameKind::Idr);
+                ws.note_evicted(&evicted, direct_is_idr, now);
+
+                let assembled = match direct_frame {
+                    Some(frame) => Some(frame),
+                    None => {
+                        let (recovered, fec_evicted) =
+                            ws.assembler.try_fec_recover_evicting(header.fec_group);
+                        let rec_is_idr =
+                            recovered.as_ref().is_some_and(|f| f.kind == FrameKind::Idr);
+                        ws.note_evicted(&fec_evicted, rec_is_idr, now);
+                        recovered
+                    }
+                };
+                if let Some(frame) = assembled {
+                    ws.accept_assembled(frame, now, &mut ready_frames);
+                }
+                for ready in ws.assembler.drain_ready() {
+                    ws.accept_assembled(ready, now, &mut ready_frames);
+                }
+                fec_recovered_headers = ws.assembler.drain_fec_recovered_headers();
+                ws.fec_recovered_pkts = ws
+                    .fec_recovered_pkts
+                    .saturating_add(fec_recovered_headers.len() as u64);
+            }
+        }
+
+        report.datagrams_pushed += 1;
+        report.busy = true;
+
+        if !fec_recovered_headers.is_empty() {
+            self.fec_recovered_total = self
+                .fec_recovered_total
+                .saturating_add(fec_recovered_headers.len() as u64);
+            if let Some(t) = self.transport.as_mut() {
+                for h in &fec_recovered_headers {
+                    t.notify_fec_recovered(h);
+                }
+            }
+        }
+
+        if let Some(sink) = self.window_frame_sink.as_ref() {
+            for frame in ready_frames {
+                sink(frame);
+            }
+        }
+        Ok(())
+    }
+
+    /// 拍末推进全部已注册窗口流的超时清理、RTT 同步与独立 `IdrController` 轮询。
+    pub(super) fn tick_window_streams_post_poll(
+        &mut self,
+        now: u32,
+        rtt_us: u32,
+        report: &mut ClientTickReport,
+    ) {
+        if self.window_streams.is_empty() {
+            return;
+        }
+        let mut ids: Vec<u8> = self.window_streams.keys().copied().collect();
+        ids.sort_unstable();
+        let mut ready_frames: Vec<WindowEncodedFrame> = Vec::new();
+        let mut fec_recovered_headers: Vec<MediaHeader> = Vec::new();
+
+        for stream_id in ids {
+            let Some(ws) = self.window_streams.get_mut(&stream_id) else {
+                continue;
+            };
+            ws.assembler.set_rtt_us(rtt_us);
+            let stale = ws.assembler.gc_with_capture_ts(now);
+            ws.note_evicted(&stale, false, now);
+            for ready in ws.assembler.drain_ready() {
+                ws.accept_assembled(ready, now, &mut ready_frames);
+            }
+            let recovered = ws.assembler.drain_fec_recovered_headers();
+            if !recovered.is_empty() {
+                ws.fec_recovered_pkts =
+                    ws.fec_recovered_pkts.saturating_add(recovered.len() as u64);
+                fec_recovered_headers.extend(recovered);
+            }
+            ws.tracker.gc(now);
+
+            // 仅当首张 IDR 未到、参考链已断或仍有残帧在途时启用看门狗，避免静帧窗口白刷 IDR。
+            if !ws.has_received_idr || ws.chain_broken || ws.assembler.in_flight_frames() > 0 {
+                if ws.watchdog.poll(now) {
+                    ws.idr.request(IdrReason::WatchdogStall, now);
+                }
+            } else {
+                ws.watchdog.on_frame_complete(now);
+            }
+
+            if let Some(req) = ws.idr.poll(now, rtt_us) {
+                ws.highest_seq_at_idr_request = ws.highest_delivered;
+                self.pending_window_idr_requests
+                    .push((stream_id, req.reason as u8));
+                report.busy = true;
+            }
+        }
+
+        if !fec_recovered_headers.is_empty() {
+            self.fec_recovered_total = self
+                .fec_recovered_total
+                .saturating_add(fec_recovered_headers.len() as u64);
+            if let Some(t) = self.transport.as_mut() {
+                for h in &fec_recovered_headers {
+                    t.notify_fec_recovered(h);
+                }
+            }
+        }
+
+        if !ready_frames.is_empty() {
+            report.busy = true;
+            if let Some(sink) = self.window_frame_sink.as_ref() {
+                for frame in ready_frames {
+                    sink(frame);
+                }
+            }
+        }
+    }
+
+    /// 传输路径热切换后同步刷新全部已注册窗口流的 RTT 乱序宽限。
+    pub(super) fn update_window_streams_rtt(&mut self, rtt_us: u32) {
+        for ws in self.window_streams.values_mut() {
+            ws.assembler.set_rtt_us(rtt_us);
+        }
+    }
+
+    /// 会话 `Resumed` 恢复后刷新全部已注册窗口流的 IDR 状态机与看门狗，主动请求恢复关键帧。
+    pub(super) fn on_window_streams_resumed(&mut self, now: u32) {
+        for ws in self.window_streams.values_mut() {
+            ws.idr = IdrController::new(IdrControllerConfig::default());
+            ws.watchdog.arm(now);
+            ws.chain_broken = true;
+            ws.idr.request(IdrReason::ReconnectRecovery, now);
+        }
+    }
+}

@@ -19,11 +19,15 @@ use super::super::types::{SessionCommand, SessionUpdate, COMMAND_CHANNEL_CAP};
 use super::SessionLoopState;
 
 impl SessionLoopState<'_> {
-    pub(super) fn sync_controller_meta(&mut self) {
+    pub(in crate::session_bridge) fn sync_controller_meta(&mut self) {
         if self.client.state() == SessionState::Streaming {
+            // 诚实上报 ControllerMeta.mode（C-P1-5）：只要存在已注册窗口流，
+            // 非观看态必须上报 RemoteControl、观看态上报 WatchOnly，绝不以 Tools 隐瞒看屏/控窗。
+            let effective_tools_only =
+                self.client.is_media_paused() && !self.client.has_registered_window_streams();
             let desired_mode = compute_controller_meta_mode(
                 self.live_watch_only.load(Ordering::Acquire),
-                self.client.is_media_paused(),
+                effective_tools_only,
             );
             if desired_mode != self.last_sent_controller_mode {
                 self.last_sent_controller_mode = desired_mode;
@@ -418,6 +422,13 @@ impl SessionLoopState<'_> {
                     self.awaiting_host_relay_finish = false;
                     self.update_relay.cancel_active_relay();
                     self.pending_update_tx.clear();
+                }
+                DisplayControlMsg::WindowOpenAppReq { .. }
+                    if self.client.is_media_paused()
+                        && !self.window_mode.sent_paused_window_caps =>
+                {
+                    self.window_mode.sent_paused_window_caps = true;
+                    self.enqueue_client_media_caps();
                 }
                 _ => {}
             }

@@ -135,9 +135,11 @@ impl SessionLoopState<'_> {
             self.drain_switch_path_events(&sw_h);
         }
         self.pump_bwe_controller();
+        let window_busy = self.sync_window_mode_per_tick();
         let audio_busy = self.pump_audio_packets();
         let (tools_busy, decode_failure_busy) = self.pump_tools_and_display_ctrl();
-        self.last_busy = tick_report.busy || tools_busy || audio_busy || decode_failure_busy;
+        self.last_busy =
+            tick_report.busy || window_busy || tools_busy || audio_busy || decode_failure_busy;
 
         self.pump_hud_and_decode_health()
     }
@@ -245,7 +247,11 @@ impl SessionLoopState<'_> {
 
         for (channel, payload) in incoming_tools {
             if channel == TOOL_CHANNEL_FILE {
-                self.pending_file_in.push_back(payload);
+                if rc_tools::is_window_drop_frame(&payload) {
+                    self.handle_incoming_window_drop_frame(payload);
+                } else {
+                    self.pending_file_in.push_back(payload);
+                }
             } else if channel == TOOL_CHANNEL_DISPLAY_CTRL {
                 self.handle_incoming_display_ctrl_budgeted(
                     &payload,
@@ -297,8 +303,22 @@ impl SessionLoopState<'_> {
                 still_stream_epoch,
                 supports_pixel_scroll,
                 supports_controller_meta,
+                supports_window_mode,
+                max_window_streams,
+                supports_unicode_text_input,
+                supports_app_audio,
+                supports_window_notifications,
+                supports_window_file_drop,
                 ..
             } => {
+                self.handle_host_window_capabilities(display_ctrl::WindowModeCapabilities {
+                    supports_window_mode: *supports_window_mode,
+                    max_window_streams: *max_window_streams,
+                    supports_unicode_text_input: *supports_unicode_text_input,
+                    supports_app_audio: *supports_app_audio,
+                    supports_window_notifications: *supports_window_notifications,
+                    supports_window_file_drop: *supports_window_file_drop,
+                });
                 if *supports_pixel_scroll {
                     self.client.set_peer_supports_pixel_scroll(true);
                     self.scroll_state.update_peer_capability(true);
@@ -460,6 +480,7 @@ impl SessionLoopState<'_> {
                     self.file_worker
                         .abort_all_active("目标设备已禁用文件传输权限，当前传输已中止");
                 }
+                self.sync_window_drop_permissions();
                 if !self.peer_tool_perms.allow_terminal {
                     self.pending_term_tx.clear();
                 }
@@ -570,7 +591,11 @@ impl SessionLoopState<'_> {
                     );
                 }
             }
-            _ => {}
+            _ => {
+                if self.handle_incoming_window_display_ctrl(&msg) {
+                    suppress_update_emit = true;
+                }
+            }
         }
 
         if suppress_update_emit {
@@ -1030,6 +1055,9 @@ impl SessionLoopState<'_> {
                 *tools_busy = true;
             }
             if gate_or_flush(TOOL_CHANNEL_PORTMAP, &mut self.pending_portmap_tx) {
+                *tools_busy = true;
+            }
+            if self.flush_window_drop_outbound() {
                 *tools_busy = true;
             }
             let update_tx_budget = crate::updater::UPDATE_RELAY_WINDOW_CHUNKS

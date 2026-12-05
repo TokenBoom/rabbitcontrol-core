@@ -30,87 +30,88 @@ impl ClientSession {
         report: &mut ClientTickReport,
     ) -> Result<()> {
         self.note_peer_rx(u64::from((self.clock)()));
-        // T15（B4 分流）：媒体（rc-proto MAGIC 0x31564352 的 LE
-        // 首字节 0x52）→ 管线；探测块（首字节 0x09）→ 带宽
-        // 估计器；其余记错丢弃（完整 MAGIC 校验仍由
-        // push_datagram 的 MediaHeader::parse_datagram 把关，
-        // 探测块绝不进 push_datagram——坑 3）。
+        // 首行用 `rc_proto::peek_stream_id` 分流：
+        // - `layer_id >= 1`（单应用窗口流）不受全屏 `media_paused` 门控，独立走 `window_streams`；
+        // - `layer_id == 0`（全屏桌面流）受 `media_paused` 门控并走既有全屏路径。
+        if let Some(stream_id) = rc_proto::peek_stream_id(data) {
+            if stream_id != rc_proto::DESKTOP_STREAM_ID {
+                return self.handle_window_datagram(stream_id, data, report);
+            }
+            return self.handle_desktop_datagram(data, report);
+        }
+        // T15（B4 分流）：探测块（首字节 0x09）→ 带宽估计器；截短/畸形 `RCV1` 首字节 0x52 → 全屏校验报错（S8）；其余丢弃。
         if data.first() == Some(&proto::TYPE_BW_PROBE_DATA) {
-            // 修复卡 B-1：探测块的线格式错误（对端可触发——
-            // 1 字节 0x09 数据报即触发 parse 失败）不再 `?` 裸
-            // 上抛：与脏媒体数据报同一纪律（S8 宁拒收），置脏
-            // 跳出，尾部完整停机序列后才返回 Err。
             self.on_bw_datagram(data, u64::from((self.clock)()))?;
             report.busy = true;
         } else if data.first() == Some(&MEDIA_DATAGRAM_FIRST_BYTE) {
-            if self.media_paused {
-                // 纯工具模式暂停期间：静默丢弃视频媒体数据报（不进管线解码，避免白烧 CPU/误报错），
-                // 上方已刷新 `last_peer_rx_us`。
-                return Ok(());
-            }
-            let now = (self.clock)();
-            // T18：记录包头时间戳（host 域 capture/encode_done）——
-            // 报告侧持包头值自行做偏移折算，不拿 trace 的 Captured
-            // 标记直接减 Presented（坑 1；trace 的 Captured 写入的
-            // 也是 host 域值，两者同源，但换算必须显式走偏移）。
-            if let Ok(h) = rc_pipeline::host::datagram_header(data) {
-                if !h.flags.is_parity() {
-                    self.frame_headers
-                        .insert(h.frame_seq.0, (h.capture_ts.0, h.encode_done_ts.0));
-                    while self.frame_headers.len() > FRAME_HEADER_CAP {
-                        let oldest = *self.frame_headers.keys().next().expect("非空");
-                        self.frame_headers.remove(&oldest);
-                    }
-                }
-            }
-            // T16：先观察（tracker 顺带解析头部补可见性，管线 API
-            // 零改动）再推管线；观察失败与 push_datagram 的头部
-            // 非法同源，同一停机纪律（S8 宁拒收）。
-            let before = self.tracker.last_complete().map(|f| (f.seq, f.at_us));
-            self.tracker.observe(data, now)?;
-            let pipeline = self.pipeline.as_mut().expect("Streaming implies pipeline");
-            let prev_delivered = pipeline.highest_delivered_seq();
-            pipeline.push_datagram(data, now)?;
-            let new_delivered = pipeline.highest_delivered_seq();
-            let new_delivered_idr = pipeline.highest_delivered_is_idr();
-            report.datagrams_pushed += 1;
-            report.busy = true;
-            // T16：凑齐完整帧（直收或 FEC 恢复）→ 喂看门狗（网络保活）；
-            // 而 `IdrController` 参考链恢复闭环必须由本地**真正解码成功**的 IDR 确认（防止丢 IDR 帧时提前归零退避）。
-            let after = self.tracker.last_complete();
-            if after.map(|f| (f.seq, f.at_us)) != before {
-                self.watchdog.on_frame_complete(now);
-            } else if new_delivered != prev_delivered {
-                if let Some(seq) = new_delivered {
-                    if self
-                        .tracker
-                        .mark_delivered_external(seq, new_delivered_idr, now)
-                    {
-                        self.watchdog.on_frame_complete(now);
-                    }
-                }
-            }
-            for (seq, at_us) in pipeline.drain_decoded_idrs() {
-                self.idr.on_frame_complete(crate::watchdog::DeliveredFrame {
-                    seq,
-                    is_idr: true,
-                    at_us,
-                });
-            }
-            let fec_recovered = pipeline.drain_fec_recovered_headers();
-            if !fec_recovered.is_empty() {
-                self.fec_recovered_total = self
-                    .fec_recovered_total
-                    .saturating_add(fec_recovered.len() as u64);
-                if let Some(t) = self.transport.as_mut() {
-                    for h in &fec_recovered {
-                        t.notify_fec_recovered(h);
-                    }
-                }
-            }
+            return self.handle_desktop_datagram(data, report);
         } else {
             self.unknown_datagrams_dropped += 1;
             self.log_ignore_once("unknown datagram（首字节既非 MAGIC 也非探测块）");
+        }
+        Ok(())
+    }
+
+    /// 处理全屏桌面流（`layer_id == 0` 或畸形 `0x52` 首字节）媒体数据报。
+    fn handle_desktop_datagram(
+        &mut self,
+        data: &[u8],
+        report: &mut ClientTickReport,
+    ) -> Result<()> {
+        if self.media_paused {
+            // 纯工具模式/纯窗口模式全屏暂停期间：静默丢弃全屏视频媒体数据报。
+            return Ok(());
+        }
+        let now = (self.clock)();
+        if let Ok(h) = rc_pipeline::host::datagram_header(data) {
+            if !h.flags.is_parity() {
+                self.frame_headers
+                    .insert(h.frame_seq.0, (h.capture_ts.0, h.encode_done_ts.0));
+                while self.frame_headers.len() > FRAME_HEADER_CAP {
+                    let oldest = *self.frame_headers.keys().next().expect("非空");
+                    self.frame_headers.remove(&oldest);
+                }
+            }
+        }
+        let before = self.tracker.last_complete().map(|f| (f.seq, f.at_us));
+        self.tracker.observe(data, now)?;
+        let pipeline = self.pipeline.as_mut().expect("Streaming implies pipeline");
+        let prev_delivered = pipeline.highest_delivered_seq();
+        pipeline.push_datagram(data, now)?;
+        let new_delivered = pipeline.highest_delivered_seq();
+        let new_delivered_idr = pipeline.highest_delivered_is_idr();
+        report.datagrams_pushed += 1;
+        report.busy = true;
+        let after = self.tracker.last_complete();
+        if after.map(|f| (f.seq, f.at_us)) != before {
+            self.watchdog.on_frame_complete(now);
+        } else if new_delivered != prev_delivered {
+            if let Some(seq) = new_delivered {
+                if self
+                    .tracker
+                    .mark_delivered_external(seq, new_delivered_idr, now)
+                {
+                    self.watchdog.on_frame_complete(now);
+                }
+            }
+        }
+        for (seq, at_us) in pipeline.drain_decoded_idrs() {
+            self.idr.on_frame_complete(crate::watchdog::DeliveredFrame {
+                seq,
+                is_idr: true,
+                at_us,
+            });
+        }
+        let fec_recovered = pipeline.drain_fec_recovered_headers();
+        if !fec_recovered.is_empty() {
+            self.fec_recovered_total = self
+                .fec_recovered_total
+                .saturating_add(fec_recovered.len() as u64);
+            if let Some(t) = self.transport.as_mut() {
+                for h in &fec_recovered {
+                    t.notify_fec_recovered(h);
+                }
+            }
         }
         Ok(())
     }
@@ -120,6 +121,18 @@ impl ClientSession {
     /// 发送与残帧 gc，重连恢复计时与剪贴板泵。
     pub(super) fn post_poll_tick(&mut self, report: &mut ClientTickReport) -> Result<()> {
         let now = (self.clock)();
+        let need_rtt = !self.media_paused || !self.window_streams.is_empty();
+        let rtt_us = if need_rtt {
+            let transport = self
+                .transport
+                .as_ref()
+                .expect("Streaming implies transport");
+            let transport_rtt_us = self.net_stats_cache.rtt_us;
+            let has_live_rtt = transport.has_live_rtt();
+            effective_idr_rtt_us(self.probe.latest_rtt_us(), transport_rtt_us, has_live_rtt)
+        } else {
+            0
+        };
         if !self.media_paused {
             let pipeline = self.pipeline.as_mut().expect("Streaming implies pipeline");
             let prev_delivered = pipeline.highest_delivered_seq();
@@ -162,16 +175,6 @@ impl ClientSession {
             if self.watchdog.poll(now) {
                 self.idr.request(IdrReason::WatchdogStall, now);
             }
-            // QUIC 等具备传输层逐包实时 RTT 的路径优先使用 10ms 缓存的 `net_stats_cache.rtt_us`；
-            // TCP Relay 等不具备实时 RTT 的路径取最新探测 RTT 与传输 RTT 的较大值，避免 8 秒中位数滞后。
-            let transport = self
-                .transport
-                .as_ref()
-                .expect("Streaming implies transport");
-            let transport_rtt_us = self.net_stats_cache.rtt_us;
-            let has_live_rtt = transport.has_live_rtt();
-            let rtt_us =
-                effective_idr_rtt_us(self.probe.latest_rtt_us(), transport_rtt_us, has_live_rtt);
             if let Some(pipeline) = self.pipeline.as_mut() {
                 pipeline.set_transport_rtt_us(rtt_us);
             }
@@ -184,6 +187,8 @@ impl ClientSession {
                 }
             }
         }
+        // 旁路窗口流不受全屏 `media_paused` 门控，独立推进超时清理与 `IdrController`。
+        self.tick_window_streams_post_poll(now, rtt_us, report);
         self.tracker.gc(now);
         // T18：重连恢复计时——resume 被接受后等首个 IDR 帧完整到达，
         // 差值即 recovery_ms（注入时钟口径，铁律 4）。since 守卫排除
@@ -644,6 +649,7 @@ impl ClientSession {
         if let Some(p) = self.pipeline.as_mut() {
             p.set_transport_rtt_us(rtt_us);
         }
+        self.update_window_streams_rtt(rtt_us);
     }
 
     /// 底层传输层接收侧 1Hz 对账诊断快照（区分部分缺片与 `wire_seq` 整帧空洞）。

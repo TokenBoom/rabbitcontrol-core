@@ -462,6 +462,12 @@ pub(in crate::session_bridge) fn build_client_media_caps_msg(
         )),
         pref,
         supports_ext_codec_flags: true,
+        supports_window_mode: true,
+        max_window_streams: u8::try_from(rc_proto::MAX_WINDOW_STREAMS).unwrap_or(8),
+        supports_unicode_text_input: true,
+        supports_app_audio: true,
+        supports_window_notifications: true,
+        supports_window_file_drop: true,
     }
 }
 
@@ -503,6 +509,7 @@ pub(in crate::session_bridge) fn handle_display_ctrl_msg(
             requested_fps,
             capture_backend,
             encoder_hardware,
+            ..
         } => {
             if current_width > 0 && current_height > 0 {
                 *hud_width = current_width;
@@ -715,6 +722,24 @@ pub(in crate::session_bridge) fn handle_display_ctrl_msg(
         | DisplayControlMsg::TerminalUnlockRequest { .. }
         | DisplayControlMsg::StillTileRefine { .. }
         | DisplayControlMsg::StillRefineConfig { .. }
-        | DisplayControlMsg::CursorShapeUpdate { .. } => None,
+        | DisplayControlMsg::CursorShapeUpdate { .. }
+        | DisplayControlMsg::WindowListAppsReq
+        | DisplayControlMsg::WindowListAppsResp { .. }
+        | DisplayControlMsg::WindowGetAppIconsReq { .. }
+        | DisplayControlMsg::WindowGetAppIconsResp { .. }
+        | DisplayControlMsg::WindowLiveIconResp { .. }
+        | DisplayControlMsg::WindowOpenAppReq { .. }
+        | DisplayControlMsg::WindowOpenAppResp { .. }
+        | DisplayControlMsg::WindowCloseReq { .. }
+        | DisplayControlMsg::WindowCloseAppReq { .. }
+        | DisplayControlMsg::WindowTopologyUpdate { .. }
+        | DisplayControlMsg::WindowResizeReq { .. }
+        | DisplayControlMsg::WindowFocusReq { .. }
+        | DisplayControlMsg::WindowAudioControl { .. }
+        | DisplayControlMsg::WindowDisplayScheme { .. }
+        | DisplayControlMsg::WindowRequestIdr { .. }
+        | DisplayControlMsg::WindowIdrAck { .. }
+        | DisplayControlMsg::WindowNotificationEvent { .. }
+        | DisplayControlMsg::WindowBadgeUpdate { .. } => None,
     }
 }
