@@ -379,6 +379,13 @@ impl HostSession {
             .map(|w| w.current_bitrate_bps)
     }
 
+    /// 查询指定 `stream_id` 当前生效的编码分辨率（像素）。
+    pub fn window_stream_resolution(&self, stream_id: u8) -> Option<Resolution> {
+        self.window_streams
+            .get(&stream_id)
+            .map(|w| Resolution::new(w.width, w.height))
+    }
+
     /// 当前焦点单应用窗口流的 `stream_id`（无焦点窗口时为 `None`）。
     pub fn focused_window_stream(&self) -> Option<u8> {
         self.focused_window_stream

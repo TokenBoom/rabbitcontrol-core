@@ -34,6 +34,13 @@ pub(super) enum ClockOrigin {
 }
 
 pub(super) fn make_session_clock(origin: Arc<Mutex<ClockOrigin>>) -> SessionClock {
+    make_session_clock_with(origin, rc_pipeline::host_clock_us)
+}
+
+fn make_session_clock_with(
+    origin: Arc<Mutex<ClockOrigin>>,
+    read_host_clock_us: impl Fn() -> Option<u64> + Send + Sync + 'static,
+) -> SessionClock {
     Arc::new(move || {
         let guard = origin.lock().unwrap_or_else(|e| e.into_inner());
         match *guard {
@@ -41,10 +48,20 @@ pub(super) fn make_session_clock(origin: Arc<Mutex<ClockOrigin>>) -> SessionCloc
                 u32::try_from(i.elapsed().as_micros()).unwrap_or(u32::MAX)
             }
             ClockOrigin::HostClock(o) => {
-                u32::try_from(rc_pipeline::host_clock_us().unwrap_or(o).saturating_sub(o))
+                u32::try_from(read_host_clock_us().unwrap_or(o).saturating_sub(o))
                     .unwrap_or(u32::MAX)
             }
         }
+    })
+}
+
+#[cfg(test)]
+pub(super) fn make_session_clock_for_anchor(anchor: &HostClockAnchor) -> SessionClock {
+    let origin = Arc::clone(&anchor.origin);
+    let test_clock = anchor.test_host_clock.clone();
+    make_session_clock_with(origin, move || match test_clock.as_ref() {
+        Some(f) => f(),
+        None => rc_pipeline::host_clock_us(),
     })
 }
 
@@ -53,6 +70,8 @@ pub(super) struct HostClockAnchor {
     pub(super) origin: Arc<Mutex<ClockOrigin>>,
     /// 指示下一次管线工厂构造必须放弃旧纪元零点并重新锚定（供 `Bye(Refresh)` 与 `DetachOutcome::Replaced` 跨纪元复位）。
     pub(super) reanchor_next_build: Arc<AtomicBool>,
+    #[cfg(test)]
+    pub(super) test_host_clock: Option<Arc<dyn Fn() -> Option<u64> + Send + Sync>>,
 }
 
 impl HostClockAnchor {
@@ -60,12 +79,79 @@ impl HostClockAnchor {
         Self {
             origin: Arc::new(Mutex::new(ClockOrigin::Pending(Instant::now()))),
             reanchor_next_build: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            test_host_clock: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_pending_with_test_clock(
+        started_at: Instant,
+        host_clock: Option<Arc<dyn Fn() -> Option<u64> + Send + Sync>>,
+    ) -> Self {
+        Self {
+            origin: Arc::new(Mutex::new(ClockOrigin::Pending(started_at))),
+            reanchor_next_build: Arc::new(AtomicBool::new(false)),
+            test_host_clock: host_clock,
         }
     }
 
     pub(super) fn reset_pending(&self) {
         *self.origin.lock().unwrap_or_else(|e| e.into_inner()) =
             ClockOrigin::Pending(Instant::now());
+    }
+
+    fn read_host_clock_us(&self) -> Option<u64> {
+        #[cfg(test)]
+        if let Some(ref f) = self.test_host_clock {
+            return f();
+        }
+        rc_pipeline::host_clock_us()
+    }
+
+    /// 解析或惰性锚定与硬件采集 PTS 同域的主机时钟原点（微秒）。
+    ///
+    /// - 已锚定 `ClockOrigin::HostClock(origin)` 时直接复用同一原点；
+    /// - 仍处于 `ClockOrigin::Pending(started_at)`（如 `tools_only` 延迟首启未拉起全屏管线）且平台
+    ///   已注册低延迟主机时钟时，按 `now_host_us.saturating_sub(elapsed_us)` 反推原点并就地切换为
+    ///   `HostClock(origin)`，既令窗口采集与会话钟同域同零点，又保持与 `Pending` 严格单调连续；
+    /// - `ClockOrigin::Fake(_)` 或平台无主机时钟时返回 `None`。
+    pub(super) fn resolve_or_anchor_host_clock_origin(&self) -> Option<u64> {
+        let mut guard = self.origin.lock().unwrap_or_else(|e| e.into_inner());
+        match *guard {
+            ClockOrigin::HostClock(origin) => Some(origin),
+            ClockOrigin::Pending(started_at) => {
+                let now_host_us = self.read_host_clock_us()?;
+                let elapsed_us = u64::try_from(started_at.elapsed().as_micros()).unwrap_or(0);
+                let origin = now_host_us.saturating_sub(elapsed_us);
+                *guard = ClockOrigin::HostClock(origin);
+                Some(origin)
+            }
+            ClockOrigin::Fake(_) => None,
+        }
+    }
+
+    fn fake_anchor_from_origin(&self, origin: &ClockOrigin) -> Option<Instant> {
+        match *origin {
+            ClockOrigin::Fake(a) => Some(a),
+            ClockOrigin::HostClock(o) => {
+                let elapsed_us = self.read_host_clock_us()?.saturating_sub(o);
+                Instant::now().checked_sub(Duration::from_micros(elapsed_us))
+            }
+            ClockOrigin::Pending(_) => None,
+        }
+    }
+
+    /// 在构建假后端管线后更新会话时钟原点：
+    /// - 当本次为跨纪元强制重锚（`force_reanchor == true`）时，无条件写入 `ClockOrigin::Fake(anchor)`；
+    /// - 否则若当前已锚定 `ClockOrigin::HostClock(_)`（例如窗口模式已惰性锚定主机时钟），
+    ///   保留原有单调 `HostClock` 不被 `Fake` 覆盖，防止活跃硬件窗口流时钟回跳。
+    pub(super) fn set_fake_origin_unless_host_clock(&self, anchor: Instant, force_reanchor: bool) {
+        let mut guard = self.origin.lock().unwrap_or_else(|e| e.into_inner());
+        if !force_reanchor && matches!(*guard, ClockOrigin::HostClock(_)) {
+            return;
+        }
+        *guard = ClockOrigin::Fake(anchor);
     }
 }
 
@@ -435,30 +521,18 @@ pub(super) fn make_host_pipeline_factory(
                         hardware_video_active.store(false, Ordering::Release);
                         *backend_label.lock().unwrap_or_else(|e| e.into_inner()) =
                             "fake(降级)".to_string();
-                        let existing_fake = match existing_origin {
-                            ClockOrigin::Fake(a) => Some(a),
-                            _ => None,
-                        };
+                        let existing_fake = clock_anchor.fake_anchor_from_origin(&existing_origin);
                         let (p, anchor) = fake_stack_anchored(pcfg, existing_fake)?;
-                        *clock_anchor
-                            .origin
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = ClockOrigin::Fake(anchor);
+                        clock_anchor.set_fake_origin_unless_host_clock(anchor, force_reanchor);
                         return Ok(p);
                     }
                 }
             }
             hardware_video_active.store(false, Ordering::Release);
             *backend_label.lock().unwrap_or_else(|e| e.into_inner()) = "fake".to_string();
-            let existing_fake = match existing_origin {
-                ClockOrigin::Fake(a) => Some(a),
-                _ => None,
-            };
+            let existing_fake = clock_anchor.fake_anchor_from_origin(&existing_origin);
             let (p, anchor) = fake_stack_anchored(pcfg, existing_fake)?;
-            *clock_anchor
-                .origin
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = ClockOrigin::Fake(anchor);
+            clock_anchor.set_fake_origin_unless_host_clock(anchor, force_reanchor);
             Ok(p)
         },
     )

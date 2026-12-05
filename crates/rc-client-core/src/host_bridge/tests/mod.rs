@@ -15,6 +15,7 @@ mod relay_and_preempt;
 mod route_c_host_e2e;
 mod still_refine_e2e;
 mod tools_and_terminal;
+mod window_clock_and_hidpi;
 mod window_mode;
 
 pub(super) use std::collections::VecDeque;
@@ -86,8 +87,8 @@ pub(super) use super::pipeline_factory::{
     compute_hidpi_stream_target_with_panel, default_host_session_config, fake_stack_anchored,
     format_display_addr, format_host_lan_addrs_from_ips, host_hardware_display_backing,
     host_hardware_display_caps, host_hardware_display_native, make_host_pipeline_factory,
-    make_session_clock, BuiltUiHost, CancellableHostTransport, ClockOrigin, HostClockAnchor,
-    HostListener, HostPipelineFactory,
+    make_session_clock, make_session_clock_for_anchor, BuiltUiHost, CancellableHostTransport,
+    ClockOrigin, HostClockAnchor, HostListener, HostPipelineFactory,
 };
 pub(super) use super::queues::{
     build_active_controller_session, clear_active_controllers,

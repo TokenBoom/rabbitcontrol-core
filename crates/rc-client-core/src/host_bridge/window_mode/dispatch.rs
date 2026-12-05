@@ -17,6 +17,7 @@ use crate::display_ctrl::{
     MAX_APP_ICONS_RESPONSE_BYTES, MIN_WINDOW_RESIZE_HEIGHT, MIN_WINDOW_RESIZE_WIDTH,
 };
 
+use super::super::pipeline_factory::HostClockAnchor;
 use super::super::queues::{build_active_controller_session, publish_active_controller};
 use super::super::session_loop::SessionLoopCtx;
 use super::super::types::MAX_VIRTUAL_DISPLAYS_PER_SESSION;
@@ -349,7 +350,7 @@ impl SessionLoopCtx<'_> {
         } else {
             480
         };
-        let res = Resolution::new(raw_w.clamp(2, 3840), raw_h.clamp(2, 2160)).to_even();
+        let res = Resolution::new(raw_w.clamp(2, 3840), raw_h.clamp(2, 3840)).to_even();
         let is_popover = matches!(
             item.kind,
             WindowKind::Popover | WindowKind::Menu | WindowKind::Sheet
@@ -369,10 +370,13 @@ impl SessionLoopCtx<'_> {
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(wid, inset);
             });
+        let clock_origin_us = self
+            .clock_anchor
+            .and_then(HostClockAnchor::resolve_or_anchor_host_clock_origin);
         let cap_cfg = WindowCaptureConfig {
             target_fps,
-            max_long_edge: res.width.max(res.height).clamp(128, 2560),
-            clock_origin_us: None,
+            max_long_edge: 2560,
+            clock_origin_us,
             is_floating_popover: is_popover,
             window_layer: item.z_order,
             on_content_inset: Some(on_content_inset),
@@ -396,7 +400,17 @@ impl SessionLoopCtx<'_> {
                 return;
             }
         };
-        let mut stream_cfg = WindowStreamConfig::new(item.window_id, res);
+        let cap_info = capture.display_info();
+        let actual_res = if cap_info.resolution.width >= 2 && cap_info.resolution.height >= 2 {
+            let even = cap_info.resolution.to_even();
+            Resolution::new(even.width.clamp(2, 3840), even.height.clamp(2, 3840))
+        } else {
+            res
+        };
+        if cap_info.scale.is_finite() && cap_info.scale >= 1.0 {
+            item.scale_factor = (cap_info.scale * 100.0).round().clamp(100.0, 400.0) as u16;
+        }
+        let mut stream_cfg = WindowStreamConfig::new(item.window_id, actual_res);
         stream_cfg.fps = target_fps;
         stream_cfg.is_floating_popover = is_popover;
         stream_cfg.codec = if is_popover {
