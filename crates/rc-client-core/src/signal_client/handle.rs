@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -45,6 +45,7 @@ pub(crate) type P2pReprobeSnapshotWithIface = (
 pub struct SignalClientHandle {
     pub(super) shared: Arc<SharedState>,
     pub(super) worker: Option<JoinHandle<()>>,
+    pub(super) drop_max_wait_ms: AtomicU64,
 }
 
 impl SignalClientHandle {
@@ -141,6 +142,7 @@ impl SignalClientHandle {
             return Self {
                 shared,
                 worker: None,
+                drop_max_wait_ms: AtomicU64::new(u64::MAX),
             };
         }
 
@@ -160,7 +162,11 @@ impl SignalClientHandle {
             })
             .ok();
 
-        Self { shared, worker }
+        Self {
+            shared,
+            worker,
+            drop_max_wait_ms: AtomicU64::new(u64::MAX),
+        }
     }
 
     /// 向服务器发起连接目标 9 位设备码的请求，阻塞等待 `punch_coord` / `relay_ready`（或立即可返回的 `peer_offline` / `error`）。
@@ -1378,6 +1384,11 @@ impl std::fmt::Debug for SignalClientHandle {
 
 impl Drop for SignalClientHandle {
     fn drop(&mut self) {
-        self.stop();
+        let ms = self.drop_max_wait_ms.load(Ordering::Acquire);
+        if ms == u64::MAX {
+            self.stop();
+        } else {
+            self.detach_and_stop_mut(Duration::from_millis(ms));
+        }
     }
 }

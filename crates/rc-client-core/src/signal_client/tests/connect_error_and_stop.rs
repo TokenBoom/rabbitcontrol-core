@@ -148,3 +148,73 @@ fn detach_and_stop_returns_within_max_wait_even_when_worker_is_blocked() {
     *lock.lock().unwrap() = true;
     cv.notify_all();
 }
+
+#[test]
+fn set_drop_max_wait_bounds_drop_of_shared_arc_handle() {
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let gate_bg = Arc::clone(&gate);
+    let provider: TokenProvider = Arc::new(move || {
+        let (lock, cv) = &*gate_bg;
+        let mut released = lock.lock().unwrap();
+        while !*released {
+            released = cv.wait(released).unwrap();
+        }
+        Err("released".to_string())
+    });
+    let client = Arc::new(SignalClientHandle::spawn_with_options(
+        ServerConfig {
+            enabled: true,
+            server_host: "127.0.0.1".to_string(),
+            signal_port: 21116,
+            ..ServerConfig::default()
+        },
+        "bounded-drop-arc".into(),
+        Vec::new(),
+        SignalClientOptions {
+            token_provider: Some(provider),
+            dynamic_lan_discovery: false,
+            upnp_enabled: false,
+            ..SignalClientOptions::default()
+        },
+        |_| {},
+    ));
+    let clone = Arc::clone(&client);
+    thread::sleep(Duration::from_millis(20));
+
+    client.set_drop_max_wait(Some(Duration::ZERO));
+    client.request_stop();
+    drop(client);
+
+    // Dropping the last Arc clone MUST NOT block on the stalled worker thread.
+    let t0 = Instant::now();
+    drop(clone);
+    assert!(
+        t0.elapsed() < Duration::from_millis(300),
+        "drop with drop_max_wait=0 must detach immediately, elapsed={:?}",
+        t0.elapsed()
+    );
+
+    let (lock, cv) = &*gate;
+    *lock.lock().unwrap() = true;
+    cv.notify_all();
+}
+
+#[test]
+fn request_connect_with_options_and_relay_ui_error_return_structured_codes() {
+    let disabled = SignalClientHandle::spawn(ServerConfig::default(), "test".into(), Vec::new());
+    let err_opt = disabled
+        .request_connect_with_options_ui_error(
+            "123456789",
+            Duration::from_millis(50),
+            false,
+            Some("p2p_only"),
+            ErrorPlatform::Ios,
+        )
+        .unwrap_err();
+    assert_eq!(err_opt.code, codes::SIGNAL_NOT_STARTED);
+
+    let err_relay = disabled
+        .request_relay_ui_error("123456789", Duration::from_millis(50), ErrorPlatform::Ios)
+        .unwrap_err();
+    assert_eq!(err_relay.code, codes::SIGNAL_NOT_STARTED);
+}

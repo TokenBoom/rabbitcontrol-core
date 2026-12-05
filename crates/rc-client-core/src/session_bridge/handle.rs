@@ -429,15 +429,18 @@ impl SessionHandle {
         self.send_display_ctrl(DisplayControlMsg::UpdateCancel);
     }
 
-    /// 提交被控端锁屏下远程终端的系统密码校验请求（仅校验系统密码，绝不解锁物理屏幕）。
-    pub fn submit_terminal_unlock(
+    /// 结构化错误版 `submit_terminal_unlock`（免除上层按中文文案归类错误码）。
+    pub fn submit_terminal_unlock_typed(
         &self,
         password: String,
         username: Option<String>,
-    ) -> Result<(), String> {
+    ) -> Result<(), super::tools::ToolClientError> {
+        use super::tools::ToolClientError;
         let mut password = zeroize::Zeroizing::new(password);
         if !self.is_running() {
-            return Err("请先建立远控会话".to_string());
+            return Err(ToolClientError::Disconnected(
+                "请先建立远控会话".to_string(),
+            ));
         }
         let perms = self.tool_permissions();
         if !perms.allows_channel(TOOL_CHANNEL_TERMINAL) {
@@ -451,10 +454,15 @@ impl SessionHandle {
                 channel: TOOL_CHANNEL_TERMINAL,
                 ui_error,
             });
-            return Err(msg);
+            return Err(ToolClientError::Forbidden {
+                channel: TOOL_CHANNEL_TERMINAL,
+                message: msg,
+            });
         }
         if password.is_empty() || password.len() > 512 {
-            return Err("请输入有效的系统登录密码".to_string());
+            return Err(ToolClientError::InvalidInput(
+                "请输入有效的系统登录密码".to_string(),
+            ));
         }
         self.send_display_ctrl(DisplayControlMsg::TerminalUnlockRequest {
             password: crate::display_ctrl::RedactedSecret(std::mem::take(&mut *password)),
@@ -463,6 +471,16 @@ impl SessionHandle {
                 .filter(|u| !u.is_empty()),
         });
         Ok(())
+    }
+
+    /// 提交被控端锁屏下远程终端的系统密码校验请求（仅校验系统密码，绝不解锁物理屏幕）。
+    pub fn submit_terminal_unlock(
+        &self,
+        password: String,
+        username: Option<String>,
+    ) -> Result<(), String> {
+        self.submit_terminal_unlock_typed(password, username)
+            .map_err(String::from)
     }
 
     /// 动态切换当前会话的只读观看模式标记（供 `set_session_watch_only` 同步控制输入通道与采集器）。

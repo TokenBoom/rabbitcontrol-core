@@ -788,3 +788,46 @@ fn tool_client_handle_typed_methods_return_structured_errors() {
 
     drop(fw);
 }
+
+#[test]
+fn submit_terminal_unlock_typed_classifies_invalid_input_and_disconnected() {
+    use crate::session_bridge::ToolClientError;
+    use crate::ui_error::{codes, ErrorPlatform, IntoUiError};
+
+    let session = SessionHandle::try_spawn(UiSessionConfig {
+        connect_addr: SocketAddr::from(([127, 0, 0, 1], 1)),
+        ..UiSessionConfig::default()
+    })
+    .expect("spawn session");
+    if session.is_running() {
+        let err = session
+            .submit_terminal_unlock_typed(String::new(), None)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ToolClientError::InvalidInput(_) | ToolClientError::Disconnected(_)
+        ));
+    }
+    session.detach_and_abort(Duration::from_millis(200));
+
+    let session2 = SessionHandle::try_spawn(UiSessionConfig {
+        connect_addr: SocketAddr::from(([127, 0, 0, 1], 1)),
+        ..UiSessionConfig::default()
+    })
+    .expect("spawn session2");
+    session2.send(SessionCommand::Disconnect);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while session2.is_running() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    if !session2.is_running() {
+        let err = session2
+            .submit_terminal_unlock_typed("secret".to_string(), None)
+            .unwrap_err();
+        assert!(matches!(err, ToolClientError::Disconnected(_)));
+        assert_eq!(
+            err.to_ui_error(ErrorPlatform::Ios).code,
+            codes::SESSION_DISCONNECTED
+        );
+    }
+}

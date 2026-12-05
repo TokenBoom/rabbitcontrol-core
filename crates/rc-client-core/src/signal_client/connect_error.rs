@@ -270,6 +270,67 @@ impl SignalClientHandle {
             .map_err(|err| err.to_ui_error(platform))
     }
 
+    /// 结构化错误版 `request_connect_with_options`。
+    pub fn request_connect_with_options_typed(
+        &self,
+        target_id: &str,
+        timeout: Duration,
+        takeover: bool,
+        connection_mode: Option<&str>,
+    ) -> Result<ConnectGrant, SignalConnectError> {
+        self.request_connect_inner_typed(target_id, timeout, false, takeover, connection_mode)
+    }
+
+    /// 结构化 `UiError` 版 `request_connect_with_options`（支持 `takeover` 与 `"auto"`/`"p2p_only"`/`"tcp_relay"`）。
+    #[allow(clippy::result_large_err)]
+    pub fn request_connect_with_options_ui_error(
+        &self,
+        target_id: &str,
+        timeout: Duration,
+        takeover: bool,
+        connection_mode: Option<&str>,
+        platform: ErrorPlatform,
+    ) -> Result<ConnectGrant, UiError> {
+        self.request_connect_with_options_typed(target_id, timeout, takeover, connection_mode)
+            .map_err(|err| err.to_ui_error(platform))
+    }
+
+    /// 结构化错误版 `request_relay`（纯中继 `relay_alloc`）。
+    pub fn request_relay_typed(
+        &self,
+        target_id: &str,
+        timeout: Duration,
+    ) -> Result<ConnectGrant, SignalConnectError> {
+        self.request_connect_inner_typed(target_id, timeout, true, false, None)
+    }
+
+    /// 结构化 `UiError` 版 `request_relay`（纯中继 `relay_alloc`，免除上层中文子串匹配）。
+    #[allow(clippy::result_large_err)]
+    pub fn request_relay_ui_error(
+        &self,
+        target_id: &str,
+        timeout: Duration,
+        platform: ErrorPlatform,
+    ) -> Result<ConnectGrant, UiError> {
+        self.request_relay_typed(target_id, timeout)
+            .map_err(|err| err.to_ui_error(platform))
+    }
+
+    /// 配置 `Drop` 时的有界等待上限（供被 `Arc<SignalClientHandle>` 共享持有的移动端运行时使用）。
+    ///
+    /// - `None`（默认）：`Drop` 走传统阻塞 `stop()`；
+    /// - `Some(max_wait)`：`Drop` 走 [`Self::detach_and_stop_mut`]，即使最后持有方为任意 FFI 或会话线程也绝不无界阻塞。
+    pub fn set_drop_max_wait(&self, max_wait: Option<Duration>) {
+        let ms = match max_wait {
+            None => u64::MAX,
+            Some(d) if d.is_zero() => 0,
+            Some(d) => u64::try_from(d.as_millis())
+                .unwrap_or(u64::MAX - 1)
+                .clamp(1, u64::MAX - 1),
+        };
+        self.drop_max_wait_ms.store(ms, Ordering::Release);
+    }
+
     /// 有界等待停止后台信令线程：立即触发停止并等待至多 `max_wait`，
     /// 若后台线程正卡在慢 DNS/HTTP 中超时未退出，则交由后台 `rc-signal-reaper` 线程异步回收，绝不阻塞调用方。
     pub fn detach_and_stop(mut self, max_wait: Duration) {
