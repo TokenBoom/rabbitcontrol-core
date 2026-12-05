@@ -61,13 +61,17 @@ fn relocate_if_stdio_fd(fd: RawFd) -> Result<RawFd, io::Error> {
 /// 后台读取缓冲上限（128 KiB），超出时丢弃最旧字节以防内存无界增长。
 pub const PTY_OUTPUT_BUFFER_CAP: usize = 128 * 1024;
 
-/// 单个 PTY 非阻塞待写队列上限（64 KiB），防止 `Ctrl+S` 挂起终端时阻塞或内存无界增长。
-pub const PTY_PENDING_WRITE_CAP: usize = 64 * 1024;
+/// 单个 PTY 非阻塞待写队列上限（4 MiB，按需增长并在刷空后回收内存），
+/// 既可完整容纳 ≥1 MiB 大段粘贴突刺，又防止 `Ctrl+S` 挂起终端时阻塞或内存无界增长。
+pub const PTY_PENDING_WRITE_CAP: usize = 4 * 1024 * 1024;
+
+/// 待写队列排空后触发容量回收的阈值（64 KiB），避免单次大粘贴后长期占用峰值堆内存。
+const PTY_PENDING_WRITE_SHRINK_THRESHOLD: usize = 64 * 1024;
 
 /// 单个 Unix 伪终端子进程句柄。
 ///
 /// master fd 以 `O_NONBLOCK` 打开，写入遇到 `EAGAIN`/`EWOULDBLOCK` 时缓存在有界
-/// [`PTY_PENDING_WRITE_CAP`]（64 KiB）队列中并在后续 [`PtyProcess::try_flush`] /
+/// [`PTY_PENDING_WRITE_CAP`]（4 MiB）队列中并在后续 [`PtyProcess::try_flush`] /
 /// [`PtyProcess::try_read_output`] 刷出，确保永不阻塞调用方事件循环；
 /// 后台独立线程持续轮询读取 master fd；析构时仅对尚未退出的子进程发送 `SIGHUP`、
 /// 强制终止并回收（防止 PID 复用误杀），随后 join 读取线程并关闭 master fd。
@@ -282,6 +286,12 @@ impl PtyProcess {
 
     /// 非阻塞尝试将待写队列中积压的输入字节刷入 `master_fd`。
     pub fn try_flush(&mut self) -> Result<(), String> {
+        self.try_flush_count().map(|_| ())
+    }
+
+    /// 非阻塞刷出待写队列，返回本次实际写入内核 PTY 的字节数（`WouldBlock` 时返回 `Ok(0)`，绝不忙等）。
+    pub(crate) fn try_flush_count(&mut self) -> Result<usize, String> {
+        let mut written = 0usize;
         while !self.pending_write.is_empty() {
             let (head, _) = self.pending_write.as_slices();
             if head.is_empty() {
@@ -297,22 +307,32 @@ impl PtyProcess {
                     continue;
                 }
                 if err.kind() == io::ErrorKind::WouldBlock {
-                    return Ok(());
+                    return Ok(written);
                 }
                 return Err(format!("pty write failed: {err}"));
             }
             if n == 0 {
-                return Ok(());
+                return Ok(written);
             }
-            self.pending_write.drain(..n as usize);
+            let count = n as usize;
+            written = written.saturating_add(count);
+            self.pending_write.drain(..count);
         }
-        Ok(())
+        if self.pending_write.is_empty()
+            && self.pending_write.capacity() > PTY_PENDING_WRITE_SHRINK_THRESHOLD
+        {
+            self.pending_write.shrink_to(0);
+        }
+        Ok(written)
     }
 
     /// 非阻塞向伪终端写入用户输入字节；若内核 PTY 缓冲已满（如 `Ctrl+S` 流控挂起），
-    /// 自动暂存至最多 [`PTY_PENDING_WRITE_CAP`]（64 KiB）有界队列，永不阻塞调用方；
+    /// 自动暂存至最多 [`PTY_PENDING_WRITE_CAP`]（4 MiB）有界队列，永不阻塞调用方；
     /// 若剩余空间不足则原子拒绝并返回 `Err`，绝不截断 UTF-8 或 ANSI 转义序列。
     pub fn write_input(&mut self, data: &[u8]) -> Result<(), String> {
+        if data.is_empty() {
+            return Ok(());
+        }
         if !self.pending_write.is_empty() {
             self.try_flush()?;
         }
@@ -326,6 +346,14 @@ impl PtyProcess {
             }
             self.pending_write.extend(data);
             return Ok(());
+        }
+
+        // 先做上限预检，确保即使 `libc::write` 在写入部分字节后遇 `WouldBlock`，
+        // 剩余未写字节也必然能完整装入 `pending_write`，绝不发生半截写入截断 UTF-8 / ANSI 序列。
+        if data.len() > PTY_PENDING_WRITE_CAP {
+            return Err(format!(
+                "pty pending write buffer full ({PTY_PENDING_WRITE_CAP} bytes)"
+            ));
         }
 
         let mut offset = 0usize;
@@ -589,161 +617,5 @@ fn resolve_initial_cwd() -> PathBuf {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn master_fd_is_nonblocking_and_write_never_blocks_on_ctrl_s() {
-        let mut pty = PtyProcess::spawn(80, 24).expect("spawn pty");
-
-        // SAFETY: `pty.master_fd` is valid for the lifetime of `pty`.
-        let flags = unsafe { libc::fcntl(pty.master_fd, libc::F_GETFL) };
-        assert!(flags >= 0);
-        assert_ne!(
-            flags & libc::O_NONBLOCK,
-            0,
-            "master_fd must have O_NONBLOCK"
-        );
-
-        // Pause terminal output with Ctrl+S and burst large input; must return immediately without blocking.
-        let started = Instant::now();
-        let _ = pty.write_input(&[0x13]);
-        let burst = vec![b'a'; 32 * 1024];
-        for _ in 0..8 {
-            let _ = pty.write_input(&burst);
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "write_input blocked under flow-control pause"
-        );
-        assert!(pty.pending_write_len() <= PTY_PENDING_WRITE_CAP);
-    }
-
-    #[test]
-    fn try_wait_sets_exited_flag_and_is_idempotent() {
-        let mut pty = PtyProcess::spawn(80, 24).expect("spawn pty");
-        assert!(!pty.has_exited());
-        pty.write_input(b"exit 0\n").expect("write exit");
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut code = None;
-        while Instant::now() < deadline {
-            let _ = pty.try_read_output();
-            if let Some(c) = pty.try_wait() {
-                code = Some(c);
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-
-        assert_eq!(code, Some(0));
-        assert!(pty.has_exited());
-        assert_eq!(pty.try_wait(), Some(0));
-    }
-
-    #[test]
-    fn write_input_rejects_overflow_atomically_without_slicing_utf8() {
-        let mut pty = PtyProcess::spawn(80, 24).expect("spawn pty");
-        assert!(
-            pty.master_fd > libc::STDERR_FILENO,
-            "master_fd must be relocated above STDERR_FILENO"
-        );
-        // SAFETY: `pty.master_fd` is valid for the lifetime of `pty`.
-        let fd_flags = unsafe { libc::fcntl(pty.master_fd, libc::F_GETFD) };
-        assert!(fd_flags >= 0);
-        assert_ne!(
-            fd_flags & libc::FD_CLOEXEC,
-            0,
-            "master_fd must have FD_CLOEXEC"
-        );
-
-        // Use an RAII pipe swap so the write end has zero asynchronous kernel draining
-        // (unlike Linux n_tty's `flush_to_ldisc` workqueue), letting us verify `write_input`'s
-        // atomic UTF-8 overflow guard deterministically while restoring `master_fd` before Drop.
-        struct PipeSwapGuard<'a> {
-            pty: &'a mut PtyProcess,
-            orig_master_fd: RawFd,
-            pipe_rd: RawFd,
-            pipe_wr: RawFd,
-        }
-        impl Drop for PipeSwapGuard<'_> {
-            fn drop(&mut self) {
-                self.pty.master_fd = self.orig_master_fd;
-                // SAFETY: `pipe_rd` and `pipe_wr` were created by `libc::pipe` and owned exclusively by this guard.
-                unsafe {
-                    libc::close(self.pipe_wr);
-                    libc::close(self.pipe_rd);
-                }
-            }
-        }
-
-        let mut pipe_fds = [-1 as libc::c_int; 2];
-        // SAFETY: `pipe_fds` is a valid mutable 2-element `c_int` array.
-        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0, "pipe");
-        let pipe_rd = pipe_fds[0];
-        let pipe_wr = pipe_fds[1];
-        // SAFETY: `pipe_wr` is a valid open write-end pipe descriptor owned by this test.
-        unsafe {
-            let flags = libc::fcntl(pipe_wr, libc::F_GETFL);
-            assert!(flags >= 0, "F_GETFL on pipe_wr");
-            assert!(
-                libc::fcntl(pipe_wr, libc::F_SETFL, flags | libc::O_NONBLOCK) >= 0,
-                "F_SETFL O_NONBLOCK on pipe_wr"
-            );
-        }
-
-        let orig_master_fd = pty.master_fd;
-        pty.master_fd = pipe_wr;
-        let guard = PipeSwapGuard {
-            pty: &mut pty,
-            orig_master_fd,
-            pipe_rd,
-            pipe_wr,
-        };
-
-        // Fill `pipe_wr` until writes spill into `pending_write` (`pipe_rd` is never read).
-        let fill = vec![b'x'; 4096];
-        for _ in 0..1024 {
-            if guard.pty.pending_write_len() > 0 {
-                break;
-            }
-            if guard.pty.write_input(&fill).is_err() {
-                break;
-            }
-        }
-        assert!(
-            guard.pty.pending_write_len() > 0,
-            "non-blocking pipe buffer must saturate"
-        );
-        // Top up pending_write to leave exactly 2 bytes free.
-        let cur = guard.pty.pending_write_len();
-        if cur < PTY_PENDING_WRITE_CAP - 2 {
-            guard
-                .pty
-                .pending_write
-                .extend(std::iter::repeat(b'y').take(PTY_PENDING_WRITE_CAP - 2 - cur));
-        } else if cur > PTY_PENDING_WRITE_CAP - 2 {
-            guard.pty.pending_write.truncate(PTY_PENDING_WRITE_CAP - 2);
-        }
-        let before_len = guard.pty.pending_write_len();
-        assert_eq!(before_len, PTY_PENDING_WRITE_CAP - 2);
-
-        // Attempt to write 3-byte UTF-8 "中" ([0xE4, 0xB8, 0xAD]): must fail atomically without pushing partial bytes!
-        let cjk = "中".as_bytes();
-        assert_eq!(cjk.len(), 3);
-        let res = guard.pty.write_input(cjk);
-        assert!(res.is_err(), "expected atomic overflow rejection");
-        assert_eq!(
-            guard.pty.pending_write_len(),
-            before_len,
-            "pending_write must not be partially mutated on overflow"
-        );
-        assert_ne!(
-            guard.pty.pending_write.back().copied(),
-            Some(0xE4),
-            "must not slice leading UTF-8 byte into pending_write"
-        );
-        drop(guard);
-    }
-}
+#[path = "pty_unix_tests.rs"]
+mod tests;

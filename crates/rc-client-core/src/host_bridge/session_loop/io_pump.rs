@@ -517,13 +517,17 @@ impl SessionLoopCtx<'_> {
             if self.terminal_lock_gate.is_locked() {
                 self.pending_term_tx.clear();
                 self.owner_terminals.sync_auth_and_poll(self.auth_state);
-            } else if flush_tool_channel_with_retry(
-                &mut self.pending_term_tx,
-                MAX_TOOL_FRAMES_PER_TICK,
-                |n| self.owner_terminals.engine.poll_outgoing(n),
-                |frame| self.host.send_tool_message(TOOL_CHANNEL_TERMINAL, frame),
-            ) {
-                *tools_busy = true;
+            } else {
+                let flushed_pty = self.owner_terminals.engine.flush_pending_writes();
+                let sent_term = flush_tool_channel_with_retry(
+                    &mut self.pending_term_tx,
+                    MAX_TOOL_FRAMES_PER_TICK,
+                    |n| self.owner_terminals.engine.poll_outgoing(n),
+                    |frame| self.host.send_tool_message(TOOL_CHANNEL_TERMINAL, frame),
+                );
+                if sent_term || flushed_pty {
+                    *tools_busy = true;
+                }
             }
         } else {
             self.pending_term_tx.clear();

@@ -96,6 +96,39 @@ impl TerminalHostEngine {
         self.sessions.len()
     }
 
+    /// 非阻塞刷出所有活跃 PTY 的上行待写输入缓冲；返回是否有任意会话实际向内核写入了 > 0 字节
+    /// （`Ctrl+S` 流控挂起无进展时返回 `false`，绝不触发上层事件循环忙等）。
+    pub fn flush_pending_writes(&mut self) -> bool {
+        #[cfg(unix)]
+        {
+            let mut progressed = false;
+            for sess in self.sessions.values_mut() {
+                if matches!(sess.pty.try_flush_count(), Ok(n) if n > 0) {
+                    progressed = true;
+                }
+            }
+            progressed
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    /// 返回是否存在尚未刷完的 PTY 上行待写字节。
+    pub fn has_pending_write(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.sessions
+                .values()
+                .any(|sess| sess.pty.pending_write_len() > 0)
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
     /// 列出当前全部活跃 PTY 会话元数据（按创建时间与 `term_id` 升序）。
     pub fn list_sessions(&self) -> Vec<TerminalSessionInfo> {
         #[cfg(unix)]
@@ -124,6 +157,7 @@ impl TerminalHostEngine {
                 if sess.attached {
                     continue;
                 }
+                let _ = sess.pty.try_flush();
                 let bytes = sess.pty.try_read_output_up_to(BACKGROUND_DRAIN_CHUNK_BYTES);
                 if !bytes.is_empty() {
                     append_scrollback(&mut sess.scrollback, &bytes);
@@ -797,6 +831,9 @@ impl TerminalHostEngine {
             let mut queued_frames = self.outgoing.len();
 
             for (&term_id, sess) in &mut self.sessions {
+                // 无论下行输出队列是否已满，每拍都必须先刷新上行待写缓冲，
+                // 避免大段粘贴产生大量回显塞满 `outgoing` 后饿死 `try_flush()` 导致上下行互锁。
+                let _ = sess.pty.try_flush_count();
                 if sess.attached {
                     if queued_frames < MAX_TERMINAL_OUTGOING_FRAMES {
                         let remaining_slots = MAX_TERMINAL_OUTGOING_FRAMES - queued_frames;

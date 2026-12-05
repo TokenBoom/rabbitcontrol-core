@@ -577,3 +577,143 @@ fn terminal_remote_font_list_and_chunked_fetch_roundtrip() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[cfg(unix)]
+#[test]
+fn terminal_large_paste_over_1mib_lands_intact_on_remote_pty() {
+    let tmp_path = std::env::temp_dir().join(format!(
+        "rc-term-paste-1mib-{}-{}.txt",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_file(&tmp_path);
+
+    let mut host = TerminalHostEngine::new();
+    let mut client = TerminalClientEngine::new();
+    let term_id = client.open(120, 40);
+    for f in client.poll_outgoing(4) {
+        host.handle_incoming(&f);
+    }
+    let mut opened_ok = false;
+    for f in host.poll_outgoing(8) {
+        for ev in client.handle_incoming(&f) {
+            if let TerminalEvent::Opened { ok, .. } = ev {
+                opened_ok = ok;
+            }
+        }
+    }
+    assert!(opened_ok, "expected PTY to open");
+
+    // Wait for the spawned shell to be ready, then switch PTY to raw mode and read exact byte count.
+    let path_str = tmp_path.to_string_lossy().into_owned();
+
+    // Build a 1.05 MiB payload with multi-byte UTF-8 and line markers.
+    let line = "RC_PASTE_LINE_0123456789_中文测试_🚀_abcdefghijklmnopqrstuvwxyz0123456789\n";
+    let line_bytes = line.as_bytes();
+    let repeat_count = (1_100_000 / line_bytes.len()) + 1;
+    let mut payload = Vec::with_capacity(repeat_count * line_bytes.len());
+    for _ in 0..repeat_count {
+        payload.extend_from_slice(line_bytes);
+    }
+    let expected_len = payload.len();
+    assert!(
+        expected_len > 1024 * 1024,
+        "payload must exceed 1 MiB (actual={expected_len})"
+    );
+
+    let cmd = format!(
+        "stty raw -echo; printf '__RC_''GO__\\n'; head -c {expected_len} > '{path_str}'; printf '__RC_''DONE__\\n'\n"
+    );
+    client.send_input(term_id, cmd.as_bytes());
+    let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut go_seen = false;
+    let mut seen_out = String::new();
+    while std::time::Instant::now() < ready_deadline {
+        for f in client.poll_outgoing(8) {
+            host.handle_incoming(&f);
+        }
+        for f in host.poll_outgoing(16) {
+            for ev in client.handle_incoming(&f) {
+                if let TerminalEvent::Output {
+                    text_utf8_lossy, ..
+                } = ev
+                {
+                    seen_out.push_str(&text_utf8_lossy);
+                    if seen_out.contains("__RC_GO__") {
+                        go_seen = true;
+                    }
+                }
+            }
+        }
+        if go_seen {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        go_seen,
+        "shell did not enter raw capture mode: {seen_out:?}"
+    );
+
+    // Feed in 16 KiB chunks via client -> host, draining outgoing periodically to simulate real loop.
+    for chunk in payload.chunks(16 * 1024) {
+        while client.available_outgoing_slots() < 2 {
+            for f in client.poll_outgoing(8) {
+                host.handle_incoming(&f);
+            }
+            let _ = host.poll_outgoing(8);
+        }
+        client.send_input(term_id, chunk);
+        for f in client.poll_outgoing(8) {
+            host.handle_incoming(&f);
+        }
+    }
+
+    // Pump remaining frames and flush pending PTY writes until __RC_DONE__ arrives.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut done_seen = false;
+    while std::time::Instant::now() < deadline {
+        for f in client.poll_outgoing(16) {
+            host.handle_incoming(&f);
+        }
+        for f in host.poll_outgoing(16) {
+            for ev in client.handle_incoming(&f) {
+                if let TerminalEvent::Output {
+                    text_utf8_lossy, ..
+                } = ev
+                {
+                    seen_out.push_str(&text_utf8_lossy);
+                    if seen_out.contains("__RC_DONE__") {
+                        done_seen = true;
+                    }
+                }
+            }
+        }
+        if done_seen {
+            break;
+        }
+        if host.flush_pending_writes() {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    assert!(
+        done_seen,
+        "head -c did not complete within deadline: file_len={:?}, seen_out_tail={:?}",
+        std::fs::metadata(&tmp_path).map(|m| m.len()),
+        &seen_out[seen_out.len().saturating_sub(200)..]
+    );
+
+    let landed = std::fs::read(&tmp_path).expect("read landed paste file");
+    let _ = std::fs::remove_file(&tmp_path);
+    assert_eq!(
+        landed.len(),
+        expected_len,
+        "remote file size mismatch after >1 MiB paste"
+    );
+    assert_eq!(landed, payload, "remote file bytes corrupted");
+}
