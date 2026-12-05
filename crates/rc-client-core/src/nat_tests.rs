@@ -47,14 +47,84 @@ fn nat_type_serde_backward_and_forward_compat() {
         nat_type: NatType::ApdmSeq,
         port_delta: Some(3),
         port_range: Some(PortRangeHint::LinuxEphemeral),
+        filtering: NatFiltering::PortIndependent,
         public_v4: Some("198.51.100.10:50000".parse().unwrap()),
         public_v6: Some("[2001:db8::1]:50000".parse().unwrap()),
     };
     let json = serde_json::to_string(&profile).unwrap();
     assert!(json.contains("\"apdm_seq\""));
     assert!(json.contains("[32768,60999]"));
+    assert!(json.contains("\"port_independent\""));
     let decoded: NatProfile = serde_json::from_str(&json).unwrap();
     assert_eq!(decoded, profile);
+}
+
+#[test]
+fn nat_filtering_serde_lossy_and_legacy_profile_default() {
+    assert_eq!(NatFiltering::default(), NatFiltering::Unknown);
+    assert_eq!(
+        NatFiltering::EndpointIndependent.as_str(),
+        "endpoint_independent"
+    );
+    assert_eq!(NatFiltering::PortIndependent.as_str(), "port_independent");
+    assert_eq!(
+        NatFiltering::AddressPortDependent.as_str(),
+        "address_port_dependent"
+    );
+    assert_eq!(NatFiltering::Unknown.as_str(), "unknown");
+
+    // 大小写与首尾空白容错 + 未知回退 Unknown
+    assert_eq!(
+        NatFiltering::parse_lossy("  Endpoint_Independent \t"),
+        NatFiltering::EndpointIndependent
+    );
+    assert_eq!(
+        NatFiltering::parse_lossy("PORT_INDEPENDENT"),
+        NatFiltering::PortIndependent
+    );
+    assert_eq!(
+        NatFiltering::parse_lossy(" address_port_dependent "),
+        NatFiltering::AddressPortDependent
+    );
+    assert_eq!(NatFiltering::parse_lossy("unknown"), NatFiltering::Unknown);
+    assert_eq!(
+        NatFiltering::parse_lossy("future_filter_v9"),
+        NatFiltering::Unknown
+    );
+    assert_eq!(NatFiltering::parse_lossy(""), NatFiltering::Unknown);
+
+    // JSON 序列化与反序列化（含大小写与未知变体兼容）
+    for variant in [
+        NatFiltering::EndpointIndependent,
+        NatFiltering::PortIndependent,
+        NatFiltering::AddressPortDependent,
+        NatFiltering::Unknown,
+    ] {
+        let json = serde_json::to_string(&variant).unwrap();
+        assert_eq!(json, format!("\"{}\"", variant.as_str()));
+        let roundtrip: NatFiltering = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip, variant);
+    }
+    assert_eq!(
+        serde_json::from_str::<NatFiltering>("\"  PORT_INDEPENDENT  \"").unwrap(),
+        NatFiltering::PortIndependent
+    );
+    assert_eq!(
+        serde_json::from_str::<NatFiltering>("\"unrecognized_future\"").unwrap(),
+        NatFiltering::Unknown
+    );
+
+    // 旧版 NatProfile JSON 缺少 `filtering` 字段时必须安全缺省反序列化为 NatFiltering::Unknown
+    let legacy_json = r#"{
+        "nat_type": "cone_unverified",
+        "port_delta": 0,
+        "public_v4": "198.51.100.10:50000",
+        "public_v6": null
+    }"#;
+    let decoded: NatProfile = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(decoded.nat_type, NatType::ConeUnverified);
+    assert_eq!(decoded.port_delta, Some(0));
+    assert_eq!(decoded.filtering, NatFiltering::Unknown);
 }
 
 #[test]

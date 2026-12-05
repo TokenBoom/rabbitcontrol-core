@@ -1354,7 +1354,7 @@ pub(super) fn drain_aux_sockets_rx_with_slice(
                 &mut aux.confirmed_peer,
                 &mut aux.peer_sender_nonce,
                 &mut state.valid_rx_count,
-                Some(&ctx.budget),
+                Some((&ctx.budget, &ctx.budget_cfg)),
                 Some(&mut state.telemetry),
                 &mut aux_ref,
             )

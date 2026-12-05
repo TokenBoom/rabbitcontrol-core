@@ -372,6 +372,7 @@ fn dispatch_coord_and_peer_offline_enforce_strict_role_and_session_matching() {
         upnp_lease: Mutex::new(None),
         upnp_gen: AtomicU64::new(0),
         upnp_heartbeat_needed: AtomicBool::new(false),
+        nat_heartbeat_needed: AtomicBool::new(false),
         lan_addrs: Vec::new(),
         enabled: true,
         token_provider: None,
@@ -580,6 +581,7 @@ fn dispatch_coord_and_peer_offline_enforce_strict_role_and_session_matching() {
             peer_nat_port_delta: None,
             self_nat_port_range: None,
             peer_nat_port_range: None,
+            peer_nat_filtering: None,
             peer_lan_addrs: Vec::new(),
             punch_secret: None,
             start_after_ms: None,
@@ -725,6 +727,7 @@ fn control_state_takeover_and_force_disconnect_roundtrip_and_handle_e2e() {
         nat_type: None,
         nat_port_delta: None,
         nat_port_range: None,
+        nat_filtering: None,
         takeover: true,
         connection_mode: Some("p2p_only".to_string()),
     })
@@ -971,6 +974,7 @@ fn register_serializes_tcp_punch_true_and_tcp_punch_wire_roundtrip() {
         nat_type: None,
         nat_port_delta: None,
         nat_port_range: None,
+        nat_filtering: None,
         rcp2_v2: true,
         tcp_punch: true,
     })
@@ -2029,6 +2033,7 @@ fn connect_request_connection_mode_and_connect_cancel_wire_and_dispatch() {
         nat_type: None,
         nat_port_delta: None,
         nat_port_range: None,
+        nat_filtering: None,
         takeover: false,
         connection_mode: None,
     })
@@ -2047,6 +2052,7 @@ fn connect_request_connection_mode_and_connect_cancel_wire_and_dispatch() {
             nat_type: None,
             nat_port_delta: None,
             nat_port_range: None,
+            nat_filtering: None,
             takeover: false,
             connection_mode: Some(mode.to_string()),
         })

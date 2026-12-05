@@ -113,6 +113,55 @@ impl<'de> Deserialize<'de> for NatType {
     }
 }
 
+/// 客户端 NAT 入站过滤行为分类结果（独立于映射行为 [`NatType`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NatFiltering {
+    /// 端点无关过滤（Endpoint-Independent Filtering，任意外网 IP:Port 入站均可穿过已建洞映射）。
+    EndpointIndependent,
+    /// 端口无关过滤（Address-Dependent / Port-Independent Filtering，同 IP 不同端口入站可穿过）。
+    PortIndependent,
+    /// 地址与端口相关过滤（Address- and Port-Dependent Filtering，仅已发包目标 IP:Port 回包可穿过）。
+    AddressPortDependent,
+    /// 未知或尚未完成过滤行为探测（含旧版服务端不支持 `RCSP v3` 时的安全回退）。
+    #[default]
+    Unknown,
+}
+
+impl NatFiltering {
+    /// 返回规范化小写蛇形命名字符串。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EndpointIndependent => "endpoint_independent",
+            Self::PortIndependent => "port_independent",
+            Self::AddressPortDependent => "address_port_dependent",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// 宽松解析字符串为 [`NatFiltering`]（忽略大小写与首尾空白，未知值安全回退 [`NatFiltering::Unknown`]）。
+    pub fn parse_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "endpoint_independent" => Self::EndpointIndependent,
+            "port_independent" => Self::PortIndependent,
+            "address_port_dependent" => Self::AddressPortDependent,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+impl Serialize for NatFiltering {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for NatFiltering {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self::parse_lossy(&raw))
+    }
+}
+
 /// NAT 外部映射端口分配范围提示（用于对称 NAT 端口预测优先采样对应分段）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PortRangeHint {
@@ -201,6 +250,9 @@ pub struct NatProfile {
     /// 观测到的对称 NAT 外网端口分配区间提示（如有）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port_range: Option<PortRangeHint>,
+    /// 判定的 NAT 入站过滤行为（旧版 JSON 缺省反序列化为 [`NatFiltering::Unknown`]）。
+    #[serde(default)]
+    pub filtering: NatFiltering,
     /// 主探测收敛到的公网 IPv4 端点（如有）。
     pub public_v4: Option<SocketAddr>,
     /// 主探测收敛到的公网 IPv6 端点（如有）。

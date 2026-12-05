@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::cert_manager::OwnerGrantPayload;
-use crate::nat::{NatType, PortRangeHint};
+use crate::nat::{NatFiltering, NatType, PortRangeHint};
 use crate::net_iface::LocalInterface;
 
 /// 单条 TCP 信令 JSON 帧的最大字节数（对齐服务端 `MAX_SIGNAL_FRAME_LEN`）。
@@ -173,12 +173,16 @@ pub struct RelayIncoming {
     pub self_nat_port_delta: Option<i16>,
     /// 本端 NAT 外网端口区间提示（如有）。
     pub self_nat_port_range: Option<PortRangeHint>,
+    /// 本端探测分类得到的 NAT 过滤行为。
+    pub self_nat_filtering: NatFiltering,
     /// 对端上报的 NAT 类型。
     pub peer_nat_type: NatType,
     /// 对端顺序对称 NAT 分配端口步长（如有）。
     pub peer_nat_port_delta: Option<i16>,
     /// 对端 NAT 外网端口区间提示（如有）。
     pub peer_nat_port_range: Option<PortRangeHint>,
+    /// 对端上报的 NAT 过滤行为。
+    pub peer_nat_filtering: NatFiltering,
     /// 服务端下发的会话共享 `RCP2 v2` HMAC 密钥（32 位十六进制字符串，如有）。
     pub punch_secret: Option<String>,
     /// 服务端协调的快侧打洞起跑延迟（毫秒）。
@@ -232,6 +236,9 @@ pub struct ConnectGrant {
     /// 本端 NAT 外网端口区间提示（如有）。
     #[serde(default)]
     pub self_nat_port_range: Option<PortRangeHint>,
+    /// 本端探测分类得到的 NAT 过滤行为。
+    #[serde(default)]
+    pub self_nat_filtering: NatFiltering,
     /// 对端上报的 NAT 类型。
     #[serde(default)]
     pub peer_nat_type: NatType,
@@ -241,6 +248,9 @@ pub struct ConnectGrant {
     /// 对端 NAT 外网端口区间提示（如有）。
     #[serde(default)]
     pub peer_nat_port_range: Option<PortRangeHint>,
+    /// 对端上报的 NAT 过滤行为。
+    #[serde(default)]
+    pub peer_nat_filtering: NatFiltering,
     /// 服务端下发的会话共享 `RCP2 v2` HMAC 密钥（32 位十六进制字符串，如有）。
     #[serde(default)]
     pub punch_secret: Option<String>,
@@ -538,6 +548,8 @@ pub(super) enum OutgoingSignalMsg {
         nat_port_delta: Option<i16>,
         #[serde(skip_serializing_if = "Option::is_none")]
         nat_port_range: Option<[u16; 2]>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        nat_filtering: Option<String>,
         rcp2_v2: bool,
         tcp_punch: bool,
     },
@@ -553,6 +565,8 @@ pub(super) enum OutgoingSignalMsg {
         nat_port_delta: Option<i16>,
         #[serde(skip_serializing_if = "Option::is_none")]
         nat_port_range: Option<[u16; 2]>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        nat_filtering: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         rtt_ms: Option<u32>,
     },
@@ -597,6 +611,8 @@ pub(super) enum OutgoingSignalMsg {
         nat_port_delta: Option<i16>,
         #[serde(skip_serializing_if = "Option::is_none")]
         nat_port_range: Option<[u16; 2]>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        nat_filtering: Option<String>,
         takeover: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         connection_mode: Option<String>,
@@ -630,6 +646,7 @@ pub(super) enum OutgoingSignalMsg {
 /// 服务端 -> 客户端信令帧（`type` 标签 `snake_case`）。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub(super) enum IncomingSignalMsg {
     Registered {
         device_id: String,
@@ -733,6 +750,8 @@ pub(super) enum IncomingSignalMsg {
         self_nat_port_range: Option<[u16; 2]>,
         #[serde(default)]
         peer_nat_port_range: Option<[u16; 2]>,
+        #[serde(default)]
+        peer_nat_filtering: Option<String>,
         #[serde(default)]
         peer_lan_addrs: Vec<String>,
         #[serde(default)]
@@ -865,6 +884,7 @@ pub(super) struct CoordPayload {
     pub(super) peer_nat_port_delta: Option<i16>,
     pub(super) self_nat_port_range: Option<[u16; 2]>,
     pub(super) peer_nat_port_range: Option<[u16; 2]>,
+    pub(super) peer_nat_filtering: Option<String>,
     pub(super) peer_lan_addrs: Vec<String>,
     pub(super) punch_secret: Option<String>,
     pub(super) start_after_ms: Option<u16>,

@@ -16,6 +16,7 @@ use super::addr::{
     sanitize_hostname, sanitize_lan_addrs_for_storage,
 };
 use super::dispatch::{classify_kicked_reason, handle_incoming_message, send_heartbeat_frame};
+use super::nat_filter_probe::spawn_nat_filter_probe_if_eligible;
 use super::physical_bypass::{
     collect_local_public_ips_for_iface, maybe_apply_proxy_fake_tun_bypass,
     maybe_upgrade_overlay_vpn_probe, UdpProbeTargetSelection,
@@ -315,7 +316,7 @@ fn perform_register_handshake(
     let mut sent_access_token = access_token.clone();
 
     let clean_hostname = sanitize_hostname(hostname);
-    let (nat_type, nat_port_delta, nat_port_range) = shared.current_nat_wire_fields();
+    let nat_fields = shared.current_nat_wire_fields();
     // 初始注册时尚未绑定持久化 UDP 探测端口（local_udp_port == 0），必须上报空列表，
     // 绝不把未改写的 `:9901` 泄漏为 P2P 打洞目标；待 `Registered` 后由紧随的 Heartbeat 同步。
     let hw = crate::platform::device_hardware_info();
@@ -339,9 +340,10 @@ fn perform_register_handshake(
         allow_remote_control: shared.current_allow_remote_control_opt(),
         mac_addr: shared.current_mac_addr_opt(),
         wol_enabled: shared.current_wol_enabled_opt(),
-        nat_type,
-        nat_port_delta,
-        nat_port_range,
+        nat_type: nat_fields.nat_type,
+        nat_port_delta: nat_fields.nat_port_delta,
+        nat_port_range: nat_fields.nat_port_range,
+        nat_filtering: nat_fields.nat_filtering,
         rcp2_v2: true,
         tcp_punch: true,
     };
@@ -957,6 +959,10 @@ fn setup_udp_probe_and_upnp(
             bound_udp_families,
             server_is_loopback,
         );
+        // 在完成首轮 Mapping 探测、OverlayVpn 物理升级与 UPnP 触发后，对最终胜出探针异步启动单飞两步法 RCSP v3 过滤探测。
+        if let Some(ref winning_probe) = udp_probe {
+            spawn_nat_filter_probe_if_eligible(shared, winning_probe, conn_reconnect_epoch);
+        }
     }
 
     shared.set_status(
@@ -1027,9 +1033,10 @@ fn run_connected_loop(
             maybe_spawn_upnp_renew(shared);
         }
 
-        let upnp_hb_due = shared.upnp_heartbeat_needed.swap(false, Ordering::AcqRel);
+        let immediate_hb_due = shared.upnp_heartbeat_needed.swap(false, Ordering::AcqRel)
+            | shared.nat_heartbeat_needed.swap(false, Ordering::AcqRel);
         let periodic_hb_due = last_heartbeat.elapsed() >= timing.heartbeat_interval;
-        if periodic_hb_due || upnp_hb_due {
+        if periodic_hb_due || immediate_hb_due {
             let (current_udp_port, current_udp_families) =
                 shared.snapshot_local_udp_port_and_families();
             if let Err(err) = send_heartbeat_frame(

@@ -22,6 +22,8 @@ use crate::switchable_transport::{
 };
 use crate::tcp_p2p::{self, TcpP2pCandidates, DEFAULT_TCP_MTLS_TIMEOUT, DEFAULT_TCP_PUNCH_TIMEOUT};
 
+use super::super::connect::BgP2pUpgradeMsg;
+use super::super::diagnostics::stage_name_for_path_kind;
 use super::super::display_ctrl::sample_hud_with_loss_window;
 use super::super::routing::{
     dial_p2p_dual_track_with_snapshot, is_wan_p2p_switch_from_tcp, prepare_peer_mtls_bundle,
@@ -66,15 +68,21 @@ impl SessionLoopState<'_> {
                 bg_cancel.store(true, Ordering::Release);
             }
             if let Some(up_rx) = self.bg_p2p_upgrade_rx.take() {
-                if let Ok(Ok(stale_cand)) = up_rx.try_recv() {
+                if let Ok(BgP2pUpgradeMsg {
+                    outcome: Ok(stale_cand),
+                    ..
+                }) = up_rx.try_recv()
+                {
                     crate::switchable_transport::reap_transport_async(stale_cand.transport);
                 }
             }
+            self.bg_p2p_inflight_kind = None;
             let reset_accepted = self.path_monitor.on_network_changed(Instant::now());
             self.path_monitor.set_udp_blocked(false);
             if reset_accepted {
                 self.next_reprobe_uses_net_change_budget = true;
             }
+            self.record_diag_network_changed();
             if is_debug_log_enabled() {
                 let sid = self
                     .cfg
@@ -215,6 +223,7 @@ impl SessionLoopState<'_> {
                     ev.remote_addr.or_else(|| self.client.remote_addr()),
                 ),
             });
+            self.record_diag_path_switched(prev_kind, ev.kind);
             self.hud_loss_window.reset();
             let cur = sample_hud_with_loss_window(
                 &self.client,
@@ -302,18 +311,26 @@ impl SessionLoopState<'_> {
                 }
                 _ => {}
             }
+            if !committed {
+                self.record_diag_switch_aborted(inflight_tag);
+            }
         }
     }
 
     fn poll_switch_background_workers(&mut self, sw_h: &SwitchHandle) {
         if let Some(ref up_rx) = self.bg_p2p_upgrade_rx {
             match up_rx.try_recv() {
-                Ok(Ok(cand)) => {
+                Ok(BgP2pUpgradeMsg {
+                    outcome: Ok(cand),
+                    stages,
+                    fail_reasons,
+                }) => {
                     self.bg_p2p_upgrade_rx = None;
                     if self.active_path_kind != TransportPathKind::Relay {
                         crate::switchable_transport::reap_transport_async(cand.transport);
                     } else {
                         let cand_kind = cand.kind;
+                        self.merge_diag_bg_upgrade_progress(stages, fail_reasons);
                         if is_debug_log_enabled() {
                             let sid = self
                                 .cfg
@@ -333,13 +350,36 @@ impl SessionLoopState<'_> {
                         }
                         if sw_h.initiate_switch(cand).is_ok() {
                             self.runtime_switch_inflight = Some(3);
+                            self.bg_p2p_inflight_kind = Some(cand_kind);
                         } else {
+                            self.bg_p2p_inflight_kind = None;
                             self.path_monitor.on_reprobe_finished(Instant::now());
+                            let started = self.bg_p2p_started_at.take();
+                            self.record_diag_worker_failure(
+                                stage_name_for_path_kind(cand_kind),
+                                started,
+                                "switch_initiate_failed".into(),
+                                Some("后台直连切换提交失败"),
+                                false,
+                            );
                         }
                     }
                 }
-                Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
+                Ok(BgP2pUpgradeMsg {
+                    outcome: Err(reason),
+                    stages,
+                    fail_reasons,
+                }) => {
                     self.bg_p2p_upgrade_rx = None;
+                    self.bg_p2p_inflight_kind = None;
+                    self.path_monitor.on_reprobe_finished(Instant::now());
+                    let started = self.bg_p2p_started_at.take();
+                    self.record_diag_bg_upgrade_failure(started, stages, fail_reasons, reason);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.bg_p2p_upgrade_rx = None;
+                    self.bg_p2p_started_at = None;
+                    self.bg_p2p_inflight_kind = None;
                     self.path_monitor.on_reprobe_finished(Instant::now());
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -353,10 +393,26 @@ impl SessionLoopState<'_> {
                     if sw_h.initiate_switch(cand).is_err() {
                         self.runtime_switch_inflight = None;
                         self.path_monitor.on_degrade_finished(false, Instant::now());
+                        let started = self.degrade_started_at.take();
+                        self.record_diag_worker_failure(
+                            "relay",
+                            started,
+                            "switch_initiate_failed".into(),
+                            None,
+                            false,
+                        );
                     }
                 }
-                Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
+                Ok(Err(reason)) => {
                     self.degrade_rx = None;
+                    self.runtime_switch_inflight = None;
+                    self.path_monitor.on_degrade_finished(false, Instant::now());
+                    let started = self.degrade_started_at.take();
+                    self.record_diag_worker_failure("relay", started, reason, None, false);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.degrade_rx = None;
+                    self.degrade_started_at = None;
                     self.runtime_switch_inflight = None;
                     self.path_monitor.on_degrade_finished(false, Instant::now());
                 }
@@ -412,11 +468,37 @@ impl SessionLoopState<'_> {
                         self.runtime_switch_inflight = None;
                         self.inflight_reprobe_is_udp_upgrade = false;
                         self.path_monitor.on_reprobe_finished(Instant::now());
+                        let started = self.reprobe_started_at.take();
+                        self.record_diag_worker_failure(
+                            "reprobe",
+                            started,
+                            "switch_submit_failed".into(),
+                            Some("运行期复探切换提交失败"),
+                            false,
+                        );
                     }
                 }
-                Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
+                Ok(Err(reason)) => {
                     self.reprobe_rx = None;
                     self.reprobe_answer_tx = None;
+                    self.runtime_switch_inflight = None;
+                    self.inflight_reprobe_is_udp_upgrade = false;
+                    self.path_monitor.on_reprobe_finished(Instant::now());
+                    let started = self.reprobe_started_at.take();
+                    let fail_reason = (reason != "cancelled" && reason != "proxy_active")
+                        .then_some(reason.as_str());
+                    self.record_diag_worker_failure(
+                        "reprobe",
+                        started,
+                        reason.clone(),
+                        fail_reason,
+                        true,
+                    );
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.reprobe_rx = None;
+                    self.reprobe_answer_tx = None;
+                    self.reprobe_started_at = None;
                     self.runtime_switch_inflight = None;
                     self.inflight_reprobe_is_udp_upgrade = false;
                     self.path_monitor.on_reprobe_finished(Instant::now());
@@ -494,6 +576,7 @@ impl SessionLoopState<'_> {
 
     fn spawn_runtime_degrade_worker(&mut self, sw_h: &SwitchHandle, grant: &ConnectGrant) {
         self.runtime_switch_inflight = Some(1);
+        self.degrade_started_at = Some(Instant::now());
         let (dtx, drx) = mpsc::channel();
         self.degrade_rx = Some(drx);
         let use_initial = !self.initial_relay_token_consumed
@@ -611,6 +694,7 @@ impl SessionLoopState<'_> {
         udp_upgrade_only: bool,
     ) {
         self.runtime_switch_inflight = Some(2);
+        self.reprobe_started_at = Some(Instant::now());
         self.inflight_reprobe_is_udp_upgrade = udp_upgrade_only;
         let use_net_change_budget = std::mem::take(&mut self.next_reprobe_uses_net_change_budget);
         let budget_cfg = if use_net_change_budget {
@@ -829,6 +913,8 @@ impl SessionLoopState<'_> {
                 }
 
                 let self_udp_addrs_empty = self_addrs.is_empty();
+                let (self_public_addrs, _) =
+                    crate::signal_client::split_public_and_lan_addrs(&self_addrs, &[]);
                 if sw_clone
                     .send_control_msg(&SwitchControlMsg::P2pReprobeOffer {
                         probe_id: probe_id.clone(),
@@ -948,6 +1034,7 @@ impl SessionLoopState<'_> {
                     let shared_budget = Arc::new(SharedPunchRateBudget::new(effective_budget_cfg));
                     let cands = P2pCandidates {
                         session_id: reprobe_sid,
+                        self_public_addrs,
                         peer_public_addr: peer_public_addrs.first().cloned(),
                         peer_public_addrs,
                         peer_lan_addrs,

@@ -180,7 +180,7 @@ impl SignalClientHandle {
             let nonce = random_hex(8);
             let (local_udp_port, local_udp_families) =
                 self.shared.snapshot_local_udp_port_and_families();
-            let (nat_type, nat_port_delta, nat_port_range) = self.shared.current_nat_wire_fields();
+            let nat_fields = self.shared.current_nat_wire_fields();
             let connection_mode = connection_mode
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -194,9 +194,10 @@ impl SignalClientHandle {
                     local_udp_families,
                 ),
                 nonce,
-                nat_type,
-                nat_port_delta,
-                nat_port_range,
+                nat_type: nat_fields.nat_type,
+                nat_port_delta: nat_fields.nat_port_delta,
+                nat_port_range: nat_fields.nat_port_range,
+                nat_filtering: nat_fields.nat_filtering,
                 takeover,
                 connection_mode,
             }

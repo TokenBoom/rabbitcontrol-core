@@ -309,6 +309,7 @@ fn dial_tcp_and_signal_stop_interrupt_promptly_without_waiting_on_writer_lock() 
         upnp_lease: Mutex::new(None),
         upnp_gen: AtomicU64::new(0),
         upnp_heartbeat_needed: AtomicBool::new(false),
+        nat_heartbeat_needed: AtomicBool::new(false),
         lan_addrs: Vec::new(),
         enabled: true,
         token_provider: None,

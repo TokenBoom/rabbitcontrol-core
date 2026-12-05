@@ -430,22 +430,26 @@ pub(crate) fn dial_p2p_dual_track_with_snapshot(
 
     let both_symmetric_random = candidates.self_nat_type.is_symmetric_random()
         && candidates.peer_nat_type.is_symmetric_random();
-    if both_symmetric_random {
+    let has_fast_direct = if both_symmetric_random {
         let all_targets = p2p::parse_candidate_addrs(candidates);
-        if p2p::filter_double_random_direct_targets(candidates, &all_targets).is_empty() {
-            // 双端随机对称 NAT 且无任何全球单播 IPv6 或 LAN/私网兜底候选：
-            // 跳过 Track B 物理网卡 RCSP 探测，直接走 Track A 在 0ms 内快速失败并移交 Tier 2b TCP P2P。
-            drop(pre_probed_track_b);
-            return dial_p2p_held_transport_for_role(
-                role,
-                &track_a,
-                quic_mtls,
-                encrypt_connection,
-                outer_cancel,
-                punch_timeout,
-                quic_timeout,
-            );
-        }
+        p2p::has_fast_direct_for_double_random(candidates, &all_targets)
+    } else {
+        false
+    };
+    if both_symmetric_random && !has_fast_direct {
+        // 双端随机对称 NAT 且无高速直连候选（跨站或仅公网 IPv4）：
+        // 短路 Track B（不花 1.5s 物理网卡预探、不启双轨争抢 25 包预算），
+        // 单轨走 Track A 执行 350ms 受限 Phase 1 直探后交棒 Tier 2b TCP P2P。
+        drop(pre_probed_track_b);
+        return dial_p2p_held_transport_for_role(
+            role,
+            &track_a,
+            quic_mtls,
+            encrypt_connection,
+            outer_cancel,
+            punch_timeout,
+            quic_timeout,
+        );
     }
 
     let Some(primary_phys_iface) = bypass_iface else {
@@ -472,7 +476,11 @@ pub(crate) fn dial_p2p_dual_track_with_snapshot(
     // OverlayVpn 双轨场景下给 Track A 设 50% 公平配额（不降频），防止其在 Phase 2a 抢光全部 64 辅口；
     // 均绑定 track_b_alive 动态守卫：若 Track B 早退，Track A 立即恢复 100% 额度与速率。
     if track_a.max_aux_override.is_none() {
-        let max_aux = shared_budget.config().max_aux_sockets;
+        let max_aux = if both_symmetric_random {
+            0
+        } else {
+            shared_budget.config().max_aux_sockets
+        };
         if is_fake_tun {
             track_a.max_aux_override = Some(if max_aux > 0 { (max_aux / 8).max(1) } else { 0 });
             track_a.aux_override_active = Some(Arc::clone(&track_b_alive));
@@ -486,6 +494,7 @@ pub(crate) fn dial_p2p_dual_track_with_snapshot(
         candidates,
         punch_timeout,
         shared_budget.config().max_duration,
+        has_fast_direct,
     );
     let dual_deadline = Instant::now() + effective_punch_timeout;
 
@@ -536,8 +545,8 @@ pub(crate) fn dial_p2p_dual_track_with_snapshot(
                     parked_socket_slot = parked_socket;
                 }
                 PreProbedTrackB::NotProbed => {
-                    // 双端随机对称 NAT 短窗直连已排除公网 IPv4，跳过耗时 1.5s 的物理网卡外网 RCSP 探测，
-                    // 直接在 <= 700ms 窗口内尝试直连非公网 IPv4 候选。
+                    // 双端随机对称 NAT 高速直连分支仅有 <= 700ms 短窗，跳过最长 1.5s 的物理网卡外网 RCSP 预探，
+                    // 避免预探挤占整段短窗，直接在 <= 700ms 内完成受限 Phase 1 探测。
                     if !both_symmetric_random {
                         if let Some(sc) = signal_client {
                             let probe_budget =

@@ -27,7 +27,7 @@ use crate::switchable_transport::{
     CandidateTransport, SwitchHandle, SwitchableTransport, TransportPathKind,
 };
 
-use super::super::connect::{reanchorable_clock, EstablishedSession};
+use super::super::connect::{reanchorable_clock, BgP2pUpgradeMsg, EstablishedSession};
 use super::super::handle::{ScrollDispatchState, SessionHandle};
 use super::super::queues::{BoundedInputQueue, BoundedQueue, BoundedUpdateQueue};
 use super::super::routing::{
@@ -1036,6 +1036,7 @@ fn relay_to_tcp_p2p_to_udp_p2p_lossless_hot_switch_and_notify_network_changed() 
         initial_relay_token_consumed: true,
         proxy_active_runtime: false,
         runtime_mode: ConnectionMode::Auto,
+        network_diag: None,
     };
     let mut state = SessionLoopState::from_established(
         args,
@@ -1128,12 +1129,16 @@ fn relay_to_tcp_p2p_to_udp_p2p_lossless_hot_switch_and_notify_network_changed() 
     state.bg_p2p_upgrade_rx = Some(bg_rx);
     let (stale_c, _stale_h) = make_mock_pair();
     bg_tx
-        .send(Ok(CandidateTransport {
-            transport: stale_c,
-            kind: TransportPathKind::P2p,
-            mtls_verified: true,
-            peer_cert_fingerprint: Some("fp-stale".to_string()),
-        }))
+        .send(BgP2pUpgradeMsg {
+            outcome: Ok(CandidateTransport {
+                transport: stale_c,
+                kind: TransportPathKind::P2p,
+                mtls_verified: true,
+                peer_cert_fingerprint: Some("fp-stale".to_string()),
+            }),
+            stages: Vec::new(),
+            fail_reasons: Vec::new(),
+        })
         .unwrap();
 
     handle.notify_network_changed();
@@ -1151,12 +1156,16 @@ fn relay_to_tcp_p2p_to_udp_p2p_lossless_hot_switch_and_notify_network_changed() 
     let (bg_tx2, bg_rx2) = mpsc::channel();
     let (late_c, _late_h) = make_mock_pair();
     bg_tx2
-        .send(Ok(CandidateTransport {
-            transport: late_c,
-            kind: TransportPathKind::P2p,
-            mtls_verified: true,
-            peer_cert_fingerprint: Some("fp-late".to_string()),
-        }))
+        .send(BgP2pUpgradeMsg {
+            outcome: Ok(CandidateTransport {
+                transport: late_c,
+                kind: TransportPathKind::P2p,
+                mtls_verified: true,
+                peer_cert_fingerprint: Some("fp-late".to_string()),
+            }),
+            stages: Vec::new(),
+            fail_reasons: Vec::new(),
+        })
         .unwrap();
     state.active_path_kind = TransportPathKind::P2p;
     state.bg_p2p_upgrade_rx = Some(bg_rx2);
@@ -1178,12 +1187,16 @@ fn relay_to_tcp_p2p_to_udp_p2p_lossless_hot_switch_and_notify_network_changed() 
     let (bg_tx3, bg_rx3) = mpsc::channel();
     let (ok_c, _ok_h) = make_mock_pair();
     bg_tx3
-        .send(Ok(CandidateTransport {
-            transport: ok_c,
-            kind: TransportPathKind::P2p,
-            mtls_verified: true,
-            peer_cert_fingerprint: Some("fp-ok".to_string()),
-        }))
+        .send(BgP2pUpgradeMsg {
+            outcome: Ok(CandidateTransport {
+                transport: ok_c,
+                kind: TransportPathKind::P2p,
+                mtls_verified: true,
+                peer_cert_fingerprint: Some("fp-ok".to_string()),
+            }),
+            stages: Vec::new(),
+            fail_reasons: Vec::new(),
+        })
         .unwrap();
     state.bg_p2p_upgrade_rx = Some(bg_rx3);
     state.pump_runtime_path_switching();

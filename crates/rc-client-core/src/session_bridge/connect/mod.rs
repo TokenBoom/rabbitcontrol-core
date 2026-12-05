@@ -32,15 +32,22 @@ use super::classify::{
     classify_relay_connect_error, is_busy_controlled_reason, is_preempted_reason,
     should_fallback_after_handshake_error,
 };
+use super::diagnostics::NetworkDiagTracker;
 use super::queues::{BoundedInputQueue, BoundedUpdateQueue};
 use super::routing::{effective_connection_mode, path_kind_from_transport_label};
-use super::types::{ConnectPhase, SessionEnd, SessionUpdate, UiSessionConfig};
+use super::types::{ConnectPhase, NetworkStageTiming, SessionEnd, SessionUpdate, UiSessionConfig};
 
 mod relay_first;
 mod signaling;
 
-pub(in crate::session_bridge) type BgP2pUpgradeRx =
-    mpsc::Receiver<Result<CandidateTransport, String>>;
+/// 后台直连升级线程回传的候选通道与分段诊断信息（成功与失败分支均保留真实阶段与中间失败原因）。
+pub(in crate::session_bridge) struct BgP2pUpgradeMsg {
+    pub(in crate::session_bridge) outcome: Result<CandidateTransport, String>,
+    pub(in crate::session_bridge) stages: Vec<NetworkStageTiming>,
+    pub(in crate::session_bridge) fail_reasons: Vec<String>,
+}
+
+pub(in crate::session_bridge) type BgP2pUpgradeRx = mpsc::Receiver<BgP2pUpgradeMsg>;
 
 type PipelineFactory =
     Box<dyn FnMut(&PipelineConfig) -> rc_types::Result<ControllerPipeline> + Send>;
@@ -155,6 +162,7 @@ pub(in crate::session_bridge) struct EstablishedSession {
     pub(in crate::session_bridge) initial_relay_token_consumed: bool,
     pub(in crate::session_bridge) proxy_active_runtime: bool,
     pub(in crate::session_bridge) runtime_mode: ConnectionMode,
+    pub(in crate::session_bridge) network_diag: Option<NetworkDiagTracker>,
 }
 
 impl ConnectEnv<'_> {
@@ -680,5 +688,6 @@ fn connect_direct_ip_session(
         initial_relay_token_consumed: false,
         proxy_active_runtime: false,
         runtime_mode: ConnectionMode::P2pOnly,
+        network_diag: None,
     })
 }

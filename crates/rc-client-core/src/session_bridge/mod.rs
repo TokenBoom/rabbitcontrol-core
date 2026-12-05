@@ -20,6 +20,7 @@
 mod adapters;
 mod classify;
 mod connect;
+mod diagnostics;
 mod display_ctrl;
 mod dual_track;
 mod handle;
@@ -52,6 +53,7 @@ pub(crate) use tcp_routing::{
 };
 pub use tools::{ToolClientError, ToolClientHandle};
 pub use types::{
-    ConnectPhase, SessionCommand, SessionUpdate, UiSessionConfig, COMMAND_CHANNEL_CAP,
-    INPUT_CHANNEL_CAP, SESSION_SWITCHING_REASON, UPDATE_CHANNEL_CAP,
+    ConnectPhase, NetworkDiagnostics, NetworkStageTiming, SessionCommand, SessionUpdate,
+    UiSessionConfig, COMMAND_CHANNEL_CAP, INPUT_CHANNEL_CAP, SESSION_SWITCHING_REASON,
+    UPDATE_CHANNEL_CAP,
 };

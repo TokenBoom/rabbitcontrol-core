@@ -13,6 +13,7 @@ mod addr;
 mod connect_error;
 mod dispatch;
 mod handle;
+mod nat_filter_probe;
 mod physical_bypass;
 mod port_hold;
 mod shared_state;
@@ -29,6 +30,10 @@ pub(crate) use addr::{split_public_and_lan_addrs, UdpAddressFamilies};
 pub use connect_error::SignalConnectError;
 pub use dispatch::{classify_auth_revocation_kick, classify_kicked_reason};
 pub use handle::SignalClientHandle;
+pub use nat_filter_probe::{
+    build_udp_probe_packet_v3, UDP_PROBE_V3_FLAG_NO_PERSIST, UDP_PROBE_V3_FLAG_REPLY_ALT_IP,
+    UDP_PROBE_V3_FLAG_REPLY_ALT_PORT, UDP_PROBE_V3_LEN, UDP_PROTO_VERSION_V3,
+};
 pub(crate) use port_hold::P2pHeldTransport;
 pub use port_hold::{
     acquire_local_udp_port_for_p2p, set_external_udp_port_hold_hook, ExternalUdpPortHoldHook,

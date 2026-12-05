@@ -11,8 +11,8 @@ use rand::RngCore;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 use crate::nat::{
-    canonicalize_socket_addr, classify_nat_samples, NatProbeSamples, NatProfile, NatType,
-    PortRangeHint,
+    canonicalize_socket_addr, classify_nat_samples, NatFiltering, NatProbeSamples, NatProfile,
+    NatType, PortRangeHint,
 };
 use crate::net_iface::{is_proxy_fake_tun_ipv4, LocalInterface};
 
@@ -52,6 +52,9 @@ const MAX_UDP_PROBE_DRAIN_PER_STEP: usize = 64;
 
 /// 轻量 `RCSP` 刷新保留的最近已发送 nonce 环形缓冲上限，避免连续刷新覆盖导致在途 `RCSA` 被误丢。
 pub(super) const RECENT_LIGHTWEIGHT_NONCE_CAP: usize = 4;
+
+/// 轻量刷新时向副探测口（`:21119`）顺带发送多出口保活 `RCSP v2` 的周期（每 4 轮 ≈ 40s < 服务端 120s TTL）。
+pub(super) const ALT_PORT_REFRESH_EVERY_TICKS: u64 = 4;
 
 pub(super) const SELF_CHECK_RETRY_WAITS: [Duration; 2] =
     [Duration::from_millis(250), Duration::from_millis(450)];
@@ -484,15 +487,17 @@ pub(super) enum ExternalMappingCheck {
 
 pub(super) struct PersistentUdpProbe {
     pub(super) slot: Arc<UdpProbeSlot>,
-    device_id: String,
-    token: Option<[u8; 16]>,
-    alt_target: Option<SocketAddr>,
+    pub(super) device_id: String,
+    pub(super) token: Option<[u8; 16]>,
+    pub(super) alt_target: Option<SocketAddr>,
     alt_ip_target: Option<SocketAddr>,
     dual_stack_target: Option<SocketAddr>,
     local_public_ips: Vec<IpAddr>,
     dual_stack_nonces: Mutex<VecDeque<[u8; 8]>>,
     probe_rx_lock: Mutex<()>,
+    refresh_tick: AtomicU64,
     pub(super) reprobe_inflight: AtomicBool,
+    pub(super) filter_probe_inflight: Arc<AtomicBool>,
 }
 
 impl PersistentUdpProbe {
@@ -592,7 +597,9 @@ impl PersistentUdpProbe {
             local_public_ips,
             dual_stack_nonces: Mutex::new(VecDeque::with_capacity(RECENT_LIGHTWEIGHT_NONCE_CAP)),
             probe_rx_lock: Mutex::new(()),
+            refresh_tick: AtomicU64::new(0),
             reprobe_inflight: AtomicBool::new(false),
+            filter_probe_inflight: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -724,6 +731,37 @@ impl PersistentUdpProbe {
                                     ring.pop_front();
                                 }
                                 ring.push_back(ds_nonce);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 每 4 轮（约 40s < 服务端 120s TTL）向副探测口（`:21119`）顺带发送 1 个 RCSP v2 保活包；
+            // 仅对合法且异于主口的 IPv4 副口发包（服务端副口仅持久化 IPv4），且严禁将 `alt_nonce` 压入
+            // `recent_nonces` 或 `dual_stack_nonces`，其回包将在下轮排空丢弃，绝不污染主 `nat_profile.public_v4`。
+            if let Some(tok) = self.token {
+                if let Some(alt_target) = self.alt_target.filter(|&a| {
+                    a != self.slot.target
+                        && a.is_ipv4()
+                        && a.port() != 0
+                        && !a.ip().is_unspecified()
+                }) {
+                    let tick = self
+                        .refresh_tick
+                        .fetch_add(1, Ordering::Relaxed)
+                        .wrapping_add(1);
+                    if tick % ALT_PORT_REFRESH_EVERY_TICKS == 0
+                        && families.supports_target(alt_target)
+                    {
+                        let mut alt_nonce = [0u8; 8];
+                        OsRng.fill_bytes(&mut alt_nonce);
+                        if let Ok(pkt) = build_udp_probe_packet_v2(&self.device_id, alt_nonce, tok)
+                        {
+                            let send_target =
+                                normalize_probe_addr_for_socket(alt_target, socket_is_ipv6);
+                            if let Some(ref sock) = guard.sock {
+                                let _ = sock.send_to(&pkt, send_target);
                             }
                         }
                     }
@@ -1065,6 +1103,7 @@ impl PersistentUdpProbe {
             guard.nat_type = nat_type;
             guard.port_delta = port_delta;
             guard.port_range = port_range;
+            guard.filtering = NatFiltering::Unknown;
         }
         if crate::debug_log::is_debug_log_enabled() {
             let fmt_addr = |opt: Option<SocketAddr>| {

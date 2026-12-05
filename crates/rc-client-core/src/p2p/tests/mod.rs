@@ -25,9 +25,9 @@ pub(super) use super::budget::{PunchTelemetry, REACTIVE_ACK_HEADROOM};
 pub(super) use super::codec::{
     decode_and_verify_punch_packet_v2, decode_punch_packet, derive_session_hash,
     derive_session_hash_v2, encode_punch_packet, encode_punch_packet_v2,
-    filter_cross_site_lan_addrs, filter_double_random_direct_targets,
-    has_global_v6_or_explicit_lan, normalize_addr_for_socket, parse_candidate_addrs,
-    parse_punch_secret, AckRateLimiter, PunchAuthMode,
+    filter_cross_site_lan_addrs, has_fast_direct_for_double_random, has_global_v6_or_explicit_lan,
+    normalize_addr_for_socket, parse_candidate_addrs, parse_punch_secret, AckRateLimiter,
+    PunchAuthMode,
 };
 pub(super) use super::punch::{punch_udp_pair, punch_udp_pair_diagnosed};
 pub(super) use super::punch_loop::{
@@ -47,18 +47,21 @@ pub(super) use super::socket::{
     AuxPunchSocket, BindPunchError, PunchSetup,
 };
 pub(super) use super::strategy::{
-    build_predicted_targets, clamp_punch_timeout, compute_p2b_swap_at, compute_wave2_at,
-    compute_wave3_at, compute_wave4_at, effective_start_after_ms, select_punch_strategy,
-    should_use_aux_sockets, PunchStrategy,
+    build_directed_rendezvous_targets, build_narrow_cone_targets, build_predicted_targets,
+    build_random_scan_targets, build_seq_scan_targets, clamp_punch_timeout, collect_peer_base_v4s,
+    compute_p2b_swap_at, compute_wave2_at, compute_wave3_at, compute_wave4_at,
+    effective_start_after_ms, select_punch_strategy, should_use_aux_sockets, PunchStrategy,
+    MAX_PEER_PUBLIC_V4_BASES,
 };
 pub(super) use super::types::{
     LocalUdpPortLease, P2pCandidates, P2pRole, PunchPacket, AUX_APDM_SEQ_DELTA1_COUNT,
     AUX_APDM_SEQ_DELTA2_4_COUNT, AUX_SEQ_TO_CONE_COUNT, CONE_SCAN_BUDGET_PER_WAVE,
     CONE_SCAN_PREOPEN_DELAY, DEFAULT_PUNCH_TIMEOUT, DEFAULT_QUIC_HANDSHAKE_TIMEOUT,
-    DOUBLE_SYMMETRIC_RANDOM_DIRECT_TIMEOUT, IMMEDIATE_ACK_BURST, MAX_AUX_SOCKETS_HARD_CAP,
-    MAX_CONSECUTIVE_TRANSIENT_ERRORS, P2P_ONLY_PUNCH_TIMEOUT, PHASE2A_END, PHASE2B_ROLE_SWAP_AFTER,
-    PUNCH_MAGIC, PUNCH_PACKET_LEN, PUNCH_V2_FLAG_ACK, PUNCH_V2_PACKET_LEN, PUNCH_VERSION,
-    PUNCH_VERSION_V2, WAVE2_FIXED_SWITCH_ELAPSED, WAVE3_FIXED_SWITCH_ELAPSED, WAVE4_ROTATE_ELAPSED,
+    DOUBLE_SYMMETRIC_RANDOM_DIRECT_TIMEOUT, DOUBLE_SYMMETRIC_RANDOM_PUBLIC_V4_PHASE1_TIMEOUT,
+    IMMEDIATE_ACK_BURST, MAX_AUX_SOCKETS_HARD_CAP, MAX_CONSECUTIVE_TRANSIENT_ERRORS,
+    P2P_ONLY_PUNCH_TIMEOUT, PHASE2A_END, PHASE2B_ROLE_SWAP_AFTER, PUNCH_MAGIC, PUNCH_PACKET_LEN,
+    PUNCH_V2_FLAG_ACK, PUNCH_V2_PACKET_LEN, PUNCH_VERSION, PUNCH_VERSION_V2,
+    WAVE2_FIXED_SWITCH_ELAPSED, WAVE3_FIXED_SWITCH_ELAPSED, WAVE4_ROTATE_ELAPSED,
 };
 
 pub(super) static AUX_SOCKET_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

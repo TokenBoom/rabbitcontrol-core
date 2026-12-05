@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
 
-use crate::nat::{NatType, PortRangeHint};
+use crate::nat::{NatFiltering, NatType, PortRangeHint};
 use crate::server_config::{format_device_id, parse_device_id_input};
 
 use super::addr::{resolve_advertised_addr, sanitize_lan_addrs};
@@ -193,6 +193,7 @@ pub(super) fn handle_incoming_message(
             peer_nat_port_delta,
             self_nat_port_range,
             peer_nat_port_range,
+            peer_nat_filtering,
             peer_lan_addrs,
             punch_secret,
             start_after_ms,
@@ -230,6 +231,7 @@ pub(super) fn handle_incoming_message(
                     peer_nat_port_delta,
                     self_nat_port_range,
                     peer_nat_port_range,
+                    peer_nat_filtering,
                     peer_lan_addrs,
                     punch_secret,
                     start_after_ms,
@@ -294,6 +296,7 @@ pub(super) fn handle_incoming_message(
                     peer_nat_port_delta: None,
                     self_nat_port_range: None,
                     peer_nat_port_range: None,
+                    peer_nat_filtering: None,
                     peer_lan_addrs: Vec::new(),
                     punch_secret: None,
                     start_after_ms: None,
@@ -561,6 +564,7 @@ pub(super) fn dispatch_coord(shared: &SharedState, coord: CoordPayload) {
         peer_nat_port_delta,
         self_nat_port_range,
         peer_nat_port_range,
+        peer_nat_filtering,
         peer_lan_addrs,
         punch_secret,
         start_after_ms,
@@ -638,6 +642,10 @@ pub(super) fn dispatch_coord(shared: &SharedState, coord: CoordPayload) {
         .as_deref()
         .map(NatType::parse_lossy)
         .unwrap_or(NatType::Unknown);
+    let peer_nat_filtering = peer_nat_filtering
+        .as_deref()
+        .map(NatFiltering::parse_lossy)
+        .unwrap_or(NatFiltering::Unknown);
     let self_nat_port_range = self_nat_port_range
         .and_then(PortRangeHint::from_wire_pair)
         .or(nat_profile.port_range);
@@ -664,9 +672,11 @@ pub(super) fn dispatch_coord(shared: &SharedState, coord: CoordPayload) {
             self_nat_type: nat_profile.nat_type,
             self_nat_port_delta: nat_profile.port_delta,
             self_nat_port_range,
+            self_nat_filtering: nat_profile.filtering,
             peer_nat_type,
             peer_nat_port_delta,
             peer_nat_port_range,
+            peer_nat_filtering,
             peer_lan_addrs,
             local_udp_port,
             local_udp_outbound_interface,
@@ -714,9 +724,11 @@ pub(super) fn dispatch_coord(shared: &SharedState, coord: CoordPayload) {
             self_nat_type: nat_profile.nat_type,
             self_nat_port_delta: nat_profile.port_delta,
             self_nat_port_range,
+            self_nat_filtering: nat_profile.filtering,
             peer_nat_type,
             peer_nat_port_delta,
             peer_nat_port_range,
+            peer_nat_filtering,
             peer_lan_addrs,
             local_udp_port,
             local_udp_outbound_interface,
@@ -750,7 +762,7 @@ pub(super) fn send_heartbeat_frame(
     shared: &SharedState,
     lan_addrs: Vec<String>,
 ) -> Result<(), String> {
-    let (nat_type, nat_port_delta, nat_port_range) = shared.current_nat_wire_fields();
+    let nat_fields = shared.current_nat_wire_fields();
     let rtt_ms = shared.current_rtt_ms();
     *shared
         .last_heartbeat_sent_at
@@ -760,9 +772,10 @@ pub(super) fn send_heartbeat_frame(
         lan_addrs,
         mac_addr: shared.current_mac_addr_opt(),
         wol_enabled: shared.current_wol_enabled_opt(),
-        nat_type,
-        nat_port_delta,
-        nat_port_range,
+        nat_type: nat_fields.nat_type,
+        nat_port_delta: nat_fields.nat_port_delta,
+        nat_port_range: nat_fields.nat_port_range,
+        nat_filtering: nat_fields.nat_filtering,
         rtt_ms,
     };
     shared.send_msg(&hb)

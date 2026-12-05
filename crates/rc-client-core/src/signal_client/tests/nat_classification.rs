@@ -929,3 +929,211 @@ fn valid_rcsa_recovers_from_udp_blocked_and_probe_timeouts_are_relaxed() {
     assert_eq!(prof.nat_type, NatType::ConeUnverified);
     assert_eq!(prof.public_v4, Some(obs));
 }
+
+#[test]
+fn lightweight_refresh_sends_alt_port_rcsp_v2_every_4th_tick_without_polluting_nat_profile() {
+    assert_eq!(ALT_PORT_REFRESH_EVERY_TICKS, 4);
+
+    let primary_srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let primary_addr = primary_srv.local_addr().unwrap();
+    primary_srv
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+
+    let alt_srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let alt_addr = alt_srv.local_addr().unwrap();
+    alt_srv
+        .set_read_timeout(Some(Duration::from_millis(60)))
+        .unwrap();
+
+    let token = [0x9Au8; 16];
+    let probe = PersistentUdpProbe::bind_with_options(
+        primary_addr,
+        "604928235".to_string(),
+        Some(token),
+        Some(alt_addr),
+        None,
+        None,
+        Vec::new(),
+    )
+    .expect("bind probe with alt_target");
+
+    let primary_obs: SocketAddr = "198.51.100.10:40000".parse().unwrap();
+    let nat_profile = Mutex::new(NatProfile {
+        nat_type: NatType::ApdmRandom,
+        public_v4: Some(primary_obs),
+        ..NatProfile::default()
+    });
+
+    let mut buf = [0u8; 64];
+    // 第 1–3 次轻量刷新：仅发主口，不发副口
+    for tick in 1..ALT_PORT_REFRESH_EVERY_TICKS {
+        probe.send_lightweight_refresh(&nat_profile);
+        let (n, from) = primary_srv
+            .recv_from(&mut buf)
+            .expect("primary must receive RCSP v2");
+        assert_eq!(n, UDP_PROBE_V2_LEN, "tick {tick}");
+        assert_eq!(from.port(), probe.local_port());
+        assert_eq!(&buf[0..4], b"RCSP");
+        assert_eq!(buf[4], UDP_PROTO_VERSION_V2);
+        assert_eq!(&buf[5..14], b"604928235");
+        assert_eq!(&buf[22..38], &token);
+
+        let alt_res = alt_srv.recv_from(&mut buf);
+        assert!(
+            alt_res.is_err(),
+            "tick {tick} must NOT send alt-port keepalive, got {alt_res:?}"
+        );
+    }
+
+    // 第 4 次轻量刷新：主口与副口均收到带 token 的 38B RCSP v2
+    probe.send_lightweight_refresh(&nat_profile);
+    let (n_p, _) = primary_srv
+        .recv_from(&mut buf)
+        .expect("primary must receive tick 4 RCSP v2");
+    assert_eq!(n_p, UDP_PROBE_V2_LEN);
+
+    alt_srv
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let (n_alt, alt_from) = alt_srv
+        .recv_from(&mut buf)
+        .expect("alt port must receive RCSP v2 on tick 4");
+    assert_eq!(n_alt, UDP_PROBE_V2_LEN);
+    assert_eq!(alt_from.port(), probe.local_port());
+    assert_eq!(&buf[0..4], b"RCSP");
+    assert_eq!(buf[4], UDP_PROTO_VERSION_V2);
+    assert_eq!(&buf[5..14], b"604928235");
+    assert_eq!(&buf[22..38], &token);
+    let alt_nonce: [u8; 8] = buf[14..22].try_into().unwrap();
+
+    // 副口回发带不同观测端口的 RCSA（模拟对称 NAT 副口映射或副出口）：
+    // 下次刷新必须将其排空丢弃，绝不能覆盖 nat_profile.public_v4！
+    let alt_obs: SocketAddr = "203.0.113.99:55555".parse().unwrap();
+    alt_srv
+        .send_to(&build_test_rcsa(alt_obs, alt_nonce), alt_from)
+        .unwrap();
+    thread::sleep(Duration::from_millis(20));
+
+    // 第 5 次刷新排空副口 RCSA（零污染），并发送主口新探测包
+    probe.send_lightweight_refresh(&nat_profile);
+    assert_eq!(
+        nat_profile.lock().unwrap().public_v4,
+        Some(primary_obs),
+        "alt-port RCSA must NEVER overwrite primary nat_profile.public_v4"
+    );
+    let (n_p5, from_p5) = primary_srv
+        .recv_from(&mut buf)
+        .expect("primary tick 5 RCSP v2");
+    assert_eq!(n_p5, UDP_PROBE_V2_LEN);
+    let nonce_p5: [u8; 8] = buf[14..22].try_into().unwrap();
+
+    // 主口正常回包仍能更新 nat_profile.public_v4，证明接收缓冲已被正常排空
+    let updated_primary_obs: SocketAddr = "198.51.100.10:40001".parse().unwrap();
+    primary_srv
+        .send_to(&build_test_rcsa(updated_primary_obs, nonce_p5), from_p5)
+        .unwrap();
+    thread::sleep(Duration::from_millis(20));
+
+    alt_srv
+        .set_read_timeout(Some(Duration::from_millis(60)))
+        .unwrap();
+    // 第 6、7 次刷新仍不发副口，且第 6 次接收主口 RCSA 更新
+    probe.send_lightweight_refresh(&nat_profile);
+    assert_eq!(
+        nat_profile.lock().unwrap().public_v4,
+        Some(updated_primary_obs)
+    );
+    let _ = primary_srv.recv_from(&mut buf).unwrap();
+    assert!(alt_srv.recv_from(&mut buf).is_err());
+
+    probe.send_lightweight_refresh(&nat_profile);
+    let _ = primary_srv.recv_from(&mut buf).unwrap();
+    assert!(alt_srv.recv_from(&mut buf).is_err());
+
+    // 第 8 次刷新再次触发副口保活
+    alt_srv
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    probe.send_lightweight_refresh(&nat_profile);
+    let _ = primary_srv.recv_from(&mut buf).unwrap();
+    let (n_alt8, _) = alt_srv
+        .recv_from(&mut buf)
+        .expect("alt port must receive RCSP v2 again on tick 8");
+    assert_eq!(n_alt8, UDP_PROBE_V2_LEN);
+
+    // 无 token 时（老服务端）即使连续 4 轮也绝不发副口保活
+    alt_srv
+        .set_read_timeout(Some(Duration::from_millis(60)))
+        .unwrap();
+    let no_tok_probe = PersistentUdpProbe::bind_with_options(
+        primary_addr,
+        "604928235".to_string(),
+        None,
+        Some(alt_addr),
+        None,
+        None,
+        Vec::new(),
+    )
+    .expect("bind probe without token");
+    for _ in 0..ALT_PORT_REFRESH_EVERY_TICKS {
+        no_tok_probe.send_lightweight_refresh(&nat_profile);
+        let _ = primary_srv.recv_from(&mut buf).unwrap();
+        assert!(
+            alt_srv.recv_from(&mut buf).is_err(),
+            "without token alt port must not receive keepalive"
+        );
+    }
+
+    // alt_target == primary_addr 时连续 4 轮每轮只发 1 个主口包，绝不多发副口包
+    let same_alt_probe = PersistentUdpProbe::bind_with_options(
+        primary_addr,
+        "604928235".to_string(),
+        Some(token),
+        Some(primary_addr),
+        None,
+        None,
+        Vec::new(),
+    )
+    .expect("bind probe with alt_target == primary");
+    primary_srv
+        .set_read_timeout(Some(Duration::from_millis(60)))
+        .unwrap();
+    for tick in 1..=ALT_PORT_REFRESH_EVERY_TICKS {
+        same_alt_probe.send_lightweight_refresh(&nat_profile);
+        let (n, _) = primary_srv
+            .recv_from(&mut buf)
+            .expect("primary must receive single RCSP v2");
+        assert_eq!(n, UDP_PROBE_V2_LEN, "tick {tick}");
+        assert!(
+            primary_srv.recv_from(&mut buf).is_err(),
+            "alt_target == primary must not trigger duplicate packet on tick {tick}"
+        );
+    }
+
+    // alt_target 为 IPv6 时连续 4 轮均不发副口保活（服务端副口仅持久化 IPv4）
+    if let Ok(alt_v6_srv) = UdpSocket::bind("[::1]:0") {
+        let alt_v6_addr = alt_v6_srv.local_addr().unwrap();
+        alt_v6_srv
+            .set_read_timeout(Some(Duration::from_millis(60)))
+            .unwrap();
+        let v6_alt_probe = PersistentUdpProbe::bind_with_options(
+            primary_addr,
+            "604928235".to_string(),
+            Some(token),
+            Some(alt_v6_addr),
+            None,
+            None,
+            Vec::new(),
+        )
+        .expect("bind probe with IPv6 alt_target");
+        for tick in 1..=ALT_PORT_REFRESH_EVERY_TICKS {
+            v6_alt_probe.send_lightweight_refresh(&nat_profile);
+            let _ = primary_srv.recv_from(&mut buf).unwrap();
+            assert!(
+                alt_v6_srv.recv_from(&mut buf).is_err(),
+                "IPv6 alt_target must not receive keepalive on tick {tick}"
+            );
+        }
+    }
+}

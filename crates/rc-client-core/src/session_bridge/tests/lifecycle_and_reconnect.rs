@@ -994,6 +994,7 @@ fn session_loop_auth_phase_isolation_bitrate_cache_rebuilt_replay_path_switch_an
         initial_relay_token_consumed: false,
         proxy_active_runtime: false,
         runtime_mode: ConnectionMode::Auto,
+        network_diag: None,
     };
 
     let mut state = SessionLoopState::from_established(
@@ -1350,6 +1351,7 @@ fn session_command_request_idr_sends_idr_when_streaming_and_ignores_otherwise() 
         initial_relay_token_consumed: false,
         proxy_active_runtime: false,
         runtime_mode: ConnectionMode::Auto,
+        network_diag: None,
     };
 
     let mut state = SessionLoopState::from_established(
@@ -1547,6 +1549,7 @@ fn capabilities_adaptive_overload_converges_existing_fps_without_synthesizing_ph
         initial_relay_token_consumed: false,
         proxy_active_runtime: false,
         runtime_mode: ConnectionMode::Auto,
+        network_diag: None,
     };
     let mut state = SessionLoopState::from_established(
         args,
@@ -1808,6 +1811,7 @@ fn t8_controller_reconnect_does_not_replay_stale_higher_fps_or_physical_resoluti
         initial_relay_token_consumed: false,
         proxy_active_runtime: false,
         runtime_mode: ConnectionMode::Auto,
+        network_diag: None,
     };
     let mut state = SessionLoopState::from_established(
         args,
@@ -2127,6 +2131,7 @@ fn codec_selection_pref_initial_runtime_set_and_reconnect_replay() {
         initial_relay_token_consumed: false,
         proxy_active_runtime: false,
         runtime_mode: ConnectionMode::Auto,
+        network_diag: None,
     };
     let mut state = SessionLoopState::from_established(
         args,

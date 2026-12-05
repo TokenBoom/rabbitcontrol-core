@@ -1216,6 +1216,7 @@ fn session_loop_cursor_shape_update_caches_and_respects_mouse_modes() {
         initial_relay_token_consumed: false,
         proxy_active_runtime: false,
         runtime_mode: ConnectionMode::Auto,
+        network_diag: None,
     };
 
     let mut state = SessionLoopState::from_established(

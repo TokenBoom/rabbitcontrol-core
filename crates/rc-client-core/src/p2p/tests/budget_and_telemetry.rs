@@ -781,7 +781,11 @@ fn birthday_asymmetric_budget_refund_and_wave2_extend_keep_wave1_alive() {
     );
     assert_eq!(
         PunchBudgetConfig::for_nat_pair(NatType::ApdmRandom, NatType::ApdmRandom),
-        PunchBudgetConfig::standard()
+        PunchBudgetConfig::phase1_only()
+    );
+    assert_eq!(
+        PunchBudgetConfig::for_nat_pair(NatType::AdmRandom, NatType::ApdmRandom),
+        PunchBudgetConfig::phase1_only()
     );
 
     // 2) 本地内核硬不可达退回配额：refund_failed_packet 按 PacketLease 精准回滚，
@@ -1789,4 +1793,61 @@ fn cone_scan_phase1_only_cooldown_does_not_load_preopen_scan_targets() {
         state.scan_targets.is_empty(),
         "phase1_only cooldown must not load pre-open scan targets at 150ms"
     );
+}
+
+#[test]
+fn budget_min_with_and_try_take_reactive_ack_packets_capped_enforce_hard_caps() {
+    let intersected =
+        PunchBudgetConfig::network_change_reprobe().min_with(PunchBudgetConfig::phase1_only());
+    assert_eq!(intersected, PunchBudgetConfig::phase1_only());
+
+    let light_intersect =
+        PunchBudgetConfig::light_reprobe().min_with(PunchBudgetConfig::phase1_only());
+    assert_eq!(light_intersect.phase1_max_pps, 30);
+    assert_eq!(light_intersect.max_phase1_pkts, 15);
+    assert_eq!(light_intersect.max_aux_sockets, 0);
+    assert_eq!(light_intersect.max_total_pkts, 25);
+    assert_eq!(
+        light_intersect.max_duration,
+        Some(Duration::from_millis(2_500))
+    );
+
+    // External 180-pkt / 80-pps budget capped to 25 pkts / 60 pps on reactive Ack path.
+    let budget = SharedPunchRateBudget::new(PunchBudgetConfig::network_change_reprobe());
+    let t0 = Instant::now();
+    let mut granted = 0u32;
+    for _ in 0..20 {
+        granted += budget.try_take_reactive_ack_packets_capped(3, 60, 25, t0);
+    }
+    assert_eq!(granted, 25);
+    assert_eq!(budget.total_packets_taken(), 25);
+    assert!(budget.was_capped());
+
+    // Even in a fresh 1-second window, max_total_cap=25 still blocks further reactive Acks.
+    let t1 = t0 + Duration::from_secs(2);
+    assert_eq!(
+        budget.try_take_reactive_ack_packets_capped(3, 60, 25, t1),
+        0
+    );
+
+    // max_pps_cap enforces per-second reactive ceiling (min(cfg.max_pps, cap) + REACTIVE_ACK_HEADROOM).
+    let budget2 = SharedPunchRateBudget::new(PunchBudgetConfig::standard());
+    let mut sec_granted = 0u32;
+    for _ in 0..20 {
+        sec_granted += budget2.try_take_reactive_ack_packets_capped(3, 10, 600, t0);
+    }
+    assert_eq!(sec_granted, 10 + REACTIVE_ACK_HEADROOM);
+    assert!(budget2.was_capped());
+
+    // Zero caps deny immediately.
+    let budget3 = SharedPunchRateBudget::new(PunchBudgetConfig::standard());
+    assert_eq!(
+        budget3.try_take_reactive_ack_packets_capped(3, 0, 25, t0),
+        0
+    );
+    assert_eq!(
+        budget3.try_take_reactive_ack_packets_capped(3, 60, 0, t0),
+        0
+    );
+    assert!(budget3.was_capped());
 }

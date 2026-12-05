@@ -36,7 +36,7 @@ fn make_loop_ctx<'a>(
 }
 
 #[test]
-fn double_apdm_random_with_cross_site_private_lan_uses_short_direct_only_no_ipv4_scan() {
+fn double_apdm_random_with_cross_site_private_lan_keeps_public_v4_and_clamps_graded_windows() {
     // Simulate cross-site filter_cross_site_lan_addrs keeping fallback private LAN addrs.
     let raw_lan = vec![
         "192.168.1.20:50000".to_string(),
@@ -51,6 +51,7 @@ fn double_apdm_random_with_cross_site_private_lan_uses_short_direct_only_no_ipv4
 
     let candidates = P2pCandidates {
         session_id: "double-random-cross-site-lan".to_string(),
+        self_public_addrs: vec!["198.51.100.22:60000".to_string()],
         peer_public_addr: Some("203.0.113.9:60001".to_string()),
         peer_public_addrs: vec!["203.0.113.9:60001".to_string()],
         peer_lan_addrs: filtered_lan,
@@ -60,14 +61,26 @@ fn double_apdm_random_with_cross_site_private_lan_uses_short_direct_only_no_ipv4
     };
 
     let all_targets = parse_candidate_addrs(&candidates);
-    let direct_targets = filter_double_random_direct_targets(&candidates, &all_targets);
-    assert_eq!(direct_targets.len(), 4);
+    assert_eq!(all_targets.len(), 5);
     assert!(
-        !direct_targets
+        all_targets
             .iter()
             .any(|addr| *addr == "203.0.113.9:60001".parse::<SocketAddr>().unwrap()),
-        "hopeless public IPv4 must be excluded from double-ApdmRandom direct targets: {direct_targets:?}"
+        "public IPv4 must be retained for bounded Phase 1 direct probing: {all_targets:?}"
     );
+    // Explicitly cross-site (same_public_site_any == Some(false)), even with 4 private fallbacks -> false (350ms window).
+    assert!(!has_fast_direct_for_double_random(
+        &candidates,
+        &all_targets
+    ));
+
+    // Same-site with private LAN -> true (700ms window).
+    let mut same_site_cands = candidates.clone();
+    same_site_cands.self_public_addrs = vec!["203.0.113.9:60099".to_string()];
+    assert!(has_fast_direct_for_double_random(
+        &same_site_cands,
+        &all_targets
+    ));
 
     // Strategy must be DirectOnly with zero planned scans across all 4 random-random combos.
     for self_nat in [NatType::ApdmRandom, NatType::AdmRandom] {
@@ -75,7 +88,7 @@ fn double_apdm_random_with_cross_site_private_lan_uses_short_direct_only_no_ipv4
             let mut c = candidates.clone();
             c.self_nat_type = self_nat;
             c.peer_nat_type = peer_nat;
-            let strat = select_punch_strategy(P2pRole::Client, &c, &direct_targets, false);
+            let strat = select_punch_strategy(P2pRole::Client, &c, &all_targets, false);
             assert!(
                 matches!(strat, PunchStrategy::DirectOnly),
                 "double symmetric random ({self_nat:?}, {peer_nat:?}) must select DirectOnly, got {strat:?}"
@@ -84,33 +97,54 @@ fn double_apdm_random_with_cross_site_private_lan_uses_short_direct_only_no_ipv4
         }
     }
 
-    // Timeout must be clamped into 600..=800ms (700ms) and capped by remaining budget.
-    assert!(
-        DOUBLE_SYMMETRIC_RANDOM_DIRECT_TIMEOUT >= Duration::from_millis(600)
-            && DOUBLE_SYMMETRIC_RANDOM_DIRECT_TIMEOUT <= Duration::from_millis(800)
-    );
-    let clamped_p2p_only = clamp_punch_timeout(&candidates, P2P_ONLY_PUNCH_TIMEOUT, None);
-    assert_eq!(clamped_p2p_only, DOUBLE_SYMMETRIC_RANDOM_DIRECT_TIMEOUT);
+    // Graded timeout clamping: cross-site -> 350ms; same-site/IPv6 -> 700ms; capped by caller/budget.
     assert_eq!(
-        clamp_punch_timeout(&candidates, DEFAULT_PUNCH_TIMEOUT, None),
-        DOUBLE_SYMMETRIC_RANDOM_DIRECT_TIMEOUT
+        DOUBLE_SYMMETRIC_RANDOM_PUBLIC_V4_PHASE1_TIMEOUT,
+        Duration::from_millis(350)
     );
     assert_eq!(
-        clamp_punch_timeout(&candidates, Duration::from_millis(300), None),
-        Duration::from_millis(300),
-        "remaining caller timeout shorter than 700ms must not be extended"
+        DOUBLE_SYMMETRIC_RANDOM_DIRECT_TIMEOUT,
+        Duration::from_millis(700)
+    );
+    let clamped_cross_site = clamp_punch_timeout(&candidates, P2P_ONLY_PUNCH_TIMEOUT, None, false);
+    assert_eq!(
+        clamped_cross_site,
+        DOUBLE_SYMMETRIC_RANDOM_PUBLIC_V4_PHASE1_TIMEOUT
+    );
+    assert_eq!(
+        clamp_punch_timeout(&candidates, DEFAULT_PUNCH_TIMEOUT, None, false),
+        DOUBLE_SYMMETRIC_RANDOM_PUBLIC_V4_PHASE1_TIMEOUT
+    );
+    assert_eq!(
+        clamp_punch_timeout(&candidates, Duration::from_millis(200), None, false),
+        Duration::from_millis(200),
+        "remaining caller timeout shorter than 350ms must not be extended"
     );
     assert_eq!(
         clamp_punch_timeout(
             &candidates,
             P2P_ONLY_PUNCH_TIMEOUT,
+            Some(Duration::from_millis(250)),
+            false,
+        ),
+        Duration::from_millis(250),
+        "budget max_duration shorter than 350ms must cap effective timeout"
+    );
+    let clamped_same_site =
+        clamp_punch_timeout(&same_site_cands, P2P_ONLY_PUNCH_TIMEOUT, None, true);
+    assert_eq!(clamped_same_site, DOUBLE_SYMMETRIC_RANDOM_DIRECT_TIMEOUT);
+    assert_eq!(
+        clamp_punch_timeout(
+            &same_site_cands,
+            P2P_ONLY_PUNCH_TIMEOUT,
             Some(Duration::from_millis(450)),
+            true,
         ),
         Duration::from_millis(450),
         "budget max_duration shorter than 700ms must cap effective timeout"
     );
 
-    // Double symmetric random must skip start_after_ms (avoid starving 700ms window by 500ms delay),
+    // Double symmetric random must skip start_after_ms (avoid starving 350ms/700ms window by 500ms delay),
     // while non-double-random NAT pairs preserve start_after_ms verbatim.
     let mut with_delay = candidates.clone();
     with_delay.start_after_ms = Some(500);
@@ -119,27 +153,28 @@ fn double_apdm_random_with_cross_site_private_lan_uses_short_direct_only_no_ipv4
     assert_eq!(effective_start_after_ms(&with_delay), Some(500));
 
     // Verify punch loop state keeps scan_targets and aux_sockets empty across all virtual phases.
-    let strat = select_punch_strategy(P2pRole::Client, &candidates, &direct_targets, false);
+    let strat = select_punch_strategy(P2pRole::Client, &candidates, &all_targets, false);
     let cfg = PunchBudgetConfig::for_nat_pair(candidates.self_nat_type, candidates.peer_nat_type);
+    assert_eq!(cfg, PunchBudgetConfig::phase1_only());
     let budget = Arc::new(SharedPunchRateBudget::new(cfg));
     let cancel = AtomicBool::new(false);
     let t0 = Instant::now();
     let ctx = make_loop_ctx(
         P2pRole::Client,
         &candidates,
-        &direct_targets,
+        &all_targets,
         false,
         &strat,
-        clamped_p2p_only,
+        clamped_cross_site,
         t0,
         budget,
         cfg,
         &cancel,
     );
-    let mut canons: HashSet<SocketAddr> = direct_targets.iter().copied().collect();
+    let mut canons: HashSet<SocketAddr> = all_targets.iter().copied().collect();
     let mut state = init_punch_loop_state(
         &ctx,
-        clamped_p2p_only,
+        clamped_cross_site,
         &mut canons,
         PunchTelemetry::default(),
     );
@@ -161,9 +196,10 @@ fn double_apdm_random_with_cross_site_private_lan_uses_short_direct_only_no_ipv4
 }
 
 #[test]
-fn double_apdm_random_with_global_v6_probes_v6_only_without_ipv4_scan() {
+fn double_apdm_random_with_global_v6_retains_all_targets_with_graded_short_window() {
     let candidates = P2pCandidates {
         session_id: "double-random-global-v6".to_string(),
+        self_public_addrs: vec!["198.51.100.22:50000".to_string()],
         peer_public_addr: Some("203.0.113.10:50000".to_string()),
         peer_public_addrs: vec![
             "[240e:3b0:1::10]:50000".to_string(),
@@ -176,24 +212,28 @@ fn double_apdm_random_with_global_v6_probes_v6_only_without_ipv4_scan() {
     };
 
     let all_targets = parse_candidate_addrs(&candidates);
-    let direct_targets = filter_double_random_direct_targets(&candidates, &all_targets);
     assert_eq!(
-        direct_targets,
-        vec!["[240e:3b0:1::10]:50000".parse::<SocketAddr>().unwrap()],
-        "must keep global unicast IPv6 and drop hopeless public IPv4"
+        all_targets,
+        vec![
+            "[240e:3b0:1::10]:50000".parse::<SocketAddr>().unwrap(),
+            "203.0.113.10:50000".parse::<SocketAddr>().unwrap(),
+        ],
+        "must keep global unicast IPv6 first while retaining public IPv4 for Phase 1"
     );
+    assert!(has_fast_direct_for_double_random(&candidates, &all_targets));
 
-    let strat = select_punch_strategy(P2pRole::Client, &candidates, &direct_targets, true);
+    let strat = select_punch_strategy(P2pRole::Client, &candidates, &all_targets, true);
     assert!(matches!(strat, PunchStrategy::DirectOnly));
     assert_eq!(strat.planned_scan_count(), 0);
 
-    let clamped = clamp_punch_timeout(&candidates, P2P_ONLY_PUNCH_TIMEOUT, None);
+    let clamped = clamp_punch_timeout(&candidates, P2P_ONLY_PUNCH_TIMEOUT, None, true);
     assert_eq!(clamped, DOUBLE_SYMMETRIC_RANDOM_DIRECT_TIMEOUT);
 
     // Public IPv4 only (even if also repeated in peer_lan_addrs, plus link-local/ULA in public addrs)
-    // yields empty direct targets -> immediate fast-fail.
+    // yields has_fast_direct == false -> clamps to 350ms Phase 1 window.
     let no_non_pub_v4 = P2pCandidates {
         session_id: "double-random-no-v6-no-lan".to_string(),
+        self_public_addrs: vec!["198.51.100.22:50000".to_string()],
         peer_public_addr: Some("203.0.113.10:50000".to_string()),
         peer_public_addrs: vec![
             "[fe80::1]:50000".to_string(),
@@ -206,22 +246,14 @@ fn double_apdm_random_with_global_v6_probes_v6_only_without_ipv4_scan() {
         ..Default::default()
     };
     let all_no_v6 = parse_candidate_addrs(&no_non_pub_v4);
-    assert!(filter_double_random_direct_targets(&no_non_pub_v4, &all_no_v6).is_empty());
-
-    let cancel = AtomicBool::new(false);
-    let t0 = Instant::now();
-    let err = punch_udp_pair_diagnosed(
-        P2pRole::Client,
+    assert!(!has_fast_direct_for_double_random(
         &no_non_pub_v4,
-        P2P_ONLY_PUNCH_TIMEOUT,
-        &cancel,
-    )
-    .expect_err("public-IPv4-only double-ApdmRandom must fast-fail");
-    assert!(t0.elapsed() < Duration::from_millis(50));
-    assert_eq!(err.cause, P2pFailCause::NoRxBlackhole);
-    assert_eq!(err.telemetry.tx_pkts, 0);
-    assert_eq!(err.telemetry.aux_used, 0);
-    assert!(!err.telemetry.all_unreach);
+        &all_no_v6
+    ));
+    assert_eq!(
+        clamp_punch_timeout(&no_non_pub_v4, P2P_ONLY_PUNCH_TIMEOUT, None, false),
+        DOUBLE_SYMMETRIC_RANDOM_PUBLIC_V4_PHASE1_TIMEOUT
+    );
 }
 
 #[test]
@@ -256,11 +288,10 @@ fn double_apdm_random_live_short_window_avoids_594_pkt_scan_and_clamps_timeout()
         "double-ApdmRandom with private LAN fallback must clamp well below 8s (target ~700ms), took {elapsed:?}"
     );
     assert_eq!(err.telemetry.aux_used, 0, "must open 0 aux sockets");
-    // Because start_after_ms=500ms is skipped, we retain ~700ms (~20+ ticks at 30ms) rather than
-    // being starved to <= 200ms (~6 ticks), while still staying far below any 594-packet scan.
+    // Bounded strictly by phase1_only (<= 25 total pkts, 19 proactive pkts), far below any 594-pkt scan.
     assert!(
-        err.telemetry.tx_pkts >= 10 && err.telemetry.tx_pkts <= 40,
-        "must send full short-window direct probes without 500ms starvation or 594-pkt scan, got tx_pkts={}",
+        err.telemetry.tx_pkts >= 10 && err.telemetry.tx_pkts <= 25,
+        "must send bounded Phase 1 probes (<= 25 pkts) without 500ms starvation or 594-pkt scan, got tx_pkts={}",
         err.telemetry.tx_pkts
     );
     assert!(
@@ -269,11 +300,98 @@ fn double_apdm_random_live_short_window_avoids_594_pkt_scan_and_clamps_timeout()
         err.message
     );
     assert!(
-        !err.message.contains("203.0.113.99"),
-        "hopeless public IPv4 must not appear in probed targets: {}",
+        err.message.contains("203.0.113.99"),
+        "public IPv4 candidate must remain in probed targets for Phase 1: {}",
         err.message
     );
     assert!(!err.telemetry.all_unreach);
+}
+
+#[test]
+fn double_apdm_random_external_180_pkt_budget_caps_proactive_and_reactive_acks_at_25_pkts() {
+    // Peer replies with RCP2 Probes (never Ack) so the client stays in the loop and exercises
+    // proactive probes + periodic Acks + reactive IMMEDIATE_ACK_BURST under an external 180-pkt budget.
+    let peer_sock = UdpSocket::bind("127.0.0.1:0").expect("bind probe-only peer");
+    let peer_addr = peer_sock.local_addr().unwrap();
+    let session_id = "double-random-external-180-cap";
+    let session_hash = derive_session_hash(session_id);
+    let peer_stop = Arc::new(AtomicBool::new(false));
+    let peer_stop_c = Arc::clone(&peer_stop);
+
+    let peer_thread = thread::spawn(move || {
+        peer_sock
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let mut buf = [0u8; 256];
+        let mut client_addr: Option<SocketAddr> = None;
+        let host_probe = encode_punch_packet(&PunchPacket {
+            version: PUNCH_VERSION,
+            role: P2pRole::Host,
+            ack: false,
+            session_hash,
+            nonce: [1, 2, 3, 4, 5, 6],
+        });
+        while !peer_stop_c.load(Ordering::Acquire) {
+            if let Ok((_, from)) = peer_sock.recv_from(&mut buf) {
+                client_addr = Some(from);
+            }
+            if let Some(target) = client_addr {
+                let _ = peer_sock.send_to(&host_probe, target);
+                thread::sleep(Duration::from_millis(22));
+            }
+        }
+    });
+
+    let external_budget = Arc::new(SharedPunchRateBudget::new(
+        PunchBudgetConfig::network_change_reprobe(),
+    ));
+    assert_eq!(external_budget.config().max_total_pkts, 180);
+    assert_eq!(external_budget.config().max_aux_sockets, 16);
+
+    let candidates = P2pCandidates {
+        session_id: session_id.to_string(),
+        peer_public_addr: Some(peer_addr.to_string()),
+        peer_public_addrs: vec![peer_addr.to_string()],
+        peer_lan_addrs: Vec::new(),
+        self_nat_type: NatType::ApdmRandom,
+        peer_nat_type: NatType::ApdmRandom,
+        budget: Some(Arc::clone(&external_budget)),
+        ..Default::default()
+    };
+
+    let cancel = AtomicBool::new(false);
+    let t0 = Instant::now();
+    let err = punch_udp_pair_diagnosed(
+        P2pRole::Client,
+        &candidates,
+        P2P_ONLY_PUNCH_TIMEOUT,
+        &cancel,
+    )
+    .expect_err("probe-only peer without Ack must time out after 350ms Phase 1");
+    let elapsed = t0.elapsed();
+    peer_stop.store(true, Ordering::Release);
+    peer_thread.join().unwrap();
+
+    assert!(
+        elapsed < Duration::from_millis(1_200),
+        "must clamp to ~350ms Phase 1 window, took {elapsed:?}"
+    );
+    assert!(
+        err.telemetry.rx_req >= 1,
+        "peer probes must have been received to exercise reactive Ack path"
+    );
+    assert!(
+        err.telemetry.tx_pkts <= 25,
+        "telemetry.tx_pkts must be hard-capped at <= 25 even with 180-pkt external budget, got {}",
+        err.telemetry.tx_pkts
+    );
+    assert!(
+        external_budget.total_packets_taken() <= 25,
+        "shared budget total_packets_taken must be hard-capped at <= 25, got {}",
+        external_budget.total_packets_taken()
+    );
+    assert_eq!(err.telemetry.aux_used, 0);
+    assert_eq!(external_budget.total_aux_reserved(), 0);
 }
 
 #[test]
@@ -503,34 +621,49 @@ fn legacy_phase2_sets_aux_count_zero_whenever_want_aux_is_false() {
 }
 
 #[test]
-fn filter_double_random_direct_targets_handles_ipv4_mapped_v6_and_explicit_ula() {
-    let candidates = P2pCandidates {
+fn has_fast_direct_for_double_random_handles_ipv4_mapped_v6_ula_and_cross_site() {
+    let base = P2pCandidates {
         session_id: "double-random-mapped-and-ula".to_string(),
         peer_public_addr: Some("[::ffff:203.0.113.10]:50000".to_string()),
         peer_public_addrs: vec![
             "[::ffff:203.0.113.10]:50000".to_string(),
-            "[fd99:1111::1]:50001".to_string(), // ULA only in peer_public_addrs -> dropped
+            "[fd99:1111::1]:50001".to_string(), // ULA only in peer_public_addrs -> not fast direct
         ],
         peer_lan_addrs: vec![
-            "[::ffff:203.0.113.10]:50002".to_string(), // IPv4-mapped public IPv4 in LAN -> dropped
-            "[::ffff:192.168.1.20]:50003".to_string(), // IPv4-mapped private IPv4 in LAN -> kept
-            "[fd12:3456::1]:50004".to_string(),        // explicit ULA in LAN -> kept
-            "[fe80::1]:50005".to_string(),             // link-local -> dropped
+            "[::ffff:203.0.113.10]:50002".to_string(), // IPv4-mapped public IPv4 in LAN -> ignored
+            "[fe80::1]:50005".to_string(),             // link-local -> ignored
         ],
         self_nat_type: NatType::ApdmRandom,
         peer_nat_type: NatType::ApdmRandom,
         ..Default::default()
     };
+    let all_base = parse_candidate_addrs(&base);
+    assert!(
+        !has_fast_direct_for_double_random(&base, &all_base),
+        "IPv4-mapped public IPv4, link-local, and non-LAN ULA must not count as fast direct"
+    );
 
-    let all_targets = parse_candidate_addrs(&candidates);
-    let direct = filter_double_random_direct_targets(&candidates, &all_targets);
-    assert_eq!(
-        direct,
-        vec![
-            "192.168.1.20:50003".parse::<SocketAddr>().unwrap(),
-            "[fd12:3456::1]:50004".parse::<SocketAddr>().unwrap(),
-        ],
-        "must drop IPv4-mapped public IPv4 & non-LAN ULA, and keep IPv4-mapped private LAN & explicit ULA"
+    // Adding IPv4-mapped private IPv4 or explicit ULA in peer_lan_addrs with unknown/same site -> true.
+    let mut with_lan = base.clone();
+    with_lan
+        .peer_lan_addrs
+        .push("[::ffff:192.168.1.20]:50003".to_string());
+    let all_with_lan = parse_candidate_addrs(&with_lan);
+    assert!(has_fast_direct_for_double_random(&with_lan, &all_with_lan));
+
+    let mut with_ula = base.clone();
+    with_ula
+        .peer_lan_addrs
+        .push("[fd12:3456::1]:50004".to_string());
+    let all_with_ula = parse_candidate_addrs(&with_ula);
+    assert!(has_fast_direct_for_double_random(&with_ula, &all_with_ula));
+
+    // Explicitly cross-site self_public_addrs -> false even with private LAN / ULA fallback!
+    let mut cross_site = with_lan.clone();
+    cross_site.self_public_addrs = vec!["198.51.100.77:60000".to_string()];
+    assert!(
+        !has_fast_direct_for_double_random(&cross_site, &all_with_lan),
+        "cross-site private LAN fallback must not qualify for 700ms fast-direct window"
     );
 }
 
@@ -745,7 +878,7 @@ fn multi_exit_fixed_port_and_bucketed_seq_avoid_double_random_truncation() {
     );
     assert!(cone_strat.planned_scan_count() > 0);
     assert_eq!(
-        clamp_punch_timeout(&cone_to_seq_cands, P2P_ONLY_PUNCH_TIMEOUT, None),
+        clamp_punch_timeout(&cone_to_seq_cands, P2P_ONLY_PUNCH_TIMEOUT, None, false),
         P2P_ONLY_PUNCH_TIMEOUT
     );
 
@@ -771,7 +904,7 @@ fn multi_exit_fixed_port_and_bucketed_seq_avoid_double_random_truncation() {
         "ApdmSeq -> ConeUnverified must use AuxPersistent, got {seq_strat:?}"
     );
     assert_eq!(
-        clamp_punch_timeout(&seq_to_cone_cands, P2P_ONLY_PUNCH_TIMEOUT, None),
+        clamp_punch_timeout(&seq_to_cone_cands, P2P_ONLY_PUNCH_TIMEOUT, None, false),
         P2P_ONLY_PUNCH_TIMEOUT
     );
 
@@ -797,11 +930,11 @@ fn multi_exit_fixed_port_and_bucketed_seq_avoid_double_random_truncation() {
     ));
     assert!(cone_rand_strat.planned_scan_count() > 0);
     assert_eq!(
-        clamp_punch_timeout(&cone_to_rand_cands, P2P_ONLY_PUNCH_TIMEOUT, None),
+        clamp_punch_timeout(&cone_to_rand_cands, P2P_ONLY_PUNCH_TIMEOUT, None, false),
         P2P_ONLY_PUNCH_TIMEOUT
     );
 
-    // 真双侧 ApdmRandom 仍保持 DirectOnly + 700ms 快败保护
+    // 真双侧 ApdmRandom 保持 DirectOnly + 350ms（跨站/公网 IPv4）/ 700ms（高速直连）分级短窗保护
     let double_rand_cands = P2pCandidates {
         session_id: "core12-true-double-random".to_string(),
         peer_public_addr: Some("198.51.100.77:40123".to_string()),
@@ -820,7 +953,11 @@ fn multi_exit_fixed_port_and_bucketed_seq_avoid_double_random_truncation() {
     assert!(matches!(double_rand_strat, PunchStrategy::DirectOnly));
     assert_eq!(double_rand_strat.planned_scan_count(), 0);
     assert_eq!(
-        clamp_punch_timeout(&double_rand_cands, P2P_ONLY_PUNCH_TIMEOUT, None),
+        clamp_punch_timeout(&double_rand_cands, P2P_ONLY_PUNCH_TIMEOUT, None, false),
+        DOUBLE_SYMMETRIC_RANDOM_PUBLIC_V4_PHASE1_TIMEOUT
+    );
+    assert_eq!(
+        clamp_punch_timeout(&double_rand_cands, P2P_ONLY_PUNCH_TIMEOUT, None, true),
         DOUBLE_SYMMETRIC_RANDOM_DIRECT_TIMEOUT
     );
 }

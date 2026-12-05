@@ -390,6 +390,7 @@ fn upnp_external_addr_injected_into_effective_lan_addrs_with_dedup_cap_and_heart
         upnp_lease: Mutex::new(None),
         upnp_gen: AtomicU64::new(1),
         upnp_heartbeat_needed: AtomicBool::new(false),
+        nat_heartbeat_needed: AtomicBool::new(false),
         lan_addrs: Vec::new(),
         enabled: true,
         token_provider: None,

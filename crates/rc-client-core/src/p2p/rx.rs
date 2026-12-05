@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use crate::nat::canonicalize_socket_addr;
 
-use super::budget::{PunchTelemetry, SharedPunchRateBudget};
+use super::budget::{PunchBudgetConfig, PunchTelemetry, SharedPunchRateBudget};
 use super::codec::{
     decode_and_verify_punch_packet_v2_detailed, decode_punch_packet, encode_punch_packet_v2,
     normalize_addr_for_socket, AckRateLimiter, DecodeV2Error, PunchAuthMode,
@@ -58,13 +58,16 @@ fn send_ack_burst_with_budget(
     ops: &mut dyn PunchSocketOps,
     reply: &[u8],
     from_addr: SocketAddr,
-    budget: Option<&SharedPunchRateBudget>,
+    budget: Option<(&SharedPunchRateBudget, &PunchBudgetConfig)>,
     telemetry: Option<&mut PunchTelemetry>,
 ) {
     let burst = match budget {
-        Some(b) => {
-            b.try_take_reactive_ack_packets(IMMEDIATE_ACK_BURST as u32, Instant::now()) as usize
-        }
+        Some((b, cfg)) => b.try_take_reactive_ack_packets_capped(
+            IMMEDIATE_ACK_BURST as u32,
+            cfg.max_pps(),
+            cfg.max_total_pkts,
+            Instant::now(),
+        ) as usize,
         None => IMMEDIATE_ACK_BURST,
     };
     let mut telemetry = telemetry;
@@ -99,7 +102,7 @@ fn handle_decoded_punch_packet(
     rate_limiter: &mut AckRateLimiter,
     confirmed_peer: &mut Option<SocketAddr>,
     valid_rx_count: &mut u32,
-    budget: Option<&SharedPunchRateBudget>,
+    budget: Option<(&SharedPunchRateBudget, &PunchBudgetConfig)>,
     mut telemetry: Option<&mut PunchTelemetry>,
     ops: &mut dyn PunchSocketOps,
 ) -> Option<SocketAddr> {
@@ -148,7 +151,7 @@ fn send_v2_ack_burst(
     local_sender_nonce: [u8; 8],
     peer_sender_nonce: [u8; 8],
     secret: &[u8; 16],
-    budget: Option<&SharedPunchRateBudget>,
+    budget: Option<(&SharedPunchRateBudget, &PunchBudgetConfig)>,
     telemetry: Option<&mut PunchTelemetry>,
 ) {
     let reply = encode_punch_packet_v2(
@@ -175,7 +178,7 @@ fn classify_punch_datagram(
     confirmed_peer: &mut Option<SocketAddr>,
     peer_sender_nonce: &mut Option<[u8; 8]>,
     valid_rx_count: &mut u32,
-    budget: Option<&SharedPunchRateBudget>,
+    budget: Option<(&SharedPunchRateBudget, &PunchBudgetConfig)>,
     mut telemetry: Option<&mut PunchTelemetry>,
     ops: &mut dyn PunchSocketOps,
 ) -> Option<SocketAddr> {
@@ -355,7 +358,7 @@ pub(super) fn drain_punch_rx_with_telemetry(
     confirmed_peer: &mut Option<SocketAddr>,
     peer_sender_nonce: &mut Option<[u8; 8]>,
     valid_rx_count: &mut u32,
-    budget: Option<&SharedPunchRateBudget>,
+    budget: Option<(&SharedPunchRateBudget, &PunchBudgetConfig)>,
     mut telemetry: Option<&mut PunchTelemetry>,
     ops: &mut dyn PunchSocketOps,
 ) -> Result<DrainOutcome, String> {

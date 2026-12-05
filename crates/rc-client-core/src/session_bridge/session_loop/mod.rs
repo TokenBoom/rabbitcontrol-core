@@ -30,6 +30,7 @@ use super::connect::{
     build_initial_pipeline_config, clamp_meta_field, compute_controller_meta_mode,
     establish_session, reanchorable_clock, BgP2pUpgradeRx, ConnectEnv, EstablishedSession,
 };
+use super::diagnostics::{elapsed_ms_since, stage_name_for_path_kind, NetworkDiagTracker};
 use super::display_ctrl::{
     build_client_media_caps_msg, sample_hud_with_loss_window, HudLossWindow,
 };
@@ -40,7 +41,9 @@ use super::routing::{
     sync_relay_rtt_ctrl_for_path, DirectBweController, RelayRttController,
 };
 use super::tools::{FileClientWorker, ToolClientHub};
-use super::types::{ConnectPhase, SessionCommand, SessionEnd, SessionUpdate, UiSessionConfig};
+use super::types::{
+    ConnectPhase, NetworkStageTiming, SessionCommand, SessionEnd, SessionUpdate, UiSessionConfig,
+};
 
 mod commands;
 mod path_switch;
@@ -193,6 +196,11 @@ pub(in crate::session_bridge) struct SessionLoopState<'a> {
     pub(super) last_seen_signal_network_gen: u64,
     pub(super) next_reprobe_uses_net_change_budget: bool,
     pub(super) inflight_reprobe_is_udp_upgrade: bool,
+    pub(super) network_diag: Option<NetworkDiagTracker>,
+    pub(super) bg_p2p_started_at: Option<Instant>,
+    pub(super) bg_p2p_inflight_kind: Option<TransportPathKind>,
+    pub(super) reprobe_started_at: Option<Instant>,
+    pub(super) degrade_started_at: Option<Instant>,
 
     pub(super) last_manual_bitrate_bps: Option<u32>,
     pub(super) pending_manual_bitrate_sync: bool,
@@ -431,6 +439,12 @@ impl<'a> SessionLoopState<'a> {
             local_ip: format_non_unspecified_ip(est.client.local_addr()),
             remote_ip: format_non_unspecified_ip(est.client.remote_addr()),
         });
+        // 时机 2：在 Negotiated 之后紧接推送完整建连诊断快照，避免前端 resetSessionControlsForNewSession 误清。
+        if let Some(ref mut diag) = est.network_diag {
+            diag.set_active_transport(est.transport_label);
+            args.update_tx
+                .push(SessionUpdate::NetworkDiagnostics(diag.snapshot()));
+        }
 
         let audio_muted = !args.cfg.audio_enabled;
         let pending_audio_ctrl = audio_muted.then(|| encode_audio_ctrl_muted(true));
@@ -537,6 +551,10 @@ impl<'a> SessionLoopState<'a> {
             est.negotiated.height,
         );
         let initial_still_refinement_enabled = args.cfg.still_refinement_enabled;
+        let bg_p2p_started_at = est
+            .bg_p2p_upgrade_rx
+            .is_some()
+            .then_some(est.grant_obtained_at);
 
         Self {
             cfg: args.cfg,
@@ -642,6 +660,11 @@ impl<'a> SessionLoopState<'a> {
             last_seen_signal_network_gen,
             next_reprobe_uses_net_change_budget: false,
             inflight_reprobe_is_udp_upgrade: false,
+            network_diag: est.network_diag,
+            bg_p2p_started_at,
+            bg_p2p_inflight_kind: None,
+            reprobe_started_at: None,
+            degrade_started_at: None,
             last_manual_bitrate_bps: None,
             pending_manual_bitrate_sync: false,
             desired_stream_size: None,
@@ -673,6 +696,158 @@ impl<'a> SessionLoopState<'a> {
             peer_tool_perms: ToolPermissions::all_allowed(),
             last_local_tool_denied: [None; 8],
             debug_tracker: crate::debug_log::ClientDebugTracker::new(),
+        }
+    }
+
+    pub(super) fn record_diag_network_changed(&mut self) {
+        if self.network_diag.is_none() || self.cfg.signal_client.is_none() {
+            return;
+        }
+        self.refresh_diag_self_nat_from_signal();
+        self.emit_network_diag_snapshot();
+    }
+
+    pub(super) fn record_diag_path_switched(
+        &mut self,
+        prev_kind: TransportPathKind,
+        next_kind: TransportPathKind,
+    ) {
+        self.bg_p2p_inflight_kind = None;
+        if self.network_diag.is_none() {
+            return;
+        }
+        self.refresh_diag_self_nat_from_signal();
+        let (stage, elapsed, detail) = if next_kind == TransportPathKind::Relay {
+            (
+                "relay",
+                self.degrade_started_at.take().map_or(0, elapsed_ms_since),
+                Some(format!("degraded from {}", prev_kind.as_label())),
+            )
+        } else if self.runtime_switch_inflight == Some(2) {
+            (
+                "reprobe",
+                self.reprobe_started_at.take().map_or(0, elapsed_ms_since),
+                Some(self.transport_label.to_string()),
+            )
+        } else {
+            (
+                stage_name_for_path_kind(next_kind),
+                self.bg_p2p_started_at.take().map_or(0, elapsed_ms_since),
+                Some(format!("upgraded from {}", prev_kind.as_label())),
+            )
+        };
+        if let Some(ref mut diag) = self.network_diag {
+            diag.set_active_transport(self.transport_label);
+            diag.record_stage(stage, "ok", elapsed, detail);
+        }
+        self.emit_network_diag_snapshot();
+    }
+
+    pub(super) fn record_diag_switch_aborted(&mut self, inflight_tag: Option<u8>) {
+        let (stage, started_at, reason) = match inflight_tag {
+            Some(1) => ("relay", self.degrade_started_at.take(), None),
+            Some(2) => (
+                "reprobe",
+                self.reprobe_started_at.take(),
+                Some("运行期直连复探验证未通过"),
+            ),
+            Some(3) => (
+                self.bg_p2p_inflight_kind
+                    .take()
+                    .map_or("udp_p2p", stage_name_for_path_kind),
+                self.bg_p2p_started_at.take(),
+                Some("后台直连升级验证未通过"),
+            ),
+            _ => return,
+        };
+        let ms = started_at.map_or(0, elapsed_ms_since);
+        if let Some(ref mut diag) = self.network_diag {
+            diag.record_stage(stage, "failed", ms, Some("switch_aborted".into()));
+            if let Some(r) = reason {
+                diag.push_fail_reason(r);
+            }
+        }
+        self.emit_network_diag_snapshot();
+    }
+
+    pub(super) fn merge_diag_bg_upgrade_progress(
+        &mut self,
+        stages: Vec<NetworkStageTiming>,
+        fail_reasons: Vec<String>,
+    ) {
+        if let Some(ref mut diag) = self.network_diag {
+            diag.extend_stages(stages);
+            diag.extend_fail_reasons(fail_reasons);
+        }
+    }
+
+    pub(super) fn record_diag_bg_upgrade_failure(
+        &mut self,
+        started_at: Option<Instant>,
+        stages: Vec<NetworkStageTiming>,
+        fail_reasons: Vec<String>,
+        fallback_reason: String,
+    ) {
+        if self.network_diag.is_none() {
+            return;
+        }
+        let ms = started_at.map_or(0, elapsed_ms_since);
+        if let Some(ref mut diag) = self.network_diag {
+            if stages.is_empty() {
+                diag.record_stage("udp_p2p", "failed", ms, Some(fallback_reason.clone()));
+            } else {
+                diag.extend_stages(stages);
+            }
+            if fail_reasons.is_empty() {
+                diag.extend_fail_reasons(fallback_reason.split('；'));
+            } else {
+                diag.extend_fail_reasons(fail_reasons);
+            }
+        }
+        self.emit_network_diag_snapshot();
+    }
+
+    pub(super) fn record_diag_worker_failure(
+        &mut self,
+        stage: &str,
+        started_at: Option<Instant>,
+        detail: String,
+        fail_reasons: Option<&str>,
+        refresh_nat: bool,
+    ) {
+        if self.network_diag.is_none() {
+            return;
+        }
+        if refresh_nat {
+            self.refresh_diag_self_nat_from_signal();
+        }
+        let ms = started_at.map_or(0, elapsed_ms_since);
+        if let Some(ref mut diag) = self.network_diag {
+            diag.record_stage(stage, "failed", ms, Some(detail));
+            if let Some(reasons) = fail_reasons {
+                diag.extend_fail_reasons(reasons.split('；'));
+            }
+        }
+        self.emit_network_diag_snapshot();
+    }
+
+    fn refresh_diag_self_nat_from_signal(&mut self) {
+        let (Some(ref mut diag), Some(ref sc)) = (&mut self.network_diag, &self.cfg.signal_client)
+        else {
+            return;
+        };
+        let prof = sc.current_nat_profile();
+        if prof.nat_type != crate::nat::NatType::Unknown
+            || prof.filtering != crate::nat::NatFiltering::Unknown
+        {
+            diag.update_self_nat(prof.nat_type, prof.port_delta, prof.filtering);
+        }
+    }
+
+    fn emit_network_diag_snapshot(&self) {
+        if let Some(ref diag) = self.network_diag {
+            self.update_tx
+                .push(SessionUpdate::NetworkDiagnostics(diag.snapshot()));
         }
     }
 

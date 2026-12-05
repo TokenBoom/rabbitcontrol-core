@@ -50,7 +50,7 @@ pub use budget::{
     MAX_PEER_COOLDOWN_ENTRIES, PEER_PUNCH_COOLDOWN,
 };
 
-pub(crate) use codec::filter_double_random_direct_targets;
+pub(crate) use codec::has_fast_direct_for_double_random;
 pub use codec::{
     decode_and_verify_punch_packet_v2, decode_punch_packet, derive_session_hash,
     derive_session_hash_v2, encode_punch_packet, encode_punch_packet_v2,

@@ -1,12 +1,21 @@
 use super::*;
 
 #[test]
-fn symmetric_random_both_sides_public_ipv4_only_fails_immediately() {
+fn symmetric_random_both_sides_public_ipv4_only_probes_phase1_bounded() {
     let cancel = AtomicBool::new(false);
-    let cand_fast_fail = P2pCandidates {
-        session_id: "sym-rand-fast-fail".to_string(),
-        peer_public_addr: Some("203.0.113.10:50000".to_string()),
-        peer_public_addrs: vec!["198.51.100.20:50001".to_string()],
+    let peer_sock1 = UdpSocket::bind("127.0.0.1:0").expect("bind mock public v4 candidate 1");
+    let peer_sock2 = UdpSocket::bind("127.0.0.1:0").expect("bind mock public v4 candidate 2");
+    peer_sock1.set_nonblocking(true).unwrap();
+    peer_sock2.set_nonblocking(true).unwrap();
+    let peer_addr1 = peer_sock1.local_addr().unwrap();
+    let peer_addr2 = peer_sock2.local_addr().unwrap();
+
+    let session_id = "sym-rand-phase1-public-v4";
+    let expected_hash = derive_session_hash(session_id);
+    let cand_phase1 = P2pCandidates {
+        session_id: session_id.to_string(),
+        peer_public_addr: Some(peer_addr1.to_string()),
+        peer_public_addrs: vec![peer_addr1.to_string(), peer_addr2.to_string()],
         peer_lan_addrs: Vec::new(),
         local_udp_port: None,
         self_nat_type: NatType::ApdmRandom,
@@ -17,24 +26,51 @@ fn symmetric_random_both_sides_public_ipv4_only_fails_immediately() {
     };
 
     let t0 = Instant::now();
-    let err = punch_udp_pair(
+    let err = punch_udp_pair_diagnosed(
         P2pRole::Client,
-        &cand_fast_fail,
+        &cand_phase1,
         DEFAULT_PUNCH_TIMEOUT,
         &cancel,
     )
-    .unwrap_err();
+    .expect_err("unresponsive peer must time out after bounded Phase 1");
     let elapsed = t0.elapsed();
+
+    let drain_valid_probes = |sock: &UdpSocket| -> usize {
+        let mut buf = [0u8; 256];
+        let mut count = 0usize;
+        while let Ok((n, _)) = sock.recv_from(&mut buf) {
+            if let Some(pkt) = decode_punch_packet(&buf[..n]) {
+                if pkt.role == P2pRole::Client && !pkt.ack && pkt.session_hash == expected_hash {
+                    count += 1;
+                }
+            }
+        }
+        count
+    };
+    let rx1 = drain_valid_probes(&peer_sock1);
+    let rx2 = drain_valid_probes(&peer_sock2);
+
     assert!(
-        err.contains("双端均为随机对称 NAT"),
-        "unexpected fast-fail err: {err}"
+        rx1 >= 1 && rx2 >= 1,
+        "every public IPv4 candidate must receive at least 1 valid RCP2 probe, got rx1={rx1}, rx2={rx2}"
     );
     assert!(
-        elapsed < Duration::from_millis(50),
-        "fast-fail must return in < 50ms, took {elapsed:?}"
+        err.telemetry.tx_pkts <= 25,
+        "double-random Phase 1 must stay capped at <= 25 pkts, got {}",
+        err.telemetry.tx_pkts
+    );
+    assert_eq!(err.telemetry.aux_used, 0, "must open 0 aux sockets");
+    assert!(
+        err.message.contains("strategy=DirectOnly"),
+        "expected DirectOnly strategy in err: {}",
+        err.message
+    );
+    assert!(
+        elapsed >= Duration::from_millis(250) && elapsed < Duration::from_millis(1_200),
+        "double-random public-IPv4-only Phase 1 must run ~350ms window (not <50ms skip or 2.4s full timeout), took {elapsed:?}"
     );
 
-    // 若存在全球 IPv6 或 LAN 候选，不得触发双随机快速失败
+    // 若存在全球 IPv6 或 LAN 候选，继续在短窗内直连打通
     let host_port = reserve_ephemeral_udp_port();
     let client_port = reserve_ephemeral_udp_port();
     let host_cand = P2pCandidates {
@@ -69,6 +105,62 @@ fn symmetric_random_both_sides_public_ipv4_only_fails_immediately() {
     .expect("LAN candidate must bypass symmetric_random fast-fail");
     jh.join().unwrap().expect("host punch must succeed via LAN");
     assert!(c_elapsed < Duration::from_millis(200));
+}
+
+#[test]
+fn symmetric_random_both_sides_ipv4_only_succeeds_in_phase1_when_peer_replies_ack() {
+    let peer_sock = UdpSocket::bind("127.0.0.1:0").expect("bind simulated loose-filter peer");
+    let peer_addr = peer_sock.local_addr().unwrap();
+    let session_id = "sym-rand-phase1-loose-filter-ok";
+    let session_hash = derive_session_hash(session_id);
+
+    let peer_thread = thread::spawn(move || {
+        peer_sock
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut buf = [0u8; 256];
+        let (n, from_addr) = peer_sock
+            .recv_from(&mut buf)
+            .expect("peer must receive Phase 1 RCP2 probe");
+        let pkt = decode_punch_packet(&buf[..n]).expect("valid RCP2 probe");
+        assert_eq!(pkt.role, P2pRole::Client);
+        assert!(!pkt.ack);
+        assert_eq!(pkt.session_hash, session_hash);
+
+        let ack = encode_punch_packet(&PunchPacket {
+            version: PUNCH_VERSION,
+            role: P2pRole::Host,
+            ack: true,
+            session_hash,
+            nonce: [7, 6, 5, 4, 3, 2],
+        });
+        peer_sock
+            .send_to(&ack, from_addr)
+            .expect("send RCP2 Ack back");
+    });
+
+    let cand = P2pCandidates {
+        session_id: session_id.to_string(),
+        peer_public_addr: Some(peer_addr.to_string()),
+        peer_public_addrs: vec![peer_addr.to_string()],
+        peer_lan_addrs: Vec::new(),
+        self_nat_type: NatType::ApdmRandom,
+        peer_nat_type: NatType::ApdmRandom,
+        ..Default::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let out = punch_udp_pair_diagnosed(P2pRole::Client, &cand, DEFAULT_PUNCH_TIMEOUT, &cancel)
+        .expect("double ApdmRandom must succeed in Phase 1 when peer replies RCP2 Ack");
+    peer_thread.join().unwrap();
+
+    assert_eq!(canonicalize_socket_addr(out.peer_addr), peer_addr);
+    assert!(out.telemetry.tx_pkts <= 25);
+    assert_eq!(out.telemetry.aux_used, 0);
+    assert!(
+        out.elapsed < Duration::from_millis(1_000),
+        "expected quick Phase 1 convergence, took {:?}",
+        out.elapsed
+    );
 }
 
 #[test]

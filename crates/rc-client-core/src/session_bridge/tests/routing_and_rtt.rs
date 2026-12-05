@@ -1757,10 +1757,11 @@ fn dual_track_double_apdm_random_short_circuits_and_clamps_timeout() {
     };
 
     // 1. Public-IPv4-only double-ApdmRandom under Fake-IP TUN must short-circuit Track B
-    //    and fast-fail immediately (< 100ms) with 0 packets and 0 aux sockets.
+    //    (skipping 1.5s physical probe) and run a single-track ~350ms Phase 1 probe (<= 25 pkts, 0 aux).
     let pub_only_budget = Arc::new(SharedPunchRateBudget::new(PunchBudgetConfig::standard()));
     let pub_only_cands = P2pCandidates {
         session_id: "dual-track-double-rand-fast-fail".to_string(),
+        self_public_addrs: vec!["198.51.100.22:50000".to_string()],
         peer_public_addr: Some("203.0.113.10:50000".to_string()),
         peer_public_addrs: vec!["203.0.113.10:50000".to_string()],
         peer_lan_addrs: Vec::new(),
@@ -1783,14 +1784,18 @@ fn dual_track_double_apdm_random_short_circuits_and_clamps_timeout() {
     let elapsed_fast = t0.elapsed();
     assert!(res.is_err());
     assert!(
-        elapsed_fast < Duration::from_millis(100),
-        "dual-track public-IPv4-only double-ApdmRandom must fast-fail in < 100ms, took {elapsed_fast:?}"
+        elapsed_fast < Duration::from_millis(1_000),
+        "dual-track public-IPv4-only double-ApdmRandom must short-circuit Track B and clamp to ~350ms Phase 1, took {elapsed_fast:?}"
     );
-    assert_eq!(pub_only_budget.total_packets_taken(), 0);
+    assert!(
+        pub_only_budget.total_packets_taken() <= 25,
+        "dual-track double-ApdmRandom must stay capped at <= 25 pkts, got {}",
+        pub_only_budget.total_packets_taken()
+    );
     assert_eq!(pub_only_budget.total_aux_reserved(), 0);
 
     // 2. Double-ApdmRandom with unresponsive private LAN fallback under Fake-IP TUN must clamp
-    //    dual_deadline to <= 700ms (well below 8s), open 0 aux sockets, and avoid 594-pkt scanning.
+    //    dual_deadline to <= 700ms (well below 8s), open 0 aux sockets, and stay <= 25 pkts.
     let silent_peer = UdpSocket::bind("127.0.0.1:0").expect("bind silent peer");
     let silent_port = silent_peer.local_addr().unwrap().port();
     let lan_budget = Arc::new(SharedPunchRateBudget::new(PunchBudgetConfig::standard()));
@@ -1822,8 +1827,8 @@ fn dual_track_double_apdm_random_short_circuits_and_clamps_timeout() {
     );
     assert_eq!(lan_budget.total_aux_reserved(), 0);
     assert!(
-        lan_budget.total_packets_taken() <= 80,
-        "dual-track double-ApdmRandom must stay bounded and never scan 594 ports, got {}",
+        lan_budget.total_packets_taken() <= 25,
+        "dual-track double-ApdmRandom must stay hard-capped at <= 25 pkts, got {}",
         lan_budget.total_packets_taken()
     );
 }

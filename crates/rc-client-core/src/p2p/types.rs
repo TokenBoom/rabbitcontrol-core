@@ -44,9 +44,14 @@ pub const DEFAULT_PUNCH_TIMEOUT: Duration = Duration::from_millis(2_400);
 /// 纯 P2P 模式（`P2pOnly`）下的单次 UDP 打洞超时（与双端波次调度及信令协调对齐）。
 pub const P2P_ONLY_PUNCH_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// 双端随机对称 NAT（`ApdmRandom`/`AdmRandom`）存在全球单播 IPv6 或 LAN/私网兜底候选时的
+/// 双端随机对称 NAT（`ApdmRandom`/`AdmRandom`）存在全球单播 IPv6 或同站 LAN/回环高速直连候选时的
 /// 短窗直连探测上限（700ms，不执行随机端口扫描与辅口扩张，尽快将剩余预算移交 Tier 2b TCP P2P / 中继）。
 pub(super) const DOUBLE_SYMMETRIC_RANDOM_DIRECT_TIMEOUT: Duration = Duration::from_millis(700);
+
+/// 双端随机对称 NAT（`ApdmRandom`/`AdmRandom`）跨站或仅公网 IPv4 候选时的受限 Phase 1 直探上限（350ms，
+/// 0 辅口、最多 25 包，覆盖宽松过滤映射后尽快移交 Tier 2b TCP P2P / 中继）。
+pub(super) const DOUBLE_SYMMETRIC_RANDOM_PUBLIC_V4_PHASE1_TIMEOUT: Duration =
+    Duration::from_millis(350);
 
 /// 打洞成功后默认的 QUIC 握手超时。
 pub const DEFAULT_QUIC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -163,6 +168,8 @@ impl P2pRole {
 pub struct P2pCandidates {
     /// 信令协调下发的会话标识（用于派生会话哈希）。
     pub session_id: String,
+    /// 信令服务器观测到的本端双栈公网 UDP 地址列表（用于跨站点判定与双端随机对称短窗分档）。
+    pub self_public_addrs: Vec<String>,
     /// 信令服务器观测到的对端公网 UDP 地址（如 `"198.51.100.22:60123"`）。
     pub peer_public_addr: Option<String>,
     /// 信令服务器观测到的对端双栈公网 UDP 地址列表（IPv6 + IPv4）。

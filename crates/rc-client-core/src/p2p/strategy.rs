@@ -14,18 +14,21 @@ use super::codec::{normalize_addr_for_socket, parse_valid_candidate_addr};
 use super::types::{
     P2pCandidates, P2pRole, AUX_APDM_SEQ_DELTA1_COUNT, AUX_APDM_SEQ_DELTA2_4_COUNT,
     AUX_SEQ_TO_CONE_COUNT, CONE_SCAN_BUDGET_PER_WAVE, DOUBLE_SYMMETRIC_RANDOM_DIRECT_TIMEOUT,
-    MAX_AUX_SOCKETS_HARD_CAP, PHASE2A_END, PHASE2B_MIN_TOTAL_TIMEOUT, PHASE2B_ROLE_SWAP_AFTER,
-    WAVE2_FIXED_SWITCH_ELAPSED, WAVE3_FIXED_SWITCH_ELAPSED, WAVE3_MIN_REMAINING,
-    WAVE4_MIN_REMAINING, WAVE4_ROTATE_ELAPSED,
+    DOUBLE_SYMMETRIC_RANDOM_PUBLIC_V4_PHASE1_TIMEOUT, MAX_AUX_SOCKETS_HARD_CAP, PHASE2A_END,
+    PHASE2B_MIN_TOTAL_TIMEOUT, PHASE2B_ROLE_SWAP_AFTER, WAVE2_FIXED_SWITCH_ELAPSED,
+    WAVE3_FIXED_SWITCH_ELAPSED, WAVE3_MIN_REMAINING, WAVE4_MIN_REMAINING, WAVE4_ROTATE_ELAPSED,
 };
+
+/// 对端多出口公网 IPv4 基址上限（与服务端 1 主 + 3 副 = 4 对齐，防止多出口过度稀释端口扫描配额）。
+pub(super) const MAX_PEER_PUBLIC_V4_BASES: usize = 4;
 
 pub(super) fn should_use_aux_sockets(self_nat: NatType, peer_nat: NatType) -> bool {
     self_nat.is_symmetric() && (peer_nat.is_cone() || peer_nat == NatType::Unknown)
 }
 
-fn collect_peer_base_v4s(candidates: &P2pCandidates) -> Vec<SocketAddrV4> {
+pub(super) fn collect_peer_base_v4s(candidates: &P2pCandidates) -> Vec<SocketAddrV4> {
     let mut base_v4s = Vec::new();
-    let mut seen_bases = HashSet::new();
+    let mut seen_ips = HashSet::new();
 
     for raw in candidates
         .peer_public_addr
@@ -33,18 +36,52 @@ fn collect_peer_base_v4s(candidates: &P2pCandidates) -> Vec<SocketAddrV4> {
         .into_iter()
         .chain(candidates.peer_public_addrs.iter().map(String::as_str))
     {
+        if base_v4s.len() >= MAX_PEER_PUBLIC_V4_BASES {
+            break;
+        }
         let Some(SocketAddr::V4(v4)) = parse_valid_candidate_addr(raw) else {
             continue;
         };
         if v4.ip().is_private() || v4.ip().is_link_local() {
             continue;
         }
-        let canon = SocketAddr::V4(v4);
-        if seen_bases.insert(canon) {
+        if seen_ips.insert(*v4.ip()) {
             base_v4s.push(v4);
         }
     }
     base_v4s
+}
+
+/// 将各出口公网 IPv4 基址生成的扫描目标列表合并封顶：
+/// - 单出口（`lists.len() <= 1`）时直接截断至 `max_total` 原样直出，100% 保持既有顺序；
+/// - 多出口（`lists.len() >= 2`）时按 Round-Robin 交错合并（`[l0[0], l1[0], ..., l0[1], l1[1], ...]`），
+///   全局去重并截断至 `max_total`，避免首出口独占配额。
+fn interleave_per_base(lists: Vec<Vec<SocketAddr>>, max_total: usize) -> Vec<SocketAddr> {
+    if max_total == 0 || lists.is_empty() {
+        return Vec::new();
+    }
+    if lists.len() == 1 {
+        let mut single = lists.into_iter().next().unwrap_or_default();
+        single.truncate(max_total);
+        return single;
+    }
+    let cap = max_total.min(lists.iter().map(Vec::len).sum());
+    let mut out = Vec::with_capacity(cap);
+    let mut seen = HashSet::with_capacity(cap);
+    let max_len = lists.iter().map(Vec::len).max().unwrap_or(0);
+    for idx in 0..max_len {
+        for list in &lists {
+            if let Some(&addr) = list.get(idx) {
+                if seen.insert(addr) {
+                    out.push(addr);
+                    if out.len() >= max_total {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn wrap_or_clamp_port(raw: i32, base_port: u16, range_hint: Option<PortRangeHint>) -> Option<u16> {
@@ -64,64 +101,96 @@ fn wrap_or_clamp_port(raw: i32, base_port: u16, range_hint: Option<PortRangeHint
     }
 }
 
-fn build_seq_scan_targets(
+pub(super) fn build_seq_scan_targets(
     candidates: &P2pCandidates,
     existing_targets: &[SocketAddr],
     socket_is_ipv6: bool,
     steps: i32,
     tolerance: i32,
 ) -> Vec<SocketAddr> {
-    let mut existing: HashSet<SocketAddr> = existing_targets
+    let existing: HashSet<SocketAddr> = existing_targets
         .iter()
         .copied()
         .map(canonicalize_socket_addr)
         .collect();
-    let mut out = Vec::new();
     let base_v4s = collect_peer_base_v4s(candidates);
+    if base_v4s.is_empty() {
+        return Vec::new();
+    }
+    let has_step = candidates.peer_nat_port_delta.is_some_and(|d| d != 0);
+    let single_cap = if has_step {
+        usize::try_from(steps.max(0)).unwrap_or(0).saturating_add(
+            usize::try_from(tolerance.max(0))
+                .unwrap_or(0)
+                .saturating_mul(4),
+        )
+    } else {
+        64
+    };
+    let is_multi_egress = base_v4s.len() > 1;
+    let mut per_base = Vec::with_capacity(base_v4s.len());
 
     for base in base_v4s {
+        let mut list = Vec::new();
+        let mut base_seen = HashSet::new();
         let base_i32 = i32::from(base.port());
         let mut push_port = |port: u16| {
             if port == 0 || port == base.port() {
                 return;
             }
             let cand_v4 = SocketAddr::new(IpAddr::V4(*base.ip()), port);
-            if existing.insert(cand_v4) {
-                out.push(normalize_addr_for_socket(cand_v4, socket_is_ipv6));
+            if !existing.contains(&cand_v4) && base_seen.insert(cand_v4) {
+                list.push(normalize_addr_for_socket(cand_v4, socket_is_ipv6));
             }
         };
 
         if let Some(step) = candidates.peer_nat_port_delta.filter(|&d| d != 0) {
             let step_i32 = i32::from(step);
-            for k in 1..=steps {
-                if let Some(p) = wrap_or_clamp_port(
-                    base_i32 + k * step_i32,
-                    base.port(),
-                    candidates.peer_nat_port_range,
-                ) {
-                    push_port(p);
-                }
-                if (1..=65_535).contains(&(base_i32 + k * step_i32)) {
-                    push_port((base_i32 + k * step_i32) as u16);
-                }
-            }
-            for off in 1..=tolerance {
-                for anchor in [base_i32, base_i32 + step_i32] {
+            let push_step_range = |start_k: i32, end_k: i32, push_port_fn: &mut dyn FnMut(u16)| {
+                for k in start_k..=end_k {
                     if let Some(p) = wrap_or_clamp_port(
-                        anchor + off,
+                        base_i32 + k * step_i32,
                         base.port(),
                         candidates.peer_nat_port_range,
                     ) {
-                        push_port(p);
+                        push_port_fn(p);
                     }
-                    if let Some(p) = wrap_or_clamp_port(
-                        anchor - off,
-                        base.port(),
-                        candidates.peer_nat_port_range,
-                    ) {
-                        push_port(p);
+                    if (1..=65_535).contains(&(base_i32 + k * step_i32)) {
+                        push_port_fn((base_i32 + k * step_i32) as u16);
                     }
                 }
+            };
+            let push_tolerance_offsets = |push_port_fn: &mut dyn FnMut(u16)| {
+                for off in 1..=tolerance {
+                    for anchor in [base_i32, base_i32 + step_i32] {
+                        if let Some(p) = wrap_or_clamp_port(
+                            anchor + off,
+                            base.port(),
+                            candidates.peer_nat_port_range,
+                        ) {
+                            push_port_fn(p);
+                        }
+                        if let Some(p) = wrap_or_clamp_port(
+                            anchor - off,
+                            base.port(),
+                            candidates.peer_nat_port_range,
+                        ) {
+                            push_port_fn(p);
+                        }
+                    }
+                }
+            };
+
+            if is_multi_egress {
+                // 多出口截断保护：先发前段步进（1..=16），再紧跟抗漂移 tolerance 邻域，最后补剩余步进，
+                // 防止总预算封顶把 tolerance 邻域整体挤出；单出口 100% 维持原有顺序。
+                let head_end = steps.min(16);
+                push_step_range(1, head_end, &mut push_port);
+                push_tolerance_offsets(&mut push_port);
+                push_step_range(head_end + 1, steps, &mut push_port);
+            } else {
+                push_step_range(1, steps, &mut push_port);
+                push_tolerance_offsets(&mut push_port);
             }
         } else {
             for off in 1..=32 {
@@ -132,67 +201,91 @@ fn build_seq_scan_targets(
                 }
             }
         }
+        per_base.push(list);
     }
-    out
+    let max_total = if per_base.len() <= 1 {
+        per_base.first().map_or(0, Vec::len)
+    } else {
+        single_cap
+    };
+    interleave_per_base(per_base, max_total)
 }
 
-fn build_narrow_cone_targets(
+pub(super) fn build_narrow_cone_targets(
     candidates: &P2pCandidates,
     existing_targets: &[SocketAddr],
     socket_is_ipv6: bool,
     radius: i32,
 ) -> Vec<SocketAddr> {
-    let mut existing: HashSet<SocketAddr> = existing_targets
+    let existing: HashSet<SocketAddr> = existing_targets
         .iter()
         .copied()
         .map(canonicalize_socket_addr)
         .collect();
-    let mut out = Vec::new();
-    for base in collect_peer_base_v4s(candidates) {
+    let base_v4s = collect_peer_base_v4s(candidates);
+    if base_v4s.is_empty() || radius <= 0 {
+        return Vec::new();
+    }
+    let max_total = usize::try_from(radius).unwrap_or(0).saturating_mul(2);
+    let mut per_base = Vec::with_capacity(base_v4s.len());
+    for base in base_v4s {
+        let mut list = Vec::new();
+        let mut base_seen = HashSet::new();
         let base_i32 = i32::from(base.port());
         for off in 1..=radius {
             for raw in [base_i32 + off, base_i32 - off] {
                 if (1..=65_535).contains(&raw) {
                     let cand_v4 = SocketAddr::new(IpAddr::V4(*base.ip()), raw as u16);
-                    if existing.insert(cand_v4) {
-                        out.push(normalize_addr_for_socket(cand_v4, socket_is_ipv6));
+                    if !existing.contains(&cand_v4) && base_seen.insert(cand_v4) {
+                        list.push(normalize_addr_for_socket(cand_v4, socket_is_ipv6));
                     }
                 }
             }
         }
+        per_base.push(list);
     }
-    out
+    interleave_per_base(per_base, max_total)
 }
 
-fn build_directed_rendezvous_targets(
+pub(super) fn build_directed_rendezvous_targets(
     candidates: &P2pCandidates,
     multiplier: i32,
     congruence_span: i32,
     socket_is_ipv6: bool,
 ) -> Vec<SocketAddr> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
+    let base_v4s = collect_peer_base_v4s(candidates);
+    if base_v4s.is_empty() {
+        return Vec::new();
+    }
+    let span = congruence_span.max(1);
     let step = i32::from(candidates.peer_nat_port_delta.unwrap_or(1));
-    for base in collect_peer_base_v4s(candidates) {
+    let mut per_base = Vec::with_capacity(base_v4s.len());
+    for base in base_v4s {
+        let mut list = Vec::new();
+        let mut base_seen = HashSet::new();
         let anchor_raw = i32::from(base.port()) + multiplier * step;
         let Some(anchor_port) =
             wrap_or_clamp_port(anchor_raw, base.port(), candidates.peer_nat_port_range)
         else {
             continue;
         };
-        for offset in 0..congruence_span.max(1) {
+        for offset in 0..span {
             let candidate_raw = i32::from(anchor_port) + offset;
             if let Some(p) =
                 wrap_or_clamp_port(candidate_raw, base.port(), candidates.peer_nat_port_range)
             {
                 let cand_v4 = SocketAddr::new(IpAddr::V4(*base.ip()), p);
-                if seen.insert(cand_v4) {
-                    out.push(normalize_addr_for_socket(cand_v4, socket_is_ipv6));
+                if base_seen.insert(cand_v4) {
+                    list.push(normalize_addr_for_socket(cand_v4, socket_is_ipv6));
                 }
             }
         }
+        if !list.is_empty() {
+            per_base.push(list);
+        }
     }
-    out
+    let max_total = usize::try_from(span).unwrap_or(1).max(per_base.len());
+    interleave_per_base(per_base, max_total)
 }
 
 fn derive_scan_phase_seed(candidates: &P2pCandidates) -> u64 {
@@ -211,36 +304,44 @@ fn derive_scan_phase_seed(candidates: &P2pCandidates) -> u64 {
     ])
 }
 
-fn build_random_scan_targets(
+pub(super) fn build_random_scan_targets(
     candidates: &P2pCandidates,
     existing_targets: &[SocketAddr],
     socket_is_ipv6: bool,
     max_ports: usize,
 ) -> Vec<SocketAddr> {
-    let mut existing: HashSet<SocketAddr> = existing_targets
+    let base_v4s = collect_peer_base_v4s(candidates);
+    if base_v4s.is_empty() || max_ports == 0 {
+        return Vec::new();
+    }
+    let existing: HashSet<SocketAddr> = existing_targets
         .iter()
         .copied()
         .map(canonicalize_socket_addr)
         .collect();
     let phase_seed = derive_scan_phase_seed(candidates);
-    let mut out = Vec::new();
-    for base in collect_peer_base_v4s(candidates) {
+    let per_base_budget = max_ports.div_ceil(base_v4s.len());
+    let mut per_base = Vec::with_capacity(base_v4s.len());
+    for base in base_v4s {
+        let mut list = Vec::with_capacity(per_base_budget);
+        let mut base_seen = HashSet::with_capacity(per_base_budget);
         let ports = predict_symmetric_ports_in_range_seeded(
             base.port(),
             NatType::ApdmRandom,
             None,
             candidates.peer_nat_port_range,
-            max_ports,
+            per_base_budget,
             phase_seed,
         );
         for port in ports {
             let cand_v4 = SocketAddr::new(IpAddr::V4(*base.ip()), port);
-            if existing.insert(cand_v4) {
-                out.push(normalize_addr_for_socket(cand_v4, socket_is_ipv6));
+            if !existing.contains(&cand_v4) && base_seen.insert(cand_v4) {
+                list.push(normalize_addr_for_socket(cand_v4, socket_is_ipv6));
             }
         }
+        per_base.push(list);
     }
-    out
+    interleave_per_base(per_base, max_ports)
 }
 
 pub(super) fn build_predicted_targets(
@@ -257,30 +358,38 @@ pub(super) fn build_predicted_targets(
         NatType::Unknown => 24,
     };
 
-    let mut existing: HashSet<SocketAddr> = existing_targets
+    let base_v4s = collect_peer_base_v4s(candidates);
+    if base_v4s.is_empty() {
+        return Vec::new();
+    }
+    let existing: HashSet<SocketAddr> = existing_targets
         .iter()
         .copied()
         .map(canonicalize_socket_addr)
         .collect();
     let phase_seed = derive_scan_phase_seed(candidates);
-    let mut out = Vec::new();
-    for base in collect_peer_base_v4s(candidates) {
+    let per_base_budget = max_ports.div_ceil(base_v4s.len());
+    let mut per_base = Vec::with_capacity(base_v4s.len());
+    for base in base_v4s {
+        let mut list = Vec::with_capacity(per_base_budget);
+        let mut base_seen = HashSet::with_capacity(per_base_budget);
         let ports = predict_symmetric_ports_in_range_seeded(
             base.port(),
             candidates.peer_nat_type,
             candidates.peer_nat_port_delta,
             candidates.peer_nat_port_range,
-            max_ports,
+            per_base_budget,
             phase_seed,
         );
         for port in ports {
             let cand_v4 = SocketAddr::new(IpAddr::V4(*base.ip()), port);
-            if existing.insert(cand_v4) {
-                out.push(normalize_addr_for_socket(cand_v4, socket_is_ipv6));
+            if !existing.contains(&cand_v4) && base_seen.insert(cand_v4) {
+                list.push(normalize_addr_for_socket(cand_v4, socket_is_ipv6));
             }
         }
+        per_base.push(list);
     }
-    out
+    interleave_per_base(per_base, max_ports)
 }
 
 #[derive(Debug, Clone)]
@@ -514,12 +623,15 @@ pub(super) fn select_punch_strategy(
 }
 
 /// 结合预算最大时长与 NAT 组合计算本次 UDP 打洞生效超时：
-/// 双端均为随机对称 NAT 且进入短窗直连探测（仅全球 IPv6 或 LAN/私网兜底）时，
-/// 强制将超时收口在 [`DOUBLE_SYMMETRIC_RANDOM_DIRECT_TIMEOUT`]（700ms）以内。
+/// - 双端均为随机对称 NAT 且存在高速直连候选（`has_fast_direct == true`，即全球单播 IPv6 或同站 LAN）时，
+///   收口在 [`DOUBLE_SYMMETRIC_RANDOM_DIRECT_TIMEOUT`]（700ms）以内；
+/// - 双端均为随机对称 NAT 且无高速直连候选（`has_fast_direct == false`，即跨站或仅公网 IPv4）时，
+///   收口在 [`DOUBLE_SYMMETRIC_RANDOM_PUBLIC_V4_PHASE1_TIMEOUT`]（350ms）以内。
 pub(crate) fn clamp_punch_timeout(
     candidates: &P2pCandidates,
     timeout: Duration,
     budget_max_duration: Option<Duration>,
+    has_fast_direct: bool,
 ) -> Duration {
     let mut effective = match budget_max_duration {
         Some(max_dur) => timeout.min(max_dur),
@@ -528,14 +640,19 @@ pub(crate) fn clamp_punch_timeout(
     if candidates.self_nat_type.is_symmetric_random()
         && candidates.peer_nat_type.is_symmetric_random()
     {
-        effective = effective.min(DOUBLE_SYMMETRIC_RANDOM_DIRECT_TIMEOUT);
+        let cap = if has_fast_direct {
+            DOUBLE_SYMMETRIC_RANDOM_DIRECT_TIMEOUT
+        } else {
+            DOUBLE_SYMMETRIC_RANDOM_PUBLIC_V4_PHASE1_TIMEOUT
+        };
+        effective = effective.min(cap);
     }
     effective
 }
 
 /// 计算生效的起跑同步延迟（`start_after_ms`）：
-/// 双端随机对称 NAT 短窗直连探测仅面向全球 IPv6 与 LAN/私网兜底候选（`DirectOnly`），
-/// 无需对称 NAT 洞口对齐，跳过 `start_after_ms` 以避免 500ms 延迟挤占 700ms 短窗。
+/// 双端随机对称 NAT 短窗直连探测仅走 `DirectOnly` 受限 Phase 1，
+/// 无需对称 NAT 洞口对齐，跳过 `start_after_ms` 以避免 500ms 延迟挤占 350ms/700ms 短窗。
 pub(super) fn effective_start_after_ms(candidates: &P2pCandidates) -> Option<u16> {
     if candidates.self_nat_type.is_symmetric_random()
         && candidates.peer_nat_type.is_symmetric_random()

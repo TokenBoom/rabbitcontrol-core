@@ -491,36 +491,46 @@ pub(super) fn has_global_v6_or_explicit_lan(
     has_global_v6 || has_explicit_lan
 }
 
-/// 为双端随机对称 NAT（`ApdmRandom`/`AdmRandom`）筛选非公网 IPv4 直连候选地址：
-/// - 保留全部全球单播 IPv6 候选；
-/// - 保留来自 `candidates.peer_lan_addrs` 的有效非公网 IPv4（同网段 LAN、跨站私网/CGNAT 兜底、回环及显式 ULA，
-///   剔除链路本地与组播）候选；
-/// - 剔除无望打通的公网 IPv4，彻底杜绝双随机对称 NAT 场景下的公网 IPv4 随机端口扫描。
-pub(crate) fn filter_double_random_direct_targets(
+/// 判断双端随机对称 NAT（`ApdmRandom`/`AdmRandom`）是否存在高速直连候选：
+/// - 若 `all_targets` 中存在全球单播 IPv6 候选，返回 `true`（允许 `700ms` 短窗）；
+/// - 否则，若 `same_public_site_any(self_pubs, peer_pubs) != Some(false)` 且 `candidates.peer_lan_addrs`
+///   中存在有效非公网 LAN/回环候选（剔除组播、链路本地与公网 IPv4），返回 `true`（允许 `700ms` 短窗，
+///   兼容同站 LAN 与未填 `self_public_addrs` 的回环单测）；
+/// - 否则（明确跨站 `Some(false)`，哪怕带跨站私网兜底；或仅公网 IPv4 候选），返回 `false`（严格收口至 `350ms` 短窗）。
+pub(crate) fn has_fast_direct_for_double_random(
     candidates: &P2pCandidates,
     all_targets: &[SocketAddr],
-) -> Vec<SocketAddr> {
-    let explicit_non_public_lan: HashSet<SocketAddr> = candidates
-        .peer_lan_addrs
+) -> bool {
+    let has_global_v6 = all_targets
         .iter()
-        .filter_map(|raw| parse_valid_candidate_addr(raw))
-        .filter(|addr| {
+        .any(|addr| matches!(addr, SocketAddr::V6(v6) if is_global_unicast_ipv6(*v6.ip())));
+    if has_global_v6 {
+        return true;
+    }
+
+    let self_pubs: Vec<&str> = candidates
+        .self_public_addrs
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let peer_pubs: Vec<&str> = candidates
+        .peer_public_addr
+        .as_deref()
+        .into_iter()
+        .chain(candidates.peer_public_addrs.iter().map(String::as_str))
+        .collect();
+    if crate::nat::same_public_site_any(&self_pubs, &peer_pubs) == Some(false) {
+        return false;
+    }
+
+    candidates.peer_lan_addrs.iter().any(|raw| {
+        parse_valid_candidate_addr(raw).is_some_and(|addr| {
             let ip = addr.ip();
             !ip.is_multicast()
                 && !is_link_local_ip(ip)
                 && !(addr.is_ipv4() && is_routable_public_ip(ip))
         })
-        .collect();
-
-    all_targets
-        .iter()
-        .copied()
-        .filter(|addr| {
-            let is_global_v6 =
-                matches!(addr, SocketAddr::V6(v6) if is_global_unicast_ipv6(*v6.ip()));
-            is_global_v6 || explicit_non_public_lan.contains(addr)
-        })
-        .collect()
+    })
 }
 
 /// 当双端处于不同可路由公网站点（跨站点，如 VPN/专线/单向可访内网）时：

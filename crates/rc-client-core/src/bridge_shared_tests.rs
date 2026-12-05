@@ -133,3 +133,103 @@ fn wait_until_reprobe_udp_phase_end_waits_for_deadline_and_aborts_promptly_on_ca
         t1.elapsed()
     );
 }
+
+#[test]
+fn has_symmetric_fast_direct_checks_dual_gua_v6_and_same_site_symmetrically() {
+    let gua_a = vec!["[240e:3b0:1::10]:50000".to_string()];
+    let gua_b = vec!["[2409:8a00:2::20]:50001".to_string()];
+    let dual_a = vec![
+        "[240e:3b0:1::10]:50000".to_string(),
+        "198.51.100.10:50000".to_string(),
+    ];
+    let v4_same = vec!["198.51.100.10:60000".to_string()];
+    let v4_other = vec!["203.0.113.20:60001".to_string()];
+    let ula_a = vec!["[fd12:3456::1]:50000".to_string()];
+    let ula_b = vec!["[fd12:3456::2]:50001".to_string()];
+    let link_local = vec!["[fe80::1]:50000".to_string()];
+    let port_zero_gua = vec!["[240e:3b0:1::10]:0".to_string()];
+
+    // 1. 双端均具备全球单播 IPv6 -> true（严格对称）
+    assert!(has_symmetric_fast_direct(&gua_a, &gua_b));
+    assert!(has_symmetric_fast_direct(&gua_b, &gua_a));
+
+    // 2. 单栈 IPv4 <-> 双栈 IPv4+IPv6（跨站） -> false（严格对称）
+    assert!(!has_symmetric_fast_direct(&dual_a, &v4_other));
+    assert!(!has_symmetric_fast_direct(&v4_other, &dual_a));
+
+    // 3. 同公网站点 IPv4 -> true（含单栈 <-> 双栈同出口）
+    assert!(has_symmetric_fast_direct(&dual_a, &v4_same));
+    assert!(has_symmetric_fast_direct(&v4_same, &dual_a));
+
+    // 4. 跨公网站点 IPv4 -> false
+    assert!(!has_symmetric_fast_direct(&v4_same, &v4_other));
+    assert!(!has_symmetric_fast_direct(&v4_other, &v4_same));
+
+    // 5. 非全球单播 IPv6（ULA / 链路本地 / 端口 0）与空集 -> false
+    assert!(!has_symmetric_fast_direct(&ula_a, &ula_b));
+    assert!(!has_symmetric_fast_direct(&link_local, &gua_b));
+    assert!(!has_symmetric_fast_direct(&port_zero_gua, &gua_b));
+    assert!(!has_symmetric_fast_direct(&[], &[]));
+    assert!(!has_symmetric_fast_direct(&gua_a, &[]));
+    assert!(!has_symmetric_fast_direct(&[], &gua_a));
+}
+
+#[test]
+fn effective_relay_fallback_delay_clamps_cross_site_double_random_and_udp_blocked_symmetrically() {
+    // 1. 双随机对称 + 跨站（无高速直连）：默认 400ms 自动收口至 100ms
+    for self_nat in [NatType::ApdmRandom, NatType::AdmRandom] {
+        for peer_nat in [NatType::ApdmRandom, NatType::AdmRandom] {
+            let d_client = effective_relay_fallback_delay(None, self_nat, peer_nat, false);
+            let d_host = effective_relay_fallback_delay(None, peer_nat, self_nat, false);
+            assert_eq!(d_client, Duration::from_millis(100));
+            assert_eq!(d_client, d_host);
+        }
+    }
+
+    // 2. 双随机对称 + 同站/双端 GUA IPv6（有高速直连）：保留默认 400ms
+    assert_eq!(
+        effective_relay_fallback_delay(None, NatType::ApdmRandom, NatType::ApdmRandom, true),
+        Duration::from_millis(400)
+    );
+
+    // 3. 任一端 UdpBlocked + 跨站：收口至 100ms；双端互换严格对称
+    let blocked_c = effective_relay_fallback_delay(
+        Some(400),
+        NatType::UdpBlocked,
+        NatType::ConeVerified,
+        false,
+    );
+    let blocked_h = effective_relay_fallback_delay(
+        Some(400),
+        NatType::ConeVerified,
+        NatType::UdpBlocked,
+        false,
+    );
+    assert_eq!(blocked_c, Duration::from_millis(100));
+    assert_eq!(blocked_c, blocked_h);
+
+    // 4. 常规组合（Cone <-> Cone / Cone <-> Random）维持 400ms（或服务端下发值）
+    assert_eq!(
+        effective_relay_fallback_delay(None, NatType::ConeVerified, NatType::ConeVerified, false),
+        Duration::from_millis(400)
+    );
+    assert_eq!(
+        effective_relay_fallback_delay(
+            Some(600),
+            NatType::ConeVerified,
+            NatType::ApdmRandom,
+            false
+        ),
+        Duration::from_millis(600)
+    );
+
+    // 5. 服务端下发更短提示（如 80ms）时直接尊重 80ms，低于 50ms 则按 50ms 钳位
+    assert_eq!(
+        effective_relay_fallback_delay(Some(80), NatType::ApdmRandom, NatType::ApdmRandom, false),
+        Duration::from_millis(80)
+    );
+    assert_eq!(
+        effective_relay_fallback_delay(Some(20), NatType::ApdmRandom, NatType::ApdmRandom, false),
+        Duration::from_millis(50)
+    );
+}

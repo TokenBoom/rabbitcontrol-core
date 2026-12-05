@@ -1050,10 +1050,11 @@ fn host_dual_track_fake_tun_triggers_track_b_and_respects_proxy_active() {
         "PreProbedTrackB::Unreachable must skip Track B, got: {ks_err}"
     );
 
-    // 4) Host 侧双端随机对称 NAT（纯公网 IPv4）同样在 < 100ms 零发包快速失败。
+    // 4) Host 侧双端随机对称 NAT（纯公网 IPv4）短路 Track B，单轨在 ~350ms Phase 1 内受限直探（<= 25 包 / 0 辅口）。
     let rand_budget = Arc::new(SharedPunchRateBudget::new(PunchBudgetConfig::standard()));
     let rand_cands = P2pCandidates {
         session_id: "sess-host-double-rand-fast-fail".to_string(),
+        self_public_addrs: vec!["198.51.100.22:50000".to_string()],
         peer_public_addr: Some("203.0.113.10:50000".to_string()),
         peer_public_addrs: vec!["203.0.113.10:50000".to_string()],
         self_nat_type: NatType::ApdmRandom,
@@ -1077,13 +1078,23 @@ fn host_dual_track_fake_tun_triggers_track_b_and_respects_proxy_active() {
         },
         &fake_tun_bad_idx_snap,
     );
-    assert!(rand_res.is_err());
+    let (rand_err, _) = rand_res
+        .err()
+        .expect("Host double-ApdmRandom with unreachable peer must fail");
     assert!(
-        t_fast.elapsed() < Duration::from_millis(100),
-        "Host double-ApdmRandom must fast-fail in < 100ms, took {:?}",
+        !rand_err.contains("Track B:"),
+        "Host double-ApdmRandom cross-site must short-circuit Track B, got: {rand_err}"
+    );
+    assert!(
+        t_fast.elapsed() < Duration::from_millis(1_000),
+        "Host double-ApdmRandom must clamp to ~350ms Phase 1 (well below 8s), took {:?}",
         t_fast.elapsed()
     );
-    assert_eq!(rand_budget.total_packets_taken(), 0);
+    assert!(
+        rand_budget.total_packets_taken() <= 25,
+        "Host double-ApdmRandom must stay capped at <= 25 pkts, got {}",
+        rand_budget.total_packets_taken()
+    );
     assert_eq!(rand_budget.total_aux_reserved(), 0);
 
     // 5) 真实双轨 Host + Client QUIC 握手胜出后立刻取消落败轨、共享预算不超限。

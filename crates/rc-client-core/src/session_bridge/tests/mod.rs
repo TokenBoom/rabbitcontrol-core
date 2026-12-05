@@ -1,3 +1,4 @@
+mod diagnostics;
 mod display_and_upgrade;
 mod lifecycle_and_reconnect;
 mod queues_and_adapters;

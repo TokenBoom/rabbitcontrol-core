@@ -36,7 +36,7 @@ use super::types::{
     ActiveControllerPeerHints, ActiveRelayInterrupt, AuthRuntimeState, HostControllerTracking,
     HostSwitchRuntime, HostTransportKind, HostUpdate, HostWorkerOptions, PasswordState,
     RelayInterruptSlotGuard, SharedActiveControllers, SharedFileTransferDir,
-    BACKGROUND_P2P_UPGRADE_WINDOW, DEFAULT_RELAY_FIRST_AFTER_MS, RELAY_INCOMING_TTL,
+    BACKGROUND_P2P_UPGRADE_WINDOW, RELAY_INCOMING_TTL,
 };
 
 fn contains_non_cap_reliable(events: &[rc_net::NetEvent]) -> bool {
@@ -943,13 +943,20 @@ pub(super) fn serve_relay_incoming(
         && !incoming.session_id.trim().is_empty();
     let can_try_direct_p2p = can_try_udp_p2p || can_try_tcp_p2p;
     let has_relay = !incoming.relay_addr.is_empty() && !incoming.relay_token.is_empty();
-    let relay_first_delay = Duration::from_millis(
-        u64::from(
-            incoming
-                .relay_fallback_after_ms
-                .unwrap_or(DEFAULT_RELAY_FIRST_AFTER_MS as u16),
-        )
-        .clamp(50, 5_000),
+    let self_pubs = crate::bridge_shared::merge_public_addrs(
+        incoming.self_public_addr.as_deref(),
+        &incoming.self_public_addrs,
+    );
+    let peer_pubs = crate::bridge_shared::merge_public_addrs(
+        incoming.peer_public_addr.as_deref(),
+        &incoming.peer_public_addrs,
+    );
+    let has_fast_direct = crate::bridge_shared::has_symmetric_fast_direct(&self_pubs, &peer_pubs);
+    let relay_first_delay = crate::bridge_shared::effective_relay_fallback_delay(
+        incoming.relay_fallback_after_ms,
+        incoming.self_nat_type,
+        incoming.peer_nat_type,
+        has_fast_direct,
     );
     let bg_cancel = Arc::new(AtomicBool::new(false));
     let udp_cancel = Arc::new(AtomicBool::new(false));
@@ -972,10 +979,12 @@ pub(super) fn serve_relay_incoming(
             &incoming.session_id,
             "COORD",
             &format!(
-                "peer={} self_nat={} peer_nat={} udp_blocked={} udp_eligible={} tcp_eligible={} proxy_skip={} has_relay={} probe_iface={probe_iface} default_kind=- secret_fp={secret_fp}",
+                "peer={} self_nat={} peer_nat={} self_filter={} peer_filter={} udp_blocked={} udp_eligible={} tcp_eligible={} proxy_skip={} has_relay={} probe_iface={probe_iface} default_kind=- secret_fp={secret_fp}",
                 incoming.peer_id,
                 incoming.self_nat_type.as_str(),
                 incoming.peer_nat_type.as_str(),
+                incoming.self_nat_filtering.as_str(),
+                incoming.peer_nat_filtering.as_str(),
                 u8::from(udp_blocked),
                 u8::from(can_try_udp_p2p),
                 u8::from(can_try_tcp_p2p),

@@ -331,6 +331,50 @@ pub enum ConnectPhase {
     FirstFramePending,
 }
 
+/// 单次网络建连/复探阶段的耗时与结果摘要（用于 UI 诊断浮层低频展示）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct NetworkStageTiming {
+    /// 阶段名称（`"signal"` / `"lan"` / `"udp_p2p"` / `"tcp_p2p"` / `"relay"` / `"reprobe"`）。
+    pub stage: String,
+    /// 阶段结果（`"ok"` / `"failed"` / `"skipped"` / `"in_progress"`）。
+    pub outcome: String,
+    /// 阶段耗时（毫秒）。
+    pub elapsed_ms: u64,
+    /// 可选脱敏后的简短补充说明（为空时省略序列化）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// 低频网络诊断快照（由独立变体 [`SessionUpdate::NetworkDiagnostics`] 推送，绝不进入 60fps 媒体热路径）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct NetworkDiagnostics {
+    /// 本端 NAT 映射类型（如 `"cone_verified"` / `"apdm_seq"` / `"apdm_random"` / `"unknown"`）。
+    pub self_nat_type: String,
+    /// 本端顺序对称 NAT 分配端口步长（锥形 NAT 通常为 `Some(0)`，其余非顺序情况为 `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_nat_port_delta: Option<i16>,
+    /// 本端 NAT 入站过滤行为（未知或未探测时为 `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_nat_filtering: Option<String>,
+    /// 对端 NAT 映射类型。
+    pub peer_nat_type: String,
+    /// 对端顺序对称 NAT 分配端口步长。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_nat_port_delta: Option<i16>,
+    /// 对端 NAT 入站过滤行为（未知或旧端未上报时为 `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_nat_filtering: Option<String>,
+    /// 当前生效的传输通道标签（如 `"UDP LAN"` / `"UDP P2P"` / `"TCP P2P"` / `"TCP Relay"`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_transport: Option<String>,
+    /// 最近阶段耗时与结果滑动窗口（最多保留最近 8 条）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stages: Vec<NetworkStageTiming>,
+    /// 去重并严格脱敏后的直连失败原因摘要（最多保留 6 条，严禁包含任何令牌或密钥）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct_fail_reasons: Vec<String>,
+}
+
 /// 会话线程 → UI 的状态推送（经 Tauri event `session://update` 转发到前端）。
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
@@ -371,6 +415,8 @@ pub enum SessionUpdate {
     },
     /// HUD 快照（会话线程 1s 节流推送；铁律 4：数字在会话侧算好，前端只格式化）。
     Hud(HudSnapshot),
+    /// 低频网络与 NAT 诊断快照（仅在信令建连、建连完成、后台升直连、运行期复探与路径热切时推送）。
+    NetworkDiagnostics(NetworkDiagnostics),
     /// 被控端显示能力与当前生效流参数（首次入流及每次热切换后由被控端权威回传）。
     DisplayConfig {
         /// 当前生效视频宽度（像素）。

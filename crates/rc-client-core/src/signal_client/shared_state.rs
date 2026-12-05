@@ -6,7 +6,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::nat::{
-    canonicalize_socket_addr, is_global_unicast_ipv6, NatProfile, NatType, PortRangeHint,
+    canonicalize_socket_addr, is_global_unicast_ipv6, NatFiltering, NatProfile, NatType,
+    PortRangeHint,
 };
 use crate::server_config::{
     format_host_port, next_status_revision, parse_device_id_input, ServerConfig,
@@ -30,6 +31,13 @@ use super::udp_probe::{record_rtt_sample_into, PersistentUdpProbe};
 
 pub(super) type TcpPunchCoordKey = (String, String);
 pub(super) type TcpPunchCoordEntry = (Instant, Result<TcpPunchCoordIncoming, String>);
+
+pub(super) struct NatWireFields {
+    pub(super) nat_type: Option<String>,
+    pub(super) nat_port_delta: Option<i16>,
+    pub(super) nat_port_range: Option<[u16; 2]>,
+    pub(super) nat_filtering: Option<String>,
+}
 
 #[cfg(test)]
 pub(super) type WolRelayTestSink = Mutex<Option<mpsc::Sender<(String, Vec<String>)>>>;
@@ -123,6 +131,8 @@ pub(super) struct SharedState {
     pub(super) upnp_gen: AtomicU64,
     /// UPnP 映射成功后置位，促使信令循环尽快发一次增量 `Heartbeat` 把新公网候选同步给服务端。
     pub(super) upnp_heartbeat_needed: AtomicBool,
+    /// 异步 NAT 过滤探测或 `UdpBlocked` 恢复重探完成后置位，促使信令循环尽快补发一帧增量 `Heartbeat` 同步最新 NAT 画像（与 UPnP 标志彻底解耦）。
+    pub(super) nat_heartbeat_needed: AtomicBool,
     pub(super) lan_addrs: Vec<String>,
     pub(super) enabled: bool,
     pub(super) token_provider: Option<TokenProvider>,
@@ -280,6 +290,7 @@ impl SharedState {
             upnp_lease: Mutex::new(None),
             upnp_gen: AtomicU64::new(0),
             upnp_heartbeat_needed: AtomicBool::new(false),
+            nat_heartbeat_needed: AtomicBool::new(false),
             lan_addrs: clean_lan_addrs,
             enabled: active,
             token_provider,
@@ -659,6 +670,7 @@ impl SharedState {
             old_probe.close();
         }
         *self.nat_profile.lock().unwrap_or_else(|e| e.into_inner()) = NatProfile::default();
+        self.nat_heartbeat_needed.store(false, Ordering::Release);
         *self.rtt_ms.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self
             .last_heartbeat_sent_at
@@ -792,25 +804,31 @@ impl SharedState {
         (port_opt, iface)
     }
 
-    pub(super) fn current_nat_wire_fields(
-        &self,
-    ) -> (Option<String>, Option<i16>, Option<[u16; 2]>) {
+    pub(super) fn current_nat_wire_fields(&self) -> NatWireFields {
         let profile = self
             .nat_profile
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let nat_filtering = (profile.filtering != NatFiltering::Unknown)
+            .then(|| profile.filtering.as_str().to_string());
         if profile.nat_type == NatType::Unknown {
-            (None, None, None)
+            NatWireFields {
+                nat_type: None,
+                nat_port_delta: None,
+                nat_port_range: None,
+                nat_filtering,
+            }
         } else {
-            (
-                Some(profile.nat_type.as_str().to_string()),
-                profile.port_delta,
-                profile
+            NatWireFields {
+                nat_type: Some(profile.nat_type.as_str().to_string()),
+                nat_port_delta: profile.port_delta,
+                nat_port_range: profile
                     .port_range
                     .and_then(PortRangeHint::validated)
                     .map(PortRangeHint::to_wire_pair),
-            )
+                nat_filtering,
+            }
         }
     }
 
@@ -898,7 +916,12 @@ impl SharedState {
                 }
                 shared.sync_network_generation_from_nat_profile();
                 if shared.current_nat_profile().nat_type != NatType::UdpBlocked {
-                    shared.upnp_heartbeat_needed.store(true, Ordering::Release);
+                    shared.nat_heartbeat_needed.store(true, Ordering::Release);
+                    super::nat_filter_probe::spawn_nat_filter_probe_if_eligible(
+                        &shared,
+                        &probe_c,
+                        expected_epoch,
+                    );
                 }
             });
         if spawned.is_err() {

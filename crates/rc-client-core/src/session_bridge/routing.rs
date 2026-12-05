@@ -1059,12 +1059,11 @@ where
 pub(in crate::session_bridge) fn build_client_p2p_candidates(
     grant: &ConnectGrant,
 ) -> P2pCandidates {
-    let self_pubs: Vec<&str> = grant
-        .self_public_addr
-        .as_deref()
-        .into_iter()
-        .chain(grant.self_public_addrs.iter().map(String::as_str))
-        .collect();
+    let self_public_addrs = crate::bridge_shared::merge_public_addrs(
+        grant.self_public_addr.as_deref(),
+        &grant.self_public_addrs,
+    );
+    let self_pubs: Vec<&str> = self_public_addrs.iter().map(String::as_str).collect();
     let peer_pubs: Vec<&str> = grant
         .peer_public_addr
         .as_deref()
@@ -1075,6 +1074,7 @@ pub(in crate::session_bridge) fn build_client_p2p_candidates(
         p2p::filter_cross_site_lan_addrs(&grant.peer_lan_addrs, &self_pubs, &peer_pubs);
     P2pCandidates {
         session_id: grant.session_id.clone(),
+        self_public_addrs,
         peer_public_addr: grant.peer_public_addr.clone(),
         peer_public_addrs: grant.peer_public_addrs.clone(),
         peer_lan_addrs: filtered_peer_lan_addrs,

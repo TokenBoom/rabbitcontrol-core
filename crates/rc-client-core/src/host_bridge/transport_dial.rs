@@ -753,14 +753,17 @@ pub(super) fn spawn_host_reprobe_p2p_candidate(
 
             let want_tcp_reprobe =
                 mtls_bundle.is_some() && (prefer_tcp || !peer_tcp_addrs.is_empty());
-            let double_random_fast_fail = if self_nat_type.is_symmetric_random()
+            let double_random_no_fast_direct = if self_nat_type.is_symmetric_random()
                 && peer_nat_type.is_symmetric_random()
             {
+                let (self_pub_pre, _) =
+                    crate::signal_client::split_public_and_lan_addrs(&self_addrs, &[]);
                 let (peer_pub, peer_lan) = crate::signal_client::split_public_and_lan_addrs(
                     &peer_addrs,
                     &initial_peer_public_addrs,
                 );
                 let check_cands = P2pCandidates {
+                    self_public_addrs: self_pub_pre,
                     peer_public_addr: peer_pub.first().cloned(),
                     peer_public_addrs: peer_pub,
                     peer_lan_addrs: peer_lan,
@@ -769,14 +772,14 @@ pub(super) fn spawn_host_reprobe_p2p_candidate(
                     ..P2pCandidates::default()
                 };
                 let all_targets = p2p::parse_candidate_addrs(&check_cands);
-                p2p::filter_double_random_direct_targets(&check_cands, &all_targets).is_empty()
+                !p2p::has_fast_direct_for_double_random(&check_cands, &all_targets)
             } else {
                 false
             };
             let want_udp_phys_prep = !prefer_tcp
                 && self_nat_type != NatType::UdpBlocked
                 && peer_nat_type != NatType::UdpBlocked
-                && !double_random_fast_fail;
+                && !double_random_no_fast_direct;
             let reprobe_iface_snap = if !effective_proxy_active
                 && !bg_cancel.load(Ordering::Acquire)
                 && ((local_outbound_iface.is_none() && want_udp_phys_prep) || want_tcp_reprobe)
@@ -885,6 +888,8 @@ pub(super) fn spawn_host_reprobe_p2p_candidate(
             }
 
             let self_udp_addrs_empty = self_addrs.is_empty();
+            let (self_public_addrs, _) =
+                crate::signal_client::split_public_and_lan_addrs(&self_addrs, &[]);
             let _ = handle.send_control_msg(&SwitchControlMsg::P2pReprobeAnswer {
                 probe_id: probe_id.clone(),
                 local_udp_port: local_port,
@@ -923,6 +928,7 @@ pub(super) fn spawn_host_reprobe_p2p_candidate(
                 let shared_budget = Arc::new(SharedPunchRateBudget::new(effective_budget_cfg));
                 let cands = P2pCandidates {
                     session_id: format!("reprobe-{probe_id}"),
+                    self_public_addrs,
                     peer_public_addr: peer_public_addrs.first().cloned(),
                     peer_public_addrs,
                     peer_lan_addrs,
@@ -1026,12 +1032,11 @@ pub(super) fn spawn_host_reprobe_p2p_candidate(
 }
 
 pub(super) fn build_host_p2p_candidates(incoming: &RelayIncoming) -> P2pCandidates {
-    let self_pubs: Vec<&str> = incoming
-        .self_public_addr
-        .as_deref()
-        .into_iter()
-        .chain(incoming.self_public_addrs.iter().map(String::as_str))
-        .collect();
+    let self_public_addrs = crate::bridge_shared::merge_public_addrs(
+        incoming.self_public_addr.as_deref(),
+        &incoming.self_public_addrs,
+    );
+    let self_pubs: Vec<&str> = self_public_addrs.iter().map(String::as_str).collect();
     let peer_pubs: Vec<&str> = incoming
         .peer_public_addr
         .as_deref()
@@ -1042,6 +1047,7 @@ pub(super) fn build_host_p2p_candidates(incoming: &RelayIncoming) -> P2pCandidat
         p2p::filter_cross_site_lan_addrs(&incoming.peer_lan_addrs, &self_pubs, &peer_pubs);
     P2pCandidates {
         session_id: incoming.session_id.clone(),
+        self_public_addrs,
         peer_public_addr: incoming.peer_public_addr.clone(),
         peer_public_addrs: incoming.peer_public_addrs.clone(),
         peer_lan_addrs: filtered_peer_lan_addrs,

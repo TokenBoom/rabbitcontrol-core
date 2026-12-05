@@ -4,6 +4,7 @@ mod addr_and_port_hold;
 mod connect_and_dispatch;
 mod connect_error_and_stop;
 mod nat_classification;
+mod nat_filter_probe;
 mod physical_bypass;
 mod policy_and_wol;
 mod reconnect_and_tls;
@@ -22,7 +23,9 @@ pub(super) use std::sync::{mpsc, Arc, Condvar, Mutex};
 pub(super) use std::thread;
 pub(super) use std::time::{Duration, Instant};
 
-pub(super) use crate::nat::{canonicalize_socket_addr, NatProfile, NatType, PortRangeHint};
+pub(super) use crate::nat::{
+    canonicalize_socket_addr, NatFiltering, NatProfile, NatType, PortRangeHint,
+};
 pub(super) use crate::server_config::{ServerConfig, ServerConnectionState, ServerStatusSnapshot};
 pub(super) use crate::upnp::{UpnpMappingLease, UpnpProtocol, UpnpStatus};
 
@@ -36,6 +39,11 @@ pub(super) use super::dispatch::{
     sanitize_active_controllers_for_report,
 };
 pub(super) use super::handle::SignalClientHandle;
+pub(super) use super::nat_filter_probe::{
+    build_udp_probe_packet_v3, probe_nat_filtering_two_step, spawn_nat_filter_probe_if_eligible,
+    UDP_PROBE_V3_FLAG_NO_PERSIST, UDP_PROBE_V3_FLAG_REPLY_ALT_IP, UDP_PROBE_V3_FLAG_REPLY_ALT_PORT,
+    UDP_PROBE_V3_LEN, UDP_PROTO_VERSION_V3,
+};
 pub(super) use super::port_hold::{
     acquire_local_udp_port_for_p2p, active_udp_probe_slots, set_external_udp_port_hold_hook,
     ExternalUdpPortHoldHook, LocalUdpPortHoldGuard, P2pHeldTransport,
@@ -60,9 +68,9 @@ pub(super) use super::types::{
 pub(super) use super::udp_probe::{
     build_udp_probe_packet, build_udp_probe_packet_v2, parse_udp_answer_packet,
     probe_interface_udp_reachability, ExternalMappingCheck, PersistentUdpProbe,
-    RECENT_LIGHTWEIGHT_NONCE_CAP, SELF_CHECK_RETRY_WAITS, UDP_ANSWER_MAGIC, UDP_ANSWER_VERSION,
-    UDP_PROBE_LEN, UDP_PROBE_MAGIC, UDP_PROBE_RETRY_WAITS, UDP_PROBE_V2_LEN, UDP_PROTO_VERSION,
-    UDP_PROTO_VERSION_V2,
+    ALT_PORT_REFRESH_EVERY_TICKS, RECENT_LIGHTWEIGHT_NONCE_CAP, SELF_CHECK_RETRY_WAITS,
+    UDP_ANSWER_MAGIC, UDP_ANSWER_VERSION, UDP_PROBE_LEN, UDP_PROBE_MAGIC, UDP_PROBE_RETRY_WAITS,
+    UDP_PROBE_V2_LEN, UDP_PROTO_VERSION, UDP_PROTO_VERSION_V2,
 };
 pub(super) use super::upnp::{
     apply_upnp_map_result, UPNP_LEASE_SECS, UPNP_MAP_TIMEOUT, UPNP_RENEW_INTERVAL,

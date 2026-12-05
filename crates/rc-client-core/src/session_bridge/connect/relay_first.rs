@@ -14,15 +14,18 @@ use crate::signal_client::{ConnectGrant, SignalClientHandle};
 use crate::switchable_transport::{CandidateTransport, TransportPathKind};
 
 use super::super::adapters::ActiveRelayInterrupt;
+use super::super::diagnostics::{
+    elapsed_ms_since, stage_name_for_path_kind, stage_name_for_transport_label, NetworkDiagTracker,
+};
 use super::super::routing::{
     dial_lan_addrs_happy_eyeballs, dial_p2p_dual_track_client, dial_tcp_p2p_client,
     race_lan_and_p2p_with, DirectTierRaceError, DirectTierWinner, LAN_DIRECT_HANDSHAKE_TIMEOUT,
     P2P_DIRECT_HANDSHAKE_TIMEOUT,
 };
-use super::super::types::SessionEnd;
+use super::super::types::{NetworkStageTiming, SessionEnd};
 use super::{
-    dial_relay_transport, BgP2pUpgradeRx, ConnectEnv, ReadySignalingSession, SelectedRelayPath,
-    TierHandshakeResult,
+    dial_relay_transport, BgP2pUpgradeMsg, BgP2pUpgradeRx, ConnectEnv, ReadySignalingSession,
+    SelectedRelayPath, TierHandshakeResult,
 };
 
 struct CancelOnDrop {
@@ -91,6 +94,12 @@ impl PendingDirectTransport {
     }
 }
 
+struct DirectRaceMsg {
+    outcome: Result<PendingDirectTransport, DirectTierRaceError>,
+    stages: Vec<NetworkStageTiming>,
+    fail_reasons: Vec<String>,
+}
+
 /// `Auto` 模式下拥有中继且存在直连/P2P/TCP P2P 候选时：先等待 `relay_first_delay` 优先直连，
 /// 超时未成行则并发启动 Relay 与直连赛跑，若 Relay 先就绪则把后台直连（UDP P2P 或 Tier 2b TCP P2P）
 /// 交接给运行期无损升级通道。
@@ -110,10 +119,24 @@ pub(super) fn connect_relay_first_race(
     direct_fail_reasons: &mut Vec<String>,
     initial_relay_token_consumed: &mut bool,
     bg_p2p_upgrade_rx: &mut Option<BgP2pUpgradeRx>,
+    diag: &mut NetworkDiagTracker,
 ) -> Result<(), Result<SessionEnd, SessionEnd>> {
     let cfg = env.cfg;
-    let relay_first_delay = Duration::from_millis(
-        u64::from(grant.relay_fallback_after_ms.unwrap_or(400)).clamp(50, 5_000),
+    let direct_started_at = Instant::now();
+    let self_pubs = crate::bridge_shared::merge_public_addrs(
+        grant.self_public_addr.as_deref(),
+        &grant.self_public_addrs,
+    );
+    let peer_pubs = crate::bridge_shared::merge_public_addrs(
+        grant.peer_public_addr.as_deref(),
+        &grant.peer_public_addrs,
+    );
+    let has_fast_direct = crate::bridge_shared::has_symmetric_fast_direct(&self_pubs, &peer_pubs);
+    let relay_first_delay = crate::bridge_shared::effective_relay_fallback_delay(
+        grant.relay_fallback_after_ms,
+        grant.self_nat_type,
+        grant.peer_nat_type,
+        has_fast_direct,
     );
     let direct_rx = spawn_direct_race_thread(
         cfg.connect_addr,
@@ -140,46 +163,60 @@ pub(super) fn connect_relay_first_race(
     while Instant::now() < relay_start_at && !env.disconnect_flag.load(Ordering::Acquire) {
         if let Some(ref rx) = direct_rx_slot {
             match rx.try_recv() {
-                Ok(Ok(pending)) => {
-                    direct_rx_slot = None;
-                    let (selected, p_addr, hs_to) = pending.into_selected_path();
-                    if let Some(ref shutdown_handle) = selected.relay_shutdown {
-                        *env.relay_interrupt
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) =
-                            Some(ActiveRelayInterrupt::Connected(shutdown_handle.clone()));
-                    }
-                    match env.attempt_tier_handshake(selected, p_addr, hs_to, true) {
-                        TierHandshakeResult::Ready(sess) => {
-                            *ready = Some(*sess);
-                            bg_p2p_cancel.store(true, Ordering::Release);
-                            break;
+                Ok(msg) => {
+                    diag.extend_stages(msg.stages);
+                    direct_fail_reasons.extend(msg.fail_reasons);
+                    match msg.outcome {
+                        Ok(pending) => {
+                            direct_rx_slot = None;
+                            let selected_label = pending.transport_label;
+                            let (selected, p_addr, hs_to) = pending.into_selected_path();
+                            if let Some(ref shutdown_handle) = selected.relay_shutdown {
+                                *env.relay_interrupt
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) =
+                                    Some(ActiveRelayInterrupt::Connected(shutdown_handle.clone()));
+                            }
+                            let hs_t0 = Instant::now();
+                            match env.attempt_tier_handshake(selected, p_addr, hs_to, true) {
+                                TierHandshakeResult::Ready(sess) => {
+                                    *ready = Some(*sess);
+                                    bg_p2p_cancel.store(true, Ordering::Release);
+                                    break;
+                                }
+                                TierHandshakeResult::Fallback(reason) => {
+                                    diag.record_stage(
+                                        stage_name_for_transport_label(selected_label),
+                                        "failed",
+                                        elapsed_ms_since(hs_t0),
+                                        Some(reason.clone()),
+                                    );
+                                    direct_fail_reasons.push(reason);
+                                    direct_finished_early = true;
+                                    break;
+                                }
+                                TierHandshakeResult::Abort(res) => {
+                                    bg_p2p_cancel.store(true, Ordering::Release);
+                                    return Err(res);
+                                }
+                            }
                         }
-                        TierHandshakeResult::Fallback(reason) => {
-                            direct_fail_reasons.push(reason);
+                        Err(DirectTierRaceError::FatalMtls(msg)) => {
+                            bg_p2p_cancel.store(true, Ordering::Release);
+                            return Err(Err(SessionEnd::fatal(msg)));
+                        }
+                        Err(DirectTierRaceError::Cancelled) => {
+                            direct_rx_slot = None;
                             direct_finished_early = true;
                             break;
                         }
-                        TierHandshakeResult::Abort(res) => {
-                            bg_p2p_cancel.store(true, Ordering::Release);
-                            return Err(res);
+                        Err(DirectTierRaceError::NonFatal(reasons)) => {
+                            direct_fail_reasons.extend(reasons);
+                            direct_rx_slot = None;
+                            direct_finished_early = true;
+                            break;
                         }
                     }
-                }
-                Ok(Err(DirectTierRaceError::FatalMtls(msg))) => {
-                    bg_p2p_cancel.store(true, Ordering::Release);
-                    return Err(Err(SessionEnd::fatal(msg)));
-                }
-                Ok(Err(DirectTierRaceError::Cancelled)) => {
-                    direct_rx_slot = None;
-                    direct_finished_early = true;
-                    break;
-                }
-                Ok(Err(DirectTierRaceError::NonFatal(reasons))) => {
-                    direct_fail_reasons.extend(reasons);
-                    direct_rx_slot = None;
-                    direct_finished_early = true;
-                    break;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     direct_rx_slot = None;
@@ -207,6 +244,10 @@ pub(super) fn connect_relay_first_race(
             direct_fail_reasons,
             initial_relay_token_consumed,
             bg_p2p_upgrade_rx,
+            direct_started_at,
+            udp_blocked,
+            can_try_tcp_p2p,
+            diag,
         )?;
     }
 
@@ -232,7 +273,7 @@ fn spawn_direct_race_thread(
     udp_blocked: bool,
     disconnect_flag: &Arc<AtomicBool>,
     bg_p2p_cancel: &Arc<AtomicBool>,
-) -> mpsc::Receiver<Result<PendingDirectTransport, DirectTierRaceError>> {
+) -> mpsc::Receiver<DirectRaceMsg> {
     let quic_mtls_c = if encrypt_conn {
         peer_bundle.and_then(|b| b.to_quic_mtls_config().ok())
     } else {
@@ -246,8 +287,7 @@ fn spawn_direct_race_thread(
     let bg_c = Arc::clone(bg_p2p_cancel);
     let direct_cancel = Arc::new(AtomicBool::new(false));
     let dc_watch = Arc::clone(&direct_cancel);
-    let (direct_tx, direct_rx) =
-        mpsc::channel::<Result<PendingDirectTransport, DirectTierRaceError>>();
+    let (direct_tx, direct_rx) = mpsc::channel::<DirectRaceMsg>();
 
     let _ = thread::Builder::new()
         .name("rc-client-direct-race".to_string())
@@ -278,9 +318,11 @@ fn spawn_direct_race_thread(
             let lan_label = "UDP LAN";
 
             let mut accumulated_reasons: Vec<String> = Vec::new();
+            let mut stages: Vec<NetworkStageTiming> = Vec::new();
             let mut winner_res: Option<Result<PendingDirectTransport, DirectTierRaceError>> = None;
 
             if !udp_blocked && (has_lan || has_udp_p2p) {
+                let udp_t0 = Instant::now();
                 let udp_res = if has_lan && has_udp_p2p {
                     match race_lan_and_p2p_with(
                         encrypt_conn,
@@ -390,42 +432,99 @@ fn spawn_direct_race_thread(
                 };
 
                 match udp_res {
-                    Ok(win) => winner_res = Some(Ok(win)),
+                    Ok(win) => {
+                        stages.push(NetworkStageTiming {
+                            stage: stage_name_for_path_kind(win.kind).to_string(),
+                            outcome: "ok".to_string(),
+                            elapsed_ms: elapsed_ms_since(udp_t0),
+                            detail: None,
+                        });
+                        winner_res = Some(Ok(win));
+                    }
                     Err(DirectTierRaceError::FatalMtls(m)) => {
+                        stages.push(NetworkStageTiming {
+                            stage: if has_lan && !has_udp_p2p {
+                                "lan"
+                            } else {
+                                "udp_p2p"
+                            }
+                            .to_string(),
+                            outcome: "failed".to_string(),
+                            elapsed_ms: elapsed_ms_since(udp_t0),
+                            detail: Some(m.clone()),
+                        });
                         winner_res = Some(Err(DirectTierRaceError::FatalMtls(m)));
                     }
                     Err(DirectTierRaceError::Cancelled) => {
                         winner_res = Some(Err(DirectTierRaceError::Cancelled));
                     }
                     Err(DirectTierRaceError::NonFatal(reasons)) => {
+                        stages.push(NetworkStageTiming {
+                            stage: if has_lan && !has_udp_p2p {
+                                "lan"
+                            } else {
+                                "udp_p2p"
+                            }
+                            .to_string(),
+                            outcome: "failed".to_string(),
+                            elapsed_ms: elapsed_ms_since(udp_t0),
+                            detail: (!reasons.is_empty()).then(|| reasons.join("；")),
+                        });
                         accumulated_reasons.extend(reasons);
                     }
                 }
-            } else if udp_blocked && has_lan {
-                match dial_lan_addrs_happy_eyeballs(
-                    &lan_addrs_c,
-                    quic_mtls_c.as_ref(),
-                    encrypt_conn,
-                    &direct_cancel,
-                ) {
-                    Ok((transport, peer_cert_fingerprint, lan_addr)) => {
-                        winner_res = Some(Ok(PendingDirectTransport {
-                            transport,
-                            kind: lan_kind,
-                            relay_shutdown: None,
-                            transport_label: lan_label,
-                            backend_suffix: None,
-                            mtls_active: encrypt_conn,
-                            peer_cert_fingerprint,
-                            peer_addr: lan_addr,
-                            handshake_timeout: LAN_DIRECT_HANDSHAKE_TIMEOUT,
-                        }));
-                    }
-                    Err((_, Some(fatal_mtls))) => {
-                        winner_res = Some(Err(DirectTierRaceError::FatalMtls(fatal_mtls)));
-                    }
-                    Err((reasons, None)) => {
-                        accumulated_reasons.extend(reasons);
+            } else if udp_blocked {
+                stages.push(NetworkStageTiming {
+                    stage: "udp_p2p".to_string(),
+                    outcome: "skipped".to_string(),
+                    elapsed_ms: 0,
+                    detail: Some("udp_blocked".to_string()),
+                });
+                if has_lan {
+                    let lan_t0 = Instant::now();
+                    match dial_lan_addrs_happy_eyeballs(
+                        &lan_addrs_c,
+                        quic_mtls_c.as_ref(),
+                        encrypt_conn,
+                        &direct_cancel,
+                    ) {
+                        Ok((transport, peer_cert_fingerprint, lan_addr)) => {
+                            stages.push(NetworkStageTiming {
+                                stage: "lan".to_string(),
+                                outcome: "ok".to_string(),
+                                elapsed_ms: elapsed_ms_since(lan_t0),
+                                detail: None,
+                            });
+                            winner_res = Some(Ok(PendingDirectTransport {
+                                transport,
+                                kind: lan_kind,
+                                relay_shutdown: None,
+                                transport_label: lan_label,
+                                backend_suffix: None,
+                                mtls_active: encrypt_conn,
+                                peer_cert_fingerprint,
+                                peer_addr: lan_addr,
+                                handshake_timeout: LAN_DIRECT_HANDSHAKE_TIMEOUT,
+                            }));
+                        }
+                        Err((_, Some(fatal_mtls))) => {
+                            stages.push(NetworkStageTiming {
+                                stage: "lan".to_string(),
+                                outcome: "failed".to_string(),
+                                elapsed_ms: elapsed_ms_since(lan_t0),
+                                detail: Some(fatal_mtls.clone()),
+                            });
+                            winner_res = Some(Err(DirectTierRaceError::FatalMtls(fatal_mtls)));
+                        }
+                        Err((reasons, None)) => {
+                            stages.push(NetworkStageTiming {
+                                stage: "lan".to_string(),
+                                outcome: "failed".to_string(),
+                                elapsed_ms: elapsed_ms_since(lan_t0),
+                                detail: (!reasons.is_empty()).then(|| reasons.join("；")),
+                            });
+                            accumulated_reasons.extend(reasons);
+                        }
                     }
                 }
             }
@@ -436,6 +535,7 @@ fn spawn_direct_race_thread(
                 && !direct_cancel.load(Ordering::Acquire)
                 && should_chain_tcp_p2p(can_try_tcp_p2p, bg_upgrade_deadline, Instant::now())
             {
+                let tcp_t0 = Instant::now();
                 match dial_tcp_p2p_client(
                     &grant_c,
                     signal_client.as_deref(),
@@ -444,6 +544,12 @@ fn spawn_direct_race_thread(
                     None,
                 ) {
                     Ok((transport, shutdown_handle, peer_cert_fingerprint)) => {
+                        stages.push(NetworkStageTiming {
+                            stage: "tcp_p2p".to_string(),
+                            outcome: "ok".to_string(),
+                            elapsed_ms: elapsed_ms_since(tcp_t0),
+                            detail: None,
+                        });
                         if is_debug_log_enabled() {
                             log_p2p_event(
                                 DebugLogRole::Client,
@@ -469,25 +575,47 @@ fn spawn_direct_race_thread(
                         }));
                     }
                     Err((_, Some(fatal_mtls))) => {
+                        stages.push(NetworkStageTiming {
+                            stage: "tcp_p2p".to_string(),
+                            outcome: "failed".to_string(),
+                            elapsed_ms: elapsed_ms_since(tcp_t0),
+                            detail: Some(fatal_mtls.clone()),
+                        });
                         winner_res = Some(Err(DirectTierRaceError::FatalMtls(fatal_mtls)));
                     }
                     Err((err, None)) => {
+                        stages.push(NetworkStageTiming {
+                            stage: "tcp_p2p".to_string(),
+                            outcome: "failed".to_string(),
+                            elapsed_ms: elapsed_ms_since(tcp_t0),
+                            detail: Some(err.clone()),
+                        });
                         accumulated_reasons.push(format!("TCP P2P 失败: {err}"));
                     }
                 }
             }
 
-            let res = winner_res.unwrap_or_else(|| {
-                if direct_cancel.load(Ordering::Acquire) {
-                    Err(DirectTierRaceError::Cancelled)
-                } else {
-                    Err(DirectTierRaceError::NonFatal(accumulated_reasons))
+            let (res, extra_reasons) = match winner_res {
+                Some(outcome) => (outcome, accumulated_reasons),
+                None => {
+                    if direct_cancel.load(Ordering::Acquire) {
+                        (Err(DirectTierRaceError::Cancelled), accumulated_reasons)
+                    } else {
+                        (
+                            Err(DirectTierRaceError::NonFatal(accumulated_reasons)),
+                            Vec::new(),
+                        )
+                    }
                 }
-            });
+            };
 
             watch_stop.store(true, Ordering::Release);
             let _ = watcher.join();
-            let _ = direct_tx.send(res);
+            let _ = direct_tx.send(DirectRaceMsg {
+                outcome: res,
+                stages,
+                fail_reasons: extra_reasons,
+            });
         });
 
     direct_rx
@@ -498,14 +626,19 @@ fn race_relay_and_direct_handshakes(
     env: &ConnectEnv<'_>,
     grant: &ConnectGrant,
     peer_bundle: Option<&SessionMtlsBundle>,
-    mut direct_rx_slot: Option<mpsc::Receiver<Result<PendingDirectTransport, DirectTierRaceError>>>,
+    mut direct_rx_slot: Option<mpsc::Receiver<DirectRaceMsg>>,
     bg_p2p_cancel: &Arc<AtomicBool>,
     ready: &mut Option<ReadySignalingSession>,
     direct_fail_reasons: &mut Vec<String>,
     initial_relay_token_consumed: &mut bool,
     bg_p2p_upgrade_rx: &mut Option<BgP2pUpgradeRx>,
+    direct_started_at: Instant,
+    udp_blocked: bool,
+    can_try_tcp_p2p: bool,
+    diag: &mut NetworkDiagTracker,
 ) -> Result<(), Result<SessionEnd, SessionEnd>> {
     let cfg = env.cfg;
+    let relay_t0 = Instant::now();
     let relay_addr_c = grant.relay_addr.clone();
     let relay_tok_c = grant.relay_token.clone();
     let peer_b_c = peer_bundle.cloned();
@@ -548,51 +681,71 @@ fn race_relay_and_direct_handshakes(
         while ready.is_none() && !env.disconnect_flag.load(Ordering::Acquire) {
             if let Some(ref drx) = direct_rx_slot {
                 match drx.try_recv() {
-                    Ok(Ok(pending)) => {
-                        direct_rx_slot = None;
-                        if relay_hs_rx.is_some() {
-                            // Relay 应用层握手已在途：保留已打通直连，若 Relay 失败立即回退直连，若 Relay 成功则立即交接无损升级
-                            pending_direct = Some(pending);
-                        } else {
-                            relay_cancel.store(true, Ordering::Release);
-                            let (selected, p_addr, hs_to) = pending.into_selected_path();
-                            if let Some(ref shutdown_handle) = selected.relay_shutdown {
-                                *env.relay_interrupt
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner()) =
-                                    Some(ActiveRelayInterrupt::Connected(shutdown_handle.clone()));
+                    Ok(msg) => {
+                        diag.extend_stages(msg.stages);
+                        direct_fail_reasons.extend(msg.fail_reasons);
+                        match msg.outcome {
+                            Ok(pending) => {
+                                direct_rx_slot = None;
+                                if relay_hs_rx.is_some() {
+                                    // Relay 应用层握手已在途：保留已打通直连，若 Relay 失败立即回退直连，若 Relay 成功则立即交接无损升级
+                                    pending_direct = Some(pending);
+                                } else {
+                                    relay_cancel.store(true, Ordering::Release);
+                                    let selected_label = pending.transport_label;
+                                    let (selected, p_addr, hs_to) = pending.into_selected_path();
+                                    if let Some(ref shutdown_handle) = selected.relay_shutdown {
+                                        *env.relay_interrupt
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner()) =
+                                            Some(ActiveRelayInterrupt::Connected(
+                                                shutdown_handle.clone(),
+                                            ));
+                                    }
+                                    let hs_t0 = Instant::now();
+                                    match env.attempt_tier_handshake(
+                                        selected,
+                                        p_addr,
+                                        hs_to,
+                                        relay_rx_open,
+                                    ) {
+                                        TierHandshakeResult::Ready(sess) => {
+                                            *ready = Some(*sess);
+                                            bg_p2p_cancel.store(true, Ordering::Release);
+                                            break;
+                                        }
+                                        TierHandshakeResult::Fallback(r) => {
+                                            diag.record_stage(
+                                                stage_name_for_transport_label(selected_label),
+                                                "failed",
+                                                elapsed_ms_since(hs_t0),
+                                                Some(r.clone()),
+                                            );
+                                            direct_fail_reasons.push(r);
+                                        }
+                                        TierHandshakeResult::Abort(res) => {
+                                            bg_p2p_cancel.store(true, Ordering::Release);
+                                            return Some(res);
+                                        }
+                                    }
+                                }
                             }
-                            match env.attempt_tier_handshake(selected, p_addr, hs_to, relay_rx_open)
-                            {
-                                TierHandshakeResult::Ready(sess) => {
-                                    *ready = Some(*sess);
-                                    bg_p2p_cancel.store(true, Ordering::Release);
-                                    break;
+                            Err(DirectTierRaceError::FatalMtls(msg)) => {
+                                relay_cancel.store(true, Ordering::Release);
+                                bg_p2p_cancel.store(true, Ordering::Release);
+                                if let Some(h) = relay_hs_shutdown.take() {
+                                    h.shutdown();
                                 }
-                                TierHandshakeResult::Fallback(r) => {
-                                    direct_fail_reasons.push(r);
-                                }
-                                TierHandshakeResult::Abort(res) => {
-                                    bg_p2p_cancel.store(true, Ordering::Release);
-                                    return Some(res);
-                                }
+                                return Some(Err(SessionEnd::fatal(msg)));
+                            }
+                            Err(DirectTierRaceError::Cancelled) => {
+                                direct_rx_slot = None;
+                            }
+                            Err(DirectTierRaceError::NonFatal(reasons)) => {
+                                direct_fail_reasons.extend(reasons);
+                                direct_rx_slot = None;
                             }
                         }
-                    }
-                    Ok(Err(DirectTierRaceError::FatalMtls(msg))) => {
-                        relay_cancel.store(true, Ordering::Release);
-                        bg_p2p_cancel.store(true, Ordering::Release);
-                        if let Some(h) = relay_hs_shutdown.take() {
-                            h.shutdown();
-                        }
-                        return Some(Err(SessionEnd::fatal(msg)));
-                    }
-                    Ok(Err(DirectTierRaceError::Cancelled)) => {
-                        direct_rx_slot = None;
-                    }
-                    Ok(Err(DirectTierRaceError::NonFatal(reasons))) => {
-                        direct_fail_reasons.extend(reasons);
-                        direct_rx_slot = None;
                     }
                     Err(mpsc::TryRecvError::Disconnected) => {
                         direct_rx_slot = None;
@@ -628,6 +781,10 @@ fn race_relay_and_direct_handshakes(
                         relay_hs_rx = Some(hs_rx);
                     }
                     Ok(Err(err_res)) => {
+                        let detail = match &err_res {
+                            Ok(end) | Err(end) => Some(end.reason.clone()),
+                        };
+                        diag.record_stage("relay", "failed", elapsed_ms_since(relay_t0), detail);
                         relay_done_err = Some(err_res);
                         relay_rx_open = false;
                     }
@@ -643,12 +800,27 @@ fn race_relay_and_direct_handshakes(
                     Ok(TierHandshakeResult::Ready(sess)) => {
                         relay_hs_rx = None;
                         relay_hs_shutdown = None;
+                        diag.record_stage("relay", "ok", elapsed_ms_since(relay_t0), None);
                         *ready = Some(*sess);
                         if let Some(pending) = pending_direct.take() {
                             let (up_tx, up_rx) = mpsc::channel();
-                            let _ = up_tx.send(Ok(pending.into_upgrade_candidate(encrypt_c)));
+                            let _ = up_tx.send(BgP2pUpgradeMsg {
+                                outcome: Ok(pending.into_upgrade_candidate(encrypt_c)),
+                                stages: Vec::new(),
+                                fail_reasons: Vec::new(),
+                            });
                             *bg_p2p_upgrade_rx = Some(up_rx);
                         } else if let Some(bg_drx) = direct_rx_slot.take() {
+                            diag.record_stage(
+                                if udp_blocked && can_try_tcp_p2p {
+                                    "tcp_p2p"
+                                } else {
+                                    "udp_p2p"
+                                },
+                                "in_progress",
+                                elapsed_ms_since(direct_started_at),
+                                None,
+                            );
                             *bg_p2p_upgrade_rx = Some(spawn_bg_p2p_upgrade_forwarder(
                                 bg_drx,
                                 encrypt_c,
@@ -661,10 +833,18 @@ fn race_relay_and_direct_handshakes(
                     Ok(TierHandshakeResult::Fallback(r)) => {
                         relay_hs_rx = None;
                         relay_hs_shutdown = None;
+                        diag.record_stage(
+                            "relay",
+                            "failed",
+                            elapsed_ms_since(relay_t0),
+                            Some(r.clone()),
+                        );
                         relay_done_err =
                             Some(Err(SessionEnd::fatal(format!("连接/握手失败: {r}"))));
                         if let Some(pending) = pending_direct.take() {
+                            let selected_label = pending.transport_label;
                             let (selected, p_addr, hs_to) = pending.into_selected_path();
+                            let hs_t0 = Instant::now();
                             match env.attempt_tier_handshake(
                                 selected,
                                 p_addr,
@@ -677,6 +857,12 @@ fn race_relay_and_direct_handshakes(
                                     break;
                                 }
                                 TierHandshakeResult::Fallback(dr) => {
+                                    diag.record_stage(
+                                        stage_name_for_transport_label(selected_label),
+                                        "failed",
+                                        elapsed_ms_since(hs_t0),
+                                        Some(dr.clone()),
+                                    );
                                     direct_fail_reasons.push(dr);
                                 }
                                 TierHandshakeResult::Abort(res) => {
@@ -689,6 +875,14 @@ fn race_relay_and_direct_handshakes(
                     Ok(TierHandshakeResult::Abort(res)) => {
                         relay_hs_rx = None;
                         relay_hs_shutdown = None;
+                        if let Err(ref end) = res {
+                            diag.record_stage(
+                                "relay",
+                                "failed",
+                                elapsed_ms_since(relay_t0),
+                                Some(end.reason.clone()),
+                            );
+                        }
                         bg_p2p_cancel.store(true, Ordering::Release);
                         return Some(res);
                     }
@@ -726,7 +920,7 @@ fn race_relay_and_direct_handshakes(
 }
 
 fn spawn_bg_p2p_upgrade_forwarder(
-    bg_drx: mpsc::Receiver<Result<PendingDirectTransport, DirectTierRaceError>>,
+    bg_drx: mpsc::Receiver<DirectRaceMsg>,
     encrypt_conn: bool,
     bg_c2: Arc<AtomicBool>,
     disc_c2: Arc<AtomicBool>,
@@ -737,17 +931,51 @@ fn spawn_bg_p2p_upgrade_forwarder(
         .spawn(move || {
             while !bg_c2.load(Ordering::Acquire) && !disc_c2.load(Ordering::Acquire) {
                 match bg_drx.recv_timeout(Duration::from_millis(50)) {
-                    Ok(Ok(pending)) => {
-                        let _ = up_tx.send(Ok(pending.into_upgrade_candidate(encrypt_conn)));
+                    Ok(DirectRaceMsg {
+                        outcome: Ok(pending),
+                        stages,
+                        fail_reasons,
+                    }) => {
+                        let _ = up_tx.send(BgP2pUpgradeMsg {
+                            outcome: Ok(pending.into_upgrade_candidate(encrypt_conn)),
+                            stages,
+                            fail_reasons,
+                        });
                         break;
                     }
-                    Ok(Err(DirectTierRaceError::FatalMtls(e))) => {
-                        let _ = up_tx.send(Err(e));
+                    Ok(DirectRaceMsg {
+                        outcome: Err(DirectTierRaceError::FatalMtls(e)),
+                        stages,
+                        mut fail_reasons,
+                    }) => {
+                        fail_reasons.push(e.clone());
+                        let _ = up_tx.send(BgP2pUpgradeMsg {
+                            outcome: Err(e),
+                            stages,
+                            fail_reasons,
+                        });
                         break;
                     }
-                    Ok(Err(DirectTierRaceError::Cancelled)) => break,
-                    Ok(Err(DirectTierRaceError::NonFatal(reasons))) => {
-                        let _ = up_tx.send(Err(reasons.join("；")));
+                    Ok(DirectRaceMsg {
+                        outcome: Err(DirectTierRaceError::Cancelled),
+                        ..
+                    }) => break,
+                    Ok(DirectRaceMsg {
+                        outcome: Err(DirectTierRaceError::NonFatal(reasons)),
+                        stages,
+                        mut fail_reasons,
+                    }) => {
+                        fail_reasons.extend(reasons);
+                        let msg = if fail_reasons.is_empty() {
+                            "直连探测未命中".to_string()
+                        } else {
+                            fail_reasons.join("；")
+                        };
+                        let _ = up_tx.send(BgP2pUpgradeMsg {
+                            outcome: Err(msg),
+                            stages,
+                            fail_reasons,
+                        });
                         break;
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,

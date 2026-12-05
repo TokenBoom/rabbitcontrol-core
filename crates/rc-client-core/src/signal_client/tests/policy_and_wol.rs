@@ -26,6 +26,7 @@ fn allow_remote_control_wire_serialization_and_reconnect_and_legacy_status_fallb
         nat_type: None,
         nat_port_delta: None,
         nat_port_range: None,
+        nat_filtering: None,
         rcp2_v2: true,
         tcp_punch: true,
     })
@@ -59,6 +60,7 @@ fn allow_remote_control_wire_serialization_and_reconnect_and_legacy_status_fallb
         nat_type: None,
         nat_port_delta: None,
         nat_port_range: None,
+        nat_filtering: None,
         rcp2_v2: true,
         tcp_punch: true,
     })
@@ -837,6 +839,7 @@ fn signal_register_attaches_device_hardware_info_and_skips_empty_fields() {
         nat_type: None,
         nat_port_delta: None,
         nat_port_range: None,
+        nat_filtering: None,
         rcp2_v2: true,
         tcp_punch: true,
     })
@@ -878,6 +881,7 @@ fn signal_register_attaches_device_hardware_info_and_skips_empty_fields() {
         nat_type: None,
         nat_port_delta: None,
         nat_port_range: None,
+        nat_filtering: None,
         rcp2_v2: true,
         tcp_punch: true,
     })

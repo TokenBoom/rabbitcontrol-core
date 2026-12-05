@@ -762,3 +762,263 @@ fn prepare_punch_socket_uses_pure_ipv4_for_v4_only_outbound_interface_with_mixed
     );
     assert_eq!(*calls.lock().unwrap(), vec![("en0".to_string(), false)]);
 }
+
+#[test]
+fn collect_peer_base_v4s_dedups_by_ipv4_and_caps_at_4() {
+    use std::net::SocketAddrV4;
+
+    assert_eq!(MAX_PEER_PUBLIC_V4_BASES, 4);
+    let candidates = P2pCandidates {
+        session_id: "dedup-ip-cap".to_string(),
+        peer_public_addr: Some("198.51.100.1:40000".to_string()),
+        peer_public_addrs: vec![
+            "198.51.100.1:40001".to_string(),          // 同 IP 不同端口 -> 去重
+            "[::ffff:198.51.100.1]:40002".to_string(), // IPv4-mapped 同 IP -> 去重
+            "[2001:db8::1]:40003".to_string(),         // IPv6 -> 忽略
+            "192.168.1.10:40004".to_string(),          // 私网 -> 忽略
+            "169.254.1.10:40005".to_string(),          // 链路本地 -> 忽略
+            "203.0.113.2:41000".to_string(),
+            "203.0.113.2:41009".to_string(), // 同 IP 不同端口 -> 去重
+            "203.0.113.3:42000".to_string(),
+            "203.0.113.4:43000".to_string(),
+            "203.0.113.5:44000".to_string(), // 第 5 个出口 -> 超过上限 4 截断
+        ],
+        ..Default::default()
+    };
+
+    let bases = collect_peer_base_v4s(&candidates);
+    assert_eq!(
+        bases,
+        vec![
+            "198.51.100.1:40000".parse::<SocketAddrV4>().unwrap(),
+            "203.0.113.2:41000".parse::<SocketAddrV4>().unwrap(),
+            "203.0.113.3:42000".parse::<SocketAddrV4>().unwrap(),
+            "203.0.113.4:43000".parse::<SocketAddrV4>().unwrap(),
+        ]
+    );
+}
+
+#[test]
+fn single_egress_target_builders_preserve_exact_original_order() {
+    use std::net::IpAddr;
+
+    let base_ip: IpAddr = "198.51.100.10".parse().unwrap();
+    let base_addr = SocketAddr::new(base_ip, 40000);
+
+    // 1) build_narrow_cone_targets: [+1, -1, +2, -2, +3, -3, +4, -4]
+    let c_narrow = P2pCandidates {
+        peer_public_addr: Some(base_addr.to_string()),
+        ..Default::default()
+    };
+    let narrow = build_narrow_cone_targets(&c_narrow, &[], false, 4);
+    assert_eq!(
+        narrow.iter().map(SocketAddr::port).collect::<Vec<_>>(),
+        vec![40001, 39999, 40002, 39998, 40003, 39997, 40004, 39996]
+    );
+
+    // 2) build_seq_scan_targets: 先 k=1..=steps 步进，再 tolerance 邻域
+    let c_seq = P2pCandidates {
+        peer_public_addr: Some(base_addr.to_string()),
+        peer_nat_type: NatType::ApdmSeq,
+        peer_nat_port_delta: Some(3),
+        ..Default::default()
+    };
+    let seq = build_seq_scan_targets(&c_seq, &[], false, 3, 1);
+    assert_eq!(
+        seq.iter().map(SocketAddr::port).collect::<Vec<_>>(),
+        vec![40003, 40006, 40009, 40001, 39999, 40004, 40002]
+    );
+
+    // 3) build_directed_rendezvous_targets: anchor = 40000 + 24*3 = 40072, span = 3
+    let drv = build_directed_rendezvous_targets(&c_seq, 24, 3, false);
+    assert_eq!(
+        drv.iter().map(SocketAddr::port).collect::<Vec<_>>(),
+        vec![40072, 40073, 40074]
+    );
+
+    // 4) build_random_scan_targets & build_predicted_targets: 单出口与 predict_symmetric_ports_in_range_seeded 100% 一致
+    let c_rand = P2pCandidates {
+        peer_public_addr: Some(base_addr.to_string()),
+        peer_nat_type: NatType::ApdmRandom,
+        peer_nat_port_range: Some(PortRangeHint::LinuxEphemeral),
+        ..Default::default()
+    };
+    let expected_rand: Vec<SocketAddr> = crate::nat::predict_symmetric_ports_in_range_seeded(
+        40000,
+        NatType::ApdmRandom,
+        None,
+        Some(PortRangeHint::LinuxEphemeral),
+        CONE_SCAN_BUDGET_PER_WAVE,
+        0,
+    )
+    .into_iter()
+    .map(|p| SocketAddr::new(base_ip, p))
+    .collect();
+    assert_eq!(
+        build_random_scan_targets(&c_rand, &[], false, CONE_SCAN_BUDGET_PER_WAVE),
+        expected_rand
+    );
+    assert_eq!(build_predicted_targets(&c_rand, &[], false), expected_rand);
+}
+
+#[test]
+fn multi_egress_target_builders_cap_budget_and_round_robin_interleave() {
+    use std::net::IpAddr;
+
+    let ip_a: IpAddr = "198.51.100.10".parse().unwrap();
+    let ip_b: IpAddr = "203.0.113.20".parse().unwrap();
+    let base_a = SocketAddr::new(ip_a, 40000);
+    let base_b = SocketAddr::new(ip_b, 50000);
+    let base_targets = vec![base_a, base_b];
+
+    let assert_rr_prefix = |addrs: &[SocketAddr], count: usize, label: &str| {
+        assert!(
+            addrs.len() >= count,
+            "{label}: expected at least {count} targets, got {}",
+            addrs.len()
+        );
+        for (idx, addr) in addrs.iter().take(count).enumerate() {
+            let expected_ip = if idx % 2 == 0 { ip_a } else { ip_b };
+            assert_eq!(
+                addr.ip(),
+                expected_ip,
+                "{label}: index {idx} must alternate Round-Robin"
+            );
+        }
+    };
+
+    // 1) build_random_scan_targets & TwoWaveConeScan (wave1/wave2 均精确交替覆盖两个出口且总预算不翻倍)
+    let c_two_wave = P2pCandidates {
+        session_id: "dual-egress-two-wave".to_string(),
+        peer_public_addr: Some(base_a.to_string()),
+        peer_public_addrs: vec![base_b.to_string(), "198.51.100.10:40099".to_string()],
+        self_nat_type: NatType::ConeVerified,
+        peer_nat_type: NatType::ApdmRandom,
+        peer_nat_port_range: Some(PortRangeHint::LinuxEphemeral),
+        ..Default::default()
+    };
+    let all_random = build_random_scan_targets(
+        &c_two_wave,
+        &base_targets,
+        false,
+        CONE_SCAN_BUDGET_PER_WAVE * 2,
+    );
+    assert_eq!(all_random.len(), CONE_SCAN_BUDGET_PER_WAVE * 2);
+    assert_rr_prefix(&all_random, 20, "build_random_scan_targets");
+
+    match select_punch_strategy(P2pRole::Host, &c_two_wave, &base_targets, false) {
+        PunchStrategy::TwoWaveConeScan {
+            wave1_targets,
+            wave2_targets,
+        } => {
+            assert_eq!(wave1_targets.len(), CONE_SCAN_BUDGET_PER_WAVE);
+            assert_eq!(wave2_targets.len(), CONE_SCAN_BUDGET_PER_WAVE);
+            assert_rr_prefix(&wave1_targets, 20, "TwoWaveConeScan wave1");
+            assert_rr_prefix(&wave2_targets, 20, "TwoWaveConeScan wave2");
+            let w1_a = wave1_targets.iter().filter(|a| a.ip() == ip_a).count();
+            let w1_b = wave1_targets.iter().filter(|a| a.ip() == ip_b).count();
+            let w2_a = wave2_targets.iter().filter(|a| a.ip() == ip_a).count();
+            let w2_b = wave2_targets.iter().filter(|a| a.ip() == ip_b).count();
+            assert!(w1_a.abs_diff(w1_b) <= 1 && w2_a.abs_diff(w2_b) <= 1);
+        }
+        other => panic!("expected TwoWaveConeScan, got {other:?}"),
+    }
+
+    // 2) build_predicted_targets (ApdmRandom / ApdmSeq / Unknown)
+    let pred_rand = build_predicted_targets(&c_two_wave, &base_targets, false);
+    assert_eq!(pred_rand.len(), CONE_SCAN_BUDGET_PER_WAVE);
+    assert_rr_prefix(&pred_rand, 20, "build_predicted_targets(ApdmRandom)");
+
+    let c_seq = P2pCandidates {
+        session_id: "dual-egress-seq".to_string(),
+        peer_public_addr: Some(base_a.to_string()),
+        peer_public_addrs: vec![base_b.to_string()],
+        peer_nat_type: NatType::ApdmSeq,
+        peer_nat_port_delta: Some(3),
+        ..Default::default()
+    };
+    let pred_seq = build_predicted_targets(&c_seq, &base_targets, false);
+    assert!(pred_seq.len() <= 64);
+    assert_eq!(pred_seq.len(), 46);
+    assert_rr_prefix(&pred_seq, 20, "build_predicted_targets(ApdmSeq)");
+
+    let c_unknown = P2pCandidates {
+        peer_nat_type: NatType::Unknown,
+        peer_nat_port_delta: None,
+        ..c_seq.clone()
+    };
+    let pred_unknown = build_predicted_targets(&c_unknown, &base_targets, false);
+    assert_eq!(pred_unknown.len(), 24);
+    assert_rr_prefix(&pred_unknown, 20, "build_predicted_targets(Unknown)");
+
+    // 3) build_seq_scan_targets: 有 delta 封顶 steps + 4*tolerance = 76（且抗漂移 tolerance 邻域不被截断挤出），无 delta 封顶 64
+    let seq_with_delta = build_seq_scan_targets(&c_seq, &base_targets, false, 64, 3);
+    assert_eq!(seq_with_delta.len(), 76);
+    assert_rr_prefix(&seq_with_delta, 20, "build_seq_scan_targets(delta=3)");
+    for tol_addr in [
+        SocketAddr::new(ip_a, 40001),
+        SocketAddr::new(ip_a, 39999),
+        SocketAddr::new(ip_b, 50001),
+        SocketAddr::new(ip_b, 49999),
+    ] {
+        assert!(
+            seq_with_delta.contains(&tol_addr),
+            "multi-egress seq scan must retain tolerance neighbor {tol_addr}"
+        );
+    }
+
+    let c_seq_no_delta = P2pCandidates {
+        peer_nat_port_delta: None,
+        ..c_seq.clone()
+    };
+    let seq_no_delta = build_seq_scan_targets(&c_seq_no_delta, &base_targets, false, 64, 3);
+    assert_eq!(seq_no_delta.len(), 64);
+    assert_rr_prefix(&seq_no_delta, 20, "build_seq_scan_targets(no delta)");
+
+    // 4) build_narrow_cone_targets: 封顶 2 * radius = 64
+    let narrow = build_narrow_cone_targets(&c_seq, &base_targets, false, 32);
+    assert_eq!(narrow.len(), 64);
+    assert_rr_prefix(&narrow, 20, "build_narrow_cone_targets");
+
+    // 5) build_directed_rendezvous_targets:
+    //    - congruence_span = 3（2 出口）：封顶 3，覆盖两个出口 IP
+    //    - congruence_span = 1（|delta| == 1，2 出口与 4 出口）：每个有效出口至少获得 1 个定向会师目标，总量严格 <= 4
+    let drv = build_directed_rendezvous_targets(&c_seq, 24, 3, false);
+    assert_eq!(drv.len(), 3);
+    assert_eq!(
+        drv.iter().map(SocketAddr::ip).collect::<Vec<_>>(),
+        vec![ip_a, ip_b, ip_a]
+    );
+
+    let c_drv_d1_2 = P2pCandidates {
+        peer_nat_port_delta: Some(1),
+        ..c_seq.clone()
+    };
+    let drv_d1_2 = build_directed_rendezvous_targets(&c_drv_d1_2, 24, 1, false);
+    assert_eq!(drv_d1_2.len(), 2);
+    assert_eq!(
+        drv_d1_2.iter().map(SocketAddr::ip).collect::<Vec<_>>(),
+        vec![ip_a, ip_b]
+    );
+
+    let ip_c: IpAddr = "198.51.100.30".parse().unwrap();
+    let ip_d: IpAddr = "203.0.113.40".parse().unwrap();
+    let c_drv_d1_4 = P2pCandidates {
+        peer_public_addr: Some(base_a.to_string()),
+        peer_public_addrs: vec![
+            base_b.to_string(),
+            SocketAddr::new(ip_c, 42000).to_string(),
+            SocketAddr::new(ip_d, 43000).to_string(),
+            "203.0.113.50:44000".to_string(), // 第 5 个出口被 MAX_PEER_PUBLIC_V4_BASES 截断
+        ],
+        peer_nat_type: NatType::ApdmSeq,
+        peer_nat_port_delta: Some(1),
+        ..Default::default()
+    };
+    let drv_d1_4 = build_directed_rendezvous_targets(&c_drv_d1_4, 24, 1, false);
+    assert_eq!(drv_d1_4.len(), 4);
+    assert_eq!(
+        drv_d1_4.iter().map(SocketAddr::ip).collect::<Vec<_>>(),
+        vec![ip_a, ip_b, ip_c, ip_d]
+    );
+}

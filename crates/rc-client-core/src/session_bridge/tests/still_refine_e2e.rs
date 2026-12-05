@@ -191,6 +191,7 @@ fn make_test_session_loop(
         initial_relay_token_consumed: false,
         proxy_active_runtime: false,
         runtime_mode: ConnectionMode::Auto,
+        network_diag: None,
     };
 
     let state = SessionLoopState::from_established(

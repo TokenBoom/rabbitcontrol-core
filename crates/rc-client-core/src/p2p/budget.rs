@@ -87,11 +87,15 @@ impl PunchBudgetConfig {
     }
 
     /// 按双端 NAT 组合选择默认初次打洞预算：
+    /// - 双端均为随机对称 NAT（`ApdmRandom`/`AdmRandom`）返回 [`Self::phase1_only`]（`<= 25 pkts / 60 pps / 0 aux`）；
     /// - 非对称随机对称场景（`Cone/Seq ↔ ApdmRandom/AdmRandom`）返回 [`Self::birthday_asymmetric`]；
     /// - 其余组合返回 [`Self::standard`]。
     pub const fn for_nat_pair(self_nat: NatType, peer_nat: NatType) -> Self {
         let self_rand = self_nat.is_symmetric_random();
         let peer_rand = peer_nat.is_symmetric_random();
+        if self_rand && peer_rand {
+            return Self::phase1_only();
+        }
         let self_cone_or_seq = self_nat.is_cone() || self_nat.is_symmetric_seq();
         let peer_cone_or_seq = peer_nat.is_cone() || peer_nat.is_symmetric_seq();
         if (self_rand && peer_cone_or_seq) || (self_cone_or_seq && peer_rand) {
@@ -143,6 +147,27 @@ impl PunchBudgetConfig {
             max_aux_sockets: 0,
             max_total_pkts: 25,
             max_duration: None,
+        }
+    }
+
+    /// 对两份预算配置逐字段取交集上限（较严格者生效），用于对外部传入的大预算施加硬封顶。
+    pub fn min_with(self, cap: Self) -> Self {
+        let max_duration = match (self.max_duration, cap.max_duration) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        Self {
+            phase1_max_pps: self.phase1_max_pps.min(cap.phase1_max_pps),
+            phase1_max_aux: self.phase1_max_aux.min(cap.phase1_max_aux),
+            max_phase1_pkts: self.max_phase1_pkts.min(cap.max_phase1_pkts),
+            phase2a_max_pps: self.phase2a_max_pps.min(cap.phase2a_max_pps),
+            phase2a_max_aux: self.phase2a_max_aux.min(cap.phase2a_max_aux),
+            phase2b_max_pps: self.phase2b_max_pps.min(cap.phase2b_max_pps),
+            max_aux_sockets: self.max_aux_sockets.min(cap.max_aux_sockets),
+            max_total_pkts: self.max_total_pkts.min(cap.max_total_pkts),
+            max_duration,
         }
     }
 
@@ -334,16 +359,24 @@ impl SharedPunchRateBudget {
         )
     }
 
-    /// 为已通过校验的对端响应包申请立即 Ack 连发配额：
-    /// 同时受 `max_total_pkts` 与每秒反应式 PPS 封顶（`config.max_pps() + REACTIVE_ACK_HEADROOM`）约束，
-    /// 既防止主动探测占满每秒配额后饿死收尾握手，也杜绝反应式回包在 1ms 内打穿 `light_reprobe` PPS 上限。
-    pub(super) fn try_take_reactive_ack_packets(&self, n: u32, now: Instant) -> u32 {
+    /// 为已通过校验的对端响应包申请立即 Ack 连发配额，并额外受调用方 `max_pps_cap` 与 `max_total_cap` 交集封顶：
+    /// 同时受 `min(config.max_total_pkts, max_total_cap)` 与每秒反应式 PPS 封顶
+    /// （`min(config.max_pps(), max_pps_cap) + REACTIVE_ACK_HEADROOM`）约束，
+    /// 既防止主动探测占满每秒配额后饿死收尾握手，也杜绝外部大共享预算绕过双随机对称 `25 pkts / 60 pps` 硬顶。
+    pub(super) fn try_take_reactive_ack_packets_capped(
+        &self,
+        n: u32,
+        max_pps_cap: u32,
+        max_total_cap: u32,
+        now: Instant,
+    ) -> u32 {
         if n == 0 {
             return 0;
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let max_pps = self.config.max_pps();
-        if max_pps == 0 || self.config.max_total_pkts == 0 {
+        let max_pps = self.config.max_pps().min(max_pps_cap);
+        let max_total = self.config.max_total_pkts.min(max_total_cap);
+        if max_pps == 0 || max_total == 0 {
             inner.capped = true;
             return 0;
         }
@@ -358,7 +391,7 @@ impl SharedPunchRateBudget {
         }
         let reactive_sec_ceiling = max_pps.saturating_add(REACTIVE_ACK_HEADROOM);
         let avail_sec = reactive_sec_ceiling.saturating_sub(inner.sec_window_pkts);
-        let avail_total = self.config.max_total_pkts.saturating_sub(inner.total_pkts);
+        let avail_total = max_total.saturating_sub(inner.total_pkts);
         let granted = n.min(avail_sec).min(avail_total);
         if granted > 0 {
             inner.total_pkts = inner.total_pkts.saturating_add(granted);
@@ -371,6 +404,14 @@ impl SharedPunchRateBudget {
             inner.capped = true;
         }
         granted
+    }
+
+    /// 为已通过校验的对端响应包申请立即 Ack 连发配额：
+    /// 同时受 `max_total_pkts` 与每秒反应式 PPS 封顶（`config.max_pps() + REACTIVE_ACK_HEADROOM`）约束，
+    /// 既防止主动探测占满每秒配额后饿死收尾握手，也杜绝反应式回包在 1ms 内打穿 `light_reprobe` PPS 上限。
+    #[cfg(test)]
+    pub(super) fn try_take_reactive_ack_packets(&self, n: u32, now: Instant) -> u32 {
+        self.try_take_reactive_ack_packets_capped(n, u32::MAX, u32::MAX, now)
     }
 
     /// 当本地内核直接拒绝发包（如无 IPv6 路由导致的 `ENETUNREACH` / `EHOSTUNREACH` / `EHOSTDOWN`）且报文未离开网卡时，

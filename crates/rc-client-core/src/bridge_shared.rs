@@ -328,6 +328,83 @@ pub(crate) fn probe_ephemeral_tcp_port() -> Option<u16> {
         .filter(|&p| p != 0)
 }
 
+/// 合并并去重主公网地址与双栈公网地址列表（自动规范化 `SocketAddr`）。
+pub(crate) fn merge_public_addrs(primary: Option<&str>, addrs: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in primary.into_iter().chain(addrs.iter().map(String::as_str)) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let normalized = trimmed
+            .parse::<SocketAddr>()
+            .map(|s| crate::nat::canonicalize_socket_addr(s).to_string())
+            .unwrap_or_else(|_| trimmed.to_string());
+        if !out.contains(&normalized) {
+            out.push(normalized);
+        }
+    }
+    out
+}
+
+fn has_global_unicast_ipv6_addr(addrs: &[String]) -> bool {
+    addrs.iter().any(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let ip = if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+            if sock.port() == 0 {
+                return false;
+            }
+            sock.ip()
+        } else if let Ok(ip) = trimmed.parse::<IpAddr>() {
+            ip
+        } else {
+            return false;
+        };
+        match crate::nat::canonicalize_ip(ip) {
+            IpAddr::V6(v6) => crate::nat::is_global_unicast_ipv6(v6),
+            IpAddr::V4(_) => false,
+        }
+    })
+}
+
+/// 严格两端对称的高速直连判定（仅依赖双方在 `PunchCoord` 中完全一致的公网候选列表）：
+/// 当且仅当双端同时存在全球单播 IPv6 候选，或双方处于同一公网站点（IPv4 `/32` 或 IPv6 `/64`）时返回 `true`。
+pub fn has_symmetric_fast_direct(
+    self_public_addrs: &[String],
+    peer_public_addrs: &[String],
+) -> bool {
+    if has_global_unicast_ipv6_addr(self_public_addrs)
+        && has_global_unicast_ipv6_addr(peer_public_addrs)
+    {
+        return true;
+    }
+    let self_refs: Vec<&str> = self_public_addrs.iter().map(String::as_str).collect();
+    let peer_refs: Vec<&str> = peer_public_addrs.iter().map(String::as_str).collect();
+    crate::nat::same_public_site_any(&self_refs, &peer_refs) == Some(true)
+}
+
+/// 计算控制端与被控端严格对称的 `Relay-first` 领先等待窗口：
+/// - 若无对称高速直连路径（`!has_symmetric_fast_direct`），且双端均为随机对称 NAT 或任一端为 `UdpBlocked`，
+///   将领先窗收口至 `min(server_hint_ms.unwrap_or(400), 100).clamp(50, 5_000)`（默认 `100ms`）；
+/// - 其余常规组合维持服务端下发值 `server_hint_ms.unwrap_or(400).clamp(50, 5_000)`（默认 `400ms`）。
+pub fn effective_relay_fallback_delay(
+    server_hint_ms: Option<u16>,
+    self_nat: crate::nat::NatType,
+    peer_nat: crate::nat::NatType,
+    has_symmetric_fast_direct: bool,
+) -> std::time::Duration {
+    let raw_ms = u64::from(server_hint_ms.unwrap_or(400));
+    let fast_relay = !has_symmetric_fast_direct
+        && ((self_nat.is_symmetric_random() && peer_nat.is_symmetric_random())
+            || self_nat == crate::nat::NatType::UdpBlocked
+            || peer_nat == crate::nat::NatType::UdpBlocked);
+    let effective_ms = if fast_relay { raw_ms.min(100) } else { raw_ms };
+    std::time::Duration::from_millis(effective_ms.clamp(50, 5_000))
+}
+
 #[cfg(test)]
 #[path = "bridge_shared_tests.rs"]
 mod tests;

@@ -12,7 +12,7 @@ use crate::nat::{canonicalize_socket_addr, NatType};
 
 use super::budget::{PeerPunchCooldown, PunchBudgetConfig, PunchTelemetry, SharedPunchRateBudget};
 use super::codec::{
-    filter_double_random_direct_targets, has_global_v6_or_explicit_lan, parse_candidate_addrs,
+    has_fast_direct_for_double_random, has_global_v6_or_explicit_lan, parse_candidate_addrs,
     PunchAuthMode,
 };
 use super::punch_loop::{
@@ -126,7 +126,7 @@ pub(super) fn punch_udp_pair_with_lease_diagnosed(
         }));
     }
 
-    let mut all_targets = parse_candidate_addrs(candidates);
+    let all_targets = parse_candidate_addrs(candidates);
     if all_targets.is_empty() {
         let cause = P2pFailCause::NoCandidates;
         emit_udp_done_log(
@@ -167,28 +167,11 @@ pub(super) fn punch_udp_pair_with_lease_diagnosed(
     }
     let both_symmetric_random = candidates.self_nat_type.is_symmetric_random()
         && candidates.peer_nat_type.is_symmetric_random();
-    if both_symmetric_random {
-        let direct_targets = filter_double_random_direct_targets(candidates, &all_targets);
-        if direct_targets.is_empty() {
-            let cause = P2pFailCause::NoRxBlackhole;
-            emit_udp_done_log(
-                role,
-                candidates,
-                cause,
-                start.elapsed(),
-                &pre_telemetry,
-                None,
-            );
-            return Err(Box::new(PunchFailure {
-                message: "双端均为随机对称 NAT，跳过 UDP 打洞直接回退中继".to_string(),
-                telemetry: pre_telemetry,
-                cause,
-            }));
-        }
-        // 双随机对称 NAT 仅保留全球单播 IPv6 与非公网 IPv4 LAN/私网兜底候选做短窗直连探测，
-        // 剔除无望公网 IPv4，彻底消除 594 包无效端口扫描。
-        all_targets = direct_targets;
-    }
+    let has_fast_direct = if both_symmetric_random {
+        has_fast_direct_for_double_random(candidates, &all_targets)
+    } else {
+        false
+    };
 
     let budget = match candidates.budget {
         Some(ref shared) => Arc::clone(shared),
@@ -204,8 +187,19 @@ pub(super) fn punch_udp_pair_with_lease_diagnosed(
             Arc::new(SharedPunchRateBudget::new(cfg))
         }
     };
-    let budget_cfg = budget.config();
-    let effective_timeout = clamp_punch_timeout(candidates, timeout, budget_cfg.max_duration);
+    // 双端随机对称 NAT 无论是否由外部传入共享预算（如 light_reprobe 80 / network_change_reprobe 180），
+    // 均强制与 phase1_only() 取交集硬顶（<= 25 pkts / <= 60 pps / 0 aux），彻底杜绝绕过发包风暴。
+    let budget_cfg = if both_symmetric_random {
+        budget.config().min_with(PunchBudgetConfig::phase1_only())
+    } else {
+        budget.config()
+    };
+    let effective_timeout = clamp_punch_timeout(
+        candidates,
+        timeout,
+        budget_cfg.max_duration,
+        has_fast_direct,
+    );
     let deadline = start + effective_timeout;
 
     // 必须在 wait_start_after_delay 之前先绑定本地打洞套接字：
@@ -401,7 +395,7 @@ pub(super) fn punch_udp_pair_with_lease_diagnosed(
             &mut state.confirmed_peer,
             &mut state.peer_sender_nonce,
             &mut state.valid_rx_count,
-            Some(&budget),
+            Some((&budget, &ctx.budget_cfg)),
             Some(&mut state.telemetry),
             &mut socket_ref,
         ) {
