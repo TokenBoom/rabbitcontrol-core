@@ -555,7 +555,7 @@ fn connect_direct_ip_session(
         )));
     }
 
-    // ── 自定义 connect 工厂：每次建连/重连均丢弃旧端点并重新绑定 `0.0.0.0:0`（避免切网后旧 UDP 套接字失效） ──
+    // ── 自定义 connect 工厂：每次建连/重连均丢弃旧端点并按目标地址族重新绑定 `[::]:0` / `0.0.0.0:0`（避免切网后旧 UDP 套接字失效） ──
     {
         let peer_addr = cfg.connect_addr;
         let pending = Arc::clone(&env.pending_control);
@@ -576,12 +576,16 @@ fn connect_direct_ip_session(
                 });
             }
             let identity = Identity::from_pem(DEV_CERT_PEM, DEV_KEY_PEM)?;
+            let target_peer = crate::nat::canonicalize_socket_addr(peer_addr);
+            let local_addr = if target_peer.is_ipv6() {
+                SocketAddr::from(([0u16; 8], 0))
+            } else {
+                SocketAddr::from(([0u8; 4], 0))
+            };
             let net = NetConfig {
                 role: Role::Controller,
-                local_addr: "0.0.0.0:0"
-                    .parse()
-                    .expect("0.0.0.0:0 is a valid socket addr"),
-                peer_addr: Some(peer_addr),
+                local_addr,
+                peer_addr: Some(target_peer),
                 mtu: rc_session::DEFAULT_SESSION_MTU,
             };
             let endpoint = QuicEndpoint::new(&net, &identity)?;
@@ -593,7 +597,7 @@ fn connect_direct_ip_session(
             }
             let transport = if let Some(ref mtls_cfg) = direct_mtls {
                 let t = endpoint.connect_mtls_cancelable(
-                    peer_addr,
+                    target_peer,
                     mtls_cfg,
                     "",
                     Duration::from_secs(10),
@@ -605,7 +609,7 @@ fn connect_direct_ip_session(
             } else {
                 let certs = Identity::certs_from_pem(dev_server_cert_pem())?;
                 endpoint.connect_cancelable(
-                    peer_addr,
+                    target_peer,
                     &certs,
                     DEV_SERVER_NAME,
                     Duration::from_secs(10),

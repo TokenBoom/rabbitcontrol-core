@@ -57,6 +57,7 @@ pub(super) const RELAY_READ_POLL_TIMEOUT: Duration = Duration::from_millis(50);
 /// 握手期间轮询取消标志的切片上限（<= 100ms）。
 pub(super) const HANDSHAKE_POLL_SLICE: Duration = Duration::from_millis(50);
 /// 多候选地址拨号时的单地址最小超时预算。
+#[cfg(test)]
 pub(super) const MIN_ADDR_TIMEOUT: Duration = Duration::from_millis(250);
 /// TCP Keepalive 空闲探测时间（10s）。
 pub(super) const KEEPALIVE_IDLE: Duration = Duration::from_secs(10);

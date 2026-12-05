@@ -178,8 +178,8 @@ impl SignalClientHandle {
         } else {
             self.shared.trigger_lightweight_probe_refresh();
             let nonce = random_hex(8);
-            let local_udp_port = self.shared.local_udp_port.load(Ordering::Acquire);
-            let local_udp_is_ipv6 = self.shared.local_udp_is_ipv6.load(Ordering::Acquire);
+            let (local_udp_port, local_udp_families) =
+                self.shared.snapshot_local_udp_port_and_families();
             let (nat_type, nat_port_delta, nat_port_range) = self.shared.current_nat_wire_fields();
             let connection_mode = connection_mode
                 .map(str::trim)
@@ -191,7 +191,7 @@ impl SignalClientHandle {
                 lan_addrs: self.shared.current_effective_lan_addrs(
                     &self.shared.lan_addrs,
                     local_udp_port,
-                    local_udp_is_ipv6,
+                    local_udp_families,
                 ),
                 nonce,
                 nat_type,

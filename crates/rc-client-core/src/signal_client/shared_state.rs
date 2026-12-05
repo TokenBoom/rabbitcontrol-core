@@ -14,7 +14,7 @@ use crate::server_config::{
 };
 use crate::upnp::{UpnpMappingLease, UpnpStatus};
 
-use super::addr::effective_lan_addrs;
+use super::addr::{effective_lan_addrs, UdpAddressFamilies};
 use super::transport::SignalWriter;
 use super::types::{
     ActiveControllerSummary, ConnectCancelEvent, DeviceStatusEvent, DeviceWolCapabilityEvent,
@@ -93,8 +93,8 @@ pub(super) struct SharedState {
     pub(super) last_timeout_reconnect: Mutex<Option<Instant>>,
     /// 持久化 UDP `RCSP` 探测套接字的本地端口（0 表示未绑定）。
     pub(super) local_udp_port: AtomicU16,
-    /// 持久化 UDP `RCSP` 探测套接字是否绑定在 IPv6 地址族（仅在 `local_udp_port != 0` 时有效）。
-    pub(super) local_udp_is_ipv6: AtomicBool,
+    /// 持久化 UDP `RCSP` 探测套接字实际支持的地址族能力位掩码（`UdpAddressFamilies::bits()`）。
+    pub(super) local_udp_families: AtomicU8,
     /// 持久化 UDP `RCSP` 探测套接字绑定的物理出向网卡（`None` 表示跟随系统默认路由）。
     pub(super) local_udp_outbound_interface: Mutex<Option<crate::net_iface::LocalInterface>>,
     /// 本端经 `RCSP`/`RCSA` 探测分类出的 NAT 画像与双栈观测公网端点。
@@ -265,7 +265,7 @@ impl SharedState {
             last_server_activity: Mutex::new(None),
             last_timeout_reconnect: Mutex::new(None),
             local_udp_port: AtomicU16::new(0),
-            local_udp_is_ipv6: AtomicBool::new(false),
+            local_udp_families: AtomicU8::new(UdpAddressFamilies::NONE.bits()),
             local_udp_outbound_interface: Mutex::new(None),
             nat_profile: Mutex::new(NatProfile::default()),
             rtt_ms: Mutex::new(None),
@@ -647,7 +647,8 @@ impl SharedState {
         // 先归零局部端口/网卡回退字段，再摘除并关闭旧 UDP 探针（释锁后再调用 close 防嵌套锁），
         // 确保并发 `snapshot_local_udp_binding()` 在探针关闭瞬间绝不会回落读取到陈旧的 `(port, iface)`。
         self.local_udp_port.store(0, Ordering::Release);
-        self.local_udp_is_ipv6.store(false, Ordering::Release);
+        self.local_udp_families
+            .store(UdpAddressFamilies::NONE.bits(), Ordering::Release);
         self.set_local_udp_outbound_interface(None);
         let old_probe = self
             .active_probe
@@ -737,11 +738,16 @@ impl SharedState {
             .unwrap_or_else(|e| e.into_inner()) = iface;
     }
 
-    /// 原子快照当前持久化 UDP 探测套接字的 `(local_udp_port, outbound_interface)`：
-    /// 优先从同一活跃 `UdpProbeSlot` 一次性读取，避免切网或 `OverlayVpn` 升级时出现端口与网卡撕裂。
-    pub(super) fn snapshot_local_udp_binding(
+    /// 原子快照当前持久化 UDP 探测套接字的 `(local_udp_port, families, outbound_interface)`：
+    /// 优先从同一活跃 `UdpProbeSlot` 一次性读取（包含 `SlotPortHold::drop` 重绑后的最新双栈能力），
+    /// 避免切网、`OverlayVpn` 升级或重绑回退时出现端口、地址族与网卡撕裂或陈旧。
+    pub(super) fn snapshot_local_udp_binding_with_families(
         &self,
-    ) -> (Option<u16>, Option<crate::net_iface::LocalInterface>) {
+    ) -> (
+        Option<u16>,
+        UdpAddressFamilies,
+        Option<crate::net_iface::LocalInterface>,
+    ) {
         let probe = self
             .active_probe
             .lock()
@@ -751,20 +757,39 @@ impl SharedState {
             if !p.slot.is_closed() {
                 let port = p.local_port();
                 if port != 0 {
-                    return (Some(port), p.outbound_interface().cloned());
+                    return (
+                        Some(port),
+                        p.address_families(),
+                        p.outbound_interface().cloned(),
+                    );
                 }
-                return (None, None);
+                return (None, UdpAddressFamilies::NONE, None);
             }
         }
         let local_port = self.local_udp_port.load(Ordering::Acquire);
         if local_port != 0 {
             (
                 Some(local_port),
+                self.local_udp_families(),
                 self.current_local_udp_outbound_interface(),
             )
         } else {
-            (None, None)
+            (None, UdpAddressFamilies::NONE, None)
         }
+    }
+
+    pub(super) fn snapshot_local_udp_port_and_families(&self) -> (u16, UdpAddressFamilies) {
+        let (port_opt, families, _) = self.snapshot_local_udp_binding_with_families();
+        (port_opt.unwrap_or(0), families)
+    }
+
+    /// 原子快照当前持久化 UDP 探测套接字的 `(local_udp_port, outbound_interface)`：
+    /// 优先从同一活跃 `UdpProbeSlot` 一次性读取，避免切网或 `OverlayVpn` 升级时出现端口与网卡撕裂。
+    pub(super) fn snapshot_local_udp_binding(
+        &self,
+    ) -> (Option<u16>, Option<crate::net_iface::LocalInterface>) {
+        let (port_opt, _, iface) = self.snapshot_local_udp_binding_with_families();
+        (port_opt, iface)
     }
 
     pub(super) fn current_nat_wire_fields(
@@ -797,15 +822,10 @@ impl SharedState {
         *self.rtt_ms.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(super) fn observed_public_addr_matching(
-        &self,
+    pub(super) fn observed_public_addr_matching_profile(
+        profile: &NatProfile,
         peer_public_addr: Option<&str>,
     ) -> Option<String> {
-        let profile = self
-            .nat_profile
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
         let peer_is_v6 = peer_public_addr
             .and_then(|s| s.trim().parse::<SocketAddr>().ok())
             .map(canonicalize_socket_addr)
@@ -815,7 +835,7 @@ impl SharedState {
         } else {
             profile.public_v4.or(profile.public_v6)
         }
-        .map(|a| a.to_string())
+        .map(|a| canonicalize_socket_addr(a).to_string())
     }
 
     pub(super) fn refresh_probe_and_recover_if_blocked(
@@ -979,13 +999,25 @@ impl SharedState {
         self.shutdown_active_socket();
     }
 
+    pub(super) fn local_udp_families(&self) -> UdpAddressFamilies {
+        UdpAddressFamilies::from_bits(self.local_udp_families.load(Ordering::Acquire))
+    }
+
+    pub(super) fn set_local_udp_families(&self, families: UdpAddressFamilies) {
+        self.local_udp_families
+            .store(families.bits(), Ordering::Release);
+    }
+
     pub(super) fn current_local_lan_addrs_for_port(
         &self,
         static_lan_addrs: &[String],
         port: u16,
-        is_ipv6: bool,
+        families: UdpAddressFamilies,
     ) -> Vec<String> {
-        if port == 0 || self.proxy_active.load(Ordering::Acquire) {
+        if port == 0
+            || families == UdpAddressFamilies::NONE
+            || self.proxy_active.load(Ordering::Acquire)
+        {
             return Vec::new();
         }
         let allow_loopback = self.server_is_loopback.load(Ordering::Acquire);
@@ -997,7 +1029,7 @@ impl SharedState {
                 .clone();
             let local_ips = crate::lan_discovery::detect_local_interface_ips_for_targets(&targets);
             let mut combined: Vec<String> = Vec::new();
-            if !is_ipv6 {
+            if families.supports_v4() {
                 for ip in local_ips.ipv4s {
                     let s = ip.to_string();
                     if !combined.contains(&s) {
@@ -1005,10 +1037,16 @@ impl SharedState {
                     }
                 }
             }
-            for v6 in local_ips.global_ipv6s {
-                let s = v6.to_string();
-                if !combined.contains(&s) {
-                    combined.push(s);
+            if families.supports_v6() {
+                for v6 in local_ips
+                    .global_ipv6s
+                    .into_iter()
+                    .chain(local_ips.ula_ipv6s)
+                {
+                    let s = v6.to_string();
+                    if !combined.contains(&s) {
+                        combined.push(s);
+                    }
                 }
             }
             for raw in static_lan_addrs {
@@ -1016,9 +1054,9 @@ impl SharedState {
                     combined.push(raw.clone());
                 }
             }
-            effective_lan_addrs(&combined, port, is_ipv6, allow_loopback)
+            effective_lan_addrs(&combined, port, families, allow_loopback)
         } else {
-            effective_lan_addrs(static_lan_addrs, port, is_ipv6, allow_loopback)
+            effective_lan_addrs(static_lan_addrs, port, families, allow_loopback)
         }
     }
 
@@ -1026,15 +1064,18 @@ impl SharedState {
         &self,
         static_lan_addrs: &[String],
         local_udp_port: u16,
-        local_udp_is_ipv6: bool,
+        families: UdpAddressFamilies,
     ) -> Vec<String> {
-        let mut out = self.current_local_lan_addrs_for_port(
-            static_lan_addrs,
-            local_udp_port,
-            local_udp_is_ipv6,
-        );
-        if out.is_empty() && (local_udp_port == 0 || self.proxy_active.load(Ordering::Acquire)) {
-            return out;
+        if local_udp_port == 0
+            || families == UdpAddressFamilies::NONE
+            || self.proxy_active.load(Ordering::Acquire)
+        {
+            return Vec::new();
+        }
+        let mut out =
+            self.current_local_lan_addrs_for_port(static_lan_addrs, local_udp_port, families);
+        if self.proxy_active.load(Ordering::Acquire) {
+            return Vec::new();
         }
 
         let upnp_ext = self
@@ -1045,20 +1086,24 @@ impl SharedState {
         if let Some(ext) = upnp_ext {
             let trimmed = ext.trim();
             let allow_family = if let Ok(sock) = trimmed.parse::<SocketAddr>() {
-                match sock {
-                    SocketAddr::V4(_) => !local_udp_is_ipv6,
-                    SocketAddr::V6(v6) => is_global_unicast_ipv6(*v6.ip()),
+                match canonicalize_socket_addr(sock) {
+                    SocketAddr::V4(_) => families.supports_v4(),
+                    SocketAddr::V6(v6) => {
+                        families.supports_v6() && is_global_unicast_ipv6(*v6.ip())
+                    }
                 }
             } else {
-                !local_udp_is_ipv6
+                families.supports_v4()
             };
             if allow_family
                 && !trimmed.is_empty()
                 && trimmed.len() <= MAX_LAN_ADDR_BYTES
                 && trimmed.bytes().all(|b| b.is_ascii_graphic())
                 && !out.iter().any(|existing| existing == trimmed)
-                && out.len() < MAX_LAN_ADDRS
             {
+                if out.len() >= MAX_LAN_ADDRS {
+                    out.pop();
+                }
                 out.push(trimmed.to_string());
             }
         }

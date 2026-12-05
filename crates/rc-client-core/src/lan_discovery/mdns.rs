@@ -23,6 +23,10 @@ pub const MDNS_DOMAIN: &str = "local.";
 /// 标准 IPv4 mDNS 多播地址（RFC 6762）。
 pub const MDNS_MULTICAST_ADDR: std::net::Ipv4Addr = std::net::Ipv4Addr::new(224, 0, 0, 251);
 
+/// 标准 mDNS IPv6 多播组地址（RFC 6762：`ff02::fb`）。
+pub const MDNS_MULTICAST_V6_ADDR: std::net::Ipv6Addr =
+    std::net::Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0x00fb);
+
 /// 标准 mDNS UDP 端口（RFC 6762）。
 pub const MDNS_PORT: u16 = 5353;
 

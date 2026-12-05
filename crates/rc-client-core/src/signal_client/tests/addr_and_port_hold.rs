@@ -228,29 +228,47 @@ fn effective_lan_addrs_rewrites_ports_to_local_udp_port() {
         "192.168.1.10:9901".to_string(),
         "[::ffff:192.168.1.10]:9901".to_string(), // IPv4-mapped 去重
         "10.0.0.5".to_string(),                   // 裸 IPv4 补全端口
-        "[fd00::1]:9901".to_string(),             // IPv6 改写端口
+        "[fd00::1]:9901".to_string(),             // ULA IPv6 改写端口
+        "[240e:3b0:1::5]:9901".to_string(),       // GUA IPv6 改写端口
     ];
-    // H4: local_udp_port == 0 时必须返回空列表，绝不泄漏 :9901 作为打洞候选
+    // H4: local_udp_port == 0 或 NONE 时必须返回空列表，绝不泄漏 :9901 作为打洞候选
     assert!(
-        effective_lan_addrs(&raw, 0, false, false).is_empty(),
+        effective_lan_addrs(&raw, 0, UdpAddressFamilies::V4, false).is_empty(),
         "local_udp_port == 0 must return empty lan_addrs (IPv4)"
     );
     assert!(
-        effective_lan_addrs(&raw, 0, true, false).is_empty(),
+        effective_lan_addrs(&raw, 0, UdpAddressFamilies::V6, false).is_empty(),
         "local_udp_port == 0 must return empty lan_addrs (IPv6)"
     );
-    // H3: IPv4 探测套接字仅改写并上报 IPv4 LAN 地址（自动去重 ::ffff: 并跳过 IPv6）
+    assert!(
+        effective_lan_addrs(&raw, 54321, UdpAddressFamilies::NONE, false).is_empty(),
+        "UdpAddressFamilies::NONE must return empty lan_addrs"
+    );
+    // 纯 IPv4 套接字仅上报 IPv4（自动去重 ::ffff: 并跳过 IPv6）
     assert_eq!(
-        effective_lan_addrs(&raw, 54321, false, false),
+        effective_lan_addrs(&raw, 54321, UdpAddressFamilies::V4, false),
         vec![
             "192.168.1.10:54321".to_string(),
             "10.0.0.5:54321".to_string(),
         ]
     );
-    // H3: IPv6 探测套接字仅改写并上报 IPv6 LAN 地址（跳过 IPv4）
+    // 纯 IPv6 套接字仅上报 IPv6（GUA 优先于 ULA）
     assert_eq!(
-        effective_lan_addrs(&raw, 54321, true, false),
-        vec!["[fd00::1]:54321".to_string()]
+        effective_lan_addrs(&raw, 54321, UdpAddressFamilies::V6, false),
+        vec![
+            "[240e:3b0:1::5]:54321".to_string(),
+            "[fd00::1]:54321".to_string(),
+        ]
+    );
+    // 双栈套接字同时保留 IPv4 + GUA IPv6 + ULA IPv6，且严格按 IPv4 -> GUA -> ULA 排序
+    assert_eq!(
+        effective_lan_addrs(&raw, 54321, UdpAddressFamilies::DUAL, false),
+        vec![
+            "192.168.1.10:54321".to_string(),
+            "10.0.0.5:54321".to_string(),
+            "[240e:3b0:1::5]:54321".to_string(),
+            "[fd00::1]:54321".to_string(),
+        ]
     );
 }
 
@@ -266,11 +284,11 @@ fn effective_lan_addrs_filters_unusable_and_gates_loopback() {
         "192.168.1.10:9901".to_string(),
     ];
     assert_eq!(
-        effective_lan_addrs(&raw_v4, 41000, false, false),
+        effective_lan_addrs(&raw_v4, 41000, UdpAddressFamilies::V4, false),
         vec!["192.168.1.10:41000".to_string()]
     );
     assert_eq!(
-        effective_lan_addrs(&raw_v4, 41000, false, true),
+        effective_lan_addrs(&raw_v4, 41000, UdpAddressFamilies::V4, true),
         vec![
             "127.0.0.1:41000".to_string(),
             "192.168.1.10:41000".to_string(),
@@ -285,12 +303,12 @@ fn effective_lan_addrs_filters_unusable_and_gates_loopback() {
         "[fd00::2]:9901".to_string(),
     ];
     assert_eq!(
-        effective_lan_addrs(&raw_v6, 41000, true, false),
+        effective_lan_addrs(&raw_v6, 41000, UdpAddressFamilies::V6, false),
         vec!["[fd00::2]:41000".to_string()]
     );
     assert_eq!(
-        effective_lan_addrs(&raw_v6, 41000, true, true),
-        vec!["[::1]:41000".to_string(), "[fd00::2]:41000".to_string(),]
+        effective_lan_addrs(&raw_v6, 41000, UdpAddressFamilies::V6, true),
+        vec!["[::1]:41000".to_string(), "[fd00::2]:41000".to_string()]
     );
 }
 
@@ -344,7 +362,7 @@ fn shared_state_current_effective_lan_addrs_and_clear_active_writer() {
         last_server_activity: Mutex::new(None),
         last_timeout_reconnect: Mutex::new(None),
         local_udp_port: AtomicU16::new(50000),
-        local_udp_is_ipv6: AtomicBool::new(false),
+        local_udp_families: AtomicU8::new(UdpAddressFamilies::DUAL.bits()),
         local_udp_outbound_interface: Mutex::new(None),
         nat_profile: Mutex::new(NatProfile::default()),
         rtt_ms: Mutex::new(None),
@@ -387,20 +405,20 @@ fn shared_state_current_effective_lan_addrs_and_clear_active_writer() {
     // dynamic_lan_discovery == false 时仅返回静态筛选结果；server_is_loopback == true 时放行 127.0.0.1
     let static_only = make_shared(false);
     assert!(static_only
-        .current_effective_lan_addrs(&static_addrs, 0, false)
+        .current_effective_lan_addrs(&static_addrs, 0, UdpAddressFamilies::V4)
         .is_empty());
     assert_eq!(
-        static_only.current_effective_lan_addrs(&static_addrs, 50000, false),
+        static_only.current_effective_lan_addrs(&static_addrs, 50000, UdpAddressFamilies::V4),
         vec![
             "127.0.0.1:50000".to_string(),
             "203.0.113.50:50000".to_string(),
         ]
     );
 
-    // clear_active_writer 必须重置 local_udp_port / local_udp_is_ipv6 / server_is_loopback 与 connected_probe_targets
+    // clear_active_writer 必须重置 local_udp_port / local_udp_families / server_is_loopback 与 connected_probe_targets
     static_only.clear_active_writer();
     assert_eq!(static_only.local_udp_port.load(Ordering::Acquire), 0);
-    assert!(!static_only.local_udp_is_ipv6.load(Ordering::Acquire));
+    assert_eq!(static_only.local_udp_families(), UdpAddressFamilies::NONE);
     assert!(!static_only.server_is_loopback.load(Ordering::Acquire));
     assert!(static_only
         .connected_probe_targets
@@ -408,18 +426,18 @@ fn shared_state_current_effective_lan_addrs_and_clear_active_writer() {
         .unwrap()
         .is_empty());
     assert_eq!(
-        static_only.current_effective_lan_addrs(&static_addrs, 50000, false),
+        static_only.current_effective_lan_addrs(&static_addrs, 50000, UdpAddressFamilies::V4),
         vec!["203.0.113.50:50000".to_string()]
     );
 
-    // dynamic_lan_discovery == true 时，IPv4 会将动态探测 IP 前置于静态地址（若有可用路由），IPv6 则不前置 IPv4
+    // dynamic_lan_discovery == true 时，IPv4 与 DUAL 均前置动态 IPv4 路由地址，纯 V6 仅返回 IPv6
     let dynamic = make_shared(true);
     let probe_targets = dynamic.connected_probe_targets.lock().unwrap().clone();
     let discovered: Vec<String> = crate::lan_discovery::discover_local_lan_ipv4s(&probe_targets)
         .into_iter()
         .map(|ip| format!("{ip}:50000"))
         .collect();
-    let got_v4 = dynamic.current_effective_lan_addrs(&static_addrs, 50000, false);
+    let got_v4 = dynamic.current_effective_lan_addrs(&static_addrs, 50000, UdpAddressFamilies::V4);
     assert!(got_v4.ends_with(&["203.0.113.50:50000".to_string()]));
     let loopback_pos = got_v4
         .iter()
@@ -429,7 +447,12 @@ fn shared_state_current_effective_lan_addrs_and_clear_active_writer() {
         assert_eq!(got_v4.get(idx), Some(d));
         assert!(idx < loopback_pos);
     }
-    let got_v6 = dynamic.current_effective_lan_addrs(&static_addrs, 50000, true);
+    let got_dual =
+        dynamic.current_effective_lan_addrs(&static_addrs, 50000, UdpAddressFamilies::DUAL);
+    assert!(got_dual.contains(&"203.0.113.50:50000".to_string()));
+    assert!(got_dual.contains(&"[fd00::5]:50000".to_string()));
+
+    let got_v6 = dynamic.current_effective_lan_addrs(&static_addrs, 50000, UdpAddressFamilies::V6);
     assert!(got_v6.contains(&"[fd00::5]:50000".to_string()));
     assert!(got_v6
         .iter()
@@ -439,7 +462,7 @@ fn shared_state_current_effective_lan_addrs_and_clear_active_writer() {
     dynamic.proxy_active.store(true, Ordering::Release);
     *dynamic.upnp_external_addr.lock().unwrap() = Some("203.0.113.88:50000".to_string());
     assert!(dynamic
-        .current_effective_lan_addrs(&static_addrs, 50000, false)
+        .current_effective_lan_addrs(&static_addrs, 50000, UdpAddressFamilies::DUAL)
         .is_empty());
 }
 
@@ -499,7 +522,7 @@ fn persistent_udp_probe_invalid_target_returns_none_and_clears_local_udp_port() 
         last_server_activity: Mutex::new(None),
         last_timeout_reconnect: Mutex::new(None),
         local_udp_port: AtomicU16::new(45678),
-        local_udp_is_ipv6: AtomicBool::new(false),
+        local_udp_families: AtomicU8::new(UdpAddressFamilies::DUAL.bits()),
         local_udp_outbound_interface: Mutex::new(None),
         nat_profile: Mutex::new(NatProfile::default()),
         rtt_ms: Mutex::new(None),
@@ -652,42 +675,72 @@ fn build_udp_probe_packet_v2_and_parse_udp_answer_packet_roundtrip() {
 }
 
 #[test]
-fn effective_lan_addrs_retains_global_unicast_ipv6_under_ipv4_probe() {
+fn effective_lan_addrs_dual_stack_preserves_both_families_and_fair_quota() {
     let raw = vec![
         "192.168.1.10:9901".to_string(),
-        "[2001:db8::10]:9901".to_string(), // 全球单播 IPv6（2000::/3）
+        "[2001:db8::10]:9901".to_string(),
         "[240e:3b0:1::5]:9901".to_string(),
-        "[fe80::1]:9901".to_string(), // 链路本地必须过滤
-        "[fd00::1]:9901".to_string(), // ULA 在 IPv4 探测下按原规则跳过
-        "[ff02::1]:9901".to_string(), // 多播必须过滤
-        "[::1]:9901".to_string(),     // 回环在 allow_loopback=false 时过滤
+        "[fe80::1]:9901".to_string(),
+        "[fd00::1]:9901".to_string(),
+        "[ff02::1]:9901".to_string(),
+        "[::1]:9901".to_string(),
     ];
+    // DUAL 下保留 IPv4 -> GUA IPv6 -> ULA IPv6，严格过滤 fe80:: / ff02:: / 非回环 ::1
     assert_eq!(
-        effective_lan_addrs(&raw, 54321, false, false),
+        effective_lan_addrs(&raw, 54321, UdpAddressFamilies::DUAL, false),
         vec![
             "192.168.1.10:54321".to_string(),
             "[2001:db8::10]:54321".to_string(),
             "[240e:3b0:1::5]:54321".to_string(),
+            "[fd00::1]:54321".to_string(),
         ]
     );
-    // allow_loopback=true 时，IPv4 探测下 ::1 仍不放行（仅全球 IPv6 跨族保留）
+    // allow_loopback=true 时，DUAL 放行 ::1 且排在 ULA 之前
     assert_eq!(
-        effective_lan_addrs(&raw, 54321, false, true),
+        effective_lan_addrs(&raw, 54321, UdpAddressFamilies::DUAL, true),
         vec![
             "192.168.1.10:54321".to_string(),
             "[2001:db8::10]:54321".to_string(),
             "[240e:3b0:1::5]:54321".to_string(),
+            "[::1]:54321".to_string(),
+            "[fd00::1]:54321".to_string(),
         ]
     );
-    // IPv6 探测下同时保留 ULA 与全球单播 IPv6
+    // 纯 IPv6 套接字仅保留 IPv6（GUA 在前，ULA 在后）
     assert_eq!(
-        effective_lan_addrs(&raw, 54321, true, false),
+        effective_lan_addrs(&raw, 54321, UdpAddressFamilies::V6, false),
         vec![
             "[2001:db8::10]:54321".to_string(),
             "[240e:3b0:1::5]:54321".to_string(),
             "[fd00::1]:54321".to_string(),
         ]
     );
+
+    // 均衡配额：12 个无效项 + 12 个 IPv4 + 12 个 IPv6（含 ULA）在 DUAL 下按 8 v4 + 8 v6 截断至 16 条，
+    // 绝不因前置垃圾/重复项或大量临时 IPv6 地址挤掉 IPv4。
+    let mut crowded = vec!["[fe80::1]:9901".to_string(); 12];
+    for i in 1..=12 {
+        crowded.push(format!("192.168.20.{i}:9901"));
+    }
+    for i in 1..=6 {
+        crowded.push(format!("[240e:3b0:1::{i}]:9901"));
+    }
+    for i in 1..=6 {
+        crowded.push(format!("[fd00::10:{i}]:9901"));
+    }
+    let capped = effective_lan_addrs(&crowded, 54321, UdpAddressFamilies::DUAL, false);
+    assert_eq!(capped.len(), 16);
+    let v4_count = capped
+        .iter()
+        .filter(|s| s.parse::<SocketAddr>().is_ok_and(|a| a.is_ipv4()))
+        .count();
+    let v6_count = capped.len() - v4_count;
+    assert_eq!(v4_count, 8);
+    assert_eq!(v6_count, 8);
+    // 全部 6 条 GUA 必须优先于 ULA 入选
+    for i in 1..=6 {
+        assert!(capped.contains(&format!("[240e:3b0:1::{i}]:54321")));
+    }
 }
 
 #[test]

@@ -861,8 +861,11 @@ fn reprobe_snapshot_and_split_include_public_v4_v6_and_lan_candidates() {
     let handle = SignalClientHandle::spawn(
         ServerConfig::default(),
         "reprobe-host".to_string(),
-        vec!["192.168.1.50".to_string()],
+        vec!["192.168.1.50".to_string(), "fd00::50".to_string()],
     );
+    handle
+        .shared
+        .set_local_udp_families(UdpAddressFamilies::DUAL);
     handle.shared.local_udp_port.store(51234, Ordering::Release);
     {
         let mut np = handle.shared.nat_profile.lock().unwrap();
@@ -876,6 +879,7 @@ fn reprobe_snapshot_and_split_include_public_v4_v6_and_lan_candidates() {
     assert!(addrs.contains(&"198.51.100.77:51234".to_string()));
     assert!(addrs.contains(&"[2001:db8::77]:51234".to_string()));
     assert!(addrs.contains(&"192.168.1.50:51234".to_string()));
+    assert!(addrs.contains(&"[fd00::50]:51234".to_string()));
 }
 
 #[test]

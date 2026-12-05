@@ -447,7 +447,56 @@ fn detect_local_interface_ips_filters_invalid_and_matches_primary() {
     for v6 in &ips.global_ipv6s {
         assert!(crate::nat::is_global_unicast_ipv6(*v6));
     }
+    for ula in &ips.ula_ipv6s {
+        assert!(crate::nat::is_ula_ipv6(*ula));
+    }
     if let Some(primary) = detect_local_lan_ipv4() {
         assert_eq!(ips.ipv4s.first().copied(), Some(primary));
     }
+}
+
+#[test]
+fn mdns_announcement_includes_ula_aaaa_after_gua_and_parses_os_ula() {
+    let mac_sample =
+        "en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500 index 4
+\tinet 192.168.1.20 netmask 0xffffff00 broadcast 192.168.1.255
+\tinet6 fe80::1%en0 prefixlen 64 scopeid 0x4
+\tinet6 240e:3b0:1234::20 prefixlen 64 autoconf secured
+\tinet6 240e:3b0:1234::21 prefixlen 64 autoconf temporary
+\tinet6 fd12:3456:789a:1::20 prefixlen 64 autoconf secured
+\tstatus: active
+";
+    let parsed = parse_macos_ifconfig_output(mac_sample);
+    assert_eq!(
+        parsed.global_ipv6s,
+        vec![
+            "240e:3b0:1234::20".parse::<Ipv6Addr>().unwrap(),
+            "240e:3b0:1234::21".parse::<Ipv6Addr>().unwrap(),
+        ]
+    );
+    assert_eq!(
+        parsed.ula_ipv6s,
+        vec!["fd12:3456:789a:1::20".parse::<Ipv6Addr>().unwrap()]
+    );
+
+    let rec = MdnsServiceRecord {
+        instance_id: 0x0102_0304_0506_0708,
+        device_id: Some("123456789".to_string()),
+        device_name: "TestHost".to_string(),
+        requires_password: false,
+        os_tag: Some("macos".to_string()),
+        listen_port: 9901,
+    };
+    // 即使存在 ≥2 个 RFC 4941 GUA，交错排序也确保 2 条 AAAA 预算内同时保留首条 GUA 与 ULA。
+    let v6s = super::mdns_builtin::mdns_announcement_v6s(&parsed);
+    let wire = super::mdns_builtin::encode_mdns_announcement(&rec, &parsed.ipv4s, &v6s, 120);
+    let decoded = super::mdns_builtin::decode_mdns_packet(&wire).expect("decode mdns");
+    let aaaa_ips: Vec<Ipv6Addr> = decoded.aaaa_records.iter().map(|r| r.1).collect();
+    assert_eq!(
+        aaaa_ips,
+        vec![
+            "240e:3b0:1234::20".parse::<Ipv6Addr>().unwrap(),
+            "fd12:3456:789a:1::20".parse::<Ipv6Addr>().unwrap(),
+        ]
+    );
 }

@@ -1,5 +1,6 @@
 use super::mock::*;
 use super::*;
+use crate::host_bridge::default_host_listen_addr;
 
 #[test]
 fn temp_code_is_8_unambiguous_alnum() {
@@ -893,6 +894,7 @@ fn collect_host_lan_addrs_formats_multi_nic_and_global_v6_with_cap_16() {
     let mixed = lan_discovery::LocalInterfaceIps {
         ipv4s: vec![Ipv4Addr::new(192, 168, 1, 10), Ipv4Addr::new(100, 64, 0, 2)],
         global_ipv6s: vec!["2408:8207:1::5".parse().unwrap()],
+        ula_ipv6s: vec!["fd12:3456:789a::5".parse().unwrap()],
     };
     assert_eq!(
         format_host_lan_addrs_from_ips(&mixed, 9901),
@@ -900,6 +902,7 @@ fn collect_host_lan_addrs_formats_multi_nic_and_global_v6_with_cap_16() {
             "192.168.1.10:9901".to_string(),
             "100.64.0.2:9901".to_string(),
             "[2408:8207:1::5]:9901".to_string(),
+            "[fd12:3456:789a::5]:9901".to_string(),
         ]
     );
 }
@@ -977,4 +980,141 @@ fn join_host_thread_with_timeout_joins_fast_and_detaches_on_timeout() {
         "timeout detach must bound caller wait near 60ms, got {:?}",
         t1.elapsed()
     );
+}
+
+#[test]
+fn bind_with_fallbacks_ipv6_unavailable_fast_fallbacks_and_transfers_retries() {
+    use super::super::handle::bind_with_fallbacks;
+
+    let mut attempts: Vec<SocketAddr> = Vec::new();
+    let v4_busy_left = std::cell::Cell::new(2usize);
+    let res = bind_with_fallbacks(
+        default_host_listen_addr(),
+        3,
+        Duration::ZERO,
+        true,
+        None,
+        |addr| {
+            attempts.push(addr);
+            if addr.is_ipv6() {
+                Err("mTLS LAN 监听器绑定失败: network: socket [::]:9901 [Unsupported]: EAFNOSUPPORT".to_string())
+            } else if v4_busy_left.get() > 0 {
+                v4_busy_left.set(v4_busy_left.get() - 1);
+                Err(
+                    "mTLS LAN 监听器绑定失败: network: bind 0.0.0.0:9901 [AddrInUse]: in use"
+                        .to_string(),
+                )
+            } else {
+                Ok(addr)
+            }
+        },
+    );
+    assert_eq!(res.unwrap(), "0.0.0.0:9901".parse().unwrap());
+    // `[::]:9901` 仅尝试 1 次（0 重试），随即切换到 `0.0.0.0:9901` 并享有完整重试预算。
+    assert_eq!(
+        attempts,
+        vec![
+            "[::]:9901".parse().unwrap(),
+            "0.0.0.0:9901".parse().unwrap(),
+            "0.0.0.0:9901".parse().unwrap(),
+            "0.0.0.0:9901".parse().unwrap(),
+        ]
+    );
+}
+
+#[test]
+fn bind_with_fallbacks_addr_in_use_preserves_dual_stack_ephemeral() {
+    use super::super::handle::bind_with_fallbacks;
+
+    let mut attempts: Vec<SocketAddr> = Vec::new();
+    let res = bind_with_fallbacks(
+        default_host_listen_addr(),
+        1,
+        Duration::ZERO,
+        true,
+        None,
+        |addr| {
+            attempts.push(addr);
+            if addr.port() == DEFAULT_HOST_PORT {
+                Err("host 会话构造失败: network: bind [::]:9901 [AddrInUse]: in use".to_string())
+            } else {
+                Ok(addr)
+            }
+        },
+    );
+    assert_eq!(res.unwrap(), "[::]:0".parse().unwrap());
+    assert_eq!(
+        attempts,
+        vec![
+            "[::]:9901".parse().unwrap(),
+            "[::]:9901".parse().unwrap(),
+            "[::]:0".parse().unwrap(),
+        ]
+    );
+}
+
+#[test]
+fn bind_with_fallbacks_fatal_error_fails_fast_and_custom_port_falls_back_v4_only() {
+    use super::super::handle::bind_with_fallbacks;
+
+    // 1) 致命证书/配置错误零重试零回退
+    let mut fatal_attempts = Vec::new();
+    let err = bind_with_fallbacks(
+        default_host_listen_addr(),
+        5,
+        Duration::ZERO,
+        true,
+        None,
+        |addr| {
+            fatal_attempts.push(addr);
+            Err::<SocketAddr, _>("invalid mTLS certificate PEM".to_string())
+        },
+    )
+    .unwrap_err();
+    assert!(err.contains("invalid mTLS"));
+    assert_eq!(fatal_attempts, vec!["[::]:9901".parse().unwrap()]);
+
+    // 2) 自定义端口 `[::]:12345` 在 IPv6 不可用时同端口回退 `0.0.0.0:12345`，不跳随机端口
+    let mut custom_attempts = Vec::new();
+    let custom_res = bind_with_fallbacks(
+        "[::]:12345".parse().unwrap(),
+        1,
+        Duration::ZERO,
+        false,
+        None,
+        |addr| {
+            custom_attempts.push(addr);
+            if addr.is_ipv6() {
+                Err("network: set_only_v6(false) [::]:12345 [Unsupported]: nope".to_string())
+            } else {
+                Ok(addr)
+            }
+        },
+    );
+    assert_eq!(custom_res.unwrap(), "0.0.0.0:12345".parse().unwrap());
+    assert_eq!(
+        custom_attempts,
+        vec![
+            "[::]:12345".parse().unwrap(),
+            "0.0.0.0:12345".parse().unwrap(),
+        ]
+    );
+}
+
+#[test]
+fn format_display_addr_respects_v4_only_and_canonicalizes_v4_mapped() {
+    let v4_mapped: SocketAddr = "[::ffff:192.168.1.42]:9901".parse().unwrap();
+    assert_eq!(format_display_addr(v4_mapped), "192.168.1.42:9901");
+
+    let v4_only: SocketAddr = "0.0.0.0:9901".parse().unwrap();
+    let formatted_v4 = format_display_addr(v4_only);
+    let parsed_v4: SocketAddr = formatted_v4.parse().expect("valid display addr");
+    assert!(
+        parsed_v4.is_ipv4(),
+        "0.0.0.0 listener must never advertise an IPv6 display address, got {formatted_v4}"
+    );
+    assert_eq!(parsed_v4.port(), 9901);
+
+    let v6_specific: SocketAddr = "[2001:db8::9]:9901".parse().unwrap();
+    assert_eq!(format_display_addr(v6_specific), "[2001:db8::9]:9901");
 }

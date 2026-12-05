@@ -388,7 +388,7 @@ impl QuicTransport {
             reliable_tx_queued: AtomicUsize::new(0),
             reliable_drained: (Mutex::new(false), Condvar::new()),
         });
-        let last_remote = conn.remote_address();
+        let last_remote = canonical_socket_addr(conn.remote_address());
 
         // 连接就绪事件排队，poll 首次调用即可见。
         let _ = tx.send(NetEvent::Connected);
@@ -465,9 +465,9 @@ impl QuicTransport {
         }
     }
 
-    /// 对端传输层地址（QUIC 连接实际远端地址，供会话层审批展示等使用，T19）。
+    /// 对端传输层地址（QUIC 连接实际远端地址，自动解包 `::ffff:` IPv4-mapped IPv6，供会话层审批展示等使用，T19）。
     pub fn remote_addr(&self) -> SocketAddr {
-        self.conn.remote_address()
+        canonical_socket_addr(self.conn.remote_address())
     }
 
     /// 提取对端通过 TLS 握手出示的叶子证书身份（需包含 RabbitControl SAN URI）。
@@ -770,7 +770,7 @@ impl Transport for QuicTransport {
         // 这里只负责把变化暴露成事件让上层知情；限频 10ms 轮询避免高刷主循环每拍争抢 `quinn` 连接全局锁。
         if self.last_remote_check.elapsed() >= Duration::from_millis(10) {
             self.last_remote_check = Instant::now();
-            let remote = self.conn.remote_address();
+            let remote = canonical_socket_addr(self.conn.remote_address());
             if remote != self.last_remote {
                 self.last_remote = remote;
                 out.push(NetEvent::PathChanged);
@@ -937,20 +937,40 @@ impl Transport for QuicTransport {
     fn local_addr(&self) -> Option<SocketAddr> {
         let bound = self._endpoint_closer.0.local_addr().ok();
         let port = bound.map_or(0, |addr| addr.port());
-        if let Some(ip) = self.conn.local_ip().filter(|ip| !ip.is_unspecified()) {
+        if let Some(ip) = self
+            .conn
+            .local_ip()
+            .map(|ip| ip.to_canonical())
+            .filter(|ip| !ip.is_unspecified())
+        {
             return Some(SocketAddr::new(ip, port));
         }
-        if let Some(addr) = bound.filter(|addr| !addr.ip().is_unspecified()) {
+        if let Some(addr) = bound
+            .map(canonical_socket_addr)
+            .filter(|addr| !addr.ip().is_unspecified())
+        {
             return Some(addr);
         }
-        if let Some(ip) = infer_local_ip_for_remote(self.conn.remote_address()) {
-            return Some(SocketAddr::new(ip, port));
+        if let Some(ip) =
+            infer_local_ip_for_remote(canonical_socket_addr(self.conn.remote_address()))
+        {
+            return Some(SocketAddr::new(ip.to_canonical(), port));
         }
-        bound
+        bound.map(canonical_socket_addr)
     }
 
     fn remote_addr(&self) -> Option<SocketAddr> {
-        Some(self.conn.remote_address())
+        Some(canonical_socket_addr(self.conn.remote_address()))
+    }
+}
+
+pub(super) fn canonical_socket_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V4(v4) => SocketAddr::V4(v4),
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::new(IpAddr::V4(v4), v6.port()),
+            None => SocketAddr::V6(v6),
+        },
     }
 }
 

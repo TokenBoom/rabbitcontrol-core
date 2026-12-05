@@ -1019,6 +1019,7 @@ pub(super) fn make_test_relay_incoming(
         peer_public_addr: None,
         peer_public_addrs: Vec::new(),
         self_public_addr: None,
+        self_public_addrs: Vec::new(),
         self_nat_type: crate::nat::NatType::Unknown,
         self_nat_port_delta: None,
         self_nat_port_range: None,

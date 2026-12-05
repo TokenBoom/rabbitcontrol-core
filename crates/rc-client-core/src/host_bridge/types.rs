@@ -193,10 +193,15 @@ pub struct UiHostConfig {
     pub signal_client: Option<Arc<crate::signal_client::SignalClientHandle>>,
 }
 
+/// 返回默认双栈 Host QUIC 监听地址（`[::]:9901`，底层 `IPV6_V6ONLY=false`，并在纯 IPv4 宿主机自动回退 `0.0.0.0:9901`）。
+pub fn default_host_listen_addr() -> SocketAddr {
+    SocketAddr::from(([0u16; 8], DEFAULT_HOST_PORT))
+}
+
 impl Default for UiHostConfig {
     fn default() -> Self {
         Self {
-            listen_addr: SocketAddr::from(([0, 0, 0, 0], DEFAULT_HOST_PORT)),
+            listen_addr: default_host_listen_addr(),
             password: None,
             approval_timeout_us: rc_session::auth::DEFAULT_AUTH_TIMEOUT_US,
             prefer_hardware: false,

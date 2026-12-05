@@ -223,6 +223,27 @@ fn per_addr_timeout_divides_budget_fairly() {
 }
 
 #[test]
+fn connect_any_with_deadline_pre_expired_reports_relay_tcp_timeout() {
+    use super::super::wire::connect_any_with_deadline;
+
+    let cancel = AtomicBool::new(false);
+    let addr: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
+    let err = connect_any_with_deadline(
+        &[addr],
+        std::time::Instant::now() - Duration::from_millis(1),
+        Duration::from_secs(5),
+        &cancel,
+    )
+    .expect_err("pre-expired deadline must fail as relay tcp timeout");
+    match err {
+        rc_types::Error::Network(msg) => {
+            assert_eq!(msg, "connect relay tcp timed out");
+        }
+        other => panic!("expected Error::Network(\"connect relay tcp timed out\"), got {other:?}"),
+    }
+}
+
+#[test]
 fn relay_tx_queue_evicts_media_frame_atomically_and_tracks_drops() {
     // 3 个 100B 帧（每帧 5B 中继头 + 32B 媒体头 + 63B 负载 = 100B），
     // 上限设 350B：seq=1 (3 片 = 300B) 入队；再入队 seq=2 (1 片 = 100B)

@@ -165,6 +165,8 @@ pub struct RelayIncoming {
     pub peer_public_addrs: Vec<String>,
     /// 信令服务器观测到的本端公网 UDP 地址（用于同公网 IP 判定）。
     pub self_public_addr: Option<String>,
+    /// 信令服务器或本端探测观测到的本端双栈公网 UDP 地址列表（IPv6 + IPv4）。
+    pub self_public_addrs: Vec<String>,
     /// 本端探测分类得到的 NAT 类型。
     pub self_nat_type: NatType,
     /// 本端顺序对称 NAT 分配端口步长（如有）。
@@ -218,6 +220,9 @@ pub struct ConnectGrant {
     /// 信令服务器观测到的本端公网 UDP 地址（用于同公网 IP 判定）。
     #[serde(default)]
     pub self_public_addr: Option<String>,
+    /// 信令服务器或本端探测观测到的本端双栈公网 UDP 地址列表（IPv6 + IPv4）。
+    #[serde(default)]
+    pub self_public_addrs: Vec<String>,
     /// 本端探测分类得到的 NAT 类型。
     #[serde(default)]
     pub self_nat_type: NatType,
@@ -719,6 +724,8 @@ pub(super) enum IncomingSignalMsg {
         #[serde(default)]
         self_public_udp_addr: Option<String>,
         #[serde(default)]
+        self_public_udp_addrs: Vec<String>,
+        #[serde(default)]
         peer_nat_type: Option<String>,
         #[serde(default)]
         peer_nat_port_delta: Option<i16>,
@@ -853,6 +860,7 @@ pub(super) struct CoordPayload {
     pub(super) peer_public_addr: Option<String>,
     pub(super) peer_public_addrs: Vec<String>,
     pub(super) self_public_addr: Option<String>,
+    pub(super) self_public_addrs: Vec<String>,
     pub(super) peer_nat_type: Option<String>,
     pub(super) peer_nat_port_delta: Option<i16>,
     pub(super) self_nat_port_range: Option<[u16; 2]>,

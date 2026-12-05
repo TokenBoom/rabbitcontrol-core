@@ -10,6 +10,22 @@ pub(super) fn sanitize_hostname(raw: &str) -> String {
     crate::platform::sanitize_text_field(raw, MAX_HOSTNAME_BYTES)
 }
 
+/// 清洗静态输入 `lan_addrs`（用于内存暂存，上限 128 条）：仅保留 `1..=64` 字节且全部为 ASCII
+/// 可见图形字符的项，避免在 `effective_lan_addrs` 过滤/去重/双栈均衡截断至 16 条之前被前置无效项截断。
+pub(super) fn sanitize_lan_addrs_for_storage(addrs: &[String]) -> Vec<String> {
+    const MAX_STORED_LAN_ADDRS: usize = 128;
+    addrs
+        .iter()
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= MAX_LAN_ADDR_BYTES
+                && s.bytes().all(|b| b.is_ascii_graphic())
+        })
+        .take(MAX_STORED_LAN_ADDRS)
+        .cloned()
+        .collect()
+}
+
 /// 清洗上报的 `lan_addrs`：仅保留 `1..=64` 字节且全部为 ASCII 可见图形字符的项，最多取 16 条。
 pub(super) fn sanitize_lan_addrs(addrs: &[String]) -> Vec<String> {
     addrs
@@ -48,38 +64,132 @@ pub(super) fn is_usable_candidate_ip(ip: IpAddr, allow_loopback: bool) -> bool {
     }
 }
 
-/// 将清洗后的 `lan_addrs` 端口改写为持久化 UDP 探测端口，并按探测套接字地址族与可用性过滤：
-/// - 当 `local_udp_port == 0`（初始注册尚未绑定探测端口，或探测绑定失败）时返回空列表，
+/// 持久化 UDP/TCP 探测套接字实际支持的地址族能力位掩码。
+///
+/// 与「信令 TCP 连接走了哪一族」严格解耦：
+/// - `V4`：纯 `AF_INET` 套接字（如 IPv4-only 物理网卡旁路或系统不支持双栈）；
+/// - `V6`：纯 `AF_INET6` 套接字（`IPV6_V6ONLY = true` 或纯 IPv6 接口）；
+/// - `DUAL`：双栈 `AF_INET6` 套接字（`IPV6_V6ONLY = false`，同时支持 IPv4 `::ffff:` 与 IPv6）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct UdpAddressFamilies(u8);
+
+impl UdpAddressFamilies {
+    pub(crate) const NONE: Self = Self(0);
+    pub(crate) const V4: Self = Self(0b01);
+    pub(crate) const V6: Self = Self(0b10);
+    pub(crate) const DUAL: Self = Self(0b11);
+
+    pub(crate) const fn supports_v4(self) -> bool {
+        (self.0 & 0b01) != 0
+    }
+
+    pub(crate) const fn supports_v6(self) -> bool {
+        (self.0 & 0b10) != 0
+    }
+
+    pub(crate) fn supports_target(self, target: SocketAddr) -> bool {
+        let canon = canonicalize_socket_addr(target);
+        if canon.is_ipv4() {
+            self.supports_v4()
+        } else {
+            self.supports_v6()
+        }
+    }
+
+    pub(crate) fn for_outbound_interface(iface: Option<&crate::net_iface::LocalInterface>) -> Self {
+        match iface {
+            None => Self::DUAL,
+            Some(i) if i.ipv4.is_some() && i.ipv6.is_none() => Self::V4,
+            Some(i) if i.ipv4.is_none() && i.ipv6.is_some() => Self::V6,
+            Some(_) => Self::DUAL,
+        }
+    }
+
+    pub(crate) const fn bits(self) -> u8 {
+        self.0
+    }
+
+    pub(crate) const fn from_bits(bits: u8) -> Self {
+        Self(bits & 0b11)
+    }
+}
+
+/// 将清洗后的 `lan_addrs` 端口改写为持久化探测端口，并按实际套接字地址族能力与可用性过滤：
+/// - 当 `local_udp_port == 0` 或 `families == UdpAddressFamilies::NONE` 时返回空列表，
 ///   绝不泄漏 Host QUIC 直连端口（如 `:9901`）作为 P2P 打洞候选；
-/// - 当 `local_udp_port != 0` 时，改写并上报与 `local_udp_is_ipv6` 同地址族且通过 [`is_usable_candidate_ip`]
-///   校验的局域网地址，并始终保留通过 [`is_global_unicast_ipv6`] 的全球单播 IPv6 地址
-///   （即使 `local_udp_is_ipv6 == false` 也不丢弃，仍严格过滤链路本地/ULA/回环）。
+/// - `families.supports_v4()` 时保留可用 IPv4 候选；
+/// - `families.supports_v6()` 时保留可用 IPv6 候选（含 GUA `2000::/3` 与 ULA `fc00::/7`，仍严格过滤 `fe80::/10` / 组播 / 非回环模式 `::1`）；
+/// - 顺序固定为「IPv4 LAN → GUA IPv6 → ULA IPv6」，并按双栈均衡配额截断至 `MAX_LAN_ADDRS (16)`，
+///   既避免大量 IPv6 临时地址挤掉 IPv4 / Overlay VPN 候选，也避免触发服务端 `MAX_LAN_ADDRS` 拒收。
 pub(super) fn effective_lan_addrs(
     lan_addrs: &[String],
     local_udp_port: u16,
-    local_udp_is_ipv6: bool,
+    families: UdpAddressFamilies,
     allow_loopback: bool,
 ) -> Vec<String> {
-    if local_udp_port == 0 {
+    if local_udp_port == 0 || families == UdpAddressFamilies::NONE {
         return Vec::new();
     }
-    let cleaned = sanitize_lan_addrs(lan_addrs);
-    let mut out = Vec::with_capacity(cleaned.len());
-    for raw in cleaned {
-        let Some(ip) = extract_canonical_lan_ip(&raw, local_udp_port) else {
-            continue;
-        };
-        let is_global_v6 = matches!(ip, IpAddr::V6(v6) if is_global_unicast_ipv6(v6));
-        if (!is_global_v6 && ip.is_ipv6() != local_udp_is_ipv6)
-            || !is_usable_candidate_ip(ip, allow_loopback)
+    let mut v4_addrs: Vec<String> = Vec::new();
+    let mut v6_gua_addrs: Vec<String> = Vec::new();
+    let mut v6_ula_addrs: Vec<String> = Vec::new();
+    for raw in lan_addrs {
+        if raw.is_empty()
+            || raw.len() > MAX_LAN_ADDR_BYTES
+            || !raw.bytes().all(|b| b.is_ascii_graphic())
         {
             continue;
         }
+        let Some(ip) = extract_canonical_lan_ip(raw, local_udp_port) else {
+            continue;
+        };
+        if !is_usable_candidate_ip(ip, allow_loopback) {
+            continue;
+        }
         let rewritten = format_host_port(&ip.to_string(), local_udp_port);
-        if rewritten.len() <= MAX_LAN_ADDR_BYTES && !out.contains(&rewritten) {
-            out.push(rewritten);
+        if rewritten.len() > MAX_LAN_ADDR_BYTES {
+            continue;
+        }
+        match ip {
+            IpAddr::V4(_) if families.supports_v4() => {
+                if !v4_addrs.contains(&rewritten) {
+                    v4_addrs.push(rewritten);
+                }
+            }
+            IpAddr::V6(v6) if families.supports_v6() => {
+                if is_global_unicast_ipv6(v6) || v6.is_loopback() {
+                    if !v6_gua_addrs.contains(&rewritten) {
+                        v6_gua_addrs.push(rewritten);
+                    }
+                } else if !v6_ula_addrs.contains(&rewritten) {
+                    v6_ula_addrs.push(rewritten);
+                }
+            }
+            _ => {}
         }
     }
+
+    let mut v6_all = v6_gua_addrs;
+    v6_all.extend(v6_ula_addrs);
+
+    let v4_quota = MAX_LAN_ADDRS / 2;
+    let v6_quota = MAX_LAN_ADDRS - v4_quota;
+    let mut v4_take = v4_addrs.len().min(v4_quota);
+    let mut v6_take = v6_all.len().min(v6_quota);
+    let mut remaining = MAX_LAN_ADDRS.saturating_sub(v4_take + v6_take);
+    if remaining > 0 && v4_addrs.len() > v4_take {
+        let extra = (v4_addrs.len() - v4_take).min(remaining);
+        v4_take += extra;
+        remaining -= extra;
+    }
+    if remaining > 0 && v6_all.len() > v6_take {
+        let extra = (v6_all.len() - v6_take).min(remaining);
+        v6_take += extra;
+    }
+
+    let mut out = Vec::with_capacity(v4_take + v6_take);
+    out.extend(v4_addrs.into_iter().take(v4_take));
+    out.extend(v6_all.into_iter().take(v6_take));
     out
 }
 

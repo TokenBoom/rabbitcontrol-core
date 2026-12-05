@@ -573,6 +573,7 @@ fn dual_track_shared_budget_and_asymmetric_snat_source_learning() {
                 kind: InterfaceKind::ProxyFakeTun,
                 ipv4s: vec![Ipv4Addr::new(198, 18, 0, 1)],
                 global_ipv6s: Vec::new(),
+                ula_ipv6s: Vec::new(),
             },
             NetworkInterface {
                 name: "en0".to_string(),
@@ -580,6 +581,7 @@ fn dual_track_shared_budget_and_asymmetric_snat_source_learning() {
                 kind: InterfaceKind::Physical,
                 ipv4s: vec![Ipv4Addr::new(192, 168, 1, 20)],
                 global_ipv6s: Vec::new(),
+                ula_ipv6s: Vec::new(),
             },
         ],
         default_route_iface: Some("utun9".to_string()),

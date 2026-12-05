@@ -25,7 +25,7 @@ mod worker;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use addr::split_public_and_lan_addrs;
+pub(crate) use addr::{split_public_and_lan_addrs, UdpAddressFamilies};
 pub use connect_error::SignalConnectError;
 pub use dispatch::{classify_auth_revocation_kick, classify_kicked_reason};
 pub use handle::SignalClientHandle;

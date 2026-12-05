@@ -357,7 +357,7 @@ fn dispatch_coord_and_peer_offline_enforce_strict_role_and_session_matching() {
         last_server_activity: Mutex::new(None),
         last_timeout_reconnect: Mutex::new(None),
         local_udp_port: AtomicU16::new(45678),
-        local_udp_is_ipv6: AtomicBool::new(false),
+        local_udp_families: AtomicU8::new(UdpAddressFamilies::NONE.bits()),
         local_udp_outbound_interface: Mutex::new(None),
         nat_profile: Mutex::new(NatProfile::default()),
         rtt_ms: Mutex::new(None),
@@ -486,7 +486,12 @@ fn dispatch_coord_and_peer_offline_enforce_strict_role_and_session_matching() {
     assert_eq!(inc.local_udp_port, Some(45678));
     assert!(!inc.is_relay_alloc);
 
-    // 验证 handle_incoming_message 对 RelayReady 设置 is_relay_alloc=true、对 PunchCoord 设置 is_relay_alloc=false
+    // 验证 handle_incoming_message 对 RelayReady 设置 is_relay_alloc=true 且绝不泄漏本地 nat_profile
+    {
+        let mut np = shared.nat_profile.lock().unwrap();
+        np.public_v4 = Some("198.51.100.10:50000".parse().unwrap());
+        np.public_v6 = Some("[240e:3b0:1::10]:50001".parse().unwrap());
+    }
     handle_incoming_message(
         &shared,
         "987654321",
@@ -511,6 +516,51 @@ fn dispatch_coord_and_peer_offline_enforce_strict_role_and_session_matching() {
     let inc_relay = shared.incoming.lock().unwrap().pop_front().unwrap();
     assert!(inc_relay.is_relay_alloc);
     assert_eq!(inc_relay.relay_token, "tok-relay-alloc");
+    assert_eq!(inc_relay.self_public_addr, None);
+    assert!(inc_relay.self_public_addrs.is_empty());
+
+    // 新版服务端权威 self_public_udp_addrs 不得被陈旧 nat_profile 污染
+    dispatch_coord(
+        &shared,
+        CoordPayload {
+            session_id: "in-authoritative".to_string(),
+            role: "host".to_string(),
+            peer_id: "111222333".to_string(),
+            relay_addr: "127.0.0.1:21117".to_string(),
+            relay_token: "tok-auth".to_string(),
+            self_public_addr: Some("203.0.113.55:51234".to_string()),
+            self_public_addrs: vec!["203.0.113.55:51234".to_string()],
+            ..CoordPayload::default()
+        },
+    );
+    let inc_auth = shared.incoming.lock().unwrap().pop_front().unwrap();
+    assert_eq!(
+        inc_auth.self_public_addrs,
+        vec!["203.0.113.55:51234".to_string()]
+    );
+
+    // 旧服务端仅下发单值 self_public_addr（IPv4）时，仅补齐缺失的 IPv6 族，不混入陈旧 IPv4
+    dispatch_coord(
+        &shared,
+        CoordPayload {
+            session_id: "in-legacy-backfill".to_string(),
+            role: "host".to_string(),
+            peer_id: "111222333".to_string(),
+            relay_addr: "127.0.0.1:21117".to_string(),
+            relay_token: "tok-legacy".to_string(),
+            self_public_addr: Some("203.0.113.55:51234".to_string()),
+            ..CoordPayload::default()
+        },
+    );
+    let inc_legacy = shared.incoming.lock().unwrap().pop_front().unwrap();
+    assert_eq!(
+        inc_legacy.self_public_addrs,
+        vec![
+            "203.0.113.55:51234".to_string(),
+            "[240e:3b0:1::10]:50001".to_string()
+        ]
+    );
+    *shared.nat_profile.lock().unwrap() = NatProfile::default();
 
     handle_incoming_message(
         &shared,
@@ -525,6 +575,7 @@ fn dispatch_coord_and_peer_offline_enforce_strict_role_and_session_matching() {
             peer_public_udp_addr: None,
             peer_public_udp_addrs: Vec::new(),
             self_public_udp_addr: None,
+            self_public_udp_addrs: Vec::new(),
             peer_nat_type: None,
             peer_nat_port_delta: None,
             self_nat_port_range: None,

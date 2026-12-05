@@ -41,7 +41,7 @@ pub(crate) fn format_host_lan_addrs_from_ips(
             out.push(formatted);
         }
     }
-    for v6 in &ips.global_ipv6s {
+    for v6 in ips.global_ipv6s.iter().chain(ips.ula_ipv6s.iter()) {
         if out.len() >= MAX_HOST_LAN_ADDRS {
             break;
         }
@@ -274,6 +274,58 @@ pub(crate) fn wait_until_reprobe_udp_phase_end(
         };
         std::thread::sleep(rem.min(REPROBE_PHASE_WAIT_SLICE));
     }
+}
+
+/// 分配临时可用 UDP 端口（供运行时重探兜底使用）：优先双栈 `[::]:0`（`IPV6_V6ONLY=0`），
+/// 在纯 IPv4 宿主机上平滑回退至 `0.0.0.0:0`，避免纯 IPv6 环境因硬编码 `0.0.0.0:0` 失败。
+pub(crate) fn probe_ephemeral_udp_port() -> Option<u16> {
+    let dual = (|| -> std::io::Result<u16> {
+        let sock = socket2::Socket::new(
+            socket2::Domain::IPV6,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )?;
+        sock.set_only_v6(false)?;
+        sock.bind(&socket2::SockAddr::from(SocketAddr::from(([0u16; 8], 0))))?;
+        let std_sock: std::net::UdpSocket = sock.into();
+        Ok(std_sock.local_addr()?.port())
+    })();
+    if let Some(port) = dual.ok().filter(|&p| p != 0) {
+        return Some(port);
+    }
+    std::net::UdpSocket::bind(SocketAddr::from(([0u8; 4], 0)))
+        .ok()
+        .and_then(|s| s.local_addr().ok())
+        .map(|a| a.port())
+        .filter(|&p| p != 0)
+}
+
+/// 分配临时可用 TCP 端口（供运行时重探兜底使用）：优先双栈 `[::]:0`（`IPV6_V6ONLY=0`），
+/// 在纯 IPv4 宿主机上平滑回退至 `0.0.0.0:0`。
+pub(crate) fn probe_ephemeral_tcp_port() -> Option<u16> {
+    let dual = (|| -> std::io::Result<u16> {
+        let sock = socket2::Socket::new(
+            socket2::Domain::IPV6,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )?;
+        sock.set_only_v6(false)?;
+        sock.bind(&socket2::SockAddr::from(SocketAddr::from(([0u16; 8], 0))))?;
+        let port = sock
+            .local_addr()?
+            .as_socket()
+            .map(|a| a.port())
+            .unwrap_or(0);
+        Ok(port)
+    })();
+    if let Some(port) = dual.ok().filter(|&p| p != 0) {
+        return Some(port);
+    }
+    std::net::TcpListener::bind(SocketAddr::from(([0u8; 4], 0)))
+        .ok()
+        .and_then(|s| s.local_addr().ok())
+        .map(|a| a.port())
+        .filter(|&p| p != 0)
 }
 
 #[cfg(test)]

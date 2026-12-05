@@ -1,4 +1,4 @@
-use std::net::{SocketAddr, TcpListener};
+use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc};
 use std::thread;
@@ -677,12 +677,7 @@ impl SessionLoopState<'_> {
                 let local_port = if let Some(p) = resolved_port {
                     p
                 } else {
-                    std::net::UdpSocket::bind("0.0.0.0:0")
-                        .ok()
-                        .and_then(|s| s.local_addr().ok())
-                        .map(|a| a.port())
-                        .filter(|&p| p != 0)
-                        .unwrap_or(0)
+                    crate::bridge_shared::probe_ephemeral_udp_port().unwrap_or(0)
                 };
                 if local_port == 0 {
                     let _ = rtx.send(Err("port 0".into()));
@@ -772,12 +767,21 @@ impl SessionLoopState<'_> {
                             local_tcp_port = Some(outcome.local_tcp_port);
                             obs_tcp_pub = Some(outcome.observed_tcp_addr);
                             tcp_probe_ms = Some(outcome.rtt_ms);
-                            let pub_s = outcome.observed_tcp_addr.to_string();
-                            self_tcp_pub_addrs.push(pub_s.clone());
-                            self_tcp_addrs.push(pub_s);
-                            for lan in sc.current_lan_addrs_for_port(
+                            for pub_s in outcome.observed_tcp_addrs() {
+                                if !self_tcp_pub_addrs.contains(&pub_s) {
+                                    self_tcp_pub_addrs.push(pub_s.clone());
+                                }
+                                if !self_tcp_addrs.contains(&pub_s) {
+                                    self_tcp_addrs.push(pub_s);
+                                }
+                            }
+                            let lan_families =
+                                crate::signal_client::UdpAddressFamilies::for_outbound_interface(
+                                    tcp_outbound_iface.as_ref(),
+                                );
+                            for lan in sc.current_lan_addrs_for_port_families(
                                 outcome.local_tcp_port,
-                                outcome.observed_tcp_addr.is_ipv6(),
+                                lan_families,
                             ) {
                                 if !self_tcp_addrs.contains(&lan) {
                                     self_tcp_addrs.push(lan);
@@ -786,17 +790,11 @@ impl SessionLoopState<'_> {
                         }
                     }
                     if local_tcp_port.is_none() && !disc_c.load(Ordering::Acquire) {
-                        if let Ok(listener) = TcpListener::bind("0.0.0.0:0") {
-                            if let Ok(addr) = listener.local_addr() {
-                                if addr.port() != 0 {
-                                    local_tcp_port = Some(addr.port());
-                                    for lan in
-                                        crate::bridge_shared::collect_host_lan_addrs(addr.port())
-                                    {
-                                        if !self_tcp_addrs.contains(&lan) {
-                                            self_tcp_addrs.push(lan);
-                                        }
-                                    }
+                        if let Some(port) = crate::bridge_shared::probe_ephemeral_tcp_port() {
+                            local_tcp_port = Some(port);
+                            for lan in crate::bridge_shared::collect_host_lan_addrs(port) {
+                                if !self_tcp_addrs.contains(&lan) {
+                                    self_tcp_addrs.push(lan);
                                 }
                             }
                         }

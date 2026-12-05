@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,7 +16,7 @@ use crate::nat::{
 };
 use crate::net_iface::{is_proxy_fake_tun_ipv4, LocalInterface};
 
-use super::addr::canonicalize_ip;
+use super::addr::{canonicalize_ip, UdpAddressFamilies};
 use super::port_hold::{active_udp_probe_slots, UdpProbeSlot, UdpProbeSlotState};
 
 /// 匿名 `RCSP` 回显探测设备码（服务端仅回发 `RCSA` 观测外网地址，严禁覆盖 `EphemeralStore` 中主套接字的已注册公网端口）。
@@ -268,7 +268,7 @@ fn probe_once_on_slot(
             let Some(ref sock) = guard.sock else {
                 return SlotProbeOutcome::Aborted;
             };
-            if !guard.socket_is_ipv6 && expected_peer.is_ipv6() {
+            if !guard.families.supports_target(expected_peer) {
                 return SlotProbeOutcome::Timeout;
             }
             let send_target = normalize_probe_addr_for_socket(expected_peer, guard.socket_is_ipv6);
@@ -377,12 +377,12 @@ fn probe_aux_pair_burst(
     let alt_canon = canonicalize_socket_addr(alt_target);
     // 严格 fail-closed：当绑定了物理出向网卡时，临时辅套接字必须绑定同一物理接口；
     // 绑定失败时跳过该辅套接字并返回 (None, None)，绝不静默回落入默认路由/TUN。
-    let Some((temp_sock, temp_is_ipv6)) =
+    let Some((temp_sock, temp_is_ipv6, temp_families)) =
         UdpProbeSlot::bind_unconnected_probe_socket(0, primary_canon, outbound_interface)
     else {
         return (None, None);
     };
-    if !temp_is_ipv6 && alt_canon.is_ipv6() {
+    if !temp_families.supports_target(alt_canon) {
         return (None, None);
     }
     let mut nonce3 = [0u8; 8];
@@ -552,8 +552,7 @@ impl PersistentUdpProbe {
                 }
             }
         }
-        let primary_is_ipv6 = primary_canon.is_ipv6();
-        let (sock, socket_is_ipv6) = UdpProbeSlot::bind_unconnected_probe_socket(
+        let (sock, socket_is_ipv6, families) = UdpProbeSlot::bind_unconnected_probe_socket(
             0,
             primary_canon,
             outbound_interface.as_ref(),
@@ -564,7 +563,7 @@ impl PersistentUdpProbe {
         }
         let slot = Arc::new(UdpProbeSlot {
             port,
-            primary_is_ipv6,
+            families: AtomicU8::new(families.bits()),
             target: primary_canon,
             outbound_interface,
             device_id: device_id.clone(),
@@ -573,6 +572,7 @@ impl PersistentUdpProbe {
             state: Mutex::new(UdpProbeSlotState {
                 sock: Some(sock),
                 socket_is_ipv6,
+                families,
                 recent_nonces: VecDeque::with_capacity(RECENT_LIGHTWEIGHT_NONCE_CAP),
                 pause_count: 0,
                 closed: false,
@@ -600,8 +600,8 @@ impl PersistentUdpProbe {
         self.slot.port
     }
 
-    pub(super) fn is_ipv6(&self) -> bool {
-        self.slot.primary_is_ipv6
+    pub(super) fn address_families(&self) -> UdpAddressFamilies {
+        self.slot.address_families()
     }
 
     pub(super) fn outbound_interface(&self) -> Option<&LocalInterface> {
@@ -649,17 +649,24 @@ impl PersistentUdpProbe {
             // 若前一次 `SlotPortHold::drop` 与异步 QUIC 端点释放竞态导致重绑短暂返回 EADDRINUSE，
             // 在后续周期性轻量刷新时自动自愈重绑，避免主探测套接字永久失活。
             if guard.sock.is_none() {
-                let Some((sock, actual_is_ipv6)) = UdpProbeSlot::bind_unconnected_probe_socket(
-                    self.slot.port,
-                    self.slot.target,
-                    self.slot.outbound_interface.as_ref(),
-                ) else {
+                let Some((sock, actual_is_ipv6, actual_families)) =
+                    UdpProbeSlot::bind_unconnected_probe_socket(
+                        self.slot.port,
+                        self.slot.target,
+                        self.slot.outbound_interface.as_ref(),
+                    )
+                else {
                     return false;
                 };
                 guard.socket_is_ipv6 = actual_is_ipv6;
+                guard.families = actual_families;
+                self.slot
+                    .families
+                    .store(actual_families.bits(), Ordering::Release);
                 guard.sock = Some(sock);
             }
             let socket_is_ipv6 = guard.socket_is_ipv6;
+            let families = guard.families;
 
             // 先非阻塞排空滞留的 `RCSA` 响应（单拍上限 `MAX_UDP_PROBE_DRAIN_PER_STEP` 防洪泛长时间持锁）：
             // 严格校验来源 IP:port 在允许目标集合内且 nonce 命中。
@@ -702,7 +709,7 @@ impl PersistentUdpProbe {
             }
 
             if let (Some(tok), Some(ds_target)) = (self.token, self.dual_stack_target) {
-                if socket_is_ipv6 || ds_target.is_ipv4() {
+                if families.supports_target(ds_target) {
                     let mut ds_nonce = [0u8; 8];
                     OsRng.fill_bytes(&mut ds_nonce);
                     if let Ok(pkt) = build_udp_probe_packet_v2(&self.device_id, ds_nonce, tok) {
@@ -774,7 +781,7 @@ impl PersistentUdpProbe {
                 let Some(ref sock) = guard.sock else {
                     return ExternalMappingCheck::Skipped;
                 };
-                if !guard.socket_is_ipv6 && expected_peer.is_ipv6() {
+                if !guard.families.supports_target(expected_peer) {
                     return ExternalMappingCheck::Skipped;
                 }
                 let send_target =

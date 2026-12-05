@@ -159,63 +159,45 @@ impl HostWorkerCtx {
         }
 
         // 前一轮 `HostSession` / `QuicEndpoint` 在 tokio 后台异步释放 UDP 端口，
-        // 立即重绑 `actual_addr` 可能短暂遇到 `AddrInUse`；短退避重试至多 25 次（~500ms）。
-        let mut last_err = String::new();
-        let mut rebuilt = None;
+        // 立即重绑 `actual_addr` 可能短暂遇到 `AddrInUse`；短退避重试至多 24 次（~480ms），
+        // 并在纯 IPv4 宿主机上支持 `[::]:port -> 0.0.0.0:port` 即时回退（含 AwaitingMtlsCert 升级）。
+        let allow_ephemeral =
+            self.actual_addr.port() == DEFAULT_HOST_PORT || self.opts.ephemeral_listen_port;
+        let stop_flag = Arc::clone(&self.stop_flag);
+        let actual_addr = self.actual_addr;
         let mut emitted_fallback_listening = false;
-        for attempt in 0..25 {
-            if self.stop_flag.load(Ordering::Acquire) {
-                break;
-            }
-            match self.try_build_listener_at(self.actual_addr, &cur_pw, &cur_auth) {
-                Ok(l) => {
-                    rebuilt = Some(l);
-                    break;
-                }
-                Err(e) => {
-                    last_err = e;
-                    if attempt < 24 {
-                        thread::sleep(Duration::from_millis(20));
-                    }
-                }
-            }
-        }
-        if rebuilt.is_none()
-            && (self.actual_addr.port() == DEFAULT_HOST_PORT || self.opts.ephemeral_listen_port)
-            && !self.stop_flag.load(Ordering::Acquire)
-        {
-            let fallback_addr = SocketAddr::new(self.actual_addr.ip(), 0);
-            let fallback_res = if cur_auth.accept_mtls_lan && cur_auth.mtls_config.is_none() {
-                Err(last_err.clone())
-            } else {
-                self.try_build_listener_at(fallback_addr, &cur_pw, &cur_auth)
-            };
-            if let Ok(fb_listener) = fallback_res {
-                let bound_addr = match &fb_listener {
+        let bind_res = super::handle::bind_with_fallbacks(
+            actual_addr,
+            24,
+            Duration::from_millis(20),
+            allow_ephemeral,
+            Some(&stop_flag),
+            |addr| self.try_build_listener_at(addr, &cur_pw, &cur_auth),
+        );
+        match bind_res {
+            Ok(l) => {
+                let bound_addr = match &l {
                     HostListener::Plain(b) => b.host.local_addr().ok(),
                     HostListener::MtlsLan { endpoint } => endpoint.local_addr().ok(),
                     HostListener::AwaitingMtlsCert => None,
                 };
                 if let Some(new_addr) = bound_addr {
-                    self.actual_addr = new_addr;
-                    *self
-                        .listen_addr_shared
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = new_addr;
-                    self.display_addr = format_display_addr(new_addr);
-                    let backend = self.listener_backend_label(&fb_listener);
-                    self.updates.push(HostUpdate::Listening {
-                        listen_addr: self.actual_addr.to_string(),
-                        display_addr: self.display_addr.clone(),
-                        backend,
-                    });
-                    emitted_fallback_listening = true;
+                    if new_addr != self.actual_addr {
+                        self.actual_addr = new_addr;
+                        *self
+                            .listen_addr_shared
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = new_addr;
+                        self.display_addr = format_display_addr(new_addr);
+                        let backend = self.listener_backend_label(&l);
+                        self.updates.push(HostUpdate::Listening {
+                            listen_addr: self.actual_addr.to_string(),
+                            display_addr: self.display_addr.clone(),
+                            backend,
+                        });
+                        emitted_fallback_listening = true;
+                    }
                 }
-                rebuilt = Some(fb_listener);
-            }
-        }
-        match rebuilt {
-            Some(l) => {
                 if self.pending_listening_notify
                     && !emitted_fallback_listening
                     && !self.stop_flag.load(Ordering::Acquire)
@@ -230,7 +212,7 @@ impl HostWorkerCtx {
                 self.pending_listening_notify = false;
                 Some(l)
             }
-            None => {
+            Err(last_err) => {
                 if !self.stop_flag.load(Ordering::Acquire) {
                     self.updates.push(HostUpdate::error(last_err));
                 }

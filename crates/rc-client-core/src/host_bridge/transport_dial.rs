@@ -1,4 +1,4 @@
-use std::net::{SocketAddr, TcpListener};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -515,11 +515,12 @@ pub(super) fn spawn_host_tcp_p2p_responder(
                 let chosen_iface = selection.outbound_interface;
                 let default_route_kind = selection.default_route_kind;
 
-                let pub_addrs = vec![probe.observed_tcp_addr.to_string()];
-                let lan_tcp_addrs = signal_client.current_lan_addrs_for_port(
-                    probe.local_tcp_port,
-                    probe.observed_tcp_addr.is_ipv6(),
+                let pub_addrs = probe.observed_tcp_addrs();
+                let lan_families = crate::signal_client::UdpAddressFamilies::for_outbound_interface(
+                    chosen_iface.as_ref(),
                 );
+                let lan_tcp_addrs = signal_client
+                    .current_lan_addrs_for_port_families(probe.local_tcp_port, lan_families);
                 let target_peer = if peer_id.is_empty() {
                     req.peer_id.clone()
                 } else {
@@ -723,12 +724,7 @@ pub(super) fn spawn_host_reprobe_p2p_candidate(
             let local_port = if let Some(p) = resolved_port {
                 p
             } else {
-                std::net::UdpSocket::bind("0.0.0.0:0")
-                    .ok()
-                    .and_then(|s| s.local_addr().ok())
-                    .map(|a| a.port())
-                    .filter(|&p| p != 0)
-                    .unwrap_or(0)
+                crate::bridge_shared::probe_ephemeral_udp_port().unwrap_or(0)
             };
             if local_port == 0 {
                 return;
@@ -830,12 +826,21 @@ pub(super) fn spawn_host_reprobe_p2p_candidate(
                         local_tcp_port = Some(outcome.local_tcp_port);
                         obs_tcp_pub = Some(outcome.observed_tcp_addr);
                         tcp_probe_ms = Some(outcome.rtt_ms);
-                        let pub_s = outcome.observed_tcp_addr.to_string();
-                        self_tcp_pub_addrs.push(pub_s.clone());
-                        self_tcp_addrs.push(pub_s);
-                        for lan in sc.current_lan_addrs_for_port(
+                        for pub_s in outcome.observed_tcp_addrs() {
+                            if !self_tcp_pub_addrs.contains(&pub_s) {
+                                self_tcp_pub_addrs.push(pub_s.clone());
+                            }
+                            if !self_tcp_addrs.contains(&pub_s) {
+                                self_tcp_addrs.push(pub_s);
+                            }
+                        }
+                        let lan_families =
+                            crate::signal_client::UdpAddressFamilies::for_outbound_interface(
+                                tcp_outbound_iface.as_ref(),
+                            );
+                        for lan in sc.current_lan_addrs_for_port_families(
                             outcome.local_tcp_port,
-                            outcome.observed_tcp_addr.is_ipv6(),
+                            lan_families,
                         ) {
                             if !self_tcp_addrs.contains(&lan) {
                                 self_tcp_addrs.push(lan);
@@ -844,15 +849,11 @@ pub(super) fn spawn_host_reprobe_p2p_candidate(
                     }
                 }
                 if local_tcp_port.is_none() && !bg_cancel.load(Ordering::Acquire) {
-                    if let Ok(listener) = TcpListener::bind("0.0.0.0:0") {
-                        if let Ok(addr) = listener.local_addr() {
-                            if addr.port() != 0 {
-                                local_tcp_port = Some(addr.port());
-                                for lan in collect_host_lan_addrs(addr.port()) {
-                                    if !self_tcp_addrs.contains(&lan) {
-                                        self_tcp_addrs.push(lan);
-                                    }
-                                }
+                    if let Some(port) = crate::bridge_shared::probe_ephemeral_tcp_port() {
+                        local_tcp_port = Some(port);
+                        for lan in collect_host_lan_addrs(port) {
+                            if !self_tcp_addrs.contains(&lan) {
+                                self_tcp_addrs.push(lan);
                             }
                         }
                     }
@@ -1025,7 +1026,12 @@ pub(super) fn spawn_host_reprobe_p2p_candidate(
 }
 
 pub(super) fn build_host_p2p_candidates(incoming: &RelayIncoming) -> P2pCandidates {
-    let self_pubs: Vec<&str> = incoming.self_public_addr.as_deref().into_iter().collect();
+    let self_pubs: Vec<&str> = incoming
+        .self_public_addr
+        .as_deref()
+        .into_iter()
+        .chain(incoming.self_public_addrs.iter().map(String::as_str))
+        .collect();
     let peer_pubs: Vec<&str> = incoming
         .peer_public_addr
         .as_deref()

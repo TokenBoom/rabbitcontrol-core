@@ -176,22 +176,14 @@ fn bind_initial_listener(
     if cfg.accept_mtls_lan {
         match cfg.mtls_config.as_ref() {
             Some(bundle) => {
-                let mut ep_res = bind_mtls_lan_endpoint(cfg.listen_addr, bundle);
-                for _ in 0..service_bind_retries {
-                    if ep_res.is_ok() {
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(80));
-                    ep_res = bind_mtls_lan_endpoint(cfg.listen_addr, bundle);
-                }
-                let ep = match ep_res {
-                    Ok(ep) => ep,
-                    Err(_) if cfg.listen_addr.port() == DEFAULT_HOST_PORT => {
-                        let fallback_addr = SocketAddr::new(cfg.listen_addr.ip(), 0);
-                        bind_mtls_lan_endpoint(fallback_addr, bundle)?
-                    }
-                    Err(e) => return Err(e),
-                };
+                let ep = bind_with_fallbacks(
+                    cfg.listen_addr,
+                    service_bind_retries,
+                    Duration::from_millis(80),
+                    cfg.listen_addr.port() == DEFAULT_HOST_PORT,
+                    None,
+                    |addr| bind_mtls_lan_endpoint(addr, bundle),
+                )?;
                 let actual = ep
                     .local_addr()
                     .map_err(|e| format!("无法获取 mTLS LAN 实际监听地址: {e}"))?;
@@ -199,9 +191,7 @@ fn bind_initial_listener(
             }
             None => {
                 let resolved_addr = if cfg.listen_addr.port() == 0 {
-                    std::net::UdpSocket::bind(cfg.listen_addr)
-                        .and_then(|s| s.local_addr())
-                        .unwrap_or(cfg.listen_addr)
+                    probe_ephemeral_listen_addr(cfg.listen_addr)
                 } else {
                     cfg.listen_addr
                 };
@@ -214,44 +204,15 @@ fn bind_initial_listener(
             && (!cfg.forbid_passwordless_auto_approve
                 || cfg.require_approval
                 || cfg.password.is_some());
-        let mut built_res = build_host_session(
+        let first_built = bind_with_fallbacks(
             cfg.listen_addr,
-            cfg.password.clone(),
-            cfg.approval_timeout_us,
-            cfg.prefer_hardware,
-            cfg.clipboard_enabled,
-            cfg.allow_owner_control,
-            initial_allow_remote,
-            cfg.owner_verifier.clone(),
-            Arc::clone(shared_owner_replay),
-            make_approver(cfg.require_approval, approver),
-            Arc::clone(updates),
-        );
-        for _ in 0..service_bind_retries {
-            if built_res.is_ok() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(80));
-            built_res = build_host_session(
-                cfg.listen_addr,
-                cfg.password.clone(),
-                cfg.approval_timeout_us,
-                cfg.prefer_hardware,
-                cfg.clipboard_enabled,
-                cfg.allow_owner_control,
-                initial_allow_remote,
-                cfg.owner_verifier.clone(),
-                Arc::clone(shared_owner_replay),
-                make_approver(cfg.require_approval, approver),
-                Arc::clone(updates),
-            );
-        }
-        let first_built = match built_res {
-            Ok(built) => built,
-            Err(_) if cfg.listen_addr.port() == DEFAULT_HOST_PORT => {
-                let fallback_addr = SocketAddr::new(cfg.listen_addr.ip(), 0);
+            service_bind_retries,
+            Duration::from_millis(80),
+            cfg.listen_addr.port() == DEFAULT_HOST_PORT,
+            None,
+            |addr| {
                 build_host_session(
-                    fallback_addr,
+                    addr,
                     cfg.password.clone(),
                     cfg.approval_timeout_us,
                     cfg.prefer_hardware,
@@ -262,16 +223,174 @@ fn bind_initial_listener(
                     Arc::clone(shared_owner_replay),
                     make_approver(cfg.require_approval, approver),
                     Arc::clone(updates),
-                )?
-            }
-            Err(e) => return Err(e),
-        };
+                )
+            },
+        )?;
         let actual = first_built
             .host
             .local_addr()
             .map_err(|e| format!("无法获取实际监听地址: {e}"))?;
         Ok((HostListener::Plain(Box::new(first_built)), actual))
     }
+}
+
+/// 为 `AwaitingMtlsCert` 且 `port == 0` 的场景探测临时监听端口：
+/// 对 `[::]:0` 显式验证 `IPV6_V6ONLY=0`，双栈不可用时回退至 `0.0.0.0:0`。
+fn probe_ephemeral_listen_addr(requested: SocketAddr) -> SocketAddr {
+    if requested.is_ipv6() && requested.ip().is_unspecified() {
+        let dual_res = (|| -> std::io::Result<SocketAddr> {
+            let sock = socket2::Socket::new(
+                socket2::Domain::IPV6,
+                socket2::Type::DGRAM,
+                Some(socket2::Protocol::UDP),
+            )?;
+            sock.set_only_v6(false)?;
+            sock.bind(&socket2::SockAddr::from(requested))?;
+            let std_sock: std::net::UdpSocket = sock.into();
+            std_sock.local_addr()
+        })();
+        if let Ok(addr) = dual_res {
+            return addr;
+        }
+        return std::net::UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0)))
+            .and_then(|s| s.local_addr())
+            .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
+    }
+    std::net::UdpSocket::bind(requested)
+        .and_then(|s| s.local_addr())
+        .unwrap_or(requested)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HostBindErrorKind {
+    /// 瞬态端口占用（如旧进程/旧监听器刚释放端口），适合同地址短退避重试。
+    AddrInUse,
+    /// `[::]:port` 宿主机不支持 IPv6 或 `IPV6_V6ONLY=0`，立即同端口回退到 `0.0.0.0:port`。
+    Ipv6Unavailable,
+    /// 不可恢复的证书/配置或非 IPv6 致命错误，零重试立即失败。
+    Fatal,
+}
+
+pub(super) fn classify_bind_error(addr: SocketAddr, err: &str) -> HostBindErrorKind {
+    let lower = err.to_ascii_lowercase();
+    if err.contains("[AddrInUse]")
+        || lower.contains("address already in use")
+        || lower.contains("addrinuse")
+        || lower.contains("os error 48")
+        || lower.contains("os error 98")
+        || lower.contains("os error 10048")
+    {
+        return HostBindErrorKind::AddrInUse;
+    }
+    let is_dual_unspec = addr.is_ipv6() && addr.ip().is_unspecified();
+    if is_dual_unspec
+        && (err.contains("socket [::]:")
+            || err.contains("set_only_v6(false) [::]:")
+            || err.contains("bind [::]:"))
+    {
+        return HostBindErrorKind::Ipv6Unavailable;
+    }
+    HostBindErrorKind::Fatal
+}
+
+fn try_bind_with_retries<T, F>(
+    addr: SocketAddr,
+    retries: usize,
+    retry_delay: Duration,
+    stop_flag: Option<&AtomicBool>,
+    bind_fn: &mut F,
+) -> Result<T, (String, HostBindErrorKind)>
+where
+    F: FnMut(SocketAddr) -> Result<T, String>,
+{
+    let mut attempt = 0;
+    loop {
+        if stop_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+            return Err((
+                "host listener stopped during bind".to_string(),
+                HostBindErrorKind::Fatal,
+            ));
+        }
+        match bind_fn(addr) {
+            Ok(bound) => return Ok(bound),
+            Err(err) => {
+                let kind = classify_bind_error(addr, &err);
+                if kind != HostBindErrorKind::AddrInUse || attempt >= retries {
+                    return Err((err, kind));
+                }
+                attempt += 1;
+                if stop_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                    return Err((err, HostBindErrorKind::Fatal));
+                }
+                if !retry_delay.is_zero() {
+                    thread::sleep(retry_delay);
+                }
+            }
+        }
+    }
+}
+
+/// 统一的 Host 监听器错误感知绑定/重试/回退状态机：
+/// - `Fatal`（证书/配置错误等）：零重试零回退立即失败；
+/// - `Ipv6Unavailable`（仅 `[::]:port` 发生）：零重试立即同端口切换至 `0.0.0.0:port`，
+///   并将完整 `retries` 预算移交给 `0.0.0.0:port`；
+/// - `AddrInUse`：在当前地址上按 `retries × retry_delay` 短退避重试；若仍占用且允许临时端口回退
+///   （`allow_ephemeral`），优先在同地址族尝试端口 `0`（保留 `[::]:0` 双栈）。
+pub(super) fn bind_with_fallbacks<T, F>(
+    requested: SocketAddr,
+    retries: usize,
+    retry_delay: Duration,
+    allow_ephemeral: bool,
+    stop_flag: Option<&AtomicBool>,
+    mut bind_fn: F,
+) -> Result<T, String>
+where
+    F: FnMut(SocketAddr) -> Result<T, String>,
+{
+    let mut active_addr = requested;
+    let first_res =
+        try_bind_with_retries(active_addr, retries, retry_delay, stop_flag, &mut bind_fn);
+    let (mut last_err, mut last_kind) = match first_res {
+        Ok(bound) => return Ok(bound),
+        Err(e) => e,
+    };
+
+    if last_kind == HostBindErrorKind::Ipv6Unavailable
+        && active_addr.is_ipv6()
+        && active_addr.ip().is_unspecified()
+    {
+        active_addr = SocketAddr::from(([0, 0, 0, 0], active_addr.port()));
+        match try_bind_with_retries(active_addr, retries, retry_delay, stop_flag, &mut bind_fn) {
+            Ok(bound) => return Ok(bound),
+            Err((err, kind)) => {
+                last_err = err;
+                last_kind = kind;
+            }
+        }
+    }
+
+    if last_kind == HostBindErrorKind::AddrInUse
+        && allow_ephemeral
+        && active_addr.port() != 0
+        && !stop_flag.is_some_and(|f| f.load(Ordering::Acquire))
+    {
+        let eph = SocketAddr::new(active_addr.ip(), 0);
+        match bind_fn(eph) {
+            Ok(bound) => return Ok(bound),
+            Err(err) => {
+                let kind = classify_bind_error(eph, &err);
+                last_err = err;
+                if kind == HostBindErrorKind::Ipv6Unavailable
+                    && eph.is_ipv6()
+                    && eph.ip().is_unspecified()
+                {
+                    return bind_fn(SocketAddr::from(([0, 0, 0, 0], 0)));
+                }
+            }
+        }
+    }
+
+    Err(last_err)
 }
 
 impl HostHandle {

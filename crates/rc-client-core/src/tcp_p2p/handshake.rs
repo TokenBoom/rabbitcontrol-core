@@ -210,6 +210,9 @@ pub(super) fn start_outbound_connect(
                 Ok(s) => s,
                 Err(e) => return Ok(Err(e)),
             };
+            if is_ipv6 {
+                let _ = sock.set_only_v6(true);
+            }
             let _ = sock.set_reuse_address(true);
             #[cfg(unix)]
             let _ = sock.set_reuse_port(true);

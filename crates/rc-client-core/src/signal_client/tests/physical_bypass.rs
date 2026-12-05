@@ -13,6 +13,7 @@ fn fake_tun_snapshot() -> InterfaceSnapshot {
                 kind: InterfaceKind::ProxyFakeTun,
                 ipv4s: vec![Ipv4Addr::new(198, 18, 0, 1)],
                 global_ipv6s: Vec::new(),
+                ula_ipv6s: Vec::new(),
             },
             NetworkInterface {
                 name: "en0".to_string(),
@@ -20,6 +21,7 @@ fn fake_tun_snapshot() -> InterfaceSnapshot {
                 kind: InterfaceKind::Physical,
                 ipv4s: vec![Ipv4Addr::new(192, 168, 50, 10)],
                 global_ipv6s: Vec::new(),
+                ula_ipv6s: Vec::new(),
             },
             NetworkInterface {
                 name: "en1".to_string(),
@@ -27,6 +29,7 @@ fn fake_tun_snapshot() -> InterfaceSnapshot {
                 kind: InterfaceKind::Physical,
                 ipv4s: vec![Ipv4Addr::new(192, 168, 50, 11)],
                 global_ipv6s: Vec::new(),
+                ula_ipv6s: Vec::new(),
             },
         ],
         default_route_iface: Some("utun4".to_string()),
@@ -45,6 +48,7 @@ fn overlay_vpn_snapshot() -> InterfaceSnapshot {
                 kind: InterfaceKind::OverlayVpn,
                 ipv4s: vec![Ipv4Addr::new(100, 88, 1, 2)],
                 global_ipv6s: Vec::new(),
+                ula_ipv6s: Vec::new(),
             },
             NetworkInterface {
                 name: "en0".to_string(),
@@ -52,6 +56,7 @@ fn overlay_vpn_snapshot() -> InterfaceSnapshot {
                 kind: InterfaceKind::Physical,
                 ipv4s: vec![Ipv4Addr::new(192, 168, 50, 10)],
                 global_ipv6s: Vec::new(),
+                ula_ipv6s: Vec::new(),
             },
         ],
         default_route_iface: Some("wg0".to_string()),
@@ -161,6 +166,7 @@ fn proxy_fake_tun_prefers_reachable_physical_replaces_fake_ips_and_falls_back_on
             kind: InterfaceKind::Physical,
             ipv4s: vec![Ipv4Addr::new(192, 168, 50, 20 + idx as u8)],
             global_ipv6s: Vec::new(),
+            ula_ipv6s: Vec::new(),
         });
     }
     let mut kill_switch_probes = 0usize;

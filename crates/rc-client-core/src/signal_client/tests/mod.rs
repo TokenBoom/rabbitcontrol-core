@@ -29,6 +29,7 @@ pub(super) use crate::upnp::{UpnpMappingLease, UpnpProtocol, UpnpStatus};
 pub(super) use super::addr::{
     effective_lan_addrs, resolve_advertised_addr, resolve_dual_stack_udp_target,
     resolve_udp_probe_target, sanitize_hostname, sanitize_lan_addrs, split_public_and_lan_addrs,
+    UdpAddressFamilies,
 };
 pub(super) use super::dispatch::{
     classify_auth_revocation_kick, classify_kicked_reason, dispatch_coord, handle_incoming_message,

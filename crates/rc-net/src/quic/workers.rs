@@ -470,8 +470,12 @@ pub(super) fn pacer_worker(shared: Arc<Shared>) {
         });
         if should_refresh_stats {
             let path = shared.conn.stats().path;
-            cached_cwnd_cap =
-                cwnd_tracker.update(now, shared.conn.remote_address(), path.cwnd, path.rtt);
+            cached_cwnd_cap = cwnd_tracker.update(
+                now,
+                super::canonical_socket_addr(shared.conn.remote_address()),
+                path.cwnd,
+                path.rtt,
+            );
             last_stats_at = Some(now);
         }
 

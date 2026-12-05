@@ -680,7 +680,7 @@ pub(super) fn maybe_upgrade_overlay_vpn_probe(
     initial_probe: &Arc<PersistentUdpProbe>,
     udp_probe: &mut Option<Arc<PersistentUdpProbe>>,
     bound_udp_port: &mut u16,
-    bound_udp_is_ipv6: &mut bool,
+    bound_udp_families: &mut super::addr::UdpAddressFamilies,
     bound_outbound_iface: &mut Option<LocalInterface>,
 ) -> Result<(), ConnectionOutcome> {
     if proxy_active || server_is_loopback || bound_outbound_iface.is_some() {
@@ -735,8 +735,16 @@ pub(super) fn maybe_upgrade_overlay_vpn_probe(
     }
     match upgrade_outcome {
         OverlayUpgradeOutcome::Upgraded(upgraded) => {
-            // 先将新物理探针写入 active_probe 并同步更新全部元数据与端口/网卡字段，
-            // 最后才关闭旧默认探针，彻底消除并发 snapshot_local_udp_binding() 的已关闭槽位撕裂窗口。
+            // 先同步更新回退原子字段，再将新物理探针写入 active_probe，最后关闭旧默认探针，
+            // 彻底消除并发 snapshot_local_udp_binding_with_families() 的端口/地址族/网卡撕裂窗口。
+            *bound_udp_port = upgraded.probe.local_port();
+            *bound_udp_families = upgraded.probe.address_families();
+            *bound_outbound_iface = Some(upgraded.iface);
+            shared.set_local_udp_outbound_interface(bound_outbound_iface.clone());
+            shared.set_local_udp_families(*bound_udp_families);
+            shared
+                .local_udp_port
+                .store(*bound_udp_port, Ordering::Release);
             let old_probe = udp_probe.replace(Arc::clone(&upgraded.probe));
             *shared
                 .active_probe
@@ -781,16 +789,6 @@ pub(super) fn maybe_upgrade_overlay_vpn_probe(
                     targets.insert(0, canon_primary);
                 }
             }
-            *bound_udp_port = upgraded.probe.local_port();
-            *bound_udp_is_ipv6 = upgraded.probe.is_ipv6();
-            *bound_outbound_iface = Some(upgraded.iface);
-            shared.set_local_udp_outbound_interface(bound_outbound_iface.clone());
-            shared
-                .local_udp_is_ipv6
-                .store(*bound_udp_is_ipv6, Ordering::Release);
-            shared
-                .local_udp_port
-                .store(*bound_udp_port, Ordering::Release);
             shared.sync_network_generation_from_nat_profile();
             if let Some(old_probe) = old_probe {
                 old_probe.close();

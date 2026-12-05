@@ -920,11 +920,30 @@ pub use crate::bridge_shared::collect_host_lan_addrs;
 #[cfg(test)]
 pub(super) use crate::bridge_shared::format_host_lan_addrs_from_ips;
 
-pub(super) fn format_display_addr(actual: SocketAddr) -> String {
-    if actual.ip().is_unspecified() {
-        let ip = lan_discovery::detect_local_lan_ipv4().unwrap_or(Ipv4Addr::LOCALHOST);
-        format!("{ip}:{}", actual.port())
+/// 将 Host 监听地址格式化为对外展示地址：
+/// 未指定地址（`0.0.0.0` / `[::]`）按「可用局域网 IPv4 → 可用全球单播 IPv6 → 回环地址」回退；
+/// 具体地址自动解包 IPv4-mapped `::ffff:` 后按标准 `SocketAddr` 格式化。
+pub fn format_display_addr(actual: SocketAddr) -> String {
+    let canon = crate::nat::canonicalize_socket_addr(actual);
+    if canon.ip().is_unspecified() {
+        if let Some(v4) = lan_discovery::detect_local_lan_ipv4() {
+            return SocketAddr::new(std::net::IpAddr::V4(v4), canon.port()).to_string();
+        }
+        if canon.is_ipv6() {
+            let local_ips = lan_discovery::detect_local_interface_ips();
+            if let Some(v6) = local_ips
+                .global_ipv6s
+                .into_iter()
+                .next()
+                .or_else(|| local_ips.ula_ipv6s.into_iter().next())
+            {
+                return SocketAddr::new(std::net::IpAddr::V6(v6), canon.port()).to_string();
+            }
+            SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, canon.port())).to_string()
+        } else {
+            SocketAddr::from((Ipv4Addr::LOCALHOST, canon.port())).to_string()
+        }
     } else {
-        actual.to_string()
+        canon.to_string()
     }
 }

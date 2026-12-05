@@ -188,6 +188,7 @@ pub(super) fn handle_incoming_message(
             peer_public_udp_addr,
             peer_public_udp_addrs,
             self_public_udp_addr,
+            self_public_udp_addrs,
             peer_nat_type,
             peer_nat_port_delta,
             self_nat_port_range,
@@ -224,6 +225,7 @@ pub(super) fn handle_incoming_message(
                     peer_public_addr: peer_public_udp_addr,
                     peer_public_addrs: peer_public_udp_addrs,
                     self_public_addr: self_public_udp_addr,
+                    self_public_addrs: self_public_udp_addrs,
                     peer_nat_type,
                     peer_nat_port_delta,
                     self_nat_port_range,
@@ -287,6 +289,7 @@ pub(super) fn handle_incoming_message(
                     peer_public_addr: None,
                     peer_public_addrs: Vec::new(),
                     self_public_addr: None,
+                    self_public_addrs: Vec::new(),
                     peer_nat_type: None,
                     peer_nat_port_delta: None,
                     self_nat_port_range: None,
@@ -553,6 +556,7 @@ pub(super) fn dispatch_coord(shared: &SharedState, coord: CoordPayload) {
         peer_public_addr,
         peer_public_addrs,
         self_public_addr,
+        self_public_addrs,
         peer_nat_type,
         peer_nat_port_delta,
         self_nat_port_range,
@@ -571,9 +575,65 @@ pub(super) fn dispatch_coord(shared: &SharedState, coord: CoordPayload) {
     let peer_os = normalize_optional_addr(peer_os);
     let peer_public_addr = normalize_optional_addr(peer_public_addr);
     let peer_public_addrs = normalize_addr_list(peer_public_addrs);
-    let self_public_addr = normalize_optional_addr(self_public_addr)
-        .or_else(|| shared.observed_public_addr_matching(peer_public_addr.as_deref()));
     let nat_profile = shared.current_nat_profile();
+    let (self_public_addr, self_public_addrs) = if is_relay_alloc {
+        // `RelayReady` 不携带打洞公网端点，严禁回填本地缓存 `nat_profile` 防止陈旧地址泄漏。
+        (None, Vec::new())
+    } else {
+        let server_self_addr = normalize_optional_addr(self_public_addr);
+        let server_self_addrs = normalize_addr_list(self_public_addrs);
+        let proxy_active = shared.proxy_active.load(Ordering::Acquire);
+        let resolved_single = server_self_addr.clone().or_else(|| {
+            if !server_self_addrs.is_empty() {
+                server_self_addrs.first().cloned()
+            } else if !proxy_active {
+                SharedState::observed_public_addr_matching_profile(
+                    &nat_profile,
+                    peer_public_addr.as_deref(),
+                )
+            } else {
+                None
+            }
+        });
+        let mut resolved_addrs = server_self_addrs;
+        let server_sent_list = !resolved_addrs.is_empty();
+        if let Some(ref single) = resolved_single {
+            if !resolved_addrs.iter().any(|existing| existing == single) {
+                resolved_addrs.push(single.clone());
+            }
+        }
+        // 新版服务端已下发权威 `self_public_udp_addrs` 时不再混入可能已过期的本地 `nat_profile`；
+        // 仅当兼容旧服务端未下发列表且未启用代理时，按“缺失地址族”补齐另一族观测端点。
+        if !server_sent_list && !proxy_active {
+            let has_v4 = resolved_addrs.iter().any(|raw| {
+                raw.parse::<std::net::SocketAddr>()
+                    .map(crate::nat::canonicalize_socket_addr)
+                    .is_ok_and(|a| a.is_ipv4())
+            });
+            let has_v6 = resolved_addrs.iter().any(|raw| {
+                raw.parse::<std::net::SocketAddr>()
+                    .map(crate::nat::canonicalize_socket_addr)
+                    .is_ok_and(|a| a.is_ipv6())
+            });
+            if !has_v6 {
+                if let Some(v6) = nat_profile.public_v6 {
+                    let s = crate::nat::canonicalize_socket_addr(v6).to_string();
+                    if !resolved_addrs.iter().any(|existing| existing == &s) {
+                        resolved_addrs.push(s);
+                    }
+                }
+            }
+            if !has_v4 {
+                if let Some(v4) = nat_profile.public_v4 {
+                    let s = crate::nat::canonicalize_socket_addr(v4).to_string();
+                    if !resolved_addrs.iter().any(|existing| existing == &s) {
+                        resolved_addrs.push(s);
+                    }
+                }
+            }
+        }
+        (resolved_single, resolved_addrs)
+    };
     let peer_nat_type = peer_nat_type
         .as_deref()
         .map(NatType::parse_lossy)
@@ -600,6 +660,7 @@ pub(super) fn dispatch_coord(shared: &SharedState, coord: CoordPayload) {
             peer_public_addr,
             peer_public_addrs,
             self_public_addr,
+            self_public_addrs,
             self_nat_type: nat_profile.nat_type,
             self_nat_port_delta: nat_profile.port_delta,
             self_nat_port_range,
@@ -649,6 +710,7 @@ pub(super) fn dispatch_coord(shared: &SharedState, coord: CoordPayload) {
             peer_public_addr,
             peer_public_addrs,
             self_public_addr,
+            self_public_addrs,
             self_nat_type: nat_profile.nat_type,
             self_nat_port_delta: nat_profile.port_delta,
             self_nat_port_range,

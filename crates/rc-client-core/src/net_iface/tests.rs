@@ -353,6 +353,7 @@ fn physical_bypass_candidates_returns_all_physical_ifaces_in_priority_order() {
                 kind: InterfaceKind::ProxyFakeTun,
                 ipv4s: vec![Ipv4Addr::new(198, 18, 0, 1)],
                 global_ipv6s: Vec::new(),
+                ula_ipv6s: Vec::new(),
             },
             NetworkInterface {
                 name: "en0".to_string(),
@@ -360,6 +361,7 @@ fn physical_bypass_candidates_returns_all_physical_ifaces_in_priority_order() {
                 kind: InterfaceKind::Physical,
                 ipv4s: vec![Ipv4Addr::new(192, 168, 50, 10)],
                 global_ipv6s: Vec::new(),
+                ula_ipv6s: Vec::new(),
             },
             NetworkInterface {
                 name: "en1".to_string(),
@@ -367,6 +369,7 @@ fn physical_bypass_candidates_returns_all_physical_ifaces_in_priority_order() {
                 kind: InterfaceKind::Physical,
                 ipv4s: vec![Ipv4Addr::new(172, 20, 10, 2)],
                 global_ipv6s: Vec::new(),
+                ula_ipv6s: Vec::new(),
             },
             NetworkInterface {
                 name: "en5".to_string(),
@@ -374,6 +377,7 @@ fn physical_bypass_candidates_returns_all_physical_ifaces_in_priority_order() {
                 kind: InterfaceKind::Physical,
                 ipv4s: vec![Ipv4Addr::new(172, 20, 10, 3)],
                 global_ipv6s: Vec::new(),
+                ula_ipv6s: Vec::new(),
             },
         ],
         default_route_iface: Some("utun11".to_string()),
@@ -394,6 +398,7 @@ fn physical_bypass_candidates_returns_all_physical_ifaces_in_priority_order() {
         kind: InterfaceKind::Physical,
         ipv4s: vec![Ipv4Addr::new(198, 18, 0, 99), Ipv4Addr::new(10, 0, 0, 9)],
         global_ipv6s: Vec::new(),
+        ula_ipv6s: Vec::new(),
     });
     big_snap.interfaces.push(NetworkInterface {
         name: "en10".to_string(),
@@ -401,6 +406,7 @@ fn physical_bypass_candidates_returns_all_physical_ifaces_in_priority_order() {
         kind: InterfaceKind::Physical,
         ipv4s: vec![Ipv4Addr::new(10, 0, 0, 10)],
         global_ipv6s: Vec::new(),
+        ula_ipv6s: Vec::new(),
     });
     let capped = physical_bypass_candidates(&big_snap, Some(NatType::ApdmRandom));
     assert_eq!(capped.len(), MAX_PHYSICAL_BYPASS_CANDIDATES);
@@ -785,5 +791,65 @@ fn resolve_ipv4_on_interface_cancelable_aborts_immediately_on_predicate() {
     assert!(
         t0.elapsed() < std::time::Duration::from_millis(50),
         "cancel predicate mismatch must abort immediately without network I/O"
+    );
+}
+
+#[test]
+fn ula_ipv6_splits_cleanly_from_gua_without_leaking_into_wan_local_interface() {
+    let raw = vec![
+        RawNetworkInterface {
+            name: "en0".to_string(),
+            index: Some(4),
+            ipv4s: vec![Ipv4Addr::new(192, 168, 1, 10)],
+            global_ipv6s: vec![
+                "240e:3b0:2a1::10".parse().unwrap(),
+                "fd12:3456:789a:1::10".parse().unwrap(),
+                "fe80::10".parse().unwrap(),
+                "::1".parse().unwrap(),
+            ],
+            kind_hint: Some(InterfaceKind::Physical),
+        },
+        RawNetworkInterface {
+            name: "en1".to_string(),
+            index: Some(5),
+            ipv4s: Vec::new(),
+            global_ipv6s: vec!["fd99:1111:2222:3333::5".parse().unwrap()],
+            kind_hint: Some(InterfaceKind::Physical),
+        },
+        RawNetworkInterface {
+            name: "docker0".to_string(),
+            index: Some(9),
+            ipv4s: vec![Ipv4Addr::new(172, 17, 0, 1)],
+            global_ipv6s: vec!["fd00:dead:beef::1".parse().unwrap()],
+            kind_hint: None,
+        },
+    ];
+    let ifaces = normalize_raw_interfaces(raw);
+    assert_eq!(ifaces.len(), 3);
+    assert_eq!(
+        ifaces[0].global_ipv6s,
+        vec!["240e:3b0:2a1::10".parse::<Ipv6Addr>().unwrap()]
+    );
+    assert_eq!(
+        ifaces[0].ula_ipv6s,
+        vec!["fd12:3456:789a:1::10".parse::<Ipv6Addr>().unwrap()]
+    );
+    // 纯 ULA 接口保留在 NetworkInterface 中供局域网候选，但 to_local_interface().ipv6 保持 None（不用于 WAN 探测）
+    assert!(ifaces[1].global_ipv6s.is_empty());
+    assert_eq!(
+        ifaces[1].ula_ipv6s,
+        vec!["fd99:1111:2222:3333::5".parse::<Ipv6Addr>().unwrap()]
+    );
+    assert_eq!(ifaces[1].to_local_interface().ipv6, None);
+
+    let snap = build_interface_snapshot(ifaces, None);
+    let ulas = rank_candidate_ula_ipv6s(&snap, &["fd99:1111:2222:3333::5".parse().unwrap()]);
+    // docker0 (ContainerBridge) 的 ULA 被剔除；首选物理 ULA 排在最前
+    assert_eq!(
+        ulas,
+        vec![
+            "fd99:1111:2222:3333::5".parse::<Ipv6Addr>().unwrap(),
+            "fd12:3456:789a:1::10".parse::<Ipv6Addr>().unwrap(),
+        ]
     );
 }

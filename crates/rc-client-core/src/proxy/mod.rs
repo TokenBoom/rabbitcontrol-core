@@ -36,7 +36,9 @@ pub use config::{
     split_host_port,
 };
 pub use dial::dial_tcp_with_proxy;
-pub(crate) use dial::dial_tcp_with_proxy_interruptible;
+pub(crate) use dial::{
+    connect_happy_eyeballs_addrs, dial_tcp_with_proxy_interruptible, HappyEyeballsError,
+};
 pub use http_connect::MAX_HTTP_CONNECT_HEADER_BYTES;
 
 /// 出站代理模式。

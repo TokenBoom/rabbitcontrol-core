@@ -51,9 +51,10 @@ fn dial_tcp_p2p_client_with_probe(
         return Err(("TCP P2P 总预算耗尽".to_string(), None));
     }
 
-    let pub_addrs = vec![probe.observed_tcp_addr.to_string()];
-    let lan_tcp_addrs =
-        sig.current_lan_addrs_for_port(probe.local_tcp_port, probe.observed_tcp_addr.is_ipv6());
+    let pub_addrs = probe.observed_tcp_addrs();
+    let lan_families =
+        crate::signal_client::UdpAddressFamilies::for_outbound_interface(outbound_iface);
+    let lan_tcp_addrs = sig.current_lan_addrs_for_port_families(probe.local_tcp_port, lan_families);
 
     let conn_gen = sig.signal_conn_gen();
     let attempt_nonce = next_tcp_punch_nonce(outbound_iface.is_some());

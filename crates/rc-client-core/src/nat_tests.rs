@@ -505,6 +505,96 @@ fn same_public_ip_any_compares_by_family_and_handles_dual_stack() {
 }
 
 #[test]
+fn same_public_site_any_matches_ipv6_gua_slash64_and_rejects_special_prefixes() {
+    // 同一家庭 IPv6 /64 下的两台不同主机（不同 /128 后缀）必须识别为同站点 Some(true)
+    assert_eq!(
+        same_public_site_any(
+            &["[240e:3b0:abcd:1::10]:40000"],
+            &["[240e:3b0:abcd:1::20]:50000"]
+        ),
+        Some(true)
+    );
+    // 不同 /64 前缀的公网 IPv6 识别为跨站点 Some(false)
+    assert_eq!(
+        same_public_site_any(
+            &["[240e:3b0:abcd:1::10]:40000"],
+            &["[240e:3b0:abcd:2::20]:50000"]
+        ),
+        Some(false)
+    );
+    // 双栈列表：即使 IPv6 不同站点（或跨族），只要公网 IPv4 相同即判定同站点 Some(true)
+    assert_eq!(
+        same_public_site_any(
+            &["[240e:3b0:abcd:1::10]:40000", "203.0.113.10:40001"],
+            &["[240e:3b0:abcd:2::20]:50000", "203.0.113.10:50001"],
+        ),
+        Some(true)
+    );
+    // Teredo (2001:0::/32) 与 6to4 (2002::/16) 不得按 /64 误判同站点
+    assert_eq!(
+        same_public_site_any(
+            &["[2001:0:4136:e378:8000:1::1]:40000"],
+            &["[2001:0:4136:e378:8000:2::2]:50000"],
+        ),
+        Some(false)
+    );
+    assert_eq!(
+        same_public_site_any(
+            &["[2002:cb00:710a::1]:40000"],
+            &["[2002:cb00:710a::2]:50000"]
+        ),
+        Some(false)
+    );
+    // 跨地址族仍返回 None（不误杀）
+    assert_eq!(
+        same_public_site_any(&["[240e:3b0:abcd:1::10]:40000"], &["203.0.113.10:50001"]),
+        None
+    );
+    // NAT64 (64:ff9b::/96) 与 ULA (fd00::/8) 不纳入公网站点比较（返回 None）
+    assert_eq!(
+        same_public_site_any(
+            &["[64:ff9b::198.51.100.10]:40000"],
+            &["[64:ff9b::203.0.113.20]:50000"],
+        ),
+        None
+    );
+    assert_eq!(
+        same_public_site_any(&["[fd00::10]:40000"], &["[fd00::20]:50000"]),
+        None
+    );
+    // Benchmarking (2001:2::/48) 与 ORCHID (2001:10::/28, 2001:20::/28) 不按 /64 误判同站点
+    assert_eq!(
+        same_public_site_any(&["[2001:2::1]:40000"], &["[2001:2::2]:50000"]),
+        Some(false)
+    );
+    assert_eq!(
+        same_public_site_any(&["[2001:10::1]:40000"], &["[2001:10::2]:50000"]),
+        Some(false)
+    );
+    assert_eq!(
+        same_public_site_any(&["[2001:20::1]:40000"], &["[2001:20::2]:50000"]),
+        Some(false)
+    );
+    // IPv4-mapped 解包为 IPv4：公网相同返回 Some(true)，私网忽略返回 None
+    assert_eq!(
+        same_public_site_any(&["[::ffff:203.0.113.10]:40000"], &["203.0.113.10:50001"],),
+        Some(true)
+    );
+    assert_eq!(
+        same_public_site_any(&["[::ffff:192.168.1.10]:40000"], &["192.168.1.10:50001"],),
+        None
+    );
+    // 双栈 CGNAT/多出口 IPv4 不同但共享同一家庭 IPv6 /64 -> 仍判定同站点 Some(true)
+    assert_eq!(
+        same_public_site_any(
+            &["203.0.113.10:40001", "[240e:3b0:abcd:1::10]:40000"],
+            &["198.51.100.20:50001", "[240e:3b0:abcd:1::20]:50000"],
+        ),
+        Some(true)
+    );
+}
+
+#[test]
 fn kronecker_phi_grid_breaks_pba_stride_378_resonance_and_caps_narrow_hint() {
     for (n, max_allowed_gap) in [(512usize, 202u16), (1024, 78), (2048, 49)] {
         let mut ports = predict_symmetric_ports_in_range_seeded(

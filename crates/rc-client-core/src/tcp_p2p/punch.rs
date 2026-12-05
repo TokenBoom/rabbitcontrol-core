@@ -14,7 +14,7 @@ use crate::debug_log::{
     is_debug_log_enabled, log_p2p_event, secret_fingerprint_hex4, DebugLogRole, P2pFailCause,
 };
 use crate::nat::{
-    canonicalize_ip, canonicalize_socket_addr, is_routable_public_ip, same_public_ip_any,
+    canonicalize_ip, canonicalize_socket_addr, is_routable_public_ip, same_public_site_any,
 };
 use crate::p2p::P2pRole;
 use crate::relay_transport::{E2eeRelayTransport, RelayRole, SessionMtlsBundle};
@@ -73,6 +73,35 @@ fn parse_valid_tcp_target(raw: &str) -> Option<SocketAddr> {
     Some(canon)
 }
 
+fn interleave_dual_family_addrs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let Some(first) = addrs.first().copied() else {
+        return addrs;
+    };
+    let primary_is_v6 = first.is_ipv6();
+    let mut primary = Vec::new();
+    let mut secondary = Vec::new();
+    for addr in addrs {
+        if addr.is_ipv6() == primary_is_v6 {
+            if !primary.contains(&addr) {
+                primary.push(addr);
+            }
+        } else if !secondary.contains(&addr) {
+            secondary.push(addr);
+        }
+    }
+    let mut out = Vec::with_capacity(primary.len() + secondary.len());
+    let max_len = primary.len().max(secondary.len());
+    for i in 0..max_len {
+        if let Some(&a) = primary.get(i) {
+            out.push(a);
+        }
+        if let Some(&b) = secondary.get(i) {
+            out.push(b);
+        }
+    }
+    out
+}
+
 fn plan_targets_detailed(candidates: &TcpP2pCandidates) -> PlannedTargets {
     let self_pub_refs: Vec<&str> = candidates
         .self_public_addrs
@@ -84,7 +113,7 @@ fn plan_targets_detailed(candidates: &TcpP2pCandidates) -> PlannedTargets {
         .iter()
         .map(String::as_str)
         .collect();
-    let cross_site = same_public_ip_any(&self_pub_refs, &peer_pub_refs) == Some(false);
+    let cross_site = same_public_site_any(&self_pub_refs, &peer_pub_refs) == Some(false);
 
     let mut seen: HashSet<SocketAddr> = HashSet::new();
     let mut base: Vec<SocketAddr> = Vec::with_capacity(MAX_TCP_TARGETS);
@@ -100,41 +129,58 @@ fn plan_targets_detailed(candidates: &TcpP2pCandidates) -> PlannedTargets {
     }
 
     if !cross_site {
-        // 同站点（或无法跨公网判定）：优先 LAN，其次主公网 TCP，上限 MAX_TCP_TARGETS = 3。
-        for raw in &candidates.peer_lan_tcp_addrs {
+        // 同站点（或无法跨公网判定）：优先 LAN（双族交错），其次公网 TCP（双族交错），上限 MAX_TCP_TARGETS = 3。
+        let lan_ordered = interleave_dual_family_addrs(
+            candidates
+                .peer_lan_tcp_addrs
+                .iter()
+                .filter_map(|raw| parse_valid_tcp_target(raw))
+                .collect(),
+        );
+        let pub_ordered = interleave_dual_family_addrs(
+            candidates
+                .peer_public_tcp_addrs
+                .iter()
+                .filter_map(|raw| parse_valid_tcp_target(raw))
+                .collect(),
+        );
+        for addr in lan_ordered {
             if base.len() >= MAX_TCP_TARGETS {
                 break;
             }
-            if let Some(addr) = parse_valid_tcp_target(raw) {
-                if seen.insert(addr) {
-                    base.push(addr);
-                }
+            if seen.insert(addr) {
+                base.push(addr);
             }
         }
-        for raw in &candidates.peer_public_tcp_addrs {
+        for addr in pub_ordered {
             if base.len() >= MAX_TCP_TARGETS {
                 break;
             }
-            if let Some(addr) = parse_valid_tcp_target(raw) {
-                if seen.insert(addr) {
-                    base.push(addr);
-                }
+            if seen.insert(addr) {
+                base.push(addr);
             }
         }
     } else {
-        // 跨站点：先主公网 TCP（及 LAN 中明确的可路由公网地址），再最多保留 1 条私网/CGNAT 兜底。
+        // 跨站点：公网 TCP（及 LAN 中明确可路由公网地址）按双地址族交错保留（确保 IPv6 与 IPv4 均占槽位），
+        // 剩余槽位最多保留 1 条私网/CGNAT 兜底。
+        let mut routable_pubs = Vec::new();
         for raw in candidates
             .peer_public_tcp_addrs
             .iter()
             .chain(candidates.peer_lan_tcp_addrs.iter())
         {
+            if let Some(addr) = parse_valid_tcp_target(raw) {
+                if is_routable_public_ip(addr.ip()) && !routable_pubs.contains(&addr) {
+                    routable_pubs.push(addr);
+                }
+            }
+        }
+        for addr in interleave_dual_family_addrs(routable_pubs) {
             if base.len() >= MAX_TCP_TARGETS {
                 break;
             }
-            if let Some(addr) = parse_valid_tcp_target(raw) {
-                if is_routable_public_ip(addr.ip()) && seen.insert(addr) {
-                    base.push(addr);
-                }
+            if seen.insert(addr) {
+                base.push(addr);
             }
         }
 
@@ -242,11 +288,25 @@ fn punch_tcp_pair_detailed(
     }
 
     let planned = plan_targets_detailed(candidates);
+    let self_has_v6 = candidates
+        .self_public_addrs
+        .iter()
+        .any(|raw| parse_valid_tcp_target(raw).is_some_and(|a| a.is_ipv6()));
+    let self_has_v4 = candidates
+        .self_public_addrs
+        .iter()
+        .any(|raw| parse_valid_tcp_target(raw).is_some_and(|a| a.is_ipv4()));
     let has_v6 = planned.base.iter().any(|a| a.is_ipv6())
         || candidates
             .observed_public_tcp_addr
-            .is_some_and(|a| a.is_ipv6());
-    let require_dual_stack = has_v6 && planned.base.iter().any(|a| a.is_ipv4());
+            .is_some_and(|a| a.is_ipv6())
+        || self_has_v6;
+    let has_v4 = planned.base.iter().any(|a| a.is_ipv4())
+        || candidates
+            .observed_public_tcp_addr
+            .is_some_and(|a| a.is_ipv4())
+        || self_has_v4;
+    let require_dual_stack = has_v6 && has_v4;
     let (listener, local_port) = bind_tcp_listener(
         candidates.local_tcp_port,
         has_v6,

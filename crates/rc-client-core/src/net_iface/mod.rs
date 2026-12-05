@@ -232,6 +232,7 @@ pub fn normalize_raw_interfaces(raw: Vec<RawNetworkInterface>) -> Vec<NetworkInt
         index: Option<u32>,
         ipv4s: Vec<Ipv4Addr>,
         global_ipv6s: Vec<Ipv6Addr>,
+        ula_ipv6s: Vec<Ipv6Addr>,
         kind_hint: Option<InterfaceKind>,
     }
 
@@ -253,6 +254,7 @@ pub fn normalize_raw_interfaces(raw: Vec<RawNetworkInterface>) -> Vec<NetworkInt
                 index: valid_index,
                 ipv4s: Vec::new(),
                 global_ipv6s: Vec::new(),
+                ula_ipv6s: Vec::new(),
                 kind_hint: item.kind_hint,
             });
             pos_by_name.insert(name.to_string(), idx);
@@ -269,13 +271,13 @@ pub fn normalize_raw_interfaces(raw: Vec<RawNetworkInterface>) -> Vec<NetworkInt
         }
         for v6 in item.global_ipv6s {
             if v6.to_ipv4_mapped().is_none() {
-                push_unique_global_v6(&mut acc.global_ipv6s, v6);
+                push_unique_v6_classified(&mut acc.global_ipv6s, &mut acc.ula_ipv6s, v6);
             }
         }
     }
 
     accs.into_iter()
-        .filter(|a| !a.ipv4s.is_empty() || !a.global_ipv6s.is_empty())
+        .filter(|a| !a.ipv4s.is_empty() || !a.global_ipv6s.is_empty() || !a.ula_ipv6s.is_empty())
         .map(|a| {
             let has_fake_ip = a.ipv4s.iter().any(|&ip| is_proxy_fake_tun_ipv4(ip));
             let auto_kind = classify_interface(&a.name, &a.ipv4s);
@@ -302,6 +304,7 @@ pub fn normalize_raw_interfaces(raw: Vec<RawNetworkInterface>) -> Vec<NetworkInt
                 kind,
                 ipv4s: a.ipv4s,
                 global_ipv6s: a.global_ipv6s,
+                ula_ipv6s: a.ula_ipv6s,
             }
         })
         .collect()
@@ -320,6 +323,8 @@ pub struct NetworkInterface {
     pub ipv4s: Vec<Ipv4Addr>,
     /// 该接口上枚举到的全球单播 IPv6 地址列表（仅 `2000::/3`）。
     pub global_ipv6s: Vec<Ipv6Addr>,
+    /// 该接口上枚举到的唯一本地 IPv6 地址列表（RFC 4193 ULA `fc00::/7`，仅用于局域网候选）。
+    pub ula_ipv6s: Vec<Ipv6Addr>,
 }
 
 impl NetworkInterface {
@@ -455,6 +460,26 @@ fn push_unique_global_v6(out: &mut Vec<Ipv6Addr>, ip: Ipv6Addr) {
     }
 }
 
+fn push_unique_ula_v6(out: &mut Vec<Ipv6Addr>, ip: Ipv6Addr) {
+    if crate::nat::is_ula_ipv6(ip) && !out.contains(&ip) {
+        out.push(ip);
+    }
+}
+
+fn push_unique_v6_classified(
+    global_out: &mut Vec<Ipv6Addr>,
+    ula_out: &mut Vec<Ipv6Addr>,
+    ip: Ipv6Addr,
+) {
+    if is_global_unicast_ipv6(ip) {
+        if !global_out.contains(&ip) {
+            global_out.push(ip);
+        }
+    } else if crate::nat::is_ula_ipv6(ip) && !ula_out.contains(&ip) {
+        ula_out.push(ip);
+    }
+}
+
 fn parse_macos_header_index(header: &str) -> Option<u32> {
     let mut tokens = header.split_whitespace();
     while let Some(tok) = tokens.next() {
@@ -475,18 +500,20 @@ pub fn parse_macos_ifconfig_verbose(stdout: &str) -> Vec<NetworkInterface> {
     let mut iface_active = false;
     let mut current_v4s: Vec<Ipv4Addr> = Vec::new();
     let mut current_v6s: Vec<Ipv6Addr> = Vec::new();
+    let mut current_ula_v6s: Vec<Ipv6Addr> = Vec::new();
 
     let flush_iface = |out: &mut Vec<NetworkInterface>,
                        name_opt: &mut Option<String>,
                        index_opt: &mut Option<u32>,
                        active: bool,
                        v4s: &mut Vec<Ipv4Addr>,
-                       v6s: &mut Vec<Ipv6Addr>| {
+                       v6s: &mut Vec<Ipv6Addr>,
+                       ula_v6s: &mut Vec<Ipv6Addr>| {
         let name = name_opt.take();
         let index = index_opt.take();
         if active {
             if let Some(name) = name {
-                if !v4s.is_empty() || !v6s.is_empty() {
+                if !v4s.is_empty() || !v6s.is_empty() || !ula_v6s.is_empty() {
                     let kind = classify_interface(&name, v4s);
                     out.push(NetworkInterface {
                         name,
@@ -494,12 +521,14 @@ pub fn parse_macos_ifconfig_verbose(stdout: &str) -> Vec<NetworkInterface> {
                         kind,
                         ipv4s: std::mem::take(v4s),
                         global_ipv6s: std::mem::take(v6s),
+                        ula_ipv6s: std::mem::take(ula_v6s),
                     });
                 }
             }
         }
         v4s.clear();
         v6s.clear();
+        ula_v6s.clear();
     };
 
     for line in stdout.lines() {
@@ -512,6 +541,7 @@ pub fn parse_macos_ifconfig_verbose(stdout: &str) -> Vec<NetworkInterface> {
                 iface_active,
                 &mut current_v4s,
                 &mut current_v6s,
+                &mut current_ula_v6s,
             );
             let name = line.split(':').next().unwrap_or("").trim();
             let is_up_non_loopback = !name.is_empty()
@@ -541,6 +571,7 @@ pub fn parse_macos_ifconfig_verbose(stdout: &str) -> Vec<NetworkInterface> {
             iface_active = false;
             current_v4s.clear();
             current_v6s.clear();
+            current_ula_v6s.clear();
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("inet ") {
@@ -555,7 +586,7 @@ pub fn parse_macos_ifconfig_verbose(stdout: &str) -> Vec<NetworkInterface> {
             }
             if let Some(tok) = rest.split_whitespace().next() {
                 if let Some(v6) = parse_ipv6_token(tok) {
-                    push_unique_global_v6(&mut current_v6s, v6);
+                    push_unique_v6_classified(&mut current_v6s, &mut current_ula_v6s, v6);
                 }
             }
         }
@@ -568,6 +599,7 @@ pub fn parse_macos_ifconfig_verbose(stdout: &str) -> Vec<NetworkInterface> {
         iface_active,
         &mut current_v4s,
         &mut current_v6s,
+        &mut current_ula_v6s,
     );
     out
 }
@@ -614,7 +646,7 @@ fn parse_proc_if_inet6_entries(content: &str) -> Vec<(String, Option<u32>, Ipv6A
         }
         if ok {
             let v6 = Ipv6Addr::from(raw);
-            if is_global_unicast_ipv6(v6) {
+            if is_global_unicast_ipv6(v6) || crate::nat::is_ula_ipv6(v6) {
                 let ifidx = u32::from_str_radix(cols[1], 16).ok().filter(|&n| n != 0);
                 out.push((ifname.to_string(), ifidx, v6));
             }
@@ -633,6 +665,7 @@ pub(crate) fn parse_linux_ip_addr_show_with_ifindex(
         index: Option<u32>,
         ipv4s: Vec<Ipv4Addr>,
         global_ipv6s: Vec<Ipv6Addr>,
+        ula_ipv6s: Vec<Ipv6Addr>,
     }
 
     let mut entries: Vec<Entry> = Vec::new();
@@ -664,6 +697,7 @@ pub(crate) fn parse_linux_ip_addr_show_with_ifindex(
                 index: resolved_idx,
                 ipv4s: Vec::new(),
                 global_ipv6s: Vec::new(),
+                ula_ipv6s: Vec::new(),
             });
             pos_by_name.insert(ifname.to_string(), idx);
             idx
@@ -682,7 +716,7 @@ pub(crate) fn parse_linux_ip_addr_show_with_ifindex(
             }
             "inet6" => {
                 if let Some(v6) = parse_ipv6_token(cols[3]) {
-                    push_unique_global_v6(&mut entry.global_ipv6s, v6);
+                    push_unique_v6_classified(&mut entry.global_ipv6s, &mut entry.ula_ipv6s, v6);
                 }
             }
             _ => {}
@@ -701,6 +735,7 @@ pub(crate) fn parse_linux_ip_addr_show_with_ifindex(
                     index: resolved_idx,
                     ipv4s: Vec::new(),
                     global_ipv6s: Vec::new(),
+                    ula_ipv6s: Vec::new(),
                 });
                 pos_by_name.insert(ifname, idx);
                 idx
@@ -709,13 +744,13 @@ pub(crate) fn parse_linux_ip_addr_show_with_ifindex(
             if entry.index.is_none() {
                 entry.index = proc_idx;
             }
-            push_unique_global_v6(&mut entry.global_ipv6s, v6);
+            push_unique_v6_classified(&mut entry.global_ipv6s, &mut entry.ula_ipv6s, v6);
         }
     }
 
     entries
         .into_iter()
-        .filter(|e| !e.ipv4s.is_empty() || !e.global_ipv6s.is_empty())
+        .filter(|e| !e.ipv4s.is_empty() || !e.global_ipv6s.is_empty() || !e.ula_ipv6s.is_empty())
         .map(|e| {
             let kind = classify_interface(&e.name, &e.ipv4s);
             NetworkInterface {
@@ -724,6 +759,7 @@ pub(crate) fn parse_linux_ip_addr_show_with_ifindex(
                 kind,
                 ipv4s: e.ipv4s,
                 global_ipv6s: e.global_ipv6s,
+                ula_ipv6s: e.ula_ipv6s,
             }
         })
         .collect()
@@ -768,16 +804,18 @@ pub fn parse_windows_ipconfig(stdout: &str) -> Vec<NetworkInterface> {
     let mut skip_adapter = false;
     let mut current_v4s: Vec<Ipv4Addr> = Vec::new();
     let mut current_v6s: Vec<Ipv6Addr> = Vec::new();
+    let mut current_ula_v6s: Vec<Ipv6Addr> = Vec::new();
 
     let flush_adapter = |out: &mut Vec<NetworkInterface>,
                          name_opt: &mut Option<String>,
                          skip: bool,
                          v4s: &mut Vec<Ipv4Addr>,
-                         v6s: &mut Vec<Ipv6Addr>| {
+                         v6s: &mut Vec<Ipv6Addr>,
+                         ula_v6s: &mut Vec<Ipv6Addr>| {
         let name = name_opt.take();
         if !skip {
             if let Some(name) = name {
-                if !v4s.is_empty() || !v6s.is_empty() {
+                if !v4s.is_empty() || !v6s.is_empty() || !ula_v6s.is_empty() {
                     let kind = classify_interface(&name, v4s);
                     out.push(NetworkInterface {
                         name,
@@ -785,12 +823,14 @@ pub fn parse_windows_ipconfig(stdout: &str) -> Vec<NetworkInterface> {
                         kind,
                         ipv4s: std::mem::take(v4s),
                         global_ipv6s: std::mem::take(v6s),
+                        ula_ipv6s: std::mem::take(ula_v6s),
                     });
                 }
             }
         }
         v4s.clear();
         v6s.clear();
+        ula_v6s.clear();
     };
 
     for raw_line in stdout.lines() {
@@ -806,6 +846,7 @@ pub fn parse_windows_ipconfig(stdout: &str) -> Vec<NetworkInterface> {
                 skip_adapter,
                 &mut current_v4s,
                 &mut current_v6s,
+                &mut current_ula_v6s,
             );
             let cleaned = trimmed_end.trim_end_matches(':').trim();
             let lower = cleaned.to_ascii_lowercase();
@@ -835,7 +876,7 @@ pub fn parse_windows_ipconfig(stdout: &str) -> Vec<NetworkInterface> {
         if let Some(v4) = parse_ipv4_token(cand) {
             push_unique_v4_enumerable(&mut current_v4s, v4);
         } else if let Some(v6) = parse_ipv6_token(cand) {
-            push_unique_global_v6(&mut current_v6s, v6);
+            push_unique_v6_classified(&mut current_v6s, &mut current_ula_v6s, v6);
         }
     }
 
@@ -845,15 +886,45 @@ pub fn parse_windows_ipconfig(stdout: &str) -> Vec<NetworkInterface> {
         skip_adapter,
         &mut current_v4s,
         &mut current_v6s,
+        &mut current_ula_v6s,
     );
     out
 }
 
-/// 通过零发包 UDP `connect` 探测系统默认出向路由本机源 IP（不过滤 `198.18.0.0/15`，以便识别 Fake-IP TUN 劫持）。
+/// 通过零发包 UDP `connect` 探测系统默认出向路由本机源 IP（不过滤 `198.18.0.0/15`，以便识别 Fake-IP TUN 劫持；
+/// IPv4 不可用时自动探测 IPv6 默认出向路由以兼容纯 IPv6 主机）。
 fn probe_default_route_local_ip() -> Option<IpAddr> {
     for target in DEFAULT_ROUTE_PROBE_ADDRS {
         let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
             continue;
+        };
+        if sock.connect(target).is_err() {
+            continue;
+        }
+        if let Ok(local) = sock.local_addr() {
+            let canon = local.ip().to_canonical();
+            if !canon.is_unspecified() && !canon.is_loopback() && !canon.is_multicast() {
+                return Some(canon);
+            }
+        }
+    }
+    const DEFAULT_V6_ROUTE_PROBES: [std::net::SocketAddrV6; 2] = [
+        std::net::SocketAddrV6::new(
+            Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888),
+            80,
+            0,
+            0,
+        ),
+        std::net::SocketAddrV6::new(
+            Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111),
+            80,
+            0,
+            0,
+        ),
+    ];
+    for target in DEFAULT_V6_ROUTE_PROBES {
+        let Ok(sock) = UdpSocket::bind("[::]:0") else {
+            break;
         };
         if sock.connect(target).is_err() {
             continue;
@@ -906,7 +977,7 @@ pub fn build_interface_snapshot(
         let canon = route_ip.to_canonical();
         if let Some(matched) = interfaces.iter().find(|iface| match canon {
             IpAddr::V4(v4) => iface.ipv4s.contains(&v4),
-            IpAddr::V6(v6) => iface.global_ipv6s.contains(&v6),
+            IpAddr::V6(v6) => iface.global_ipv6s.contains(&v6) || iface.ula_ipv6s.contains(&v6),
         }) {
             default_route_iface = Some(matched.name.clone());
             default_route_kind = Some(matched.kind);
@@ -1119,6 +1190,64 @@ pub fn rank_candidate_ips(
     }
 
     (out_v4, out_v6)
+}
+
+/// 基于四层网卡快照过滤并排序本机局域网 ULA IPv6（`fc00::/7`，排除 `ProxyFakeTun` 与 `ContainerBridge`，
+/// 按 `Physical` → `OverlayVpn` 排序并去重）。
+pub fn rank_candidate_ula_ipv6s(
+    snapshot: &InterfaceSnapshot,
+    preferred_ula_v6s: &[Ipv6Addr],
+) -> Vec<Ipv6Addr> {
+    let mut dropped: HashSet<Ipv6Addr> = HashSet::new();
+    let mut physical: Vec<Ipv6Addr> = Vec::new();
+    let mut overlay: Vec<Ipv6Addr> = Vec::new();
+
+    for iface in &snapshot.interfaces {
+        match iface.kind {
+            InterfaceKind::ProxyFakeTun | InterfaceKind::ContainerBridge => {
+                for &ip in &iface.ula_ipv6s {
+                    dropped.insert(ip);
+                }
+            }
+            InterfaceKind::Physical => {
+                for &ip in &iface.ula_ipv6s {
+                    push_unique_ula_v6(&mut physical, ip);
+                }
+            }
+            InterfaceKind::OverlayVpn => {
+                for &ip in &iface.ula_ipv6s {
+                    push_unique_ula_v6(&mut overlay, ip);
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut push = |ip: Ipv6Addr| {
+        if crate::nat::is_ula_ipv6(ip) && !dropped.contains(&ip) && !out.contains(&ip) {
+            out.push(ip);
+        }
+    };
+    for &ip in preferred_ula_v6s {
+        if physical.contains(&ip) {
+            push(ip);
+        }
+    }
+    for &ip in &physical {
+        push(ip);
+    }
+    for &ip in preferred_ula_v6s {
+        if overlay.contains(&ip) {
+            push(ip);
+        }
+    }
+    for &ip in &overlay {
+        push(ip);
+    }
+    for &ip in preferred_ula_v6s {
+        push(ip);
+    }
+    out
 }
 
 /// 将底层 `socket2::Socket` 绑定到指定出向网络接口（100% 安全 Rust，零 `unsafe`）。

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use rc_proto::HEADER_LEN;
 use rc_types::{Error, Result};
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 use crate::mtls::{
     build_mtls_client_tls, build_mtls_server_tls, resolve_mtls_server_name, MtlsConfig,
@@ -68,8 +69,7 @@ impl QuicEndpoint {
         server_config: Option<quinn::ServerConfig>,
     ) -> Result<Self> {
         validate_mtu(cfg.mtu)?;
-        let socket = UdpSocket::bind(cfg.local_addr)
-            .map_err(|e| Error::Network(format!("bind {}: {e}", cfg.local_addr)))?;
+        let socket = bind_quic_udp_socket(cfg.local_addr)?;
         Self::endpoint_from_socket(socket, cfg.mtu, cfg.role, server_config)
     }
 
@@ -258,6 +258,7 @@ impl QuicEndpoint {
         let mut client_config = quinn::ClientConfig::new(Arc::new(quic_client));
         client_config.transport_config(transport_config_for_role(Role::Controller));
 
+        let peer = super::canonical_socket_addr(peer);
         let connecting = self
             .endpoint()
             .connect_with(client_config, peer, server_name)
@@ -525,6 +526,27 @@ impl QuicEndpoint {
         self.endpoint()
             .rebind(socket)
             .map_err(|e| Error::Network(format!("rebind: {e}")))
+    }
+}
+
+/// 绑定 QUIC 底层 UDP 套接字：对双栈未指定地址 `[::]:port` 显式关闭 `IPV6_V6ONLY`
+/// 以同时接受 IPv4 与 IPv6；错误字符串附带稳定的 `io::ErrorKind` 标签以便上层跨平台分流重试与回退。
+pub(super) fn bind_quic_udp_socket(local_addr: SocketAddr) -> Result<UdpSocket> {
+    if local_addr.is_ipv6() && local_addr.ip().is_unspecified() {
+        let raw = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))
+            .map_err(|e| Error::Network(format!("socket {local_addr} [{:?}]: {e}", e.kind())))?;
+        raw.set_only_v6(false).map_err(|e| {
+            Error::Network(format!(
+                "set_only_v6(false) {local_addr} [{:?}]: {e}",
+                e.kind()
+            ))
+        })?;
+        raw.bind(&SockAddr::from(local_addr))
+            .map_err(|e| Error::Network(format!("bind {local_addr} [{:?}]: {e}", e.kind())))?;
+        Ok(raw.into())
+    } else {
+        UdpSocket::bind(local_addr)
+            .map_err(|e| Error::Network(format!("bind {local_addr} [{:?}]: {e}", e.kind())))
     }
 }
 

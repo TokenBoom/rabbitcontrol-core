@@ -523,19 +523,19 @@ pub(crate) fn filter_double_random_direct_targets(
         .collect()
 }
 
-/// 当双端处于不同可路由公网 IP（跨站点，如 VPN/专线/单向可访内网）时：
+/// 当双端处于不同可路由公网站点（跨站点，如 VPN/专线/单向可访内网）时：
 /// - 先保留全部有效可路由公网 IPv4 与全球单播 IPv6 地址（例如 UPnP 映射公网地址）；
 /// - 再作为低优先级兜底追加保留最多 [`MAX_CROSS_SITE_PRIVATE_LAN_FALLBACK`]（4）条去重后的有效
 ///   私网/CGNAT `SocketAddr`（拒绝端口 0、未指定、回环、链路本地 `169.254/fe80` 与组播）。
 ///
-/// 若双端同处同一公网 IP 或无法同族比较（如跨族 `v6` vs `v4`、`same_public_ip_any` 返回 `None`），
-/// 则原样返回 `lan_addrs.to_vec()`。
+/// 若双端同处同一公网站点（IPv4 `/32` 或 IPv6 GUA `/64`）或无法同族比较（如跨族 `v6` vs `v4`，
+/// `same_public_site_any` 返回 `None`），则原样返回 `lan_addrs.to_vec()`。
 pub fn filter_cross_site_lan_addrs(
     lan_addrs: &[String],
     self_public_addrs: &[&str],
     peer_public_addrs: &[&str],
 ) -> Vec<String> {
-    if crate::nat::same_public_ip_any(self_public_addrs, peer_public_addrs) != Some(false) {
+    if crate::nat::same_public_site_any(self_public_addrs, peer_public_addrs) != Some(false) {
         return lan_addrs.to_vec();
     }
 

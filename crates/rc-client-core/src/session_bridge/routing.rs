@@ -585,9 +585,30 @@ pub(in crate::session_bridge) fn prepare_peer_mtls_bundle(
     Some(bundle)
 }
 
+fn is_usable_lan_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    crate::nat::ipv6_gua_site_slash64(ip).is_some() || (ip.segments()[0] & 0xfe00) == 0xfc00
+}
+
 pub(in crate::session_bridge) fn collect_lan_candidate_addrs(
     cfg: &UiSessionConfig,
     grant: &ConnectGrant,
+) -> Vec<SocketAddr> {
+    collect_lan_candidate_addrs_inner(cfg, grant, None)
+}
+
+#[cfg(test)]
+pub(in crate::session_bridge) fn collect_lan_candidate_addrs_with_local_ips(
+    cfg: &UiSessionConfig,
+    grant: &ConnectGrant,
+    local_ips: &lan_discovery::LocalInterfaceIps,
+) -> Vec<SocketAddr> {
+    collect_lan_candidate_addrs_inner(cfg, grant, Some(local_ips))
+}
+
+fn collect_lan_candidate_addrs_inner(
+    cfg: &UiSessionConfig,
+    grant: &ConnectGrant,
+    override_local_ips: Option<&lan_discovery::LocalInterfaceIps>,
 ) -> Vec<SocketAddr> {
     let mut out = Vec::new();
     let mut probe_targets = Vec::new();
@@ -599,11 +620,21 @@ pub(in crate::session_bridge) fn collect_lan_candidate_addrs(
         if raw_addr.port() == 0 {
             continue;
         }
-        let ip = raw_addr.ip().to_canonical();
-        if ip.is_unspecified() || ip.is_multicast() {
+        let addr = match raw_addr {
+            SocketAddr::V4(v4_sa) => SocketAddr::V4(v4_sa),
+            SocketAddr::V6(v6_sa) => {
+                if let Some(v4) = v6_sa.ip().to_ipv4_mapped() {
+                    SocketAddr::new(std::net::IpAddr::V4(v4), v6_sa.port())
+                } else if (v6_sa.ip().segments()[0] & 0xffc0) == 0xfe80 && v6_sa.scope_id() == 0 {
+                    continue;
+                } else {
+                    SocketAddr::V6(v6_sa)
+                }
+            }
+        };
+        if addr.ip().is_unspecified() || addr.ip().is_multicast() {
             continue;
         }
-        let addr = SocketAddr::new(ip, raw_addr.port());
         if !out.contains(&addr) {
             out.push(addr);
         }
@@ -616,16 +647,21 @@ pub(in crate::session_bridge) fn collect_lan_candidate_addrs(
     if grant.peer_lan_addrs.is_empty() || out.len() >= 4 {
         return out;
     }
-    // 当未配置同局域网显式直连地址且双方同族公网 IP 已确认不同时，直接跳过 RFC 1918 `/24` 猜测，
+    // 当未配置同局域网显式直连地址且双方同族公网 IP 已确认不同时，直接跳过 RFC 1918 `/24` / IPv6 `/64` 猜测，
     // 消除跨网 `192.168.1.0/24` 地址重名造成的黑洞等待；跨地址族返回 `None` 时不误杀。
-    let self_pubs: Vec<&str> = grant.self_public_addr.as_deref().into_iter().collect();
+    let self_pubs: Vec<&str> = grant
+        .self_public_addr
+        .as_deref()
+        .into_iter()
+        .chain(grant.self_public_addrs.iter().map(String::as_str))
+        .collect();
     let peer_pubs: Vec<&str> = grant
         .peer_public_addr
         .as_deref()
         .into_iter()
         .chain(grant.peer_public_addrs.iter().map(String::as_str))
         .collect();
-    let same_pub = crate::nat::same_public_ip_any(&self_pubs, &peer_pubs);
+    let same_pub = crate::nat::same_public_site_any(&self_pubs, &peer_pubs);
     if !has_explicit_lan && same_pub == Some(false) {
         return out;
     }
@@ -634,39 +670,88 @@ pub(in crate::session_bridge) fn collect_lan_candidate_addrs(
             probe_targets.push(relay_addr);
         }
     }
-    let local_ips = lan_discovery::detect_local_interface_ips_for_targets(&probe_targets);
-    let local_v4s = local_ips.ipv4s;
+    let owned_local_ips;
+    let local_ips = match override_local_ips {
+        Some(ips) => ips,
+        None => {
+            owned_local_ips = lan_discovery::detect_local_interface_ips_for_targets(&probe_targets);
+            &owned_local_ips
+        }
+    };
+    let local_v4s = &local_ips.ipv4s;
+    let local_v6s_iter = || {
+        local_ips
+            .global_ipv6s
+            .iter()
+            .chain(local_ips.ula_ipv6s.iter())
+    };
+    let mut same_subnet_v4 = Vec::new();
+    let mut same_subnet_v6 = Vec::new();
     let mut cross_subnet_private_fallbacks = Vec::new();
     for raw in &grant.peer_lan_addrs {
         let Ok(addr) = raw.parse::<SocketAddr>() else {
             continue;
         };
-        let std::net::IpAddr::V4(peer_ip) = addr.ip().to_canonical() else {
-            continue;
-        };
-        if !lan_discovery::is_usable_lan_ipv4(peer_ip) {
-            continue;
-        }
-        let candidate = SocketAddr::new(
-            std::net::IpAddr::V4(peer_ip),
-            crate::bridge_shared::DEFAULT_HOST_PORT,
-        );
-        let same_subnet = local_v4s
-            .iter()
-            .any(|local_ip| peer_ip.octets()[..3] == local_ip.octets()[..3]);
-        if same_subnet {
-            if !out.contains(&candidate) {
-                out.push(candidate);
+        match addr.ip().to_canonical() {
+            std::net::IpAddr::V4(peer_ip) => {
+                if !lan_discovery::is_usable_lan_ipv4(peer_ip) {
+                    continue;
+                }
+                let candidate = SocketAddr::new(
+                    std::net::IpAddr::V4(peer_ip),
+                    crate::bridge_shared::DEFAULT_HOST_PORT,
+                );
+                let same_subnet = local_v4s
+                    .iter()
+                    .any(|local_ip| peer_ip.octets()[..3] == local_ip.octets()[..3]);
+                if same_subnet {
+                    if !out.contains(&candidate) && !same_subnet_v4.contains(&candidate) {
+                        same_subnet_v4.push(candidate);
+                    }
+                } else if same_pub == Some(true)
+                    && peer_ip.is_private()
+                    && !out.contains(&candidate)
+                    && !same_subnet_v4.contains(&candidate)
+                    && !cross_subnet_private_fallbacks.contains(&candidate)
+                    && cross_subnet_private_fallbacks.len() < 2
+                {
+                    // 同公网出口下的跨 `/24` 企业局域网（如 `/16`、`/22` 或多 VLAN）在 AP 隔离禁用多播时，
+                    // 保留至多 2 个私网兜底候选交由 Happy Eyeballs 300ms 并发探测。
+                    cross_subnet_private_fallbacks.push(candidate);
+                }
             }
-        } else if same_pub == Some(true)
-            && peer_ip.is_private()
-            && !out.contains(&candidate)
-            && !cross_subnet_private_fallbacks.contains(&candidate)
-            && cross_subnet_private_fallbacks.len() < 2
-        {
-            // 同公网出口下的跨 `/24` 企业局域网（如 `/16`、`/22` 或多 VLAN）在 AP 隔离禁用多播时，
-            // 保留至多 2 个私网兜底候选交由 Happy Eyeballs 300ms 并发探测。
-            cross_subnet_private_fallbacks.push(candidate);
+            std::net::IpAddr::V6(peer_v6) => {
+                if !is_usable_lan_ipv6(peer_v6) {
+                    continue;
+                }
+                // 仅匹配同 `/64` 局域网段（GUA 或 ULA）；跨 `/64` 公网 IPv6 留给 Tier-2 P2P 处理，
+                // 避免把 WAN GUA 当作 LAN 拨号或触发跨网防火墙黑洞。
+                let same_slash64 = local_v6s_iter()
+                    .any(|local_v6| peer_v6.segments()[..4] == local_v6.segments()[..4]);
+                if same_slash64 {
+                    let candidate = SocketAddr::new(
+                        std::net::IpAddr::V6(peer_v6),
+                        crate::bridge_shared::DEFAULT_HOST_PORT,
+                    );
+                    if !out.contains(&candidate) && !same_subnet_v6.contains(&candidate) {
+                        same_subnet_v6.push(candidate);
+                    }
+                }
+            }
+        }
+    }
+    // 交错放入同网段 IPv4 与 IPv6 候选，确保多网卡双栈场景下 Happy Eyeballs 的 4 路并发上限内两族均有代表。
+    let max_len = same_subnet_v4.len().max(same_subnet_v6.len());
+    for i in 0..max_len {
+        if let Some(&v4) = same_subnet_v4.get(i) {
+            if !out.contains(&v4) {
+                out.push(v4);
+            }
+        }
+        if let Some(&v6) = same_subnet_v6.get(i) {
+            if !out.contains(&v6) {
+                out.push(v6);
+            }
         }
     }
     for candidate in cross_subnet_private_fallbacks {
@@ -974,7 +1059,12 @@ where
 pub(in crate::session_bridge) fn build_client_p2p_candidates(
     grant: &ConnectGrant,
 ) -> P2pCandidates {
-    let self_pubs: Vec<&str> = grant.self_public_addr.as_deref().into_iter().collect();
+    let self_pubs: Vec<&str> = grant
+        .self_public_addr
+        .as_deref()
+        .into_iter()
+        .chain(grant.self_public_addrs.iter().map(String::as_str))
+        .collect();
     let peer_pubs: Vec<&str> = grant
         .peer_public_addr
         .as_deref()
@@ -1017,6 +1107,7 @@ pub(in crate::session_bridge) fn dial_lan_direct_quic(
     mtls: Option<&rc_net::mtls::MtlsConfig>,
     cancel: &AtomicBool,
 ) -> Result<(Box<dyn Transport>, Option<String>), String> {
+    let lan_addr = crate::nat::canonicalize_socket_addr(lan_addr);
     let identity = Identity::from_pem(DEV_CERT_PEM, DEV_KEY_PEM)
         .map_err(|e| format!("LAN QUIC 端点证书加载失败: {e}"))?;
     let local_addr: SocketAddr = if lan_addr.is_ipv6() {

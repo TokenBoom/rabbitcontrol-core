@@ -13,7 +13,7 @@ use crate::upnp::UpnpStatus;
 use super::addr::{
     canonicalize_ip, collect_local_public_ips, is_loopback_host, pick_preferred_socket_addr,
     resolve_advertised_addr, resolve_dual_stack_udp_target, resolve_udp_probe_target,
-    sanitize_hostname, sanitize_lan_addrs,
+    sanitize_hostname, sanitize_lan_addrs_for_storage,
 };
 use super::dispatch::{classify_kicked_reason, handle_incoming_message, send_heartbeat_frame};
 use super::physical_bypass::{
@@ -252,7 +252,7 @@ fn run_single_connection(
         Err(outcome) => return outcome,
     };
 
-    let clean_lan_addrs = sanitize_lan_addrs(lan_addrs);
+    let clean_lan_addrs = sanitize_lan_addrs_for_storage(lan_addrs);
     let mut reg = match perform_register_handshake(
         shared,
         cfg,
@@ -842,22 +842,24 @@ fn setup_udp_probe_and_upnp(
             bound_phys
         }
     };
-    *shared
-        .active_probe
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = udp_probe.clone();
     let mut bound_udp_port = udp_probe.as_ref().map_or(0, |p| p.local_port());
-    let mut bound_udp_is_ipv6 = udp_probe.as_ref().is_some_and(|p| p.is_ipv6());
+    let mut bound_udp_families = udp_probe
+        .as_ref()
+        .map_or(super::addr::UdpAddressFamilies::NONE, |p| {
+            p.address_families()
+        });
     let mut bound_outbound_iface = udp_probe
         .as_ref()
         .and_then(|p| p.outbound_interface().cloned());
     shared.set_local_udp_outbound_interface(bound_outbound_iface.clone());
-    shared
-        .local_udp_is_ipv6
-        .store(bound_udp_is_ipv6, Ordering::Release);
+    shared.set_local_udp_families(bound_udp_families);
     shared
         .local_udp_port
         .store(bound_udp_port, Ordering::Release);
+    *shared
+        .active_probe
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = udp_probe.clone();
     let initial_probe = udp_probe.clone();
     if let Some(probe) = initial_probe {
         probe.run_initial_probe_round_cancelable(
@@ -895,13 +897,13 @@ fn setup_udp_probe_and_upnp(
             &probe,
             &mut udp_probe,
             &mut bound_udp_port,
-            &mut bound_udp_is_ipv6,
+            &mut bound_udp_families,
             &mut bound_outbound_iface,
         )?;
 
         if let Err(err) = send_heartbeat_frame(
             shared,
-            shared.current_effective_lan_addrs(clean_lan_addrs, bound_udp_port, bound_udp_is_ipv6),
+            shared.current_effective_lan_addrs(clean_lan_addrs, bound_udp_port, bound_udp_families),
         ) {
             shared.shutdown_active_socket();
             if shared.stop_flag.load(Ordering::Acquire) {
@@ -952,7 +954,7 @@ fn setup_udp_probe_and_upnp(
         trigger_upnp_for_bound_udp(
             shared,
             bound_udp_port,
-            bound_udp_is_ipv6,
+            bound_udp_families,
             server_is_loopback,
         );
     }
@@ -1028,14 +1030,14 @@ fn run_connected_loop(
         let upnp_hb_due = shared.upnp_heartbeat_needed.swap(false, Ordering::AcqRel);
         let periodic_hb_due = last_heartbeat.elapsed() >= timing.heartbeat_interval;
         if periodic_hb_due || upnp_hb_due {
-            let current_udp_port = shared.local_udp_port.load(Ordering::Acquire);
-            let current_udp_is_ipv6 = shared.local_udp_is_ipv6.load(Ordering::Acquire);
+            let (current_udp_port, current_udp_families) =
+                shared.snapshot_local_udp_port_and_families();
             if let Err(err) = send_heartbeat_frame(
                 shared,
                 shared.current_effective_lan_addrs(
                     clean_lan_addrs,
                     current_udp_port,
-                    current_udp_is_ipv6,
+                    current_udp_families,
                 ),
             ) {
                 shared.shutdown_active_socket();

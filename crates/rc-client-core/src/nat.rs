@@ -235,9 +235,15 @@ pub(crate) fn canonicalize_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
-/// 将 [`SocketAddr`] 规范化，自动解包 IPv4-mapped IPv6 地址。
+/// 将 [`SocketAddr`] 规范化，自动解包 IPv4-mapped IPv6 地址，同时保留原生 IPv6 的 `scope_id` / `flowinfo`。
 pub(crate) fn canonicalize_socket_addr(addr: SocketAddr) -> SocketAddr {
-    SocketAddr::new(canonicalize_ip(addr.ip()), addr.port())
+    match addr {
+        SocketAddr::V4(v4) => SocketAddr::V4(v4),
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::new(IpAddr::V4(v4), v6.port()),
+            None => SocketAddr::V6(v6),
+        },
+    }
 }
 
 /// 判断给定 IPv4 地址是否为可路由公网 IPv4（排除私网、回环、CGNAT `100.64.0.0/10`、
@@ -669,6 +675,15 @@ pub fn is_global_unicast_ipv6(ip: Ipv6Addr) -> bool {
         && (ip.segments()[0] & 0xe000) == 0x2000
 }
 
+/// 判断 IPv6 地址是否属于 RFC 4193 唯一本地地址（ULA `fc00::/7`）。
+pub fn is_ula_ipv6(ip: Ipv6Addr) -> bool {
+    !ip.is_unspecified()
+        && !ip.is_loopback()
+        && !ip.is_multicast()
+        && ip.to_ipv4_mapped().is_none()
+        && (ip.segments()[0] & 0xfe00) == 0xfc00
+}
+
 fn parse_routable_public_ip(raw: Option<&str>) -> Option<IpAddr> {
     let trimmed = raw?.trim();
     if trimmed.is_empty() {
@@ -732,6 +747,60 @@ pub fn same_public_ip_any(self_addrs: &[&str], peer_addrs: &[&str]) -> Option<bo
     for a in &self_v6 {
         if peer_v6.contains(a) {
             return Some(true);
+        }
+    }
+
+    if (!self_v4.is_empty() && !peer_v4.is_empty()) || (!self_v6.is_empty() && !peer_v6.is_empty())
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// 提取真正全球单播 IPv6（`2000::/3`，排除 Teredo `2001:0::/32`、Benchmarking `2001:2::/48`、
+/// ORCHID `2001:10::/28` / `2001:20::/28` 与 6to4 `2002::/16`）的 `/64` 站点前缀。
+pub fn ipv6_gua_site_slash64(ip: Ipv6Addr) -> Option<[u16; 4]> {
+    if !is_global_unicast_ipv6(ip) {
+        return None;
+    }
+    let s = ip.segments();
+    let is_teredo = s[0] == 0x2001 && s[1] == 0x0000;
+    let is_benchmarking = s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0x0000;
+    let is_orchid = s[0] == 0x2001 && ((s[1] & 0xfff0) == 0x0010 || (s[1] & 0xfff0) == 0x0020);
+    let is_6to4 = s[0] == 0x2002;
+    if is_teredo || is_benchmarking || is_orchid || is_6to4 {
+        return None;
+    }
+    Some([s[0], s[1], s[2], s[3]])
+}
+
+/// 在双栈候选列表之间比对双方是否处于同一公网站点（按同地址族分族比对）：
+/// - IPv4 按 `/32` 精确相等判定同一 NAT 出口；
+/// - IPv6 全球单播按 `/64` 前缀判定同一局域网站点（同一路由器下两台主机拥有不同 `/128` 后缀但共享同一 `/64`）；
+/// - 只要任一同族命中同站点，返回 `Some(true)`；
+/// - 若存在同族可路由公网 IP 对且均不同站点，返回 `Some(false)`；
+/// - 若无同族可路由公网 IP 对（如一侧仅 IPv6、另一侧仅 IPv4 或均为私网/回环），返回 `None`。
+pub fn same_public_site_any(self_addrs: &[&str], peer_addrs: &[&str]) -> Option<bool> {
+    let (self_v4, self_v6) = collect_routable_public_ips(self_addrs);
+    let (peer_v4, peer_v6) = collect_routable_public_ips(peer_addrs);
+
+    for a in &self_v4 {
+        if peer_v4.contains(a) {
+            return Some(true);
+        }
+    }
+    for a in &self_v6 {
+        let pa = ipv6_gua_site_slash64(*a);
+        for b in &peer_v6 {
+            if a == b {
+                return Some(true);
+            }
+            if let (Some(prefix_a), Some(prefix_b)) = (pa, ipv6_gua_site_slash64(*b)) {
+                if prefix_a == prefix_b {
+                    return Some(true);
+                }
+            }
         }
     }
 

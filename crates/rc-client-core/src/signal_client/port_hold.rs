@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -12,6 +12,7 @@ use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use crate::net_iface::LocalInterface;
 use crate::p2p::P2pQuicConnection;
 
+use super::addr::UdpAddressFamilies;
 use super::udp_probe::RECENT_LIGHTWEIGHT_NONCE_CAP;
 
 static ACTIVE_UDP_PROBE_SLOTS: OnceLock<Mutex<HashMap<u16, Arc<UdpProbeSlot>>>> = OnceLock::new();
@@ -23,6 +24,7 @@ pub(super) fn active_udp_probe_slots() -> &'static Mutex<HashMap<u16, Arc<UdpPro
 pub(super) struct UdpProbeSlotState {
     pub(super) sock: Option<UdpSocket>,
     pub(super) socket_is_ipv6: bool,
+    pub(super) families: UdpAddressFamilies,
     pub(super) recent_nonces: VecDeque<[u8; 8]>,
     pub(super) pause_count: usize,
     pub(super) closed: bool,
@@ -39,7 +41,7 @@ impl UdpProbeSlotState {
 
 pub(super) struct UdpProbeSlot {
     pub(super) port: u16,
-    pub(super) primary_is_ipv6: bool,
+    pub(super) families: AtomicU8,
     pub(super) target: SocketAddr,
     pub(super) outbound_interface: Option<LocalInterface>,
     pub(super) device_id: String,
@@ -51,6 +53,10 @@ pub(super) struct UdpProbeSlot {
 impl UdpProbeSlot {
     pub(super) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
+    }
+
+    pub(super) fn address_families(&self) -> UdpAddressFamilies {
+        UdpAddressFamilies::from_bits(self.families.load(Ordering::Acquire))
     }
 
     /// 绑定单一未连接（unconnected）UDP 探测套接字（三平台零 `SO_REUSEPORT` 冲突）。
@@ -68,7 +74,7 @@ impl UdpProbeSlot {
         port: u16,
         primary_target: SocketAddr,
         outbound_interface: Option<&LocalInterface>,
-    ) -> Option<(UdpSocket, bool)> {
+    ) -> Option<(UdpSocket, bool, UdpAddressFamilies)> {
         if let Some(iface) = outbound_interface {
             if primary_target.is_ipv4() {
                 let raw = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).ok()?;
@@ -80,10 +86,16 @@ impl UdpProbeSlot {
                     .ok()?;
                 let sock: UdpSocket = raw.into();
                 sock.set_nonblocking(true).ok()?;
-                return Some((sock, false));
+                return Some((sock, false, UdpAddressFamilies::V4));
             }
             let raw = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).ok()?;
-            let _ = raw.set_only_v6(iface.ipv4.is_none());
+            let want_only_v6 = iface.ipv4.is_none();
+            let dual_ok = if want_only_v6 {
+                let _ = raw.set_only_v6(true);
+                false
+            } else {
+                raw.set_only_v6(false).is_ok()
+            };
             crate::net_iface::apply_outbound_interface(&raw, iface, true).ok()?;
             #[cfg(unix)]
             let _ = raw.set_reuse_address(true);
@@ -91,10 +103,15 @@ impl UdpProbeSlot {
                 .ok()?;
             let sock: UdpSocket = raw.into();
             sock.set_nonblocking(true).ok()?;
-            return Some((sock, true));
+            let families = if dual_ok {
+                UdpAddressFamilies::DUAL
+            } else {
+                UdpAddressFamilies::V6
+            };
+            return Some((sock, true, families));
         }
 
-        let try_v6_dual = || -> Option<(UdpSocket, bool)> {
+        let try_v6_dual = || -> Option<(UdpSocket, bool, UdpAddressFamilies)> {
             let raw = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).ok()?;
             let dual_ok = raw.set_only_v6(false).is_ok();
             if primary_target.is_ipv4() && !dual_ok {
@@ -106,7 +123,12 @@ impl UdpProbeSlot {
                 .ok()?;
             let sock: UdpSocket = raw.into();
             sock.set_nonblocking(true).ok()?;
-            Some((sock, true))
+            let families = if dual_ok {
+                UdpAddressFamilies::DUAL
+            } else {
+                UdpAddressFamilies::V6
+            };
+            Some((sock, true, families))
         };
 
         if let Some(res) = try_v6_dual() {
@@ -121,7 +143,7 @@ impl UdpProbeSlot {
                 .ok()?;
             let sock: UdpSocket = raw.into();
             sock.set_nonblocking(true).ok()?;
-            return Some((sock, false));
+            return Some((sock, false, UdpAddressFamilies::V4));
         }
 
         None
@@ -161,11 +183,13 @@ impl Drop for SlotPortHold {
         let mut guard = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.pause_count = guard.pause_count.saturating_sub(1);
         if guard.pause_count == 0 && !guard.closed && guard.sock.is_none() {
-            if let Some((sock, actual_is_ipv6)) = UdpProbeSlot::bind_unconnected_probe_socket(
-                self.slot.port,
-                self.slot.target,
-                self.slot.outbound_interface.as_ref(),
-            ) {
+            if let Some((sock, actual_is_ipv6, actual_families)) =
+                UdpProbeSlot::bind_unconnected_probe_socket(
+                    self.slot.port,
+                    self.slot.target,
+                    self.slot.outbound_interface.as_ref(),
+                )
+            {
                 if let Some(ref pkt) = refresh_pkt {
                     let dest = super::udp_probe::normalize_probe_addr_for_socket(
                         self.slot.target,
@@ -176,6 +200,10 @@ impl Drop for SlotPortHold {
                     }
                 }
                 guard.socket_is_ipv6 = actual_is_ipv6;
+                guard.families = actual_families;
+                self.slot
+                    .families
+                    .store(actual_families.bits(), Ordering::Release);
                 guard.sock = Some(sock);
             }
         }

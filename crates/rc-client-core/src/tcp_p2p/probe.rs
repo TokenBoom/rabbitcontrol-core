@@ -37,10 +37,26 @@ const PROBE_NONCE_BYTES: usize = 8;
 pub struct TcpProbeOutcome {
     /// 本端绑定 `SO_REUSEADDR` / Unix `SO_REUSEPORT` 套接字由 OS 分配的本地 TCP 端口。
     pub local_tcp_port: u16,
-    /// 信令服务端观测并规范化后的本端公网/外网 TCP 地址。
+    /// 信令服务端观测并规范化后的本端主公网/外网 TCP 地址。
     pub observed_tcp_addr: SocketAddr,
+    /// 双栈同端口异族次探测观测到的外网 TCP 地址（仅当绑定到相同 `local_tcp_port` 且成功时填充）。
+    pub secondary_observed_tcp_addr: Option<SocketAddr>,
     /// 本次探测总往返耗时（毫秒）。
     pub rtt_ms: u32,
+}
+
+impl TcpProbeOutcome {
+    /// 返回全部观测到的外网 TCP 地址列表（规范化去重：主探测地址在前，同端口异族次探测地址在后）。
+    pub fn observed_tcp_addrs(&self) -> Vec<String> {
+        let mut out = vec![self.observed_tcp_addr.to_string()];
+        if let Some(sec) = self.secondary_observed_tcp_addr {
+            let s = sec.to_string();
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+        out
+    }
 }
 
 /// TCP 外网地址探测失败错误（携带结构化 [`P2pFailCause`]）。
@@ -167,7 +183,7 @@ pub fn probe_tcp_external_addr(
     timeout: Duration,
     cancel: &AtomicBool,
 ) -> Result<TcpProbeOutcome, TcpProbeError> {
-    probe_tcp_external_addr_with_stop(
+    probe_tcp_external_addr_with_stop_and_port(
         signal_addr,
         device_id,
         probe_token,
@@ -177,6 +193,7 @@ pub fn probe_tcp_external_addr(
         timeout,
         cancel,
         None,
+        None,
     )
 }
 
@@ -185,9 +202,11 @@ fn probe_cancelled(cancel: &AtomicBool, stop_flag: Option<&AtomicBool>) -> bool 
     cancel.load(Ordering::Acquire) || stop_flag.is_some_and(|sf| sf.load(Ordering::Acquire))
 }
 
-/// 内部扩展版本：同时响应调用方 `cancel` 与信令客户端 `stop_flag`，零额外线程开销。
+/// 支持 Scheme A 双栈同端口次探测的内部扩展版本：
+/// - 若 `preferred_local_port` 为 `Some(p)`，严格绑定指定本地端口 `p`（冲突则直接失败，不回退随机端口，避免上报端口失配）；
+/// - IPv6 探测套接字显式开启 `IPV6_V6ONLY=1`，避免 `[::]:p` 与 `0.0.0.0:p` 跨族冲突。
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn probe_tcp_external_addr_with_stop(
+pub(crate) fn probe_tcp_external_addr_with_stop_and_port(
     signal_addr: SocketAddr,
     device_id: &str,
     probe_token: &str,
@@ -197,6 +216,7 @@ pub(crate) fn probe_tcp_external_addr_with_stop(
     timeout: Duration,
     cancel: &AtomicBool,
     stop_flag: Option<&AtomicBool>,
+    preferred_local_port: Option<u16>,
 ) -> Result<TcpProbeOutcome, TcpProbeError> {
     if probe_cancelled(cancel, stop_flag) {
         return Err(TcpProbeError::new(
@@ -219,6 +239,7 @@ pub(crate) fn probe_tcp_external_addr_with_stop(
 
     let start = Instant::now();
     let deadline = start + timeout;
+    let signal_addr = canonicalize_socket_addr(signal_addr);
     let is_ipv6 = signal_addr.is_ipv6();
     let domain = if is_ipv6 { Domain::IPV6 } else { Domain::IPV4 };
     let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP)).map_err(|e| {
@@ -227,6 +248,9 @@ pub(crate) fn probe_tcp_external_addr_with_stop(
             format!("创建 TcpProbe 套接字失败：{e}"),
         )
     })?;
+    if is_ipv6 {
+        let _ = socket.set_only_v6(true);
+    }
     socket.set_reuse_address(true).map_err(|e| {
         TcpProbeError::new(
             P2pFailCause::TcpProbeFailed,
@@ -250,10 +274,11 @@ pub(crate) fn probe_tcp_external_addr_with_stop(
         })?;
     }
 
+    let bind_port = preferred_local_port.unwrap_or(0);
     let bind_addr = if is_ipv6 {
-        SocketAddr::from(([0u16; 8], 0))
+        SocketAddr::from(([0u16; 8], bind_port))
     } else {
-        SocketAddr::from(([0u8; 4], 0))
+        SocketAddr::from(([0u8; 4], bind_port))
     };
     socket.bind(&SockAddr::from(bind_addr)).map_err(|e| {
         TcpProbeError::new(
@@ -273,6 +298,14 @@ pub(crate) fn probe_tcp_external_addr_with_stop(
                 "读取 TcpProbe 本地分配端口失败",
             )
         })?;
+    if let Some(expected_port) = preferred_local_port.filter(|&p| p != 0) {
+        if local_tcp_port != expected_port {
+            return Err(TcpProbeError::new(
+                P2pFailCause::TcpProbeFailed,
+                format!("TcpProbe 次探测绑定端口失配：期望 {expected_port}，实际 {local_tcp_port}"),
+            ));
+        }
+    }
 
     let mut stream = connect_socket_cancellable(socket, signal_addr, deadline, cancel, stop_flag)?;
     let _ = stream.set_nodelay(true);
@@ -377,6 +410,7 @@ pub(crate) fn probe_tcp_external_addr_with_stop(
             Ok(TcpProbeOutcome {
                 local_tcp_port,
                 observed_tcp_addr: canonical,
+                secondary_observed_tcp_addr: None,
                 rtt_ms,
             })
         }

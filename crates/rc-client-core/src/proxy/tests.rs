@@ -764,3 +764,142 @@ fn http_connect_rejects_non_three_digit_status_codes() {
         assert!(matches!(err, ProxyDialError::ConnectFailed(_)));
     }
 }
+
+#[test]
+fn happy_eyeballs_interleaves_dedups_canonicalizes_and_caps() {
+    use super::dial::interleave_happy_eyeballs_addrs;
+
+    let input: Vec<SocketAddr> = vec![
+        "198.51.100.1:21116".parse().unwrap(),
+        "[::ffff:198.51.100.1]:21116".parse().unwrap(), // 与上条规范化去重
+        "198.51.100.2:21116".parse().unwrap(),
+        "[2001:db8::1]:21116".parse().unwrap(),
+        "[2001:db8::1]:21116".parse().unwrap(), // 重复 IPv6 去重
+        "[2001:db8::2]:21116".parse().unwrap(),
+        "[2001:db8::3]:21116".parse().unwrap(),
+    ];
+    let ordered = interleave_happy_eyeballs_addrs(&input);
+    assert_eq!(
+        ordered,
+        vec![
+            "[2001:db8::1]:21116".parse().unwrap(),
+            "198.51.100.1:21116".parse().unwrap(),
+            "[2001:db8::2]:21116".parse().unwrap(),
+            "198.51.100.2:21116".parse().unwrap(),
+            "[2001:db8::3]:21116".parse().unwrap(),
+        ]
+    );
+
+    // 超过 16 条候选时交错封顶 16（两族各 8），避免异常 DNS 引发 FD 风暴。
+    let mut huge = Vec::new();
+    for i in 1u16..=20 {
+        huge.push(format!("198.51.100.{i}:21116").parse().unwrap());
+        huge.push(format!("[2001:db8::{i:x}]:21116").parse().unwrap());
+    }
+    let capped = interleave_happy_eyeballs_addrs(&huge);
+    assert_eq!(capped.len(), 16);
+    assert_eq!(capped.iter().filter(|a| a.is_ipv6()).count(), 8);
+    assert_eq!(capped.iter().filter(|a| a.is_ipv4()).count(), 8);
+}
+
+#[test]
+fn happy_eyeballs_fast_advances_from_closed_v6_to_live_v4() {
+    use super::dial::connect_happy_eyeballs_addrs;
+
+    let live_v4 = TcpListener::bind("127.0.0.1:0").expect("bind live v4");
+    let live_v4_addr = live_v4.local_addr().unwrap();
+
+    // 获取一个已关闭的回环端口作为快速失败的首选地址（优先取 `[::1]`，若环境无 IPv6 回环则退化到 `127.0.0.1`）。
+    let closed_addr = TcpListener::bind("[::1]:0")
+        .or_else(|_| TcpListener::bind("127.0.0.1:0"))
+        .expect("bind ephemeral closed probe")
+        .local_addr()
+        .unwrap();
+
+    let t0 = std::time::Instant::now();
+    let stream = connect_happy_eyeballs_addrs(
+        &[closed_addr, live_v4_addr],
+        std::time::Instant::now() + Duration::from_secs(3),
+        &|| false,
+    )
+    .expect("happy eyeballs should fast-advance to live v4");
+    let elapsed = t0.elapsed();
+    assert_eq!(stream.peer_addr().unwrap(), live_v4_addr);
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "fast-advance on refused primary must complete well below 500ms, got {elapsed:?}"
+    );
+    let (_accepted, _) = live_v4.accept().expect("accept live v4");
+}
+
+#[test]
+fn happy_eyeballs_prefers_live_ipv6_when_both_families_available() {
+    use super::dial::connect_happy_eyeballs_addrs;
+
+    let Ok(live_v6) = TcpListener::bind("[::1]:0") else {
+        return; // 环境禁用 IPv6 回环时跳过
+    };
+    let live_v6_addr = live_v6.local_addr().unwrap();
+    let live_v4 = TcpListener::bind("127.0.0.1:0").expect("bind live v4");
+    let live_v4_addr = live_v4.local_addr().unwrap();
+
+    // 即使输入顺序 IPv4 在前，RFC 8305 交错将 IPv6 排首位，直连优先命中 IPv6。
+    let stream = connect_happy_eyeballs_addrs(
+        &[live_v4_addr, live_v6_addr],
+        std::time::Instant::now() + Duration::from_secs(3),
+        &|| false,
+    )
+    .expect("happy eyeballs connect");
+    assert_eq!(stream.peer_addr().unwrap(), live_v6_addr);
+    let (_accepted, _) = live_v6.accept().expect("accept live v6");
+}
+
+#[test]
+fn happy_eyeballs_handles_empty_cancelled_and_expired_deadline() {
+    use super::dial::{connect_happy_eyeballs_addrs, HappyEyeballsError};
+
+    let empty = connect_happy_eyeballs_addrs(
+        &[],
+        std::time::Instant::now() + Duration::from_secs(1),
+        &|| false,
+    );
+    assert!(matches!(empty, Err(HappyEyeballsError::Empty)));
+
+    let cancelled = connect_happy_eyeballs_addrs(
+        &["127.0.0.1:9".parse().unwrap()],
+        std::time::Instant::now() + Duration::from_secs(1),
+        &|| true,
+    );
+    assert!(matches!(cancelled, Err(HappyEyeballsError::Cancelled)));
+
+    let expired = connect_happy_eyeballs_addrs(
+        &["127.0.0.1:9".parse().unwrap()],
+        std::time::Instant::now() - Duration::from_millis(1),
+        &|| false,
+    );
+    assert!(matches!(expired, Err(HappyEyeballsError::TimedOut)));
+
+    // 首候选立刻 ConnectionRefused、次候选挂起至 deadline 时，必须回报 TimedOut 而不是被首候选错误遮蔽。
+    let closed_v6 = TcpListener::bind("[::1]:0")
+        .or_else(|_| TcpListener::bind("127.0.0.1:0"))
+        .expect("bind ephemeral closed probe")
+        .local_addr()
+        .unwrap();
+    let blackhole_v4: SocketAddr = "192.0.2.1:81".parse().unwrap();
+    let res = connect_happy_eyeballs_addrs(
+        &[closed_v6, blackhole_v4],
+        std::time::Instant::now() + Duration::from_millis(40),
+        &|| false,
+    );
+    match res {
+        Err(HappyEyeballsError::TimedOut) => {}
+        Err(HappyEyeballsError::Io(e))
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NetworkUnreachable | std::io::ErrorKind::HostUnreachable
+            ) => {}
+        other => panic!(
+            "deadline expiry while secondary candidate is pending must return TimedOut (never masked by primary ConnectionRefused), got {other:?}"
+        ),
+    }
+}

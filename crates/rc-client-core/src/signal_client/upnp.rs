@@ -72,6 +72,9 @@ impl SharedState {
     /// 持 `upnp_lease -> upnp_external_addr -> upnp_status` 锁原子开启 UPnP 并复检当前 UDP 端口与连接态，
     /// 与并发 `clear_active_writer` / `reset_upnp_for_disconnect` 串行化，避免为已清零的旧端口发起无效映射。
     pub(super) fn enable_upnp_and_prepare(&self) -> Option<(u16, u64)> {
+        // 在持 `upnp_lease` 锁之前快照 `(snap_port, snap_families)` 保持无环锁顺序，
+        // 持锁后再以原子 `local_udp_port` 复检，与并发 `clear_active_writer` / `reset_upnp_for_disconnect` 严格串行化。
+        let (snap_port, snap_families) = self.snapshot_local_udp_port_and_families();
         let (spawn_args, old_lease) = {
             let mut lease_guard = self.upnp_lease.lock().unwrap_or_else(|e| e.into_inner());
             if self.stop_flag.load(Ordering::Acquire) {
@@ -92,8 +95,14 @@ impl SharedState {
                 return None;
             }
 
-            let port = self.local_udp_port.load(Ordering::Acquire);
-            let is_ipv6 = self.local_udp_is_ipv6.load(Ordering::Acquire);
+            let live_port = self.local_udp_port.load(Ordering::Acquire);
+            let (port, families) = if live_port == 0 {
+                (0, super::addr::UdpAddressFamilies::NONE)
+            } else if live_port == snap_port {
+                (snap_port, snap_families)
+            } else {
+                (live_port, self.local_udp_families())
+            };
             let is_loopback = self.server_is_loopback.load(Ordering::Acquire);
             let is_proxied = self.proxy_active.load(Ordering::Acquire);
 
@@ -109,12 +118,12 @@ impl SharedState {
                     },
                     None,
                 )
-            } else if port == 0 {
+            } else if port == 0 || families == super::addr::UdpAddressFamilies::NONE {
                 (UpnpStatus::Discovering, None)
-            } else if is_ipv6 {
+            } else if !families.supports_v4() {
                 (
                     UpnpStatus::Unavailable {
-                        reason: "当前信令通道使用 IPv6，无需 IPv4 UPnP 映射".to_string(),
+                        reason: "当前 UDP 探测套接字仅支持 IPv6，无需 IPv4 UPnP 映射".to_string(),
                     },
                     None,
                 )
@@ -277,13 +286,13 @@ fn verify_mapped_lease_or_unmap(
 pub(super) fn trigger_upnp_for_bound_udp(
     shared: &Arc<SharedState>,
     bound_udp_port: u16,
-    bound_udp_is_ipv6: bool,
+    bound_udp_families: super::addr::UdpAddressFamilies,
     server_is_loopback: bool,
 ) {
     if !shared.upnp_enabled.load(Ordering::Acquire) || shared.stop_flag.load(Ordering::Acquire) {
         return;
     }
-    if bound_udp_port == 0 {
+    if bound_udp_port == 0 || bound_udp_families == super::addr::UdpAddressFamilies::NONE {
         let _ = shared.prepare_upnp_if_enabled(
             None,
             UpnpStatus::Unavailable {
@@ -292,11 +301,11 @@ pub(super) fn trigger_upnp_for_bound_udp(
         );
         return;
     }
-    if bound_udp_is_ipv6 {
+    if !bound_udp_families.supports_v4() {
         let _ = shared.prepare_upnp_if_enabled(
             Some(bound_udp_port),
             UpnpStatus::Unavailable {
-                reason: "当前信令通道使用 IPv6，无需 IPv4 UPnP 映射".to_string(),
+                reason: "当前 UDP 探测套接字仅支持 IPv6，无需 IPv4 UPnP 映射".to_string(),
             },
         );
         return;

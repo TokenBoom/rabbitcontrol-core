@@ -1090,3 +1090,110 @@ fn tcp_punch_does_not_fallback_to_ephemeral_port_on_same_target_across_waves() {
         err.syn_sent
     );
 }
+
+#[test]
+fn target_planner_preserves_dual_family_public_targets_within_cap() {
+    // 跨站点：对端公网列表前面有多个 IPv4、尾部有 IPv6 时，交错调度必须在 3 槽上限内保留两族。
+    let cross_site = TcpP2pCandidates {
+        self_public_addrs: vec![
+            "198.51.100.10:40000".to_string(),
+            "[2001:db8:1111::10]:40000".to_string(),
+        ],
+        peer_public_tcp_addrs: vec![
+            "203.0.113.20:50000".to_string(),
+            "203.0.113.21:50001".to_string(),
+            "203.0.113.22:50002".to_string(),
+            "[2001:db8:2222::20]:50000".to_string(),
+        ],
+        peer_lan_tcp_addrs: vec!["10.0.0.5:50000".to_string()],
+        ..TcpP2pCandidates::default()
+    };
+    let planned = plan_tcp_punch_targets(&cross_site);
+    assert_eq!(planned.len(), MAX_TCP_TARGETS);
+    assert_eq!(
+        planned[0],
+        "203.0.113.20:50000".parse::<SocketAddr>().unwrap()
+    );
+    assert_eq!(
+        planned[1],
+        "[2001:db8:2222::20]:50000".parse::<SocketAddr>().unwrap()
+    );
+    assert_eq!(
+        planned[2],
+        "203.0.113.21:50001".parse::<SocketAddr>().unwrap()
+    );
+}
+
+#[test]
+fn probe_tcp_external_addr_supports_scheme_a_same_port_dual_stack() {
+    let Ok(v6_listener) = TcpListener::bind("[::1]:0") else {
+        return; // 环境无 IPv6 回环时跳过
+    };
+    let v4_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let v4_srv = v4_listener.local_addr().unwrap();
+    let v6_srv = v6_listener.local_addr().unwrap();
+
+    let serve_one = |listener: TcpListener| {
+        thread::spawn(move || {
+            let (mut s, peer) = listener.accept().unwrap();
+            let req = read_framed_json(&mut s);
+            let nonce = req["nonce"].as_str().unwrap().to_string();
+            write_framed_json(
+                &mut s,
+                &json!({
+                    "type": "tcp_probe_ack",
+                    "observed_tcp_addr": peer.to_string(),
+                    "nonce": nonce,
+                }),
+            );
+        })
+    };
+    let h4 = serve_one(v4_listener);
+    let h6 = serve_one(v6_listener);
+
+    let cancel = AtomicBool::new(false);
+    let mut primary = super::probe_tcp_external_addr_with_stop_and_port(
+        v4_srv,
+        "123456789",
+        TEST_PROBE_TOKEN,
+        None,
+        None,
+        None,
+        Duration::from_secs(2),
+        &cancel,
+        None,
+        None,
+    )
+    .expect("primary v4 probe");
+    let secondary = super::probe_tcp_external_addr_with_stop_and_port(
+        v6_srv,
+        "123456789",
+        TEST_PROBE_TOKEN,
+        None,
+        None,
+        None,
+        Duration::from_secs(2),
+        &cancel,
+        None,
+        Some(primary.local_tcp_port),
+    )
+    .expect("secondary v6 probe on exact same local port");
+    h4.join().unwrap();
+    h6.join().unwrap();
+
+    assert_eq!(secondary.local_tcp_port, primary.local_tcp_port);
+    assert!(primary.observed_tcp_addr.is_ipv4());
+    assert!(secondary.observed_tcp_addr.is_ipv6());
+    primary.secondary_observed_tcp_addr = Some(secondary.observed_tcp_addr);
+    assert_eq!(
+        primary.observed_tcp_addrs(),
+        vec![
+            primary.observed_tcp_addr.to_string(),
+            secondary.observed_tcp_addr.to_string(),
+        ]
+    );
+
+    // 验证双栈临时端口探测工具均返回非零端口。
+    assert!(crate::bridge_shared::probe_ephemeral_udp_port().is_some());
+    assert!(crate::bridge_shared::probe_ephemeral_tcp_port().is_some());
+}

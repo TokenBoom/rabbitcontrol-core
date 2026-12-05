@@ -47,7 +47,8 @@ pub use mdns::{
     decode_mdns_txt_record, encode_mdns_txt_record, format_mdns_instance_name,
     format_mdns_synthetic_hostname, parse_mdns_instance_name, register_mdns_provider, MdnsEvent,
     MdnsEventCallback, MdnsProvider, MdnsServiceRecord, ParsedMdnsTxt, MDNS_DOMAIN,
-    MDNS_MULTICAST_ADDR, MDNS_PORT, MDNS_SERVICE_FULL_TYPE, MDNS_SERVICE_TYPE, MDNS_TXT_VERSION,
+    MDNS_MULTICAST_ADDR, MDNS_MULTICAST_V6_ADDR, MDNS_PORT, MDNS_SERVICE_FULL_TYPE,
+    MDNS_SERVICE_TYPE, MDNS_TXT_VERSION,
 };
 pub use peer_table::{
     is_acceptable_mdns_addr, DiscoverySource, ExternalLanPeer, LanPeer, PeerTable,

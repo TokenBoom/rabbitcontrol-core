@@ -1371,3 +1371,22 @@ fn infer_local_ip_and_wildcard_bound_quic_transport_never_return_unspecified_ove
     );
     assert_eq!(c_local.port(), client_bound_port);
 }
+
+#[test]
+fn canonical_socket_addr_unwraps_v4_mapped_and_preserves_v6_scope_id() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+
+    let mapped: SocketAddr = "[::ffff:192.168.1.9]:9901".parse().unwrap();
+    assert_eq!(
+        super::canonical_socket_addr(mapped),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 9)), 9901)
+    );
+
+    let scoped_v6 = SocketAddr::V6(SocketAddrV6::new(
+        "fe80::1".parse::<Ipv6Addr>().unwrap(),
+        9901,
+        0x1234,
+        7,
+    ));
+    assert_eq!(super::canonical_socket_addr(scoped_v6), scoped_v6);
+}

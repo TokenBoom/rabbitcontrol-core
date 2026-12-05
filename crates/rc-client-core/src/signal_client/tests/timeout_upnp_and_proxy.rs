@@ -372,7 +372,7 @@ fn upnp_external_addr_injected_into_effective_lan_addrs_with_dedup_cap_and_heart
         last_server_activity: Mutex::new(None),
         last_timeout_reconnect: Mutex::new(None),
         local_udp_port: AtomicU16::new(50000),
-        local_udp_is_ipv6: AtomicBool::new(false),
+        local_udp_families: AtomicU8::new(UdpAddressFamilies::DUAL.bits()),
         local_udp_outbound_interface: Mutex::new(None),
         nat_profile: Mutex::new(NatProfile::default()),
         rtt_ms: Mutex::new(None),
@@ -409,12 +409,27 @@ fn upnp_external_addr_injected_into_effective_lan_addrs_with_dedup_cap_and_heart
         wol_relay_test_sink: Mutex::new(None),
     };
 
-    // 1) 追加 UPnP 外网地址且保留其外网端口（不改写为 local_udp_port）
+    // 1) 追加 UPnP 外网地址且保留其外网端口（不改写为 local_udp_port）；DUAL 与 V4 均生效
     let static_addrs = vec!["192.168.1.10:9901".to_string()];
     assert_eq!(
-        shared.current_effective_lan_addrs(&static_addrs, 50000, false),
+        shared.current_effective_lan_addrs(&static_addrs, 50000, UdpAddressFamilies::V4),
         vec![
             "192.168.1.10:50000".to_string(),
+            "198.51.100.77:41234".to_string(),
+        ]
+    );
+    assert_eq!(
+        shared.current_effective_lan_addrs(
+            &[
+                "192.168.1.10:9901".to_string(),
+                "[fd00::1]:9901".to_string()
+            ],
+            50000,
+            UdpAddressFamilies::DUAL
+        ),
+        vec![
+            "192.168.1.10:50000".to_string(),
+            "[fd00::1]:50000".to_string(),
             "198.51.100.77:41234".to_string(),
         ]
     );
@@ -422,24 +437,29 @@ fn upnp_external_addr_injected_into_effective_lan_addrs_with_dedup_cap_and_heart
     // 2) 去重：静态列表改写后已包含相同地址时不重复追加
     *shared.upnp_external_addr.lock().unwrap() = Some("192.168.1.10:50000".to_string());
     assert_eq!(
-        shared.current_effective_lan_addrs(&static_addrs, 50000, false),
+        shared.current_effective_lan_addrs(&static_addrs, 50000, UdpAddressFamilies::V4),
         vec!["192.168.1.10:50000".to_string()]
     );
 
-    // 3) 总数不超过服务端 MAX_LAN_ADDRS (16) 上限
+    // 3) 总数不超过服务端 MAX_LAN_ADDRS (16) 上限，且高价值 UPnP 外网地址必须能置换最末位本地候选而非被静默丢弃
     *shared.upnp_external_addr.lock().unwrap() = Some("203.0.113.99:49999".to_string());
     let sixteen: Vec<String> = (1..=MAX_LAN_ADDRS)
         .map(|i| format!("192.168.10.{i}:9901"))
         .collect();
-    let capped = shared.current_effective_lan_addrs(&sixteen, 50000, false);
+    let capped = shared.current_effective_lan_addrs(&sixteen, 50000, UdpAddressFamilies::V4);
     assert_eq!(capped.len(), MAX_LAN_ADDRS);
+    assert!(capped.contains(&"203.0.113.99:49999".to_string()));
 
-    // 4) IPv6 与 local_udp_port == 0 时不追加 IPv4 UPnP 地址
+    // 4) 纯 IPv6 套接字与 local_udp_port == 0 时不追加 IPv4 UPnP 地址
     assert!(shared
-        .current_effective_lan_addrs(&static_addrs, 0, false)
+        .current_effective_lan_addrs(&static_addrs, 0, UdpAddressFamilies::DUAL)
         .is_empty());
     assert_eq!(
-        shared.current_effective_lan_addrs(&["[fd00::1]:9901".to_string()], 50000, true),
+        shared.current_effective_lan_addrs(
+            &["[fd00::1]:9901".to_string()],
+            50000,
+            UdpAddressFamilies::V6
+        ),
         vec!["[fd00::1]:50000".to_string()]
     );
 
@@ -603,20 +623,42 @@ fn set_upnp_enabled_false_clears_state_and_generation_guards_stale_results() {
         }
     );
 
-    // 回环模式下开启 UPnP 必须跳过真实 SSDP 探测并标记 Unavailable
+    // 未绑定地址族（NONE）时开启 UPnP 必须保持 Discovering，绝不误报为纯 IPv6
     client_off
         .shared
         .local_udp_port
         .store(51234, Ordering::Release);
     client_off
         .shared
+        .set_local_udp_families(UdpAddressFamilies::NONE);
+    client_off.set_upnp_enabled(true);
+    assert_eq!(client_off.upnp_status(), UpnpStatus::Discovering);
+    client_off.set_upnp_enabled(false);
+
+    // 纯 IPv6 套接字时开启 UPnP 必须明确标记纯 IPv6 Unavailable
+    client_off
+        .shared
+        .set_local_udp_families(UdpAddressFamilies::V6);
+    client_off.set_upnp_enabled(true);
+    match client_off.upnp_status() {
+        UpnpStatus::Unavailable { reason } => assert!(reason.contains("IPv6"), "{reason}"),
+        other => panic!("expected Unavailable(IPv6), got {other:?}"),
+    }
+    client_off.set_upnp_enabled(false);
+
+    // 回环模式下（DUAL 套接字）开启 UPnP 必须跳过真实 SSDP 探测并命中回环原因
+    client_off
+        .shared
+        .set_local_udp_families(UdpAddressFamilies::DUAL);
+    client_off
+        .shared
         .server_is_loopback
         .store(true, Ordering::Release);
     client_off.set_upnp_enabled(true);
-    assert!(matches!(
-        client_off.upnp_status(),
-        UpnpStatus::Unavailable { .. }
-    ));
+    match client_off.upnp_status() {
+        UpnpStatus::Unavailable { reason } => assert!(reason.contains("回环"), "{reason}"),
+        other => panic!("expected Unavailable(回环), got {other:?}"),
+    }
     client_off.set_upnp_enabled(false);
     assert_eq!(client_off.upnp_status(), UpnpStatus::Disabled);
 

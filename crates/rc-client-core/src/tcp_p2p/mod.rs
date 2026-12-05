@@ -30,7 +30,7 @@ pub use codec::{
     encode_rcpt_packet, RcptDecodeError, RcptKind, RcptPacket, RCPT_FLAG_WINNER, RCPT_KIND_HELLO,
     RCPT_KIND_READY, RCPT_KIND_SELECT, RCPT_MAGIC, RCPT_PACKET_LEN, RCPT_VERSION,
 };
-pub(crate) use probe::probe_tcp_external_addr_with_stop;
+pub(crate) use probe::probe_tcp_external_addr_with_stop_and_port;
 pub use probe::{
     build_tcp_probe_tls_config, parse_tcp_probe_server_name, probe_tcp_external_addr,
     TcpProbeError, TcpProbeOutcome,

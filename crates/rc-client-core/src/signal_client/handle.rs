@@ -14,7 +14,8 @@ use crate::server_config::{
 use crate::upnp::UpnpStatus;
 
 use super::addr::{
-    encode_probe_token_hex, sanitize_hostname, sanitize_lan_addrs, sanitize_tcp_candidate_addrs,
+    encode_probe_token_hex, sanitize_hostname, sanitize_lan_addrs_for_storage,
+    sanitize_tcp_candidate_addrs,
 };
 use super::dispatch::sanitize_active_controllers_for_report;
 use super::shared_state::SharedState;
@@ -107,7 +108,7 @@ impl SignalClientHandle {
         F: FnMut(ServerStatusSnapshot) + Send + 'static,
     {
         let clean_hostname = sanitize_hostname(&hostname);
-        let clean_lan_addrs = sanitize_lan_addrs(&lan_addrs);
+        let clean_lan_addrs = sanitize_lan_addrs_for_storage(&lan_addrs);
         let active = cfg.enabled && !cfg.server_host.trim().is_empty() && cfg.signal_port != 0;
         let initial_snapshot = if active {
             let device_id = cfg.cached_device_id.clone();
@@ -731,9 +732,9 @@ impl SignalClientHandle {
         thread::sleep(Duration::from_millis(20));
         self.shared.trigger_lightweight_probe_refresh();
 
-        let (port_opt, outbound_iface) = self.shared.snapshot_local_udp_binding();
+        let (port_opt, families, outbound_iface) =
+            self.shared.snapshot_local_udp_binding_with_families();
         let port = port_opt.unwrap_or(0);
-        let is_v6 = self.shared.local_udp_is_ipv6.load(Ordering::Acquire);
         let profile = self
             .shared
             .nat_profile
@@ -752,7 +753,7 @@ impl SignalClientHandle {
         }
         for lan in self
             .shared
-            .current_effective_lan_addrs(&self.shared.lan_addrs, port, is_v6)
+            .current_effective_lan_addrs(&self.shared.lan_addrs, port, families)
         {
             if !addrs.contains(&lan) {
                 addrs.push(lan);
@@ -1046,9 +1047,13 @@ impl SignalClientHandle {
         let token_hex = encode_probe_token_hex(token_bytes);
 
         let resolve_budget = deadline.saturating_duration_since(Instant::now());
-        let signal_addr = self
-            .resolve_signal_tcp_addr_for_probe_with_timeout(outbound_iface, resolve_budget, cancel)
-            .ok_or_else(|| {
+        let signal_addrs = self.resolve_signal_tcp_addrs_for_probe_with_timeout(
+            outbound_iface,
+            resolve_budget,
+            cancel,
+        );
+        let Some(&primary_addr) = signal_addrs.first() else {
+            return Err(
                 if cancel.load(Ordering::Acquire) || self.shared.stop_flag.load(Ordering::Acquire) {
                     crate::tcp_p2p::TcpProbeError {
                         cause: P2pFailCause::CancelledByUser,
@@ -1059,8 +1064,9 @@ impl SignalClientHandle {
                         cause: P2pFailCause::TcpProbeFailed,
                         message: "无法解析信令服务器 TCP 地址".to_string(),
                     }
-                }
-            })?;
+                },
+            );
+        };
 
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -1085,17 +1091,109 @@ impl SignalClientHandle {
             (None, None)
         };
 
-        crate::tcp_p2p::probe_tcp_external_addr_with_stop(
-            signal_addr,
+        // 当解析到双栈两个候选目标且总预算充裕时，为主探测预留退路（至多占 65% 且至少给异族兜底留 250ms），
+        // 避免主族黑洞静默丢包耗尽全部预算导致异族兜底被饿死。
+        let primary_budget = if signal_addrs.len() > 1 && remaining >= Duration::from_millis(320) {
+            remaining
+                .mul_f32(0.65)
+                .min(remaining.saturating_sub(Duration::from_millis(250)))
+                .max(Duration::from_millis(80))
+        } else {
+            remaining
+        };
+        let primary_res = crate::tcp_p2p::probe_tcp_external_addr_with_stop_and_port(
+            primary_addr,
             &device_id,
             &token_hex,
             outbound_iface,
-            tls_cfg,
-            server_name,
-            remaining,
+            tls_cfg.clone(),
+            server_name.clone(),
+            primary_budget,
             cancel,
             Some(&self.shared.stop_flag),
-        )
+            None,
+        );
+        match primary_res {
+            Ok(mut primary) => {
+                // Scheme A 双栈同端口次探测：尽力以相同 `local_tcp_port` 探测另一地址族，
+                // 预算上限 600ms，冲突或失败时静默跳过，绝不影响主探测结果或上报端口失配地址。
+                if let Some(&secondary_addr) = signal_addrs.get(1) {
+                    if !cancel.load(Ordering::Acquire)
+                        && !self.shared.stop_flag.load(Ordering::Acquire)
+                    {
+                        let sec_rem = deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(600));
+                        if sec_rem >= Duration::from_millis(80) {
+                            if let Ok(sec) =
+                                crate::tcp_p2p::probe_tcp_external_addr_with_stop_and_port(
+                                    secondary_addr,
+                                    &device_id,
+                                    &token_hex,
+                                    outbound_iface,
+                                    tls_cfg,
+                                    server_name,
+                                    sec_rem,
+                                    cancel,
+                                    Some(&self.shared.stop_flag),
+                                    Some(primary.local_tcp_port),
+                                )
+                            {
+                                if sec.local_tcp_port == primary.local_tcp_port
+                                    && sec.observed_tcp_addr != primary.observed_tcp_addr
+                                    && sec.observed_tcp_addr.is_ipv6()
+                                        != primary.observed_tcp_addr.is_ipv6()
+                                {
+                                    primary.secondary_observed_tcp_addr =
+                                        Some(sec.observed_tcp_addr);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(primary)
+            }
+            Err(primary_err) => {
+                if let Some(&fallback_addr) = signal_addrs.get(1) {
+                    if !cancel.load(Ordering::Acquire)
+                        && !self.shared.stop_flag.load(Ordering::Acquire)
+                        && !matches!(
+                            primary_err.cause,
+                            P2pFailCause::CancelledByUser | P2pFailCause::TunHijackSuspected
+                        )
+                    {
+                        let fb_rem = deadline.saturating_duration_since(Instant::now());
+                        if fb_rem >= Duration::from_millis(80) {
+                            match crate::tcp_p2p::probe_tcp_external_addr_with_stop_and_port(
+                                fallback_addr,
+                                &device_id,
+                                &token_hex,
+                                outbound_iface,
+                                tls_cfg,
+                                server_name,
+                                fb_rem,
+                                cancel,
+                                Some(&self.shared.stop_flag),
+                                None,
+                            ) {
+                                Ok(fb) => return Ok(fb),
+                                Err(fb_err)
+                                    if matches!(
+                                        fb_err.cause,
+                                        P2pFailCause::CancelledByUser
+                                            | P2pFailCause::TunHijackSuspected
+                                    ) =>
+                                {
+                                    return Err(fb_err);
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                }
+                Err(primary_err)
+            }
+        }
     }
 
     /// 无锁观测当前信令连接是否处于显式网络代理模式（`Acquire` 语义）。
@@ -1219,8 +1317,22 @@ impl SignalClientHandle {
 
     /// 按指定本地端口与地址族格式化本机有效局域网候选地址列表（不含 Track A UDP UPnP 外网地址，供 TCP P2P 与 Track B 复用）。
     pub fn current_lan_addrs_for_port(&self, port: u16, is_ipv6: bool) -> Vec<String> {
+        let families = if is_ipv6 {
+            super::addr::UdpAddressFamilies::V6
+        } else {
+            super::addr::UdpAddressFamilies::V4
+        };
+        self.current_lan_addrs_for_port_families(port, families)
+    }
+
+    /// 按显式 `UdpAddressFamilies` 能力集合格式化指定本地端口的有效局域网候选地址列表。
+    pub(crate) fn current_lan_addrs_for_port_families(
+        &self,
+        port: u16,
+        families: super::addr::UdpAddressFamilies,
+    ) -> Vec<String> {
         self.shared
-            .current_local_lan_addrs_for_port(&self.shared.lan_addrs, port, is_ipv6)
+            .current_local_lan_addrs_for_port(&self.shared.lan_addrs, port, families)
     }
 
     fn resolve_non_fake_target_for_interface(
@@ -1254,19 +1366,21 @@ impl SignalClientHandle {
         outbound_iface: Option<&crate::net_iface::LocalInterface>,
     ) -> Option<SocketAddr> {
         let cancel = AtomicBool::new(false);
-        self.resolve_signal_tcp_addr_for_probe_with_timeout(
+        self.resolve_signal_tcp_addrs_for_probe_with_timeout(
             outbound_iface,
             Duration::from_millis(200),
             &cancel,
         )
+        .into_iter()
+        .next()
     }
 
-    pub(super) fn resolve_signal_tcp_addr_for_probe_with_timeout(
+    pub(super) fn resolve_signal_tcp_addrs_for_probe_with_timeout(
         &self,
         outbound_iface: Option<&crate::net_iface::LocalInterface>,
         timeout: Duration,
         cancel: &AtomicBool,
-    ) -> Option<SocketAddr> {
+    ) -> Vec<SocketAddr> {
         let connected = *self
             .shared
             .connected_signal_peer_addr
@@ -1306,21 +1420,34 @@ impl SignalClientHandle {
         };
         let mut tried: [Option<SocketAddr>; 3] = [None; 3];
         let mut tried_len = 0usize;
-        let mut try_candidate = |cand: SocketAddr| -> Option<SocketAddr> {
+        let mut out: Vec<SocketAddr> = Vec::with_capacity(2);
+        let mut try_push = |cand: SocketAddr| {
+            if out.len() >= 2
+                || out
+                    .iter()
+                    .any(|existing| existing.is_ipv6() == cand.is_ipv6())
+            {
+                return;
+            }
             if tried[..tried_len].contains(&Some(cand)) {
-                return None;
+                return;
             }
             if tried_len < tried.len() {
                 tried[tried_len] = Some(cand);
                 tried_len += 1;
             }
-            finalize(cand)
+            if let Some(resolved) = finalize(cand) {
+                if !out
+                    .iter()
+                    .any(|existing| existing.is_ipv6() == resolved.is_ipv6())
+                {
+                    out.push(resolved);
+                }
+            }
         };
         if let Some(peer) = connected.map(canonicalize_socket_addr) {
             if family_matches_iface(peer) {
-                if let Some(resolved) = try_candidate(peer) {
-                    return Some(resolved);
-                }
+                try_push(peer);
             }
         }
         for cand in [peer_v4, peer_v6]
@@ -1329,10 +1456,11 @@ impl SignalClientHandle {
             .map(canonicalize_socket_addr)
         {
             if family_matches_iface(cand) {
-                if let Some(resolved) = try_candidate(cand) {
-                    return Some(resolved);
-                }
+                try_push(cand);
             }
+        }
+        if !out.is_empty() {
+            return out;
         }
         // 纯非阻塞字面量 IP 兜底（绝不调用阻塞式 to_socket_addrs() 卡死探测取消切片）。
         let clean_host = self
@@ -1347,26 +1475,31 @@ impl SignalClientHandle {
                     canonicalize_socket_addr(SocketAddr::new(ip, self.shared.signal_port));
                 if family_matches_iface(literal) {
                     if let Some(resolved) = finalize(literal) {
-                        return Some(resolved);
+                        return vec![resolved];
                     }
                 }
                 if !strict_single_family {
-                    return connected
+                    if let Some(resolved) = connected
                         .map(canonicalize_socket_addr)
                         .or(Some(literal))
-                        .and_then(finalize);
+                        .and_then(finalize)
+                    {
+                        return vec![resolved];
+                    }
                 }
-                return None;
+                return Vec::new();
             }
         }
         if strict_single_family {
-            return None;
+            return Vec::new();
         }
         connected
             .map(canonicalize_socket_addr)
             .or_else(|| peer_v4.map(canonicalize_socket_addr))
             .or_else(|| peer_v6.map(canonicalize_socket_addr))
             .and_then(finalize)
+            .into_iter()
+            .collect()
     }
 }
 

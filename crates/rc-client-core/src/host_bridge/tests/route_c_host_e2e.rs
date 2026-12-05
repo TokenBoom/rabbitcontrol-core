@@ -772,6 +772,7 @@ fn host_dual_track_m1_bound_runs_single_track_without_track_b() {
                 kind: InterfaceKind::ProxyFakeTun,
                 ipv4s: vec![Ipv4Addr::new(198, 18, 0, 1)],
                 global_ipv6s: Vec::new(),
+                ula_ipv6s: Vec::new(),
             },
             NetworkInterface {
                 name: "en99-should-not-bind".to_string(),
@@ -779,6 +780,7 @@ fn host_dual_track_m1_bound_runs_single_track_without_track_b() {
                 kind: InterfaceKind::Physical,
                 ipv4s: vec![Ipv4Addr::new(192, 168, 1, 20)],
                 global_ipv6s: Vec::new(),
+                ula_ipv6s: Vec::new(),
             },
         ],
         default_route_iface: Some("utun9".to_string()),
@@ -941,6 +943,7 @@ fn host_dual_track_fake_tun_triggers_track_b_and_respects_proxy_active() {
                 kind: InterfaceKind::ProxyFakeTun,
                 ipv4s: vec![Ipv4Addr::new(198, 18, 0, 1)],
                 global_ipv6s: Vec::new(),
+                ula_ipv6s: Vec::new(),
             },
             NetworkInterface {
                 name: "en0".to_string(),
@@ -948,6 +951,7 @@ fn host_dual_track_fake_tun_triggers_track_b_and_respects_proxy_active() {
                 kind: InterfaceKind::Physical,
                 ipv4s: vec![Ipv4Addr::new(192, 168, 1, 20)],
                 global_ipv6s: Vec::new(),
+                ula_ipv6s: Vec::new(),
             },
         ],
         default_route_iface: Some("utun9".to_string()),
@@ -1121,6 +1125,7 @@ fn host_dual_track_fake_tun_triggers_track_b_and_respects_proxy_active() {
                 kind: InterfaceKind::ProxyFakeTun,
                 ipv4s: vec![Ipv4Addr::new(198, 18, 0, 1)],
                 global_ipv6s: Vec::new(),
+                ula_ipv6s: Vec::new(),
             },
             NetworkInterface {
                 name: "en0".to_string(),
@@ -1128,6 +1133,7 @@ fn host_dual_track_fake_tun_triggers_track_b_and_respects_proxy_active() {
                 kind: InterfaceKind::Physical,
                 ipv4s: vec![Ipv4Addr::new(192, 168, 1, 20)],
                 global_ipv6s: Vec::new(),
+                ula_ipv6s: Vec::new(),
             },
         ],
         default_route_iface: Some("utun9".to_string()),
@@ -1200,6 +1206,7 @@ fn host_tcp_p2p_selection_under_fake_tun_physical_first_kill_switch_and_proxy() 
                 kind: InterfaceKind::ProxyFakeTun,
                 ipv4s: vec![Ipv4Addr::new(198, 18, 0, 1)],
                 global_ipv6s: Vec::new(),
+                ula_ipv6s: Vec::new(),
             },
             NetworkInterface {
                 name: "en0".to_string(),
@@ -1207,6 +1214,7 @@ fn host_tcp_p2p_selection_under_fake_tun_physical_first_kill_switch_and_proxy() 
                 kind: InterfaceKind::Physical,
                 ipv4s: vec![Ipv4Addr::new(192, 168, 1, 20)],
                 global_ipv6s: Vec::new(),
+                ula_ipv6s: Vec::new(),
             },
         ],
         default_route_iface: Some("utun9".to_string()),
@@ -1230,11 +1238,13 @@ fn host_tcp_p2p_selection_under_fake_tun_physical_first_kill_switch_and_proxy() 
                 None => Ok(TcpProbeOutcome {
                     local_tcp_port: 30001,
                     observed_tcp_addr: "198.51.100.7:30001".parse::<SocketAddr>().unwrap(),
+                    secondary_observed_tcp_addr: None,
                     rtt_ms: 0,
                 }),
                 Some(_) => Ok(TcpProbeOutcome {
                     local_tcp_port: 40001,
                     observed_tcp_addr: "203.0.113.77:40001".parse::<SocketAddr>().unwrap(),
+                    secondary_observed_tcp_addr: None,
                     rtt_ms: 9,
                 }),
             }
@@ -1269,6 +1279,7 @@ fn host_tcp_p2p_selection_under_fake_tun_physical_first_kill_switch_and_proxy() 
                 None => Ok(TcpProbeOutcome {
                     local_tcp_port: 30001,
                     observed_tcp_addr: "198.51.100.7:30001".parse::<SocketAddr>().unwrap(),
+                    secondary_observed_tcp_addr: None,
                     rtt_ms: 0,
                 }),
             }
@@ -1291,6 +1302,7 @@ fn host_tcp_p2p_selection_under_fake_tun_physical_first_kill_switch_and_proxy() 
             Ok(TcpProbeOutcome {
                 local_tcp_port: 30001,
                 observed_tcp_addr: "198.51.100.7:30001".parse::<SocketAddr>().unwrap(),
+                secondary_observed_tcp_addr: None,
                 rtt_ms: 0,
             })
         },
@@ -1494,6 +1506,7 @@ fn host_dual_track_pre_probed_track_b_reuses_port_drops_parked_socket_without_re
                 kind: InterfaceKind::ProxyFakeTun,
                 ipv4s: vec![Ipv4Addr::new(198, 18, 0, 1)],
                 global_ipv6s: Vec::new(),
+                ula_ipv6s: Vec::new(),
             },
             NetworkInterface {
                 name: "en0-preprobed-b".to_string(),
@@ -1501,6 +1514,7 @@ fn host_dual_track_pre_probed_track_b_reuses_port_drops_parked_socket_without_re
                 kind: InterfaceKind::Physical,
                 ipv4s: vec![Ipv4Addr::new(192, 168, 1, 20)],
                 global_ipv6s: Vec::new(),
+                ula_ipv6s: Vec::new(),
             },
         ],
         default_route_iface: Some("utun9".to_string()),

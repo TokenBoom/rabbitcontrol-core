@@ -37,8 +37,9 @@ mod tests;
 pub use crate::relay_transport::SessionMtlsBundle;
 pub use approver::UiApprover;
 pub use handle::HostHandle;
-pub use pipeline_factory::collect_host_lan_addrs;
+pub use pipeline_factory::{collect_host_lan_addrs, format_display_addr};
 pub use types::{
-    generate_temp_code, ActiveControllerSession, HostApprovalPrompt, HostCommand, HostUpdate,
-    UiHostConfig, DEFAULT_HOST_PORT, HOST_UPDATE_CHANNEL_CAP, TEMP_CODE_LEN,
+    default_host_listen_addr, generate_temp_code, ActiveControllerSession, HostApprovalPrompt,
+    HostCommand, HostUpdate, UiHostConfig, DEFAULT_HOST_PORT, HOST_UPDATE_CHANNEL_CAP,
+    TEMP_CODE_LEN,
 };

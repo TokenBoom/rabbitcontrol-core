@@ -17,7 +17,8 @@ use crate::switchable_transport::TransportPathKind;
 use super::super::classify::{classify_relay_connect_error, is_mtls_cert_or_config_error};
 use super::super::handle::SessionHandle;
 use super::super::routing::{
-    build_client_p2p_candidates, collect_lan_candidate_addrs, dial_lan_addrs_happy_eyeballs,
+    build_client_p2p_candidates, collect_lan_candidate_addrs,
+    collect_lan_candidate_addrs_with_local_ips, dial_lan_addrs_happy_eyeballs,
     effective_connection_mode, path_kind_from_transport_label, punch_timeout_for_mode,
     race_lan_and_p2p_with, resolve_switch_rtt_us, should_run_initial_bw_probe,
     sync_direct_bwe_ctrl_for_path, sync_direct_bwe_ctrl_on_path_switch,
@@ -1738,6 +1739,7 @@ fn dual_track_double_apdm_random_short_circuits_and_clamps_timeout() {
                 kind: InterfaceKind::ProxyFakeTun,
                 ipv4s: vec![Ipv4Addr::new(198, 18, 0, 1)],
                 global_ipv6s: Vec::new(),
+                ula_ipv6s: Vec::new(),
             },
             NetworkInterface {
                 name: "en0".to_string(),
@@ -1745,6 +1747,7 @@ fn dual_track_double_apdm_random_short_circuits_and_clamps_timeout() {
                 kind: InterfaceKind::Physical,
                 ipv4s: vec![Ipv4Addr::new(192, 168, 1, 20)],
                 global_ipv6s: Vec::new(),
+                ula_ipv6s: Vec::new(),
             },
         ],
         default_route_iface: Some("utun9".to_string()),
@@ -1842,6 +1845,7 @@ fn reprobe_physical_udp_obs_pub_appends_deduped_and_respects_proxy_and_m1_bound(
                 kind: InterfaceKind::ProxyFakeTun,
                 ipv4s: vec![Ipv4Addr::new(198, 18, 0, 1)],
                 global_ipv6s: Vec::new(),
+                ula_ipv6s: Vec::new(),
             },
             NetworkInterface {
                 name: "en0".to_string(),
@@ -1849,6 +1853,7 @@ fn reprobe_physical_udp_obs_pub_appends_deduped_and_respects_proxy_and_m1_bound(
                 kind: InterfaceKind::Physical,
                 ipv4s: vec![Ipv4Addr::new(192, 168, 1, 20)],
                 global_ipv6s: Vec::new(),
+                ula_ipv6s: Vec::new(),
             },
             NetworkInterface {
                 name: "en1".to_string(),
@@ -1856,6 +1861,7 @@ fn reprobe_physical_udp_obs_pub_appends_deduped_and_respects_proxy_and_m1_bound(
                 kind: InterfaceKind::Physical,
                 ipv4s: vec![Ipv4Addr::new(192, 168, 1, 21)],
                 global_ipv6s: Vec::new(),
+                ula_ipv6s: Vec::new(),
             },
         ],
         default_route_iface: Some("utun9".to_string()),
@@ -2174,6 +2180,7 @@ fn tcp_p2p_physical_policy_fake_tun_prefers_physical_and_falls_back_on_kill_swit
                 kind: InterfaceKind::ProxyFakeTun,
                 ipv4s: vec![Ipv4Addr::new(198, 18, 0, 1)],
                 global_ipv6s: Vec::new(),
+                ula_ipv6s: Vec::new(),
             },
             NetworkInterface {
                 name: "en0".to_string(),
@@ -2181,6 +2188,7 @@ fn tcp_p2p_physical_policy_fake_tun_prefers_physical_and_falls_back_on_kill_swit
                 kind: InterfaceKind::Physical,
                 ipv4s: vec![Ipv4Addr::new(192, 168, 1, 20)],
                 global_ipv6s: Vec::new(),
+                ula_ipv6s: Vec::new(),
             },
             NetworkInterface {
                 name: "en1".to_string(),
@@ -2188,6 +2196,7 @@ fn tcp_p2p_physical_policy_fake_tun_prefers_physical_and_falls_back_on_kill_swit
                 kind: InterfaceKind::Physical,
                 ipv4s: vec![Ipv4Addr::new(192, 168, 1, 21)],
                 global_ipv6s: Vec::new(),
+                ula_ipv6s: Vec::new(),
             },
         ],
         default_route_iface: Some("utun9".to_string()),
@@ -2211,11 +2220,13 @@ fn tcp_p2p_physical_policy_fake_tun_prefers_physical_and_falls_back_on_kill_swit
                 None => Ok(TcpProbeOutcome {
                     local_tcp_port: 4444,
                     observed_tcp_addr: "198.51.100.9:4444".parse::<SocketAddr>().unwrap(),
+                    secondary_observed_tcp_addr: None,
                     rtt_ms: 0,
                 }),
                 Some(i) if i.name == "en0" => Ok(TcpProbeOutcome {
                     local_tcp_port: 5555,
                     observed_tcp_addr: "203.0.113.88:5555".parse::<SocketAddr>().unwrap(),
+                    secondary_observed_tcp_addr: None,
                     rtt_ms: 12,
                 }),
                 Some(_) => Err(TcpProbeError {
@@ -2251,6 +2262,7 @@ fn tcp_p2p_physical_policy_fake_tun_prefers_physical_and_falls_back_on_kill_swit
                 None => Ok(TcpProbeOutcome {
                     local_tcp_port: 4444,
                     observed_tcp_addr: "198.51.100.9:4444".parse::<SocketAddr>().unwrap(),
+                    secondary_observed_tcp_addr: None,
                     rtt_ms: 1,
                 }),
                 Some(_) => Err(TcpProbeError {
@@ -2284,6 +2296,7 @@ fn tcp_p2p_physical_policy_fake_tun_prefers_physical_and_falls_back_on_kill_swit
             Ok(TcpProbeOutcome {
                 local_tcp_port: 4444,
                 observed_tcp_addr: "198.51.100.9:4444".parse::<SocketAddr>().unwrap(),
+                secondary_observed_tcp_addr: None,
                 rtt_ms: 1,
             })
         },
@@ -2301,6 +2314,7 @@ fn tcp_p2p_physical_policy_fake_tun_prefers_physical_and_falls_back_on_kill_swit
                 kind: InterfaceKind::OverlayVpn,
                 ipv4s: vec![Ipv4Addr::new(100, 64, 0, 2)],
                 global_ipv6s: Vec::new(),
+                ula_ipv6s: Vec::new(),
             },
             NetworkInterface {
                 name: "en0".to_string(),
@@ -2308,6 +2322,7 @@ fn tcp_p2p_physical_policy_fake_tun_prefers_physical_and_falls_back_on_kill_swit
                 kind: InterfaceKind::Physical,
                 ipv4s: vec![Ipv4Addr::new(192, 168, 1, 20)],
                 global_ipv6s: Vec::new(),
+                ula_ipv6s: Vec::new(),
             },
         ],
         default_route_iface: Some("utun5".to_string()),
@@ -2332,6 +2347,7 @@ fn tcp_p2p_physical_policy_fake_tun_prefers_physical_and_falls_back_on_kill_swit
                 Some(i) if i.name == "en0" => Ok(TcpProbeOutcome {
                     local_tcp_port: 6666,
                     observed_tcp_addr: "203.0.113.99:6666".parse::<SocketAddr>().unwrap(),
+                    secondary_observed_tcp_addr: None,
                     rtt_ms: 15,
                 }),
                 Some(_) => Err(TcpProbeError {
@@ -2367,6 +2383,7 @@ fn tcp_p2p_physical_policy_fake_tun_prefers_physical_and_falls_back_on_kill_swit
                 Some(i) if i.name == "en0" => Ok(TcpProbeOutcome {
                     local_tcp_port: 6667,
                     observed_tcp_addr: "203.0.113.99:6667".parse::<SocketAddr>().unwrap(),
+                    secondary_observed_tcp_addr: None,
                     rtt_ms: 8,
                 }),
                 Some(_) => Err(TcpProbeError {
@@ -2439,4 +2456,78 @@ fn collect_lan_candidate_addrs_merges_multi_direct_addrs_and_same_nat_cross_subn
     diff_pub.peer_public_addr = Some("198.51.100.99:41000".to_string());
     let empty_cfg = UiSessionConfig::default();
     assert!(collect_lan_candidate_addrs(&empty_cfg, &diff_pub).is_empty());
+}
+
+#[test]
+fn collect_lan_candidate_addrs_matches_ipv6_slash64_filters_unusable_and_interleaves() {
+    let local_ips = lan_discovery::LocalInterfaceIps {
+        ipv4s: vec![
+            "192.168.10.5".parse().unwrap(),
+            "10.0.0.5".parse().unwrap(),
+            "172.16.0.5".parse().unwrap(),
+        ],
+        global_ipv6s: vec!["240e:3b0:2a1:100::5".parse().unwrap()],
+        ula_ipv6s: vec!["fd12:3456:789a:1::5".parse().unwrap()],
+    };
+    let cfg = UiSessionConfig {
+        lan_direct_addrs: vec![
+            "[fe80::1]:9901".parse().unwrap(), // 无 scope_id 的链路本地直连地址应被过滤
+        ],
+        ..UiSessionConfig::default()
+    };
+    let grant = ConnectGrant {
+        session_id: "sess-lan-v6".to_string(),
+        target_id: "700111222".to_string(),
+        relay_addr: "[240e:3b0:999::1]:21117".to_string(),
+        relay_token: "tok".to_string(),
+        self_public_addrs: vec!["[240e:3b0:2a1:100::5]:40000".to_string()],
+        peer_public_addrs: vec!["[240e:3b0:2a1:100::99]:41000".to_string()],
+        peer_lan_addrs: vec![
+            "192.168.10.20:51234".to_string(),
+            "10.0.0.20:51234".to_string(),
+            "172.16.0.20:51234".to_string(),
+            "[240e:3b0:2a1:100::20]:51234".to_string(), // 同 /64 GUA -> 命中，端口改写 9901
+            "[fd12:3456:789a:1::20]:51234".to_string(), // 同 /64 ULA -> 命中，端口改写 9901
+            "[240e:3b0:2a1:999::20]:51234".to_string(), // 不同 /64 GUA -> 不进 Tier-1 LAN
+            "[fe80::20]:51234".to_string(),             // 链路本地 -> 拒绝
+            "[::1]:51234".to_string(),                  // 回环 -> 拒绝
+            "[ff02::fb]:51234".to_string(),             // 多播 -> 拒绝
+            "[2001:0::20]:51234".to_string(),           // Teredo -> 拒绝
+        ],
+        ..ConnectGrant::default()
+    };
+
+    let cands = collect_lan_candidate_addrs_with_local_ips(&cfg, &grant, &local_ips);
+    // 交错排序：前 4 路并发窗口同时包含 IPv4 与 IPv6 候选
+    assert_eq!(
+        cands,
+        vec![
+            "192.168.10.20:9901".parse().unwrap(),
+            "[240e:3b0:2a1:100::20]:9901".parse().unwrap(),
+            "10.0.0.20:9901".parse().unwrap(),
+            "[fd12:3456:789a:1::20]:9901".parse().unwrap(),
+            "172.16.0.20:9901".parse().unwrap(),
+        ]
+    );
+
+    // 跨不同 /64 公网且无显式 LAN 地址时，same_public_site_any 返回 Some(false) 直接剪枝
+    let mut diff_site = grant;
+    diff_site.peer_public_addrs = vec!["[240e:3b0:2a1:200::99]:41000".to_string()];
+    assert!(collect_lan_candidate_addrs_with_local_ips(&cfg, &diff_site, &local_ips).is_empty());
+
+    // 带显式 scope_id 的链路本地 IPv6 必须完整保留 scope_id（经 collect 与 canonicalize_socket_addr 均不归零）
+    let scoped_ll = SocketAddr::V6(std::net::SocketAddrV6::new(
+        "fe80::42".parse().unwrap(),
+        9901,
+        0,
+        7,
+    ));
+    let scoped_cfg = UiSessionConfig {
+        lan_direct_addr: Some(scoped_ll),
+        ..UiSessionConfig::default()
+    };
+    let scoped_cands =
+        collect_lan_candidate_addrs_with_local_ips(&scoped_cfg, &diff_site, &local_ips);
+    assert_eq!(scoped_cands.first().copied(), Some(scoped_ll));
+    assert_eq!(crate::nat::canonicalize_socket_addr(scoped_ll), scoped_ll);
 }
