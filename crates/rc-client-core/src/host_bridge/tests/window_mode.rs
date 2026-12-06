@@ -2159,3 +2159,136 @@ fn host_bridge_stream_b_window_events_enabled_at_streaming_start_and_sticky_topo
 
     ctx.cleanup_window_mode_on_finish();
 }
+
+#[test]
+fn window_mode_virtual_display_failure_emits_error_on_open_and_scheme_switch() {
+    let state = Arc::new(FakeWindowHooksState::default());
+    *state.open_windows.lock().unwrap() = vec![make_sample_window(501, "com.example.vderr")];
+    let hooks: Arc<dyn WindowPlatformHooks> = Arc::new(FakeWindowHooks(Arc::clone(&state)));
+
+    let mut harness = TestSessionLoopDeps::new(Arc::new(|| 10_000));
+    let (mut host, _in_tx, out_rx) = build_hidpi_channel_host(
+        Arc::clone(&harness.clock),
+        1920,
+        1080,
+        60,
+        60,
+        Arc::new(AtomicBool::new(false)),
+    );
+    let mut mock_plat = TestHostPlatformMock::new(
+        Resolution::new(1920, 1080),
+        Resolution::new(1920, 1080),
+        Vec::new(),
+    );
+    mock_plat.enable_hardware_display_ops = false;
+    mock_plat.window_hooks = Some(Arc::clone(&hooks));
+    mock_plat.window_capture_factory = Some(fake_capture_factory());
+    let mut ctx = SessionLoopCtx::new(
+        &mut host,
+        &harness.clock,
+        None,
+        &harness.updates,
+        &harness.password_version,
+        0,
+        &harness.config_version,
+        0,
+        &harness.disconnect_flag,
+        &harness.stop_flag,
+        &harness.close_reason,
+        HostTransportKind::Lan,
+        false,
+        false,
+        &harness.lock_screen_count,
+        None,
+        &mut harness.owner_terminals,
+        Arc::clone(&harness.wake_guard),
+        Arc::clone(&harness.file_transfer_dir),
+        &harness.allow_assist_file_transfer,
+        &harness.window_mode_allowed,
+        None,
+        None,
+        Instant::now(),
+        HostAudioManager::new(false),
+        None,
+        None,
+        None,
+        None,
+        Some(TestHostMediaOverride {
+            native_res: Resolution::new(1920, 1080),
+            max_res: Resolution::new(1920, 1080),
+            auto_hidpi: false,
+            hevc_available: false,
+            encode_caps: rc_pipeline::default_codec_capabilities(false),
+            platform: Some(mock_plat),
+        }),
+    );
+
+    // 预先灌满 >64 帧瞬态队列，验证 VirtualDisplayError 走不可淘汰 responses 队列且严格早于 WindowOpenAppResp。
+    for i in 0..80u32 {
+        ctx.pending_display_tx
+            .push_transient(format!("cursor-flood-{i}").into_bytes());
+    }
+    ctx.dispatch_display_ctrl_msg(
+        display_ctrl::encode_display_ctrl(&DisplayControlMsg::WindowOpenAppReq {
+            app_id: "com.example.vderr".to_string(),
+            display_scheme: WindowDisplaySchemeMode::VirtualDisplay,
+        })
+        .unwrap(),
+    );
+    let replies1 = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
+    let vd_err_pos = replies1
+        .iter()
+        .position(|m| matches!(m, DisplayControlMsg::VirtualDisplayError { message } if !message.is_empty()))
+        .expect("WindowOpenAppReq virtual display failure must emit VirtualDisplayError even under transient flood");
+    let open_resp_pos = replies1
+        .iter()
+        .position(|m| matches!(m, DisplayControlMsg::WindowOpenAppResp { ok: true, .. }))
+        .expect("WindowOpenAppReq fallback must still succeed with WindowOpenAppResp(ok: true)");
+    assert!(
+        vd_err_pos < open_resp_pos,
+        "VirtualDisplayError must strictly precede WindowOpenAppResp: {replies1:?}"
+    );
+    assert_eq!(
+        ctx.window_mode.display_scheme,
+        WindowDisplaySchemeMode::PhysicalScreen
+    );
+
+    ctx.dispatch_display_ctrl_msg(
+        display_ctrl::encode_display_ctrl(&DisplayControlMsg::WindowDisplayScheme {
+            scheme: WindowDisplaySchemeMode::VirtualDisplay,
+            rescue_to_main: false,
+        })
+        .unwrap(),
+    );
+    let replies2 = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
+    assert!(
+        replies2
+            .iter()
+            .any(|m| matches!(m, DisplayControlMsg::VirtualDisplayError { message } if !message.is_empty())),
+        "WindowDisplayScheme virtual display failure must emit VirtualDisplayError: {replies2:?}"
+    );
+    assert_eq!(
+        ctx.window_mode.display_scheme,
+        WindowDisplaySchemeMode::PhysicalScreen
+    );
+
+    // 覆盖上限耗尽失败路径（virtual_display_count >= MAX_VIRTUAL_DISPLAYS_PER_SESSION）。
+    ctx.hw_display_ops_active = true;
+    ctx.hw_cleanup.virtual_display_count = 4;
+    ctx.dispatch_display_ctrl_msg(
+        display_ctrl::encode_display_ctrl(&DisplayControlMsg::WindowDisplayScheme {
+            scheme: WindowDisplaySchemeMode::VirtualDisplay,
+            rescue_to_main: false,
+        })
+        .unwrap(),
+    );
+    let replies3 = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
+    assert!(
+        replies3
+            .iter()
+            .any(|m| matches!(m, DisplayControlMsg::VirtualDisplayError { message } if message.contains("limit"))),
+        "virtual display limit failure must emit VirtualDisplayError: {replies3:?}"
+    );
+
+    ctx.cleanup_window_mode_on_finish();
+}

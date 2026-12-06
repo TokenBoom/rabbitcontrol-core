@@ -1102,3 +1102,231 @@ fn m2_host_capabilities_disable_window_mode_clears_client_window_streams() {
         "M2：收到 supports_window_mode=false 的 Capabilities 必须清空已注册窗口流"
     );
 }
+
+#[test]
+fn paused_window_mode_syncs_codec_pref_on_active_windows_and_reopen_after_close() {
+    use crate::codec_selector::CodecSelectionPref;
+    use crate::display_ctrl::WindowDisplaySchemeMode;
+    use crate::session_bridge::SessionCommand;
+
+    let (mut state, _transport, _updates, _window_shared, watch_only) =
+        make_test_session_loop(true, false);
+    state.client.set_media_paused(true);
+    state.pending_display_tx.clear();
+    if let Some(pause_payload) =
+        display_ctrl::encode_display_ctrl(&DisplayControlMsg::SetMediaPaused { paused: true })
+    {
+        state.pending_display_tx.push_back(pause_payload);
+    }
+
+    // 1) 首次在暂停态发 WindowOpenAppReq：严格满足 SetMediaPaused(true) < ClientMediaCaps < WindowOpenAppReq。
+    state
+        .display_ctrl_rx
+        .push_drop_oldest(DisplayControlMsg::WindowOpenAppReq {
+            app_id: "com.example.a".to_string(),
+            display_scheme: WindowDisplaySchemeMode::PhysicalScreen,
+        });
+    state.process_display_ctrl_commands();
+    let msgs1: Vec<DisplayControlMsg> = state
+        .pending_display_tx
+        .drain(..)
+        .filter_map(|raw| display_ctrl::decode_display_ctrl(&raw))
+        .collect();
+    let pause_idx = msgs1
+        .iter()
+        .position(|m| matches!(m, DisplayControlMsg::SetMediaPaused { paused: true }))
+        .expect("must keep SetMediaPaused(true) first");
+    let caps_idx = msgs1
+        .iter()
+        .position(|m| matches!(m, DisplayControlMsg::ClientMediaCaps { .. }))
+        .expect("first WindowOpenAppReq must emit ClientMediaCaps");
+    let open_idx = msgs1
+        .iter()
+        .position(|m| matches!(m, DisplayControlMsg::WindowOpenAppReq { .. }))
+        .expect("must emit WindowOpenAppReq");
+    assert!(pause_idx < caps_idx && caps_idx < open_idx);
+    assert!(state.window_mode.sent_paused_window_caps);
+    assert!(!state.pending_codec_pref_sync);
+
+    // 1.5) P1-2：WindowOpenAppReq 在途期间（窗口流尚未注册）修改 SetCodecPref，
+    //      待 WindowOpenAppResp 注册窗口流后立即冲刷最新 ClientMediaCaps。
+    state.cmd_rx.push_drop_oldest(SessionCommand::SetCodecPref {
+        pref: CodecSelectionPref::OfficeClear,
+    });
+    state.process_ui_commands();
+    assert!(state.pending_display_tx.is_empty());
+    assert!(state.pending_codec_pref_sync);
+
+    let win_a = WindowTopologyItem {
+        window_id: 201,
+        stream_id: 1,
+        app_id: "com.example.a".to_string(),
+        parent_window_id: None,
+        kind: WindowKind::Main,
+        state: WindowTopologyState::Normal,
+        rel_x: 0,
+        rel_y: 0,
+        rel_w: 800,
+        rel_h: 600,
+        scale_factor: 200,
+        title: "App A".to_string(),
+        z_order: 0,
+        resizable: true,
+        is_overlay_preview: false,
+        live_icon_hash: None,
+        content_inset: None,
+    };
+    assert!(
+        state.handle_incoming_window_display_ctrl(&DisplayControlMsg::WindowOpenAppResp {
+            app_id: "com.example.a".to_string(),
+            ok: true,
+            error: None,
+            windows: vec![win_a],
+        })
+    );
+    let inflight_flush: Vec<DisplayControlMsg> = state
+        .pending_display_tx
+        .drain(..)
+        .filter_map(|raw| display_ctrl::decode_display_ctrl(&raw))
+        .collect();
+    assert!(
+        inflight_flush.iter().any(|m| matches!(
+            m,
+            DisplayControlMsg::ClientMediaCaps {
+                pref: CodecSelectionPref::OfficeClear,
+                ..
+            }
+        )),
+        "WindowOpenAppResp registering stream must flush in-flight pending_codec_pref_sync: {inflight_flush:?}"
+    );
+    assert!(!state.pending_codec_pref_sync);
+
+    // 1.6) 重复打开第二个应用（偏好未变更）不重复发送冗余 ClientMediaCaps。
+    state
+        .display_ctrl_rx
+        .push_drop_oldest(DisplayControlMsg::WindowOpenAppReq {
+            app_id: "com.example.a2".to_string(),
+            display_scheme: WindowDisplaySchemeMode::PhysicalScreen,
+        });
+    state.process_display_ctrl_commands();
+    let msgs_dup: Vec<DisplayControlMsg> = state
+        .pending_display_tx
+        .drain(..)
+        .filter_map(|raw| display_ctrl::decode_display_ctrl(&raw))
+        .collect();
+    assert!(
+        msgs_dup
+            .iter()
+            .all(|m| !matches!(m, DisplayControlMsg::ClientMediaCaps { .. })),
+        "second WindowOpenAppReq without pref change must not resend ClientMediaCaps: {msgs_dup:?}"
+    );
+
+    // 2) 有活跃窗口流时修改 SetCodecPref：立即下发 ClientMediaCaps，清零 pending_codec_pref_sync。
+    state.cmd_rx.push_drop_oldest(SessionCommand::SetCodecPref {
+        pref: CodecSelectionPref::Auto,
+    });
+    state.process_ui_commands();
+    let msgs2: Vec<DisplayControlMsg> = state
+        .pending_display_tx
+        .drain(..)
+        .filter_map(|raw| display_ctrl::decode_display_ctrl(&raw))
+        .collect();
+    assert!(
+        msgs2.iter().any(|m| matches!(
+            m,
+            DisplayControlMsg::ClientMediaCaps {
+                pref: CodecSelectionPref::Auto,
+                ..
+            }
+        )),
+        "active window stream must immediately sync ClientMediaCaps on SetCodecPref: {msgs2:?}"
+    );
+    assert!(!state.pending_codec_pref_sync);
+
+    // 2.5) P1-3：暂停态有活跃窗口流，在重连期间改偏好后 Resumed 恢复必须立即补发 ClientMediaCaps。
+    state.pending_codec_pref_sync = true;
+    state.desired_codec_pref = CodecSelectionPref::OfficeClear;
+    state.handle_reconnect_restored(rc_session::ReconnectOutcome::Resumed);
+    let resumed_msgs: Vec<DisplayControlMsg> = state
+        .pending_display_tx
+        .drain(..)
+        .filter_map(|raw| display_ctrl::decode_display_ctrl(&raw))
+        .collect();
+    let resumed_pause = resumed_msgs
+        .iter()
+        .position(|m| matches!(m, DisplayControlMsg::SetMediaPaused { paused: true }))
+        .expect("Resumed paused session must emit SetMediaPaused(true)");
+    let resumed_caps = resumed_msgs
+        .iter()
+        .position(|m| {
+            matches!(
+                m,
+                DisplayControlMsg::ClientMediaCaps {
+                    pref: CodecSelectionPref::OfficeClear,
+                    ..
+                }
+            )
+        })
+        .expect(
+            "Resumed paused session with active window streams must flush pending_codec_pref_sync",
+        );
+    assert!(resumed_pause < resumed_caps);
+    assert!(!state.pending_codec_pref_sync);
+
+    // 3) 关闭全部窗口后再修改 SetCodecPref：不立即下发，仅置 pending_codec_pref_sync=true；
+    //    随后再打开新应用时必须在 WindowOpenAppReq 之前补发最新 ClientMediaCaps 并清零标志。
+    state.client.clear_window_streams();
+    state.cmd_rx.push_drop_oldest(SessionCommand::SetCodecPref {
+        pref: CodecSelectionPref::UltraLowLatency,
+    });
+    state.process_ui_commands();
+    assert!(
+        state.pending_display_tx.is_empty(),
+        "paused session with zero window streams must defer ClientMediaCaps"
+    );
+    assert!(state.pending_codec_pref_sync);
+
+    // 3.5) P2-1：watch_only 下二次拦截 WindowOpenAppReq，绝不误发 ClientMediaCaps 或清零 pending_codec_pref_sync。
+    watch_only.store(true, Ordering::Release);
+    state
+        .display_ctrl_rx
+        .push_drop_oldest(DisplayControlMsg::WindowOpenAppReq {
+            app_id: "com.example.blocked".to_string(),
+            display_scheme: WindowDisplaySchemeMode::PhysicalScreen,
+        });
+    state.process_display_ctrl_commands();
+    assert!(state.pending_display_tx.is_empty());
+    assert!(state.pending_codec_pref_sync);
+    watch_only.store(false, Ordering::Release);
+
+    state
+        .display_ctrl_rx
+        .push_drop_oldest(DisplayControlMsg::WindowOpenAppReq {
+            app_id: "com.example.b".to_string(),
+            display_scheme: WindowDisplaySchemeMode::PhysicalScreen,
+        });
+    state.process_display_ctrl_commands();
+    let msgs3: Vec<DisplayControlMsg> = state
+        .pending_display_tx
+        .drain(..)
+        .filter_map(|raw| display_ctrl::decode_display_ctrl(&raw))
+        .collect();
+    let caps3_idx = msgs3
+        .iter()
+        .position(|m| {
+            matches!(
+                m,
+                DisplayControlMsg::ClientMediaCaps {
+                    pref: CodecSelectionPref::UltraLowLatency,
+                    ..
+                }
+            )
+        })
+        .expect("reopen after SetCodecPref must emit updated ClientMediaCaps");
+    let open3_idx = msgs3
+        .iter()
+        .position(|m| matches!(m, DisplayControlMsg::WindowOpenAppReq { .. }))
+        .expect("must emit WindowOpenAppReq");
+    assert!(caps3_idx < open3_idx);
+    assert!(!state.pending_codec_pref_sync);
+}

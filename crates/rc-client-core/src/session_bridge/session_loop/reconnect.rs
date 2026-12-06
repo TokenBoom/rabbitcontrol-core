@@ -314,12 +314,17 @@ impl SessionLoopState<'_> {
                 }
             }
             self.replay_desired_stream_params();
-        } else if !self.client.is_media_paused() {
-            if self.pending_codec_pref_sync {
+        } else {
+            if self.pending_codec_pref_sync
+                && (!self.client.is_media_paused() || self.client.has_registered_window_streams())
+            {
                 self.enqueue_client_media_caps();
                 self.pending_codec_pref_sync = false;
+                if self.client.is_media_paused() {
+                    self.window_mode.sent_paused_window_caps = true;
+                }
             }
-            if self.pending_stream_params_sync {
+            if !self.client.is_media_paused() && self.pending_stream_params_sync {
                 self.replay_desired_stream_params();
             }
         }

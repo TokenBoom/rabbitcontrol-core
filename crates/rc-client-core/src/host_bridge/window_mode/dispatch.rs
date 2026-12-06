@@ -138,7 +138,8 @@ impl SessionLoopCtx<'_> {
                 | DisplayControlMsg::WindowListAppsResp { .. }
                 | DisplayControlMsg::WindowGetAppIconsResp { .. }
                 | DisplayControlMsg::WindowLiveIconResp { .. }
-                | DisplayControlMsg::WindowIdrAck { .. } => {
+                | DisplayControlMsg::WindowIdrAck { .. }
+                | DisplayControlMsg::VirtualDisplayError { .. } => {
                     self.pending_display_tx.push_response(payload);
                 }
                 _ => {
@@ -258,12 +259,16 @@ impl SessionLoopCtx<'_> {
         let was_active_media = self.host.has_active_media();
 
         let effective_scheme = if display_scheme == WindowDisplaySchemeMode::VirtualDisplay {
-            if self.ensure_window_virtual_display().is_some() {
-                self.window_mode.display_scheme = WindowDisplaySchemeMode::VirtualDisplay;
-                WindowDisplaySchemeMode::VirtualDisplay
-            } else {
-                self.window_mode.display_scheme = WindowDisplaySchemeMode::PhysicalScreen;
-                WindowDisplaySchemeMode::PhysicalScreen
+            match self.ensure_window_virtual_display() {
+                Ok(_) => {
+                    self.window_mode.display_scheme = WindowDisplaySchemeMode::VirtualDisplay;
+                    WindowDisplaySchemeMode::VirtualDisplay
+                }
+                Err(message) => {
+                    self.window_mode.display_scheme = WindowDisplaySchemeMode::PhysicalScreen;
+                    self.emit_window_ctrl(&DisplayControlMsg::VirtualDisplayError { message });
+                    WindowDisplaySchemeMode::PhysicalScreen
+                }
             }
         } else {
             self.window_mode.display_scheme
@@ -743,19 +748,25 @@ impl SessionLoopCtx<'_> {
         if rescue_to_main || scheme == WindowDisplaySchemeMode::PhysicalScreen {
             self.rescue_and_schedule_window_vd_destroy();
         } else if scheme == WindowDisplaySchemeMode::VirtualDisplay {
-            if let Some(vdid) = self.ensure_window_virtual_display() {
-                self.window_mode.display_scheme = WindowDisplaySchemeMode::VirtualDisplay;
-                if let Some(hooks) = self.window_mode.hooks.as_ref().map(Arc::clone) {
-                    for app_id in &self.window_mode.tracked_apps {
-                        if let Ok(moved) = hooks.move_app_windows_to_virtual_display(app_id, vdid) {
-                            if moved > 0 {
-                                self.window_mode.migrated_to_virtual_display = true;
+            match self.ensure_window_virtual_display() {
+                Ok(vdid) => {
+                    self.window_mode.display_scheme = WindowDisplaySchemeMode::VirtualDisplay;
+                    if let Some(hooks) = self.window_mode.hooks.as_ref().map(Arc::clone) {
+                        for app_id in &self.window_mode.tracked_apps {
+                            if let Ok(moved) =
+                                hooks.move_app_windows_to_virtual_display(app_id, vdid)
+                            {
+                                if moved > 0 {
+                                    self.window_mode.migrated_to_virtual_display = true;
+                                }
                             }
                         }
                     }
                 }
-            } else {
-                self.window_mode.display_scheme = WindowDisplaySchemeMode::PhysicalScreen;
+                Err(message) => {
+                    self.window_mode.display_scheme = WindowDisplaySchemeMode::PhysicalScreen;
+                    self.emit_window_ctrl(&DisplayControlMsg::VirtualDisplayError { message });
+                }
             }
         }
         if let Some(ref mut mon) = self.window_mode.topology_monitor {
@@ -775,9 +786,9 @@ impl SessionLoopCtx<'_> {
         }
     }
 
-    fn ensure_window_virtual_display(&mut self) -> Option<u32> {
+    fn ensure_window_virtual_display(&mut self) -> Result<u32, String> {
         if let Some(existing) = self.window_mode.window_virtual_display_id {
-            return Some(existing);
+            return Ok(existing);
         }
         if let Some((pending_id, deadline)) = self.window_mode.pending_vd_destroy.take() {
             let now = Instant::now();
@@ -793,13 +804,13 @@ impl SessionLoopCtx<'_> {
             self.window_mode.window_virtual_display_id = Some(pending_id);
             self.window_mode
                 .notify_router_virtual_display_id(Some(pending_id));
-            return Some(pending_id);
+            return Ok(pending_id);
         }
         if !self.hw_display_ops_active {
-            return None;
+            return Err("virtual display unavailable: hardware display operations inactive".into());
         }
         if self.hw_cleanup.virtual_display_count >= MAX_VIRTUAL_DISPLAYS_PER_SESSION {
-            return None;
+            return Err("virtual display limit reached for this session".into());
         }
         #[cfg(test)]
         let created = if let Some(ref tp) = self.test_platform {
@@ -817,11 +828,11 @@ impl SessionLoopCtx<'_> {
                 self.window_mode.window_virtual_display_id = Some(info.id);
                 self.window_mode
                     .notify_router_virtual_display_id(Some(info.id));
-                Some(info.id)
+                Ok(info.id)
             }
             Err(err) => {
                 eprintln!("[rc-ui-host] 创建窗口模式隔离虚拟屏失败: {err}");
-                None
+                Err(format!("virtual display create failed: {err}"))
             }
         }
     }

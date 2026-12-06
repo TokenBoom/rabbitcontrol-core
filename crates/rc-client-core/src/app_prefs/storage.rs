@@ -327,6 +327,8 @@ fn sanitize_prefs(prefs: &mut AppPrefs) {
     if !is_valid_keep_awake_mode(&prefs.keep_awake_mode) {
         prefs.keep_awake_mode = default_keep_awake_mode();
     }
+    prefs.window_display_scheme =
+        super::defaults::normalize_window_display_scheme(&prefs.window_display_scheme).to_string();
     prefs.codec_selection_pref = prefs.codec_selection_pref.sanitize_user_pref();
     prefs.update_mirror_url =
         crate::updater::sanitize_update_mirror_url(&prefs.update_mirror_url).unwrap_or_default();

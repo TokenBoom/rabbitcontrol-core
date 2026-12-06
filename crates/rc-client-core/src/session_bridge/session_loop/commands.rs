@@ -58,7 +58,7 @@ impl SessionLoopState<'_> {
                 || (self.cfg.tools_only && !self.real_pipeline_built.load(Ordering::Acquire)))
     }
 
-    pub(super) fn enqueue_client_media_caps(&mut self) {
+    pub(in crate::session_bridge) fn enqueue_client_media_caps(&mut self) {
         let use_hw_decode = self.effective_use_hw_decode();
         let pref = self.effective_codec_pref();
         if let Some(payload) = display_ctrl::encode_display_ctrl(&build_client_media_caps_msg(
@@ -309,10 +309,14 @@ impl SessionLoopState<'_> {
                         }
                     }
                     if self.client.state() == SessionState::Streaming
-                        && !self.client.is_media_paused()
+                        && (!self.client.is_media_paused()
+                            || self.client.has_registered_window_streams())
                     {
                         self.enqueue_client_media_caps();
                         self.pending_codec_pref_sync = false;
+                        if self.client.is_media_paused() {
+                            self.window_mode.sent_paused_window_caps = true;
+                        }
                     } else {
                         self.pending_codec_pref_sync = true;
                     }
@@ -443,11 +447,19 @@ impl SessionLoopState<'_> {
                     self.update_relay.cancel_active_relay();
                     self.pending_update_tx.clear();
                 }
+                other
+                    if self.live_watch_only.load(Ordering::Acquire)
+                        && super::super::window_mode::is_window_write_control_msg(other) =>
+                {
+                    continue;
+                }
                 DisplayControlMsg::WindowOpenAppReq { .. }
                     if self.client.is_media_paused()
-                        && !self.window_mode.sent_paused_window_caps =>
+                        && (!self.window_mode.sent_paused_window_caps
+                            || self.pending_codec_pref_sync) =>
                 {
                     self.window_mode.sent_paused_window_caps = true;
+                    self.pending_codec_pref_sync = false;
                     self.enqueue_client_media_caps();
                 }
                 _ => {}

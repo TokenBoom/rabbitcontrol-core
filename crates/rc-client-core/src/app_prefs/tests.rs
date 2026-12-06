@@ -796,3 +796,52 @@ fn codec_selection_pref_and_connection_mode_patch_and_persistence() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn window_display_scheme_pref_roundtrips_and_sanitizes() {
+    let dir = temp_test_dir("window-display-scheme");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("prefs.json");
+
+    // 1) 默认值与旧版缺省字段兼容
+    assert_eq!(AppPrefs::default().window_display_scheme, "physical_screen");
+    fs::write(&path, br#"{"allowRemoteAssist":true,"fps":120}"#).unwrap();
+    let legacy = load_from_path(&path);
+    assert_eq!(legacy.window_display_scheme, "physical_screen");
+
+    // 2) camelCase 持久化往返
+    let prefs = AppPrefs {
+        window_display_scheme: "virtual_display".to_string(),
+        ..Default::default()
+    };
+    save_to_path(&path, &prefs).unwrap();
+    let raw = fs::read_to_string(&path).unwrap();
+    assert!(raw.contains("\"windowDisplayScheme\""));
+    let loaded = load_from_path(&path);
+    assert_eq!(loaded.window_display_scheme, "virtual_display");
+
+    // 3) 别名归一化（含 virtual-display）与异常类型（null/数字）字段级容错，绝不丢失其余存量字段
+    fs::write(&path, br#"{"windowDisplayScheme":"  VIRTUAL "}"#).unwrap();
+    assert_eq!(
+        load_from_path(&path).window_display_scheme,
+        "virtual_display"
+    );
+    fs::write(&path, br#"{"windowDisplayScheme":"virtual-display"}"#).unwrap();
+    assert_eq!(
+        load_from_path(&path).window_display_scheme,
+        "virtual_display"
+    );
+    for bad in [
+        r#"{"allowRemoteAssist":true,"fps":120,"windowDisplayScheme":"unknown_scheme"}"#,
+        r#"{"allowRemoteAssist":true,"fps":120,"windowDisplayScheme":null}"#,
+        r#"{"allowRemoteAssist":true,"fps":120,"windowDisplayScheme":123}"#,
+    ] {
+        fs::write(&path, bad.as_bytes()).unwrap();
+        let loaded = load_from_path(&path);
+        assert!(loaded.allow_remote_assist);
+        assert_eq!(loaded.fps, 120);
+        assert_eq!(loaded.window_display_scheme, "physical_screen");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

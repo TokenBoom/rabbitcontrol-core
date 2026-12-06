@@ -270,6 +270,12 @@ pub struct AppPrefs {
     /// 是否开启 1 秒帧级对账与网络调试日志输出（默认 `false`，关闭时零文件 I/O 开销）。
     #[serde(default)]
     pub debug_log_enabled: bool,
+    /// 单应用窗口模式采集显示方案偏好（`"physical_screen"` | `"virtual_display"`，默认 `"physical_screen"`）。
+    #[serde(
+        default = "default_window_display_scheme",
+        deserialize_with = "deserialize_window_display_scheme"
+    )]
+    pub window_display_scheme: String,
 }
 
 fn default_upnp_enabled() -> bool {
@@ -329,6 +335,34 @@ pub(super) fn default_mouse_mode() -> String {
 
 pub(super) fn default_keep_awake_mode() -> String {
     "never".to_string()
+}
+
+pub(super) fn default_window_display_scheme() -> String {
+    "physical_screen".to_string()
+}
+
+/// 归一化单应用窗口采集显示方案偏好字符串，非法值一律回退 `"physical_screen"`。
+pub fn normalize_window_display_scheme(raw: &str) -> &'static str {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("virtual_display")
+        || trimmed.eq_ignore_ascii_case("virtual-display")
+        || trimmed.eq_ignore_ascii_case("virtual")
+    {
+        "virtual_display"
+    } else {
+        "physical_screen"
+    }
+}
+
+fn deserialize_window_display_scheme<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    match val {
+        serde_json::Value::String(raw) => Ok(normalize_window_display_scheme(&raw).to_string()),
+        _ => Ok(default_window_display_scheme()),
+    }
 }
 
 pub(super) fn default_bitrate_preset() -> String {
@@ -407,6 +441,7 @@ impl Default for AppPrefs {
             autostart: false,
             keep_awake_mode: default_keep_awake_mode(),
             debug_log_enabled: false,
+            window_display_scheme: default_window_display_scheme(),
         }
     }
 }

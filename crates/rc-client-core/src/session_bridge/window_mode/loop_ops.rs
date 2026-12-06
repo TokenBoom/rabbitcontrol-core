@@ -252,6 +252,11 @@ impl SessionLoopState<'_> {
                         }
                     }
                     self.sync_controller_meta();
+                    if self.pending_codec_pref_sync && self.client.has_registered_window_streams() {
+                        self.window_mode.sent_paused_window_caps = true;
+                        self.pending_codec_pref_sync = false;
+                        self.enqueue_client_media_caps();
+                    }
                 }
                 self.update_tx.push(SessionUpdate::WindowOpenResult {
                     app_id: app_id.clone(),
@@ -286,6 +291,11 @@ impl SessionLoopState<'_> {
                     let _ = self.client.ensure_window_stream(sid);
                 }
                 self.sync_controller_meta();
+                if self.pending_codec_pref_sync && self.client.has_registered_window_streams() {
+                    self.window_mode.sent_paused_window_caps = true;
+                    self.pending_codec_pref_sync = false;
+                    self.enqueue_client_media_caps();
+                }
                 self.update_tx.push(SessionUpdate::WindowTopology {
                     revision: *revision,
                     windows: windows.clone(),
