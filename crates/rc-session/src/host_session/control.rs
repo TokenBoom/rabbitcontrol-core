@@ -257,8 +257,9 @@ impl HostSession {
     /// 在新会话落成、重连恢复或驱动器时钟归零时调用，清除旧纪元的变更计数基线、
     /// 回声基准、挂起槽与节流时间戳。未启用剪贴板时为空操作。
     pub fn reset_clipboard_epoch(&mut self) {
-        if let Some((channel, _)) = self.clipboard.as_mut() {
+        if let Some((channel, backend)) = self.clipboard.as_mut() {
             channel.reset_epoch();
+            backend.on_epoch_reset();
         }
     }
 

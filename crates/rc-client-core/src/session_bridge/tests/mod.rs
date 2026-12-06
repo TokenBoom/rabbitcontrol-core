@@ -1,3 +1,4 @@
+mod clipboard_gate;
 mod diagnostics;
 mod display_and_upgrade;
 mod lifecycle_and_reconnect;

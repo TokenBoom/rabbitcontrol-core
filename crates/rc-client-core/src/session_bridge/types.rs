@@ -18,6 +18,8 @@ use crate::relay_transport::SessionMtlsBundle;
 use crate::signal_client::{ConnectGrant, SignalClientHandle};
 use crate::ui_error::UiError;
 
+use super::clipboard_gate::ClipboardOutboundGate;
+
 /// 命令通道容量上限（T21 U6 / 铁律 1 UI 侧延伸）。
 pub const COMMAND_CHANNEL_CAP: usize = 64;
 
@@ -173,6 +175,9 @@ pub struct UiSessionConfig {
     /// 本端控制端操作系统标识（供 `ControllerMeta.os` 上报；`None` 时默认使用 `std::env::consts::OS`）。
     #[serde(default)]
     pub self_os: Option<String>,
+    /// 可选多会话出站剪贴板单消费者焦点门控（`None` 时沿用原有单会话行为，100% 向后兼容）。
+    #[serde(skip)]
+    pub clipboard_outbound_gate: Option<Arc<ClipboardOutboundGate>>,
 }
 
 impl Default for UiSessionConfig {
@@ -206,6 +211,7 @@ impl Default for UiSessionConfig {
             self_device_id: None,
             self_device_name: None,
             self_os: None,
+            clipboard_outbound_gate: None,
         }
     }
 }
@@ -250,6 +256,10 @@ impl fmt::Debug for UiSessionConfig {
             .field("self_device_id", &self.self_device_id)
             .field("self_device_name", &self.self_device_name)
             .field("self_os", &self.self_os)
+            .field(
+                "has_clipboard_outbound_gate",
+                &self.clipboard_outbound_gate.is_some(),
+            )
             .finish()
     }
 }

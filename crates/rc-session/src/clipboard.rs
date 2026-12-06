@@ -74,6 +74,25 @@ pub trait ClipboardBackend: Send {
 
     /// 覆盖写入文本（清旧内容）。空串的落点由实现定（clear-only 可）。
     fn write_text(&mut self, text: &str) -> Result<()>;
+
+    /// 可选：返回进程内全部句柄共享的「仅由本机外部复制触发」单调变更代次（排除任意 `write_text` 回声）。
+    ///
+    /// 返回 `None` 时表示该后端未区分本机复制与自身写入，上层门控将回退至单句柄计数语义。
+    fn local_copy_generation(&self) -> Option<u64> {
+        None
+    }
+
+    /// 可选：会话层重置剪贴板纪元（连接重连、开关切换、时钟重锚）时同步回调，
+    /// 供多会话门控后端同步重锚本地基线（CB6），避免跨纪元泄露或误消费共享水位。
+    fn on_epoch_reset(&mut self) {}
+
+    /// 可选：消费一次「本机剪贴板已被外部新复制覆盖但未交由本会话外发」失效通知。
+    ///
+    /// 返回 `true` 时 [`ClipboardChannel::pump_local`] 会清除旧 `last_written` 去重基准，
+    /// 避免对端再次发送旧文本时被 CB7 误判重复而跳过写入本机。
+    fn take_external_invalidation(&mut self) -> bool {
+        false
+    }
 }
 
 /// 剪贴板同步引擎配置。
@@ -180,6 +199,9 @@ impl ClipboardChannel {
         now_us: u64,
     ) -> Result<ClipboardAction> {
         let count = backend.change_count()?;
+        if backend.take_external_invalidation() {
+            self.last_written = None;
+        }
         let Some(prev) = self.last_count else {
             self.last_count = Some(count);
             return Ok(ClipboardAction::Idle);
@@ -242,6 +264,9 @@ impl ClipboardChannel {
         backend: &mut dyn ClipboardBackend,
         text: &str,
     ) -> Result<ClipboardAction> {
+        if backend.take_external_invalidation() {
+            self.last_written = None;
+        }
         if self.last_written.as_deref() == Some(text) {
             return Ok(ClipboardAction::Idle);
         }

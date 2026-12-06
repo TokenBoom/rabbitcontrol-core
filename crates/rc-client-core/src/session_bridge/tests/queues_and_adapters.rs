@@ -12,8 +12,9 @@ use rc_session::{
 
 use super::super::adapters::{
     apply_stage_rect_nonblocking, decode_audio_packet_samples, ensure_audio_player_for_format,
-    pack_stage_rect, LayerLease, RendererHandle, SharedRenderer, ToggleableClipboardBackend,
+    pack_stage_rect, LayerLease, RendererHandle, SharedRenderer,
 };
+use super::super::clipboard_gate::ToggleableClipboardBackend;
 use super::super::display_ctrl::{is_persistent_decode_failure, try_clear_still_overlay};
 use super::super::handle::{ScrollDispatchState, SessionHandle};
 use super::super::queues::{

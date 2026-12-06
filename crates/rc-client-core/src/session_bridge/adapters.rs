@@ -356,59 +356,6 @@ pub(in crate::session_bridge) fn create_clipboard_backend(
     rc_session::create_system_clipboard().ok()
 }
 
-/// 可动态开关的剪贴板后端包装（供 `SessionCommand::SetClipboardEnabled` 与 `live_watch_only` 运行期即时切换）。
-pub(in crate::session_bridge) struct ToggleableClipboardBackend {
-    inner: Box<dyn ClipboardBackend>,
-    enabled: Arc<AtomicBool>,
-    watch_only: Arc<AtomicBool>,
-    last_count: u64,
-}
-
-impl ToggleableClipboardBackend {
-    pub(in crate::session_bridge) fn new(
-        inner: Box<dyn ClipboardBackend>,
-        enabled: Arc<AtomicBool>,
-        watch_only: Arc<AtomicBool>,
-    ) -> Self {
-        Self {
-            inner,
-            enabled,
-            watch_only,
-            last_count: 0,
-        }
-    }
-
-    #[inline]
-    fn is_active(&self) -> bool {
-        self.enabled.load(Ordering::Acquire) && !self.watch_only.load(Ordering::Acquire)
-    }
-}
-
-impl ClipboardBackend for ToggleableClipboardBackend {
-    fn change_count(&mut self) -> rc_types::Result<u64> {
-        if !self.is_active() {
-            return Ok(self.last_count);
-        }
-        let c = self.inner.change_count()?;
-        self.last_count = c;
-        Ok(c)
-    }
-
-    fn read_text(&mut self) -> rc_types::Result<Option<String>> {
-        if !self.is_active() {
-            return Ok(None);
-        }
-        self.inner.read_text()
-    }
-
-    fn write_text(&mut self, text: &str) -> rc_types::Result<()> {
-        if !self.is_active() {
-            return Ok(());
-        }
-        self.inner.write_text(text)
-    }
-}
-
 /// 包装底层 [`Transport`]（`QuicTransport`、`P2pQuicConnection` 或 `TcpRelayTransport`）：
 /// - 在 `poll` 入口响应本地断连标记（H3：握手期即时中止 45s 等待并取消远端审批弹窗，中继态即时切断套接字）；
 /// - 在 `poll` 入口排空上层排队的手动控制消息（如 `SetBitrate(Manual)`），

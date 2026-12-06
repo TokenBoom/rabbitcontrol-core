@@ -26,12 +26,13 @@ use crate::switchable_transport::{CandidateTransport, SwitchHandle, SwitchableTr
 use super::adapters::{
     build_controller_pipeline, create_clipboard_backend, fake_controller_stack,
     ActiveRelayInterrupt, BridgeInputCapture, BridgeTransport, LanQuicTransport, LayerLease,
-    RendererHandle, ToggleableClipboardBackend,
+    RendererHandle,
 };
 use super::classify::{
     classify_relay_connect_error, is_busy_controlled_reason, is_preempted_reason,
     should_fallback_after_handshake_error,
 };
+use super::clipboard_gate::ToggleableClipboardBackend;
 use super::diagnostics::NetworkDiagTracker;
 use super::queues::{BoundedInputQueue, BoundedUpdateQueue};
 use super::routing::{effective_connection_mode, path_kind_from_transport_label};
@@ -344,10 +345,11 @@ impl ConnectEnv<'_> {
         client.set_pipeline_factory_for(self.make_pipeline_factory(backend_suffix));
         client.set_controller_meta(Some(self.initial_controller_meta.clone()));
         if let Some(cb) = create_clipboard_backend(self.cfg.prefer_hardware) {
-            client.enable_clipboard(Box::new(ToggleableClipboardBackend::new(
+            client.enable_clipboard(Box::new(ToggleableClipboardBackend::with_outbound_gate(
                 cb,
                 Arc::clone(&self.clipboard_enabled_flag),
                 Arc::clone(&self.live_watch_only),
+                self.cfg.clipboard_outbound_gate.clone(),
             )));
         }
 
@@ -558,10 +560,11 @@ fn connect_direct_ip_session(
     )
     .map_err(|e| Err(SessionEnd::fatal(format!("会话构造失败: {e}"))))?;
     if let Some(cb) = create_clipboard_backend(cfg.prefer_hardware) {
-        client.enable_clipboard(Box::new(ToggleableClipboardBackend::new(
+        client.enable_clipboard(Box::new(ToggleableClipboardBackend::with_outbound_gate(
             cb,
             Arc::clone(&env.clipboard_enabled_flag),
             Arc::clone(&env.live_watch_only),
+            cfg.clipboard_outbound_gate.clone(),
         )));
     }
 
