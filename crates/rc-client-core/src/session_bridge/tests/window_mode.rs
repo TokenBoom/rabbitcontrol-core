@@ -679,3 +679,152 @@ fn repeated_and_stale_topology_updates_preserve_stream_and_rebuild_resets_revisi
         .iter()
         .any(|u| matches!(u, SessionUpdate::WindowTopology { revision: 1, .. })));
 }
+
+/// P1-1：外部解码代理经 `display_ctrl_rx` 发送 `DisplayControlMsg::WindowRequestIdr { stream_id, reason: 0 }`
+/// 时，`process_display_ctrl_commands` 必须拦截并路由到 `ClientSession::request_window_idr`
+/// （绝不旁路直写 `pending_display_tx`），置位 `chain_broken = true` 拦截断链后无效 P 帧，
+/// 并经单流 `IdrController` 去抖后在 `TOOL_CHANNEL_DISPLAY_CTRL` 发出唯一 `WindowRequestIdr`。
+#[test]
+fn window_request_idr_routes_through_client_session_and_idr_controller() {
+    use rc_proto::{split_frame_with_wire_seq_and_stream, Codec, HeaderFlags};
+    use rc_session::TOOL_CHANNEL_DISPLAY_CTRL;
+    use rc_types::{FrameKind, FrameSeq, Timestamp};
+
+    let (mut state, transport, _updates, _window_shared, _watch_only) =
+        make_test_session_loop(true, false);
+
+    let stream_id = 3u8;
+    state.client.register_window_stream(stream_id).unwrap();
+
+    let delivered: Arc<Mutex<Vec<(u8, u64, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let sink_log = Arc::clone(&delivered);
+        state
+            .client
+            .set_window_frame_sink(Some(Arc::new(move |frame| {
+                sink_log
+                    .lock()
+                    .unwrap()
+                    .push((frame.stream_id, frame.frame_seq.0, frame.is_idr));
+            })));
+    }
+
+    let push_window_frame =
+        |transport: &RecordingTransport, seq: u64, wire_seq: u16, kind: FrameKind| {
+            let dgrams = split_frame_with_wire_seq_and_stream(
+                FrameSeq(seq),
+                kind,
+                HeaderFlags::empty().with_codec(Codec::H264),
+                stream_id,
+                Timestamp(10_000 + (seq as u32) * 16_000),
+                Timestamp(11_000 + (seq as u32) * 16_000),
+                0,
+                Some(wire_seq),
+                &[0x00, 0x00, 0x00, 0x01, 0x65, seq as u8],
+                512,
+            );
+            let mut evs = transport.events.lock().unwrap();
+            for d in dgrams {
+                evs.push_back(NetEvent::Datagram(d));
+            }
+        };
+
+    // 1) 首帧 IDR + 正常 P 帧建立参考链，均成功送达 sink。
+    push_window_frame(&transport, 1, 0, FrameKind::Idr);
+    push_window_frame(&transport, 2, 1, FrameKind::P);
+    let _ = state.tick_streaming();
+    assert_eq!(
+        *delivered.lock().unwrap(),
+        vec![(stream_id, 1, true), (stream_id, 2, false)]
+    );
+
+    // 清空建连/握手期历史可靠消息，聚焦本次 WindowRequestIdr 路径。
+    transport.sent_reliable.lock().unwrap().clear();
+    state.pending_display_tx.clear();
+
+    // 2) 通过 display_ctrl_rx（即 SessionHandle::send_window_ctrl 入口）投递 WindowRequestIdr。
+    state
+        .display_ctrl_rx
+        .push_drop_oldest(DisplayControlMsg::WindowRequestIdr {
+            stream_id,
+            reason: 0,
+        });
+    state.process_display_ctrl_commands();
+
+    // 绝不旁路直推 pending_display_tx：此时必须仍为空，等待 client.tick() 驱动 IdrController 产出。
+    assert!(
+        state.pending_display_tx.is_empty(),
+        "WindowRequestIdr 必须经 ClientSession::request_window_idr，不可直写 pending_display_tx"
+    );
+
+    // 3) 下一拍 tick_streaming：client.tick -> IdrController::poll -> take_pending_window_idr_requests
+    //    -> TOOL_CHANNEL_DISPLAY_CTRL 发出 WindowRequestIdr，且 stats.idr_requests_sent == 1。
+    let _ = state.tick_streaming();
+
+    let extract_window_idr_reqs = |transport: &RecordingTransport| -> Vec<(u8, u8)> {
+        transport
+            .sent_reliable
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|raw| match ControlMessage::decode(raw) {
+                Ok(ControlMessage::ToolChannel {
+                    channel: TOOL_CHANNEL_DISPLAY_CTRL,
+                    payload,
+                }) => match display_ctrl::decode_display_ctrl(&payload) {
+                    Some(DisplayControlMsg::WindowRequestIdr { stream_id, reason }) => {
+                        Some((stream_id, reason))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    };
+
+    assert_eq!(
+        extract_window_idr_reqs(&transport),
+        vec![(stream_id, 0)],
+        "应经 IdrController 在 TOOL_CHANNEL_DISPLAY_CTRL 发出一次 WindowRequestIdr"
+    );
+    assert_eq!(
+        state
+            .client
+            .window_stream_stats(stream_id)
+            .expect("stream stats")
+            .idr_requests_sent,
+        1,
+        "IdrController 必须记录 requests_sent == 1"
+    );
+
+    // 4) 验证 ws.chain_broken == true：断链后到达的 P 帧必须被拦截不转发给 sink，
+    //    且同拍重复投递 WindowRequestIdr 会被 IdrController InFlight 状态去抖拦截。
+    delivered.lock().unwrap().clear();
+    transport.sent_reliable.lock().unwrap().clear();
+    push_window_frame(&transport, 3, 2, FrameKind::P);
+    state
+        .display_ctrl_rx
+        .push_drop_oldest(DisplayControlMsg::WindowRequestIdr {
+            stream_id,
+            reason: 0,
+        });
+    state.process_display_ctrl_commands();
+    let _ = state.tick_streaming();
+    assert!(
+        delivered.lock().unwrap().is_empty(),
+        "chain_broken 置位后断链 P 帧绝不得继续转发给外部解码代理"
+    );
+    assert!(
+        extract_window_idr_reqs(&transport).is_empty(),
+        "IdrController InFlight 期间重复 WindowRequestIdr 必须去抖不重发"
+    );
+
+    // 5) 新 IDR 到达后恢复参考链，IDR 与后续 P 帧正常交付。
+    push_window_frame(&transport, 4, 3, FrameKind::Idr);
+    push_window_frame(&transport, 5, 4, FrameKind::P);
+    let _ = state.tick_streaming();
+    assert_eq!(
+        *delivered.lock().unwrap(),
+        vec![(stream_id, 4, true), (stream_id, 5, false)]
+    );
+}

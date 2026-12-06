@@ -385,13 +385,21 @@ impl SessionLoopState<'_> {
     }
 
     /// 排空来自 UI 的显示/防窥/多屏/远端更新控制消息并分流至对应发送队列。
-    pub(super) fn process_display_ctrl_commands(&mut self) {
+    pub(in crate::session_bridge) fn process_display_ctrl_commands(&mut self) {
         if self.client.state() != SessionState::Streaming {
             return;
         }
         for mut dmsg in self.display_ctrl_rx.drain_all() {
             let mut is_update_trigger = false;
             match &mut dmsg {
+                DisplayControlMsg::WindowRequestIdr { stream_id, reason } => {
+                    // 外部窗口解码代理发起的 IDR 请求必须经 `ClientSession::request_window_idr`
+                    // 接入单流 `IdrController` 去抖、置位 `chain_broken` 并臂装看门狗，
+                    // 由 `tick_window_streams_post_poll` + `take_pending_window_idr_requests` 统一发送，
+                    // 绝不旁路直写 `pending_display_tx`。
+                    self.client.request_window_idr(*stream_id, *reason);
+                    continue;
+                }
                 DisplayControlMsg::UpdateTrigger {
                     target_version,
                     download_url,

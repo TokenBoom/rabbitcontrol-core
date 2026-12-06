@@ -805,9 +805,10 @@ impl HostSession {
                                 break;
                             }
                         }
+                        let chunk_len = frame_chunk.len();
                         let sent = self.send_datagrams_owned_best_effort(frame_chunk);
                         report.datagrams_sent += sent;
-                        if sent > 0 {
+                        if sent == chunk_len {
                             let tx_dropped = self
                                 .transport
                                 .as_ref()
@@ -828,6 +829,10 @@ impl HostSession {
                                     }
                                 }
                             }
+                        } else if let Some(ws) = self.window_streams.get_mut(&stream_id) {
+                            // 编码器 DPB 已因本帧推进但传输层发送失败/丢弃（sent == 0 或部分失败）：
+                            // 主动请求下一帧自愈 IDR，避免后续 P 帧建立在未送达参考帧之上。
+                            ws.pipeline.request_idr();
                         }
                     }
                 }

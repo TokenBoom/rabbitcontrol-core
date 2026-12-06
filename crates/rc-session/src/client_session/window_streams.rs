@@ -11,6 +11,7 @@
 //! - Stream B 发送侧单线程追踪 `last_sent_target_window`，按需插入最小化 `TargetWindow(wid)`，
 //!   并在向全屏发输入时若上次非 `0` 自动先发 `TargetWindow(0)`。
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rc_net::reassemble::{AssembledFrame, FrameAssembler, DEFAULT_MAX_CONCURRENT_FRAMES};
@@ -70,6 +71,9 @@ pub struct ClientWindowStreamStats {
     pub idr_resolved: u64,
 }
 
+/// 单路控制端窗口流在途 `frame_seq -> wire_seq` 映射表容量上限（有界防泄漏）。
+const MAX_TRACKED_WINDOW_WIRE_SEQS: usize = 16;
+
 /// 单路控制端窗口流独立接收状态机。
 pub(super) struct ClientWindowStream {
     stream_id: u8,
@@ -79,6 +83,8 @@ pub(super) struct ClientWindowStream {
     idr: IdrController,
     highest_delivered: Option<FrameSeq>,
     highest_evicted: Option<FrameSeq>,
+    frame_wire_seqs: BTreeMap<u64, u16>,
+    last_delivered_wire_seq: Option<u16>,
     has_received_idr: bool,
     chain_broken: bool,
     highest_seq_at_idr_request: Option<FrameSeq>,
@@ -102,6 +108,8 @@ impl ClientWindowStream {
             idr: IdrController::new(IdrControllerConfig::default()),
             highest_delivered: None,
             highest_evicted: None,
+            frame_wire_seqs: BTreeMap::new(),
+            last_delivered_wire_seq: None,
             has_received_idr: false,
             chain_broken: true,
             highest_seq_at_idr_request: None,
@@ -112,11 +120,29 @@ impl ClientWindowStream {
         }
     }
 
+    fn record_wire_seq(&mut self, seq: FrameSeq, wire_seq: u16) {
+        self.frame_wire_seqs.insert(seq.0, wire_seq);
+        while self.frame_wire_seqs.len() > MAX_TRACKED_WINDOW_WIRE_SEQS {
+            if let Some(&oldest) = self.frame_wire_seqs.keys().next() {
+                self.frame_wire_seqs.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn take_wire_seq(&mut self, seq: FrameSeq) -> Option<u16> {
+        let val = self.frame_wire_seqs.remove(&seq.0);
+        self.frame_wire_seqs.retain(|&k, _| k > seq.0);
+        val
+    }
+
     fn note_evicted(&mut self, evicted: &[(FrameSeq, Timestamp)], cause_is_idr: bool, now_us: u32) {
         if evicted.is_empty() {
             return;
         }
         for &(ev_seq, _) in evicted {
+            self.frame_wire_seqs.remove(&ev_seq.0);
             if self.highest_evicted.map_or(true, |prev| ev_seq > prev) {
                 self.highest_evicted = Some(ev_seq);
             }
@@ -140,6 +166,7 @@ impl ClientWindowStream {
         out: &mut Vec<WindowEncodedFrame>,
     ) {
         let is_idr = frame.kind == FrameKind::Idr;
+        let frame_wire_seq = self.take_wire_seq(frame.seq);
         if self.highest_delivered.map_or(true, |hi| frame.seq > hi) {
             self.highest_delivered = Some(frame.seq);
         }
@@ -150,6 +177,7 @@ impl ClientWindowStream {
         if is_idr {
             self.chain_broken = false;
             self.has_received_idr = true;
+            self.last_delivered_wire_seq = frame_wire_seq;
             self.idrs_delivered = self.idrs_delivered.saturating_add(1);
             if self.is_newer_than_idr_request(frame.seq) {
                 self.idr.on_window_idr_decoded(DeliveredFrame {
@@ -161,6 +189,26 @@ impl ClientWindowStream {
         } else if self.chain_broken {
             self.idr.request(IdrReason::DecoderNeedKeyframe, now_us);
             return;
+        } else if let (Some(prev), Some(cur)) = (self.last_delivered_wire_seq, frame_wire_seq) {
+            // 每路窗口流拥有独立 HostPipeline 与严格单调的 per-stream `wire_seq`；
+            // 若出现整帧跳号（如 1-2 包 P 帧在 UDP 上完全丢失），必须立即断链请求 IDR，
+            // 防止将缺少参考帧的 P 帧送入解码器引发无限 GOP 竖纹花屏。
+            let expected = prev.wrapping_add(1);
+            if cur != expected {
+                let forward_gap = cur.wrapping_sub(expected);
+                let missed = if forward_gap > 0 && forward_gap < 0x8000 {
+                    u64::from(forward_gap)
+                } else {
+                    1
+                };
+                self.frames_lost = self.frames_lost.saturating_add(missed);
+                self.chain_broken = true;
+                self.idr.request(IdrReason::DecoderNeedKeyframe, now_us);
+                return;
+            }
+            self.last_delivered_wire_seq = Some(cur);
+        } else if frame_wire_seq.is_some() {
+            self.last_delivered_wire_seq = frame_wire_seq;
         }
 
         self.frames_delivered = self.frames_delivered.saturating_add(1);
@@ -305,10 +353,21 @@ impl ClientSession {
 
     /// 外部解码代理主动为指定窗口流请求关键帧（经该流独立 [`IdrController`] 去抖后由
     /// [`Self::take_pending_window_idr_requests`] 产出）。
+    ///
+    /// 当 `reason` 解析为 `DecoderNeedKeyframe`（`0`）或 `ReconnectRecovery`（`2`）时，
+    /// 同步将本流 `chain_broken` 置 `true`，立即停止向外部解码代理转发断链后的无效 P 帧，
+    /// 直至新 IDR 到达并恢复参考链。
     pub fn request_window_idr(&mut self, stream_id: u8, reason: u8) {
         let now = (self.clock)();
         if let Some(ws) = self.window_streams.get_mut(&stream_id) {
-            ws.idr.request(idr_reason_from_u8(reason), now);
+            let parsed = idr_reason_from_u8(reason);
+            if matches!(
+                parsed,
+                IdrReason::DecoderNeedKeyframe | IdrReason::ReconnectRecovery
+            ) {
+                ws.chain_broken = true;
+            }
+            ws.idr.request(parsed, now);
         }
     }
 
@@ -433,6 +492,9 @@ impl ClientSession {
                 !ws.assembler.has_partial(seq) && ws.highest_evicted.is_some_and(|ev| seq <= ev);
 
             if !stale_by_delivered && !stale_by_evicted {
+                if header.flags.has_wire_seq() && !header.flags.is_parity() {
+                    ws.record_wire_seq(seq, header.wire_seq);
+                }
                 let stale_gc = ws.assembler.gc_with_capture_ts(now);
                 ws.note_evicted(&stale_gc, false, now);
                 for ready in ws.assembler.drain_ready() {
@@ -456,16 +518,21 @@ impl ClientSession {
                         recovered
                     }
                 };
+                fec_recovered_headers = ws.assembler.drain_fec_recovered_headers();
+                for h in &fec_recovered_headers {
+                    if h.flags.has_wire_seq() && !h.flags.is_parity() {
+                        ws.record_wire_seq(h.frame_seq, h.wire_seq);
+                    }
+                }
+                ws.fec_recovered_pkts = ws
+                    .fec_recovered_pkts
+                    .saturating_add(fec_recovered_headers.len() as u64);
                 if let Some(frame) = assembled {
                     ws.accept_assembled(frame, now, &mut ready_frames);
                 }
                 for ready in ws.assembler.drain_ready() {
                     ws.accept_assembled(ready, now, &mut ready_frames);
                 }
-                fec_recovered_headers = ws.assembler.drain_fec_recovered_headers();
-                ws.fec_recovered_pkts = ws
-                    .fec_recovered_pkts
-                    .saturating_add(fec_recovered_headers.len() as u64);
             }
         }
 
@@ -575,6 +642,8 @@ impl ClientSession {
             ws.idr = IdrController::new(IdrControllerConfig::default());
             ws.watchdog.arm(now);
             ws.chain_broken = true;
+            ws.last_delivered_wire_seq = None;
+            ws.frame_wire_seqs.clear();
             ws.idr.request(IdrReason::ReconnectRecovery, now);
         }
     }

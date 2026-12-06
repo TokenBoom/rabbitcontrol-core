@@ -94,7 +94,7 @@ pub(in crate::session_bridge) struct SessionLoopState<'a> {
 
     pub(super) render_surface: Arc<Mutex<Option<PreallocatedRenderSurface>>>,
     pub(super) cmd_rx: Arc<BoundedQueue<SessionCommand>>,
-    pub(super) display_ctrl_rx: Arc<BoundedQueue<DisplayControlMsg>>,
+    pub(in crate::session_bridge) display_ctrl_rx: Arc<BoundedQueue<DisplayControlMsg>>,
     pub(super) input_rx: Arc<BoundedInputQueue>,
     pub(super) update_tx: Arc<BoundedUpdateQueue>,
     pub(super) layer_lease: Arc<Mutex<Option<LayerLease>>>,

@@ -1111,3 +1111,195 @@ fn per_stream_idr_backpressure_isolation_and_global_seq_across_desktop_resume() 
         .close(rc_session::proto::ByeReason::Normal)
         .unwrap();
 }
+
+#[test]
+fn request_window_idr_marks_chain_broken_for_decoder_and_reconnect_but_not_watchdog_stall() {
+    let mut rig = build_rig(FakeContent::Static, 0.0, false);
+    rig.host.pause_media();
+    rig.client.set_media_paused(true);
+
+    let res = Resolution::new(128, 128);
+    let sid = rig
+        .host
+        .open_window_stream_with_encoder(
+            WindowStreamConfig::new(611, res),
+            Box::new(ClockSyncedCapture::new(Arc::clone(&rig.clock), res)),
+            make_fake_encoder(res, 256),
+        )
+        .expect("open window");
+    rig.client
+        .register_window_stream(sid)
+        .expect("register window");
+
+    let delivered: Arc<Mutex<Vec<WindowEncodedFrame>>> = Arc::new(Mutex::new(Vec::new()));
+    let delivered_cb = Arc::clone(&delivered);
+    rig.client.set_window_frame_sink(Some(Arc::new(move |f| {
+        delivered_cb.lock().unwrap().push(f);
+    })));
+
+    // 1) 建立健康参考链：至少交付 1 帧 IDR + 1 帧 P 帧。
+    let base = Instant::now();
+    let mut tick_step = 0u32;
+    let mut advance_pair = |rig: &mut TestRig, steps: u32| -> usize {
+        let mut pushed = 0usize;
+        for _ in 0..steps {
+            tick_step += 1;
+            rig.clock.store(tick_step * 5_000, Ordering::Relaxed);
+            rig.host.tick(Duration::ZERO).expect("host tick");
+            let report = rig
+                .client
+                .tick(
+                    Duration::ZERO,
+                    base + Duration::from_millis(u64::from(tick_step) * 5),
+                )
+                .expect("client tick");
+            pushed += report.datagrams_pushed;
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        pushed
+    };
+
+    for _ in 0..100 {
+        advance_pair(&mut rig, 1);
+        let frames = delivered.lock().unwrap();
+        if frames.iter().any(|f| f.is_idr) && frames.iter().any(|f| !f.is_idr) {
+            break;
+        }
+    }
+    {
+        let frames = delivered.lock().unwrap();
+        assert!(frames.first().is_some_and(|f| f.is_idr));
+        assert!(
+            frames.iter().any(|f| !f.is_idr),
+            "must deliver at least one P-frame to confirm healthy reference chain"
+        );
+    }
+    let _ = rig.client.take_pending_window_idr_requests();
+
+    // 2) reason = 1 (WatchdogStall)：不得破坏健康参考链，后续 P 帧继续照常交付。
+    let count_before_stall = delivered.lock().unwrap().len();
+    rig.client.request_window_idr(sid, 1);
+    let mut stall_reqs = Vec::new();
+    for _ in 0..40 {
+        advance_pair(&mut rig, 1);
+        stall_reqs.extend(rig.client.take_pending_window_idr_requests());
+        if delivered.lock().unwrap().len() >= count_before_stall + 2 {
+            break;
+        }
+    }
+    assert!(
+        stall_reqs.contains(&(sid, 1)),
+        "WatchdogStall request must still be emitted, got {stall_reqs:?}"
+    );
+    {
+        let frames = delivered.lock().unwrap();
+        assert!(
+            frames.len() >= count_before_stall + 2,
+            "request_window_idr(sid, 1) must NOT break a healthy reference chain"
+        );
+        assert!(
+            frames[count_before_stall..].iter().all(|f| !f.is_idr),
+            "frames delivered after WatchdogStall without host IDR should be P-frames"
+        );
+    }
+
+    // 3) reason = 0 (DecoderNeedKeyframe)：立即置 chain_broken = true，丢弃后续 P 帧直至新 IDR 到达。
+    //    先用一次 host IDR 把前序 WatchdogStall 请求闭环，确保后续能独立观测 reason = 0 行为。
+    let prev_idrs = delivered
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|f| f.is_idr)
+        .count();
+    rig.host.request_window_idr(sid, 1);
+    for _ in 0..100 {
+        advance_pair(&mut rig, 1);
+        for (ack_sid, seq) in rig.host.drain_window_idr_acks() {
+            rig.client.on_window_idr_ack(ack_sid, seq);
+        }
+        if delivered
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|f| f.is_idr)
+            .count()
+            > prev_idrs
+        {
+            break;
+        }
+    }
+    let _ = rig.client.take_pending_window_idr_requests();
+
+    rig.client.request_window_idr(sid, 0);
+    let count_before_broken = delivered.lock().unwrap().len();
+    let mut datagrams_while_broken = 0usize;
+    for _ in 0..40 {
+        datagrams_while_broken += advance_pair(&mut rig, 1);
+        if datagrams_while_broken >= 4 {
+            break;
+        }
+    }
+    assert!(
+        datagrams_while_broken >= 4,
+        "host must emit multiple P-frames while client chain is broken (got {datagrams_while_broken})"
+    );
+    assert_eq!(
+        delivered.lock().unwrap().len(),
+        count_before_broken,
+        "request_window_idr(sid, 0) must drop subsequent P-frames until fresh IDR arrives"
+    );
+
+    // 触发宿主机生成新 IDR：首张恢复交付帧必须是 IDR，且之后 P 帧重新恢复交付。
+    rig.host.request_window_idr(sid, 0);
+    for _ in 0..120 {
+        advance_pair(&mut rig, 1);
+        for (ack_sid, seq) in rig.host.drain_window_idr_acks() {
+            rig.client.on_window_idr_ack(ack_sid, seq);
+        }
+        let frames = delivered.lock().unwrap();
+        let after = &frames[count_before_broken..];
+        if after.first().is_some_and(|f| f.is_idr) && after.iter().skip(1).any(|f| !f.is_idr) {
+            break;
+        }
+    }
+    {
+        let frames = delivered.lock().unwrap();
+        let after = &frames[count_before_broken..];
+        assert!(
+            after.first().is_some_and(|f| f.is_idr),
+            "first frame delivered after chain_broken must be fresh IDR, got {after:?}"
+        );
+        assert!(
+            after.iter().skip(1).any(|f| !f.is_idr),
+            "P-frame delivery must resume once fresh IDR restores reference chain"
+        );
+    }
+
+    // 4) reason = 2 (ReconnectRecovery)：同样置 chain_broken = true 并阻断断链 P 帧直至新 IDR。
+    let _ = rig.client.take_pending_window_idr_requests();
+    rig.client.request_window_idr(sid, 2);
+    let count_before_reconnect = delivered.lock().unwrap().len();
+    let mut datagrams_while_reconnect = 0usize;
+    for _ in 0..40 {
+        datagrams_while_reconnect += advance_pair(&mut rig, 1);
+        if datagrams_while_reconnect >= 3 {
+            break;
+        }
+    }
+    assert!(
+        datagrams_while_reconnect >= 3,
+        "host must emit multiple P-frames while client chain is broken by ReconnectRecovery (got {datagrams_while_reconnect})"
+    );
+    assert_eq!(
+        delivered.lock().unwrap().len(),
+        count_before_reconnect,
+        "request_window_idr(sid, 2) must drop subsequent P-frames until fresh IDR arrives"
+    );
+
+    rig.host
+        .close(rc_session::proto::ByeReason::Normal)
+        .unwrap();
+    rig.client
+        .close(rc_session::proto::ByeReason::Normal)
+        .unwrap();
+}

@@ -556,3 +556,388 @@ fn pure_window_mode_refresh_guard_tears_down_window_streams() {
 
     host.close(ByeReason::Normal).unwrap();
 }
+
+/// P2-1（被控端）：窗口流编码产出 P 帧后，若 `send_datagrams_owned` 返回 `Ok(0)` 或 `Err`
+/// （编码器 DPB 已推进但帧未送出），被控端必须立即调用 `ws.pipeline.request_idr()`，
+/// 确保下一帧以 IDR 自愈而非在未送达参考帧上继续编码 P 帧。
+#[test]
+fn host_window_stream_send_failure_requests_recovery_idr() {
+    use rc_net::{NetEvent, NetStats, Transport};
+    use rc_types::Error;
+
+    struct DropSecondWindowFrameTransport {
+        inner: rc_session::MockTransport,
+        win_frames_seen: Arc<AtomicUsize>,
+        drop_mode: Arc<AtomicUsize>, // 0 = pass, 1 = return Ok(0), 2 = return Err
+        sent_headers: Arc<Mutex<Vec<(u8, u64, bool)>>>,
+    }
+
+    impl Transport for DropSecondWindowFrameTransport {
+        fn send_datagram(&mut self, data: &[u8]) -> Result<()> {
+            self.inner.send_datagram(data)
+        }
+
+        fn send_datagrams_owned(&mut self, datagrams: Vec<Vec<u8>>) -> Result<usize> {
+            let hdr = datagrams.first().and_then(|d| MediaHeader::parse(d).ok());
+            if let Some(h) = hdr {
+                if h.stream_id() != DESKTOP_STREAM_ID {
+                    let idx = self.win_frames_seen.fetch_add(1, Ordering::AcqRel);
+                    let mode = self.drop_mode.load(Ordering::Acquire);
+                    // 故意让第 2 帧（首个 P 帧）发送返回 Ok(0)，第 4 帧发送返回 Err。
+                    if idx == 1 && mode == 1 {
+                        return Ok(0);
+                    }
+                    if idx == 3 && mode == 2 {
+                        return Err(Error::Network(
+                            "simulated window datagram send failure".into(),
+                        ));
+                    }
+                    self.sent_headers.lock().unwrap().push((
+                        h.stream_id(),
+                        h.frame_seq.0,
+                        h.is_idr(),
+                    ));
+                }
+            }
+            self.inner.send_datagrams_owned(datagrams)
+        }
+
+        fn send_reliable(&mut self, data: &[u8]) -> Result<()> {
+            self.inner.send_reliable(data)
+        }
+
+        fn send_reliable_urgent(&mut self, data: &[u8]) -> Result<()> {
+            self.inner.send_reliable_urgent(data)
+        }
+
+        fn poll(&mut self, timeout: Duration) -> Result<Vec<NetEvent>> {
+            self.inner.poll(timeout)
+        }
+
+        fn stats(&self) -> NetStats {
+            self.inner.stats()
+        }
+    }
+
+    let (mut host_mock, _client_mock) = pair();
+    host_mock.deliver_reliable(&ControlMessage::Hello(Hello {
+        version: PROTOCOL_VERSION,
+        session_id: 8899,
+        requested: test_params(),
+        auth_method: AuthMethod::None,
+        auth_payload: vec![],
+    }));
+
+    let win_frames_seen = Arc::new(AtomicUsize::new(0));
+    let drop_mode = Arc::new(AtomicUsize::new(1));
+    let sent_headers = Arc::new(Mutex::new(Vec::new()));
+    let wrapped_transport = DropSecondWindowFrameTransport {
+        inner: host_mock,
+        win_frames_seen: Arc::clone(&win_frames_seen),
+        drop_mode: Arc::clone(&drop_mode),
+        sent_headers: Arc::clone(&sent_headers),
+    };
+
+    let clock = Arc::new(AtomicU32::new(10_000));
+    let clock_fn: SessionClock = {
+        let c = Arc::clone(&clock);
+        Arc::new(move || c.load(Ordering::Relaxed))
+    };
+    let res = Resolution::new(128, 128);
+    let mut hcfg = HostSessionConfig::new(
+        "127.0.0.1:9901".parse().unwrap(),
+        test_params(),
+        Box::new(NoopInjector),
+    );
+    hcfg.pipeline = test_pcfg();
+    hcfg.handshake_timeout = Duration::from_millis(200);
+    hcfg.pace_capture = false;
+
+    let mut host = HostSession::with_parts(
+        hcfg,
+        Box::new(wrapped_transport),
+        Box::new(FiniteCountingCapture::new(
+            0,
+            Arc::clone(&clock),
+            res,
+            Arc::new(AtomicBool::new(false)),
+        )),
+        make_fake_encoder(res, 256),
+        clock_fn,
+    )
+    .expect("host with_parts");
+    host.handshake().expect("host handshake");
+    host.pause_media();
+
+    /// 按需逐帧放行的确定性采集替身（消除异步采集/编码流水线竞态，确保每次发送失败后下一帧即受 `request_idr` 控制）。
+    struct GatedCapture {
+        permits: Arc<AtomicUsize>,
+        seq: u64,
+        clock: Arc<AtomicU32>,
+        resolution: Resolution,
+    }
+
+    impl CaptureBackend for GatedCapture {
+        fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>> {
+            let cur = self.permits.load(Ordering::Acquire);
+            if cur == 0 {
+                if !timeout.is_zero() {
+                    std::thread::sleep(timeout.min(Duration::from_millis(1)));
+                }
+                return Ok(None);
+            }
+            if self
+                .permits
+                .compare_exchange(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return Ok(None);
+            }
+            self.seq += 1;
+            let fill = (self.seq & 0xFF) as u8;
+            let cpu = CpuFrame {
+                width: self.resolution.width,
+                height: self.resolution.height,
+                format: PixelFormat::Bgra8,
+                stride: self.resolution.width * 4,
+                data: vec![fill; (self.resolution.width * self.resolution.height * 4) as usize],
+            };
+            Ok(Some(CapturedFrame {
+                seq: CaptureSeq(self.seq),
+                timestamp: Timestamp(self.clock.load(Ordering::Relaxed)),
+                texture: FrameTexture::Cpu(cpu),
+                dirty: None,
+                is_repeat: false,
+                resource_guard: None,
+            }))
+        }
+
+        fn poll_invalidation(&mut self) -> Option<rc_capture::InvalidationReason> {
+            None
+        }
+
+        fn rebuild(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn display_info(&self) -> DisplayInfo {
+            DisplayInfo {
+                id: DisplayId(0),
+                resolution: self.resolution,
+                scale: 1.0,
+                hdr: false,
+            }
+        }
+    }
+
+    let permits = Arc::new(AtomicUsize::new(0));
+    let sid = host
+        .open_window_stream_with_encoder(
+            WindowStreamConfig::new(901, res),
+            Box::new(GatedCapture {
+                permits: Arc::clone(&permits),
+                seq: 0,
+                clock: Arc::clone(&clock),
+                resolution: res,
+            }),
+            make_fake_encoder(res, 256),
+        )
+        .expect("open window stream");
+
+    // 逐帧放行 5 帧：
+    // idx=0 -> 正常 IDR；idx=1 -> Ok(0) 失败触发 request_idr；idx=2 -> 自愈 IDR；
+    // idx=3 -> Err 失败触发 request_idr；idx=4 -> 自愈 IDR。
+    for expected_seen in 1..=5 {
+        if expected_seen == 4 {
+            drop_mode.store(2, Ordering::Release);
+        }
+        permits.fetch_add(1, Ordering::AcqRel);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while win_frames_seen.load(Ordering::Acquire) < expected_seen && Instant::now() < deadline {
+            clock.fetch_add(16_000, Ordering::Relaxed);
+            let _ = host.tick(Duration::from_millis(2));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            win_frames_seen.load(Ordering::Acquire),
+            expected_seen,
+            "应产出第 {expected_seen} 帧窗口编码帧"
+        );
+    }
+
+    let sent = sent_headers.lock().unwrap().clone();
+    assert_eq!(
+        sent.len(),
+        3,
+        "5 帧中 idx=1 与 idx=3 失败，应成功送出 3 帧（idx 0, 2, 4），实际={sent:?}"
+    );
+    assert_eq!(sent[0].0, sid);
+    assert!(sent[0].2, "首帧（idx=0）应为 IDR");
+    assert!(
+        sent[1].2,
+        "第 2 帧（idx=1）返回 Ok(0) 后，第 3 帧（sent[1]）必须自愈为 IDR，实际={sent:?}"
+    );
+    assert!(
+        sent[2].2,
+        "第 4 帧（idx=3）返回 Err 后，第 5 帧（sent[2]）必须自愈为 IDR，实际={sent:?}"
+    );
+
+    host.close(ByeReason::Normal).unwrap();
+}
+
+/// P2-1（控制端）：窗口流 `MediaHeader::wire_seq` 严格按单流独立递增；
+/// 多窗交错传输绝不误断链，单窗发生整帧丢失（`wire_seq` 跳号）时立即置位 `chain_broken`、
+/// 拦截后续孤立 P 帧并触发 `WindowRequestIdr`，新 IDR 到达后恢复。
+#[test]
+fn client_window_stream_wire_seq_gap_breaks_chain_without_cross_stream_false_positive() {
+    use rc_proto::{split_frame_with_wire_seq_and_stream, Codec, HeaderFlags};
+    use rc_types::{FrameKind, FrameSeq};
+
+    let (mut host_mock, mut client_mock) = pair();
+    host_mock.deliver_reliable(&ControlMessage::Hello(Hello {
+        version: PROTOCOL_VERSION,
+        session_id: 8901,
+        requested: test_params(),
+        auth_method: AuthMethod::None,
+        auth_payload: vec![],
+    }));
+
+    let clock = Arc::new(AtomicU32::new(10_000));
+    let clock_fn: SessionClock = {
+        let c = Arc::clone(&clock);
+        Arc::new(move || c.load(Ordering::Relaxed))
+    };
+
+    let mut host_cfg = HostSessionConfig::new(
+        "127.0.0.1:9901".parse().unwrap(),
+        test_params(),
+        Box::new(NoopInjector),
+    );
+    host_cfg.pipeline = test_pcfg();
+    host_cfg.handshake_timeout = Duration::from_millis(200);
+    host_cfg.pace_capture = false;
+    let res = Resolution::new(128, 128);
+    let mut host = HostSession::with_parts(
+        host_cfg,
+        Box::new(host_mock),
+        Box::new(FiniteCountingCapture::new(
+            0,
+            Arc::clone(&clock),
+            res,
+            Arc::new(AtomicBool::new(false)),
+        )),
+        make_fake_encoder(res, 256),
+        Arc::clone(&clock_fn),
+    )
+    .unwrap();
+    host.handshake().unwrap();
+
+    // 使用独立 client_mock 便于直接向控制端注入精确 wire_seq 数据报。
+    let mut client = ClientSession::with_parts(
+        ClientSessionConfig::new(
+            "127.0.0.1:9901".parse().unwrap(),
+            test_params(),
+            8901,
+            Box::new(NoopInputCapture),
+        ),
+        Box::new(client_mock.clone()),
+        Box::new(FakeDecoder::new(FakeDecoderConfig::default()).unwrap()),
+        Box::new(FakeRenderer::new(FakeRendererConfig::default()).unwrap()),
+        Arc::clone(&clock_fn),
+    )
+    .unwrap();
+    client.handshake().unwrap();
+
+    client.register_window_stream(1).unwrap();
+    client.register_window_stream(2).unwrap();
+
+    let delivered: Arc<Mutex<Vec<(u8, u64, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let log = Arc::clone(&delivered);
+        client.set_window_frame_sink(Some(Arc::new(move |f| {
+            log.lock()
+                .unwrap()
+                .push((f.stream_id, f.frame_seq.0, f.is_idr));
+        })));
+    }
+
+    let push_pkt = |mock: &mut rc_session::MockTransport,
+                    stream_id: u8,
+                    frame_seq: u64,
+                    wire_seq: u16,
+                    kind: FrameKind| {
+        let dgrams = split_frame_with_wire_seq_and_stream(
+            FrameSeq(frame_seq),
+            kind,
+            HeaderFlags::empty().with_codec(Codec::H264),
+            stream_id,
+            Timestamp(10_000 + (frame_seq as u32) * 16_000),
+            Timestamp(11_000 + (frame_seq as u32) * 16_000),
+            0,
+            Some(wire_seq),
+            &[0x00, 0x00, 0x00, 0x01, 0x65, frame_seq as u8],
+            512,
+        );
+        for d in dgrams {
+            mock.deliver(rc_net::NetEvent::Datagram(d));
+        }
+    };
+
+    // 1) 双窗交错全局 frame_seq（1,2,3,4），但各自 wire_seq 严格连续（0,1）：绝不误断链。
+    push_pkt(&mut client_mock, 1, 1, 0, FrameKind::Idr);
+    push_pkt(&mut client_mock, 2, 2, 0, FrameKind::Idr);
+    push_pkt(&mut client_mock, 1, 3, 1, FrameKind::P);
+    push_pkt(&mut client_mock, 2, 4, 1, FrameKind::P);
+    clock.fetch_add(16_000, Ordering::Relaxed);
+    client
+        .tick(Duration::from_millis(1), Instant::now())
+        .unwrap();
+    assert_eq!(
+        *delivered.lock().unwrap(),
+        vec![(1, 1, true), (2, 2, true), (1, 3, false), (2, 4, false)]
+    );
+    assert!(client.take_pending_window_idr_requests().is_empty());
+
+    // 2) 窗 1 整帧丢失 wire_seq=2（frame_seq=5 未达），直接到达 wire_seq=3（frame_seq=6）；
+    //    窗 2 正常到达 wire_seq=2（frame_seq=7）。
+    delivered.lock().unwrap().clear();
+    push_pkt(&mut client_mock, 1, 6, 3, FrameKind::P);
+    push_pkt(&mut client_mock, 2, 7, 2, FrameKind::P);
+    clock.fetch_add(16_000, Ordering::Relaxed);
+    client
+        .tick(Duration::from_millis(1), Instant::now())
+        .unwrap();
+
+    assert_eq!(
+        *delivered.lock().unwrap(),
+        vec![(2, 7, false)],
+        "窗 1 整帧丢包跳号后孤立 P 帧必须被拦截，且不得误伤窗 2"
+    );
+    assert_eq!(
+        client.take_pending_window_idr_requests(),
+        vec![(1, IdrReason::DecoderNeedKeyframe as u8)],
+        "窗 1 必须立即经 IdrController 触发 DecoderNeedKeyframe"
+    );
+    assert_eq!(
+        client.window_stream_stats(1).unwrap().frames_lost,
+        1,
+        "窗 1 frames_lost 应记入整帧丢失计数"
+    );
+    assert_eq!(client.window_stream_stats(2).unwrap().frames_lost, 0);
+
+    // 3) 窗 1 新 IDR（wire_seq=4）与后续 P 帧（wire_seq=5）到达后参考链恢复。
+    delivered.lock().unwrap().clear();
+    push_pkt(&mut client_mock, 1, 8, 4, FrameKind::Idr);
+    push_pkt(&mut client_mock, 1, 9, 5, FrameKind::P);
+    clock.fetch_add(16_000, Ordering::Relaxed);
+    client
+        .tick(Duration::from_millis(1), Instant::now())
+        .unwrap();
+    assert_eq!(
+        *delivered.lock().unwrap(),
+        vec![(1, 8, true), (1, 9, false)]
+    );
+
+    host.close(ByeReason::Normal).unwrap();
+    client.close(ByeReason::Normal).unwrap();
+}

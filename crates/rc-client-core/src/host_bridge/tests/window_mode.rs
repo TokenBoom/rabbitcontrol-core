@@ -31,6 +31,7 @@ struct FakeWindowHooksState {
     icons: Mutex<Vec<RemoteAppIcon>>,
     open_windows: Mutex<Vec<WindowTopologyItem>>,
     pending_topo: Mutex<Option<WindowTopologySnapshot>>,
+    tracked_apps: Mutex<Vec<String>>,
     pending_notifs: Mutex<Vec<WindowNotificationPayload>>,
     pending_badges: Mutex<Vec<WindowBadgePayload>>,
     pending_drag_outs: Mutex<Vec<WindowDragOutEvent>>,
@@ -46,6 +47,7 @@ struct FakeTopoMonitor(Arc<FakeWindowHooksState>);
 
 impl WindowTopologyMonitor for FakeTopoMonitor {
     fn set_tracked_apps(&mut self, app_ids: &[String]) {
+        *self.0.tracked_apps.lock().unwrap() = app_ids.to_vec();
         self.0
             .events
             .lock()
@@ -68,7 +70,10 @@ impl WindowTopologyMonitor for FakeTopoMonitor {
             .push("topo:interaction".to_string());
     }
     fn poll_topology(&mut self) -> Option<WindowTopologySnapshot> {
-        self.0.pending_topo.lock().unwrap().take()
+        let mut snap = self.0.pending_topo.lock().unwrap().take()?;
+        let tracked = self.0.tracked_apps.lock().unwrap();
+        snap.windows.retain(|w| tracked.contains(&w.app_id));
+        Some(snap)
     }
     fn tracked_app_pids(&self) -> Vec<u32> {
         self.0.tracked_pids.lock().unwrap().clone()
@@ -239,6 +244,14 @@ impl WindowPlatformHooks for FakeWindowHooks {
             .lock()
             .unwrap()
             .push(format!("move_vd:{app_id}:{display_id}"));
+        Ok(1)
+    }
+    fn rescue_app_windows_to_main(&self, app_id: &str) -> Result<usize, String> {
+        self.0
+            .events
+            .lock()
+            .unwrap()
+            .push(format!("rescue_app:{app_id}"));
         Ok(1)
     }
     fn rescue_all_windows_to_main(&self) -> Result<usize, String> {
@@ -1729,5 +1742,144 @@ fn runtime_window_mode_allowed_toggle_true_false_true_rebuilds_drop_worker() {
         *state.delivered_drops.lock().unwrap(),
         vec![(777, 12, 34, payload_bytes)]
     );
+    ctx.cleanup_window_mode_on_finish();
+}
+
+/// 回归测试：关闭应用的最后一个窗口（`WindowCloseReq`）必须同步从 `tracked_apps` 移除该 `app_id`、
+/// 救回虚拟屏残留窗口、刷新 `topology_monitor` / `notif_badge_monitor` 追踪列表并关闭对应媒体流；
+/// 即使宿主机应用进程保持存活或拒绝 `AXCloseButton`，后续拓扑轮询绝不得将其重新拉起。
+#[test]
+fn handle_window_close_req_on_last_window_untracks_app_and_prevents_resurrection() {
+    let state = Arc::new(FakeWindowHooksState::default());
+    let app_id = "com.example.sticky".to_string();
+    *state.open_windows.lock().unwrap() = vec![
+        make_sample_window(601, &app_id),
+        make_sample_window(602, &app_id),
+    ];
+    let hooks: Arc<dyn WindowPlatformHooks> = Arc::new(FakeWindowHooks(Arc::clone(&state)));
+
+    let mut harness = TestSessionLoopDeps::new(Arc::new(|| 10_000));
+    let (mut host, _in_tx, out_rx) = build_hidpi_channel_host(
+        Arc::clone(&harness.clock),
+        1920,
+        1080,
+        60,
+        60,
+        Arc::new(AtomicBool::new(false)),
+    );
+    let mut mock_plat = TestHostPlatformMock::new(
+        Resolution::new(1920, 1080),
+        Resolution::new(1920, 1080),
+        Vec::new(),
+    );
+    mock_plat.window_hooks = Some(Arc::clone(&hooks));
+    mock_plat.window_capture_factory = Some(fake_capture_factory());
+    let mut ctx = harness.make_ctx(
+        &mut host,
+        TestHostMediaOverride {
+            native_res: Resolution::new(1920, 1080),
+            max_res: Resolution::new(1920, 1080),
+            auto_hidpi: false,
+            hevc_available: false,
+            encode_caps: rc_pipeline::default_codec_capabilities(false),
+            platform: Some(mock_plat),
+        },
+    );
+    let _ = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
+
+    // 暂停全屏桌面流，进入纯窗口态，打开含 2 个窗口的应用并迁至虚拟屏。
+    ctx.dispatch_display_ctrl_msg(
+        display_ctrl::encode_display_ctrl(&DisplayControlMsg::SetMediaPaused { paused: true })
+            .unwrap(),
+    );
+    assert!(!ctx.host.has_active_media());
+
+    ctx.dispatch_display_ctrl_msg(
+        display_ctrl::encode_display_ctrl(&DisplayControlMsg::WindowOpenAppReq {
+            app_id: app_id.clone(),
+            display_scheme: WindowDisplaySchemeMode::VirtualDisplay,
+        })
+        .unwrap(),
+    );
+    let _ = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
+    assert!(ctx.host.has_active_media());
+    assert_eq!(ctx.host.window_stream_ids().len(), 2);
+    assert!(ctx.window_mode.migrated_to_virtual_display);
+    assert!(ctx.window_mode.tracked_apps.contains(&app_id));
+    assert_eq!(*state.tracked_apps.lock().unwrap(), vec![app_id.clone()]);
+
+    // 1) 关闭第 1 个窗口（非最后一个）：应用仍有 602 存活，不得从 tracked_apps 移除或触发救窗。
+    state.events.lock().unwrap().clear();
+    ctx.dispatch_display_ctrl_msg(
+        display_ctrl::encode_display_ctrl(&DisplayControlMsg::WindowCloseReq { window_id: 601 })
+            .unwrap(),
+    );
+    let _ = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
+    assert!(ctx.host.has_active_media());
+    assert_eq!(ctx.host.window_stream_ids().len(), 1);
+    assert!(ctx.window_mode.tracked_apps.contains(&app_id));
+    assert_eq!(*state.tracked_apps.lock().unwrap(), vec![app_id.clone()]);
+    assert!(
+        !state
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.starts_with("rescue_app:")),
+        "关闭非最后一个窗口不得提前取消追踪或触发单应用救窗"
+    );
+
+    // 2) 关闭最后 1 个窗口（602）：必须移除 tracked_apps、救窗、同步清空监控器并关闭媒体流。
+    state.events.lock().unwrap().clear();
+    ctx.dispatch_display_ctrl_msg(
+        display_ctrl::encode_display_ctrl(&DisplayControlMsg::WindowCloseReq { window_id: 602 })
+            .unwrap(),
+    );
+    let close_replies = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
+    assert!(!ctx.host.has_active_window_streams());
+    assert!(
+        !ctx.host.has_active_media(),
+        "关闭最后一个窗口后纯窗口态 has_active_media 必须降为 false"
+    );
+    assert!(!ctx.window_mode.tracked_apps.contains(&app_id));
+    assert!(ctx.window_mode.tracked_apps.is_empty());
+    assert!(
+        state.tracked_apps.lock().unwrap().is_empty(),
+        "topology_monitor.set_tracked_apps 必须同步收到空列表"
+    );
+    let events = state.events.lock().unwrap().clone();
+    assert!(
+        events.iter().any(|e| e == &format!("rescue_app:{app_id}")),
+        "虚拟屏迁窗后关闭最后窗口必须调用 rescue_app_windows_to_main，实际: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| e == "topo:set_apps:"),
+        "必须同步调用 topology_monitor.set_tracked_apps(&[])，实际: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| e == "notif:watch:"),
+        "必须同步调用 notif_badge_monitor.set_watched_apps(&[])，实际: {events:?}"
+    );
+    assert!(close_replies.iter().any(|m| matches!(
+        m,
+        DisplayControlMsg::WindowTopologyUpdate { windows, .. } if windows.is_empty()
+    )));
+
+    // 3) 模拟 macOS 应用保持运行或拒绝 AXCloseButton 导致 OS 仍上报 602：
+    //    由于 topology_monitor 已清空 tracked_apps，后续轮询绝不得将其复活。
+    *state.pending_topo.lock().unwrap() = Some(WindowTopologySnapshot {
+        revision: 99,
+        windows: vec![make_sample_window(602, &app_id)],
+    });
+    let _ = ctx.poll_window_mode_tick();
+    assert!(
+        !ctx.host.has_active_window_streams(),
+        "后续拓扑轮询绝不得复活已关闭应用的窗口流"
+    );
+    assert!(!ctx.host.has_active_media());
+    assert!(ctx.window_mode.cached_topology.is_empty());
+    assert!(ctx.window_mode.window_to_stream.is_empty());
+    assert!(ctx.window_mode.window_to_app.is_empty());
+
     ctx.cleanup_window_mode_on_finish();
 }

@@ -491,12 +491,49 @@ impl SessionLoopCtx<'_> {
             self.window_mode.stream_to_window.remove(&sid);
             self.host.close_window_stream(sid);
         }
-        self.window_mode.window_to_app.remove(&window_id);
+        let closed_app_id = self
+            .window_mode
+            .window_to_app
+            .remove(&window_id)
+            .or_else(|| {
+                self.window_mode
+                    .cached_topology
+                    .iter()
+                    .find(|w| w.window_id == window_id)
+                    .map(|w| w.app_id.clone())
+            });
         self.window_mode.sent_live_icon_hashes.remove(&window_id);
         let prev_len = self.window_mode.cached_topology.len();
         self.window_mode
             .cached_topology
             .retain(|w| w.window_id != window_id);
+        if let Some(app_id) = closed_app_id {
+            let still_has_windows = self
+                .window_mode
+                .cached_topology
+                .iter()
+                .any(|w| w.app_id == app_id)
+                || self
+                    .window_mode
+                    .window_to_app
+                    .values()
+                    .any(|aid| aid == &app_id);
+            if !still_has_windows && self.window_mode.tracked_apps.remove(&app_id) {
+                if self.window_mode.migrated_to_virtual_display {
+                    if let Some(ref hooks) = self.window_mode.hooks {
+                        let _ = hooks.rescue_app_windows_to_main(&app_id);
+                    }
+                }
+                let tracked_vec: Vec<String> =
+                    self.window_mode.tracked_apps.iter().cloned().collect();
+                if let Some(ref mut mon) = self.window_mode.topology_monitor {
+                    mon.set_tracked_apps(&tracked_vec);
+                }
+                if let Some(ref mut mon) = self.window_mode.notif_badge_monitor {
+                    mon.set_watched_apps(&tracked_vec);
+                }
+            }
+        }
         if self.window_mode.cached_topology.len() != prev_len {
             self.emit_cached_topology_update();
         }
