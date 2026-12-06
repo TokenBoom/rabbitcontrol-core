@@ -31,6 +31,7 @@ impl SessionLoopCtx<'_> {
     ) -> LoopControl {
         if !self.detached_window_inputs_released {
             self.window_mode.release_held_inputs(None);
+            self.desktop_unlock_driver.cancel_and_reset();
             self.detached_window_inputs_released = true;
         }
         if let Some(ref probe) = self.sys_probe {
@@ -190,14 +191,13 @@ impl SessionLoopCtx<'_> {
             .on_screen_lock_observed(resumed_screen_state.0);
         // 断线恢复后无条件重发一次最新状态（含 `(false, false)`），避免对端卡死在断线前收到的锁屏/挂起提示。
         if let Some(payload) =
-            display_ctrl::encode_display_ctrl(&DisplayControlMsg::HostScreenState {
-                locked: resumed_screen_state.0,
-                capture_suspended: resumed_screen_state.1,
-            })
+            self.encode_host_screen_state(resumed_screen_state.0, resumed_screen_state.1)
         {
             self.pending_display_tx.set_screen_state(payload);
         }
-        self.last_reported_screen_state = Some(resumed_screen_state);
+        let login_window = self.prefer_hardware && crate::platform::is_login_window_session();
+        self.last_reported_screen_state =
+            Some((resumed_screen_state.0, resumed_screen_state.1, login_window));
         self.last_screen_state_check = Instant::now();
         self.current_tool_perms = compute_effective_tool_permissions(
             self.host.authenticated_owner().is_some(),
@@ -426,10 +426,7 @@ impl SessionLoopCtx<'_> {
         }
         self.reconcile_window_mode_screen_lock(replaced_screen_state.0);
         if let Some(payload) =
-            display_ctrl::encode_display_ctrl(&DisplayControlMsg::HostScreenState {
-                locked: replaced_screen_state.0,
-                capture_suspended: replaced_screen_state.1,
-            })
+            self.encode_host_screen_state(replaced_screen_state.0, replaced_screen_state.1)
         {
             self.pending_display_tx.set_screen_state(payload);
         }
@@ -455,10 +452,16 @@ impl SessionLoopCtx<'_> {
         {
             self.pending_display_tx.push_transient(payload);
         }
-        self.last_reported_screen_state = Some(replaced_screen_state);
+        let login_window = self.prefer_hardware && crate::platform::is_login_window_session();
+        self.last_reported_screen_state = Some((
+            replaced_screen_state.0,
+            replaced_screen_state.1,
+            login_window,
+        ));
         self.last_screen_state_check = Instant::now();
         self.terminal_lock_gate = TerminalLockGate::new(replaced_screen_state.0);
         self.terminal_verify_driver = TerminalVerifyDriver::new();
+        self.desktop_unlock_driver.cancel_and_reset();
         self.last_terminal_lock_prompt_sent = None;
         self.current_tool_perms = compute_effective_tool_permissions(
             self.host.authenticated_owner().is_some(),

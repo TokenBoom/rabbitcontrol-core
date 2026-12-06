@@ -604,23 +604,58 @@ fn host_screen_state_roundtrips_and_unknown_variants_safely_ignored() {
     let msg = DisplayControlMsg::HostScreenState {
         locked: true,
         capture_suspended: true,
+        login_window: false,
+        username: Some("yii".to_string()),
+        supports_desktop_unlock: true,
     };
     let encoded = encode_display_ctrl(&msg).expect("encode host_screen_state");
     let val: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
     assert_eq!(val["kind"], "host_screen_state");
     assert_eq!(val["locked"], true);
     assert_eq!(val["capture_suspended"], true);
+    assert_eq!(val["login_window"], false);
+    assert_eq!(val["username"], "yii");
+    assert_eq!(val["supports_desktop_unlock"], true);
     assert_eq!(decode_display_ctrl(&encoded), Some(msg));
 
-    // Omitted boolean fields default to false for forward/backward compatibility.
+    // Omitted fields default safely for forward/backward compatibility.
     let minimal = br#"{"kind":"host_screen_state"}"#;
     assert_eq!(
         decode_display_ctrl(minimal),
         Some(DisplayControlMsg::HostScreenState {
             locked: false,
             capture_suspended: false,
+            login_window: false,
+            username: None,
+            supports_desktop_unlock: false,
         })
     );
+
+    // DesktopUnlockRequest redacts password in Debug and roundtrips with privacy_after_unlock.
+    let req = DisplayControlMsg::DesktopUnlockRequest {
+        password: RedactedSecret("s3cr3t!".to_string()),
+        username: Some("yii".to_string()),
+        privacy_after_unlock: Some(DesktopUnlockPrivacyConfig {
+            mode: "privacy".to_string(),
+            preset: "preset-2".to_string(),
+            custom_image_base64: None,
+        }),
+    };
+    let dbg = format!("{req:?}");
+    assert!(!dbg.contains("s3cr3t!"));
+    assert!(dbg.contains("[REDACTED]"));
+    let req_bytes = encode_display_ctrl(&req).expect("encode desktop_unlock_request");
+    assert_eq!(decode_display_ctrl(&req_bytes), Some(req));
+
+    let res = DisplayControlMsg::DesktopUnlockResult {
+        ok: true,
+        already_unlocked: true,
+        invalid_password: false,
+        error: None,
+        retry_after_secs: 0,
+    };
+    let res_bytes = encode_display_ctrl(&res).expect("encode desktop_unlock_result");
+    assert_eq!(decode_display_ctrl(&res_bytes), Some(res));
 
     // Unknown future variant returns None (safely ignored without crashing).
     let unknown = br#"{"kind":"future_unrecognized_variant","foo":1}"#;

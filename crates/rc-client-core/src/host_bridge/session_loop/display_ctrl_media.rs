@@ -796,15 +796,14 @@ impl SessionLoopCtx<'_> {
                         probe.set_capture_suspended(screen_state.1);
                     }
                     self.reconcile_window_mode_screen_lock(screen_state.0);
-                    if let Some(sp) =
-                        display_ctrl::encode_display_ctrl(&DisplayControlMsg::HostScreenState {
-                            locked: screen_state.0,
-                            capture_suspended: screen_state.1,
-                        })
+                    if let Some(sp) = self.encode_host_screen_state(screen_state.0, screen_state.1)
                     {
                         self.pending_display_tx.set_screen_state(sp);
                     }
-                    self.last_reported_screen_state = Some(screen_state);
+                    let login_window =
+                        self.prefer_hardware && crate::platform::is_login_window_session();
+                    self.last_reported_screen_state =
+                        Some((screen_state.0, screen_state.1, login_window));
                     self.last_screen_state_check = Instant::now();
                     self.sync_window_audio_and_mute();
                     self.audio_mgr.resume(&mut self.audio_silence_gate);

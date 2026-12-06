@@ -545,6 +545,12 @@ pub enum SessionUpdate {
         locked: bool,
         /// 被控端屏幕采集当前是否处于挂起/待恢复态。
         capture_suspended: bool,
+        /// 被控端当前是否处于登录前界面（如 macOS `LoginWindow`）。
+        login_window: bool,
+        /// 当前被控端系统登录用户名（Aqua 锁屏展示用）。
+        username: Option<String>,
+        /// 被控端当前是否具备远程密码解锁物理桌面的平台能力。
+        supports_desktop_unlock: bool,
     },
     /// 当收到对端 `ByeReason::SessionSwitching` 时先推送 `SessionSwitching` 通知前端自动短延迟重连。
     SessionSwitching {
@@ -600,6 +606,19 @@ pub enum SessionUpdate {
     TerminalUnlockResult {
         /// 校验是否通过。
         ok: bool,
+        /// 失败原因。
+        error: Option<String>,
+        /// 防爆破冷却剩余秒数。
+        retry_after_secs: u32,
+    },
+    /// 被控端返回的远程密码解锁物理桌面结果。
+    DesktopUnlockResult {
+        /// 解锁是否成功（含原本已未锁屏的短路）。
+        ok: bool,
+        /// 是否因桌面本就未锁屏而短路（未校验密码，客户端绝不得保存密码）。
+        already_unlocked: bool,
+        /// 失败是否由系统密码明确不匹配导致（仅此情形下清理过期钥匙串记忆）。
+        invalid_password: bool,
         /// 失败原因。
         error: Option<String>,
         /// 防爆破冷却剩余秒数。

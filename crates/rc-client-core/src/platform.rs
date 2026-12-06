@@ -227,6 +227,19 @@ pub struct HostCursorSnapshot {
     pub bgra: Vec<u8>,
 }
 
+/// 平台侧执行物理桌面密码解锁的结构化结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DesktopUnlockOutcome {
+    /// 密码校验通过并已确认物理屏幕解锁成功。
+    Unlocked,
+    /// 执行前或醒屏后检测到桌面已处于未锁屏状态（未触发键击注入）。
+    AlreadyUnlocked,
+    /// 系统认证明确判定密码错误（计入防爆破限流）。
+    InvalidPassword,
+    /// 权限缺失、系统接口不可用或注入后超时未能确认解锁（不计入错密限流）。
+    Failed(String),
+}
+
 /// 客户端跨平台内核向原生 OS 层委托的硬件能力接口。
 pub trait ClientPlatformHooks: Send + Sync {
     /// 提升当前工作线程至平台高实时性交互 QoS。
@@ -298,9 +311,19 @@ pub trait ClientPlatformHooks: Send + Sync {
         false
     }
 
+    /// 判断宿主当前进程是否运行在系统登录前界面（如 macOS `LoginWindow`）。
+    fn is_login_window_session(&self) -> bool {
+        false
+    }
+
     /// 返回当前被控端系统登录用户名（用于在锁屏终端校验界面展示提示）。
     fn current_system_username(&self) -> Option<String> {
         None
+    }
+
+    /// 判断当前平台与权限状态是否支持通过密码直接解锁物理桌面（如 macOS 已授予辅助功能权限）。
+    fn supports_desktop_unlock(&self) -> bool {
+        false
     }
 
     /// 仅校验密码是否匹配当前系统用户登录密码，绝不实际解锁物理屏幕。
@@ -312,6 +335,19 @@ pub trait ClientPlatformHooks: Send + Sync {
         _password: &str,
     ) -> Result<bool, String> {
         Err("当前平台暂不支持系统密码校验".to_string())
+    }
+
+    /// 校验系统密码并尝试直接解锁物理桌面（仅供本人账号自控在锁屏态下调用）。
+    ///
+    /// 实现方必须在唤醒屏幕与键击注入前反复确认系统仍处于锁屏态，防止误将密码注入前台窗口，
+    /// 并在 `cancel` 置位时尽快中止等待。
+    fn unlock_desktop_screen(
+        &self,
+        _username: Option<&str>,
+        _password: &str,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> DesktopUnlockOutcome {
+        DesktopUnlockOutcome::Failed("当前平台暂不支持远程密码解锁桌面".to_string())
     }
 
     /// 开启或更新被控端物理防窥隐私幕布（遮挡所有物理屏但对屏幕采集排除）；
@@ -683,6 +719,13 @@ pub fn is_screen_locked() -> bool {
     PLATFORM_HOOKS.get().is_some_and(|h| h.is_screen_locked())
 }
 
+/// 判断宿主当前是否处于登录前界面（如 macOS `LoginWindow`）。
+pub fn is_login_window_session() -> bool {
+    PLATFORM_HOOKS
+        .get()
+        .is_some_and(|h| h.is_login_window_session())
+}
+
 /// 读取当前宿主系统登录用户名。
 pub fn current_system_username() -> Option<String> {
     PLATFORM_HOOKS
@@ -690,11 +733,30 @@ pub fn current_system_username() -> Option<String> {
         .and_then(|h| h.current_system_username())
 }
 
+/// 判断当前平台是否支持通过密码直接解锁物理桌面。
+pub fn supports_desktop_unlock() -> bool {
+    PLATFORM_HOOKS
+        .get()
+        .is_some_and(|h| h.supports_desktop_unlock())
+}
+
 /// 仅校验密码是否匹配当前系统用户登录密码，绝不实际解锁物理屏幕。
 pub fn verify_system_password(username: Option<&str>, password: &str) -> Result<bool, String> {
     match PLATFORM_HOOKS.get() {
         Some(h) => h.verify_system_password(username, password),
         None => Err("当前平台未注册系统密码校验钩子".to_string()),
+    }
+}
+
+/// 校验系统密码并尝试直接解锁物理桌面。
+pub fn unlock_desktop_screen(
+    username: Option<&str>,
+    password: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> DesktopUnlockOutcome {
+    match PLATFORM_HOOKS.get() {
+        Some(h) => h.unlock_desktop_screen(username, password, cancel),
+        None => DesktopUnlockOutcome::Failed("当前平台未注册远程密码解锁桌面钩子".to_string()),
     }
 }
 

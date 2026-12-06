@@ -5,6 +5,7 @@ use rc_types::Resolution;
 
 use crate::display_ctrl::{self, DisplayControlMsg};
 
+use super::super::desktop_unlock::handle_desktop_unlock_request;
 use super::super::media_aux::{
     build_hardware_display_presets, compute_host_display_bounds, encode_host_display_caps,
     is_valid_privacy_image_bytes, trigger_host_lock_screen,
@@ -19,7 +20,10 @@ impl SessionLoopCtx<'_> {
         let decoded = display_ctrl::decode_display_ctrl(&payload);
         if matches!(
             &decoded,
-            Some(DisplayControlMsg::TerminalUnlockRequest { .. })
+            Some(
+                DisplayControlMsg::TerminalUnlockRequest { .. }
+                    | DisplayControlMsg::DesktopUnlockRequest { .. }
+            )
         ) {
             use zeroize::Zeroize;
             payload.zeroize();
@@ -120,6 +124,36 @@ impl SessionLoopCtx<'_> {
                     &mut self.pending_display_tx,
                 );
             }
+            Some(DisplayControlMsg::DesktopUnlockRequest {
+                password,
+                username,
+                privacy_after_unlock,
+            }) => {
+                let is_owner = self.host.authenticated_owner().is_some();
+                let is_watch_only = self.is_watch_only();
+                let screen_locked = self.query_screen_locked();
+                let login_window =
+                    self.prefer_hardware && crate::platform::is_login_window_session();
+                let current_username = crate::platform::current_system_username();
+                let already_unlocked_privacy = handle_desktop_unlock_request(
+                    is_owner,
+                    is_watch_only,
+                    screen_locked,
+                    login_window,
+                    current_username.as_deref(),
+                    password,
+                    username,
+                    privacy_after_unlock,
+                    &mut self.desktop_unlock_driver,
+                    &mut self.pending_display_tx,
+                    |req_user, pw, cancel| {
+                        crate::platform::unlock_desktop_screen(req_user.as_deref(), &pw, cancel)
+                    },
+                );
+                if let Some(cfg) = already_unlocked_privacy {
+                    self.handle_set_privacy_mode(cfg.mode, cfg.preset, cfg.custom_image_base64);
+                }
+            }
             Some(other) => {
                 let _ = self.handle_window_display_ctrl_msg(other);
             }
@@ -128,7 +162,38 @@ impl SessionLoopCtx<'_> {
         self.heartbeat_watchdog();
     }
 
-    fn handle_set_privacy_mode(
+    pub(in crate::host_bridge) fn encode_host_screen_state(
+        &self,
+        locked: bool,
+        capture_suspended: bool,
+    ) -> Option<Vec<u8>> {
+        let is_owner = self.host.authenticated_owner().is_some();
+        let login_window = self.prefer_hardware
+            && if let Some(ref probe) = self.sys_probe {
+                probe.is_login_window_session()
+            } else {
+                crate::platform::is_login_window_session()
+            };
+        let username = if is_owner && (locked || login_window) {
+            crate::platform::current_system_username()
+        } else {
+            None
+        };
+        let supports_desktop_unlock = is_owner
+            && !self.is_watch_only()
+            && self.prefer_hardware
+            && !login_window
+            && crate::platform::supports_desktop_unlock();
+        display_ctrl::encode_display_ctrl(&DisplayControlMsg::HostScreenState {
+            locked,
+            capture_suspended,
+            login_window,
+            username,
+            supports_desktop_unlock,
+        })
+    }
+
+    pub(in crate::host_bridge) fn handle_set_privacy_mode(
         &mut self,
         mode: String,
         preset: String,

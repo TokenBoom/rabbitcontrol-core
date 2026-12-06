@@ -28,6 +28,7 @@ use crate::display_ctrl::{self, DisplayControlMsg};
 
 use super::audio_bwe::{HostAudioManager, RelayBitrateController};
 use super::compute_bwe::{ComputeBweController, HostResolutionPolicy};
+use super::desktop_unlock::DesktopUnlockDriver;
 use super::media_aux::{
     build_hardware_display_presets, compute_host_display_bounds, encode_host_display_caps,
     AdaptiveCapsMeta, HostDisplayModeSession, HostHardwareCleanupGuard, MidSessionWakeDriver,
@@ -181,7 +182,7 @@ pub(super) struct SessionLoopCtx<'a> {
     pub(super) hevc_runtime_failed: bool,
     pub(super) base_hevc_supported: bool,
 
-    pub(super) last_reported_screen_state: Option<(bool, bool)>,
+    pub(super) last_reported_screen_state: Option<(bool, bool, bool)>,
     pub(super) last_screen_state_check: Instant,
     pub(super) mid_session_wake: MidSessionWakeDriver,
     pub(super) last_controller_meta_gen: u64,
@@ -189,6 +190,7 @@ pub(super) struct SessionLoopCtx<'a> {
 
     pub(super) terminal_lock_gate: TerminalLockGate,
     pub(super) terminal_verify_driver: TerminalVerifyDriver,
+    pub(super) desktop_unlock_driver: DesktopUnlockDriver,
     pub(super) last_terminal_lock_prompt_sent: Option<Instant>,
     pub(super) current_tool_perms: ToolPermissions,
     pub(super) last_tool_denied_sent: [Option<Instant>; 8],
@@ -421,13 +423,14 @@ impl<'a> SessionLoopCtx<'a> {
             });
         #[cfg(not(test))]
         let initial_screen_locked = crate::platform::is_screen_locked();
+        let initial_login_window = prefer_hardware && crate::platform::is_login_window_session();
         let sys_probe = {
             #[cfg(test)]
             let use_bg = test_platform.is_none();
             #[cfg(not(test))]
             let use_bg = true;
             if use_bg {
-                sys_probe::HostSystemProbeWorker::spawn(initial_screen_locked)
+                sys_probe::HostSystemProbeWorker::spawn(initial_screen_locked, initial_login_window)
             } else {
                 None
             }
@@ -585,6 +588,7 @@ impl<'a> SessionLoopCtx<'a> {
             active_controller_connected_at_ms,
             terminal_lock_gate,
             terminal_verify_driver: TerminalVerifyDriver::new(),
+            desktop_unlock_driver: DesktopUnlockDriver::new(),
             last_terminal_lock_prompt_sent: None,
             current_tool_perms,
             last_tool_denied_sent: [None; 8],
@@ -653,17 +657,16 @@ impl<'a> SessionLoopCtx<'a> {
             }
         }
         let init_screen_state = (initial_screen_locked, self.host.is_capture_suspended());
-        if init_screen_state.0 || init_screen_state.1 {
+        let login_window = self.prefer_hardware && crate::platform::is_login_window_session();
+        if init_screen_state.0 || init_screen_state.1 || login_window {
             if let Some(payload) =
-                display_ctrl::encode_display_ctrl(&DisplayControlMsg::HostScreenState {
-                    locked: init_screen_state.0,
-                    capture_suspended: init_screen_state.1,
-                })
+                self.encode_host_screen_state(init_screen_state.0, init_screen_state.1)
             {
                 self.pending_display_tx.set_screen_state(payload);
             }
         }
-        self.last_reported_screen_state = Some(init_screen_state);
+        self.last_reported_screen_state =
+            Some((init_screen_state.0, init_screen_state.1, login_window));
         let ver_msg = crate::updater::HostUpdateWorker::build_version_info_msg(
             self.host.authenticated_owner().is_some(),
         );
@@ -703,7 +706,10 @@ impl<'a> SessionLoopCtx<'a> {
                         Some(DisplayControlMsg::LockScreen) => {
                             self.pending_lock_on_exit = true;
                         }
-                        Some(DisplayControlMsg::TerminalUnlockRequest { .. }) => {
+                        Some(
+                            DisplayControlMsg::TerminalUnlockRequest { .. }
+                            | DisplayControlMsg::DesktopUnlockRequest { .. },
+                        ) => {
                             use zeroize::Zeroize;
                             payload.zeroize();
                         }

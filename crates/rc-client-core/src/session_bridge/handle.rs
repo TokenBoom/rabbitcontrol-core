@@ -492,6 +492,36 @@ impl SessionHandle {
             .map_err(String::from)
     }
 
+    /// 提交被控端物理桌面的远程系统密码解锁请求（仅限本人账号自控，且非只读观看模式）。
+    ///
+    /// 密码字节在封装进 `RedactedSecret` 后由离场擦除队列发往被控端，本方法退出前立即清空原字符串。
+    pub fn submit_desktop_unlock(
+        &self,
+        mut password: String,
+        username: Option<String>,
+        privacy_after_unlock: Option<crate::display_ctrl::DesktopUnlockPrivacyConfig>,
+    ) -> Result<(), String> {
+        use zeroize::Zeroizing;
+        let mut pw = Zeroizing::new(std::mem::take(&mut password));
+        if self.watch_only.load(Ordering::Acquire) {
+            return Err("观看模式为只读，无法执行远程桌面解锁".to_string());
+        }
+        if !self.is_running() {
+            return Err("当前远控会话已断开，无法解锁桌面".to_string());
+        }
+        if pw.is_empty() || pw.len() > 512 {
+            return Err("请输入有效的系统登录密码".to_string());
+        }
+        self.send_display_ctrl(DisplayControlMsg::DesktopUnlockRequest {
+            password: crate::display_ctrl::RedactedSecret(std::mem::take(&mut *pw)),
+            username: username
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty()),
+            privacy_after_unlock,
+        });
+        Ok(())
+    }
+
     /// 动态切换当前会话的只读观看模式标记（供 `set_session_watch_only` 同步控制输入通道与采集器）。
     pub fn set_watch_only(&self, enabled: bool) {
         self.watch_only.store(enabled, Ordering::Release);

@@ -6,6 +6,7 @@ mod approver_and_handle;
 mod audio_and_bitrate;
 mod compute_bwe;
 mod controller_tracking;
+mod desktop_unlock;
 mod display_and_session_state;
 mod display_refresh_and_bwe;
 mod hidpi_and_codec;

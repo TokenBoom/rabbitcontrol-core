@@ -20,6 +20,7 @@
 mod approver;
 mod audio_bwe;
 pub mod compute_bwe;
+mod desktop_unlock;
 mod handle;
 mod media_aux;
 mod outbox;

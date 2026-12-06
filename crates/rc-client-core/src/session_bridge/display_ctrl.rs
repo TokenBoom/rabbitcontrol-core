@@ -655,9 +655,15 @@ pub(in crate::session_bridge) fn handle_display_ctrl_msg(
         DisplayControlMsg::HostScreenState {
             locked,
             capture_suspended,
+            login_window,
+            username,
+            supports_desktop_unlock,
         } => Some(SessionUpdate::HostScreenState {
             locked,
             capture_suspended,
+            login_window,
+            username,
+            supports_desktop_unlock,
         }),
         DisplayControlMsg::MediaState { paused } => Some(SessionUpdate::MediaState { paused }),
         DisplayControlMsg::ToolPermissionsState {
@@ -699,6 +705,19 @@ pub(in crate::session_bridge) fn handle_display_ctrl_msg(
             error,
             retry_after_secs,
         }),
+        DisplayControlMsg::DesktopUnlockResult {
+            ok,
+            already_unlocked,
+            invalid_password,
+            error,
+            retry_after_secs,
+        } => Some(SessionUpdate::DesktopUnlockResult {
+            ok,
+            already_unlocked,
+            invalid_password,
+            error,
+            retry_after_secs,
+        }),
         DisplayControlMsg::SetStream { .. }
         | DisplayControlMsg::LockScreen
         | DisplayControlMsg::SetCodec { .. }
@@ -720,6 +739,7 @@ pub(in crate::session_bridge) fn handle_display_ctrl_msg(
         | DisplayControlMsg::RemoveVirtualDisplay { .. }
         | DisplayControlMsg::SetMediaPaused { .. }
         | DisplayControlMsg::TerminalUnlockRequest { .. }
+        | DisplayControlMsg::DesktopUnlockRequest { .. }
         | DisplayControlMsg::StillTileRefine { .. }
         | DisplayControlMsg::StillRefineConfig { .. }
         | DisplayControlMsg::CursorShapeUpdate { .. }

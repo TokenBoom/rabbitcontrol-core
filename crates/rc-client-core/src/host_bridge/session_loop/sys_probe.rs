@@ -25,6 +25,7 @@ struct SharedProbeState {
     cursor_active: AtomicBool,
     capture_suspended: AtomicBool,
     screen_locked: AtomicBool,
+    login_window: AtomicBool,
     display_asleep: AtomicBool,
     /// 单调栅栏代次：热线程同步写入锁屏真值时递增，拦截在途陈旧后台采样回写。
     screen_epoch: AtomicU64,
@@ -42,30 +43,62 @@ pub(super) struct HostSystemProbeWorker {
 }
 
 impl HostSystemProbeWorker {
-    /// 启动后台系统探测线程，并以调用方刚采样的初始锁屏态作为首拍基线。
+    /// 启动后台系统探测线程，并以调用方刚采样的初始锁屏态与登录前会话态作为首拍基线。
     /// 若线程创建失败返回 `None`，调用方平滑回退至同步探测路径。
-    pub(super) fn spawn(initial_screen_locked: bool) -> Option<Self> {
-        Self::spawn_with_probes(
+    pub(super) fn spawn(initial_screen_locked: bool, initial_login_window: bool) -> Option<Self> {
+        Self::spawn_with_all_probes(
             initial_screen_locked,
+            initial_login_window,
             CURSOR_POLL_INTERVAL,
             SCREEN_STATE_POLL_INTERVAL,
             crate::platform::poll_host_cursor_shape,
             crate::platform::is_screen_locked,
+            crate::platform::is_login_window_session,
             crate::platform::is_display_asleep,
         )
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn spawn_with_probes<FC, FL, FA>(
         initial_screen_locked: bool,
         cursor_interval: Duration,
         screen_interval: Duration,
+        poll_cursor: FC,
+        poll_locked: FL,
+        poll_asleep: FA,
+    ) -> Option<Self>
+    where
+        FC: FnMut() -> Option<HostCursorSnapshot> + Send + 'static,
+        FL: FnMut() -> bool + Send + 'static,
+        FA: FnMut() -> bool + Send + 'static,
+    {
+        Self::spawn_with_all_probes(
+            initial_screen_locked,
+            false,
+            cursor_interval,
+            screen_interval,
+            poll_cursor,
+            poll_locked,
+            || false,
+            poll_asleep,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_with_all_probes<FC, FL, FLW, FA>(
+        initial_screen_locked: bool,
+        initial_login_window: bool,
+        cursor_interval: Duration,
+        screen_interval: Duration,
         mut poll_cursor: FC,
         mut poll_locked: FL,
+        mut poll_login_window: FLW,
         mut poll_asleep: FA,
     ) -> Option<Self>
     where
         FC: FnMut() -> Option<HostCursorSnapshot> + Send + 'static,
         FL: FnMut() -> bool + Send + 'static,
+        FLW: FnMut() -> bool + Send + 'static,
         FA: FnMut() -> bool + Send + 'static,
     {
         let shared = Arc::new(SharedProbeState {
@@ -73,6 +106,7 @@ impl HostSystemProbeWorker {
             cursor_active: AtomicBool::new(false),
             capture_suspended: AtomicBool::new(false),
             screen_locked: AtomicBool::new(initial_screen_locked),
+            login_window: AtomicBool::new(initial_login_window),
             display_asleep: AtomicBool::new(false),
             screen_epoch: AtomicU64::new(0),
             screen_state_lock: Mutex::new(()),
@@ -107,9 +141,11 @@ impl HostSystemProbeWorker {
                         last_screen_poll = Instant::now();
                         let epoch_before = s.screen_epoch.load(Ordering::Acquire);
                         let locked = poll_locked();
+                        let login_window = poll_login_window();
                         if let Ok(_g) = s.screen_state_lock.lock() {
                             if s.screen_epoch.load(Ordering::Acquire) == epoch_before {
                                 s.screen_locked.store(locked, Ordering::Release);
+                                s.login_window.store(login_window, Ordering::Release);
                             }
                         }
                         if s.capture_suspended.load(Ordering::Acquire) {
@@ -191,6 +227,11 @@ impl HostSystemProbeWorker {
     /// 读取最新后台采样的锁屏状态（纯原子读，零阻塞）。
     pub(super) fn is_screen_locked(&self) -> bool {
         self.shared.screen_locked.load(Ordering::Acquire)
+    }
+
+    /// 读取最新后台采样的 LoginWindow 登录前会话状态（纯原子读，零阻塞）。
+    pub(super) fn is_login_window_session(&self) -> bool {
+        self.shared.login_window.load(Ordering::Acquire)
     }
 
     /// 读取最新后台采样的显示器休眠状态（纯原子读，零阻塞）。

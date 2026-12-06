@@ -14,6 +14,7 @@ use crate::switchable_transport::{SwitchControlMsg, TransportPathKind};
 use super::super::audio_bwe::{
     parse_audio_ctrl_muted, pump_host_audio, sync_host_bitrate_on_path_switch_with_rtt,
 };
+use super::super::desktop_unlock::handle_desktop_unlock_completion;
 use super::super::queues::{
     build_active_controller_session, drain_matching_force_disconnect, emit_peer_connected,
     publish_active_controller,
@@ -350,6 +351,38 @@ impl SessionLoopCtx<'_> {
             );
         }
 
+        if let Some(unlock_done) = self.desktop_unlock_driver.poll_completed() {
+            tools_busy = true;
+            let is_owner_with_terminal =
+                self.host.authenticated_owner().is_some() && self.current_tool_perms.allow_terminal;
+            let (unlocked_now, privacy_after) = handle_desktop_unlock_completion(
+                unlock_done,
+                is_owner_with_terminal,
+                &mut self.terminal_lock_gate,
+                &mut self.pending_display_tx,
+            );
+            if unlocked_now {
+                if !self.is_watch_only() {
+                    if let Some(cfg) = privacy_after {
+                        self.handle_set_privacy_mode(cfg.mode, cfg.preset, cfg.custom_image_base64);
+                    }
+                }
+                let capture_suspended = self.host.is_capture_suspended();
+                let login_window =
+                    self.prefer_hardware && crate::platform::is_login_window_session();
+                if let Some(ref probe) = self.sys_probe {
+                    probe.sync_screen_locked(false);
+                    probe.set_capture_suspended(capture_suspended);
+                }
+                self.reconcile_window_mode_screen_lock(false);
+                if let Some(payload) = self.encode_host_screen_state(false, capture_suspended) {
+                    self.pending_display_tx.set_screen_state(payload);
+                }
+                self.last_reported_screen_state = Some((false, capture_suspended, login_window));
+                self.last_screen_state_check = Instant::now();
+            }
+        }
+
         let is_owner_for_update = self.host.authenticated_owner().is_some();
         for umsg in self.update_worker.poll_outgoing() {
             if self.pending_update_tx.enqueue(&umsg, is_owner_for_update) {
@@ -389,31 +422,32 @@ impl SessionLoopCtx<'_> {
         let now_screen = Instant::now();
         self.last_screen_state_check = now_screen;
         let capture_suspended = self.host.is_capture_suspended();
-        let (screen_locked, display_asleep) = if let Some(ref probe) = self.sys_probe {
+        let (screen_locked, login_window, display_asleep) = if let Some(ref probe) = self.sys_probe
+        {
             probe.set_capture_suspended(capture_suspended);
-            (probe.is_screen_locked(), probe.is_display_asleep())
+            (
+                probe.is_screen_locked(),
+                self.prefer_hardware && probe.is_login_window_session(),
+                probe.is_display_asleep(),
+            )
         } else {
             let locked = self.query_screen_locked();
+            let login_win = self.prefer_hardware && crate::platform::is_login_window_session();
             let asleep = if capture_suspended {
                 crate::platform::is_display_asleep()
             } else {
                 false
             };
-            (locked, asleep)
+            (locked, login_win, asleep)
         };
         self.reconcile_window_mode_screen_lock(screen_locked);
-        let cur_state = (screen_locked, capture_suspended);
+        let cur_state = (screen_locked, capture_suspended, login_window);
         let should_emit = match self.last_reported_screen_state {
-            None => screen_locked || capture_suspended,
+            None => screen_locked || capture_suspended || login_window,
             Some(prev) => prev != cur_state,
         };
         if should_emit {
-            if let Some(payload) =
-                display_ctrl::encode_display_ctrl(&DisplayControlMsg::HostScreenState {
-                    locked: screen_locked,
-                    capture_suspended,
-                })
-            {
+            if let Some(payload) = self.encode_host_screen_state(screen_locked, capture_suspended) {
                 self.pending_display_tx.set_screen_state(payload);
             }
         }

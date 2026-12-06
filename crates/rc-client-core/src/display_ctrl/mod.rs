@@ -270,6 +270,19 @@ impl std::fmt::Debug for RedactedSecret {
     }
 }
 
+/// 远程密码解锁桌面成功后立即挂起的物理防窥配置。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DesktopUnlockPrivacyConfig {
+    /// 目标防窥模式（`"privacy"` 或 `"black"`）。
+    pub mode: String,
+    /// 内置预设 ID（`"preset-1"`..`"preset-6"` 或 `"custom"`）。
+    #[serde(default)]
+    pub preset: String,
+    /// 当 `preset == "custom"` 时的自定义图片 Base64。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_image_base64: Option<String>,
+}
+
 /// 经 `TOOL_CHANNEL_DISPLAY_CTRL`（可靠 Stream A）双向传递的显示控制消息。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -658,6 +671,15 @@ pub enum DisplayControlMsg {
         /// 被控端屏幕采集当前是否处于挂起/待恢复态。
         #[serde(default)]
         capture_suspended: bool,
+        /// 被控端当前是否处于登录前界面（如 macOS `LoginWindow`）。
+        #[serde(default)]
+        login_window: bool,
+        /// 当前被控端系统登录用户名（Aqua 锁屏展示用，LoginWindow 阶段可能为 `None`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        username: Option<String>,
+        /// 被控端当前是否具备通过密码直接解锁物理桌面的平台能力（如 macOS 已授辅助功能权限）。
+        #[serde(default)]
+        supports_desktop_unlock: bool,
     },
     /// 控制端 → 被控端：请求暂停或恢复视频采集与编码（用于纯工具模式省电与降带宽）。
     SetMediaPaused {
@@ -747,6 +769,35 @@ pub enum DisplayControlMsg {
         #[serde(default)]
         ok: bool,
         /// 校验失败时的可读错误信息。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        /// 若触发防爆破退避冷却，剩余需等待秒数。
+        #[serde(default)]
+        retry_after_secs: u32,
+    },
+    /// 控制端 → 被控端（仅限本人账号自控）：提交被控端系统登录密码以直接解锁物理桌面。
+    DesktopUnlockRequest {
+        /// 被控端系统登录密码（`Debug` 自动脱敏）。
+        password: RedactedSecret,
+        /// 可选指定系统用户名（主要用于 `LoginWindow` 阶段）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        username: Option<String>,
+        /// 可选：解锁成功后在被控端立即开启的物理防窥配置（最小化物理屏暴露窗口）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        privacy_after_unlock: Option<DesktopUnlockPrivacyConfig>,
+    },
+    /// 被控端 → 控制端：返回远程密码解锁物理桌面的执行结果。
+    DesktopUnlockResult {
+        /// 是否解锁成功（含原本已处于未锁屏状态的幂等短路）。
+        #[serde(default)]
+        ok: bool,
+        /// 收到请求时桌面是否已处于未锁屏态（未触发密码校验与键击注入，客户端绝不得凭此保存密码）。
+        #[serde(default)]
+        already_unlocked: bool,
+        /// 本次失败是否由 OpenDirectory / 系统认证明确判定为密码错误（客户端仅凭此删除过期钥匙串密码）。
+        #[serde(default)]
+        invalid_password: bool,
+        /// 失败时的可读错误信息。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
         /// 若触发防爆破退避冷却，剩余需等待秒数。

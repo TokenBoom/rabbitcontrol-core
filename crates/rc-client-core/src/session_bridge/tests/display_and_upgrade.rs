@@ -264,6 +264,9 @@ fn handle_display_ctrl_msg_emits_host_screen_state_update() {
         DisplayControlMsg::HostScreenState {
             locked: true,
             capture_suspended: false,
+            login_window: false,
+            username: Some("alice".to_string()),
+            supports_desktop_unlock: true,
         },
         &mut hud_w,
         &mut hud_h,
@@ -275,6 +278,31 @@ fn handle_display_ctrl_msg_emits_host_screen_state_update() {
         Some(SessionUpdate::HostScreenState {
             locked: true,
             capture_suspended: false,
+            login_window: false,
+            username: Some("alice".to_string()),
+            supports_desktop_unlock: true,
+        })
+    );
+    assert_eq!(
+        handle_display_ctrl_msg(
+            DisplayControlMsg::DesktopUnlockResult {
+                ok: true,
+                already_unlocked: false,
+                invalid_password: false,
+                error: None,
+                retry_after_secs: 0,
+            },
+            &mut hud_w,
+            &mut hud_h,
+            true,
+            &[],
+        ),
+        Some(SessionUpdate::DesktopUnlockResult {
+            ok: true,
+            already_unlocked: false,
+            invalid_password: false,
+            error: None,
+            retry_after_secs: 0,
         })
     );
     assert_eq!((hud_w, hud_h), (1920, 1080));
