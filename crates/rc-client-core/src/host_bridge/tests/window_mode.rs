@@ -698,7 +698,7 @@ fn host_window_lifecycle_privacy_pause_and_cleanup_order() {
     assert!(ctx.host.is_media_paused());
     assert!(!ctx.host.has_active_media());
 
-    // 1) 应用列表与图标上限校验。
+    // 1) 应用列表与图标上限校验（经后台 rc-win-platform-ops 异步返回，由 poll_window_mode_tick 消费）。
     ctx.dispatch_display_ctrl_msg(
         display_ctrl::encode_display_ctrl(&DisplayControlMsg::WindowListAppsReq).unwrap(),
     );
@@ -708,7 +708,22 @@ fn host_window_lifecycle_privacy_pause_and_cleanup_order() {
         })
         .unwrap(),
     );
-    let list_replies = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
+    let mut list_replies = Vec::new();
+    let ops_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < ops_deadline {
+        let _ = ctx.poll_window_mode_tick();
+        list_replies.extend(flush_and_drain_display_ctrl(&mut ctx, &out_rx));
+        let has_list = list_replies
+            .iter()
+            .any(|m| matches!(m, DisplayControlMsg::WindowListAppsResp { .. }));
+        let has_icons = list_replies
+            .iter()
+            .any(|m| matches!(m, DisplayControlMsg::WindowGetAppIconsResp { .. }));
+        if has_list && has_icons {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
     assert!(list_replies.iter().any(|m| matches!(
         m,
         DisplayControlMsg::WindowListAppsResp { apps } if apps.len() == 1
@@ -731,7 +746,19 @@ fn host_window_lifecycle_privacy_pause_and_cleanup_order() {
     assert!(ctx.host.has_active_media());
     assert_eq!(ctx.hw_cleanup.virtual_display_count, 1);
 
-    let open_replies = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
+    let mut open_replies = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
+    let live_icon_deadline = Instant::now() + Duration::from_secs(2);
+    while !open_replies.iter().any(|m| {
+        matches!(
+            m,
+            DisplayControlMsg::WindowLiveIconResp { window_id: 201, .. }
+        )
+    }) && Instant::now() < live_icon_deadline
+    {
+        let _ = ctx.poll_window_mode_tick();
+        open_replies.extend(flush_and_drain_display_ctrl(&mut ctx, &out_rx));
+        thread::sleep(Duration::from_millis(5));
+    }
     let opened_sid = open_replies
         .iter()
         .find_map(|m| match m {
@@ -904,10 +931,14 @@ fn host_single_point_mute_arbitration_tap_vs_sck_fallback() {
         }),
     );
 
-    // 模拟之前已开启整机静音。
-    ctx.handle_set_host_mute(true, true);
-    assert!(ctx.hw_cleanup.host_audio_modified);
-    mock_plat.host_mute_events.lock().unwrap().clear();
+    // 暂停全屏进入纯窗口态以启用单应用音频（AUDIO-P1-1：全屏活跃态保持 SystemMix）。
+    ctx.dispatch_display_ctrl_msg(
+        display_ctrl::encode_display_ctrl(&DisplayControlMsg::SetMediaPaused { paused: true })
+            .unwrap(),
+    );
+    // 先模拟 SCK 回退路径使窗口音频开启整机静音（window_audio_applied_host_mute = true），
+    // 再切换至 Process Tap 接管以验证仅恢复窗口音频施加的整机静音。
+    tap_muting.store(false, Ordering::Release);
 
     // 打开共享应用并配置 SharedAppsOnly + mute_host = true。
     ctx.dispatch_display_ctrl_msg(
@@ -926,7 +957,7 @@ fn host_single_point_mute_arbitration_tap_vs_sck_fallback() {
         .unwrap(),
     );
 
-    // 等待后台音频初始化线程交付 Process Tap 采集器。
+    // 等待后台音频初始化线程交付采集器（此时 tap_muting == false，走 SCK 回退自动整机静音）。
     let deadline = Instant::now() + Duration::from_secs(2);
     while !ctx.audio_mgr.has_active_capture() && Instant::now() < deadline {
         ctx.poll_audio_and_wallpaper();
@@ -938,9 +969,19 @@ fn host_single_point_mute_arbitration_tap_vs_sck_fallback() {
         super::super::audio_bwe::HostAudioSourceMode::AppFilter(f)
             if f.app_ids == vec!["com.example.music".to_string()] && f.pids == vec![9001]
     ));
+    assert!(ctx.hw_cleanup.host_audio_modified);
+    assert!(ctx.window_mode.window_audio_applied_host_mute);
+    assert_eq!(
+        *mock_plat.host_mute_events.lock().unwrap(),
+        vec!["mute:true".to_string()]
+    );
 
-    // Process Tap 接管后必须先恢复整机静音，防止全机无声。
+    // Process Tap 接管后必须恢复先前由窗口音频施加的整机静音，防止全机无声。
+    mock_plat.host_mute_events.lock().unwrap().clear();
+    tap_muting.store(true, Ordering::Release);
+    ctx.poll_audio_and_wallpaper();
     assert!(!ctx.hw_cleanup.host_audio_modified);
+    assert!(!ctx.window_mode.window_audio_applied_host_mute);
     assert_eq!(
         *mock_plat.host_mute_events.lock().unwrap(),
         vec!["restore".to_string()]
@@ -965,6 +1006,7 @@ fn host_single_point_mute_arbitration_tap_vs_sck_fallback() {
 #[test]
 fn host_window_drop_routing_and_runtime_permission_revocation() {
     let state = Arc::new(FakeWindowHooksState::default());
+    *state.open_windows.lock().unwrap() = vec![make_sample_window(501, "com.example.drop")];
     let hooks: Arc<dyn WindowPlatformHooks> = Arc::new(FakeWindowHooks(Arc::clone(&state)));
 
     let mut harness = TestSessionLoopDeps::new(Arc::new(|| 10_000));
@@ -982,6 +1024,7 @@ fn host_window_drop_routing_and_runtime_permission_revocation() {
         Vec::new(),
     );
     mock_plat.window_hooks = Some(Arc::clone(&hooks));
+    mock_plat.window_capture_factory = Some(fake_capture_factory());
     let mut ctx = harness.make_ctx(
         &mut host,
         TestHostMediaOverride {
@@ -992,6 +1035,15 @@ fn host_window_drop_routing_and_runtime_permission_revocation() {
             encode_caps: rc_pipeline::default_codec_capabilities(false),
             platform: Some(mock_plat),
         },
+    );
+
+    // 先共享窗口 501（SEC-P1-2：仅允许向已共享窗口投递拖入文件）。
+    ctx.dispatch_display_ctrl_msg(
+        display_ctrl::encode_display_ctrl(&DisplayControlMsg::WindowOpenAppReq {
+            app_id: "com.example.drop".to_string(),
+            display_scheme: WindowDisplaySchemeMode::PhysicalScreen,
+        })
+        .unwrap(),
     );
 
     // 1) 发送完整 0x10..0x13 拖入流程（经 TOOL_CHANNEL_FILE）-> 分流至 WindowDropEngine 并交付平台钩子。
@@ -1157,6 +1209,10 @@ fn reconcile_window_audio_mute_edge_triggered_no_storm_and_respects_explicit_unm
         );
 
         ctx.dispatch_display_ctrl_msg(
+            display_ctrl::encode_display_ctrl(&DisplayControlMsg::SetMediaPaused { paused: true })
+                .unwrap(),
+        );
+        ctx.dispatch_display_ctrl_msg(
             display_ctrl::encode_display_ctrl(&DisplayControlMsg::WindowOpenAppReq {
                 app_id: "com.example.audio".to_string(),
                 display_scheme: WindowDisplaySchemeMode::PhysicalScreen,
@@ -1278,6 +1334,10 @@ fn reconcile_window_audio_mute_edge_triggered_no_storm_and_respects_explicit_unm
             }),
         );
 
+        ctx.dispatch_display_ctrl_msg(
+            display_ctrl::encode_display_ctrl(&DisplayControlMsg::SetMediaPaused { paused: true })
+                .unwrap(),
+        );
         ctx.dispatch_display_ctrl_msg(
             display_ctrl::encode_display_ctrl(&DisplayControlMsg::WindowOpenAppReq {
                 app_id: "com.example.audio2".to_string(),
@@ -1408,7 +1468,11 @@ fn watch_only_cannot_mute_host_and_transition_to_watch_only_unmutes() {
         }),
     );
 
-    // 1) 先在正常控制态打开应用并开启 mute_host=true，确认宿主机已静音。
+    // 1) 先在正常控制态暂停全屏进入窗口态、打开应用并开启 mute_host=true，确认宿主机已静音。
+    ctx.dispatch_display_ctrl_msg(
+        display_ctrl::encode_display_ctrl(&DisplayControlMsg::SetMediaPaused { paused: true })
+            .unwrap(),
+    );
     ctx.dispatch_display_ctrl_msg(
         display_ctrl::encode_display_ctrl(&DisplayControlMsg::WindowOpenAppReq {
             app_id: "com.example.watch".to_string(),
@@ -1607,6 +1671,10 @@ fn poll_window_mode_tick_unified_pid_union_avoids_redundant_audio_rebind() {
         }),
     );
 
+    ctx.dispatch_display_ctrl_msg(
+        display_ctrl::encode_display_ctrl(&DisplayControlMsg::SetMediaPaused { paused: true })
+            .unwrap(),
+    );
     ctx.window_mode
         .app_pid_hints
         .insert("com.example.hinted".to_string(), 9301);
@@ -1657,6 +1725,7 @@ fn poll_window_mode_tick_unified_pid_union_avoids_redundant_audio_rebind() {
 #[test]
 fn runtime_window_mode_allowed_toggle_true_false_true_rebuilds_drop_worker() {
     let state = Arc::new(FakeWindowHooksState::default());
+    *state.open_windows.lock().unwrap() = vec![make_sample_window(777, "com.example.resurrect")];
     let hooks: Arc<dyn WindowPlatformHooks> = Arc::new(FakeWindowHooks(Arc::clone(&state)));
 
     let mut harness = TestSessionLoopDeps::new(Arc::new(|| 10_000));
@@ -1674,6 +1743,7 @@ fn runtime_window_mode_allowed_toggle_true_false_true_rebuilds_drop_worker() {
         Vec::new(),
     );
     mock_plat.window_hooks = Some(Arc::clone(&hooks));
+    mock_plat.window_capture_factory = Some(fake_capture_factory());
     let mut ctx = harness.make_ctx(
         &mut host,
         TestHostMediaOverride {
@@ -1701,6 +1771,13 @@ fn runtime_window_mode_allowed_toggle_true_false_true_rebuilds_drop_worker() {
     assert!(
         ctx.window_mode.window_drop.is_running(),
         "从 false 切回 true 后必须自动重建 WindowDropWorker"
+    );
+    ctx.dispatch_display_ctrl_msg(
+        display_ctrl::encode_display_ctrl(&DisplayControlMsg::WindowOpenAppReq {
+            app_id: "com.example.resurrect".to_string(),
+            display_scheme: WindowDisplaySchemeMode::PhysicalScreen,
+        })
+        .unwrap(),
     );
 
     let payload_bytes = b"resurrected-drop-payload".to_vec();
@@ -1880,6 +1957,205 @@ fn handle_window_close_req_on_last_window_untracks_app_and_prevents_resurrection
     assert!(ctx.window_mode.cached_topology.is_empty());
     assert!(ctx.window_mode.window_to_stream.is_empty());
     assert!(ctx.window_mode.window_to_app.is_empty());
+
+    ctx.cleanup_window_mode_on_finish();
+}
+
+#[test]
+fn cancellable_host_transport_forwards_per_stream_queued_bytes_and_reset_layer() {
+    use rc_net::{NetEvent, NetStats, Transport};
+
+    struct PerStreamStubTransport {
+        resets: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Transport for PerStreamStubTransport {
+        fn send_datagram(&mut self, _data: &[u8]) -> rc_types::Result<()> {
+            Ok(())
+        }
+        fn send_reliable(&mut self, _data: &[u8]) -> rc_types::Result<()> {
+            Ok(())
+        }
+        fn poll(&mut self, _timeout: Duration) -> rc_types::Result<Vec<NetEvent>> {
+            Ok(Vec::new())
+        }
+        fn stats(&self) -> NetStats {
+            NetStats::default()
+        }
+        fn tx_queued_bytes(&self) -> usize {
+            10_000
+        }
+        fn tx_queued_bytes_for_stream(&self, layer_id: u8) -> usize {
+            usize::from(layer_id) * 1_111
+        }
+        fn tx_queued_idr_bytes(&self) -> usize {
+            4_000
+        }
+        fn tx_queued_idr_bytes_for_stream(&self, layer_id: u8) -> usize {
+            usize::from(layer_id) * 555
+        }
+        fn reset_layer(&self, layer_id: u8) {
+            self.resets.lock().unwrap().push(layer_id);
+        }
+    }
+
+    let resets = Arc::new(Mutex::new(Vec::new()));
+    let wrapper = crate::host_bridge::pipeline_factory::CancellableHostTransport {
+        inner: Box::new(PerStreamStubTransport {
+            resets: Arc::clone(&resets),
+        }),
+        stop_flag: Arc::new(AtomicBool::new(false)),
+        disconnect_flag: Arc::new(AtomicBool::new(false)),
+        streaming_started: Arc::new(AtomicBool::new(true)),
+    };
+
+    assert_eq!(wrapper.tx_queued_bytes_for_stream(1), 1_111);
+    assert_eq!(wrapper.tx_queued_bytes_for_stream(3), 3_333);
+    assert_eq!(wrapper.tx_queued_idr_bytes_for_stream(2), 1_110);
+    assert_eq!(wrapper.tx_queued_idr_bytes_for_stream(5), 2_775);
+    wrapper.reset_layer(2);
+    wrapper.reset_layer(5);
+    assert_eq!(*resets.lock().unwrap(), vec![2, 5]);
+}
+
+#[test]
+fn host_bridge_stream_b_window_events_enabled_at_streaming_start_and_sticky_topology_outbox() {
+    let state = Arc::new(FakeWindowHooksState::default());
+    *state.open_windows.lock().unwrap() = vec![make_sample_window(901, "com.example.sticky")];
+    let hooks: Arc<dyn WindowPlatformHooks> = Arc::new(FakeWindowHooks(Arc::clone(&state)));
+
+    let mut harness = TestSessionLoopDeps::new(Arc::new(|| 10_000));
+    let (mut host, in_tx, _out_rx) = build_hidpi_channel_host(
+        Arc::clone(&harness.clock),
+        1920,
+        1080,
+        60,
+        60,
+        Arc::new(AtomicBool::new(false)),
+    );
+    let mut mock_plat = TestHostPlatformMock::new(
+        Resolution::new(1920, 1080),
+        Resolution::new(1920, 1080),
+        Vec::new(),
+    );
+    mock_plat.window_hooks = Some(Arc::clone(&hooks));
+    mock_plat.window_capture_factory = Some(fake_capture_factory());
+    let mut ctx = harness.make_ctx(
+        &mut host,
+        TestHostMediaOverride {
+            native_res: Resolution::new(1920, 1080),
+            max_res: Resolution::new(1920, 1080),
+            auto_hidpi: false,
+            hevc_available: false,
+            encode_caps: rc_pipeline::default_codec_capabilities(false),
+            platform: Some(mock_plat),
+        },
+    );
+
+    // 1) STAB-P0-2：未收到 Stream A ClientMediaCaps 前，Host 自身启用窗口模式时 Stream B 已就绪，
+    // 先到 TargetWindow + UnicodeText 不得报 Error::Protocol 杀会话。
+    assert_eq!(ctx.host.stream_b_capabilities(), (true, true));
+    let mut wire = Vec::new();
+    rc_input::encode_stream_b_events(
+        &[
+            rc_input::StreamBEvent::TargetWindow(901),
+            rc_input::StreamBEvent::UnicodeText("early-stream-b".to_string()),
+        ],
+        &mut wire,
+    )
+    .expect("encode stream B events");
+    let _ = in_tx.send(NetEvent::ReliableUrgent(wire));
+    ctx.host
+        .tick(Duration::ZERO)
+        .expect("Stream B arriving before ClientMediaCaps must not kill session");
+
+    // 2) Core P2-4：WindowTopologyUpdate 走 sticky_window_topology 槽位，合并中间快照且不被 100 条瞬态消息挤掉。
+    let mut outbox = crate::host_bridge::queues::HostDisplayCtrlOutbox::new();
+    let topo1 = display_ctrl::encode_display_ctrl(&DisplayControlMsg::WindowTopologyUpdate {
+        revision: 1,
+        windows: vec![make_sample_window(901, "com.example.sticky")],
+    })
+    .unwrap();
+    let topo2 = display_ctrl::encode_display_ctrl(&DisplayControlMsg::WindowTopologyUpdate {
+        revision: 2,
+        windows: vec![make_sample_window(902, "com.example.sticky")],
+    })
+    .unwrap();
+    outbox.set_window_topology(topo1);
+    outbox.set_window_topology(topo2.clone());
+    for i in 0..100u32 {
+        outbox.push_transient(format!("cursor-burst-{i}").into_bytes());
+    }
+    assert_eq!(
+        outbox.sticky_window_topology.as_deref(),
+        Some(topo2.as_slice())
+    );
+
+    let mut flushed: Vec<Vec<u8>> = Vec::new();
+    let sent = outbox.flush(
+        4,
+        |frame| -> Result<(), &'static str> {
+            flushed.push(frame);
+            Ok(())
+        },
+        |_| false,
+    );
+    assert!(sent);
+    assert_eq!(
+        flushed.first().map(Vec::as_slice),
+        Some(topo2.as_slice()),
+        "最新窗口拓扑快照必须在瞬态光标/静帧流之前优先发出且不被淘汰"
+    );
+    assert!(outbox.sticky_window_topology.is_none());
+
+    // 3) P1-3：WindowOpenAppResp 走独立不可淘汰 responses 队列，严格早于 sticky_window_topology 冲刷，
+    //    防止更新的空拓扑 WindowTopologyUpdate { rev: R2, windows: [] } 超车复活已关闭流。
+    let open_resp = display_ctrl::encode_display_ctrl(&DisplayControlMsg::WindowOpenAppResp {
+        app_id: "com.example.sticky".to_string(),
+        ok: true,
+        error: None,
+        windows: vec![make_sample_window(903, "com.example.sticky")],
+    })
+    .unwrap();
+    let empty_topo = display_ctrl::encode_display_ctrl(&DisplayControlMsg::WindowTopologyUpdate {
+        revision: 3,
+        windows: Vec::new(),
+    })
+    .unwrap();
+    let mut causal_outbox = crate::host_bridge::queues::HostDisplayCtrlOutbox::new();
+    causal_outbox.push_response(open_resp.clone());
+    causal_outbox.set_window_topology(empty_topo.clone());
+    for i in 0..100u32 {
+        causal_outbox.push_transient(format!("cursor-burst-causal-{i}").into_bytes());
+    }
+    // 即使预算仅 1 帧，也必须先发 WindowOpenAppResp，绝不允许 empty_topo 超车。
+    let mut causal_flushed: Vec<Vec<u8>> = Vec::new();
+    assert!(causal_outbox.flush(
+        1,
+        |frame| -> Result<(), &'static str> {
+            causal_flushed.push(frame);
+            Ok(())
+        },
+        |_| false,
+    ));
+    assert_eq!(causal_flushed, vec![open_resp.clone()]);
+    assert_eq!(
+        causal_outbox.sticky_window_topology.as_deref(),
+        Some(empty_topo.as_slice()),
+        "WindowOpenAppResp 发出前 sticky_window_topology 必须保持挂起不得超车"
+    );
+    // 下一拍冲刷：empty_topo 紧随 WindowOpenAppResp 发出，且仍早于瞬态光标流。
+    assert!(causal_outbox.flush(
+        2,
+        |frame| -> Result<(), &'static str> {
+            causal_flushed.push(frame);
+            Ok(())
+        },
+        |_| false,
+    ));
+    assert_eq!(causal_flushed[0], open_resp);
+    assert_eq!(causal_flushed[1], empty_topo);
+    assert_eq!(causal_flushed.len(), 3);
 
     ctx.cleanup_window_mode_on_finish();
 }

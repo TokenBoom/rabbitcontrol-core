@@ -71,8 +71,14 @@ impl HostSession {
                     // 后续证据，消费饱和刷新 bit1 的待决态（消费点语义见
                     // `pending_epoch_reset` 字段文档）。
                     self.maybe_consume_epoch_reset();
-                    if self.allow_stream_b_window_events || self.allow_stream_b_unicode_text {
-                        match self.handle_extended_stream_b(&msg) {
+                    let allow_window_events = self.allow_stream_b_window_events;
+                    let allow_unicode_text = self.allow_stream_b_unicode_text;
+                    if allow_window_events || allow_unicode_text {
+                        match self.handle_extended_stream_b(
+                            &msg,
+                            allow_window_events,
+                            allow_unicode_text,
+                        ) {
                             Ok((injected, has_key)) => {
                                 report.events_injected += injected;
                                 report.busy = true;
@@ -95,23 +101,28 @@ impl HostSession {
                         }
                     } else {
                         // T18：既有全屏快速路径（未协商窗口/Unicode 扩展时逐字节零开销）。
+                        let watch_only = self.is_watch_only();
                         match rc_input::decode_events(&msg).and_then(|events| {
-                            self.cfg.injector.inject(&events)?;
+                            if !watch_only {
+                                self.cfg.injector.inject(&events)?;
+                            }
                             Ok(events)
                         }) {
                             Ok(events) => {
-                                report.events_injected += events.len();
                                 report.busy = true;
-                                if crate::testkit::batch_is_key(&events) {
-                                    self.key_batches_total += 1;
-                                    let ack = ControlMessage::InputAck {
-                                        key_batch_seq: self.key_batches_total,
-                                        inject_done_us: u64::from((self.clock)()),
-                                    };
-                                    let mut buf = Vec::new();
-                                    ack.encode(&mut buf);
-                                    if let Some(t) = self.transport.as_mut() {
-                                        let _ = t.send_reliable(&buf);
+                                if !watch_only {
+                                    report.events_injected += events.len();
+                                    if crate::testkit::batch_is_key(&events) {
+                                        self.key_batches_total += 1;
+                                        let ack = ControlMessage::InputAck {
+                                            key_batch_seq: self.key_batches_total,
+                                            inject_done_us: u64::from((self.clock)()),
+                                        };
+                                        let mut buf = Vec::new();
+                                        ack.encode(&mut buf);
+                                        if let Some(t) = self.transport.as_mut() {
+                                            let _ = t.send_reliable(&buf);
+                                        }
                                     }
                                 }
                             }
@@ -152,24 +163,31 @@ impl HostSession {
         Ok(())
     }
 
+    /// 判断当前对端控制端是否处于只读观看态（`CONTROLLER_MODE_WATCH_ONLY`）。
+    #[inline]
+    pub(super) fn is_watch_only(&self) -> bool {
+        self.controller_meta
+            .as_ref()
+            .is_some_and(|m| m.mode == crate::proto::CONTROLLER_MODE_WATCH_ONLY)
+    }
+
     /// 解析并分发协商启用后的 Stream B 扩展事件（`0x07 TargetWindow` / `0x08 UnicodeText`）。
     ///
     /// - 全屏目标（`window_id == 0`）沿用既有 `self.cfg.injector` 批量注入与错误传播；
     /// - 单应用窗口目标（`window_id > 0`）转发至 `self.window_input_handler`；窗口已关闭或未注册
     ///   处理器时静默忽略返回 `Ok(...)`，**严禁**向 `HostSession::tick` 返回 `Err` 杀死会话（C-P1-3）。
-    fn handle_extended_stream_b(&mut self, msg: &[u8]) -> Result<(usize, bool)> {
-        let events = rc_input::decode_stream_b_events(
-            msg,
-            self.allow_stream_b_window_events,
-            self.allow_stream_b_unicode_text,
-        )?;
+    fn handle_extended_stream_b(
+        &mut self,
+        msg: &[u8],
+        allow_window_events: bool,
+        allow_unicode_text: bool,
+    ) -> Result<(usize, bool)> {
+        let events =
+            rc_input::decode_stream_b_events(msg, allow_window_events, allow_unicode_text)?;
         let mut desktop_batch: Vec<rc_input::InputEvent> = Vec::new();
         let mut injected = 0usize;
         let mut has_key = false;
-        let is_watch_only = self
-            .controller_meta
-            .as_ref()
-            .is_some_and(|m| m.mode == crate::proto::CONTROLLER_MODE_WATCH_ONLY);
+        let is_watch_only = self.is_watch_only();
 
         for ev in events {
             match ev {
@@ -181,15 +199,17 @@ impl HostSession {
                     self.stream_b_target_window = wid;
                 }
                 rc_input::StreamBEvent::Input(inner) => {
-                    if self.stream_b_target_window == 0 {
-                        injected += 1;
-                        has_key |= crate::testkit::batch_is_key(&[inner]);
-                        desktop_batch.push(inner);
-                    } else if !is_watch_only {
-                        injected += 1;
-                        has_key |= crate::testkit::batch_is_key(&[inner]);
-                        if let Some(handler) = self.window_input_handler.as_mut() {
-                            handler.on_window_input(self.stream_b_target_window, inner);
+                    if !is_watch_only {
+                        if self.stream_b_target_window == 0 {
+                            injected += 1;
+                            has_key |= crate::testkit::batch_is_key(&[inner]);
+                            desktop_batch.push(inner);
+                        } else {
+                            injected += 1;
+                            has_key |= crate::testkit::batch_is_key(&[inner]);
+                            if let Some(handler) = self.window_input_handler.as_mut() {
+                                handler.on_window_input(self.stream_b_target_window, inner);
+                            }
                         }
                     }
                 }
@@ -253,7 +273,7 @@ impl HostSession {
     /// 产出 [`ClipboardAction::SendToPeer`] 时经 reliable 控制流（Stream A，CB2）
     /// 发送 `ClipboardNotify`。后端错误记 stderr 继续，不拆会话。
     pub fn pump_clipboard(&mut self, now_us: u64) -> Result<()> {
-        if self.state != SessionState::Streaming {
+        if self.state != SessionState::Streaming || self.is_watch_only() {
             return Ok(());
         }
         let action = {
@@ -295,6 +315,10 @@ impl HostSession {
     /// 启用时交由 [`ClipboardChannel::on_peer_text`] 写入并记录回声基准（后端错误
     /// 仅记 stderr，不拆会话）。
     pub fn on_clipboard_notify(&mut self, text: &str) -> Result<()> {
+        if self.is_watch_only() {
+            self.clipboard_received_while_disabled += 1;
+            return Ok(());
+        }
         let Some((channel, backend)) = self.clipboard.as_mut() else {
             self.clipboard_received_while_disabled += 1;
             return Ok(());
@@ -582,8 +606,14 @@ impl HostSession {
                 Ok(ControlFlow::Handled)
             }
             ControlMessage::ControllerMeta(meta) => {
+                let was_watch_only = self.is_watch_only();
+                let now_watch_only = meta.mode == crate::proto::CONTROLLER_MODE_WATCH_ONLY;
                 self.controller_meta = Some(meta);
                 self.controller_meta_gen = self.controller_meta_gen.wrapping_add(1);
+                if was_watch_only && !now_watch_only {
+                    // 离开只读观看态时重置剪贴板基线，防止观看期间本机复制内容在切换瞬间意外外发。
+                    self.reset_clipboard_epoch();
+                }
                 Ok(ControlFlow::Handled)
             }
             ControlMessage::Bye { reason } => Ok(ControlFlow::Bye(reason)),

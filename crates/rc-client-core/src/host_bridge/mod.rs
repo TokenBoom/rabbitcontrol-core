@@ -22,6 +22,7 @@ mod audio_bwe;
 pub mod compute_bwe;
 mod handle;
 mod media_aux;
+mod outbox;
 mod pipeline_factory;
 mod queues;
 mod session_loop;

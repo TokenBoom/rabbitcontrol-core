@@ -30,7 +30,13 @@ impl SessionLoopState<'_> {
                 effective_tools_only,
             );
             if desired_mode != self.last_sent_controller_mode {
+                let prev_mode = self.last_sent_controller_mode;
                 self.last_sent_controller_mode = desired_mode;
+                if prev_mode == rc_session::proto::CONTROLLER_MODE_WATCH_ONLY
+                    && desired_mode != rc_session::proto::CONTROLLER_MODE_WATCH_ONLY
+                {
+                    self.client.reset_clipboard_epoch();
+                }
                 let _ = self.client.send_controller_meta(ControllerMeta {
                     mode: desired_mode,
                     ..self.initial_controller_meta.clone()
@@ -45,9 +51,15 @@ impl SessionLoopState<'_> {
             .unwrap_or_else(|| self.desired_codec_pref.sanitize_user_pref())
     }
 
+    pub(in crate::session_bridge) fn effective_use_hw_decode(&self) -> bool {
+        self.cfg.prefer_hardware
+            && self.cfg.prefer_hardware_decode
+            && (self.is_hardware_decoder
+                || (self.cfg.tools_only && !self.real_pipeline_built.load(Ordering::Acquire)))
+    }
+
     pub(super) fn enqueue_client_media_caps(&mut self) {
-        let use_hw_decode =
-            self.cfg.prefer_hardware && self.cfg.prefer_hardware_decode && self.is_hardware_decoder;
+        let use_hw_decode = self.effective_use_hw_decode();
         let pref = self.effective_codec_pref();
         if let Some(payload) = display_ctrl::encode_display_ctrl(&build_client_media_caps_msg(
             &self.client_decode_caps,

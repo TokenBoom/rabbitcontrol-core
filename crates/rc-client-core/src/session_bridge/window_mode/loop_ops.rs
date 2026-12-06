@@ -9,7 +9,7 @@ use rc_input::{InputEvent, StreamBEvent};
 use rc_session::{ReconnectOutcome, SessionState, TOOL_CHANNEL_FILE};
 
 use crate::display_ctrl::{self, DisplayControlMsg, WindowModeCapabilities};
-use crate::window_drop::WINDOW_DROP_MAX_RELIABLE_TX_QUEUED;
+use crate::window_drop::{MAX_WINDOW_DROP_PENDING_IN, WINDOW_DROP_MAX_RELIABLE_TX_QUEUED};
 
 use super::super::session_loop::SessionLoopState;
 use super::super::types::{SessionUpdate, MAX_TOOL_FRAMES_PER_TICK};
@@ -193,6 +193,13 @@ impl SessionLoopState<'_> {
             .peer_window_caps
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = caps;
+        if !caps.supports_window_mode {
+            let had_streams = !self.client.registered_window_stream_ids().is_empty();
+            self.client.clear_window_streams();
+            if had_streams {
+                self.sync_controller_meta();
+            }
+        }
         self.sync_window_drop_permissions();
         self.update_tx
             .push(SessionUpdate::WindowModeCapabilities(caps));
@@ -334,6 +341,15 @@ impl SessionLoopState<'_> {
         payload: Vec<u8>,
     ) {
         self.sync_window_drop_permissions();
+        if self.window_mode.pending_window_drop_in.len() >= MAX_WINDOW_DROP_PENDING_IN {
+            self.window_mode.pending_window_drop_in.clear();
+            self.window_mode.pending_window_drop_tx.clear();
+            self.window_shared
+                .window_drop
+                .cancel_all("window drop inbound queue overflow");
+            let _ = self.drain_window_drop_events();
+            return;
+        }
         self.window_mode.pending_window_drop_in.push_back(payload);
         let _ = self.pump_window_drop_inbound();
         let _ = self.drain_window_drop_events();

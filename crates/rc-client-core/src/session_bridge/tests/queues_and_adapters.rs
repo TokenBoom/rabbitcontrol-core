@@ -156,11 +156,16 @@ fn layer_lease_keeps_renderer_alive_until_last_clone_drops() {
 }
 
 #[test]
-fn toggleable_clipboard_backend_respects_enabled_flag() {
+fn toggleable_clipboard_backend_respects_enabled_and_watch_only_flags() {
     let fake = rc_session::testkit::SharedFakeClipboard::new();
     fake.simulate_local_copy(Some("initial"));
     let flag = Arc::new(AtomicBool::new(false));
-    let mut backend = ToggleableClipboardBackend::new(Box::new(fake.clone()), Arc::clone(&flag));
+    let watch_only = Arc::new(AtomicBool::new(false));
+    let mut backend = ToggleableClipboardBackend::new(
+        Box::new(fake.clone()),
+        Arc::clone(&flag),
+        Arc::clone(&watch_only),
+    );
 
     // 禁用态：不读取真实内容，也不写回本地剪贴板。
     assert_eq!(backend.read_text().unwrap(), None);
@@ -172,12 +177,22 @@ fn toggleable_clipboard_backend_respects_enabled_flag() {
 
     // 启用态：正常读写并推进变更计数。
     flag.store(true, Ordering::Release);
-    assert!(backend.change_count().unwrap() > frozen_count);
+    let active_count = backend.change_count().unwrap();
+    assert!(active_count > frozen_count);
     assert_eq!(
         backend.read_text().unwrap(),
         Some("changed-while-disabled".to_string())
     );
     backend.write_text("from-peer-enabled").unwrap();
+    assert_eq!(fake.writes(), vec!["from-peer-enabled".to_string()]);
+
+    // watch_only 态：即便 enabled == true 也必须与禁用态完全一致，阻断一切读写与计数推进。
+    let before_wo_count = backend.change_count().unwrap();
+    watch_only.store(true, Ordering::Release);
+    fake.simulate_local_copy(Some("changed-while-watch-only"));
+    assert_eq!(backend.change_count().unwrap(), before_wo_count);
+    assert_eq!(backend.read_text().unwrap(), None);
+    backend.write_text("from-peer-while-watch-only").unwrap();
     assert_eq!(fake.writes(), vec!["from-peer-enabled".to_string()]);
 }
 

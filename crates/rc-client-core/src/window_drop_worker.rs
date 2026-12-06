@@ -11,16 +11,18 @@
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use rc_tools::WindowDropDirection;
+use rc_tools::{
+    WindowDropDirection, WindowDropFinishState, WindowDropWireMsg, WINDOW_DROP_KIND_START,
+};
 
-use crate::window_drop::{WindowDropEngine, WindowDropEvent};
+use crate::window_drop::{WindowDropEngine, WindowDropEvent, WindowDropRole};
 use crate::window_platform::WindowPlatformHooks;
 
 /// 后台工作线程命令与线帧有界通道容量（防慢磁盘场景内存无界增长）。
@@ -145,23 +147,57 @@ impl WindowDropWorker {
     /// 启动控制端模式后台工作线程（入站完成事件写入有界事件队列供上层 `SessionUpdate` 消费）。
     #[must_use]
     pub fn spawn(initial_permissions: bool) -> Self {
-        Self::spawn_inner(initial_permissions, std::env::temp_dir(), None)
+        Self::spawn_inner(
+            WindowDropRole::Client,
+            initial_permissions,
+            std::env::temp_dir(),
+            None,
+            None,
+        )
     }
 
     /// 使用指定临时目录启动控制端模式后台工作线程（供离线确定性测试隔离临时文件目录）。
     #[must_use]
     pub fn spawn_with_temp_root(initial_permissions: bool, temp_root: PathBuf) -> Self {
-        Self::spawn_inner(initial_permissions, temp_root, None)
+        Self::spawn_inner(
+            WindowDropRole::Client,
+            initial_permissions,
+            temp_root,
+            None,
+            None,
+        )
     }
 
     /// 启动被控端模式后台工作线程：收到完整拖入文件后直接在后台线程调用
-    /// `hooks.deliver_dropped_file_to_window` 并 RAII 清理临时文件，零阻塞 60fps 媒体线程。
+    /// `hooks.deliver_dropped_file_to_window_named` 并 RAII 清理临时文件，零阻塞 60fps 媒体线程。
     #[must_use]
     pub fn spawn_with_delivery(
         initial_permissions: bool,
         hooks: Option<Arc<dyn WindowPlatformHooks>>,
     ) -> Self {
-        Self::spawn_inner(initial_permissions, std::env::temp_dir(), hooks)
+        Self::spawn_inner(
+            WindowDropRole::Host,
+            initial_permissions,
+            std::env::temp_dir(),
+            hooks,
+            None,
+        )
+    }
+
+    /// 启动被控端模式后台工作线程并绑定共享窗口白名单（仅允许向 `allowed_window_ids` 内窗口投递文件）。
+    #[must_use]
+    pub fn spawn_with_delivery_and_scope(
+        initial_permissions: bool,
+        hooks: Option<Arc<dyn WindowPlatformHooks>>,
+        allowed_window_ids: Arc<RwLock<HashSet<u32>>>,
+    ) -> Self {
+        Self::spawn_inner(
+            WindowDropRole::Host,
+            initial_permissions,
+            std::env::temp_dir(),
+            hooks,
+            Some(allowed_window_ids),
+        )
     }
 
     /// 使用指定临时目录与平台投递钩子启动被控端模式后台工作线程（供测试与定制目录使用）。
@@ -171,13 +207,21 @@ impl WindowDropWorker {
         temp_root: PathBuf,
         hooks: Option<Arc<dyn WindowPlatformHooks>>,
     ) -> Self {
-        Self::spawn_inner(initial_permissions, temp_root, hooks)
+        Self::spawn_inner(
+            WindowDropRole::Host,
+            initial_permissions,
+            temp_root,
+            hooks,
+            None,
+        )
     }
 
     fn spawn_inner(
+        role: WindowDropRole,
         initial_permissions: bool,
         temp_root: PathBuf,
         delivery_hooks: Option<Arc<dyn WindowPlatformHooks>>,
+        allowed_window_ids: Option<Arc<RwLock<HashSet<u32>>>>,
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<WorkerCmd>(WINDOW_DROP_WORKER_CHAN_CAP);
         let (wire_in_tx, wire_in_rx) =
@@ -211,8 +255,9 @@ impl WindowDropWorker {
             .name("rc-window-drop-worker".to_string())
             .spawn(move || {
                 run_worker_loop(
-                    WindowDropEngine::with_temp_root(initial_permissions, temp_root),
+                    WindowDropEngine::with_role_and_temp_root(role, initial_permissions, temp_root),
                     delivery_hooks,
+                    allowed_window_ids,
                     cmd_rx,
                     wire_in_rx,
                     wire_out_tx,
@@ -533,6 +578,7 @@ impl Drop for WindowDropWorker {
 fn run_worker_loop(
     mut engine: WindowDropEngine,
     delivery_hooks: Option<Arc<dyn WindowPlatformHooks>>,
+    allowed_window_ids: Option<Arc<RwLock<HashSet<u32>>>>,
     cmd_rx: mpsc::Receiver<WorkerCmd>,
     wire_in_rx: mpsc::Receiver<(u64, Vec<u8>)>,
     wire_out_tx: mpsc::SyncSender<(u64, Vec<u8>)>,
@@ -551,10 +597,17 @@ fn run_worker_loop(
     let mut deferred_in: VecDeque<(u64, Vec<u8>)> = VecDeque::new();
     let mut pending_out: VecDeque<(u64, Vec<u8>)> = VecDeque::new();
 
+    let is_window_allowed = |wid: u32, scope: &Option<Arc<RwLock<HashSet<u32>>>>| -> bool {
+        scope.as_ref().map_or(true, |set| {
+            wid != 0 && set.read().unwrap_or_else(|e| e.into_inner()).contains(&wid)
+        })
+    };
+
     let emit_events = |evs: Vec<WindowDropEvent>,
                        perm_ok: bool,
                        stop_flag: &AtomicBool,
                        hooks: &Option<Arc<dyn WindowPlatformHooks>>,
+                       scope: &Option<Arc<RwLock<HashSet<u32>>>>,
                        event_q: &BoundedDropEventQueue| {
         for ev in evs {
             if let Some(ref h) = hooks {
@@ -562,14 +615,22 @@ fn run_worker_loop(
                     window_id,
                     x,
                     y,
+                    filename,
                     file,
                     ..
                 } = ev
                 {
-                    if perm_ok && !stop_flag.load(Ordering::Acquire) {
-                        if let Err(err) =
-                            h.deliver_dropped_file_to_window(window_id, x, y, file.path())
-                        {
+                    if perm_ok
+                        && is_window_allowed(window_id, scope)
+                        && !stop_flag.load(Ordering::Acquire)
+                    {
+                        if let Err(err) = h.deliver_dropped_file_to_window_named(
+                            window_id,
+                            x as f32,
+                            y as f32,
+                            file.path(),
+                            &filename,
+                        ) {
                             eprintln!(
                                 "[rc-ui-host] 投递拖入文件至远端窗口 (window_id={window_id}) 失败: {err}"
                             );
@@ -608,16 +669,28 @@ fn run_worker_loop(
                 .take()
                 .unwrap_or_else(|| "cancelled".to_string());
             let want_perm = desired_permissions.load(Ordering::Acquire);
-            let mut cancelled = engine.cancel_all(&reason);
-            let perm_evs = engine.set_permissions_allowed(want_perm);
-            cancelled.extend(perm_evs);
-            emit_events(cancelled, want_perm, &stop, &delivery_hooks, &events);
+            let cancelled = engine.cancel_all_and_set_permissions(&reason, want_perm);
+            emit_events(
+                cancelled,
+                want_perm,
+                &stop,
+                &delivery_hooks,
+                &allowed_window_ids,
+                &events,
+            );
             did_work = true;
         } else {
             let want_perm = desired_permissions.load(Ordering::Acquire);
             if want_perm != engine.permissions_allowed() {
                 let perm_evs = engine.set_permissions_allowed(want_perm);
-                emit_events(perm_evs, want_perm, &stop, &delivery_hooks, &events);
+                emit_events(
+                    perm_evs,
+                    want_perm,
+                    &stop,
+                    &delivery_hooks,
+                    &allowed_window_ids,
+                    &events,
+                );
                 did_work = true;
             }
         }
@@ -640,7 +713,14 @@ fn run_worker_loop(
                     let want_perm = desired_permissions.load(Ordering::Acquire);
                     if want_perm != engine.permissions_allowed() {
                         let perm_evs = engine.set_permissions_allowed(want_perm);
-                        emit_events(perm_evs, want_perm, &stop, &delivery_hooks, &events);
+                        emit_events(
+                            perm_evs,
+                            want_perm,
+                            &stop,
+                            &delivery_hooks,
+                            &allowed_window_ids,
+                            &events,
+                        );
                     }
                     let res = engine.start_send_file(
                         direction,
@@ -705,6 +785,30 @@ fn run_worker_loop(
             if ep < worker_epoch {
                 continue;
             }
+            if allowed_window_ids.is_some()
+                && payload.first().copied() == Some(WINDOW_DROP_KIND_START)
+            {
+                if let Ok(WindowDropWireMsg::DropStart {
+                    blob_id, window_id, ..
+                }) = WindowDropWireMsg::decode(&payload)
+                {
+                    if !is_window_allowed(window_id, &allowed_window_ids) {
+                        if pending_out.len() < WINDOW_DROP_WORKER_CHAN_CAP {
+                            if let Ok(reject_wire) = (WindowDropWireMsg::DropFinishOrCancel {
+                                blob_id,
+                                state: WindowDropFinishState::Failed,
+                                error: Some("target window is not shared".to_string()),
+                            })
+                            .encode()
+                            {
+                                pending_out.push_back((worker_epoch, reject_wire));
+                            }
+                        }
+                        did_work = true;
+                        continue;
+                    }
+                }
+            }
             match engine.handle_inbound_frame(&payload) {
                 Ok(evs) => {
                     emit_events(
@@ -712,6 +816,7 @@ fn run_worker_loop(
                         engine.permissions_allowed(),
                         &stop,
                         &delivery_hooks,
+                        &allowed_window_ids,
                         &events,
                     );
                 }
@@ -744,18 +849,21 @@ fn run_worker_loop(
 
         // 4) 非阻塞投递至有界出站通道；满载时暂停读盘并保留在 pending_out 等待媒体线程排空。
         let mut out_full = false;
-        while let Some(front) = pending_out.front() {
+        while !pending_out.is_empty() {
             if stop.load(Ordering::Acquire) || cancel_epoch.load(Ordering::Acquire) != worker_epoch
             {
                 break;
             }
-            match wire_out_tx.try_send(front.clone()) {
+            let Some(front) = pending_out.pop_front() else {
+                break;
+            };
+            match wire_out_tx.try_send(front) {
                 Ok(()) => {
-                    pending_out.pop_front();
                     out_queued_count.fetch_add(1, Ordering::AcqRel);
                     did_work = true;
                 }
-                Err(mpsc::TrySendError::Full(_)) => {
+                Err(mpsc::TrySendError::Full(returned)) => {
+                    pending_out.push_front(returned);
                     out_full = true;
                     break;
                 }

@@ -98,9 +98,24 @@ impl ClientSession {
         Ok(())
     }
 
+    /// 当前控制端元数据是否处于只读观看态（`CONTROLLER_MODE_WATCH_ONLY`）。
+    #[inline]
+    pub(super) fn is_watch_only(&self) -> bool {
+        self.controller_meta
+            .as_ref()
+            .is_some_and(|m| m.mode == crate::proto::CONTROLLER_MODE_WATCH_ONLY)
+    }
+
     /// 设定本端控制端元数据（在握手或重连完成且对端支持 `SUPPORTS_CONTROLLER_META` 时自动上报）。
     pub fn set_controller_meta(&mut self, meta: Option<ControllerMeta>) {
+        let was_watch_only = self.is_watch_only();
+        let now_watch_only = meta
+            .as_ref()
+            .is_some_and(|m| m.mode == crate::proto::CONTROLLER_MODE_WATCH_ONLY);
         self.controller_meta = meta;
+        if was_watch_only && !now_watch_only {
+            self.reset_clipboard_epoch();
+        }
     }
 
     /// 更新并发送本端控制端元数据。
@@ -109,7 +124,12 @@ impl ClientSession {
     /// `Streaming` 时才实际发送 `0x16 ControllerMeta`；对不支持的旧端静默跳过，绝不发未知消息导致旧端断链。
     pub fn send_controller_meta(&mut self, meta: ControllerMeta) -> Result<()> {
         let msg = ControlMessage::controller_meta(meta.clone())?;
+        let was_watch_only = self.is_watch_only();
+        let now_watch_only = meta.mode == crate::proto::CONTROLLER_MODE_WATCH_ONLY;
         self.controller_meta = Some(meta);
+        if was_watch_only && !now_watch_only {
+            self.reset_clipboard_epoch();
+        }
         if self.state != SessionState::Streaming || !self.peer_supports_controller_meta {
             return Ok(());
         }
@@ -188,7 +208,7 @@ impl ClientSession {
     /// 产出 [`ClipboardAction::SendToPeer`] 时经 reliable 控制流（Stream A，CB2）
     /// 发送 `ClipboardNotify`。后端错误记 stderr 继续，不拆会话。
     pub fn pump_clipboard(&mut self, now_us: u64) -> Result<()> {
-        if self.state != SessionState::Streaming {
+        if self.state != SessionState::Streaming || self.is_watch_only() {
             return Ok(());
         }
         let action = {
@@ -230,6 +250,10 @@ impl ClientSession {
     /// 启用时交由 [`ClipboardChannel::on_peer_text`] 写入并记录回声基准（后端错误
     /// 仅记 stderr，不拆会话）。
     pub fn on_clipboard_notify(&mut self, text: &str) -> Result<()> {
+        if self.is_watch_only() {
+            self.clipboard_received_while_disabled += 1;
+            return Ok(());
+        }
         let Some((channel, backend)) = self.clipboard.as_mut() else {
             self.clipboard_received_while_disabled += 1;
             return Ok(());

@@ -10,6 +10,8 @@ mod display_and_session_state;
 mod display_refresh_and_bwe;
 mod hidpi_and_codec;
 mod hidpi_panel_cap;
+mod item2_polish_regressions;
+mod item2_window_mode;
 mod preempt_and_busy_lan_e2e;
 mod relay_and_preempt;
 mod route_c_host_e2e;

@@ -102,9 +102,7 @@ impl SessionLoopState<'_> {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             self.is_hardware_decoder = self.is_hw_decoder_slot.load(Ordering::Acquire);
-            let use_hw_decode = self.cfg.prefer_hardware
-                && self.cfg.prefer_hardware_decode
-                && self.is_hardware_decoder;
+            let use_hw_decode = self.effective_use_hw_decode();
             self.client_decode_caps = codec_selector::cached_or_platform_decode_caps(use_hw_decode);
             self.client_supports_hevc = use_hw_decode
                 && (rc_pipeline::platform_supports_hevc()

@@ -225,3 +225,116 @@ fn tx_queue_isolates_abandoned_seq_and_idr_parity_promotion_per_stream() {
         "layer=2 已放弃帧 seq=60 的尾片必须继续被拒收"
     );
 }
+
+#[test]
+fn tx_queue_p_frame_never_evicts_other_stream_p_frame_and_prunes_idle_window_slots() {
+    // 每分片 100B，上限 250B：允许 2 片同时在队，第 3 片触发溢出。
+    let q = TxQueue::new(64, 250, 8);
+
+    // 窗口 1（安静窗）入队 2 片 P 帧 (seq=10, 200B)。
+    assert!(q
+        .enqueue_datagram(make_layer_relay_frame(1, 10, 0, 2, false, false, 63))
+        .unwrap()
+        .is_accepted());
+    assert!(q
+        .enqueue_datagram(make_layer_relay_frame(1, 10, 1, 2, false, false, 63))
+        .unwrap()
+        .is_accepted());
+    assert_eq!(q.queued_bytes_for_stream(1), 200);
+
+    // 窗口 2 入队 1 片 P 帧 (seq=20, 100B) 触发 250B 上限：
+    // 队中无窗口 2 自身旧 P 帧，必须返回 Abandoned 整帧自弃窗口 2 入站 P 帧，绝不淘汰窗口 1 的 P 帧！
+    assert!(
+        !q.enqueue_datagram(make_layer_relay_frame(2, 20, 0, 1, false, false, 63))
+            .unwrap()
+            .is_accepted(),
+        "跨流 P 帧溢出自弃时 enqueue_datagram 必须返回 Abandoned"
+    );
+    assert_eq!(
+        q.queued_bytes_for_stream(1),
+        200,
+        "窗口 1 的 P 帧绝不可被窗口 2 的入站 P 帧淘汰"
+    );
+    assert_eq!(q.queued_bytes_for_stream(2), 0);
+
+    // 排空后窗口 1 零字节槽位自动裁剪，reset_layer(2) 清理窗口 2 遗留 abandoned 槽位。
+    let mut out = Vec::new();
+    while q.queued_bytes() > 0 {
+        let _ = q.pop_batch_into(&mut out, 1024);
+    }
+    q.reset_layer(2);
+    assert_eq!(q.queued_bytes_for_stream(1), 0);
+    assert_eq!(q.queued_bytes_for_stream(2), 0);
+}
+
+#[test]
+fn tx_queue_atomic_batch_mid_frame_abandon_returns_zero_preserves_last_idr_and_16_slot_abandoned() {
+    // 1) 每分片 100B，上限 450B：窗口 1 占 200B，窗口 2 试图批量入队 4 片 P 帧（前 2 片入队，第 3 片溢出清理前 2 片并放弃）。
+    //    enqueue_datagrams_batch 必须单次持锁原子执行且精确返回 Ok(0)（不得误报 Ok(2)）！
+    let q = TxQueue::new(64, 450, 8);
+    let win1_batch = vec![
+        make_layer_relay_frame(1, 10, 0, 2, false, false, 63),
+        make_layer_relay_frame(1, 10, 1, 2, false, false, 63),
+    ];
+    assert_eq!(q.enqueue_datagrams_batch(win1_batch).unwrap(), 2);
+
+    let win2_batch = vec![
+        make_layer_relay_frame(2, 20, 0, 4, false, false, 63),
+        make_layer_relay_frame(2, 20, 1, 4, false, false, 63),
+        make_layer_relay_frame(2, 20, 2, 4, false, false, 63),
+        make_layer_relay_frame(2, 20, 3, 4, false, false, 63),
+    ];
+    assert_eq!(
+        q.enqueue_datagrams_batch(win2_batch).unwrap(),
+        0,
+        "中途整帧放弃并清除前序分片后，enqueue_datagrams_batch 必须精确返回 Ok(0)"
+    );
+    assert_eq!(q.queued_bytes_for_stream(1), 200);
+    assert_eq!(q.queued_bytes_for_stream(2), 0);
+
+    // 2) P1-5：排空后触碰 20 个其他窗口流（触发 >= 16 槽 retain 清理），窗口 2 的 abandoned_frame_seq=20 必须保留！
+    let mut out = Vec::new();
+    while q.queued_bytes() > 0 {
+        let _ = q.pop_batch_into(&mut out, 1024);
+    }
+    let q_many = TxQueue::new(64, 64 * 1024, 8);
+    // 先把窗口 2 标为 abandoned（通过小上限独立验证）
+    for sid in 10u8..30 {
+        let _ = q.enqueue_datagram(make_layer_relay_frame(sid, 1, 0, 1, true, false, 16));
+        while q.queued_bytes() > 0 {
+            let _ = q.pop_batch_into(&mut out, 1024);
+        }
+    }
+    let tail_res = q
+        .enqueue_datagram(make_layer_relay_frame(2, 20, 3, 4, false, false, 63))
+        .unwrap();
+    assert!(
+        !tail_res.is_accepted(),
+        ">= 16 槽位清理绝不得抹掉持有 abandoned_frame_seq 的窗口槽"
+    );
+    assert_eq!(q.queued_bytes_for_stream(2), 0);
+
+    // 3) IDR 数据包被写线程提前排空后，同帧 FEC 冗余包仍须通过保留的 last_idr_frame_seq 提升为 IDR。
+    assert_eq!(
+        q_many
+            .enqueue_datagrams_batch(vec![
+                make_layer_relay_frame(3, 77, 0, 2, true, false, 63),
+                make_layer_relay_frame(3, 77, 1, 2, true, false, 63),
+            ])
+            .unwrap(),
+        2
+    );
+    while q_many.queued_bytes() > 0 {
+        let _ = q_many.pop_batch_into(&mut out, 1024);
+    }
+    assert_eq!(q_many.queued_bytes(), 0);
+    assert!(q_many
+        .enqueue_datagram(make_layer_relay_frame(3, 77, 2, 3, false, true, 63))
+        .unwrap()
+        .is_accepted());
+    assert_eq!(
+        q_many.queued_idr_bytes_for_stream(3),
+        100,
+        "IDR 数据包排空后，同帧 FEC 冗余包仍须提升为 IDR 并计入 queued_idr_bytes_for_stream"
+    );
+}

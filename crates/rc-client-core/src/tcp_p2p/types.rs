@@ -307,8 +307,16 @@ impl Transport for TcpP2pConnection {
         self.transport.tx_queued_bytes()
     }
 
+    fn tx_queued_bytes_for_stream(&self, layer_id: u8) -> usize {
+        self.transport.tx_queued_bytes_for_stream(layer_id)
+    }
+
     fn tx_queued_idr_bytes(&self) -> usize {
         self.transport.tx_queued_idr_bytes()
+    }
+
+    fn tx_queued_idr_bytes_for_stream(&self, layer_id: u8) -> usize {
+        self.transport.tx_queued_idr_bytes_for_stream(layer_id)
     }
 
     fn tx_dropped_datagrams(&self) -> u64 {
@@ -325,6 +333,10 @@ impl Transport for TcpP2pConnection {
 
     fn notify_fec_recovered(&mut self, header: &rc_proto::MediaHeader) {
         self.transport.notify_fec_recovered(header);
+    }
+
+    fn reset_layer(&self, layer_id: u8) {
+        self.transport.reset_layer(layer_id);
     }
 
     fn tx_diag_snapshot(&self) -> rc_net::TransportTxDiag {

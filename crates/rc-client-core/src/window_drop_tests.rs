@@ -50,8 +50,13 @@ fn window_drop_normal_transfer_completes_and_cleans_up_temp_file_on_drop() {
     fs::write(&src_path, &payload).unwrap();
 
     let rx_root = dir.path().join("rx_tmp");
-    let mut sender = WindowDropEngine::with_temp_root(true, dir.path().join("tx_tmp"));
-    let mut receiver = WindowDropEngine::with_temp_root(true, rx_root.clone());
+    let mut sender = WindowDropEngine::with_role_and_temp_root(
+        WindowDropRole::Client,
+        true,
+        dir.path().join("tx_tmp"),
+    );
+    let mut receiver =
+        WindowDropEngine::with_role_and_temp_root(WindowDropRole::Host, true, rx_root.clone());
 
     let blob_id = sender
         .start_send_file(WindowDropDirection::DragIn, 77, 120, 240, &src_path, None)
@@ -306,7 +311,8 @@ fn window_drop_permission_revocation_aborts_immediately_and_cleans_temp_files() 
     fs::write(&src_path, vec![0x11u8; 2 * WINDOW_DROP_CHUNK_SIZE]).unwrap();
 
     let rx_root = dir.path().join("rx_tmp");
-    let mut engine = WindowDropEngine::with_temp_root(true, rx_root.clone());
+    let mut engine =
+        WindowDropEngine::with_role_and_temp_root(WindowDropRole::Client, true, rx_root.clone());
 
     let out_id = engine
         .start_send_file(WindowDropDirection::DragIn, 3, 1, 2, &src_path, None)

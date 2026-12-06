@@ -158,6 +158,19 @@ fn purge_relay_frame_seq(guard: &mut TxQueueInner, layer_id: u8, seq: u64) -> u6
     removed
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EnqueueOutcome {
+    Accepted,
+    Abandoned { purged_prior: usize },
+}
+
+#[cfg(test)]
+impl EnqueueOutcome {
+    pub(super) const fn is_accepted(self) -> bool {
+        matches!(self, Self::Accepted)
+    }
+}
+
 #[derive(Debug)]
 pub(super) enum TxBatch {
     Frames { payload_bytes: u64 },
@@ -216,11 +229,57 @@ impl TxQueueInner {
         {
             return &mut self.window_streams[pos];
         }
+        // 防闲置槽位累积（上限 16 槽）：超出阈值时先回收全部零字节且无在途放弃态的空闲槽位。
+        if self.window_streams.len() >= 16 {
+            self.window_streams.retain(|s| {
+                s.datagram_bytes > 0 || s.datagram_idr_bytes > 0 || s.abandoned_frame_seq.is_some()
+            });
+        }
         self.window_streams.push(StreamTxState {
             layer_id,
             ..StreamTxState::default()
         });
         self.window_streams.last_mut().expect("just pushed")
+    }
+
+    fn prune_window_stream_if_idle(&mut self, layer_id: u8) {
+        if layer_id == 0 {
+            return;
+        }
+        if let Some(pos) = self
+            .window_streams
+            .iter()
+            .position(|s| s.layer_id == layer_id)
+        {
+            let s = self.window_streams[pos];
+            if s.datagram_bytes == 0
+                && s.datagram_idr_bytes == 0
+                && s.abandoned_frame_seq.is_none()
+                && s.last_idr_frame_seq.is_none()
+            {
+                self.window_streams.swap_remove(pos);
+            }
+        }
+    }
+
+    fn reset_layer(&mut self, layer_id: u8) {
+        if layer_id == 0 {
+            self.layer0_abandoned_frame_seq = None;
+            self.layer0_last_idr_frame_seq = None;
+            return;
+        }
+        if let Some(pos) = self
+            .window_streams
+            .iter()
+            .position(|s| s.layer_id == layer_id)
+        {
+            let s = &mut self.window_streams[pos];
+            s.abandoned_frame_seq = None;
+            s.last_idr_frame_seq = None;
+            if s.datagram_bytes == 0 && s.datagram_idr_bytes == 0 {
+                self.window_streams.swap_remove(pos);
+            }
+        }
     }
 
     fn abandoned_frame_seq_for(&self, layer_id: u8) -> Option<u64> {
@@ -243,6 +302,7 @@ impl TxQueueInner {
             .find(|s| s.layer_id == layer_id)
         {
             slot.abandoned_frame_seq = None;
+            self.prune_window_stream_if_idle(layer_id);
         }
     }
 
@@ -258,8 +318,15 @@ impl TxQueueInner {
     fn set_last_idr_frame_seq(&mut self, layer_id: u8, seq: Option<u64>) {
         if layer_id == 0 {
             self.layer0_last_idr_frame_seq = seq;
-        } else {
+        } else if seq.is_some() {
             self.window_stream_mut(layer_id).last_idr_frame_seq = seq;
+        } else if let Some(slot) = self
+            .window_streams
+            .iter_mut()
+            .find(|s| s.layer_id == layer_id)
+        {
+            slot.last_idr_frame_seq = None;
+            self.prune_window_stream_if_idle(layer_id);
         }
     }
 
@@ -315,6 +382,9 @@ impl TxQueueInner {
             if idr_bytes > 0 {
                 slot.datagram_idr_bytes = slot.datagram_idr_bytes.saturating_sub(idr_bytes);
             }
+            if slot.datagram_bytes == 0 && slot.datagram_idr_bytes == 0 {
+                self.prune_window_stream_if_idle(layer_id);
+            }
         }
     }
 
@@ -355,20 +425,13 @@ impl TxQueueInner {
         if self.non_idr_count == 0 {
             return None;
         }
-        // 非 IDR 入站：优先淘汰同流旧非 IDR，其次其他流最旧非 IDR，最后本帧自身（超大单帧自弃）。
-        if let Some(i) = self.datagram.iter().position(|d| {
+        // 非 IDR 入站：仅允许淘汰同流旧非 IDR；若无同流旧非 IDR 则返回 None 触发整帧自弃当前入站 P 帧，
+        // 绝不跨流淘汰其他安静窗口的 P 帧（保护他流无限 GOP 参考链）。
+        self.datagram.iter().position(|d| {
             d.layer_id == incoming_layer
                 && !d.is_idr
                 && !is_same_relay_frame(d.layer_id, d.frame_seq, incoming_layer, incoming_seq)
-        }) {
-            return Some(i);
-        }
-        if let Some(i) = self.datagram.iter().position(|d| {
-            !d.is_idr && !is_same_relay_frame(d.layer_id, d.frame_seq, incoming_layer, incoming_seq)
-        }) {
-            return Some(i);
-        }
-        self.datagram.iter().position(|d| !d.is_idr)
+        })
     }
 }
 
@@ -439,9 +502,14 @@ impl TxQueue {
             .store(guard.layer0_datagram_bytes, Ordering::Relaxed);
         self.layer0_queued_idr_bytes
             .store(guard.layer0_idr_bytes, Ordering::Relaxed);
-        if !guard.window_streams.is_empty() {
-            self.has_window_streams.store(true, Ordering::Release);
-        }
+        self.has_window_streams
+            .store(!guard.window_streams.is_empty(), Ordering::Release);
+    }
+
+    pub(super) fn reset_layer(&self, layer_id: u8) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.reset_layer(layer_id);
+        self.sync_atomic_bytes(&guard);
     }
 
     pub(super) fn queued_bytes(&self) -> usize {
@@ -544,12 +612,15 @@ impl TxQueue {
         Ok(())
     }
 
-    pub(super) fn enqueue_datagram(&self, frame: Vec<u8>) -> Result<()> {
+    fn enqueue_datagram_locked(
+        &self,
+        guard: &mut TxQueueInner,
+        frame: Vec<u8>,
+    ) -> Result<EnqueueOutcome> {
         let mut item = QueuedRelayDatagram::from_frame(frame);
         let frame_len = item.frame.len();
         let incoming_seq = item.frame_seq;
         let incoming_layer = item.layer_id;
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.closed {
             return Err(Error::Network("relay transport closed".to_string()));
         }
@@ -565,25 +636,33 @@ impl TxQueue {
                 }))
         {
             item.is_idr = true;
+        } else if incoming_seq.is_some() && guard.last_idr_frame_seq_for(incoming_layer).is_some() {
+            guard.set_last_idr_frame_seq(incoming_layer, None);
         }
         let incoming_is_idr = item.is_idr;
         self.enqueued_datagrams.fetch_add(1, Ordering::Relaxed);
         if incoming_seq.is_some() && guard.abandoned_frame_seq_for(incoming_layer) == incoming_seq {
             self.dropped_datagrams.fetch_add(1, Ordering::Relaxed);
-            return Ok(());
+            return Ok(EnqueueOutcome::Abandoned { purged_prior: 0 });
         }
         if incoming_seq.is_some() && guard.abandoned_frame_seq_for(incoming_layer) != incoming_seq {
             guard.set_abandoned_frame_seq(incoming_layer, None);
         }
         if frame_len > self.datagram_max_bytes {
+            let purged =
+                incoming_seq.map_or(0, |seq| purge_relay_frame_seq(guard, incoming_layer, seq));
             if let Some(seq) = incoming_seq {
                 guard.set_abandoned_frame_seq(incoming_layer, Some(seq));
             }
             if incoming_is_idr {
                 self.abandoned_idr_frames.fetch_add(1, Ordering::Relaxed);
             }
-            self.dropped_datagrams.fetch_add(1, Ordering::Relaxed);
-            return Ok(());
+            self.sync_atomic_bytes(guard);
+            self.dropped_datagrams
+                .fetch_add(purged + 1, Ordering::Relaxed);
+            return Ok(EnqueueOutcome::Abandoned {
+                purged_prior: purged as usize,
+            });
         }
         let tail_drop_non_idr = self.tail_drop_non_idr.load(Ordering::Acquire);
         let mut evicted_count = 0u64;
@@ -592,36 +671,38 @@ impl TxQueue {
         {
             if tail_drop_non_idr && !incoming_is_idr {
                 // 预编码透传尾丢弃保护：溢出严禁淘汰更旧未发 P 帧，整帧原子放弃入站 P 帧保前序 GOP 完整。
-                let purged = incoming_seq.map_or(0, |seq| {
-                    purge_relay_frame_seq(&mut guard, incoming_layer, seq)
-                });
+                let purged =
+                    incoming_seq.map_or(0, |seq| purge_relay_frame_seq(guard, incoming_layer, seq));
                 if let Some(seq) = incoming_seq {
                     guard.set_abandoned_frame_seq(incoming_layer, Some(seq));
                 }
-                self.sync_atomic_bytes(&guard);
+                self.sync_atomic_bytes(guard);
                 self.dropped_datagrams
                     .fetch_add(evicted_count + purged + 1, Ordering::Relaxed);
-                return Ok(());
+                return Ok(EnqueueOutcome::Abandoned {
+                    purged_prior: purged as usize,
+                });
             }
             let Some(evict_idx) =
                 guard.pick_eviction_victim(incoming_layer, incoming_seq, incoming_is_idr)
             else {
-                // 队内仅剩受保护的在途 IDR（含他流 IDR，严禁跨流误删）：整帧原子放弃当前入站帧并拒收后续尾片。
-                let purged = incoming_seq.map_or(0, |seq| {
-                    purge_relay_frame_seq(&mut guard, incoming_layer, seq)
-                });
+                // 队内无同流可淘汰帧（保护他流在途 IDR 与他流 P 帧）：整帧原子放弃当前入站帧并拒收后续尾片。
+                let purged =
+                    incoming_seq.map_or(0, |seq| purge_relay_frame_seq(guard, incoming_layer, seq));
                 if let Some(seq) = incoming_seq {
                     guard.set_abandoned_frame_seq(incoming_layer, Some(seq));
                 }
                 if incoming_is_idr {
                     self.abandoned_idr_frames.fetch_add(1, Ordering::Relaxed);
                 }
-                self.sync_atomic_bytes(&guard);
+                self.sync_atomic_bytes(guard);
                 self.dropped_datagrams
                     .fetch_add(evicted_count + purged + 1, Ordering::Relaxed);
-                return Ok(());
+                return Ok(EnqueueOutcome::Abandoned {
+                    purged_prior: purged as usize,
+                });
             };
-            let (victim_layer, victim_seq, removed) = evict_relay_frame_at(&mut guard, evict_idx);
+            let (victim_layer, victim_seq, removed) = evict_relay_frame_at(guard, evict_idx);
             if removed == 0 {
                 break;
             }
@@ -634,21 +715,54 @@ impl TxQueue {
                 if incoming_is_idr {
                     self.abandoned_idr_frames.fetch_add(1, Ordering::Relaxed);
                 }
-                self.sync_atomic_bytes(&guard);
+                self.sync_atomic_bytes(guard);
                 self.dropped_datagrams
                     .fetch_add(evicted_count, Ordering::Relaxed);
-                return Ok(());
+                return Ok(EnqueueOutcome::Abandoned {
+                    purged_prior: removed as usize,
+                });
             }
         }
         guard.add_datagram_accounting(incoming_layer, frame_len, incoming_is_idr);
         guard.datagram.push_back(item);
-        self.sync_atomic_bytes(&guard);
+        self.sync_atomic_bytes(guard);
         if evicted_count > 0 {
             self.dropped_datagrams
                 .fetch_add(evicted_count, Ordering::Relaxed);
         }
-        self.cv.notify_one();
-        Ok(())
+        Ok(EnqueueOutcome::Accepted)
+    }
+
+    pub(super) fn enqueue_datagram(&self, frame: Vec<u8>) -> Result<EnqueueOutcome> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let outcome = self.enqueue_datagram_locked(&mut guard, frame)?;
+        if matches!(outcome, EnqueueOutcome::Accepted) {
+            self.cv.notify_one();
+        }
+        Ok(outcome)
+    }
+
+    pub(super) fn enqueue_datagrams_batch(&self, frames: Vec<Vec<u8>>) -> Result<usize> {
+        if frames.is_empty() {
+            return Ok(0);
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return Err(Error::Network("relay transport closed".to_string()));
+        }
+        let mut accepted = 0usize;
+        for frame in frames {
+            match self.enqueue_datagram_locked(&mut guard, frame)? {
+                EnqueueOutcome::Accepted => accepted += 1,
+                EnqueueOutcome::Abandoned { purged_prior } => {
+                    accepted = accepted.saturating_sub(purged_prior);
+                }
+            }
+        }
+        if accepted > 0 {
+            self.cv.notify_one();
+        }
+        Ok(accepted)
     }
 
     pub(super) fn request_flush(&self) {

@@ -33,6 +33,39 @@ pub const WINDOW_DROP_MAX_CONCURRENT_TRANSFERS: usize = 8;
 /// 发送侧强制封顶的滑动信用窗口上限（`512 KiB = 8 × 64 KiB`）。
 pub const WINDOW_DROP_CREDIT_WINDOW_BYTES: u32 = DEFAULT_WINDOW_DROP_CREDIT_BYTES;
 
+/// 媒体主循环入站拖放帧积压上限（超限时中止活跃传输并清空队列防 OOM）。
+pub const MAX_WINDOW_DROP_PENDING_IN: usize = 64;
+
+/// 单会话累计允许的窗口文件拖放文件数上限（入站 + 出站合计）。
+pub const WINDOW_DROP_MAX_SESSION_FILES: u64 = 512;
+
+/// 单会话累计允许的窗口文件拖放总字节数上限（8 GiB，入站 + 出站合计）。
+pub const WINDOW_DROP_MAX_SESSION_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+/// 控制端分配 `blob_id` 的命名空间高位标志（bit 63 = 1 为控制端，0 为被控端）。
+pub const WINDOW_DROP_CLIENT_BLOB_ID_BIT: u64 = 1u64 << 63;
+
+/// 窗口文件拖放引擎本端角色（用于 `blob_id` 命名空间隔离与入站方向校验）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowDropRole {
+    /// 被控端（Host）：出站 `blob_id` 清除 bit 63，仅接受入站 `DragIn`。
+    Host,
+    /// 控制端（Client）：出站 `blob_id` 置位 bit 63，仅接受入站 `DragOut`。
+    Client,
+}
+
+impl WindowDropRole {
+    /// 返回本角色唯一允许接收的入站拖放方向。
+    #[inline]
+    #[must_use]
+    pub const fn expected_inbound_direction(self) -> WindowDropDirection {
+        match self {
+            Self::Host => WindowDropDirection::DragIn,
+            Self::Client => WindowDropDirection::DragOut,
+        }
+    }
+}
+
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// 接收完成并已校验落盘的窗口拖放临时文件 RAII 守卫。
@@ -227,8 +260,13 @@ impl Drop for InboundTransfer {
 
 /// 独立单应用窗口双向文件拖放状态机引擎（同时管理发送方与接收方）。
 pub struct WindowDropEngine {
+    role: WindowDropRole,
     permissions_allowed: bool,
     next_blob_id: u64,
+    session_files_count: u64,
+    session_bytes_total: u64,
+    max_session_files: u64,
+    max_session_bytes: u64,
     outbound: HashMap<u64, OutboundTransfer>,
     outbound_order: VecDeque<u64>,
     inbound: HashMap<u64, InboundTransfer>,
@@ -243,24 +281,73 @@ impl Default for WindowDropEngine {
 }
 
 impl WindowDropEngine {
-    /// 创建窗口拖放引擎；`permissions_allowed` 须反映 `supports_window_file_drop && allow_file_transfer && !watch_only`。
+    /// 创建窗口拖放引擎（默认被控端角色）；`permissions_allowed` 须反映
+    /// `supports_window_file_drop && allow_file_transfer && !watch_only`。
     #[must_use]
     pub fn new(permissions_allowed: bool) -> Self {
-        Self::with_temp_root(permissions_allowed, std::env::temp_dir())
+        Self::new_for_role(WindowDropRole::Host, permissions_allowed)
     }
 
-    /// 使用指定临时目录根路径构造引擎（默认生产路径使用 `std::env::temp_dir()`）。
+    /// 按显式角色创建窗口拖放引擎（`Host` 清除 bit 63、`Client` 置位 bit 63）。
+    #[must_use]
+    pub fn new_for_role(role: WindowDropRole, permissions_allowed: bool) -> Self {
+        Self::with_role_and_temp_root(role, permissions_allowed, std::env::temp_dir())
+    }
+
+    /// 使用指定临时目录根路径构造引擎（默认被控端角色，生产路径使用 `std::env::temp_dir()`）。
     #[must_use]
     pub fn with_temp_root(permissions_allowed: bool, temp_root: PathBuf) -> Self {
+        Self::with_role_and_temp_root(WindowDropRole::Host, permissions_allowed, temp_root)
+    }
+
+    /// 按显式角色与指定临时目录根路径构造引擎。
+    #[must_use]
+    pub fn with_role_and_temp_root(
+        role: WindowDropRole,
+        permissions_allowed: bool,
+        temp_root: PathBuf,
+    ) -> Self {
         Self {
+            role,
             permissions_allowed,
             next_blob_id: 1,
+            session_files_count: 0,
+            session_bytes_total: 0,
+            max_session_files: WINDOW_DROP_MAX_SESSION_FILES,
+            max_session_bytes: WINDOW_DROP_MAX_SESSION_BYTES,
             outbound: HashMap::new(),
             outbound_order: VecDeque::new(),
             inbound: HashMap::new(),
             pending_control_tx: VecDeque::new(),
             temp_root,
         }
+    }
+
+    /// 返回当前引擎的角色（`Host` / `Client`）。
+    #[inline]
+    #[must_use]
+    pub const fn role(&self) -> WindowDropRole {
+        self.role
+    }
+
+    /// 配置当前会话累计文件数与字节数配额上限（默认 512 文件 / 8 GiB）。
+    pub fn set_session_quota(&mut self, max_files: u64, max_bytes: u64) {
+        self.max_session_files = max_files;
+        self.max_session_bytes = max_bytes;
+    }
+
+    /// 返回当前会话已累计发起/接收的文件总数。
+    #[inline]
+    #[must_use]
+    pub const fn session_files_count(&self) -> u64 {
+        self.session_files_count
+    }
+
+    /// 返回当前会话已累计发起/接收的总字节数。
+    #[inline]
+    #[must_use]
+    pub const fn session_bytes_total(&self) -> u64 {
+        self.session_bytes_total
     }
 
     /// 查询当前是否允许进行窗口文件拖放。
@@ -282,6 +369,20 @@ impl WindowDropEngine {
         } else {
             Vec::new()
         }
+    }
+
+    /// 原子更新文件拖放权限并一次性取消全部活跃发送与接收传输。
+    ///
+    /// 供后台 `WindowDropWorker` 在跨纪元权限撤销或强制取消时单次调用，
+    /// 避免先后调用 `cancel_all` 与 `set_permissions_allowed(false)` 触发二次 `pending_control_tx.clear()`
+    /// 抹掉刚刚排队的 `DropFinishOrCancel(Cancelled)` 线帧。
+    pub fn cancel_all_and_set_permissions(
+        &mut self,
+        reason: &str,
+        allowed: bool,
+    ) -> Vec<WindowDropEvent> {
+        self.permissions_allowed = allowed;
+        self.cancel_all(reason)
     }
 
     /// 返回当前活跃的出站发送传输数量。
@@ -355,8 +456,22 @@ impl WindowDropEngine {
                 "drop file size {total_bytes} exceeds MAX_WINDOW_DROP_FILE_BYTES ({MAX_WINDOW_DROP_FILE_BYTES})"
             ));
         }
+        if self.session_files_count >= self.max_session_files {
+            return Err(format!(
+                "session window drop file quota ({}) reached",
+                self.max_session_files
+            ));
+        }
+        if self.session_bytes_total.saturating_add(total_bytes) > self.max_session_bytes {
+            return Err(format!(
+                "session window drop byte quota ({}) exceeded",
+                self.max_session_bytes
+            ));
+        }
 
         let blob_id = self.allocate_blob_id();
+        self.session_files_count = self.session_files_count.saturating_add(1);
+        self.session_bytes_total = self.session_bytes_total.saturating_add(total_bytes);
         self.pending_control_tx
             .push_back(WindowDropWireMsg::DropStart {
                 blob_id,
@@ -610,6 +725,19 @@ impl WindowDropEngine {
                 });
             return vec![WindowDropEvent::TransferRejected { blob_id, reason }];
         }
+        if direction != self.role.expected_inbound_direction() {
+            let reason = format!(
+                "mismatched inbound window drop direction {direction:?} for local role {:?}",
+                self.role
+            );
+            self.pending_control_tx
+                .push_back(WindowDropWireMsg::DropFinishOrCancel {
+                    blob_id,
+                    state: WindowDropFinishState::Failed,
+                    error: Some(truncate_error_utf8(&reason, MAX_WINDOW_DROP_ERROR_BYTES)),
+                });
+            return vec![WindowDropEvent::TransferRejected { blob_id, reason }];
+        }
         if let Err(err) = validate_drop_filename(&filename) {
             self.pending_control_tx
                 .push_back(WindowDropWireMsg::DropFinishOrCancel {
@@ -634,13 +762,39 @@ impl WindowDropEngine {
                 });
             return vec![WindowDropEvent::TransferRejected { blob_id, reason }];
         }
-        if self.inbound.contains_key(&blob_id) {
-            let reason = format!("duplicate window drop blob_id {blob_id}");
+        if self.inbound.contains_key(&blob_id) || self.outbound.contains_key(&blob_id) {
+            let reason = format!("duplicate or colliding window drop blob_id {blob_id}");
             self.pending_control_tx
                 .push_back(WindowDropWireMsg::DropFinishOrCancel {
                     blob_id,
                     state: WindowDropFinishState::Failed,
                     error: Some(reason.clone()),
+                });
+            return vec![WindowDropEvent::TransferRejected { blob_id, reason }];
+        }
+        if self.session_files_count >= self.max_session_files {
+            let reason = format!(
+                "session window drop file quota ({}) reached",
+                self.max_session_files
+            );
+            self.pending_control_tx
+                .push_back(WindowDropWireMsg::DropFinishOrCancel {
+                    blob_id,
+                    state: WindowDropFinishState::Failed,
+                    error: Some(truncate_error_utf8(&reason, MAX_WINDOW_DROP_ERROR_BYTES)),
+                });
+            return vec![WindowDropEvent::TransferRejected { blob_id, reason }];
+        }
+        if self.session_bytes_total.saturating_add(total_bytes) > self.max_session_bytes {
+            let reason = format!(
+                "session window drop byte quota ({}) exceeded",
+                self.max_session_bytes
+            );
+            self.pending_control_tx
+                .push_back(WindowDropWireMsg::DropFinishOrCancel {
+                    blob_id,
+                    state: WindowDropFinishState::Failed,
+                    error: Some(truncate_error_utf8(&reason, MAX_WINDOW_DROP_ERROR_BYTES)),
                 });
             return vec![WindowDropEvent::TransferRejected { blob_id, reason }];
         }
@@ -676,6 +830,9 @@ impl WindowDropEngine {
                 }];
             }
         };
+
+        self.session_files_count = self.session_files_count.saturating_add(1);
+        self.session_bytes_total = self.session_bytes_total.saturating_add(total_bytes);
 
         self.inbound.insert(
             blob_id,
@@ -934,8 +1091,14 @@ impl WindowDropEngine {
 
     fn allocate_blob_id(&mut self) -> u64 {
         loop {
-            let id = self.next_blob_id;
-            self.next_blob_id = self.next_blob_id.wrapping_add(1).max(1);
+            let seq = self.next_blob_id & !WINDOW_DROP_CLIENT_BLOB_ID_BIT;
+            let next = seq.wrapping_add(1) & !WINDOW_DROP_CLIENT_BLOB_ID_BIT;
+            self.next_blob_id = if next == 0 { 1 } else { next };
+            let seq = if seq == 0 { 1 } else { seq };
+            let id = match self.role {
+                WindowDropRole::Host => seq,
+                WindowDropRole::Client => seq | WINDOW_DROP_CLIENT_BLOB_ID_BIT,
+            };
             if !self.outbound.contains_key(&id) && !self.inbound.contains_key(&id) {
                 return id;
             }

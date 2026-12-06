@@ -193,6 +193,10 @@ impl Transport for E2eeRelayTransport {
         self.inner.notify_fec_recovered(header);
     }
 
+    fn reset_layer(&self, layer_id: u8) {
+        self.inner.reset_layer(layer_id);
+    }
+
     fn tx_diag_snapshot(&self) -> rc_net::TransportTxDiag {
         self.inner.tx_diag_snapshot()
     }
@@ -366,7 +370,30 @@ impl TcpRelayTransport {
 impl Transport for TcpRelayTransport {
     fn send_datagram(&mut self, data: &[u8]) -> Result<()> {
         let frame = Self::build_frame(CH_DATAGRAM, data)?;
-        self.tx.enqueue_datagram(frame)
+        let _ = self.tx.enqueue_datagram(frame)?;
+        Ok(())
+    }
+
+    fn send_datagrams_batch(&mut self, datagrams: &[Vec<u8>]) -> Result<usize> {
+        if datagrams.is_empty() {
+            return Ok(0);
+        }
+        let mut frames = Vec::with_capacity(datagrams.len());
+        for d in datagrams {
+            frames.push(Self::build_frame(CH_DATAGRAM, d)?);
+        }
+        self.tx.enqueue_datagrams_batch(frames)
+    }
+
+    fn send_datagrams_owned(&mut self, datagrams: Vec<Vec<u8>>) -> Result<usize> {
+        if datagrams.is_empty() {
+            return Ok(0);
+        }
+        let mut frames = Vec::with_capacity(datagrams.len());
+        for d in &datagrams {
+            frames.push(Self::build_frame(CH_DATAGRAM, d)?);
+        }
+        self.tx.enqueue_datagrams_batch(frames)
     }
 
     fn send_reliable(&mut self, data: &[u8]) -> Result<()> {
@@ -407,6 +434,10 @@ impl Transport for TcpRelayTransport {
 
     fn tx_queued_idr_bytes_for_stream(&self, layer_id: u8) -> usize {
         self.tx.queued_idr_bytes_for_stream(layer_id)
+    }
+
+    fn reset_layer(&self, layer_id: u8) {
+        self.tx.reset_layer(layer_id);
     }
 
     fn set_tail_drop_non_idr(&mut self, enabled: bool) {

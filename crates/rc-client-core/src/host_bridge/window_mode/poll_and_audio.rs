@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use rc_audio::AppAudioFilter;
 use rc_session::TOOL_CHANNEL_FILE;
@@ -12,72 +13,114 @@ use rc_tools::WindowDropDirection;
 use crate::display_ctrl::{
     DisplayControlMsg, WindowAudioMode, WindowContentInset, WindowTopologyState,
 };
-use crate::window_drop::WINDOW_DROP_MAX_RELIABLE_TX_QUEUED;
+use crate::window_drop::{MAX_WINDOW_DROP_PENDING_IN, WINDOW_DROP_MAX_RELIABLE_TX_QUEUED};
 
 use super::super::audio_bwe::HostAudioSourceMode;
 use super::super::session_loop::SessionLoopCtx;
 use super::super::types::MAX_TOOL_FRAMES_PER_TICK;
+use super::platform_ops::PlatformOpsResp;
 
 impl SessionLoopCtx<'_> {
     /// 同步单应用音频源绑定（按共享应用 PID / `app_id` 集合自动重绑）并执行单点静音仲裁。
     pub(in crate::host_bridge) fn sync_window_audio_and_mute(&mut self) {
+        // AUDIO-P1-1：全屏桌面处于活跃态（`!is_media_paused()`）时保持系统混音（除非控制端显式静音），
+        // 严禁窗口模式配置的 `AppFilter` / `Disabled` 劫持或杀死全屏桌面音频。
+        if !self.host.is_media_paused() {
+            let target_mode = if self.audio_muted {
+                HostAudioSourceMode::Disabled
+            } else {
+                HostAudioSourceMode::SystemMix
+            };
+            self.audio_mgr.set_source_mode(
+                target_mode,
+                self.host.has_active_media(),
+                &mut self.audio_silence_gate,
+            );
+            self.reconcile_window_audio_mute();
+            return;
+        }
         let ctrl = self.window_mode.audio_ctrl;
         if !ctrl.configured {
+            if self.audio_muted {
+                self.audio_mgr.set_source_mode(
+                    HostAudioSourceMode::Disabled,
+                    self.host.has_active_media(),
+                    &mut self.audio_silence_gate,
+                );
+            } else if self.host.has_active_media() {
+                self.audio_mgr.set_source_mode(
+                    HostAudioSourceMode::SystemMix,
+                    true,
+                    &mut self.audio_silence_gate,
+                );
+            }
+            self.reconcile_window_audio_mute();
             return;
         }
         let effective_mute_host = ctrl.mute_host && !self.is_watch_only();
         let has_active_media = self.host.has_active_media();
-        let target_mode = if !ctrl.enabled || ctrl.mode == WindowAudioMode::Muted {
-            HostAudioSourceMode::Disabled
-        } else if ctrl.mode == WindowAudioMode::SharedAppsOnly {
-            let mut app_ids: Vec<String> = self.window_mode.tracked_apps.iter().cloned().collect();
-            app_ids.sort();
-            app_ids.dedup();
-            let pids = self.window_mode.effective_tracked_audio_pids();
-            self.window_mode.last_tracked_audio_pids = pids.clone();
-            if app_ids.is_empty() && pids.is_empty() {
+        let target_mode =
+            if self.audio_muted || !ctrl.enabled || ctrl.mode == WindowAudioMode::Muted {
                 HostAudioSourceMode::Disabled
+            } else if ctrl.mode == WindowAudioMode::SharedAppsOnly {
+                let mut app_ids: Vec<String> =
+                    self.window_mode.tracked_apps.iter().cloned().collect();
+                app_ids.sort();
+                app_ids.dedup();
+                let pids = self.window_mode.effective_tracked_audio_pids();
+                self.window_mode.last_tracked_audio_pids = pids.clone();
+                if app_ids.is_empty() && pids.is_empty() {
+                    HostAudioSourceMode::Disabled
+                } else {
+                    HostAudioSourceMode::AppFilter(AppAudioFilter {
+                        pids,
+                        app_ids,
+                        mute_host: effective_mute_host,
+                    })
+                }
             } else {
-                HostAudioSourceMode::AppFilter(AppAudioFilter {
-                    pids,
-                    app_ids,
-                    mute_host: effective_mute_host,
-                })
-            }
-        } else {
-            HostAudioSourceMode::SystemMix
-        };
+                HostAudioSourceMode::SystemMix
+            };
         self.audio_mgr
             .set_source_mode(target_mode, has_active_media, &mut self.audio_silence_gate);
         self.reconcile_window_audio_mute();
     }
 
-    /// 单点静音仲裁（M-P0-4 / P0-5 边沿触发防风暴）：
+    /// 单点静音仲裁（M-P0-4 / P0-5 / AUDIO-P1-2 边沿触发防风暴）：
     /// - CoreAudio Process Tap 接管单应用静音时（`is_hardware_tap_muting() == true`），
-    ///   若先前开启过整机静音（`hw_cleanup.host_audio_modified == true`）立即恢复整机静音；
-    /// - 回退 SCK 单应用音频（或 `SystemMix`）且非 `watch_only`、要求 `mute_host == true` 时，
+    ///   仅当先前由窗口音频自动开启过整机静音（`window_audio_applied_host_mute == true`）才恢复，
+    ///   绝不覆盖用户在全屏桌面模式下显式设置的 `SetHostMute(true)`；
+    /// - 回退 SCK 单应用音频（或 `SystemMix`）且处于窗口态、非 `watch_only`、要求 `mute_host == true` 时，
     ///   仅在目标态由 `false -> true` 边沿切换时触发一次 `handle_set_host_mute(true, true)`
     ///   纳入 `hw_cleanup` 退场回收，杜绝失败/非硬件模式下 1000Hz 狂重试刷屏及覆盖显式 `SetHostMute(false)`。
     pub(in crate::host_bridge) fn reconcile_window_audio_mute(&mut self) {
         let tap_muting = self.audio_mgr.is_hardware_tap_muting();
-        if tap_muting {
-            self.window_mode.last_reconciled_system_mute_target = false;
-            if self.hw_cleanup.host_audio_modified {
-                self.restore_host_mute_for_window_audio();
-            }
-            return;
-        }
         let ctrl = self.window_mode.audio_ctrl;
-        let need_system_mute = ctrl.configured
+        let need_system_mute = !tap_muting
+            && !self.audio_muted
+            && self.host.is_media_paused()
+            && ctrl.configured
             && ctrl.enabled
             && ctrl.mode != WindowAudioMode::Muted
             && ctrl.mute_host
             && !self.is_watch_only()
             && self.audio_mgr.has_active_capture();
+        if self.explicit_host_muted {
+            self.window_mode.last_reconciled_system_mute_target = need_system_mute;
+            self.window_mode.window_audio_applied_host_mute = false;
+            return;
+        }
+        if tap_muting {
+            self.window_mode.last_reconciled_system_mute_target = false;
+            if self.window_mode.window_audio_applied_host_mute {
+                self.restore_host_mute_for_window_audio();
+            }
+            return;
+        }
         if need_system_mute {
             if !self.window_mode.last_reconciled_system_mute_target {
                 self.window_mode.last_reconciled_system_mute_target = true;
-                self.handle_set_host_mute(true, true);
+                self.apply_host_mute(true, true, false);
                 if self.hw_cleanup.host_audio_modified {
                     self.window_mode.window_audio_applied_host_mute = true;
                 }
@@ -133,11 +176,19 @@ impl SessionLoopCtx<'_> {
     }
 
     /// 处理入站 `TOOL_CHANNEL_FILE` 窗口拖放线帧（首字节 `0x10..=0x13`），绝不落入 `FileHostWorker`。
-    /// 全部磁盘写入与 `hooks.deliver_dropped_file_to_window` 均由后台 `WindowDropWorker` 异步承接，零阻塞媒体主循环。
+    /// 全部磁盘写入与 `hooks.deliver_dropped_file_to_window_named` 均由后台 `WindowDropWorker` 异步承接，零阻塞媒体主循环。
     pub(in crate::host_bridge) fn handle_incoming_window_drop_frame(&mut self, payload: Vec<u8>) {
         let watch_only = self.is_watch_only();
         self.window_mode
             .sync_drop_permissions(self.current_tool_perms.allow_file_transfer, watch_only);
+        if self.window_mode.pending_window_drop_in.len() >= MAX_WINDOW_DROP_PENDING_IN {
+            self.window_mode.pending_window_drop_in.clear();
+            self.window_mode.pending_window_drop_tx.clear();
+            self.window_mode
+                .window_drop
+                .cancel_all("window drop inbound queue overflow");
+            return;
+        }
         self.window_mode.pending_window_drop_in.push_back(payload);
         let _ = self.pump_window_drop_inbound();
     }
@@ -190,9 +241,112 @@ impl SessionLoopCtx<'_> {
         busy
     }
 
-    /// 每拍轮询窗口 IDR 回执、单窗自动关闭、拓扑更新、通知/角标与拖出事件。
+    fn drain_platform_ops_responses(&mut self) -> bool {
+        let mut busy = false;
+        let current_gen = self.window_mode.current_platform_ops_gen();
+        let active_and_writable = self.window_mode.is_enabled() && !self.is_watch_only();
+        let mut drained = Vec::new();
+        let mut worker_disconnected = false;
+        if let Some(ref worker) = self.window_mode.platform_ops {
+            loop {
+                match worker.try_recv() {
+                    Ok(resp) => drained.push(resp),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        worker_disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if worker_disconnected {
+            self.window_mode.platform_ops = None;
+        }
+        for resp in drained {
+            match resp {
+                PlatformOpsResp::ListApps { generation, result } => {
+                    if generation != current_gen || !active_and_writable {
+                        continue;
+                    }
+                    let apps = match result {
+                        Ok(list) => {
+                            for app in &list {
+                                if let Some(pid) = app.pid {
+                                    self.window_mode
+                                        .app_pid_hints
+                                        .insert(app.app_id.clone(), pid);
+                                }
+                            }
+                            list
+                        }
+                        Err(err) => {
+                            eprintln!("[rc-ui-host] 枚举窗口模式应用列表失败: {err}");
+                            Vec::new()
+                        }
+                    };
+                    self.emit_window_ctrl(&DisplayControlMsg::WindowListAppsResp { apps });
+                    busy = true;
+                }
+                PlatformOpsResp::GetAppIcons { generation, icons } => {
+                    if generation != current_gen || !active_and_writable {
+                        continue;
+                    }
+                    self.emit_window_ctrl(&DisplayControlMsg::WindowGetAppIconsResp { icons });
+                    busy = true;
+                }
+                PlatformOpsResp::CaptureLiveWindowIcon {
+                    generation,
+                    window_id,
+                    icon,
+                } => {
+                    if generation != current_gen {
+                        continue;
+                    }
+                    self.window_mode.in_flight_live_icons.remove(&window_id);
+                    if !self.window_mode.is_enabled()
+                        || !self.window_mode.is_window_allowed(window_id)
+                    {
+                        continue;
+                    }
+                    if let Some(icon) = icon {
+                        self.window_mode
+                            .sent_live_icon_hashes
+                            .insert(icon.window_id, icon.live_icon_hash.clone());
+                        self.emit_window_ctrl(&DisplayControlMsg::WindowLiveIconResp {
+                            window_id: icon.window_id,
+                            app_id: icon.app_id,
+                            live_icon_hash: icon.live_icon_hash,
+                            mime: icon.mime,
+                            png_base64: icon.png_base64,
+                        });
+                        busy = true;
+                    }
+                }
+            }
+        }
+        busy
+    }
+
+    /// 每拍轮询非阻塞虚拟屏回收、后台平台查询应答、窗口 IDR 回执、单窗自动关闭、拓扑更新、通知/角标与拖出事件。
     pub(in crate::host_bridge) fn poll_window_mode_tick(&mut self) -> bool {
         let mut busy = false;
+
+        // 0) 非阻塞完成到期的窗口虚拟显示器销毁（即使窗口模式刚被关闭/锁屏也必须回收，杜绝泄漏）。
+        if let Some((vdid, deadline)) = self.window_mode.pending_vd_destroy {
+            if Instant::now() >= deadline {
+                self.window_mode.pending_vd_destroy = None;
+                if self.destroy_session_virtual_display(vdid) {
+                    self.hw_cleanup.virtual_display_count =
+                        self.hw_cleanup.virtual_display_count.saturating_sub(1);
+                }
+                busy = true;
+            }
+        }
+
+        // 0.5) 非阻塞消费后台只读平台查询应答（陈旧代次自动丢弃）。
+        if self.drain_platform_ops_responses() {
+            busy = true;
+        }
 
         // 1) 排空新发出窗口 IDR 的精确 (stream_id, frame_seq) 回发配对 WindowIdrAck（C-P0-5）。
         for (stream_id, frame_seq) in self.host.drain_window_idr_acks() {
@@ -210,6 +364,7 @@ impl SessionLoopCtx<'_> {
             let was_active_media = true;
             for item in closed {
                 self.window_mode.release_held_inputs(Some(item.window_id));
+                self.window_mode.notify_router_remove_window(item.window_id);
                 self.window_mode.stream_to_window.remove(&item.stream_id);
                 if self.window_mode.window_to_stream.get(&item.window_id) == Some(&item.stream_id) {
                     self.window_mode.window_to_stream.remove(&item.window_id);
@@ -219,9 +374,13 @@ impl SessionLoopCtx<'_> {
                     .sent_live_icon_hashes
                     .remove(&item.window_id);
                 self.window_mode
+                    .in_flight_live_icons
+                    .remove(&item.window_id);
+                self.window_mode
                     .cached_topology
                     .retain(|w| w.window_id != item.window_id);
             }
+            self.window_mode.sync_allowed_window_ids();
             self.emit_cached_topology_update();
             self.sync_drag_out_watched_windows();
             self.sync_window_audio_and_mute();
@@ -253,21 +412,26 @@ impl SessionLoopCtx<'_> {
             busy = true;
             let was_active_media = self.host.has_active_media();
             let active_wids: HashSet<u32> = snap.windows.iter().map(|w| w.window_id).collect();
-            let removed_wids: Vec<u32> = self
+            let mut removed_wids: Vec<u32> = self
                 .window_mode
                 .window_to_stream
                 .keys()
+                .chain(self.window_mode.window_to_app.keys())
                 .copied()
                 .filter(|wid| !active_wids.contains(wid))
                 .collect();
+            removed_wids.sort_unstable();
+            removed_wids.dedup();
             for wid in removed_wids {
                 self.window_mode.release_held_inputs(Some(wid));
+                self.window_mode.notify_router_remove_window(wid);
                 if let Some(sid) = self.window_mode.window_to_stream.remove(&wid) {
                     self.window_mode.stream_to_window.remove(&sid);
                     self.host.close_window_stream(sid);
                 }
                 self.window_mode.window_to_app.remove(&wid);
                 self.window_mode.sent_live_icon_hashes.remove(&wid);
+                self.window_mode.in_flight_live_icons.remove(&wid);
             }
 
             let pending_insets: HashMap<u32, WindowContentInset> = {
@@ -283,16 +447,26 @@ impl SessionLoopCtx<'_> {
                 self.window_mode
                     .window_to_app
                     .insert(item.window_id, item.app_id.clone());
-                if item.content_inset.is_none() {
-                    if let Some(&inset) = pending_insets.get(&item.window_id) {
+                if let Some(&inset) = pending_insets.get(&item.window_id) {
+                    if item.content_inset.is_none() {
                         item.content_inset = Some(inset);
                     }
+                    self.window_mode
+                        .notify_router_content_inset(item.window_id, inset, Some(item));
+                } else if let Some(inset) = item.content_inset {
+                    self.window_mode
+                        .notify_router_content_inset(item.window_id, inset, Some(item));
                 }
                 if item.state == WindowTopologyState::Normal {
                     self.ensure_stream_for_window_item(item);
                     if item.stream_id > 0 && item.rel_w > 0 && item.rel_h > 0 {
+                        let scale = item.scale_factor_f32().clamp(1.0, 4.0);
+                        let phys_w =
+                            ((item.rel_w as f32) * scale).round().clamp(2.0, 3840.0) as u32;
+                        let phys_h =
+                            ((item.rel_h as f32) * scale).round().clamp(2.0, 3840.0) as u32;
                         self.host
-                            .update_window_stream_area(item.stream_id, item.rel_w, item.rel_h);
+                            .update_window_stream_area(item.stream_id, phys_w, phys_h);
                     }
                 } else if let Some(&sid) = self.window_mode.window_to_stream.get(&item.window_id) {
                     item.stream_id = sid;
@@ -301,6 +475,7 @@ impl SessionLoopCtx<'_> {
                     live_icon_captured = self.maybe_capture_and_emit_live_icon(item);
                 }
             }
+            self.window_mode.sync_allowed_window_ids();
             self.window_mode.topology_revision = snap
                 .revision
                 .max(self.window_mode.topology_revision.saturating_add(1));
@@ -320,7 +495,7 @@ impl SessionLoopCtx<'_> {
                 }
             }
         } else {
-            // 若仅有采集回调上报的新 content_inset，补发一次拓扑更新。
+            // 若仅有采集回调上报的新 content_inset，补发一次拓扑更新并同步静默输入路由器。
             let pending_insets: HashMap<u32, WindowContentInset> = {
                 let mut guard = self
                     .window_mode
@@ -335,13 +510,28 @@ impl SessionLoopCtx<'_> {
             };
             if !pending_insets.is_empty() {
                 let mut changed = false;
+                let mut router_updates: Vec<(
+                    u32,
+                    WindowContentInset,
+                    Option<crate::display_ctrl::WindowTopologyItem>,
+                )> = Vec::with_capacity(pending_insets.len());
                 for item in &mut self.window_mode.cached_topology {
                     if let Some(&inset) = pending_insets.get(&item.window_id) {
                         if item.content_inset != Some(inset) {
                             item.content_inset = Some(inset);
                             changed = true;
                         }
+                        router_updates.push((item.window_id, inset, Some(item.clone())));
                     }
+                }
+                for (&wid, &inset) in &pending_insets {
+                    if !router_updates.iter().any(|(id, _, _)| *id == wid) {
+                        router_updates.push((wid, inset, None));
+                    }
+                }
+                for (wid, inset, item_opt) in router_updates {
+                    self.window_mode
+                        .notify_router_content_inset(wid, inset, item_opt.as_ref());
                 }
                 if changed {
                     self.emit_cached_topology_update();
@@ -430,7 +620,7 @@ impl SessionLoopCtx<'_> {
         self.window_mode.stop_monitors_and_drop_engine();
     }
 
-    /// 在 `on_detached_replaced()` 中执行严格有序退场回收，随后重置音频源与窗口模式状态供新会话使用。
+    /// 在 `on_detached_replaced()` 中执行严格有序退场回收，随后单次重置音频源与窗口模式状态供新会话使用。
     pub(in crate::host_bridge) fn cleanup_and_reset_window_mode_on_replace(&mut self) {
         self.window_mode.stop_window_streams_and_inputs(self.host);
         self.audio_mgr.stop_all();
@@ -446,37 +636,86 @@ impl SessionLoopCtx<'_> {
         self.window_mode.stop_monitors_and_drop_engine();
         let watch_only = self.is_watch_only();
         let allowed = self.window_mode_allowed.load(Ordering::Acquire);
-        self.window_mode.apply_window_mode_allowed(
+        let screen_locked = self.query_screen_locked();
+        self.window_mode.reset_for_new_session(
             allowed,
+            screen_locked,
             self.current_tool_perms.allow_file_transfer,
             watch_only,
         );
-        self.window_mode
-            .reset_for_new_session(self.current_tool_perms.allow_file_transfer, watch_only);
+        self.sync_stream_b_capabilities();
+    }
+
+    /// 活跃会话期（策略关闭或锁屏触发）执行窗口模式完整退场：
+    /// 停全部窗口流与输入 → 通知对端空拓扑 → 非阻塞救窗并销毁窗口虚拟屏 → 恢复窗口音频施加的宿主静音 → 音频退回系统混音/关闭 → 停监控器与拖放线程。
+    fn teardown_window_mode_live(&mut self) {
+        let had_empty_topology = self.window_mode.cached_topology.is_empty();
+        self.window_mode.bump_platform_ops_gen();
+        self.window_mode.stop_window_streams_and_inputs(self.host);
+        if !had_empty_topology || self.window_mode.topology_revision > 0 {
+            self.emit_cached_topology_update();
+        }
+        self.rescue_and_schedule_window_vd_destroy();
+        if self.window_mode.window_audio_applied_host_mute && !self.explicit_host_muted {
+            self.restore_host_mute_for_window_audio();
+        }
+        let audio_target = if !self.host.is_media_paused() && !self.audio_muted {
+            HostAudioSourceMode::SystemMix
+        } else {
+            HostAudioSourceMode::Disabled
+        };
+        self.audio_mgr.set_source_mode(
+            audio_target,
+            self.host.has_active_media(),
+            &mut self.audio_silence_gate,
+        );
+        self.window_mode.stop_monitors_and_drop_engine();
     }
 
     /// 运行期同步 `HostHandle::set_window_mode_allowed(bool)` 变更：
-    /// 关闭时立即停止窗口流/监控器/拖放并重发清零后的 `Capabilities`；开启时同步刷新能力位。
+    /// 关闭时立即停止窗口流/监控器/拖放、救窗并销毁窗口虚拟屏、重置音频并重发清零后的 `Capabilities`；开启时同步刷新能力位。
     pub(in crate::host_bridge) fn sync_runtime_window_mode_allowed(&mut self) {
         let desired = self.window_mode_allowed.load(Ordering::Acquire);
         if desired == self.window_mode.window_mode_allowed {
             return;
         }
-        if !desired {
-            self.window_mode.stop_window_streams_and_inputs(self.host);
-            let skip_sleep = self.skip_test_hw_sleep();
-            self.window_mode
-                .rescue_windows_before_virtual_display_destroy(skip_sleep);
-            if self.window_mode.window_audio_applied_host_mute {
-                self.restore_host_mute_for_window_audio();
-            }
-            self.window_mode.stop_monitors_and_drop_engine();
+        let was_effective = self.window_mode.is_effectively_allowed();
+        self.window_mode.window_mode_allowed = desired;
+        let now_effective = self.window_mode.is_effectively_allowed();
+        if was_effective && !now_effective {
+            self.teardown_window_mode_live();
         }
-        self.window_mode.apply_window_mode_allowed(
-            desired,
+        self.window_mode.recompute_effective_state(
             self.current_tool_perms.allow_file_transfer,
             self.is_watch_only(),
         );
+        self.sync_stream_b_capabilities();
         self.push_session_display_caps();
+    }
+
+    /// SEC-P0-2：运行期宿主锁屏/解锁对账窗口模式状态：
+    /// - `false -> true`（会话中途锁屏）：执行与 `sync_runtime_window_mode_allowed(false)` 等价的完整退场并推送清零后的 `Capabilities`；
+    /// - `true -> false`（解锁且 `window_mode_allowed == true`）：重算能力位、重建 `WindowDropWorker` 并推送最新 `Capabilities`。
+    pub(in crate::host_bridge) fn reconcile_window_mode_screen_lock(
+        &mut self,
+        screen_locked: bool,
+    ) {
+        if screen_locked == self.window_mode.host_screen_locked {
+            return;
+        }
+        let was_effective = self.window_mode.is_effectively_allowed();
+        self.window_mode.host_screen_locked = screen_locked;
+        let now_effective = self.window_mode.is_effectively_allowed();
+        if was_effective && !now_effective {
+            self.teardown_window_mode_live();
+        }
+        self.window_mode.recompute_effective_state(
+            self.current_tool_perms.allow_file_transfer,
+            self.is_watch_only(),
+        );
+        self.sync_stream_b_capabilities();
+        if was_effective != now_effective {
+            self.push_session_display_caps();
+        }
     }
 }

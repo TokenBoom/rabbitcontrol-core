@@ -117,6 +117,8 @@ pub struct HostSession {
     /// T15：当前生效目标码率（None = 尚无 SetBitrate，取协商值）。
     /// 会话侧自行记账，不查编码线程——编码器在管线线程内。
     current_bitrate: Option<u32>,
+    /// 全屏桌面编码管线当前实际下发的目标码率（用于全屏+窗口双开分账去重与恢复 100%）。
+    desktop_applied_bitrate_bps: Option<u32>,
     /// 最近一次手动指定码率（`BitrateReason::Manual`，供宿主自适应码率同步上限）。
     last_manual_bitrate: Option<u32>,
     /// 手动指定码率单调递增代次（区分用户重复选择同一数值码率的多次显式操作）。
@@ -296,14 +298,16 @@ pub struct HostSession {
     pending_window_idr_acks: Vec<(u8, u64)>,
     /// 因采集不可恢复失效（如 `WindowClosed`）自动停止的窗口流上报队列。
     closed_window_streams: Vec<ClosedWindowStream>,
-    /// 上一次窗口码率周期性重平衡的会话钟时刻（微秒）。
-    last_window_rebalance_us: Option<u64>,
+    /// 上一次窗口码率周期性重平衡的会话钟时刻（u32 回绕微秒）。
+    last_window_rebalance_us: Option<u32>,
     /// 平台注入的单应用窗口输入与 Unicode 文本处理器。
     window_input_handler: Option<Box<dyn WindowInputHandler>>,
-    /// Stream B 是否允许解码 `0x07 TargetWindow`（由能力协商开启）。
+    /// Stream B 是否允许解码 `0x07 TargetWindow`（由能力协商或未显式设定时的处理器注入开启）。
     allow_stream_b_window_events: bool,
-    /// Stream B 是否允许解码 `0x08 UnicodeText`（由能力协商开启）。
+    /// Stream B 是否允许解码 `0x08 UnicodeText`（由能力协商或未显式设定时的处理器注入开启）。
     allow_stream_b_unicode_text: bool,
+    /// 调用方是否已通过 [`HostSession::set_stream_b_capabilities`] 显式设定 Stream B 扩展门控。
+    stream_b_caps_explicit: bool,
     /// Stream B 当前生效的目标窗口 ID（`0` = 全屏桌面，`> 0` = 目标窗口）。
     stream_b_target_window: u32,
 }
@@ -395,6 +399,7 @@ impl HostSession {
             negotiated: None,
             negotiated_bitrate_cap: None,
             current_bitrate: None,
+            desktop_applied_bitrate_bps: None,
             last_manual_bitrate: None,
             last_manual_bitrate_gen: 0,
             last_remote_probe_bitrate: None,
@@ -474,6 +479,7 @@ impl HostSession {
             window_input_handler: None,
             allow_stream_b_window_events: false,
             allow_stream_b_unicode_text: false,
+            stream_b_caps_explicit: false,
             stream_b_target_window: 0,
         }
     }
@@ -783,8 +789,8 @@ impl HostSession {
                     &mut report,
                 );
             }
-            // ③ T20 剪贴板泵（仅 Streaming 态；未启用时空操作、零开销）。
-            if self.clipboard.is_some() {
+            // ③ T20 剪贴板泵（仅 Streaming 且非 watch_only 态；未启用时空操作、零开销）。
+            if self.clipboard.is_some() && !self.is_watch_only() {
                 self.pump_clipboard(u64::from((self.clock)()))?;
             }
         }

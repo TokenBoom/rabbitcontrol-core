@@ -198,6 +198,13 @@ impl HostSession {
         self.bw_probe_pacing_boost = false;
         self.stream_b_target_window = 0;
         self.pending_window_idr_acks.clear();
+        for ws in self.window_streams.values_mut() {
+            ws.last_frame_sent_at = None;
+            ws.last_frame_sent_tx_dropped = 0;
+            ws.last_idr_sent_at = None;
+            ws.deferred_idr_request = false;
+            ws.staggered_idr_at_us = None;
+        }
         self.state = SessionState::Detached;
     }
 
@@ -477,10 +484,13 @@ impl HostSession {
                 }
             }
             for ws in self.window_streams.values_mut() {
-                ws.pipeline.request_idr();
+                ws.last_frame_sent_at = None;
+                ws.last_frame_sent_tx_dropped = 0;
+                ws.last_idr_sent_at = None;
                 ws.deferred_idr_request = false;
                 ws.staggered_idr_at_us = None;
             }
+            self.schedule_window_idrs_on_path_switch();
             self.stream_b_target_window = 0;
             self.pending_window_idr_acks.clear();
             self.rstats.resumes += 1;
@@ -578,6 +588,13 @@ impl HostSession {
         self.bw_probe_pacing_boost = false;
         self.stream_b_target_window = 0;
         self.pending_window_idr_acks.clear();
+        for ws in self.window_streams.values_mut() {
+            ws.last_frame_sent_at = None;
+            ws.last_frame_sent_tx_dropped = 0;
+            ws.last_idr_sent_at = None;
+            ws.deferred_idr_request = false;
+            ws.staggered_idr_at_us = None;
+        }
         self.state = SessionState::Detached;
         Ok(true)
     }

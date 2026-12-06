@@ -163,6 +163,26 @@ pub trait WindowSilentInputRouter: Send {
     fn poll_drag_out_events(&mut self) -> Vec<WindowDragOutEvent> {
         Vec::new()
     }
+
+    /// 更新指定共享窗口的内容区透明阴影裁剪内边距（逻辑点，供静默输入坐标映射校正）。
+    fn set_content_inset(
+        &mut self,
+        _window_id: u32,
+        _left: f64,
+        _top: f64,
+        _right: f64,
+        _bottom: f64,
+    ) {
+    }
+
+    /// 更新窗口模式当前使用的隔离虚拟显示器 ID（`None` 表示已回退物理屏或虚拟屏已销毁）。
+    fn set_virtual_display_id(&mut self, _display_id: Option<u32>) {}
+
+    /// 清理已关闭窗口在输入路由器中的内部缓存状态。
+    fn remove_window_state(&mut self, _window_id: u32) {}
+
+    /// 同步当前允许接收静默输入与拖出监控的共享窗口 ID 集合。
+    fn set_watched_windows(&mut self, _window_ids: &[u32]) {}
 }
 
 /// 独立的远端窗口文件拖出监听句柄（例如基于线程安全 CarbonCore Pasteboard 轮询）。
@@ -304,6 +324,11 @@ pub trait WindowPlatformHooks: Send + Sync {
         Ok(0)
     }
 
+    /// 仅将位于指定虚拟显示器 `display_id` 的共享窗口救回主物理显示器（避免影响并发全屏虚拟屏）。
+    fn rescue_windows_from_virtual_display(&self, _display_id: u32) -> Result<usize, String> {
+        self.rescue_all_windows_to_main()
+    }
+
     /// 创建系统通知横幅与 Dock 未读角标监听句柄。
     fn create_notification_badge_monitor(&self) -> Option<Box<dyn WindowNotificationBadgeMonitor>> {
         None
@@ -328,6 +353,24 @@ pub trait WindowPlatformHooks: Send + Sync {
         _file_path: &Path,
     ) -> Result<(), String> {
         Err("window file drop delivery is not supported on this platform".to_string())
+    }
+
+    /// 将经 `WindowDropEngine` 落盘完成的本地临时文件注入/拖放到指定远端窗口，
+    /// 并透传经校验的原始文件名（避免 `.part` 临时文件名暴露给宿主机目标应用）。
+    fn deliver_dropped_file_to_window_named(
+        &self,
+        window_id: u32,
+        x: f32,
+        y: f32,
+        temp_path: &Path,
+        _original_filename: &str,
+    ) -> Result<(), String> {
+        self.deliver_dropped_file_to_window(
+            window_id,
+            x.round() as i32,
+            y.round() as i32,
+            temp_path,
+        )
     }
 }
 

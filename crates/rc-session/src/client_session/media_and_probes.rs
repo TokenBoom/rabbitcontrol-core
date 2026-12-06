@@ -204,8 +204,8 @@ impl ClientSession {
                 self.recovery_pending_since_us = None;
             }
         }
-        // T20 剪贴板泵（仅 Streaming 态；未启用时空操作、零开销）。
-        if self.clipboard.is_some() {
+        // T20 剪贴板泵（仅 Streaming 且非只读观看态；未启用时空操作、零开销）。
+        if self.clipboard.is_some() && !self.is_watch_only() {
             self.pump_clipboard(u64::from(now))?;
         }
         Ok(())

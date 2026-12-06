@@ -754,6 +754,7 @@ impl SessionLoopCtx<'_> {
         if paused {
             self.still_refine.on_input_event();
             self.host.pause_media();
+            self.sync_window_audio_and_mute();
             if !self.host.has_active_media() {
                 self.audio_mgr.pause(&mut self.audio_silence_gate);
             }
@@ -788,14 +789,13 @@ impl SessionLoopCtx<'_> {
                             self.pending_display_tx.push_transient(dp);
                         }
                     }
-                    let screen_state = (
-                        crate::platform::is_screen_locked(),
-                        self.host.is_capture_suspended(),
-                    );
+                    let screen_state =
+                        (self.query_screen_locked(), self.host.is_capture_suspended());
                     if let Some(ref probe) = self.sys_probe {
                         probe.sync_screen_locked(screen_state.0);
                         probe.set_capture_suspended(screen_state.1);
                     }
+                    self.reconcile_window_mode_screen_lock(screen_state.0);
                     if let Some(sp) =
                         display_ctrl::encode_display_ctrl(&DisplayControlMsg::HostScreenState {
                             locked: screen_state.0,
@@ -806,6 +806,7 @@ impl SessionLoopCtx<'_> {
                     }
                     self.last_reported_screen_state = Some(screen_state);
                     self.last_screen_state_check = Instant::now();
+                    self.sync_window_audio_and_mute();
                     self.audio_mgr.resume(&mut self.audio_silence_gate);
                     if was_paused {
                         self.last_cursor_visible = None;

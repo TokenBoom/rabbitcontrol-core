@@ -195,6 +195,16 @@ impl Transport for SwitchableTransport {
         self.active.notify_fec_recovered(header);
     }
 
+    fn reset_layer(&self, layer_id: u8) {
+        self.active.reset_layer(layer_id);
+        if let Some(ref cand) = self.candidate {
+            cand.reset_layer(layer_id);
+        }
+        if let Some((ref old, _)) = self.draining_old {
+            old.reset_layer(layer_id);
+        }
+    }
+
     fn tx_diag_snapshot(&self) -> rc_net::TransportTxDiag {
         self.active.tx_diag_snapshot()
     }

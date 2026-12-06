@@ -13,13 +13,14 @@
 #![deny(unsafe_code)]
 
 mod dispatch;
+mod platform_ops;
 mod poll_and_audio;
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rc_session::{HostSession, WindowInputHandler, MAX_WINDOW_STREAMS};
 
@@ -33,6 +34,8 @@ use crate::window_platform::{
     WindowPlatformHooks, WindowSilentInputRouter, WindowTopologyMonitor,
 };
 
+use self::platform_ops::{PlatformOpsReq, WindowPlatformOpsWorker};
+
 #[cfg(test)]
 pub(in crate::host_bridge) type TestWindowCaptureFactory = Arc<
     dyn Fn(
@@ -44,7 +47,7 @@ pub(in crate::host_bridge) type TestWindowCaptureFactory = Arc<
 >;
 
 /// 迁窗至虚拟屏后救回主屏等待 WindowServer 完成重排的短等时长（100ms）。
-const VIRTUAL_DISPLAY_RESCUE_WAIT: Duration = Duration::from_millis(100);
+pub(in crate::host_bridge) const VIRTUAL_DISPLAY_RESCUE_WAIT: Duration = Duration::from_millis(100);
 
 /// 根据被控端配置开关与平台钩子推导权威窗口能力位（`window_mode_allowed == false` 时强制清零）。
 pub(in crate::host_bridge) fn compute_host_window_caps(
@@ -72,13 +75,14 @@ pub(in crate::host_bridge) fn compute_host_window_caps(
 
 /// 桥接 `HostSession::WindowInputHandler` 与平台 [`WindowSilentInputRouter`] 的纵深安全适配器。
 ///
-/// 每次注入前原子校验 `enabled && !watch_only`；关窗/不存在窗口由底层路由器静默返回 `Ok(())`，
-/// 绝不向 `HostSession::tick` 冒泡错误拆断整条连接（C-P1-3）。
+/// 每次注入前原子校验 `enabled && !watch_only && window_id ∈ allowed_window_ids`；
+/// 关窗/未共享窗口静默忽略返回 `Ok(())`，绝不向 `HostSession::tick` 冒泡错误拆断整条连接（C-P1-3 / SEC-P1-2）。
 pub(super) struct HostWindowInputBridge {
     router: Arc<Mutex<Box<dyn WindowSilentInputRouter>>>,
     enabled: Arc<AtomicBool>,
     watch_only: Arc<AtomicBool>,
     user_interacted: Arc<AtomicBool>,
+    allowed_window_ids: Arc<RwLock<HashSet<u32>>>,
 }
 
 impl WindowInputHandler for HostWindowInputBridge {
@@ -86,6 +90,11 @@ impl WindowInputHandler for HostWindowInputBridge {
         if window_id == 0
             || !self.enabled.load(Ordering::Acquire)
             || self.watch_only.load(Ordering::Acquire)
+            || !self
+                .allowed_window_ids
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&window_id)
         {
             return;
         }
@@ -99,6 +108,11 @@ impl WindowInputHandler for HostWindowInputBridge {
             || text.is_empty()
             || !self.enabled.load(Ordering::Acquire)
             || self.watch_only.load(Ordering::Acquire)
+            || !self
+                .allowed_window_ids
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&window_id)
         {
             return;
         }
@@ -131,8 +145,10 @@ impl Default for WindowAudioControlState {
 /// 被控端会话级单应用窗口模式运行态。
 pub(in crate::host_bridge) struct HostWindowModeState {
     pub(super) window_mode_allowed: bool,
+    pub(super) host_screen_locked: bool,
     pub(super) hooks: Option<Arc<dyn WindowPlatformHooks>>,
     pub(super) effective_caps: WindowModeCapabilities,
+    pub(super) peer_caps_received: bool,
     pub(super) peer_supports_window_mode: bool,
     pub(super) peer_supports_unicode_text_input: bool,
     pub(super) peer_supports_window_file_drop: bool,
@@ -140,6 +156,7 @@ pub(in crate::host_bridge) struct HostWindowModeState {
     pub(super) enabled_flag: Arc<AtomicBool>,
     pub(super) watch_only_flag: Arc<AtomicBool>,
     pub(super) user_interacted_flag: Arc<AtomicBool>,
+    pub(super) allowed_window_ids: Arc<RwLock<HashSet<u32>>>,
     pub(super) input_router: Option<Arc<Mutex<Box<dyn WindowSilentInputRouter>>>>,
     pub(super) input_handler_registered: bool,
 
@@ -150,6 +167,10 @@ pub(in crate::host_bridge) struct HostWindowModeState {
     pub(super) window_drop: WindowDropWorker,
     pub(super) pending_window_drop_in: VecDeque<Vec<u8>>,
     pub(super) pending_window_drop_tx: VecDeque<Vec<u8>>,
+
+    pub(super) platform_ops_gen: Arc<AtomicU64>,
+    platform_ops: Option<WindowPlatformOpsWorker>,
+    pub(super) in_flight_live_icons: HashSet<u32>,
 
     pub(super) tracked_apps: BTreeSet<String>,
     pub(super) app_pid_hints: HashMap<String, u32>,
@@ -163,6 +184,8 @@ pub(in crate::host_bridge) struct HostWindowModeState {
 
     pub(super) display_scheme: WindowDisplaySchemeMode,
     pub(super) window_virtual_display_id: Option<u32>,
+    pub(super) pending_vd_destroy: Option<(u32, Instant)>,
+    pub(super) vd_rescue_not_before: Option<Instant>,
     pub(super) migrated_to_virtual_display: bool,
 
     pub(super) audio_ctrl: WindowAudioControlState,
@@ -202,17 +225,25 @@ impl HostWindowModeState {
         let effective_caps = compute_host_window_caps(window_mode_allowed, hooks.as_deref());
         let drop_allowed =
             effective_caps.supports_window_file_drop && allow_file_transfer && !initial_watch_only;
-        let window_drop = WindowDropWorker::spawn_with_delivery(drop_allowed, hooks.clone());
+        let allowed_window_ids = Arc::new(RwLock::new(HashSet::new()));
+        let window_drop = WindowDropWorker::spawn_with_delivery_and_scope(
+            drop_allowed,
+            hooks.clone(),
+            Arc::clone(&allowed_window_ids),
+        );
         Self {
             window_mode_allowed,
+            host_screen_locked: false,
             hooks,
             effective_caps,
+            peer_caps_received: false,
             peer_supports_window_mode: false,
             peer_supports_unicode_text_input: false,
             peer_supports_window_file_drop: false,
             enabled_flag: Arc::new(AtomicBool::new(effective_caps.supports_window_mode)),
             watch_only_flag: Arc::new(AtomicBool::new(initial_watch_only)),
             user_interacted_flag: Arc::new(AtomicBool::new(false)),
+            allowed_window_ids,
             input_router: None,
             input_handler_registered: false,
             topology_monitor: None,
@@ -221,6 +252,9 @@ impl HostWindowModeState {
             window_drop,
             pending_window_drop_in: VecDeque::new(),
             pending_window_drop_tx: VecDeque::new(),
+            platform_ops_gen: Arc::new(AtomicU64::new(1)),
+            platform_ops: None,
+            in_flight_live_icons: HashSet::new(),
             tracked_apps: BTreeSet::new(),
             app_pid_hints: HashMap::new(),
             window_to_stream: HashMap::new(),
@@ -232,6 +266,8 @@ impl HostWindowModeState {
             sent_live_icon_hashes: HashMap::new(),
             display_scheme: WindowDisplaySchemeMode::PhysicalScreen,
             window_virtual_display_id: None,
+            pending_vd_destroy: None,
+            vd_rescue_not_before: None,
             migrated_to_virtual_display: false,
             audio_ctrl: WindowAudioControlState::default(),
             window_audio_applied_host_mute: false,
@@ -242,38 +278,189 @@ impl HostWindowModeState {
         }
     }
 
-    /// 返回当前生效的 6 项窗口能力位（`window_mode_allowed == false` 时全为 `false`/`0`）。
+    /// 返回当前生效的 6 项窗口能力位（`window_mode_allowed == false` 或锁屏时全为 `false`/`0`）。
     #[inline]
     pub(in crate::host_bridge) const fn capabilities(&self) -> WindowModeCapabilities {
         self.effective_caps
     }
 
-    /// 当前宿主是否允许并支持单应用窗口模式。
+    /// 当前宿主是否允许且未锁屏、并支持单应用窗口模式。
     #[inline]
     pub(in crate::host_bridge) const fn is_enabled(&self) -> bool {
-        self.window_mode_allowed && self.effective_caps.supports_window_mode
+        self.window_mode_allowed
+            && !self.host_screen_locked
+            && self.effective_caps.supports_window_mode
     }
 
-    /// 运行期更新 `window_mode_allowed` 开关并重算权威能力位与拖放权限（从关闭切回开启时自动重建已停机的后台拖放工作线程）。
-    pub(in crate::host_bridge) fn apply_window_mode_allowed(
+    /// 返回当前是否同时满足策略允许与宿主已解锁。
+    #[inline]
+    pub(in crate::host_bridge) const fn is_effectively_allowed(&self) -> bool {
+        self.window_mode_allowed && !self.host_screen_locked
+    }
+
+    /// 在会话启动阶段应用初始锁屏态（锁屏时立即清零能力位并停用拖放）。
+    pub(in crate::host_bridge) fn apply_initial_screen_locked(
         &mut self,
-        allowed: bool,
+        screen_locked: bool,
         allow_file_transfer: bool,
         watch_only: bool,
     ) {
-        self.window_mode_allowed = allowed;
-        self.effective_caps = compute_host_window_caps(allowed, self.hooks.as_deref());
+        self.host_screen_locked = screen_locked;
+        if screen_locked {
+            self.effective_caps = WindowModeCapabilities::default();
+            self.enabled_flag.store(false, Ordering::Release);
+            self.pending_window_drop_in.clear();
+            self.pending_window_drop_tx.clear();
+            self.window_drop.shutdown();
+        } else {
+            self.recompute_effective_state(allow_file_transfer, watch_only);
+        }
+    }
+
+    /// 运行期根据当前 `(window_mode_allowed, host_screen_locked)` 重算权威能力位与拖放线程状态。
+    pub(in crate::host_bridge) fn recompute_effective_state(
+        &mut self,
+        allow_file_transfer: bool,
+        watch_only: bool,
+    ) {
+        let eff_allowed = self.is_effectively_allowed();
+        self.effective_caps = compute_host_window_caps(eff_allowed, self.hooks.as_deref());
         self.enabled_flag
             .store(self.effective_caps.supports_window_mode, Ordering::Release);
         let drop_allowed = self.effective_drop_allowed(allow_file_transfer, watch_only);
-        if allowed && !self.window_drop.is_running() {
+        if eff_allowed && !self.window_drop.is_running() {
             self.pending_window_drop_in.clear();
             self.pending_window_drop_tx.clear();
-            self.window_drop =
-                WindowDropWorker::spawn_with_delivery(drop_allowed, self.hooks.clone());
+            self.window_drop = WindowDropWorker::spawn_with_delivery_and_scope(
+                drop_allowed,
+                self.hooks.clone(),
+                Arc::clone(&self.allowed_window_ids),
+            );
         } else {
             self.sync_drop_permissions(allow_file_transfer, watch_only);
         }
+    }
+
+    /// 同步共享窗口白名单 `allowed_window_ids = keys(window_to_app) ∪ keys(window_to_stream)`。
+    pub(super) fn sync_allowed_window_ids(&self) {
+        let mut next: HashSet<u32> =
+            HashSet::with_capacity(self.window_to_app.len().max(self.window_to_stream.len()));
+        next.extend(self.window_to_app.keys().copied());
+        next.extend(self.window_to_stream.keys().copied());
+        *self
+            .allowed_window_ids
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = next;
+    }
+
+    /// 检查 `window_id` 是否属于当前会话已共享的窗口白名单（SEC-P1-2）。
+    #[inline]
+    pub(super) fn is_window_allowed(&self, window_id: u32) -> bool {
+        window_id != 0
+            && self
+                .allowed_window_ids
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&window_id)
+    }
+
+    /// 读取当前后台只读平台查询代次。
+    #[inline]
+    pub(super) fn current_platform_ops_gen(&self) -> u64 {
+        self.platform_ops_gen.load(Ordering::Acquire)
+    }
+
+    /// 递进后台只读平台查询代次并清空在途动态图标去重表，使任何在途陈旧结果在回流时被丢弃。
+    pub(super) fn bump_platform_ops_gen(&mut self) {
+        let next = self
+            .platform_ops_gen
+            .load(Ordering::Acquire)
+            .wrapping_add(1)
+            .max(1);
+        self.platform_ops_gen.store(next, Ordering::Release);
+        self.in_flight_live_icons.clear();
+    }
+
+    /// 懒启动后台只读平台查询工作线程并提交请求；若通道已断开则清除句柄以便后续重建。
+    fn submit_platform_op(&mut self, req: PlatformOpsReq) -> bool {
+        if self.platform_ops.is_none() {
+            let Some(hooks) = self.hooks.as_ref().map(Arc::clone) else {
+                return false;
+            };
+            self.platform_ops =
+                WindowPlatformOpsWorker::spawn(hooks, Arc::clone(&self.platform_ops_gen));
+        }
+        let Some(ref worker) = self.platform_ops else {
+            return false;
+        };
+        match worker.try_submit(req) {
+            Ok(()) => true,
+            Err(mpsc::TrySendError::Full(_)) => false,
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                self.platform_ops = None;
+                false
+            }
+        }
+    }
+
+    /// 通知静默输入路由器当前隔离虚拟显示器 ID 变更。
+    pub(super) fn notify_router_virtual_display_id(&self, display_id: Option<u32>) {
+        if let Some(ref router) = self.input_router {
+            router
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_virtual_display_id(display_id);
+        }
+    }
+
+    /// 通知静默输入路由器清理指定已关闭窗口的内部缓存状态。
+    pub(super) fn notify_router_remove_window(&self, window_id: u32) {
+        if let Some(ref router) = self.input_router {
+            router
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove_window_state(window_id);
+        }
+    }
+
+    /// 通知静默输入路由器同步当前共享窗口 ID 集合。
+    pub(super) fn notify_router_watched_windows(&self, window_ids: &[u32]) {
+        if let Some(ref router) = self.input_router {
+            router
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_watched_windows(window_ids);
+        }
+    }
+
+    /// 将像素级 [`WindowContentInset`] 换算为四边逻辑内边距 `(left, top, right, bottom)` 并同步至静默输入路由器。
+    pub(super) fn notify_router_content_inset(
+        &self,
+        window_id: u32,
+        inset: WindowContentInset,
+        item: Option<&WindowTopologyItem>,
+    ) {
+        let Some(ref router) = self.input_router else {
+            return;
+        };
+        let scale = item.map_or(1.0_f64, |w| f64::from(w.scale_factor_f32().clamp(1.0, 4.0)));
+        let left = f64::from(inset.x) / scale;
+        let top = f64::from(inset.y) / scale;
+        let (right, bottom) = match item {
+            Some(w) if w.rel_w > 0 && w.rel_h > 0 && inset.width > 0 && inset.height > 0 => {
+                let cw = f64::from(inset.width) / scale;
+                let ch = f64::from(inset.height) / scale;
+                (
+                    (f64::from(w.rel_w) - left - cw).max(0.0),
+                    (f64::from(w.rel_h) - top - ch).max(0.0),
+                )
+            }
+            _ => (0.0, 0.0),
+        };
+        router
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_content_inset(window_id, left, top, right, bottom);
     }
 
     /// 计算当前共享应用的有效音频 PID 升序去重集合（`tracked_app_pids ∪ app_pid_hints`）。
@@ -302,6 +489,7 @@ impl HostWindowModeState {
     ) -> bool {
         self.is_enabled()
             && self.effective_caps.supports_window_file_drop
+            && (!self.peer_caps_received || self.peer_supports_window_file_drop)
             && allow_file_transfer
             && !watch_only
     }
@@ -315,6 +503,7 @@ impl HostWindowModeState {
         let prev = self.watch_only_flag.swap(watch_only, Ordering::AcqRel);
         if watch_only && !prev {
             self.release_held_inputs(None);
+            self.bump_platform_ops_gen();
         }
         self.sync_drop_permissions(allow_file_transfer, watch_only);
     }
@@ -348,7 +537,7 @@ impl HostWindowModeState {
     }
 
     /// 释放指定窗口或全部窗口的已按住键鼠（防关窗/断连/切观看态卡键）。
-    pub(super) fn release_held_inputs(&mut self, window_id: Option<u32>) {
+    pub(in crate::host_bridge) fn release_held_inputs(&mut self, window_id: Option<u32>) {
         if let Some(ref router) = self.input_router {
             router
                 .lock()
@@ -363,6 +552,19 @@ impl HostWindowModeState {
         host: &mut HostSession,
     ) {
         self.release_held_inputs(None);
+        let closing_wids: Vec<u32> = self
+            .window_to_stream
+            .keys()
+            .chain(self.window_to_app.keys())
+            .copied()
+            .collect();
+        if let Some(ref router) = self.input_router {
+            let mut guard = router.lock().unwrap_or_else(|e| e.into_inner());
+            for wid in closing_wids {
+                guard.remove_window_state(wid);
+            }
+            guard.set_watched_windows(&[]);
+        }
         if self.input_handler_registered {
             host.clear_window_input_handler();
             self.input_handler_registered = false;
@@ -371,6 +573,10 @@ impl HostWindowModeState {
         self.window_to_stream.clear();
         self.stream_to_window.clear();
         self.window_to_app.clear();
+        self.allowed_window_ids
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.cached_topology.clear();
         self.tracked_apps.clear();
         self.sent_live_icon_hashes.clear();
@@ -381,24 +587,48 @@ impl HostWindowModeState {
             .clear();
     }
 
-    /// 退场阶段 3：在销毁任何虚拟显示器之前，无条件救回全部共享窗口至主物理显示器（若曾迁窗则短等 100ms）。
+    /// 终局退场阶段 3：在销毁虚拟显示器之前救回全部共享窗口至主物理显示器（仅在终局退场允许同步等待）。
     pub(in crate::host_bridge) fn rescue_windows_before_virtual_display_destroy(
         &mut self,
         skip_sleep: bool,
     ) {
-        if let Some(ref hooks) = self.hooks {
-            let _ = hooks.rescue_all_windows_to_main();
+        let inherited_deadline = self.vd_rescue_not_before.take();
+        if let Some((vdid, deadline)) = self.pending_vd_destroy.take() {
+            if !skip_sleep {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if !rem.is_zero() {
+                    thread::sleep(rem);
+                }
+            }
+            let _ = vdid;
         }
-        if self.migrated_to_virtual_display && !skip_sleep {
-            thread::sleep(VIRTUAL_DISPLAY_RESCUE_WAIT);
+        let active_vdid = self.window_virtual_display_id.take();
+        if let Some(ref hooks) = self.hooks {
+            if let Some(vdid) = active_vdid {
+                let _ = hooks.rescue_windows_from_virtual_display(vdid);
+            } else if self.migrated_to_virtual_display {
+                let _ = hooks.rescue_all_windows_to_main();
+            }
+        }
+        self.notify_router_virtual_display_id(None);
+        if !skip_sleep {
+            if self.migrated_to_virtual_display {
+                thread::sleep(VIRTUAL_DISPLAY_RESCUE_WAIT);
+            } else if let Some(deadline) = inherited_deadline {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if !rem.is_zero() {
+                    thread::sleep(rem);
+                }
+            }
         }
         self.migrated_to_virtual_display = false;
-        self.window_virtual_display_id = None;
         self.display_scheme = WindowDisplaySchemeMode::PhysicalScreen;
     }
 
-    /// 退场阶段 5：停止所有窗口监控器并取消/清理 `WindowDropEngine` 全部未完成临时文件。
+    /// 退场阶段 5：停止所有窗口监控器、后台平台查询线程并取消/清理 `WindowDropEngine` 全部未完成临时文件。
     pub(in crate::host_bridge) fn stop_monitors_and_drop_engine(&mut self) {
+        self.bump_platform_ops_gen();
+        self.platform_ops = None;
         if let Some(mut mon) = self.topology_monitor.take() {
             mon.stop();
         }
@@ -417,23 +647,33 @@ impl HostWindowModeState {
         self.last_reconciled_system_mute_target = false;
     }
 
-    /// 在 `Detached::Replaced` 后将状态重置为干净新会话（保留允许开关与平台钩子）。
+    /// 在 `Detached::Replaced` 后将状态重置为干净新会话（单次重建 `WindowDropWorker`，避免连启两次）。
     pub(in crate::host_bridge) fn reset_for_new_session(
         &mut self,
+        allowed: bool,
+        host_screen_locked: bool,
         allow_file_transfer: bool,
         watch_only: bool,
     ) {
+        self.window_mode_allowed = allowed;
+        self.host_screen_locked = host_screen_locked;
+        self.peer_caps_received = false;
         self.peer_supports_window_mode = false;
         self.peer_supports_unicode_text_input = false;
         self.peer_supports_window_file_drop = false;
+        self.vd_rescue_not_before = None;
         self.topology_revision = 0;
         self.app_pid_hints.clear();
+        self.allowed_window_ids
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.bump_platform_ops_gen();
         self.last_reconciled_system_mute_target = false;
         self.watch_only_flag.store(watch_only, Ordering::Release);
         self.user_interacted_flag.store(false, Ordering::Release);
-        let drop_allowed = self.effective_drop_allowed(allow_file_transfer, watch_only);
         self.pending_window_drop_in.clear();
         self.pending_window_drop_tx.clear();
-        self.window_drop = WindowDropWorker::spawn_with_delivery(drop_allowed, self.hooks.clone());
+        self.recompute_effective_state(allow_file_transfer, watch_only);
     }
 }

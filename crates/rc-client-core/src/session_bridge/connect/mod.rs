@@ -347,6 +347,7 @@ impl ConnectEnv<'_> {
             client.enable_clipboard(Box::new(ToggleableClipboardBackend::new(
                 cb,
                 Arc::clone(&self.clipboard_enabled_flag),
+                Arc::clone(&self.live_watch_only),
             )));
         }
 
@@ -560,6 +561,7 @@ fn connect_direct_ip_session(
         client.enable_clipboard(Box::new(ToggleableClipboardBackend::new(
             cb,
             Arc::clone(&env.clipboard_enabled_flag),
+            Arc::clone(&env.live_watch_only),
         )));
     }
 

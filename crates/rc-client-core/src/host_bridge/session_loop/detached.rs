@@ -25,10 +25,14 @@ use super::super::types::{ActiveControllerPeerHints, HostTransportKind};
 use super::{HostMouseMode, LoopControl, SessionLoopCtx};
 
 impl SessionLoopCtx<'_> {
-    pub(super) fn step_detached(
+    pub(in crate::host_bridge) fn step_detached(
         &mut self,
         busy_lan_worker: Option<&BusyLanRejectWorker>,
     ) -> LoopControl {
+        if !self.detached_window_inputs_released {
+            self.window_mode.release_held_inputs(None);
+            self.detached_window_inputs_released = true;
+        }
         if let Some(ref probe) = self.sys_probe {
             probe.set_cursor_active(false);
             probe.invalidate_cursor_cache();
@@ -129,12 +133,18 @@ impl SessionLoopCtx<'_> {
         }
     }
 
-    fn on_detached_resumed(&mut self) {
+    pub(in crate::host_bridge) fn on_detached_resumed(&mut self) {
         self.epoch_reanchored_in_detached = false;
         self.detached_caps_calibrated = false;
+        self.detached_window_inputs_released = false;
         self.host.reset_clipboard_epoch();
         self.last_busy = true;
         self.pending_display_tx.clear();
+        self.window_mode.pending_window_drop_in.clear();
+        self.window_mode.pending_window_drop_tx.clear();
+        self.window_mode
+            .window_drop
+            .cancel_all("connection interrupted");
         self.still_refine.on_input_event();
         self.compute_bwe
             .reset_for_stream_change(process_monotonic_ms(), false);
@@ -170,14 +180,12 @@ impl SessionLoopCtx<'_> {
         );
         self.pending_update_tx
             .enqueue(&ver_msg, self.host.authenticated_owner().is_some());
-        let resumed_screen_state = (
-            crate::platform::is_screen_locked(),
-            self.host.is_capture_suspended(),
-        );
+        let resumed_screen_state = (self.query_screen_locked(), self.host.is_capture_suspended());
         if let Some(ref probe) = self.sys_probe {
             probe.sync_screen_locked(resumed_screen_state.0);
             probe.set_capture_suspended(resumed_screen_state.1);
         }
+        self.reconcile_window_mode_screen_lock(resumed_screen_state.0);
         self.terminal_lock_gate
             .on_screen_lock_observed(resumed_screen_state.0);
         // 断线恢复后无条件重发一次最新状态（含 `(false, false)`），避免对端卡死在断线前收到的锁屏/挂起提示。
@@ -200,6 +208,9 @@ impl SessionLoopCtx<'_> {
             self.current_tool_perms.allow_file_transfer,
             self.is_watch_only(),
         );
+        if self.window_mode.is_enabled() || self.window_mode.topology_revision > 0 {
+            self.emit_cached_topology_update();
+        }
         if !self.current_tool_perms.allow_file_transfer {
             self.pending_file_in.clear();
             self.pending_file_tx.clear();
@@ -221,6 +232,7 @@ impl SessionLoopCtx<'_> {
         // 且被控端 8s 失活看门狗与刷新基准以新纪元零点起算。
         self.epoch_reanchored_in_detached = false;
         self.detached_caps_calibrated = false;
+        self.detached_window_inputs_released = false;
         self.session_started_at = Instant::now();
         if !factory_consumed_reanchor {
             if let Some(anchor) = self.clock_anchor {
@@ -298,6 +310,7 @@ impl SessionLoopCtx<'_> {
         self.last_busy = true;
         self.host.reset_clipboard_epoch();
         self.audio_muted = false;
+        self.explicit_host_muted = false;
         self.audio_silence_gate.reset();
         self.audio_seq = 0;
         self.audio_mgr.resume(&mut self.audio_silence_gate);
@@ -405,15 +418,13 @@ impl SessionLoopCtx<'_> {
         } else {
             None
         };
-        let replaced_screen_state = (
-            crate::platform::is_screen_locked(),
-            self.host.is_capture_suspended(),
-        );
+        let replaced_screen_state = (self.query_screen_locked(), self.host.is_capture_suspended());
         if let Some(ref probe) = self.sys_probe {
             probe.sync_screen_locked(replaced_screen_state.0);
             probe.set_capture_suspended(replaced_screen_state.1);
             probe.invalidate_cursor_cache();
         }
+        self.reconcile_window_mode_screen_lock(replaced_screen_state.0);
         if let Some(payload) =
             display_ctrl::encode_display_ctrl(&DisplayControlMsg::HostScreenState {
                 locked: replaced_screen_state.0,

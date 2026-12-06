@@ -11,7 +11,7 @@
 //!   `on_set_bitrate(total_bps)`，降码 ≥15% 立即下发。
 
 use std::sync::atomic::AtomicU64;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, OnceLock};
 use std::time::Duration;
 
 use rc_capture::{CaptureBackend, InvalidationReason};
@@ -46,8 +46,43 @@ pub const WINDOW_BITRATE_CHANGE_THRESHOLD_PCT: u64 = 15;
 /// 路径热切换后多窗错峰触发 IDR 的单窗步进间隔（微秒，40ms）。
 const PATH_SWITCH_WINDOW_IDR_STAGGER_US: u32 = 40_000;
 
-/// 窗口码率周期性活跃态重平衡间隔（微秒，250ms）。
-const WINDOW_BITRATE_REBALANCE_INTERVAL_US: u64 = 250_000;
+/// 窗口码率周期性活跃态重平衡间隔（u32 回绕微秒，250ms）。
+const WINDOW_BITRATE_REBALANCE_INTERVAL_US: u32 = 250_000;
+
+/// 后台共享窗口管线回收队列容量（有界防 OOM 与无限线程泄漏）。
+const WINDOW_PIPELINE_REAPER_QUEUE_CAP: usize = 64;
+
+static WINDOW_PIPELINE_REAPER_TX: OnceLock<mpsc::SyncSender<HostPipeline>> = OnceLock::new();
+
+fn window_pipeline_reaper_tx() -> &'static mpsc::SyncSender<HostPipeline> {
+    WINDOW_PIPELINE_REAPER_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<HostPipeline>(WINDOW_PIPELINE_REAPER_QUEUE_CAP);
+        let _ = std::thread::Builder::new()
+            .name("rc-win-pipe-reaper".to_string())
+            .spawn(move || {
+                for mut pipeline in rx {
+                    // 严格遵循先停编码器再停采集流的停机顺序，绝不调用 `stop_capture()` 先于 `shutdown()`；
+                    // `catch_unwind` 隔离单条管线析构 panic，避免共享后台回收线程死亡。
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                        pipeline.shutdown();
+                        drop(pipeline);
+                    }));
+                }
+            });
+        tx
+    })
+}
+
+/// 将已移除的窗口管线交由共享有界后台回收线程异步停机释放，避免在媒体主循环同步阻塞 1.5–3s。
+fn reap_window_pipeline_async(pipeline: HostPipeline) {
+    if let Err(err) = window_pipeline_reaper_tx().try_send(pipeline) {
+        let mut pipeline = match err {
+            mpsc::TrySendError::Full(p) | mpsc::TrySendError::Disconnected(p) => p,
+        };
+        pipeline.shutdown();
+        drop(pipeline);
+    }
+}
 
 /// 静屏看门狗抑制阈值（微秒，与全屏一致）。
 const WINDOW_STATIC_WATCHDOG_SUPPRESS_US: u32 = 450_000;
@@ -150,12 +185,21 @@ impl WindowBitrateAllocator {
     }
 
     /// 判定窗口在 `now_us` 时刻是否处于近 1.5s 活跃期内（`None` 表示刚打开视为活跃）。
+    ///
+    /// 对 32 位回绕会话钟使用 [`u32::wrapping_sub`] 计算模差，彻底修复 ~71.58 分钟回绕后
+    /// 静帧窗口被永久误判为活跃的问题；若调用方传入完整 64 位单调时间戳（高 32 位非零），
+    /// 自动回退精确 64 位差值比较。
     #[must_use]
     pub fn is_window_active(last_active_us: Option<u64>, now_us: u64) -> bool {
         match last_active_us {
             None => true,
             Some(last) => {
-                now_us < last || now_us.saturating_sub(last) <= WINDOW_BITRATE_ACTIVE_WINDOW_US
+                if (now_us >> 32) == 0 && (last >> 32) == 0 {
+                    let elapsed = (now_us as u32).wrapping_sub(last as u32);
+                    u64::from(elapsed) <= WINDOW_BITRATE_ACTIVE_WINDOW_US
+                } else {
+                    now_us >= last && now_us - last <= WINDOW_BITRATE_ACTIVE_WINDOW_US
+                }
             }
         }
     }
@@ -288,7 +332,8 @@ pub(super) struct HostWindowStream {
     pub(super) height: u32,
     pub(super) is_floating_popover: bool,
     pub(super) current_bitrate_bps: u32,
-    pub(super) last_active_us: Option<u64>,
+    pub(super) last_active_us: Option<u32>,
+    pub(super) is_idle: bool,
     pub(super) last_sent_frame_seq: Option<u64>,
     pub(super) last_idr_frame_seq: Option<u64>,
     pub(super) last_idr_sent_at: Option<u32>,
@@ -322,11 +367,19 @@ impl HostSession {
     /// 注入单应用窗口输入与 Unicode 文本处理器（平台层实现）。
     pub fn set_window_input_handler(&mut self, handler: Box<dyn WindowInputHandler>) {
         self.window_input_handler = Some(handler);
+        if !self.stream_b_caps_explicit {
+            self.allow_stream_b_window_events = true;
+            self.allow_stream_b_unicode_text = true;
+        }
     }
 
     /// 移除已注入的单应用窗口输入处理器。
     pub fn clear_window_input_handler(&mut self) {
         self.window_input_handler = None;
+        if !self.stream_b_caps_explicit {
+            self.allow_stream_b_window_events = false;
+            self.allow_stream_b_unicode_text = false;
+        }
     }
 
     /// 设置 Stream B 扩展事件协商门控（`allow_window_events` 控制 `0x07 TargetWindow`，
@@ -336,6 +389,7 @@ impl HostSession {
         allow_window_events: bool,
         allow_unicode_text: bool,
     ) {
+        self.stream_b_caps_explicit = true;
         self.allow_stream_b_window_events = allow_window_events;
         self.allow_stream_b_unicode_text = allow_unicode_text;
     }
@@ -413,6 +467,66 @@ impl HostSession {
         self.open_window_stream_inner(cfg, pcfg, capture, encoder)
     }
 
+    /// 按当前运行模式将连接总码率 `total_bps` 切分为 `(desktop_bps, window_bps)`，
+    /// 严格保证 `desktop_bps + window_bps <= total_bps`（消除全屏+窗口双开 200% 超配）。
+    pub(super) fn split_desktop_and_window_budget(&self, total_bps: u32) -> (u32, u32) {
+        if total_bps == 0 {
+            return (0, 0);
+        }
+        if self.window_streams.is_empty() {
+            return (total_bps, 0);
+        }
+        if self.media_paused || self.pipeline.is_none() {
+            return (0, total_bps);
+        }
+        if total_bps == 1 {
+            return (1, 0);
+        }
+        let desktop_bps = total_bps / 2;
+        let window_bps = total_bps - desktop_bps;
+        (desktop_bps, window_bps)
+    }
+
+    /// 当前全屏桌面管线实际生效的码率份额（bps；全屏与窗口同时活跃时为切分后份额）。
+    pub fn desktop_effective_bitrate_bps(&self) -> u32 {
+        if self.media_paused || self.pipeline.is_none() {
+            return 0;
+        }
+        self.desktop_applied_bitrate_bps.unwrap_or_else(|| {
+            self.split_desktop_and_window_budget(self.current_bitrate_bps())
+                .0
+        })
+    }
+
+    /// 同步全屏桌面编码管线的生效码率份额（打开/关闭窗口流或暂停/恢复桌面时调用，避免 200% 超配或滞留半速）。
+    pub(super) fn sync_desktop_bitrate_for_budget(&mut self, force_manual: bool) {
+        if self.media_paused || self.pipeline.is_none() {
+            self.desktop_applied_bitrate_bps = None;
+            return;
+        }
+        let total_bps = self.current_bitrate_bps();
+        if total_bps == 0 {
+            return;
+        }
+        let (desktop_bps, _) = self.split_desktop_and_window_budget(total_bps);
+        if desktop_bps == 0 {
+            return;
+        }
+        if !force_manual && self.desktop_applied_bitrate_bps == Some(desktop_bps) {
+            return;
+        }
+        if let Some(pipeline) = self.pipeline.as_mut() {
+            let res = if force_manual {
+                pipeline.set_bitrate_manual(desktop_bps)
+            } else {
+                pipeline.set_bitrate(desktop_bps)
+            };
+            if res.is_ok() {
+                self.desktop_applied_bitrate_bps = Some(desktop_bps);
+            }
+        }
+    }
+
     fn build_window_pipeline_config(&self, cfg: &WindowStreamConfig) -> Result<PipelineConfig> {
         if self.state != SessionState::Streaming {
             return Err(Error::InvalidConfig(format!(
@@ -426,13 +540,18 @@ impl HostSession {
             )));
         }
         let total_bps = self.current_bitrate_bps().max(2_000_000);
+        let window_budget = if !self.media_paused && self.pipeline.is_some() {
+            (total_bps / 2).max(1)
+        } else {
+            total_bps
+        };
         let init_bps = if cfg.bitrate_bps > 0 {
             cfg.bitrate_bps
         } else if cfg.is_floating_popover {
-            (total_bps / 5).clamp(POPOVER_MIN_BITRATE_BPS, POPOVER_MAX_BITRATE_BPS)
+            (window_budget / 5).clamp(POPOVER_MIN_BITRATE_BPS, POPOVER_MAX_BITRATE_BPS)
         } else {
             let count = (self.window_streams.len() + 1) as u32;
-            (total_bps / count).max(MIN_NORMAL_WINDOW_BITRATE_BPS)
+            (window_budget / count).max(MIN_NORMAL_WINDOW_BITRATE_BPS.min(window_budget))
         };
         let mut pcfg = self.cfg.pipeline.clone();
         pcfg.resolution = cfg.resolution;
@@ -501,6 +620,7 @@ impl HostSession {
             is_floating_popover: cfg.is_floating_popover,
             current_bitrate_bps: init_bps,
             last_active_us: None,
+            is_idle: false,
             last_sent_frame_seq: None,
             last_idr_frame_seq: None,
             last_idr_sent_at: None,
@@ -524,19 +644,21 @@ impl HostSession {
                 }
                 self.last_applied_pacing_bps = pacing_bps;
             }
-            let now_us = u64::from((self.clock)());
-            self.rebalance_window_bitrates(now_us, false);
+            let now_u32 = (self.clock)();
+            self.rebalance_window_bitrates(now_u32, false);
         }
         Ok(stream_id)
     }
 
-    /// 关闭指定 `stream_id` 的单应用窗口流并干净释放其采集与编码线程；存在并关闭返回 `true`。
+    /// 关闭指定 `stream_id` 的单应用窗口流并将管线停机交由后台回收线程异步释放；存在并关闭返回 `true`。
     pub fn close_window_stream(&mut self, stream_id: u8) -> bool {
-        let Some(mut ws) = self.window_streams.remove(&stream_id) else {
+        let Some(ws) = self.window_streams.remove(&stream_id) else {
             return false;
         };
-        ws.pipeline.stop_capture();
-        ws.pipeline.shutdown();
+        reap_window_pipeline_async(ws.pipeline);
+        if let Some(t) = self.transport.as_ref() {
+            t.reset_layer(stream_id);
+        }
         if self.focused_window_stream == Some(stream_id) {
             self.focused_window_stream = self
                 .window_streams
@@ -544,30 +666,38 @@ impl HostSession {
                 .find(|w| !w.is_floating_popover)
                 .map(|w| w.stream_id);
         }
-        let now_us = u64::from((self.clock)());
-        self.rebalance_window_bitrates(now_us, false);
+        let now_u32 = (self.clock)();
+        self.rebalance_window_bitrates(now_u32, false);
         true
     }
 
     /// 关闭全部活跃单应用窗口流并清理待上报事件队列（停机/刷新/切换会话时调用）。
     pub fn close_all_window_streams(&mut self) {
-        for (_, mut ws) in self.window_streams.drain() {
-            ws.pipeline.stop_capture();
-            ws.pipeline.shutdown();
+        for (stream_id, ws) in self.window_streams.drain() {
+            reap_window_pipeline_async(ws.pipeline);
+            if let Some(t) = self.transport.as_ref() {
+                t.reset_layer(stream_id);
+            }
         }
         self.focused_window_stream = None;
         self.pending_window_idr_acks.clear();
         self.closed_window_streams.clear();
         self.last_window_rebalance_us = None;
+        self.sync_desktop_bitrate_for_budget(false);
     }
 
-    /// 更新指定窗口流的逻辑尺寸（窗口缩放后刷新 [`WindowBitrateAllocator`] 面积权重）。
+    /// 更新指定窗口流的逻辑尺寸（窗口缩放后刷新 [`WindowBitrateAllocator`] 面积权重；尺寸未变时立即早退）。
     pub fn update_window_stream_area(&mut self, stream_id: u8, width: u32, height: u32) {
+        let clamped_w = width.max(1);
+        let clamped_h = height.max(1);
         if let Some(ws) = self.window_streams.get_mut(&stream_id) {
-            ws.width = width.max(1);
-            ws.height = height.max(1);
-            let now_us = u64::from((self.clock)());
-            self.rebalance_window_bitrates(now_us, false);
+            if ws.width == clamped_w && ws.height == clamped_h {
+                return;
+            }
+            ws.width = clamped_w;
+            ws.height = clamped_h;
+            let now_u32 = (self.clock)();
+            self.rebalance_window_bitrates(now_u32, false);
         }
     }
 
@@ -582,8 +712,8 @@ impl HostSession {
         };
         if self.focused_window_stream != next {
             self.focused_window_stream = next;
-            let now_us = u64::from((self.clock)());
-            self.rebalance_window_bitrates(now_us, false);
+            let now_u32 = (self.clock)();
+            self.rebalance_window_bitrates(now_u32, false);
         }
     }
 
@@ -675,29 +805,51 @@ impl HostSession {
         }
     }
 
-    /// 将当前会话总码率经 [`WindowBitrateAllocator`] 动态分配给活跃窗口流。
-    pub(super) fn rebalance_window_bitrates(&mut self, now_us: u64, force: bool) {
+    /// 将当前会话总码率按全屏/窗口预算切分并经 [`WindowBitrateAllocator`] 动态分配给活跃窗口流，
+    /// 同时主动将闲置窗口编码器封顶至保守份额（`window_budget / N`），消除 N 窗同醒 N× 码率突发与全屏+窗口 200% 超配。
+    pub(super) fn rebalance_window_bitrates(&mut self, now_u32: u32, force: bool) {
+        self.sync_desktop_bitrate_for_budget(false);
         if self.window_streams.is_empty() {
             return;
         }
         let total_bps = self.current_bitrate_bps();
-        if total_bps == 0 {
+        let (_, window_budget_bps) = self.split_desktop_and_window_budget(total_bps);
+        if window_budget_bps == 0 {
             return;
         }
-        let inputs: Vec<WindowBitrateInput> = self
-            .window_streams
-            .values()
-            .map(|ws| WindowBitrateInput {
+        let now_u64 = u64::from(now_u32);
+        let expired_ts = u64::from(
+            now_u32.wrapping_sub((WINDOW_BITRATE_ACTIVE_WINDOW_US as u32).saturating_add(1)),
+        );
+        let mut inputs: Vec<WindowBitrateInput> = Vec::with_capacity(self.window_streams.len());
+        for ws in self.window_streams.values_mut() {
+            if !ws.is_idle
+                && !WindowBitrateAllocator::is_window_active(
+                    ws.last_active_us.map(u64::from),
+                    now_u64,
+                )
+            {
+                ws.is_idle = true;
+            }
+            inputs.push(WindowBitrateInput {
                 stream_id: ws.stream_id,
                 area_px: u64::from(ws.width.max(1)).saturating_mul(u64::from(ws.height.max(1))),
                 is_focused: self.focused_window_stream == Some(ws.stream_id),
                 is_floating_popover: ws.is_floating_popover,
-                last_active_us: ws.last_active_us,
+                last_active_us: if ws.is_idle {
+                    Some(expired_ts)
+                } else {
+                    ws.last_active_us.map(u64::from)
+                },
                 current_bps: ws.current_bitrate_bps,
-            })
-            .collect();
-        let allocations = WindowBitrateAllocator::new().allocate(total_bps, now_us, &inputs);
+            });
+        }
+
+        let allocations =
+            WindowBitrateAllocator::new().allocate(window_budget_bps, now_u64, &inputs);
+        let mut active_ids: Vec<u8> = Vec::with_capacity(allocations.len());
         for (stream_id, target_bps) in allocations {
+            active_ids.push(stream_id);
             if let Some(ws) = self.window_streams.get_mut(&stream_id) {
                 if WindowBitrateAllocator::should_apply_bitrate(
                     ws.current_bitrate_bps,
@@ -709,7 +861,33 @@ impl HostSession {
                 }
             }
         }
-        self.last_window_rebalance_us = Some(now_us);
+
+        // 对处于静帧闲置期的窗口主动下调编码上限至保守均分份额，防止多窗同时唤醒时瞬间爆发 N× 总码率，
+        // 同时防止总码率下调期间闲置窗口滞留在旧高码率上。
+        let stream_count = self.window_streams.len().max(1) as u32;
+        let idle_normal_cap = (window_budget_bps / stream_count).max(1);
+        let idle_popover_cap = idle_normal_cap.clamp(1, POPOVER_MAX_BITRATE_BPS);
+        for ws in self.window_streams.values_mut() {
+            if active_ids.contains(&ws.stream_id) {
+                continue;
+            }
+            let cap = if ws.is_floating_popover {
+                idle_popover_cap
+            } else {
+                idle_normal_cap
+            };
+            if ws.current_bitrate_bps > cap
+                && WindowBitrateAllocator::should_apply_bitrate(
+                    ws.current_bitrate_bps,
+                    cap,
+                    force || ws.current_bitrate_bps > window_budget_bps,
+                )
+                && ws.pipeline.set_bitrate(cap).is_ok()
+            {
+                ws.current_bitrate_bps = cap;
+            }
+        }
+        self.last_window_rebalance_us = Some(now_u32);
     }
 
     /// 驱动全部活跃单应用窗口流一拍：
@@ -726,30 +904,64 @@ impl HostSession {
         if self.window_streams.is_empty() {
             return;
         }
-        const WINDOW_QUIC_HARD_BYTES: usize = 384 * 1024;
         const WINDOW_TCP_HARD_BYTES: usize = 512 * 1024;
+        // 与 Pacer::max_queued_bytes 软上限保持同公式并取 75%（<24Mbps 为 48 KiB，>=24Mbps 至少 144 KiB），
+        // 取 `current_bitrate_bps` 与 `pacing_bps` 的较小值（避免 36 Mbps 洁净地板在低码率下放宽到 144 KiB），
+        // 在队列接近 Pacer 软上限前暂停窗口非 IDR 编码，保住 DPB 且零级联 IDR。
+        let target_bps = u64::from(self.current_bitrate_bps());
+        let budget_rate_bps = match (target_bps, pacing_bps) {
+            (0, p) => p,
+            (t, 0) => t,
+            (t, p) => t.min(p),
+        };
+        let pacer_soft_cap = if budget_rate_bps == 0 {
+            384 * 1024
+        } else {
+            let min_bytes = if budget_rate_bps >= 24_000_000 {
+                192 * 1024
+            } else {
+                64 * 1024
+            };
+            (u128::from(budget_rate_bps).saturating_mul(40) / 8_000)
+                .clamp(min_bytes as u128, (384 * 1024) as u128) as usize
+        };
+        let window_quic_soft_threshold = (pacer_soft_cap.saturating_mul(3)) / 4;
         let stream_backpressure_threshold =
             ((pacing_bps / 8).saturating_mul(12) / 1000).clamp(16 * 1024, 96 * 1024) as usize;
 
         let mut stream_ids: Vec<u8> = self.window_streams.keys().copied().collect();
         stream_ids.sort_unstable();
         let now_u32 = (self.clock)();
-        let now_u64 = u64::from(now_u32);
         let mut failed_streams: Vec<u8> = Vec::new();
+        let mut bitrate_dirty = false;
 
         for stream_id in stream_ids {
             let stream_idr_bytes = self
                 .transport
                 .as_ref()
                 .map_or(0, |t| t.tx_queued_idr_bytes_for_stream(stream_id));
+            let total_idr_bytes = self
+                .transport
+                .as_ref()
+                .map_or(0, |t| t.tx_queued_idr_bytes());
+            let total_queued_bytes = self.transport.as_ref().map_or(0, |t| t.tx_queued_bytes());
+            let queue_has_idr_headroom = self.transport.as_ref().map_or(true, |t| {
+                if t.has_live_rtt() {
+                    total_queued_bytes < window_quic_soft_threshold
+                } else if t.is_reliable_media() {
+                    total_queued_bytes < WINDOW_TCP_HARD_BYTES
+                } else {
+                    true
+                }
+            });
             let stream_tx_congested = self.transport.as_ref().is_some_and(|t| {
                 if stream_idr_bytes > 0 {
                     true
                 } else if t.has_live_rtt() {
                     t.tx_queued_bytes_for_stream(stream_id) >= stream_backpressure_threshold
-                        || t.tx_queued_bytes() >= WINDOW_QUIC_HARD_BYTES
+                        || total_queued_bytes >= window_quic_soft_threshold
                 } else if t.is_reliable_media() {
-                    t.tx_queued_bytes() >= WINDOW_TCP_HARD_BYTES
+                    total_queued_bytes >= WINDOW_TCP_HARD_BYTES
                 } else {
                     false
                 }
@@ -771,7 +983,15 @@ impl HostSession {
                         }
                     }
                 }
-                if ws.deferred_idr_request && stream_idr_bytes == 0 {
+                let idr_cooldown_elapsed = ws.last_idr_sent_at.map_or(true, |sent_at| {
+                    now_u32.wrapping_sub(sent_at) >= WINDOW_IN_FLIGHT_IDR_DEFER_MAX_US
+                });
+                if ws.deferred_idr_request
+                    && stream_idr_bytes == 0
+                    && total_idr_bytes == 0
+                    && queue_has_idr_headroom
+                    && idr_cooldown_elapsed
+                {
                     ws.deferred_idr_request = false;
                     ws.pipeline.request_idr();
                     self.idr_requests_forwarded_total =
@@ -814,7 +1034,16 @@ impl HostSession {
                                 .as_ref()
                                 .map_or(0, |t| t.tx_dropped_datagrams());
                             if let Some(ws) = self.window_streams.get_mut(&stream_id) {
-                                ws.last_active_us = Some(now_u64);
+                                let was_active = !ws.is_idle
+                                    && WindowBitrateAllocator::is_window_active(
+                                        ws.last_active_us.map(u64::from),
+                                        u64::from(now_u32),
+                                    );
+                                ws.last_active_us = Some(now_u32);
+                                ws.is_idle = false;
+                                if !was_active {
+                                    bitrate_dirty = true;
+                                }
                                 ws.last_frame_sent_at = Some(now_u32);
                                 ws.last_frame_sent_tx_dropped = tx_dropped;
                                 if let Some(seq) = cur_seq {
@@ -829,10 +1058,31 @@ impl HostSession {
                                     }
                                 }
                             }
-                        } else if let Some(ws) = self.window_streams.get_mut(&stream_id) {
-                            // 编码器 DPB 已因本帧推进但传输层发送失败/丢弃（sent == 0 或部分失败）：
-                            // 主动请求下一帧自愈 IDR，避免后续 P 帧建立在未送达参考帧之上。
-                            ws.pipeline.request_idr();
+                        } else {
+                            // 编码器 DPB 已因本帧推进但传输层发送失败/放弃（sent < chunk_len）：
+                            // 若队内仍有在途 IDR、队列余量不足或刚发过 IDR 未满冷却期，先挂起
+                            // `deferred_idr_request` 待队列空出余量且冷却到期后再触发，防止跨窗 IDR 级联风暴。
+                            let queue_busy_for_idr = self.transport.as_ref().is_some_and(|t| {
+                                t.tx_queued_idr_bytes_for_stream(stream_id) > 0
+                                    || t.tx_queued_idr_bytes() > 0
+                                    || (t.has_live_rtt()
+                                        && t.tx_queued_bytes() >= window_quic_soft_threshold)
+                                    || (t.is_reliable_media()
+                                        && t.tx_queued_bytes() >= WINDOW_TCP_HARD_BYTES)
+                            });
+                            if let Some(ws) = self.window_streams.get_mut(&stream_id) {
+                                let in_cooldown = ws.last_idr_sent_at.is_some_and(|sent_at| {
+                                    now_u32.wrapping_sub(sent_at)
+                                        < WINDOW_IN_FLIGHT_IDR_DEFER_MAX_US
+                                });
+                                if queue_busy_for_idr || in_cooldown {
+                                    ws.deferred_idr_request = true;
+                                } else {
+                                    ws.pipeline.request_idr();
+                                    self.idr_requests_forwarded_total =
+                                        self.idr_requests_forwarded_total.saturating_add(1);
+                                }
+                            }
                         }
                     }
                 }
@@ -844,10 +1094,12 @@ impl HostSession {
         }
 
         for stream_id in failed_streams {
-            if let Some(mut ws) = self.window_streams.remove(&stream_id) {
+            if let Some(ws) = self.window_streams.remove(&stream_id) {
                 let reason = ws.pipeline.capture_invalidation();
-                ws.pipeline.stop_capture();
-                ws.pipeline.shutdown();
+                reap_window_pipeline_async(ws.pipeline);
+                if let Some(t) = self.transport.as_ref() {
+                    t.reset_layer(stream_id);
+                }
                 if self.focused_window_stream == Some(stream_id) {
                     self.focused_window_stream = self
                         .window_streams
@@ -860,18 +1112,22 @@ impl HostSession {
                     window_id: ws.window_id,
                     reason,
                 });
+                bitrate_dirty = true;
                 report.busy = true;
             }
         }
 
-        // 周期性重平衡（例如某窗口静帧超 1.5s 后让出预算给仍在运动的窗口）。
-        if self.window_streams.len() > 1 {
-            let should_rebalance = self.last_window_rebalance_us.map_or(true, |last| {
-                now_u64 < last
-                    || now_u64.saturating_sub(last) >= WINDOW_BITRATE_REBALANCE_INTERVAL_US
+        // 活跃态跃迁（静帧唤醒/窗口退出）立即重平衡，周期 250ms 统一覆盖单窗与多窗（修复单窗静帧后码率永久冻结）。
+        if self.window_streams.is_empty() {
+            if bitrate_dirty {
+                self.sync_desktop_bitrate_for_budget(false);
+            }
+        } else {
+            let periodic_due = self.last_window_rebalance_us.map_or(true, |last| {
+                now_u32.wrapping_sub(last) >= WINDOW_BITRATE_REBALANCE_INTERVAL_US
             });
-            if should_rebalance {
-                self.rebalance_window_bitrates(now_u64, false);
+            if bitrate_dirty || periodic_due {
+                self.rebalance_window_bitrates(now_u32, bitrate_dirty);
             }
         }
     }

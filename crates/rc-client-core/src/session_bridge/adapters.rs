@@ -356,10 +356,11 @@ pub(in crate::session_bridge) fn create_clipboard_backend(
     rc_session::create_system_clipboard().ok()
 }
 
-/// 可动态开关的剪贴板后端包装（供 `SessionCommand::SetClipboardEnabled` 运行期切换）。
+/// 可动态开关的剪贴板后端包装（供 `SessionCommand::SetClipboardEnabled` 与 `live_watch_only` 运行期即时切换）。
 pub(in crate::session_bridge) struct ToggleableClipboardBackend {
     inner: Box<dyn ClipboardBackend>,
     enabled: Arc<AtomicBool>,
+    watch_only: Arc<AtomicBool>,
     last_count: u64,
 }
 
@@ -367,18 +368,25 @@ impl ToggleableClipboardBackend {
     pub(in crate::session_bridge) fn new(
         inner: Box<dyn ClipboardBackend>,
         enabled: Arc<AtomicBool>,
+        watch_only: Arc<AtomicBool>,
     ) -> Self {
         Self {
             inner,
             enabled,
+            watch_only,
             last_count: 0,
         }
+    }
+
+    #[inline]
+    fn is_active(&self) -> bool {
+        self.enabled.load(Ordering::Acquire) && !self.watch_only.load(Ordering::Acquire)
     }
 }
 
 impl ClipboardBackend for ToggleableClipboardBackend {
     fn change_count(&mut self) -> rc_types::Result<u64> {
-        if !self.enabled.load(Ordering::Acquire) {
+        if !self.is_active() {
             return Ok(self.last_count);
         }
         let c = self.inner.change_count()?;
@@ -387,14 +395,14 @@ impl ClipboardBackend for ToggleableClipboardBackend {
     }
 
     fn read_text(&mut self) -> rc_types::Result<Option<String>> {
-        if !self.enabled.load(Ordering::Acquire) {
+        if !self.is_active() {
             return Ok(None);
         }
         self.inner.read_text()
     }
 
     fn write_text(&mut self, text: &str) -> rc_types::Result<()> {
-        if !self.enabled.load(Ordering::Acquire) {
+        if !self.is_active() {
             return Ok(());
         }
         self.inner.write_text(text)
@@ -483,8 +491,16 @@ impl Transport for BridgeTransport {
         self.inner.tx_queued_bytes()
     }
 
+    fn tx_queued_bytes_for_stream(&self, layer_id: u8) -> usize {
+        self.inner.tx_queued_bytes_for_stream(layer_id)
+    }
+
     fn tx_queued_idr_bytes(&self) -> usize {
         self.inner.tx_queued_idr_bytes()
+    }
+
+    fn tx_queued_idr_bytes_for_stream(&self, layer_id: u8) -> usize {
+        self.inner.tx_queued_idr_bytes_for_stream(layer_id)
     }
 
     fn tx_dropped_datagrams(&self) -> u64 {
@@ -501,6 +517,10 @@ impl Transport for BridgeTransport {
 
     fn notify_fec_recovered(&mut self, header: &rc_proto::MediaHeader) {
         self.inner.notify_fec_recovered(header);
+    }
+
+    fn reset_layer(&self, layer_id: u8) {
+        self.inner.reset_layer(layer_id);
     }
 
     fn tx_diag_snapshot(&self) -> rc_net::TransportTxDiag {
@@ -590,8 +610,16 @@ impl Transport for LanQuicTransport {
         self.transport.tx_queued_bytes()
     }
 
+    fn tx_queued_bytes_for_stream(&self, layer_id: u8) -> usize {
+        self.transport.tx_queued_bytes_for_stream(layer_id)
+    }
+
     fn tx_queued_idr_bytes(&self) -> usize {
         self.transport.tx_queued_idr_bytes()
+    }
+
+    fn tx_queued_idr_bytes_for_stream(&self, layer_id: u8) -> usize {
+        self.transport.tx_queued_idr_bytes_for_stream(layer_id)
     }
 
     fn tx_dropped_datagrams(&self) -> u64 {
@@ -608,6 +636,10 @@ impl Transport for LanQuicTransport {
 
     fn notify_fec_recovered(&mut self, header: &rc_proto::MediaHeader) {
         self.transport.notify_fec_recovered(header);
+    }
+
+    fn reset_layer(&self, layer_id: u8) {
+        self.transport.reset_layer(layer_id);
     }
 
     fn tx_diag_snapshot(&self) -> rc_net::TransportTxDiag {

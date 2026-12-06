@@ -296,8 +296,8 @@ fn tools_only_window_open_anchors_pending_clock_uses_retina_capture_dims_and_sca
     let cfgs = captured_cfgs.lock().unwrap();
     assert_eq!(cfgs.len(), 1, "应调用一次窗口采集创建");
     assert_eq!(
-        cfgs[0].max_long_edge, 2560,
-        "max_long_edge 必须保持 2560 以允许 2× Retina 像素采集"
+        cfgs[0].max_long_edge, 3840,
+        "max_long_edge 必须支持 3840 以允许 4K / 2× Retina 像素采集"
     );
     let anchored_origin = match *clock_anchor.origin.lock().unwrap() {
         ClockOrigin::HostClock(o) => o,

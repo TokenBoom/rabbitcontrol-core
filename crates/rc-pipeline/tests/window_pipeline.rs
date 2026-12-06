@@ -485,3 +485,165 @@ fn window_pipeline_calls_create_window_encoder_without_affecting_fullscreen_enco
     );
     full_pipe.shutdown();
 }
+
+#[test]
+fn idle_encode_loop_wakes_immediately_on_bitrate_idr_and_shutdown() {
+    use rc_encode::{EncodedFrame, EncoderCaps};
+    use rc_types::Timestamp;
+    use std::sync::{mpsc, Mutex};
+    use std::time::Instant;
+
+    struct IdleCapture(Resolution);
+
+    impl CaptureBackend for IdleCapture {
+        fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>> {
+            std::thread::sleep(timeout.min(Duration::from_millis(5)));
+            Ok(None)
+        }
+
+        fn poll_invalidation(&mut self) -> Option<InvalidationReason> {
+            None
+        }
+
+        fn rebuild(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn display_info(&self) -> DisplayInfo {
+            DisplayInfo {
+                id: DisplayId(0),
+                resolution: self.0,
+                scale: 1.0,
+                hdr: false,
+            }
+        }
+    }
+
+    struct WakeSpyEncoder {
+        inner: FakeEncoder,
+        passthrough: bool,
+        bitrate_tx: Mutex<Option<mpsc::SyncSender<Instant>>>,
+        idr_tx: Mutex<Option<mpsc::SyncSender<Instant>>>,
+    }
+
+    impl Encoder for WakeSpyEncoder {
+        fn encode(
+            &mut self,
+            frame: &CapturedFrame,
+            force_idr: bool,
+            deadline: Timestamp,
+        ) -> Result<EncodedFrame> {
+            self.inner.encode(frame, force_idr, deadline)
+        }
+
+        fn capabilities(&self) -> EncoderCaps {
+            self.inner.capabilities()
+        }
+
+        fn is_pre_encoded_passthrough(&self) -> bool {
+            self.passthrough
+        }
+
+        fn set_bitrate(&mut self, bps: u32) -> Result<()> {
+            if let Some(tx) = self.bitrate_tx.lock().unwrap().as_ref() {
+                let _ = tx.try_send(Instant::now());
+            }
+            self.inner.set_bitrate(bps)
+        }
+
+        fn request_idr(&mut self) {
+            if let Some(tx) = self.idr_tx.lock().unwrap().as_ref() {
+                let _ = tx.try_send(Instant::now());
+            }
+            self.inner.request_idr();
+        }
+
+        fn flush(&mut self) -> Result<Vec<EncodedFrame>> {
+            self.inner.flush()
+        }
+    }
+
+    let res = Resolution::new(128, 128);
+    let (br_tx, br_rx) = mpsc::sync_channel::<Instant>(4);
+    let (idr_tx, idr_rx) = mpsc::sync_channel::<Instant>(4);
+
+    // 并行启动两条静止管线，共享一次 1.1s 等待以同时进入 50ms 空闲退避窗口。
+    let mut pipe_bitrate = HostPipeline::with_backends(
+        test_pcfg(res),
+        Box::new(IdleCapture(res)),
+        Box::new(WakeSpyEncoder {
+            inner: FakeEncoder::new(EncoderConfig {
+                resolution: res,
+                fps: 60,
+                bitrate_bps: 4_000_000,
+                ..EncoderConfig::default()
+            })
+            .unwrap(),
+            passthrough: false,
+            bitrate_tx: Mutex::new(Some(br_tx)),
+            idr_tx: Mutex::new(None),
+        }),
+    )
+    .expect("pipe_bitrate");
+
+    let mut pipe_passthrough = HostPipeline::with_backends(
+        test_pcfg(res),
+        Box::new(IdleCapture(res)),
+        Box::new(WakeSpyEncoder {
+            inner: FakeEncoder::new(EncoderConfig {
+                resolution: res,
+                fps: 60,
+                bitrate_bps: 4_000_000,
+                ..EncoderConfig::default()
+            })
+            .unwrap(),
+            passthrough: true,
+            bitrate_tx: Mutex::new(None),
+            idr_tx: Mutex::new(Some(idr_tx)),
+        }),
+    )
+    .expect("pipe_passthrough");
+
+    let mut pipe_shutdown = HostPipeline::with_backends(
+        test_pcfg(res),
+        Box::new(IdleCapture(res)),
+        make_fake_encoder(res, 60, 256),
+    )
+    .expect("pipe_shutdown");
+
+    // 等待超过 ENCODE_IDLE_BACKOFF_AFTER（1s）使编码线程进入 50ms 退避睡眠。
+    std::thread::sleep(Duration::from_millis(1_120));
+
+    let t_br = Instant::now();
+    pipe_bitrate.set_bitrate(2_000_000).expect("set_bitrate");
+    let br_applied_at = br_rx
+        .recv_timeout(Duration::from_millis(200))
+        .expect("set_bitrate should wake idle encode loop");
+    let br_lat = br_applied_at.saturating_duration_since(t_br);
+    assert!(
+        br_lat < Duration::from_millis(25),
+        "idle set_bitrate wakeup latency must be << 50ms, got {br_lat:?}"
+    );
+
+    let t_idr = Instant::now();
+    pipe_passthrough.request_idr();
+    let idr_applied_at = idr_rx
+        .recv_timeout(Duration::from_millis(200))
+        .expect("passthrough request_idr should wake idle encode loop");
+    let idr_lat = idr_applied_at.saturating_duration_since(t_idr);
+    assert!(
+        idr_lat < Duration::from_millis(25),
+        "idle passthrough request_idr wakeup latency must be << 50ms, got {idr_lat:?}"
+    );
+
+    let t_shut = Instant::now();
+    assert!(pipe_shutdown.shutdown_with_timeout(Duration::from_millis(500)));
+    let shut_lat = t_shut.elapsed();
+    assert!(
+        shut_lat < Duration::from_millis(30),
+        "idle shutdown_with_timeout must wake encode loop immediately (<< 50ms), got {shut_lat:?}"
+    );
+
+    pipe_bitrate.shutdown();
+    pipe_passthrough.shutdown();
+}

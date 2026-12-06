@@ -47,6 +47,7 @@ use super::types::{
 use super::window_mode::{SessionWindowModeState, WindowBridgeShared};
 
 mod commands;
+mod hud_health;
 mod path_switch;
 mod reconnect;
 mod tick;
@@ -468,8 +469,10 @@ impl<'a> SessionLoopState<'a> {
                 est.transport_label,
             )));
 
-        let use_hw_decode =
-            args.cfg.prefer_hardware && args.cfg.prefer_hardware_decode && is_hardware_decoder;
+        let use_hw_decode = args.cfg.prefer_hardware
+            && args.cfg.prefer_hardware_decode
+            && (is_hardware_decoder
+                || (args.cfg.tools_only && !real_pipeline_built.load(Ordering::Acquire)));
         let client_decode_caps = codec_selector::cached_or_platform_decode_caps(use_hw_decode);
         let client_supports_hevc = use_hw_decode
             && (rc_pipeline::platform_supports_hevc()

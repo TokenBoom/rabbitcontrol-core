@@ -70,8 +70,17 @@ impl SessionLoopCtx<'_> {
         self.window_mode
             .sync_watch_only(watch_only, self.current_tool_perms.allow_file_transfer);
         if watch_only {
+            let mut audio_changed = false;
             if self.window_mode.audio_ctrl.mute_host {
                 self.window_mode.audio_ctrl.mute_host = false;
+                audio_changed = true;
+            }
+            if self.window_mode.audio_ctrl.mode == crate::display_ctrl::WindowAudioMode::SystemMix {
+                self.window_mode.audio_ctrl.mode =
+                    crate::display_ctrl::WindowAudioMode::SharedAppsOnly;
+                audio_changed = true;
+            }
+            if audio_changed {
                 self.sync_window_audio_and_mute();
             } else if self.window_mode.window_audio_applied_host_mute {
                 self.reconcile_window_audio_mute();
@@ -312,10 +321,14 @@ impl SessionLoopCtx<'_> {
                 }
                 TOOL_CHANNEL_AUDIO_CTRL => {
                     if let Some(muted) = parse_audio_ctrl_muted(&payload) {
+                        let changed = self.audio_muted != muted;
                         if self.audio_muted && !muted {
                             self.audio_silence_gate.reset();
                         }
                         self.audio_muted = muted;
+                        if changed {
+                            self.sync_window_audio_and_mute();
+                        }
                     }
                 }
                 TOOL_CHANNEL_DISPLAY_CTRL => {
@@ -365,7 +378,7 @@ impl SessionLoopCtx<'_> {
         tools_busy
     }
 
-    pub(super) fn poll_screen_state_and_wake(&mut self) {
+    pub(in crate::host_bridge) fn poll_screen_state_and_wake(&mut self) {
         // 2.5) 接收后台唤醒结果并节流巡检被控端锁屏与采集挂起态（250ms）：
         // 变化时通知控制端；活跃桌面远控遇到采集挂起且显示器休眠时异步派发单在途后台唤醒（锁屏期间亦允许唤醒，以便显示锁屏画面并直接键鼠解锁）。
         self.mid_session_wake
@@ -380,7 +393,7 @@ impl SessionLoopCtx<'_> {
             probe.set_capture_suspended(capture_suspended);
             (probe.is_screen_locked(), probe.is_display_asleep())
         } else {
-            let locked = crate::platform::is_screen_locked();
+            let locked = self.query_screen_locked();
             let asleep = if capture_suspended {
                 crate::platform::is_display_asleep()
             } else {
@@ -388,6 +401,7 @@ impl SessionLoopCtx<'_> {
             };
             (locked, asleep)
         };
+        self.reconcile_window_mode_screen_lock(screen_locked);
         let cur_state = (screen_locked, capture_suspended);
         let should_emit = match self.last_reported_screen_state {
             None => screen_locked || capture_suspended,

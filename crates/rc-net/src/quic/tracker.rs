@@ -201,6 +201,16 @@ impl ArrivalTracker {
         self.window_layers.len()
     }
 
+    /// 重置指定媒体流（`layer_id`）的到达追踪与线缆序号状态（窗口流关闭或 `stream_id` 复用时调用）。
+    pub(super) fn reset_layer(&mut self, layer_id: u8) {
+        self.frames.retain(|&(l, _), _| l != layer_id);
+        if layer_id == 0 {
+            self.layer0 = LayerTrackState::new();
+        } else {
+            self.window_layers.remove(&layer_id);
+        }
+    }
+
     fn layer_ref(&self, layer_id: u8) -> Option<&LayerTrackState> {
         if layer_id == 0 {
             Some(&self.layer0)

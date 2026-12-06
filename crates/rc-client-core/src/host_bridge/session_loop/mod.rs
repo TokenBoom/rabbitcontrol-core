@@ -140,6 +140,7 @@ pub(super) struct SessionLoopCtx<'a> {
     pub(super) last_preempt_check: Instant,
     pub(super) epoch_reanchored_in_detached: bool,
     pub(super) detached_caps_calibrated: bool,
+    pub(super) detached_window_inputs_released: bool,
 
     pub(super) file_worker: FileHostWorker,
     pub(super) guest_term_host: TerminalHostEngine,
@@ -193,6 +194,7 @@ pub(super) struct SessionLoopCtx<'a> {
     pub(super) last_tool_denied_sent: [Option<Instant>; 8],
 
     pub(super) audio_muted: bool,
+    pub(super) explicit_host_muted: bool,
     pub(super) audio_silence_gate: AudioSilenceGate,
     pub(super) audio_seq: u32,
     pub(super) last_busy: bool,
@@ -214,6 +216,14 @@ impl<'a> SessionLoopCtx<'a> {
         if let Some(ref wd) = self.stall_watchdog {
             wd.heartbeat();
         }
+    }
+
+    pub(in crate::host_bridge) fn query_screen_locked(&self) -> bool {
+        #[cfg(test)]
+        if let Some(ref tp) = self.test_platform {
+            return tp.is_screen_locked();
+        }
+        crate::platform::is_screen_locked()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -403,6 +413,13 @@ impl<'a> SessionLoopCtx<'a> {
             })
         });
 
+        #[cfg(test)]
+        let initial_screen_locked = test_platform
+            .as_ref()
+            .map_or_else(crate::platform::is_screen_locked, |tp| {
+                tp.is_screen_locked()
+            });
+        #[cfg(not(test))]
         let initial_screen_locked = crate::platform::is_screen_locked();
         let sys_probe = {
             #[cfg(test)]
@@ -442,7 +459,7 @@ impl<'a> SessionLoopCtx<'a> {
             .is_some_and(|m| m.mode == rc_session::CONTROLLER_MODE_WATCH_ONLY);
         let initial_window_mode_allowed = window_mode_allowed.load(Ordering::Acquire);
         #[cfg(test)]
-        let window_mode = {
+        let mut window_mode = {
             let test_hooks = test_platform
                 .as_ref()
                 .and_then(|tp| tp.window_hooks.clone())
@@ -459,8 +476,13 @@ impl<'a> SessionLoopCtx<'a> {
             )
         };
         #[cfg(not(test))]
-        let window_mode = HostWindowModeState::new(
+        let mut window_mode = HostWindowModeState::new(
             initial_window_mode_allowed,
+            current_tool_perms.allow_file_transfer,
+            initial_watch_only,
+        );
+        window_mode.apply_initial_screen_locked(
+            initial_screen_locked,
             current_tool_perms.allow_file_transfer,
             initial_watch_only,
         );
@@ -518,6 +540,7 @@ impl<'a> SessionLoopCtx<'a> {
             last_preempt_check: Instant::now(),
             epoch_reanchored_in_detached: false,
             detached_caps_calibrated: false,
+            detached_window_inputs_released: false,
             file_worker,
             guest_term_host,
             use_owner_terminals,
@@ -566,6 +589,7 @@ impl<'a> SessionLoopCtx<'a> {
             current_tool_perms,
             last_tool_denied_sent: [None; 8],
             audio_muted: false,
+            explicit_host_muted: false,
             audio_silence_gate: AudioSilenceGate::default(),
             audio_seq: 0,
             last_busy: true,
@@ -589,6 +613,7 @@ impl<'a> SessionLoopCtx<'a> {
         if self.host.state() != SessionState::Streaming {
             return;
         }
+        self.sync_stream_b_capabilities();
         if let Some(perm_payload) = encode_tool_permissions_state(self.current_tool_perms) {
             self.pending_display_tx.set_tool_perms(perm_payload);
         }
@@ -689,6 +714,11 @@ impl<'a> SessionLoopCtx<'a> {
             return LoopControl::Break;
         }
         if self.host.state() != SessionState::Streaming {
+            if self.host.state() == SessionState::Detached && !self.detached_window_inputs_released
+            {
+                self.window_mode.release_held_inputs(None);
+                self.detached_window_inputs_released = true;
+            }
             stall_guard.set_exit("non_streaming");
             return LoopControl::Continue;
         }

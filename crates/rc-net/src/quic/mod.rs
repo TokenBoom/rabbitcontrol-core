@@ -344,7 +344,7 @@ pub struct QuicTransport {
     /// 发送端 TX 路径滑窗丢包估计（驱动自适应 FEC）
     tx_loss: Mutex<TxLossTracker>,
     /// 接收侧的帧到达跟踪（按 packet_idx 去重 + 过期主动结算），喂 `loss`
-    recv_track: ArrivalTracker,
+    recv_track: Mutex<ArrivalTracker>,
     threads: Vec<JoinHandle<()>>,
     /// 上次 `poll` 观测到的外部唤醒序号，避免 `wake_handle()` 在进入慢路径前触发时漏唤醒。
     last_ext_wake_seq: u64,
@@ -451,7 +451,7 @@ impl QuicTransport {
                 initial_path.sent_packets,
                 initial_path.lost_packets,
             )),
-            recv_track: ArrivalTracker::new(),
+            recv_track: Mutex::new(ArrivalTracker::new()),
             threads,
             last_ext_wake_seq: 0,
             _endpoint_closer: endpoint_closer,
@@ -533,7 +533,10 @@ impl QuicTransport {
             return; // 冗余分片不计到达（它兜底的是缺的那片）
         }
         let mut loss = self.loss.lock().expect("loss");
-        self.recv_track.observe(&h, now_us, &mut loss);
+        self.recv_track
+            .lock()
+            .expect("recv_track")
+            .observe(&h, now_us, &mut loss);
     }
 }
 
@@ -568,14 +571,22 @@ impl Transport for QuicTransport {
                 )));
             }
         }
+        let mut accepted = 0usize;
         {
             let mut p = self.shared.pacer.lock().expect("pacer");
             for d in datagrams {
-                p.enqueue(d.clone());
+                match p.enqueue_checked(d.clone()) {
+                    crate::pacer::EnqueueOutcome::Accepted => accepted += 1,
+                    crate::pacer::EnqueueOutcome::Abandoned { purged_prior } => {
+                        accepted = accepted.saturating_sub(purged_prior);
+                    }
+                }
             }
         }
-        self.shared.pacer_cv.notify_one();
-        Ok(datagrams.len())
+        if accepted > 0 {
+            self.shared.pacer_cv.notify_one();
+        }
+        Ok(accepted)
     }
 
     fn send_datagrams_owned(&mut self, datagrams: Vec<Vec<u8>>) -> Result<usize> {
@@ -591,15 +602,22 @@ impl Transport for QuicTransport {
                 )));
             }
         }
-        let count = datagrams.len();
+        let mut accepted = 0usize;
         {
             let mut p = self.shared.pacer.lock().expect("pacer");
             for d in datagrams {
-                p.enqueue(d);
+                match p.enqueue_checked(d) {
+                    crate::pacer::EnqueueOutcome::Accepted => accepted += 1,
+                    crate::pacer::EnqueueOutcome::Abandoned { purged_prior } => {
+                        accepted = accepted.saturating_sub(purged_prior);
+                    }
+                }
             }
         }
-        self.shared.pacer_cv.notify_one();
-        Ok(count)
+        if accepted > 0 {
+            self.shared.pacer_cv.notify_one();
+        }
+        Ok(accepted)
     }
 
     fn send_reliable(&mut self, data: &[u8]) -> Result<()> {
@@ -789,7 +807,10 @@ impl Transport for QuicTransport {
             }
         }
         let mut loss = self.loss.lock().expect("loss");
-        self.recv_track.settle(now_us, &mut loss);
+        self.recv_track
+            .lock()
+            .expect("recv_track")
+            .settle(now_us, &mut loss);
         drop(loss);
         Ok(out)
     }
@@ -866,7 +887,22 @@ impl Transport for QuicTransport {
         }
         let now_us = self.now_us();
         let mut loss = self.loss.lock().expect("loss");
-        self.recv_track.observe(header, now_us, &mut loss);
+        self.recv_track
+            .lock()
+            .expect("recv_track")
+            .observe(header, now_us, &mut loss);
+    }
+
+    fn reset_layer(&self, layer_id: u8) {
+        self.recv_track
+            .lock()
+            .expect("recv_track")
+            .reset_layer(layer_id);
+        self.shared
+            .pacer
+            .lock()
+            .expect("pacer")
+            .reset_layer(layer_id);
     }
 
     fn tx_loss_rate(&self) -> f32 {
@@ -940,8 +976,11 @@ impl Transport for QuicTransport {
             let loss = self.loss.lock().expect("loss");
             (loss.arrivals(), loss.nacks())
         };
-        let (nacks_partial, nacks_wire_hole, wire_holes_settled) =
-            self.recv_track.nacks_breakdown();
+        let (nacks_partial, nacks_wire_hole, wire_holes_settled) = self
+            .recv_track
+            .lock()
+            .expect("recv_track")
+            .nacks_breakdown();
         TransportRxDiag {
             arrivals,
             nacks_total,

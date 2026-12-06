@@ -253,3 +253,139 @@ fn client_and_host_workers_roundtrip_and_cleanup_on_revoke_and_drop() {
     let _ = fs::remove_dir_all(&client_tmp);
     let _ = fs::remove_dir_all(&host_tmp);
 }
+
+/// H1 回归：撤销窗口文件拖放权限时，后台工作线程仅调用一次 `cancel_all_and_set_permissions`，
+/// 必须向对端吐出 `DropFinishOrCancel(Cancelled)` 线帧，绝不得因二次 `cancel_all` 抹掉控制帧。
+#[test]
+fn h1_revoking_permissions_emits_cancelled_wire_frame() {
+    let host_tmp = make_isolated_temp_dir("h1_revoke_wire");
+    let worker = WindowDropWorker::spawn_with_delivery_and_temp_root(true, host_tmp.clone(), None);
+
+    let start = WindowDropWireMsg::DropStart {
+        blob_id: 501,
+        direction: WindowDropDirection::DragIn,
+        window_id: 88,
+        x: 12,
+        y: 34,
+        filename: "in_flight.bin".to_string(),
+        total_bytes: 4096,
+    };
+    worker
+        .try_send_inbound(start.encode().unwrap())
+        .expect("enqueue DropStart");
+
+    let active_deadline = Instant::now() + Duration::from_secs(2);
+    while worker.active_inbound_count() != 1 && Instant::now() < active_deadline {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(worker.active_inbound_count(), 1);
+    // 先排空入站 DropStart 触发的初始 DropAck。
+    let ack_deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < ack_deadline {
+        if worker.try_recv_outbound().is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    // 撤销权限 -> 必须发出 blob_id=501 的 DropFinishOrCancel(Cancelled) 线帧。
+    worker.set_permissions_allowed(false);
+
+    let mut saw_cancelled_wire = false;
+    let cancel_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < cancel_deadline {
+        while let Some(raw) = worker.try_recv_outbound() {
+            if let Ok(WindowDropWireMsg::DropFinishOrCancel {
+                blob_id,
+                state: WindowDropFinishState::Cancelled,
+                ..
+            }) = WindowDropWireMsg::decode(&raw)
+            {
+                if blob_id == 501 {
+                    saw_cancelled_wire = true;
+                }
+            }
+        }
+        if saw_cancelled_wire && worker.active_inbound_count() == 0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        saw_cancelled_wire,
+        "H1：撤销权限后必须向对端发出 DropFinishOrCancel(Cancelled) 线帧"
+    );
+    assert_eq!(worker.active_inbound_count(), 0);
+
+    worker.shutdown();
+    assert_eq!(fs::read_dir(&host_tmp).unwrap().count(), 0);
+    let _ = fs::remove_dir_all(&host_tmp);
+}
+
+/// L3 回归：对未共享窗口持续洪泛非法 `DropStart` 且下游不排空出站通道时，
+/// 后台 `pending_out` 受 `WINDOW_DROP_WORKER_CHAN_CAP` 严格封顶，绝不无界增长。
+#[test]
+fn l3_unauthorized_drop_start_flood_is_bounded_by_chan_cap() {
+    use std::collections::HashSet;
+    use std::sync::RwLock;
+
+    use rc_client_core::window_drop_worker::WINDOW_DROP_WORKER_CHAN_CAP;
+
+    let allowed = Arc::new(RwLock::new(HashSet::from([100u32])));
+    let worker = WindowDropWorker::spawn_with_delivery_and_scope(true, None, allowed);
+
+    // 不排空 wire_out_rx，持续投递超过 4 倍通道容量的未授权 DropStart。
+    let total_sent = WINDOW_DROP_WORKER_CHAN_CAP * 4;
+    for i in 0..total_sent {
+        let start = WindowDropWireMsg::DropStart {
+            blob_id: 1000 + i as u64,
+            direction: WindowDropDirection::DragIn,
+            window_id: 999,
+            x: 0,
+            y: 0,
+            filename: "unshared.bin".to_string(),
+            total_bytes: 16,
+        };
+        let encoded = start.encode().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match worker.try_send_inbound(encoded.clone()) {
+                Ok(()) => break,
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    assert!(Instant::now() < deadline, "worker stopped draining inbound");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                    panic!("worker unexpectedly disconnected");
+                }
+            }
+        }
+    }
+
+    // 等待后台消费完毕，随后一次性排空并验证排队拒绝帧数严格受 2 * CHAN_CAP 封顶（wire_out_tx + pending_out）。
+    thread::sleep(Duration::from_millis(50));
+    let mut drained = 0usize;
+    let drain_deadline = Instant::now() + Duration::from_millis(200);
+    while Instant::now() < drain_deadline {
+        if let Some(raw) = worker.try_recv_outbound() {
+            assert!(matches!(
+                WindowDropWireMsg::decode(&raw),
+                Ok(WindowDropWireMsg::DropFinishOrCancel {
+                    state: WindowDropFinishState::Failed,
+                    ..
+                })
+            ));
+            drained += 1;
+        } else {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    assert!(drained > 0, "应至少返回一批未授权拒绝帧");
+    assert!(
+        drained <= WINDOW_DROP_WORKER_CHAN_CAP * 2,
+        "L3：未排空时 pending_out 必须受 WINDOW_DROP_WORKER_CHAN_CAP 封顶，实际排空 {drained} > {}",
+        WINDOW_DROP_WORKER_CHAN_CAP * 2
+    );
+
+    worker.shutdown();
+}

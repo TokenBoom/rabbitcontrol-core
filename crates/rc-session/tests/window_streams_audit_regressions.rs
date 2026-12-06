@@ -409,6 +409,14 @@ fn window_stream_frames_do_not_pollute_desktop_last_sent_frame_seq() {
     client.close(ByeReason::Normal).unwrap();
 }
 
+fn wait_dropped(flag: &AtomicBool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !flag.load(Ordering::Acquire) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    flag.load(Ordering::Acquire)
+}
+
 /// P0-4：纯窗口模式（`pipeline_alive == false`）下断线 TTL 到期必须拆除全部窗口流并返回 `TornDown`。
 #[test]
 fn pure_window_mode_detached_ttl_expiry_tears_down_window_streams() {
@@ -457,7 +465,7 @@ fn pure_window_mode_detached_ttl_expiry_tears_down_window_streams() {
         "P0-4：TTL 到期后全部窗口流必须被彻底拆除"
     );
     assert!(
-        win_dropped.load(Ordering::Acquire),
+        wait_dropped(&win_dropped),
         "P0-4：窗口采集后端必须被 Drop 回收，零幽灵线程泄漏"
     );
 }
@@ -510,7 +518,7 @@ fn pure_window_mode_detached_replacement_tears_down_window_streams() {
         "P0-4：顶号替换后旧控制端窗口流绝不得串给新会话"
     );
     assert!(
-        win_dropped.load(Ordering::Acquire),
+        wait_dropped(&win_dropped),
         "P0-4：旧窗口采集后端必须在顶号替换时彻底拆除回收"
     );
 
@@ -552,7 +560,7 @@ fn pure_window_mode_refresh_guard_tears_down_window_streams() {
         !host.has_active_window_streams(),
         "P0-4：70 分钟饱和刷新必须彻底拆除纯窗口模式下的全部窗口流"
     );
-    assert!(win_dropped.load(Ordering::Acquire));
+    assert!(wait_dropped(&win_dropped));
 
     host.close(ByeReason::Normal).unwrap();
 }
@@ -744,10 +752,13 @@ fn host_window_stream_send_failure_requests_recovery_idr() {
         )
         .expect("open window stream");
 
-    // 逐帧放行 5 帧：
+    // 逐帧放行 5 帧（每次发送失败前推进时钟越过 350ms IDR 冷却期）：
     // idx=0 -> 正常 IDR；idx=1 -> Ok(0) 失败触发 request_idr；idx=2 -> 自愈 IDR；
     // idx=3 -> Err 失败触发 request_idr；idx=4 -> 自愈 IDR。
     for expected_seen in 1..=5 {
+        if expected_seen == 2 || expected_seen == 4 {
+            clock.fetch_add(400_000, Ordering::Relaxed);
+        }
         if expected_seen == 4 {
             drop_mode.store(2, Ordering::Release);
         }
@@ -940,4 +951,241 @@ fn client_window_stream_wire_seq_gap_breaks_chain_without_cross_stream_false_pos
 
     host.close(ByeReason::Normal).unwrap();
     client.close(ByeReason::Normal).unwrap();
+}
+
+/// P1-1 回归：被控端在 `CONTROLLER_MODE_WATCH_ONLY` 状态下，
+/// 必须对全屏桌面 Stream B 输入（传统快速路径与协商扩展路径 `TargetWindow(0)`）执行权威丢弃：
+/// 不调用 `injector.inject` / `inject_unicode_text`、不递增 `events_injected`、不回发 `InputAck`，
+/// 同时保留线格式解码校验，且切回 `CONTROLLER_MODE_REMOTE_CONTROL` 后恢复正常注入与 `InputAck`。
+#[test]
+fn p1_1_watch_only_ignores_legacy_and_extended_desktop_stream_b_inputs() {
+    use rc_input::StreamBEvent;
+    use rc_net::{NetEvent, Transport};
+    use rc_session::proto::{
+        ControllerMeta, CONTROLLER_MODE_REMOTE_CONTROL, CONTROLLER_MODE_WATCH_ONLY,
+    };
+    use rc_session::WindowInputHandler;
+
+    struct TrackingInjector {
+        injected_events: Arc<Mutex<Vec<InputEvent>>>,
+        injected_unicode: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl InputInjector for TrackingInjector {
+        fn inject(&mut self, events: &[InputEvent]) -> Result<()> {
+            self.injected_events
+                .lock()
+                .unwrap()
+                .extend_from_slice(events);
+            Ok(())
+        }
+        fn inject_unicode_text(&mut self, text: &str) -> Result<()> {
+            self.injected_unicode.lock().unwrap().push(text.to_string());
+            Ok(())
+        }
+        fn set_screen_size(&mut self, _w: u32, _h: u32) {}
+    }
+
+    struct TrackingWindowHandler {
+        events: Arc<Mutex<Vec<(u32, InputEvent)>>>,
+        unicode: Arc<Mutex<Vec<(u32, String)>>>,
+    }
+
+    impl WindowInputHandler for TrackingWindowHandler {
+        fn on_window_input(&mut self, window_id: u32, event: InputEvent) {
+            self.events.lock().unwrap().push((window_id, event));
+        }
+        fn on_unicode_text(&mut self, window_id: u32, text: &str) {
+            self.unicode
+                .lock()
+                .unwrap()
+                .push((window_id, text.to_string()));
+        }
+    }
+
+    let (host_t, mut client_t) = pair();
+    let mut hello_buf = Vec::new();
+    ControlMessage::Hello(Hello {
+        version: PROTOCOL_VERSION,
+        session_id: 9101,
+        requested: test_params(),
+        auth_method: AuthMethod::None,
+        auth_payload: vec![],
+    })
+    .encode(&mut hello_buf);
+    client_t.send_reliable(&hello_buf).unwrap();
+
+    let clock = Arc::new(AtomicU32::new(10_000));
+    let clock_fn: SessionClock = {
+        let c = Arc::clone(&clock);
+        Arc::new(move || c.load(Ordering::Relaxed))
+    };
+    let desktop_events = Arc::new(Mutex::new(Vec::new()));
+    let desktop_unicode = Arc::new(Mutex::new(Vec::new()));
+    let win_events = Arc::new(Mutex::new(Vec::new()));
+    let win_unicode = Arc::new(Mutex::new(Vec::new()));
+
+    let res = Resolution::new(128, 128);
+    let mut hcfg = HostSessionConfig::new(
+        "127.0.0.1:9901".parse().unwrap(),
+        test_params(),
+        Box::new(TrackingInjector {
+            injected_events: Arc::clone(&desktop_events),
+            injected_unicode: Arc::clone(&desktop_unicode),
+        }),
+    );
+    hcfg.pipeline = test_pcfg();
+    hcfg.handshake_timeout = Duration::from_millis(200);
+    hcfg.pace_capture = false;
+
+    let mut host = HostSession::with_parts(
+        hcfg,
+        Box::new(host_t),
+        Box::new(FiniteCountingCapture::new(
+            0,
+            Arc::clone(&clock),
+            res,
+            Arc::new(AtomicBool::new(false)),
+        )),
+        make_fake_encoder(res, 256),
+        clock_fn,
+    )
+    .unwrap();
+    host.set_window_input_handler(Box::new(TrackingWindowHandler {
+        events: Arc::clone(&win_events),
+        unicode: Arc::clone(&win_unicode),
+    }));
+    host.handshake().unwrap();
+    let _ = client_t.poll(Duration::ZERO).unwrap();
+
+    let send_mode = |ct: &mut rc_session::MockTransport, mode: u8| {
+        let mut buf = Vec::new();
+        ControlMessage::ControllerMeta(ControllerMeta {
+            device_id: "watcher".to_string(),
+            device_name: "Watcher".to_string(),
+            os: "macos".to_string(),
+            mode,
+        })
+        .encode(&mut buf);
+        ct.send_reliable(&buf).unwrap();
+    };
+    let has_input_ack = |events: &[NetEvent]| {
+        events.iter().any(|ev| {
+            matches!(
+                ev,
+                NetEvent::Reliable(b)
+                    if matches!(ControlMessage::decode(b), Ok(ControlMessage::InputAck { .. }))
+            )
+        })
+    };
+
+    let key_ev = InputEvent::Key {
+        scancode: 0x1E,
+        pressed: true,
+        modifiers: 0,
+    };
+    let move_ev = InputEvent::MouseMove { x: 1000, y: 2000 };
+
+    // 1) 传统全屏 Stream B 路径（未协商扩展能力）在 WATCH_ONLY 下必须权威忽略输入与 InputAck。
+    host.set_stream_b_capabilities(false, false);
+    send_mode(&mut client_t, CONTROLLER_MODE_WATCH_ONLY);
+    host.tick(Duration::ZERO).unwrap();
+    let _ = client_t.poll(Duration::ZERO).unwrap();
+
+    let mut legacy_wire = Vec::new();
+    rc_input::encode_events(&[key_ev, move_ev], &mut legacy_wire);
+    client_t.send_reliable_urgent(&legacy_wire).unwrap();
+    let r = host.tick(Duration::ZERO).unwrap();
+    assert_eq!(
+        r.events_injected, 0,
+        "P1-1：WATCH_ONLY 下传统全屏 Stream B 不得计入 events_injected"
+    );
+    assert!(
+        desktop_events.lock().unwrap().is_empty(),
+        "P1-1：WATCH_ONLY 下传统全屏 Stream B 严禁调用 injector.inject"
+    );
+    let replies = client_t.poll(Duration::ZERO).unwrap();
+    assert!(
+        !has_input_ack(&replies),
+        "P1-1：WATCH_ONLY 下传统全屏 Stream B 不得回发 InputAck"
+    );
+
+    // 1b) 切回 REMOTE_CONTROL 后传统全屏路径立即恢复注入与 InputAck。
+    send_mode(&mut client_t, CONTROLLER_MODE_REMOTE_CONTROL);
+    host.tick(Duration::ZERO).unwrap();
+    let _ = client_t.poll(Duration::ZERO).unwrap();
+    client_t.send_reliable_urgent(&legacy_wire).unwrap();
+    let r = host.tick(Duration::ZERO).unwrap();
+    assert_eq!(r.events_injected, 2);
+    assert_eq!(desktop_events.lock().unwrap().len(), 2);
+    let replies = client_t.poll(Duration::ZERO).unwrap();
+    assert!(has_input_ack(&replies));
+    desktop_events.lock().unwrap().clear();
+
+    // 2) 扩展 Stream B 路径（allow_window_events=true, allow_unicode_text=true）在 WATCH_ONLY 下：
+    //    TargetWindow(0) 全屏输入、UnicodeText 与 TargetWindow(42) 单窗输入均须全部忽略。
+    host.set_stream_b_capabilities(true, true);
+    send_mode(&mut client_t, CONTROLLER_MODE_WATCH_ONLY);
+    host.tick(Duration::ZERO).unwrap();
+    let _ = client_t.poll(Duration::ZERO).unwrap();
+
+    let mut ext_wire = Vec::new();
+    rc_input::encode_stream_b_events(
+        &[
+            StreamBEvent::TargetWindow(0),
+            StreamBEvent::Input(key_ev),
+            StreamBEvent::Input(move_ev),
+            StreamBEvent::UnicodeText("forbidden".to_string()),
+            StreamBEvent::TargetWindow(42),
+            StreamBEvent::Input(key_ev),
+            StreamBEvent::UnicodeText("also-forbidden".to_string()),
+        ],
+        &mut ext_wire,
+    )
+    .unwrap();
+    client_t.send_reliable_urgent(&ext_wire).unwrap();
+    let r = host.tick(Duration::ZERO).unwrap();
+    assert_eq!(
+        r.events_injected, 0,
+        "P1-1：WATCH_ONLY 下扩展 Stream B 全屏与窗口输入均不得计入 events_injected"
+    );
+    assert!(
+        desktop_events.lock().unwrap().is_empty(),
+        "P1-1：WATCH_ONLY 下扩展 Stream B TargetWindow(0) 严禁写入 desktop_batch/injector"
+    );
+    assert!(desktop_unicode.lock().unwrap().is_empty());
+    assert!(win_events.lock().unwrap().is_empty());
+    assert!(win_unicode.lock().unwrap().is_empty());
+    let replies = client_t.poll(Duration::ZERO).unwrap();
+    assert!(
+        !has_input_ack(&replies),
+        "P1-1：WATCH_ONLY 下扩展 Stream B 不得回发 InputAck"
+    );
+
+    // 2b) 切回 REMOTE_CONTROL 后扩展路径 TargetWindow(0) 恢复正常全屏注入与 InputAck。
+    send_mode(&mut client_t, CONTROLLER_MODE_REMOTE_CONTROL);
+    host.tick(Duration::ZERO).unwrap();
+    let _ = client_t.poll(Duration::ZERO).unwrap();
+    let mut ext_desktop_only = Vec::new();
+    rc_input::encode_stream_b_events(
+        &[StreamBEvent::TargetWindow(0), StreamBEvent::Input(key_ev)],
+        &mut ext_desktop_only,
+    )
+    .unwrap();
+    client_t.send_reliable_urgent(&ext_desktop_only).unwrap();
+    let r = host.tick(Duration::ZERO).unwrap();
+    assert_eq!(r.events_injected, 1);
+    assert_eq!(desktop_events.lock().unwrap().len(), 1);
+    let replies = client_t.poll(Duration::ZERO).unwrap();
+    assert!(has_input_ack(&replies));
+
+    // 3) 再次切回 WATCH_ONLY + 传统路径，验证非法线格式仍触发协议解码校验错误（不静默吞脏包）。
+    host.set_stream_b_capabilities(false, false);
+    send_mode(&mut client_t, CONTROLLER_MODE_WATCH_ONLY);
+    host.tick(Duration::ZERO).unwrap();
+    client_t.send_reliable_urgent(&[0xFF, 0x00]).unwrap();
+    assert!(
+        host.tick(Duration::ZERO).is_err(),
+        "P1-1：WATCH_ONLY 下传统全屏 Stream B 仍需保留 wire 解码校验"
+    );
 }

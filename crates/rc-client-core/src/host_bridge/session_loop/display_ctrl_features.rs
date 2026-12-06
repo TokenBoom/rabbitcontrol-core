@@ -292,7 +292,19 @@ impl SessionLoopCtx<'_> {
         muted: bool,
         restore_on_exit: bool,
     ) {
+        self.apply_host_mute(muted, restore_on_exit, true);
+    }
+
+    pub(in crate::host_bridge) fn apply_host_mute(
+        &mut self,
+        muted: bool,
+        restore_on_exit: bool,
+        is_explicit: bool,
+    ) {
         self.hw_cleanup.restore_audio_on_exit = restore_on_exit;
+        if is_explicit && !muted {
+            self.explicit_host_muted = false;
+        }
         let (eff_muted, supported) = if !self.prefer_hardware {
             (false, false)
         } else {
@@ -307,7 +319,10 @@ impl SessionLoopCtx<'_> {
             match mute_res {
                 Ok(actual) => {
                     self.hw_cleanup.host_audio_modified = true;
-                    if !actual {
+                    if is_explicit {
+                        self.explicit_host_muted = actual;
+                        self.window_mode.window_audio_applied_host_mute = false;
+                    } else if !actual {
                         self.window_mode.window_audio_applied_host_mute = false;
                     }
                     (actual, true)
@@ -776,6 +791,34 @@ impl SessionLoopCtx<'_> {
 
     fn handle_remove_virtual_display(&mut self, display_id: u32) {
         let was_active = self.active_display_id == Some(display_id);
+        let was_window_vd = self.window_mode.window_virtual_display_id == Some(display_id);
+        let was_pending_window_vd = self
+            .window_mode
+            .pending_vd_destroy
+            .is_some_and(|(id, _)| id == display_id);
+        if was_window_vd {
+            if let Some(ref hooks) = self.window_mode.hooks {
+                let _ = hooks.rescue_windows_from_virtual_display(display_id);
+            }
+            self.window_mode.notify_router_virtual_display_id(None);
+            if !self.skip_test_hw_sleep() {
+                if self.window_mode.migrated_to_virtual_display {
+                    thread::sleep(super::super::window_mode::VIRTUAL_DISPLAY_RESCUE_WAIT);
+                } else if let Some(deadline) = self.window_mode.vd_rescue_not_before {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if !rem.is_zero() {
+                        thread::sleep(rem);
+                    }
+                }
+            }
+        } else if was_pending_window_vd && !self.skip_test_hw_sleep() {
+            if let Some((_, deadline)) = self.window_mode.pending_vd_destroy {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if !rem.is_zero() {
+                    thread::sleep(rem);
+                }
+            }
+        }
         #[cfg(test)]
         let removed = if let Some(ref tp) = self.test_platform {
             tp.destroy_virtual_display(display_id)
@@ -784,6 +827,19 @@ impl SessionLoopCtx<'_> {
         };
         #[cfg(not(test))]
         let removed = crate::platform::destroy_virtual_display(display_id);
+        if was_window_vd {
+            self.window_mode.window_virtual_display_id = None;
+            self.window_mode.vd_rescue_not_before = None;
+            self.window_mode.migrated_to_virtual_display = false;
+            self.window_mode.display_scheme =
+                crate::display_ctrl::WindowDisplaySchemeMode::PhysicalScreen;
+            if let Some(ref mut mon) = self.window_mode.topology_monitor {
+                let _ = mon.set_display_scheme(self.window_mode.display_scheme);
+            }
+        }
+        if was_pending_window_vd {
+            self.window_mode.pending_vd_destroy = None;
+        }
         if removed {
             self.virtual_display_hidpi.remove(&display_id);
             self.audio_mgr

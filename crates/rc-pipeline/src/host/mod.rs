@@ -94,6 +94,8 @@ pub struct HostPipeline {
     enc_cmd: SyncSender<EncCmd>,
     /// 预编码透传模式下的合并 `RequestIdr` 标记（配合 `EncCmd::RequestIdr` 确保满通道不丢、不挤占 `SetBitrate`）。
     enc_idr_pending: Arc<AtomicBool>,
+    /// 编码线程合并唤醒标记：保证 `enc_req` 中至多仅有 1 个空唤醒令牌（`None`），不挤占帧槽位。
+    enc_wake_pending: Arc<AtomicBool>,
     /// 编码器是否为预编码透传模式（如 Android `MediaProjection + MediaCodec`）：
     /// 进入管线的帧已提前硬件编码，需严格保护参考链完整性。
     pre_encoded_passthrough: bool,
@@ -333,6 +335,8 @@ impl HostPipeline {
         let (enc_cmd_tx, enc_cmd_rx) = sync_channel::<EncCmd>(8);
         let enc_idr_pending = Arc::new(AtomicBool::new(false));
         let enc_idr_flag = Arc::clone(&enc_idr_pending);
+        let enc_wake_pending = Arc::new(AtomicBool::new(false));
+        let enc_wake_flag = Arc::clone(&enc_wake_pending);
         let enc_stop = Arc::new(AtomicBool::new(false));
         let enc_flag = Arc::clone(&enc_stop);
         let enc_exit = Arc::new(ThreadExitSignal::new());
@@ -343,6 +347,7 @@ impl HostPipeline {
             done_tx,
             enc_cmd_rx,
             enc_idr_flag,
+            enc_wake_flag,
             enc_flag,
             enc_wake,
             enc_ext_wake,
@@ -371,6 +376,7 @@ impl HostPipeline {
             enc_handle: Some(enc_handle),
             enc_cmd: enc_cmd_tx,
             enc_idr_pending,
+            enc_wake_pending,
             pre_encoded_passthrough,
             passthrough_drop_until_idr: pre_encoded_passthrough,
             clock: None,
@@ -735,9 +741,18 @@ impl HostPipeline {
         }
     }
 
+    fn wake_encode_thread(&self) {
+        if !self.enc_wake_pending.swap(true, Ordering::AcqRel)
+            && self.enc_req.try_send(Mutex::new(None)).is_err()
+        {
+            self.enc_wake_pending.store(false, Ordering::Release);
+        }
+    }
+
     fn notify_passthrough_request_idr(&self) {
         if self.pre_encoded_passthrough {
             self.enc_idr_pending.store(true, Ordering::Release);
+            self.wake_encode_thread();
         }
     }
 
@@ -801,7 +816,9 @@ impl HostPipeline {
                 TrySendError::Disconnected(_) => Error::InvalidConfig(format!(
                     "encode thread exited (pipeline shut down): {op}({bps}) dropped"
                 )),
-            })
+            })?;
+        self.wake_encode_thread();
+        Ok(())
     }
 
     /// 当前管线配置生效的目标帧率（供会话层在管线工厂回退帧率时准确同步）。
@@ -818,17 +835,15 @@ impl HostPipeline {
     /// 动态更新自适应 FEC 观测丢包率（`0.0..=1.0`，非有限值按 `0.0` 处理）。
     ///
     /// 零丢包（或经平滑死区回落为 `0.0`）时不产生任何冗余包与分片头预留开销。
+    /// 直接原子写入 `fec_loss_rate_bits`，不占用 8 槽 `enc_cmd` 命令通道。
     pub fn set_fec_loss_rate(&self, loss_rate: f32) {
         let sanitized = if loss_rate.is_finite() {
             loss_rate.clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let bits = sanitized.to_bits();
-        let prev = self.fec_loss_rate_bits.swap(bits, Ordering::AcqRel);
-        if prev != bits {
-            let _ = self.enc_cmd.try_send(EncCmd::SetFecLossRate(sanitized));
-        }
+        self.fec_loss_rate_bits
+            .store(sanitized.to_bits(), Ordering::Release);
     }
 
     /// 当前生效的自适应 FEC 观测丢包率。
@@ -993,6 +1008,7 @@ impl HostPipeline {
     pub fn shutdown_with_timeout(&mut self, timeout: Duration) -> bool {
         let mut all_joined = true;
         self.enc_stop.store(true, Ordering::Release);
+        self.wake_encode_thread();
         if let Some(h) = self.enc_handle.take() {
             if !join_with_timeout(h, &self.enc_exit, timeout, "rc-host-encode") {
                 all_joined = false;

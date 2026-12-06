@@ -235,6 +235,12 @@ pub trait Transport: Send {
     /// 在 500ms 后过期仍被记为 NACK，进而虚高 HUD 丢包率并触发 `DirectBweController` 误降码率。
     fn notify_fec_recovered(&mut self, _header: &rc_proto::MediaHeader) {}
 
+    /// 重置指定媒体流（`layer_id`）的接收端到达追踪与发送端流槽状态（窗口流关闭或 `stream_id` 复用时调用）。
+    ///
+    /// 默认空操作；[`quic::QuicTransport`] 等支持多流的传输层会清理该 `layer_id` 残留的在途分片、
+    /// `highest_retired` / `highest_wire_seq` 与空洞记录，防止复用 `stream_id` 时被旧代次状态误杀或虚计丢包。
+    fn reset_layer(&self, _layer_id: u8) {}
+
     /// 发送侧诊断快照（仅在 1Hz 调试日志开启时调用，避免热路径额外开销）。
     fn tx_diag_snapshot(&self) -> TransportTxDiag {
         TransportTxDiag {

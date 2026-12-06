@@ -828,3 +828,277 @@ fn window_request_idr_routes_through_client_session_and_idr_controller() {
         vec![(stream_id, 4, true), (stream_id, 5, false)]
     );
 }
+
+#[test]
+fn bridge_transport_forwards_per_stream_bytes_and_reset_layer_and_tools_only_hw_decode() {
+    use super::super::adapters::BridgeTransport;
+
+    struct StubStreamTransport {
+        resets: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Transport for StubStreamTransport {
+        fn send_datagram(&mut self, _data: &[u8]) -> rc_types::Result<()> {
+            Ok(())
+        }
+        fn send_reliable(&mut self, _data: &[u8]) -> rc_types::Result<()> {
+            Ok(())
+        }
+        fn poll(&mut self, _timeout: Duration) -> rc_types::Result<Vec<NetEvent>> {
+            Ok(Vec::new())
+        }
+        fn stats(&self) -> NetStats {
+            NetStats::default()
+        }
+        fn tx_queued_bytes_for_stream(&self, layer_id: u8) -> usize {
+            usize::from(layer_id) * 777
+        }
+        fn tx_queued_idr_bytes_for_stream(&self, layer_id: u8) -> usize {
+            usize::from(layer_id) * 333
+        }
+        fn reset_layer(&self, layer_id: u8) {
+            self.resets.lock().unwrap().push(layer_id);
+        }
+    }
+
+    let resets = Arc::new(Mutex::new(Vec::new()));
+    let bt = BridgeTransport {
+        inner: Box::new(StubStreamTransport {
+            resets: Arc::clone(&resets),
+        }),
+        pending_control: Arc::new(Mutex::new(VecDeque::new())),
+        disconnect_flag: Arc::new(AtomicBool::new(false)),
+        relay_shutdown: None,
+        streaming_started: Arc::new(AtomicBool::new(true)),
+    };
+    assert_eq!(bt.tx_queued_bytes_for_stream(2), 1_554);
+    assert_eq!(bt.tx_queued_idr_bytes_for_stream(3), 999);
+    bt.reset_layer(7);
+    assert_eq!(*resets.lock().unwrap(), vec![7]);
+
+    // PERF-P0-2：tools_only=true 且 prefer_hardware && prefer_hardware_decode 时，
+    // 即便尚未构建桌面 ControllerPipeline（is_hardware_decoder == false, real_pipeline_built == false），
+    // effective_use_hw_decode 必须为 true，保证单应用窗口模式可协商 HEVC/AV1 硬解。
+    let (mut state, _transport, _updates, _window_shared, _watch_only) =
+        make_test_session_loop(true, false);
+    state.cfg.prefer_hardware = true;
+    state.cfg.prefer_hardware_decode = true;
+    state.is_hardware_decoder = false;
+    state.real_pipeline_built.store(false, Ordering::Release);
+    assert!(
+        state.effective_use_hw_decode(),
+        "tools_only 模式下尚未建桌面管线时应按 prefer_hardware && prefer_hardware_decode 协商硬解"
+    );
+    // 一旦已建真实桌面管线但硬件解码降级为软件，遵循实际 is_hardware_decoder == false。
+    state.real_pipeline_built.store(true, Ordering::Release);
+    assert!(!state.effective_use_hw_decode());
+}
+
+#[test]
+fn controller_watch_only_blocks_outbound_clipboard_pump() {
+    use super::super::adapters::ToggleableClipboardBackend;
+
+    struct StaticClipboard {
+        count: Arc<std::sync::atomic::AtomicU64>,
+        text: Arc<Mutex<String>>,
+    }
+
+    impl rc_session::ClipboardBackend for StaticClipboard {
+        fn change_count(&mut self) -> rc_types::Result<u64> {
+            Ok(self.count.load(Ordering::Acquire))
+        }
+        fn read_text(&mut self) -> rc_types::Result<Option<String>> {
+            Ok(Some(self.text.lock().unwrap().clone()))
+        }
+        fn write_text(&mut self, text: &str) -> rc_types::Result<()> {
+            *self.text.lock().unwrap() = text.to_string();
+            self.count.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+
+    let (mut state, transport, _updates, _window_shared, watch_only) =
+        make_test_session_loop(false, false);
+    let cb_count = Arc::new(std::sync::atomic::AtomicU64::new(1));
+    let cb_text = Arc::new(Mutex::new("init".to_string()));
+    state.clipboard_enabled_flag.store(true, Ordering::Release);
+    state.client.set_controller_meta(Some(ControllerMeta {
+        device_id: "ctrl-win".to_string(),
+        device_name: "MacBook".to_string(),
+        os: "macos".to_string(),
+        mode: CONTROLLER_MODE_REMOTE_CONTROL,
+    }));
+    state
+        .client
+        .enable_clipboard(Box::new(ToggleableClipboardBackend::new(
+            Box::new(StaticClipboard {
+                count: Arc::clone(&cb_count),
+                text: Arc::clone(&cb_text),
+            }),
+            Arc::clone(&state.clipboard_enabled_flag),
+            Arc::clone(&watch_only),
+        )));
+
+    let extract_outbound_cb = |t: &RecordingTransport| -> Vec<String> {
+        t.sent_reliable
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|raw| match ControlMessage::decode(raw) {
+                Ok(ControlMessage::ClipboardNotify { text }) => Some(text),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 1) 非 watch_only 态先预锚基线并确认正常剪贴板同步通路工作。
+    let _ = state.tick_streaming();
+    *state.clock_anchor.lock().unwrap() -= Duration::from_secs(1);
+    *cb_text.lock().unwrap() = "baseline-before-watch".to_string();
+    cb_count.store(2, Ordering::Release);
+    let _ = state.tick_streaming();
+    assert_eq!(
+        extract_outbound_cb(&transport),
+        vec!["baseline-before-watch".to_string()],
+        "进入 watch_only 前应先验证剪贴板已预锚且正常同步"
+    );
+
+    // 2) 切入 watch_only：多拍推进 cb_count 与时钟，严禁外发 ClipboardNotify。
+    watch_only.store(true, Ordering::Release);
+    state.sync_controller_meta();
+    transport.sent_reliable.lock().unwrap().clear();
+    for step in 1u64..=3 {
+        *state.clock_anchor.lock().unwrap() -= Duration::from_secs(1);
+        *cb_text.lock().unwrap() = format!("watch-only-secret-{step}");
+        cb_count.store(2 + step, Ordering::Release);
+        let _ = state.tick_streaming();
+        // 直接调用 client.pump_clipboard 也必须被会话层权威阻断。
+        state
+            .client
+            .pump_clipboard(10_000_000 + step * 1_000_000)
+            .unwrap();
+    }
+    assert!(
+        extract_outbound_cb(&transport).is_empty(),
+        "控制端 watch_only 态严禁经 tick_streaming / client.tick / pump_clipboard 外发剪贴板"
+    );
+
+    // 3) watch_only 态入站 ClipboardNotify 同样必须被会话层权威阻断：不覆盖本机剪贴板且累加 received_while_disabled。
+    let mut incoming_cb = Vec::new();
+    ControlMessage::clipboard_notify("host-push-during-watch".to_string())
+        .unwrap()
+        .encode(&mut incoming_cb);
+    transport
+        .events
+        .lock()
+        .unwrap()
+        .push_back(NetEvent::Reliable(incoming_cb));
+    *state.clock_anchor.lock().unwrap() -= Duration::from_secs(1);
+    let _ = state.tick_streaming();
+    assert_eq!(
+        *cb_text.lock().unwrap(),
+        "watch-only-secret-3",
+        "watch_only 态入站 ClipboardNotify 严禁写入本机剪贴板"
+    );
+    assert_eq!(state.client.clipboard_stats().received_while_disabled, 1);
+
+    // 4) 切回全控态（watch_only -> full control）：重置基线，首拍不得泄露 watch_only 期间复制的内容。
+    transport.sent_reliable.lock().unwrap().clear();
+    watch_only.store(false, Ordering::Release);
+    state.sync_controller_meta();
+    *state.clock_anchor.lock().unwrap() -= Duration::from_secs(1);
+    let _ = state.tick_streaming();
+    assert!(
+        extract_outbound_cb(&transport).is_empty(),
+        "从 watch_only 切回全控态时必须重置基线，不得泄露观看期复制的敏感内容"
+    );
+
+    // 5) 切回全控态之后的新复制内容恢复正常外发。
+    *state.clock_anchor.lock().unwrap() -= Duration::from_secs(1);
+    *cb_text.lock().unwrap() = "allowed-after-watch".to_string();
+    cb_count.store(99, Ordering::Release);
+    let _ = state.tick_streaming();
+    assert_eq!(
+        extract_outbound_cb(&transport),
+        vec!["allowed-after-watch".to_string()],
+        "切回全控态后新复制内容应正常同步"
+    );
+}
+
+#[test]
+fn session_window_drop_pending_in_overflow_cancels_and_clears_queue() {
+    let (mut state, _transport, _updates, _window_shared, _watch_only) =
+        make_test_session_loop(false, false);
+    state.handle_host_window_capabilities(WindowModeCapabilities {
+        supports_window_mode: true,
+        max_window_streams: 8,
+        supports_unicode_text_input: true,
+        supports_app_audio: true,
+        supports_window_notifications: true,
+        supports_window_file_drop: true,
+    });
+    for _ in 0..crate::window_drop::MAX_WINDOW_DROP_PENDING_IN {
+        state
+            .window_mode
+            .pending_window_drop_in
+            .push_back(vec![0x11]);
+    }
+    state
+        .window_mode
+        .pending_window_drop_tx
+        .push_back(vec![0x12]);
+    state.handle_incoming_window_drop_frame(vec![0x11]);
+    assert!(
+        state.window_mode.pending_window_drop_in.is_empty(),
+        "控制端 pending_window_drop_in 溢出（>=64）时必须立即清空防 OOM"
+    );
+    assert!(state.window_mode.pending_window_drop_tx.is_empty());
+}
+
+/// M2 控制端纵深防御回归：收到被控端 `Capabilities` 且 `supports_window_mode == false` 时，
+/// 立即调用 `client.clear_window_streams()` 拆除残留窗口流，防止被控端锁屏/退场后残留孤儿流。
+#[test]
+fn m2_host_capabilities_disable_window_mode_clears_client_window_streams() {
+    let (mut state, _transport, _updates, _window_shared, _watch_only) =
+        make_test_session_loop(false, false);
+    state.handle_host_window_capabilities(WindowModeCapabilities {
+        supports_window_mode: true,
+        max_window_streams: 8,
+        supports_unicode_text_input: true,
+        supports_app_audio: true,
+        supports_window_notifications: true,
+        supports_window_file_drop: true,
+    });
+    let make_item = |window_id: u32, stream_id: u8| WindowTopologyItem {
+        window_id,
+        stream_id,
+        app_id: "com.example.app".to_string(),
+        parent_window_id: None,
+        kind: WindowKind::Main,
+        state: WindowTopologyState::Normal,
+        rel_x: 0,
+        rel_y: 0,
+        rel_w: 800,
+        rel_h: 600,
+        scale_factor: 100,
+        title: format!("Win-{window_id}"),
+        z_order: 0,
+        resizable: true,
+        is_overlay_preview: false,
+        live_icon_hash: None,
+        content_inset: None,
+    };
+    assert!(
+        state.handle_incoming_window_display_ctrl(&DisplayControlMsg::WindowTopologyUpdate {
+            revision: 1,
+            windows: vec![make_item(101, 1), make_item(102, 2)],
+        })
+    );
+    assert_eq!(state.client.registered_window_stream_ids(), vec![1, 2]);
+
+    state.handle_host_window_capabilities(WindowModeCapabilities::default());
+    assert!(
+        state.client.registered_window_stream_ids().is_empty(),
+        "M2：收到 supports_window_mode=false 的 Capabilities 必须清空已注册窗口流"
+    );
+}

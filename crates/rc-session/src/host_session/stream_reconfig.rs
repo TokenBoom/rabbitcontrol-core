@@ -102,6 +102,7 @@ impl HostSession {
             return;
         }
         self.media_paused = true;
+        self.desktop_applied_bitrate_bps = None;
         self.pending_initial_pipeline = false;
         self.deferred_idr_request = false;
         self.last_idr_sent_at = None;
@@ -119,6 +120,10 @@ impl HostSession {
                     .last_sent_frame_seq
                     .map_or(self.frame_seq_offset, |last| last.saturating_add(1));
             }
+        }
+        if !self.window_streams.is_empty() {
+            let now_u32 = (self.clock)();
+            self.rebalance_window_bitrates(now_u32, true);
         }
     }
 
@@ -138,6 +143,10 @@ impl HostSession {
             if let Some(p) = self.pipeline.as_mut() {
                 self.media_paused = false;
                 p.request_idr();
+                if !self.window_streams.is_empty() {
+                    let now_u32 = (self.clock)();
+                    self.rebalance_window_bitrates(now_u32, true);
+                }
                 return Ok(());
             }
         }
@@ -145,10 +154,15 @@ impl HostSession {
             Error::InvalidConfig("resume_media requires negotiated session params".into())
         })?;
         let target_bitrate = self.current_bitrate.unwrap_or(cur.bitrate_bps);
+        let desktop_bitrate = if self.window_streams.is_empty() {
+            target_bitrate
+        } else {
+            (target_bitrate / 2).max(1)
+        };
         let mut pcfg = self.cfg.pipeline.clone();
         pcfg.resolution = rc_types::Resolution::new(cur.width, cur.height);
         pcfg.fps = cur.fps.clamp(1, self.cfg.caps.fps.max(1));
-        pcfg.bitrate_bps = target_bitrate;
+        pcfg.bitrate_bps = desktop_bitrate;
         pcfg.codec = self.active_codec;
         pcfg.display_id = self.target_display_id;
         pcfg.shows_cursor = self.target_shows_cursor;
@@ -271,8 +285,13 @@ impl HostSession {
         self.pending_initial_pipeline = false;
         self.pipeline_generation = self.pipeline_generation.saturating_add(1);
         self.media_paused = false;
+        self.desktop_applied_bitrate_bps = Some(desktop_bitrate);
         self.last_frame_sent_at = None;
         self.last_frame_sent_tx_dropped = 0;
+        if !self.window_streams.is_empty() {
+            let now_u32 = (self.clock)();
+            self.rebalance_window_bitrates(now_u32, true);
+        }
         Ok(())
     }
 
@@ -384,10 +403,15 @@ impl HostSession {
         }
 
         let target_bitrate = self.current_bitrate.unwrap_or(cur.bitrate_bps);
+        let desktop_bitrate = if !self.media_paused && !self.window_streams.is_empty() {
+            (target_bitrate / 2).max(1)
+        } else {
+            target_bitrate
+        };
         let mut pcfg = self.cfg.pipeline.clone();
         pcfg.resolution = rc_types::Resolution::new(target_w, target_h);
         pcfg.fps = target_fps;
-        pcfg.bitrate_bps = target_bitrate;
+        pcfg.bitrate_bps = desktop_bitrate;
         pcfg.codec = target_codec;
         pcfg.display_id = self.target_display_id;
         pcfg.shows_cursor = self.target_shows_cursor;
@@ -613,8 +637,13 @@ impl HostSession {
         self.pending_initial_pipeline = false;
         self.pipeline_generation = self.pipeline_generation.saturating_add(1);
         self.negotiated = Some(new_params);
+        self.desktop_applied_bitrate_bps = Some(desktop_bitrate);
         self.last_frame_sent_at = None;
         self.last_frame_sent_tx_dropped = 0;
+        if !self.window_streams.is_empty() {
+            let now_u32 = (self.clock)();
+            self.rebalance_window_bitrates(now_u32, true);
+        }
         Ok(new_params)
     }
 
@@ -636,19 +665,25 @@ impl HostSession {
         {
             return Ok(());
         }
+        if bps == 0 {
+            return Err(Error::InvalidConfig("bitrate must be > 0".into()));
+        }
+        let (desktop_bps, _) = self.split_desktop_and_window_budget(bps);
         if let Some(pipeline) = self.pipeline.as_mut() {
-            if is_manual {
-                pipeline.set_bitrate_manual(bps)?;
-            } else {
-                pipeline.set_bitrate(bps)?;
+            let target_desktop_bps = if self.media_paused { 0 } else { desktop_bps };
+            if target_desktop_bps > 0 {
+                if is_manual {
+                    pipeline.set_bitrate_manual(target_desktop_bps)?;
+                } else {
+                    pipeline.set_bitrate(target_desktop_bps)?;
+                }
+                self.desktop_applied_bitrate_bps = Some(target_desktop_bps);
             }
         } else if !self.window_streams.is_empty()
             || self.media_paused
             || self.pending_initial_pipeline
         {
-            if bps == 0 {
-                return Err(Error::InvalidConfig("bitrate must be > 0".into()));
-            }
+            self.desktop_applied_bitrate_bps = None;
         } else {
             return Err(Error::InvalidConfig(
                 "on_set_bitrate requires an established pipeline".into(),
@@ -666,8 +701,8 @@ impl HostSession {
             t.set_pacing_rate(pacing_bps);
         }
         self.last_applied_pacing_bps = pacing_bps;
-        let now_us = u64::from((self.clock)());
-        self.rebalance_window_bitrates(now_us, is_manual);
+        let now_u32 = (self.clock)();
+        self.rebalance_window_bitrates(now_u32, is_manual);
         eprintln!("rc-session host: SetBitrate {bps}bps (reason={reason}) 已下发编码线程");
         Ok(())
     }

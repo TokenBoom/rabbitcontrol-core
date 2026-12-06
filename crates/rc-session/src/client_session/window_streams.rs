@@ -261,6 +261,11 @@ impl ClientSession {
                 "window stream_id must be in 1..=255 (0 is reserved for desktop)".into(),
             ));
         }
+        if self.window_streams.contains_key(&stream_id) {
+            if let Some(t) = self.transport.as_ref() {
+                t.reset_layer(stream_id);
+            }
+        }
         let now = (self.clock)();
         let rtt_us = self.net_stats_cache.rtt_us;
         self.window_streams
@@ -271,7 +276,8 @@ impl ClientSession {
     /// 幂等确保一路单应用窗口接收流已注册（`stream_id` 必须在 `1..=255`）。
     ///
     /// 若该 `stream_id` 已经存在则保持其重组器、到达追踪器与 IDR 参考链原封不动并返回 `Ok(false)`；
-    /// 仅当首次注册时创建新流状态机并返回 `Ok(true)`（防止拓扑更新引发全窗口断链与 IDR 风暴）。
+    /// 仅当首次注册时创建新流状态机并返回 `Ok(true)`（防止拓扑更新引发全窗口断链与 IDR 风暴，
+    /// 且不调用 `reset_layer` 以免在早到媒体分片中途擦除接收追踪状态）。
     pub fn ensure_window_stream(&mut self, stream_id: u8) -> Result<bool> {
         if stream_id == DESKTOP_STREAM_ID {
             return Err(Error::InvalidConfig(
@@ -292,11 +298,20 @@ impl ClientSession {
     pub fn unregister_window_stream(&mut self, stream_id: u8) -> bool {
         self.pending_window_idr_requests
             .retain(|(sid, _)| *sid != stream_id);
-        self.window_streams.remove(&stream_id).is_some()
+        let removed = self.window_streams.remove(&stream_id).is_some();
+        if let Some(t) = self.transport.as_ref() {
+            t.reset_layer(stream_id);
+        }
+        removed
     }
 
     /// 清空全部已注册单应用窗口接收流与待发窗口 IDR 请求（停机/重建时调用）。
     pub fn clear_window_streams(&mut self) {
+        if let Some(t) = self.transport.as_ref() {
+            for &sid in self.window_streams.keys() {
+                t.reset_layer(sid);
+            }
+        }
         self.window_streams.clear();
         self.pending_window_idr_requests.clear();
     }

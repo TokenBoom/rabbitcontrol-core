@@ -20,6 +20,15 @@ const EXPLICIT_STOP_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 /// 自然源流断开（`!explicit_stop`）时的流水线全量排空上限，保障 S6 对账 `unfinished == 0`。
 const NATURAL_DISCONNECT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// 编码线程活跃态空闲等待间隔（5ms，保持动态码率/透传 IDR 毫秒级响应）。
+const ENCODE_IDLE_ACTIVE_POLL: Duration = Duration::from_millis(5);
+
+/// 编码线程持续空闲超过该时长（1s）后进入低唤醒退避，降低静止多窗口 CPU 唤醒开销。
+const ENCODE_IDLE_BACKOFF_AFTER: Duration = Duration::from_secs(1);
+
+/// 编码线程长空闲退避等待间隔（50ms；新帧抵达 `req_rx` 仍立即零等待唤醒）。
+const ENCODE_IDLE_BACKOFF_POLL: Duration = Duration::from_millis(50);
+
 /// 采集线程 → 调用方线程的消息。
 pub(super) enum CapMsg {
     Frame(Box<CapturedFrame>, Vec<rc_types::Rect>),
@@ -251,27 +260,31 @@ pub(super) enum EncodeDone {
 pub(super) enum EncCmd {
     /// 调整编码目标码率（`manual == true` 时调用 `Encoder::set_bitrate_manual`）。
     SetBitrate { bps: u32, manual: bool },
-    /// 更新观测丢包率供 FEC 控制面同步（当前打包与 FEC 编码在 `HostPipeline::tick` 内即时生效）。
-    SetFecLossRate(f32),
 }
 
 /// 排空编码线程命令通道，并检查透传模式无锁 `enc_idr_pending` 合并标记执行 `Encoder::request_idr`：
 /// - 透传 `RequestIdr` 独立走 `AtomicBool` 零占用 8 槽 `enc_cmd`（绝不挤占 `SetBitrate` 且永不丢弃）；
 /// - 非透传路径传入 `None`，热路径零额外原子指令开销；
 /// - 透传路径无挂起请求时仅执行只读 `load(Acquire)`，不产生多余原子 RMW。
+///
+/// 返回 `true` 表示本轮实际应用了至少一条命令或 IDR 请求。
 pub(super) fn drain_enc_cmds(
     encoder: &mut dyn rc_encode::Encoder,
     enc_cmd_rx: &Receiver<EncCmd>,
     enc_idr_pending: Option<&AtomicBool>,
-) {
+) -> bool {
+    let mut applied = false;
     while let Ok(cmd) = enc_cmd_rx.try_recv() {
         apply_enc_cmd(encoder, cmd);
+        applied = true;
     }
     if let Some(pending) = enc_idr_pending {
         if pending.load(Ordering::Acquire) && pending.swap(false, Ordering::AcqRel) {
             encoder.request_idr();
+            applied = true;
         }
     }
+    applied
 }
 
 /// 编码线程内应用一条命令：编码器侧拒绝只进 stderr——对齐本文件
@@ -294,7 +307,6 @@ pub(super) fn apply_enc_cmd(encoder: &mut dyn rc_encode::Encoder, cmd: EncCmd) {
                 eprintln!("rc-pipeline: {op}({bps}) rejected by encoder: {e}");
             }
         }
-        EncCmd::SetFecLossRate(_loss_rate) => {}
     }
 }
 
@@ -436,6 +448,7 @@ pub(super) fn run_pipelined_encode_loop(
         done_tx,
         enc_cmd_rx,
         None,
+        None,
         enc_flag,
         enc_wake,
         None,
@@ -450,6 +463,7 @@ pub(super) fn run_pipelined_encode_loop_with_idr(
     done_tx: &SyncSender<EncodeDone>,
     enc_cmd_rx: &Receiver<EncCmd>,
     enc_idr_pending: Option<&AtomicBool>,
+    enc_wake_pending: Option<&AtomicBool>,
     enc_flag: &AtomicBool,
     enc_wake: &(Mutex<u64>, Condvar),
     external_wake: Option<&OnceLock<SharedWake>>,
@@ -459,10 +473,13 @@ pub(super) fn run_pipelined_encode_loop_with_idr(
     let mut in_vt = 0usize;
     let mut pending: VecDeque<(u64, Timestamp)> = VecDeque::with_capacity(cap);
     let mut req_disconnected = false;
+    let mut last_activity = Instant::now();
 
     while !enc_flag.load(Ordering::Acquire) && !req_disconnected {
         // 1) 应用所有挂起命令（如码率调整、透传 IDR 请求）。
-        drain_enc_cmds(encoder, enc_cmd_rx, enc_idr_pending);
+        if drain_enc_cmds(encoder, enc_cmd_rx, enc_idr_pending) {
+            last_activity = Instant::now();
+        }
 
         let mut did_work = false;
 
@@ -491,10 +508,23 @@ pub(super) fn run_pipelined_encode_loop_with_idr(
         {
             match req_rx.try_recv() {
                 Ok(slot) => {
+                    let req = slot.lock().expect("req lock").take();
+                    if req.is_none() {
+                        if let Some(wake) = enc_wake_pending {
+                            wake.store(false, Ordering::Release);
+                        }
+                        if enc_flag.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if drain_enc_cmds(encoder, enc_cmd_rx, enc_idr_pending) {
+                            did_work = true;
+                        }
+                        continue;
+                    }
                     if enc_flag.load(Ordering::Acquire) {
                         break;
                     }
-                    if let Some(r) = slot.lock().expect("req lock").take() {
+                    if let Some(r) = req {
                         did_work = true;
                         if !submit_pipelined_req(
                             encoder,
@@ -518,6 +548,10 @@ pub(super) fn run_pipelined_encode_loop_with_idr(
             }
         }
 
+        if did_work {
+            last_activity = Instant::now();
+        }
+
         // 4) 本轮未产生有效进展时再阻塞等待，避免空转。
         if !did_work && !req_disconnected && !enc_flag.load(Ordering::Acquire) {
             if in_vt > 0 {
@@ -529,7 +563,7 @@ pub(super) fn run_pipelined_encode_loop_with_idr(
                 } else {
                     Duration::from_millis(2)
                 };
-                if let Some(false) = handle_pipelined_recv(
+                if let Some(ok) = handle_pipelined_recv(
                     encoder.recv_encoded(wait),
                     &mut pending,
                     &mut in_vt,
@@ -538,15 +572,32 @@ pub(super) fn run_pipelined_encode_loop_with_idr(
                     enc_wake,
                     external_wake,
                 ) {
-                    return;
+                    if !ok {
+                        return;
+                    }
+                    last_activity = Instant::now();
                 }
             } else {
-                match req_rx.recv_timeout(Duration::from_millis(5)) {
+                let idle_wait = if last_activity.elapsed() >= ENCODE_IDLE_BACKOFF_AFTER {
+                    ENCODE_IDLE_BACKOFF_POLL
+                } else {
+                    ENCODE_IDLE_ACTIVE_POLL
+                };
+                match req_rx.recv_timeout(idle_wait) {
                     Ok(slot) => {
+                        let req = slot.lock().expect("req lock").take();
+                        if req.is_none() {
+                            if let Some(wake) = enc_wake_pending {
+                                wake.store(false, Ordering::Release);
+                            }
+                        }
                         if enc_flag.load(Ordering::Acquire) {
                             break;
                         }
-                        if let Some(r) = slot.lock().expect("req lock").take() {
+                        last_activity = Instant::now();
+                        // 唤醒首帧编码前先排空等待期间到达的码率/IDR 命令，确保首帧即按最新码率编码。
+                        drain_enc_cmds(encoder, enc_cmd_rx, enc_idr_pending);
+                        if let Some(r) = req {
                             if !submit_pipelined_req(
                                 encoder,
                                 r,
@@ -924,6 +975,7 @@ pub(super) fn spawn_encode_thread(
     done_tx: SyncSender<EncodeDone>,
     enc_cmd_rx: Receiver<EncCmd>,
     enc_idr_flag: Arc<AtomicBool>,
+    enc_wake_flag: Arc<AtomicBool>,
     enc_flag: Arc<AtomicBool>,
     enc_wake: Arc<(Mutex<u64>, Condvar)>,
     enc_ext_wake: Arc<OnceLock<SharedWake>>,
@@ -946,6 +998,7 @@ pub(super) fn spawn_encode_thread(
                     &done_tx,
                     &enc_cmd_rx,
                     enc_idr_opt,
+                    Some(enc_wake_flag.as_ref()),
                     &enc_flag,
                     &enc_wake,
                     Some(&enc_ext_wake),
@@ -954,14 +1007,27 @@ pub(super) fn spawn_encode_thread(
                 return;
             }
             let mut req_disconnected = false;
+            let mut last_activity = Instant::now();
             while !enc_flag.load(Ordering::Acquire) {
-                drain_enc_cmds(encoder.as_mut(), &enc_cmd_rx, enc_idr_opt);
-                match req_rx.recv_timeout(Duration::from_millis(5)) {
+                if drain_enc_cmds(encoder.as_mut(), &enc_cmd_rx, enc_idr_opt) {
+                    last_activity = Instant::now();
+                }
+                let idle_wait = if last_activity.elapsed() >= ENCODE_IDLE_BACKOFF_AFTER {
+                    ENCODE_IDLE_BACKOFF_POLL
+                } else {
+                    ENCODE_IDLE_ACTIVE_POLL
+                };
+                match req_rx.recv_timeout(idle_wait) {
                     Ok(slot) => {
+                        let req = slot.lock().expect("req lock").take();
+                        if req.is_none() {
+                            enc_wake_flag.store(false, Ordering::Release);
+                        }
                         if enc_flag.load(Ordering::Acquire) {
                             break;
                         }
-                        let req = slot.lock().expect("req lock").take();
+                        last_activity = Instant::now();
+                        drain_enc_cmds(encoder.as_mut(), &enc_cmd_rx, enc_idr_opt);
                         if let Some(r) = req {
                             let out = encoder.encode(&r.frame, r.force_idr, r.deadline);
                             let msg = match out {

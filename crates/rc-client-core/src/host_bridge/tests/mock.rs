@@ -23,6 +23,7 @@ pub(in crate::host_bridge) struct TestHostPlatformMock {
     pub(in crate::host_bridge) cursor_snapshot:
         Arc<Mutex<Option<crate::platform::HostCursorSnapshot>>>,
     pub(in crate::host_bridge) host_mute_events: Arc<Mutex<Vec<String>>>,
+    pub(in crate::host_bridge) screen_locked: Arc<AtomicBool>,
     pub(in crate::host_bridge) window_hooks:
         Option<Arc<dyn crate::window_platform::WindowPlatformHooks>>,
     pub(in crate::host_bridge) window_capture_factory:
@@ -59,6 +60,7 @@ impl TestHostPlatformMock {
             refinement_supported: false,
             cursor_snapshot: Arc::new(Mutex::new(None)),
             host_mute_events: Arc::new(Mutex::new(Vec::new())),
+            screen_locked: Arc::new(AtomicBool::new(false)),
             window_hooks: None,
             window_capture_factory: None,
         }
@@ -235,6 +237,10 @@ impl TestHostPlatformMock {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push("restore".to_string());
+    }
+
+    pub(in crate::host_bridge) fn is_screen_locked(&self) -> bool {
+        self.screen_locked.load(Ordering::Acquire)
     }
 }
 

@@ -2,10 +2,8 @@
 
 #![deny(unsafe_code)]
 
-use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::Duration;
+use std::time::Instant;
 
 use rc_pipeline::{RectF, WindowCaptureConfig};
 use rc_session::{WindowStreamConfig, CONTROLLER_MODE_WATCH_ONLY, MAX_WINDOW_STREAMS};
@@ -13,15 +11,16 @@ use rc_types::Resolution;
 
 use crate::display_ctrl::{
     self, DisplayControlMsg, WindowAudioMode, WindowContentInset, WindowDisplaySchemeMode,
-    WindowKind, WindowTopologyItem, WindowTopologyState, MAX_APP_ICONS_PER_REQUEST,
-    MAX_APP_ICONS_RESPONSE_BYTES, MIN_WINDOW_RESIZE_HEIGHT, MIN_WINDOW_RESIZE_WIDTH,
+    WindowKind, WindowTopologyItem, WindowTopologyState, MIN_WINDOW_RESIZE_HEIGHT,
+    MIN_WINDOW_RESIZE_WIDTH,
 };
 
 use super::super::pipeline_factory::HostClockAnchor;
 use super::super::queues::{build_active_controller_session, publish_active_controller};
 use super::super::session_loop::SessionLoopCtx;
 use super::super::types::MAX_VIRTUAL_DISPLAYS_PER_SESSION;
-use super::{HostWindowInputBridge, WindowAudioControlState};
+use super::platform_ops::PlatformOpsReq;
+use super::{HostWindowInputBridge, WindowAudioControlState, VIRTUAL_DISPLAY_RESCUE_WAIT};
 
 impl SessionLoopCtx<'_> {
     /// 判断当前对端控制端是否处于只读观看态（`CONTROLLER_MODE_WATCH_ONLY`）。
@@ -32,22 +31,35 @@ impl SessionLoopCtx<'_> {
             .is_some_and(|m| m.mode == CONTROLLER_MODE_WATCH_ONLY)
     }
 
-    /// 收到对端 `ClientMediaCaps` 时同步协商 Stream B 窗口/Unicode 能力与拖放标志。
+    /// 统一同步 Stream B 窗口输入与 Unicode 能力门控：
+    /// 将本端权威能力与对端已协商能力取交集（未收到 `ClientMediaCaps` 前按本端能力放行）。
+    pub(in crate::host_bridge) fn sync_stream_b_capabilities(&mut self) {
+        let host_caps = self.window_mode.capabilities();
+        let allow_win = host_caps.supports_window_mode
+            && (!self.window_mode.peer_caps_received || self.window_mode.peer_supports_window_mode);
+        let allow_unicode = host_caps.supports_unicode_text_input
+            && (!self.window_mode.peer_caps_received
+                || self.window_mode.peer_supports_unicode_text_input);
+        self.host
+            .set_stream_b_capabilities(allow_win, allow_unicode);
+    }
+
+    /// 收到对端 `ClientMediaCaps` 时记录原始对端能力位并同步协商 Stream B 窗口/Unicode 能力与拖放权限。
     pub(in crate::host_bridge) fn on_client_window_caps(
         &mut self,
         supports_window_mode: bool,
         supports_unicode_text_input: bool,
         supports_window_file_drop: bool,
     ) {
-        let host_caps = self.window_mode.capabilities();
-        let allow_win = host_caps.supports_window_mode && supports_window_mode;
-        let allow_unicode = host_caps.supports_unicode_text_input && supports_unicode_text_input;
-        self.window_mode.peer_supports_window_mode = allow_win;
-        self.window_mode.peer_supports_unicode_text_input = allow_unicode;
-        self.window_mode.peer_supports_window_file_drop =
-            host_caps.supports_window_file_drop && supports_window_file_drop;
-        self.host
-            .set_stream_b_capabilities(allow_win, allow_unicode);
+        self.window_mode.peer_caps_received = true;
+        self.window_mode.peer_supports_window_mode = supports_window_mode;
+        self.window_mode.peer_supports_unicode_text_input = supports_unicode_text_input;
+        self.window_mode.peer_supports_window_file_drop = supports_window_file_drop;
+        self.sync_stream_b_capabilities();
+        self.window_mode.sync_drop_permissions(
+            self.current_tool_perms.allow_file_transfer,
+            self.is_watch_only(),
+        );
     }
 
     /// 分发所有 `DisplayControlMsg::Window*` 控制面请求；若消息属于窗口族返回 `true`。
@@ -118,71 +130,53 @@ impl SessionLoopCtx<'_> {
 
     pub(super) fn emit_window_ctrl(&mut self, msg: &DisplayControlMsg) {
         if let Some(payload) = display_ctrl::encode_display_ctrl(msg) {
-            self.pending_display_tx.push_transient(payload);
+            match msg {
+                DisplayControlMsg::WindowTopologyUpdate { .. } => {
+                    self.pending_display_tx.set_window_topology(payload);
+                }
+                DisplayControlMsg::WindowOpenAppResp { .. }
+                | DisplayControlMsg::WindowListAppsResp { .. }
+                | DisplayControlMsg::WindowGetAppIconsResp { .. }
+                | DisplayControlMsg::WindowLiveIconResp { .. }
+                | DisplayControlMsg::WindowIdrAck { .. } => {
+                    self.pending_display_tx.push_response(payload);
+                }
+                _ => {
+                    self.pending_display_tx.push_transient(payload);
+                }
+            }
         }
     }
 
     fn handle_window_list_apps_req(&mut self) {
-        if !self.window_mode.is_enabled() {
+        if !self.window_mode.is_enabled() || self.is_watch_only() {
             self.emit_window_ctrl(&DisplayControlMsg::WindowListAppsResp { apps: Vec::new() });
             return;
         }
-        let apps = match self.window_mode.hooks.as_ref() {
-            Some(hooks) => match hooks.list_apps() {
-                Ok(list) => {
-                    for app in &list {
-                        if let Some(pid) = app.pid {
-                            self.window_mode
-                                .app_pid_hints
-                                .insert(app.app_id.clone(), pid);
-                        }
-                    }
-                    list
-                }
-                Err(err) => {
-                    eprintln!("[rc-ui-host] 枚举窗口模式应用列表失败: {err}");
-                    Vec::new()
-                }
-            },
-            None => Vec::new(),
-        };
-        self.emit_window_ctrl(&DisplayControlMsg::WindowListAppsResp { apps });
+        let generation = self.window_mode.current_platform_ops_gen();
+        let submitted = self
+            .window_mode
+            .submit_platform_op(PlatformOpsReq::ListApps { generation });
+        if !submitted {
+            self.emit_window_ctrl(&DisplayControlMsg::WindowListAppsResp { apps: Vec::new() });
+        }
     }
 
     fn handle_window_get_app_icons_req(&mut self, app_ids: Vec<String>) {
-        if !self.window_mode.is_enabled() || app_ids.is_empty() {
+        if !self.window_mode.is_enabled() || self.is_watch_only() || app_ids.is_empty() {
             self.emit_window_ctrl(&DisplayControlMsg::WindowGetAppIconsResp { icons: Vec::new() });
             return;
         }
-        let mut deduped = Vec::with_capacity(app_ids.len().min(MAX_APP_ICONS_PER_REQUEST));
-        let mut seen = HashSet::new();
-        for id in app_ids {
-            if deduped.len() >= MAX_APP_ICONS_PER_REQUEST {
-                break;
-            }
-            if !id.is_empty() && seen.insert(id.clone()) {
-                deduped.push(id);
-            }
+        let generation = self.window_mode.current_platform_ops_gen();
+        let submitted = self
+            .window_mode
+            .submit_platform_op(PlatformOpsReq::GetAppIcons {
+                generation,
+                app_ids,
+            });
+        if !submitted {
+            self.emit_window_ctrl(&DisplayControlMsg::WindowGetAppIconsResp { icons: Vec::new() });
         }
-        let raw_icons = match self.window_mode.hooks.as_ref() {
-            Some(hooks) => hooks.get_app_icons(&deduped).unwrap_or_default(),
-            None => Vec::new(),
-        };
-        let mut bounded = Vec::with_capacity(raw_icons.len().min(MAX_APP_ICONS_PER_REQUEST));
-        let mut approx_bytes: usize = 64;
-        for icon in raw_icons.into_iter().take(MAX_APP_ICONS_PER_REQUEST) {
-            let item_bytes = icon.app_id.len()
-                + icon.icon_hash.len()
-                + icon.mime.len()
-                + icon.png_base64.len()
-                + 96;
-            if approx_bytes.saturating_add(item_bytes) > MAX_APP_ICONS_RESPONSE_BYTES {
-                continue;
-            }
-            approx_bytes = approx_bytes.saturating_add(item_bytes);
-            bounded.push(icon);
-        }
-        self.emit_window_ctrl(&DisplayControlMsg::WindowGetAppIconsResp { icons: bounded });
     }
 
     fn ensure_window_monitors_and_input_handler(&mut self) {
@@ -190,13 +184,19 @@ impl SessionLoopCtx<'_> {
             return;
         };
         if !self.window_mode.input_handler_registered {
-            if let Some(router) = hooks.create_window_input_router() {
+            if let Some(mut router) = hooks.create_window_input_router() {
+                router.set_virtual_display_id(self.window_mode.window_virtual_display_id);
+                let mut wids: Vec<u32> =
+                    self.window_mode.window_to_stream.keys().copied().collect();
+                wids.sort_unstable();
+                router.set_watched_windows(&wids);
                 let shared = Arc::new(Mutex::new(router));
                 let bridge = HostWindowInputBridge {
                     router: Arc::clone(&shared),
                     enabled: Arc::clone(&self.window_mode.enabled_flag),
                     watch_only: Arc::clone(&self.window_mode.watch_only_flag),
                     user_interacted: Arc::clone(&self.window_mode.user_interacted_flag),
+                    allowed_window_ids: Arc::clone(&self.window_mode.allowed_window_ids),
                 };
                 self.window_mode.input_router = Some(shared);
                 self.host.set_window_input_handler(Box::new(bridge));
@@ -259,8 +259,10 @@ impl SessionLoopCtx<'_> {
 
         let effective_scheme = if display_scheme == WindowDisplaySchemeMode::VirtualDisplay {
             if self.ensure_window_virtual_display().is_some() {
+                self.window_mode.display_scheme = WindowDisplaySchemeMode::VirtualDisplay;
                 WindowDisplaySchemeMode::VirtualDisplay
             } else {
+                self.window_mode.display_scheme = WindowDisplaySchemeMode::PhysicalScreen;
                 WindowDisplaySchemeMode::PhysicalScreen
             }
         } else {
@@ -315,6 +317,7 @@ impl SessionLoopCtx<'_> {
             }
         }
 
+        self.window_mode.sync_allowed_window_ids();
         self.merge_app_windows_into_cached_topology(&app_id, &windows);
         self.sync_drag_out_watched_windows();
         self.sync_window_audio_and_mute();
@@ -355,7 +358,11 @@ impl SessionLoopCtx<'_> {
             item.kind,
             WindowKind::Popover | WindowKind::Menu | WindowKind::Sheet
         );
-        let target_fps = self.host.negotiated().map_or(60, |n| n.fps).clamp(1, 60);
+        let target_fps = self
+            .host
+            .negotiated()
+            .map_or(60, |n| n.fps)
+            .clamp(1, if is_popover { 60 } else { 120 });
         let inset_map = Arc::clone(&self.window_mode.pending_content_insets);
         let on_content_inset: rc_pipeline::ContentInsetCallback =
             Arc::new(move |wid: u32, rect: RectF| {
@@ -375,7 +382,7 @@ impl SessionLoopCtx<'_> {
             .and_then(HostClockAnchor::resolve_or_anchor_host_clock_origin);
         let cap_cfg = WindowCaptureConfig {
             target_fps,
-            max_long_edge: 2560,
+            max_long_edge: 3840,
             clock_origin_us,
             is_floating_popover: is_popover,
             window_layer: item.z_order,
@@ -429,6 +436,7 @@ impl SessionLoopCtx<'_> {
                 self.window_mode
                     .stream_to_window
                     .insert(sid, item.window_id);
+                self.window_mode.sync_allowed_window_ids();
                 item.stream_id = sid;
                 if item.kind == WindowKind::Main && self.host.focused_window_stream().is_none() {
                     self.host.set_window_focus(sid);
@@ -450,40 +458,42 @@ impl SessionLoopCtx<'_> {
         if hash.is_empty()
             || self
                 .window_mode
+                .in_flight_live_icons
+                .contains(&item.window_id)
+            || self
+                .window_mode
                 .sent_live_icon_hashes
                 .get(&item.window_id)
                 .is_some_and(|prev| prev == hash)
         {
             return false;
         }
-        let Some(hooks) = self.window_mode.hooks.as_ref().map(Arc::clone) else {
-            return false;
-        };
-        match hooks.capture_live_window_icon(item.window_id, &item.app_id) {
-            Ok(Some(icon)) if !icon.png_bytes.is_empty() => {
-                let png_base64 = display_ctrl::base64_encode(&icon.png_bytes);
-                self.window_mode
-                    .sent_live_icon_hashes
-                    .insert(item.window_id, icon.live_icon_hash.clone());
-                self.emit_window_ctrl(&DisplayControlMsg::WindowLiveIconResp {
-                    window_id: icon.window_id,
-                    app_id: icon.app_id,
-                    live_icon_hash: icon.live_icon_hash,
-                    mime: icon.mime,
-                    png_base64,
+        let generation = self.window_mode.current_platform_ops_gen();
+        let window_id = item.window_id;
+        let app_id = item.app_id.clone();
+        let submitted =
+            self.window_mode
+                .submit_platform_op(PlatformOpsReq::CaptureLiveWindowIcon {
+                    generation,
+                    window_id,
+                    app_id,
                 });
-                true
-            }
-            _ => false,
+        if submitted {
+            self.window_mode.in_flight_live_icons.insert(window_id);
         }
+        submitted
     }
 
     fn handle_window_close_req(&mut self, window_id: u32) {
-        if !self.window_mode.is_enabled() || self.is_watch_only() {
+        if !self.window_mode.is_enabled()
+            || self.is_watch_only()
+            || !self.window_mode.is_window_allowed(window_id)
+        {
             return;
         }
         let was_active_media = self.host.has_active_media();
         self.window_mode.release_held_inputs(Some(window_id));
+        self.window_mode.notify_router_remove_window(window_id);
         if let Some(ref hooks) = self.window_mode.hooks {
             let _ = hooks.close_window_safely(window_id);
         }
@@ -503,6 +513,8 @@ impl SessionLoopCtx<'_> {
                     .map(|w| w.app_id.clone())
             });
         self.window_mode.sent_live_icon_hashes.remove(&window_id);
+        self.window_mode.in_flight_live_icons.remove(&window_id);
+        self.window_mode.sync_allowed_window_ids();
         let prev_len = self.window_mode.cached_topology.len();
         self.window_mode
             .cached_topology
@@ -543,11 +555,15 @@ impl SessionLoopCtx<'_> {
     }
 
     fn handle_window_close_app_req(&mut self, app_id: String, quit_app: bool) {
-        if !self.window_mode.is_enabled() || self.is_watch_only() {
+        if !self.window_mode.is_enabled()
+            || self.is_watch_only()
+            || !self.window_mode.tracked_apps.contains(&app_id)
+        {
             return;
         }
         let was_active_media = self.host.has_active_media();
         self.window_mode.tracked_apps.remove(&app_id);
+        self.window_mode.app_pid_hints.remove(&app_id);
         let wids: Vec<u32> = self
             .window_mode
             .window_to_app
@@ -556,13 +572,16 @@ impl SessionLoopCtx<'_> {
             .collect();
         for wid in wids {
             self.window_mode.release_held_inputs(Some(wid));
+            self.window_mode.notify_router_remove_window(wid);
             if let Some(sid) = self.window_mode.window_to_stream.remove(&wid) {
                 self.window_mode.stream_to_window.remove(&sid);
                 self.host.close_window_stream(sid);
             }
             self.window_mode.window_to_app.remove(&wid);
             self.window_mode.sent_live_icon_hashes.remove(&wid);
+            self.window_mode.in_flight_live_icons.remove(&wid);
         }
+        self.window_mode.sync_allowed_window_ids();
         if let Some(ref hooks) = self.window_mode.hooks {
             if self.window_mode.migrated_to_virtual_display {
                 let _ = hooks.rescue_app_windows_to_main(&app_id);
@@ -593,7 +612,10 @@ impl SessionLoopCtx<'_> {
         x: Option<i32>,
         y: Option<i32>,
     ) {
-        if !self.window_mode.is_enabled() || self.is_watch_only() {
+        if !self.window_mode.is_enabled()
+            || self.is_watch_only()
+            || !self.window_mode.is_window_allowed(window_id)
+        {
             return;
         }
         let clamped_w = width.max(MIN_WINDOW_RESIZE_WIDTH);
@@ -605,8 +627,15 @@ impl SessionLoopCtx<'_> {
             }
         }
         if let Some(&sid) = self.window_mode.window_to_stream.get(&window_id) {
-            self.host
-                .update_window_stream_area(sid, clamped_w, clamped_h);
+            let scale = self
+                .window_mode
+                .cached_topology
+                .iter()
+                .find(|w| w.window_id == window_id)
+                .map_or(1.0_f32, |w| w.scale_factor_f32().clamp(1.0, 4.0));
+            let phys_w = ((clamped_w as f32) * scale).round().clamp(2.0, 3840.0) as u32;
+            let phys_h = ((clamped_h as f32) * scale).round().clamp(2.0, 3840.0) as u32;
+            self.host.update_window_stream_area(sid, phys_w, phys_h);
         }
         if let Some(ref mut mon) = self.window_mode.topology_monitor {
             mon.notify_user_interaction();
@@ -614,7 +643,10 @@ impl SessionLoopCtx<'_> {
     }
 
     fn handle_window_focus_req(&mut self, window_id: u32) {
-        if !self.window_mode.is_enabled() || self.is_watch_only() {
+        if !self.window_mode.is_enabled()
+            || self.is_watch_only()
+            || !self.window_mode.is_window_allowed(window_id)
+        {
             return;
         }
         if let Some(ref hooks) = self.window_mode.hooks {
@@ -639,8 +671,12 @@ impl SessionLoopCtx<'_> {
         if !self.window_mode.is_enabled() {
             return;
         }
-        // 安全红线（P0-5）：Watch-Only 观看者严禁静音被控端物理扬声器。
-        let effective_mute_host = mute_host && !self.is_watch_only();
+        let watch_only = self.is_watch_only();
+        // 安全红线（SEC-P1-2）：Watch-Only 观看者严禁切入 SystemMix 或静音被控端物理扬声器。
+        if watch_only && mode == WindowAudioMode::SystemMix {
+            return;
+        }
+        let effective_mute_host = mute_host && !watch_only;
         self.window_mode.audio_ctrl = WindowAudioControlState {
             configured: true,
             enabled,
@@ -653,6 +689,49 @@ impl SessionLoopCtx<'_> {
         self.sync_window_audio_and_mute();
     }
 
+    /// 非阻塞救窗并调度虚拟显示器销毁（STAB-P0-4 / DROP-P1-2）：
+    /// 若曾迁窗至窗口虚拟屏，设置 100ms 非阻塞 `pending_vd_destroy` 由 `poll_window_mode_tick` 完成销毁，
+    /// 绝不在活跃会话主循环中 `thread::sleep(100ms)`。
+    pub(super) fn rescue_and_schedule_window_vd_destroy(&mut self) {
+        let vdid = self.window_mode.window_virtual_display_id.take();
+        if let Some(ref hooks) = self.window_mode.hooks {
+            if let Some(id) = vdid {
+                let _ = hooks.rescue_windows_from_virtual_display(id);
+            } else if self.window_mode.migrated_to_virtual_display {
+                let _ = hooks.rescue_all_windows_to_main();
+            }
+        }
+        self.window_mode.notify_router_virtual_display_id(None);
+        let now = Instant::now();
+        let inherited_deadline = self
+            .window_mode
+            .vd_rescue_not_before
+            .take()
+            .filter(|&d| d > now);
+        let destroy_deadline = if self.window_mode.migrated_to_virtual_display {
+            let fresh = now + VIRTUAL_DISPLAY_RESCUE_WAIT;
+            Some(inherited_deadline.map_or(fresh, |prev| prev.max(fresh)))
+        } else {
+            inherited_deadline
+        };
+        if let Some(id) = vdid {
+            if let Some(deadline) = destroy_deadline {
+                if let Some((prev_vdid, _)) = self.window_mode.pending_vd_destroy.take() {
+                    if self.destroy_session_virtual_display(prev_vdid) {
+                        self.hw_cleanup.virtual_display_count =
+                            self.hw_cleanup.virtual_display_count.saturating_sub(1);
+                    }
+                }
+                self.window_mode.pending_vd_destroy = Some((id, deadline));
+            } else if self.destroy_session_virtual_display(id) {
+                self.hw_cleanup.virtual_display_count =
+                    self.hw_cleanup.virtual_display_count.saturating_sub(1);
+            }
+        }
+        self.window_mode.migrated_to_virtual_display = false;
+        self.window_mode.display_scheme = WindowDisplaySchemeMode::PhysicalScreen;
+    }
+
     fn handle_window_display_scheme(
         &mut self,
         scheme: WindowDisplaySchemeMode,
@@ -662,24 +741,10 @@ impl SessionLoopCtx<'_> {
             return;
         }
         if rescue_to_main || scheme == WindowDisplaySchemeMode::PhysicalScreen {
-            if let Some(ref hooks) = self.window_mode.hooks {
-                let _ = hooks.rescue_all_windows_to_main();
-            }
-            if let Some(vdid) = self.window_mode.window_virtual_display_id.take() {
-                if self.window_mode.migrated_to_virtual_display && !self.skip_test_hw_sleep() {
-                    thread::sleep(Duration::from_millis(100));
-                }
-                let removed = self.destroy_session_virtual_display(vdid);
-                if removed {
-                    self.hw_cleanup.virtual_display_count =
-                        self.hw_cleanup.virtual_display_count.saturating_sub(1);
-                }
-            }
-            self.window_mode.migrated_to_virtual_display = false;
-            self.window_mode.display_scheme = WindowDisplaySchemeMode::PhysicalScreen;
+            self.rescue_and_schedule_window_vd_destroy();
         } else if scheme == WindowDisplaySchemeMode::VirtualDisplay {
-            self.window_mode.display_scheme = WindowDisplaySchemeMode::VirtualDisplay;
             if let Some(vdid) = self.ensure_window_virtual_display() {
+                self.window_mode.display_scheme = WindowDisplaySchemeMode::VirtualDisplay;
                 if let Some(hooks) = self.window_mode.hooks.as_ref().map(Arc::clone) {
                     for app_id in &self.window_mode.tracked_apps {
                         if let Ok(moved) = hooks.move_app_windows_to_virtual_display(app_id, vdid) {
@@ -689,6 +754,8 @@ impl SessionLoopCtx<'_> {
                         }
                     }
                 }
+            } else {
+                self.window_mode.display_scheme = WindowDisplaySchemeMode::PhysicalScreen;
             }
         }
         if let Some(ref mut mon) = self.window_mode.topology_monitor {
@@ -712,6 +779,22 @@ impl SessionLoopCtx<'_> {
         if let Some(existing) = self.window_mode.window_virtual_display_id {
             return Some(existing);
         }
+        if let Some((pending_id, deadline)) = self.window_mode.pending_vd_destroy.take() {
+            let now = Instant::now();
+            if deadline > now {
+                self.window_mode.vd_rescue_not_before = Some(
+                    self.window_mode
+                        .vd_rescue_not_before
+                        .map_or(deadline, |prev| prev.max(deadline)),
+                );
+            } else {
+                self.window_mode.vd_rescue_not_before = None;
+            }
+            self.window_mode.window_virtual_display_id = Some(pending_id);
+            self.window_mode
+                .notify_router_virtual_display_id(Some(pending_id));
+            return Some(pending_id);
+        }
         if !self.hw_display_ops_active {
             return None;
         }
@@ -732,6 +815,8 @@ impl SessionLoopCtx<'_> {
                 self.hw_cleanup.virtual_display_count =
                     self.hw_cleanup.virtual_display_count.saturating_add(1);
                 self.window_mode.window_virtual_display_id = Some(info.id);
+                self.window_mode
+                    .notify_router_virtual_display_id(Some(info.id));
                 Some(info.id)
             }
             Err(err) => {
@@ -741,7 +826,7 @@ impl SessionLoopCtx<'_> {
         }
     }
 
-    fn destroy_session_virtual_display(&self, display_id: u32) -> bool {
+    pub(super) fn destroy_session_virtual_display(&self, display_id: u32) -> bool {
         #[cfg(test)]
         if let Some(ref tp) = self.test_platform {
             return tp.destroy_virtual_display(display_id);
@@ -749,7 +834,7 @@ impl SessionLoopCtx<'_> {
         crate::platform::destroy_virtual_display(display_id)
     }
 
-    pub(super) fn skip_test_hw_sleep(&self) -> bool {
+    pub(in crate::host_bridge) fn skip_test_hw_sleep(&self) -> bool {
         #[cfg(test)]
         {
             self.test_platform.is_some() || self.window_mode.capture_factory.is_some()
@@ -773,7 +858,7 @@ impl SessionLoopCtx<'_> {
             .extend(app_windows.iter().cloned());
     }
 
-    pub(super) fn emit_cached_topology_update(&mut self) {
+    pub(in crate::host_bridge) fn emit_cached_topology_update(&mut self) {
         self.window_mode.topology_revision = self.window_mode.topology_revision.saturating_add(1);
         let msg = DisplayControlMsg::WindowTopologyUpdate {
             revision: self.window_mode.topology_revision,
@@ -783,10 +868,12 @@ impl SessionLoopCtx<'_> {
     }
 
     pub(super) fn sync_drag_out_watched_windows(&mut self) {
-        let wids: Vec<u32> = self.window_mode.window_to_stream.keys().copied().collect();
+        let mut wids: Vec<u32> = self.window_mode.window_to_stream.keys().copied().collect();
+        wids.sort_unstable();
         if let Some(ref mut mon) = self.window_mode.drag_out_monitor {
             mon.set_watched_windows(&wids);
         }
+        self.window_mode.notify_router_watched_windows(&wids);
     }
 
     pub(super) fn refresh_active_controller_if_media_changed(&mut self, was_active_media: bool) {

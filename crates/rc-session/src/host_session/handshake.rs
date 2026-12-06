@@ -728,6 +728,7 @@ impl HostSession {
         self.last_tx_loss_rate = 0.0;
         self.fec_active = false;
         self.last_applied_pacing_bps = 0;
+        self.desktop_applied_bitrate_bps = None;
         self.last_idr_sent_at = None;
         self.deferred_idr_request = false;
         // H6：新会话落成重置剪贴板纪元态（避免跨纪元时钟归零卡死节流窗口）。
@@ -741,6 +742,7 @@ impl HostSession {
         self.media_paused = false;
         self.allow_stream_b_window_events = false;
         self.allow_stream_b_unicode_text = false;
+        self.stream_b_caps_explicit = false;
         self.stream_b_target_window = 0;
         self.last_client_rx_us = Some(u64::from((self.clock)()));
         Ok(granted)
