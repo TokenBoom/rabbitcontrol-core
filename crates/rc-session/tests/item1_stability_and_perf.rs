@@ -285,11 +285,23 @@ impl CaptureBackend for ManualTriggerCapture {
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>> {
         let deadline = Instant::now() + timeout;
         loop {
-            if self
-                .pending
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
-                .is_ok()
-            {
+            let mut consumed = false;
+            let mut cur = self.pending.load(Ordering::Acquire);
+            while let Some(next) = cur.checked_sub(1) {
+                match self.pending.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        consumed = true;
+                        break;
+                    }
+                    Err(actual) => cur = actual,
+                }
+            }
+            if consumed {
                 self.seq += 1;
                 return Ok(Some(CapturedFrame {
                     seq: CaptureSeq(self.seq),
