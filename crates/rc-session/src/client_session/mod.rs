@@ -291,6 +291,10 @@ pub struct ClientSession {
     window_frame_sink: Option<WindowFrameSink>,
     /// 待发送给被控端的窗口 IDR 请求 `(stream_id, reason)` 队列。
     pending_window_idr_requests: Vec<(u8, u8)>,
+    /// 未注册窗口流收到早到 UDP 数据报的最近丢弃时刻（上限 32 条，用于 `ensure_window_stream` 1-RTT 立即补请求 IDR）。
+    unregistered_window_drop_at: HashMap<u8, u32>,
+    /// 最近刚注销窗口流的时刻表（上限 32 条，屏蔽 250ms 内的刚关流尾包误判为新流早到包）。
+    recently_unregistered_at: HashMap<u8, u32>,
     /// Stream B 最近一次发送的目标窗口 ID（`0` = 全屏桌面，`> 0` = 单应用窗口）。
     last_sent_target_window: u32,
 }
@@ -502,6 +506,8 @@ impl ClientSession {
             window_streams: HashMap::new(),
             window_frame_sink: None,
             pending_window_idr_requests: Vec::new(),
+            unregistered_window_drop_at: HashMap::new(),
+            recently_unregistered_at: HashMap::new(),
             last_sent_target_window: 0,
         }
     }

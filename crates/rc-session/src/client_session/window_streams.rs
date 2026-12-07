@@ -74,6 +74,33 @@ pub struct ClientWindowStreamStats {
 /// 单路控制端窗口流在途 `frame_seq -> wire_seq` 映射表容量上限（有界防泄漏）。
 const MAX_TRACKED_WINDOW_WIRE_SEQS: usize = 16;
 
+/// 单应用窗口早到未注册包与刚注销流时间戳映射容量上限（防止恶意/异常 `stream_id` 无限增长）。
+const MAX_TRACKED_UNREGISTERED_STREAMS: usize = 32;
+/// 早到未注册 UDP 数据报在 `ensure_window_stream` 触发即时 `DecoderNeedKeyframe` 的有效时间窗（微秒，500ms）。
+const UNREGISTERED_DROP_RECOVERY_WINDOW_US: u32 = 500_000;
+/// 刚注销窗口流尾包静默窗口（微秒，250ms）：该窗口内到达的在途尾包不记为新流早到包。
+const RECENTLY_UNREGISTERED_GUARD_WINDOW_US: u32 = 250_000;
+
+/// 回绕安全（免疫 71.6min `u32` 回绕）的有界时间戳表清理与插入辅助。
+fn prune_and_insert_window_ts(
+    map: &mut std::collections::HashMap<u8, u32>,
+    sid: u8,
+    now: u32,
+    ttl_us: u32,
+) {
+    map.retain(|_, &mut ts| now.wrapping_sub(ts) <= ttl_us);
+    if !map.contains_key(&sid) && map.len() >= MAX_TRACKED_UNREGISTERED_STREAMS {
+        if let Some(&oldest_sid) = map
+            .iter()
+            .max_by_key(|(_, &ts)| now.wrapping_sub(ts))
+            .map(|(k, _)| k)
+        {
+            map.remove(&oldest_sid);
+        }
+    }
+    map.insert(sid, now);
+}
+
 /// 单路控制端窗口流独立接收状态机。
 pub(super) struct ClientWindowStream {
     stream_id: u8,
@@ -87,6 +114,8 @@ pub(super) struct ClientWindowStream {
     last_delivered_wire_seq: Option<u16>,
     has_received_idr: bool,
     chain_broken: bool,
+    /// 对应窗口当前处于非 `Normal`（最小化/跨空间/压制）时置 `true`，同时门控看门狗与 `idr.poll`。
+    paused: bool,
     highest_seq_at_idr_request: Option<FrameSeq>,
     frames_delivered: u64,
     idrs_delivered: u64,
@@ -112,6 +141,7 @@ impl ClientWindowStream {
             last_delivered_wire_seq: None,
             has_received_idr: false,
             chain_broken: true,
+            paused: false,
             highest_seq_at_idr_request: None,
             frames_delivered: 0,
             idrs_delivered: 0,
@@ -268,6 +298,8 @@ impl ClientSession {
         }
         let now = (self.clock)();
         let rtt_us = self.net_stats_cache.rtt_us;
+        self.unregistered_window_drop_at.remove(&stream_id);
+        self.recently_unregistered_at.remove(&stream_id);
         self.window_streams
             .insert(stream_id, ClientWindowStream::new(stream_id, now, rtt_us));
         Ok(())
@@ -278,6 +310,7 @@ impl ClientSession {
     /// 若该 `stream_id` 已经存在则保持其重组器、到达追踪器与 IDR 参考链原封不动并返回 `Ok(false)`；
     /// 仅当首次注册时创建新流状态机并返回 `Ok(true)`（防止拓扑更新引发全窗口断链与 IDR 风暴，
     /// 且不调用 `reset_layer` 以免在早到媒体分片中途擦除接收追踪状态）。
+    /// 若在注册前 500ms 内已丢弃过该流的早到 UDP 数据报，立即排入一次 `DecoderNeedKeyframe` 恢复请求。
     pub fn ensure_window_stream(&mut self, stream_id: u8) -> Result<bool> {
         if stream_id == DESKTOP_STREAM_ID {
             return Err(Error::InvalidConfig(
@@ -289,16 +322,47 @@ impl ClientSession {
         }
         let now = (self.clock)();
         let rtt_us = self.net_stats_cache.rtt_us;
-        self.window_streams
-            .insert(stream_id, ClientWindowStream::new(stream_id, now, rtt_us));
+        self.recently_unregistered_at.remove(&stream_id);
+        let mut ws = ClientWindowStream::new(stream_id, now, rtt_us);
+        if let Some(drop_ts) = self.unregistered_window_drop_at.remove(&stream_id) {
+            if now.wrapping_sub(drop_ts) <= UNREGISTERED_DROP_RECOVERY_WINDOW_US {
+                ws.idr.request(IdrReason::DecoderNeedKeyframe, now);
+            }
+        }
+        self.window_streams.insert(stream_id, ws);
         Ok(true)
+    }
+
+    /// 设置指定单应用窗口接收流的暂停状态（窗口处于最小化/跨空间/压制等非 `Normal` 状态时为 `true`）。
+    ///
+    /// 暂停态同时门控看门狗与 `IdrController::poll`，避免对后台最小化窗口发出无效 IDR 请求；
+    /// 从暂停切回活跃时重置看门狗基线，避免 0ms 误触发。
+    pub fn set_window_stream_paused(&mut self, stream_id: u8, paused: bool) {
+        let now = (self.clock)();
+        if let Some(ws) = self.window_streams.get_mut(&stream_id) {
+            let was_paused = ws.paused;
+            ws.paused = paused;
+            if was_paused && !paused {
+                ws.watchdog.on_frame_complete(now);
+            }
+        }
     }
 
     /// 注销一路单应用窗口接收流并清理该流挂起的 IDR 请求；存在并移除返回 `true`。
     pub fn unregister_window_stream(&mut self, stream_id: u8) -> bool {
         self.pending_window_idr_requests
             .retain(|(sid, _)| *sid != stream_id);
+        self.unregistered_window_drop_at.remove(&stream_id);
         let removed = self.window_streams.remove(&stream_id).is_some();
+        if removed {
+            let now = (self.clock)();
+            prune_and_insert_window_ts(
+                &mut self.recently_unregistered_at,
+                stream_id,
+                now,
+                RECENTLY_UNREGISTERED_GUARD_WINDOW_US,
+            );
+        }
         if let Some(t) = self.transport.as_ref() {
             t.reset_layer(stream_id);
         }
@@ -314,6 +378,8 @@ impl ClientSession {
         }
         self.window_streams.clear();
         self.pending_window_idr_requests.clear();
+        self.unregistered_window_drop_at.clear();
+        self.recently_unregistered_at.clear();
     }
 
     /// 当前是否已注册至少一路单应用窗口接收流。
@@ -477,7 +543,21 @@ impl ClientSession {
         report: &mut ClientTickReport,
     ) -> Result<()> {
         if !self.window_streams.contains_key(&stream_id) {
-            // 未注册或刚关闭窗口的在途尾包：静默丢弃，绝不断连。
+            // 未注册或刚关闭窗口的在途包：若不在刚关流 250ms 保护窗内，登记早到丢弃时刻供
+            // `ensure_window_stream` 1-RTT 立即恢复 IDR；绝不断连。
+            let now = (self.clock)();
+            let is_recent_tail = self
+                .recently_unregistered_at
+                .get(&stream_id)
+                .is_some_and(|&ts| now.wrapping_sub(ts) <= RECENTLY_UNREGISTERED_GUARD_WINDOW_US);
+            if !is_recent_tail {
+                prune_and_insert_window_ts(
+                    &mut self.unregistered_window_drop_at,
+                    stream_id,
+                    now,
+                    UNREGISTERED_DROP_RECOVERY_WINDOW_US,
+                );
+            }
             return Ok(());
         }
         let (header, payload) = MediaHeader::parse_datagram(data)?;
@@ -606,10 +686,22 @@ impl ClientSession {
             }
             ws.tracker.gc(now);
 
-            // 仅当首张 IDR 未到、参考链已断或仍有残帧在途时启用看门狗，避免静帧窗口白刷 IDR。
+            // 暂停态（最小化/跨空间/压制窗口）同时门控看门狗与 `idr.poll`，杜绝无效 IDR 轮询。
+            if ws.paused {
+                ws.watchdog.on_frame_complete(now);
+                continue;
+            }
+
+            // 仅当首张 IDR 未到、参考链已断或仍有残帧在途时启用看门狗，避免静帧窗口白刷 IDR；
+            // 未收首帧或断链必须用 `DecoderNeedKeyframe (0)`，避免静态右键菜单撞上被控端 450ms `WatchdogStall` 抑制死锁。
             if !ws.has_received_idr || ws.chain_broken || ws.assembler.in_flight_frames() > 0 {
                 if ws.watchdog.poll(now) {
-                    ws.idr.request(IdrReason::WatchdogStall, now);
+                    let reason = if !ws.has_received_idr || ws.chain_broken {
+                        IdrReason::DecoderNeedKeyframe
+                    } else {
+                        IdrReason::WatchdogStall
+                    };
+                    ws.idr.request(reason, now);
                 }
             } else {
                 ws.watchdog.on_frame_complete(now);

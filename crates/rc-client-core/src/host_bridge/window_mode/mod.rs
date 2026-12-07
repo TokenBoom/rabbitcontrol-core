@@ -101,7 +101,10 @@ impl WindowInputHandler for HostWindowInputBridge {
         {
             return;
         }
-        self.user_interacted.store(true, Ordering::Release);
+        // `InputEvent::Sync` 为指针离窗提示，不会触发新菜单/弹窗，无需唤醒拓扑监控器。
+        if !matches!(ev, rc_input::InputEvent::Sync) {
+            self.user_interacted.store(true, Ordering::Release);
+        }
         let mut router = self.router.lock().unwrap_or_else(|e| e.into_inner());
         let _ = router.inject_window_input(window_id, ev);
     }
@@ -191,6 +194,8 @@ pub(in crate::host_bridge) struct HostWindowModeState {
     pub(super) active_content_insets: HashMap<u32, WindowContentInset>,
     /// 最近已下发至静默输入路由器的四边逻辑内边距 `(left, top, right, bottom)` 位模式去重表。
     pub(super) last_router_content_insets: HashMap<u32, [u64; 4]>,
+    /// 单窗开流瞬态失败的有界重试状态 `wid -> (attempts, next_due)`（`attempts > 3` 为终态封顶，完成首试 + `[120, 300, 600]ms` 3 次重试后杜绝风暴）。
+    pub(super) stream_open_retries: HashMap<u32, (u8, Instant)>,
     pub(super) sent_live_icon_hashes: HashMap<u32, String>,
 
     pub(super) display_scheme: WindowDisplaySchemeMode,
@@ -280,6 +285,7 @@ impl HostWindowModeState {
             pending_content_insets: Arc::new(Mutex::new(HashMap::new())),
             active_content_insets: HashMap::new(),
             last_router_content_insets: HashMap::new(),
+            stream_open_retries: HashMap::new(),
             sent_live_icon_hashes: HashMap::new(),
             display_scheme: WindowDisplaySchemeMode::PhysicalScreen,
             window_virtual_display_id: None,
@@ -720,6 +726,7 @@ impl HostWindowModeState {
         self.tracked_apps.clear();
         self.sent_live_icon_hashes.clear();
         self.last_tracked_audio_pids.clear();
+        self.stream_open_retries.clear();
         self.clear_all_content_inset_state();
     }
 
@@ -819,6 +826,7 @@ impl HostWindowModeState {
         self.user_interacted_flag.store(false, Ordering::Release);
         self.pending_window_drop_in.clear();
         self.pending_window_drop_tx.clear();
+        self.stream_open_retries.clear();
         self.clear_all_content_inset_state();
         self.recompute_effective_state(allow_file_transfer, watch_only);
     }

@@ -251,6 +251,7 @@ impl SessionLoopState<'_> {
                             let _ = self.client.ensure_window_stream(item.stream_id);
                         }
                     }
+                    self.sync_window_stream_paused_states(windows);
                     self.sync_controller_meta();
                     if self.pending_codec_pref_sync && self.client.has_registered_window_streams() {
                         self.window_mode.sent_paused_window_caps = true;
@@ -290,6 +291,7 @@ impl SessionLoopState<'_> {
                 for &sid in &desired_sids {
                     let _ = self.client.ensure_window_stream(sid);
                 }
+                self.sync_window_stream_paused_states(windows);
                 self.sync_controller_meta();
                 if self.pending_codec_pref_sync && self.client.has_registered_window_streams() {
                     self.window_mode.sent_paused_window_caps = true;
@@ -454,6 +456,28 @@ impl SessionLoopState<'_> {
             self.update_tx
                 .push(SessionUpdate::WindowModeCapabilities(reset_caps));
             self.sync_controller_meta();
+        }
+    }
+
+    /// 按拓扑窗口状态同步控制端各窗口流暂停门控（仅当流下无任何 `Normal` 窗口时暂停看门狗与 IDR 轮询）。
+    fn sync_window_stream_paused_states(
+        &mut self,
+        windows: &[crate::display_ctrl::WindowTopologyItem],
+    ) {
+        let mut active_by_sid: std::collections::HashMap<u8, bool> =
+            std::collections::HashMap::new();
+        for item in windows {
+            if item.stream_id == 0 {
+                continue;
+            }
+            let is_normal = item.state == crate::display_ctrl::WindowTopologyState::Normal;
+            active_by_sid
+                .entry(item.stream_id)
+                .and_modify(|has_normal| *has_normal |= is_normal)
+                .or_insert(is_normal);
+        }
+        for (sid, has_normal) in active_by_sid {
+            self.client.set_window_stream_paused(sid, !has_normal);
         }
     }
 

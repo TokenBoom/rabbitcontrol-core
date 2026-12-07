@@ -448,6 +448,7 @@ impl SessionLoopCtx<'_> {
                 self.window_mode
                     .vd_migrate_attempted_wids
                     .remove(&item.window_id);
+                self.window_mode.stream_open_retries.remove(&item.window_id);
                 self.window_mode
                     .clear_window_content_inset_state(item.window_id);
                 self.window_mode
@@ -507,8 +508,12 @@ impl SessionLoopCtx<'_> {
                 self.window_mode.sent_live_icon_hashes.remove(&wid);
                 self.window_mode.in_flight_live_icons.remove(&wid);
                 self.window_mode.vd_migrate_attempted_wids.remove(&wid);
+                self.window_mode.stream_open_retries.remove(&wid);
                 self.window_mode.clear_window_content_inset_state(wid);
             }
+            self.window_mode
+                .stream_open_retries
+                .retain(|wid, _| active_wids.contains(wid));
             self.window_mode
                 .active_content_insets
                 .retain(|wid, _| active_wids.contains(wid));
@@ -540,6 +545,12 @@ impl SessionLoopCtx<'_> {
                 && !self.is_watch_only())
             .then_some(self.window_mode.window_virtual_display_id)
             .flatten();
+            let non_normal_evict_candidates: HashSet<u32> = snap
+                .windows
+                .iter()
+                .filter(|w| w.state != WindowTopologyState::Normal)
+                .map(|w| w.window_id)
+                .collect();
             let mut apps_to_migrate_to_vd: Vec<(String, Vec<u32>)> = Vec::new();
             for item in &mut snap.windows {
                 self.window_mode
@@ -566,7 +577,7 @@ impl SessionLoopCtx<'_> {
                             apps_to_migrate_to_vd.push((item.app_id.clone(), vec![item.window_id]));
                         }
                     }
-                    self.ensure_stream_for_window_item(item);
+                    self.ensure_stream_for_window_item(item, &non_normal_evict_candidates);
                     if item.stream_id > 0 && item.rel_w > 0 && item.rel_h > 0 {
                         let scale = item.scale_factor_f32().clamp(1.0, 4.0);
                         let (eff_w, eff_h) = item
@@ -578,12 +589,24 @@ impl SessionLoopCtx<'_> {
                         self.host
                             .update_window_stream_area(item.stream_id, phys_w, phys_h);
                     }
-                } else if let Some(&sid) = self.window_mode.window_to_stream.get(&item.window_id) {
-                    item.stream_id = sid;
+                } else {
+                    self.window_mode.stream_open_retries.remove(&item.window_id);
+                    if let Some(&sid) = self.window_mode.window_to_stream.get(&item.window_id) {
+                        item.stream_id = sid;
+                    }
                 }
                 if !live_icon_captured {
                     live_icon_captured = self.maybe_capture_and_emit_live_icon(item);
                 }
+            }
+            // 循环末统一按权威 `window_to_stream` 对账 `stream_id`，杜绝同拍配额淘汰残留陈旧/重复 `stream_id`。
+            for item in &mut snap.windows {
+                item.stream_id = self
+                    .window_mode
+                    .window_to_stream
+                    .get(&item.window_id)
+                    .copied()
+                    .unwrap_or(0);
             }
             if let Some(vdid) = vd_auto_migrate_target {
                 let generation = self.window_mode.current_platform_ops_gen();
@@ -708,6 +731,102 @@ impl SessionLoopCtx<'_> {
                 if changed {
                     self.emit_cached_topology_update();
                     busy = true;
+                }
+            }
+
+            // 无新拓扑快照时，对瞬态开流失败的 `Normal && stream_id == 0` 窗口执行到期有界重试（单拍最多 2 个）。
+            if !self.window_mode.stream_open_retries.is_empty() {
+                const MAX_RETRIES_PER_TICK: usize = 2;
+                let now = Instant::now();
+                let mut due_candidates: Vec<(usize, crate::display_ctrl::WindowTopologyItem)> =
+                    self.window_mode
+                        .cached_topology
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, w)| w.state == WindowTopologyState::Normal && w.stream_id == 0)
+                        .filter(|(_, w)| {
+                            self.window_mode
+                                .stream_open_retries
+                                .get(&w.window_id)
+                                .is_some_and(|&(attempts, next_due)| {
+                                    usize::from(attempts)
+                                        <= super::dispatch::STREAM_OPEN_RETRY_DELAYS_MS.len()
+                                        && now >= next_due
+                                })
+                        })
+                        .map(|(idx, w)| (idx, w.clone()))
+                        .collect();
+                due_candidates.sort_by_key(|(_, w)| {
+                    (
+                        !matches!(
+                            w.kind,
+                            WindowKind::Popover | WindowKind::Menu | WindowKind::Sheet
+                        ),
+                        w.window_id,
+                    )
+                });
+                due_candidates.truncate(MAX_RETRIES_PER_TICK);
+                if !due_candidates.is_empty() {
+                    let was_active_media = self.host.has_active_media();
+                    let non_normal_evict_candidates: HashSet<u32> = self
+                        .window_mode
+                        .cached_topology
+                        .iter()
+                        .filter(|w| w.state != WindowTopologyState::Normal)
+                        .map(|w| w.window_id)
+                        .collect();
+                    let mut opened_any = false;
+                    let mut updated_scales: Vec<(usize, u16)> = Vec::new();
+                    for (idx, mut item) in due_candidates {
+                        self.ensure_stream_for_window_item(&mut item, &non_normal_evict_candidates);
+                        if item.stream_id > 0 {
+                            opened_any = true;
+                            updated_scales.push((idx, item.scale_factor));
+                            if item.rel_w > 0 && item.rel_h > 0 {
+                                let scale = item.scale_factor_f32().clamp(1.0, 4.0);
+                                let (eff_w, eff_h) = item
+                                    .content_inset
+                                    .filter(|ins| ins.width > 0 && ins.height > 0)
+                                    .map_or((item.rel_w, item.rel_h), |ins| {
+                                        (ins.width, ins.height)
+                                    });
+                                let phys_w =
+                                    ((eff_w as f32) * scale).round().clamp(2.0, 3840.0) as u32;
+                                let phys_h =
+                                    ((eff_h as f32) * scale).round().clamp(2.0, 3840.0) as u32;
+                                self.host
+                                    .update_window_stream_area(item.stream_id, phys_w, phys_h);
+                            }
+                        }
+                    }
+                    for (idx, scale_factor) in updated_scales {
+                        if let Some(slot) = self.window_mode.cached_topology.get_mut(idx) {
+                            slot.scale_factor = scale_factor;
+                        }
+                    }
+                    let mut topo_stream_changed = opened_any;
+                    for slot in &mut self.window_mode.cached_topology {
+                        let auth_sid = self
+                            .window_mode
+                            .window_to_stream
+                            .get(&slot.window_id)
+                            .copied()
+                            .unwrap_or(0);
+                        if slot.stream_id != auth_sid {
+                            slot.stream_id = auth_sid;
+                            topo_stream_changed = true;
+                        }
+                    }
+                    if topo_stream_changed {
+                        busy = true;
+                        self.window_mode.sync_allowed_window_ids();
+                        self.sync_drag_out_watched_windows();
+                        self.emit_cached_topology_update();
+                        self.refresh_active_controller_if_media_changed(was_active_media);
+                        if self.host.has_active_media() != was_active_media {
+                            self.sync_window_audio_and_mute();
+                        }
+                    }
                 }
             }
         }

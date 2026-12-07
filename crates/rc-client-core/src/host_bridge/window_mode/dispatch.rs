@@ -2,8 +2,9 @@
 
 #![deny(unsafe_code)]
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rc_pipeline::{RectF, WindowCaptureConfig};
 use rc_session::{WindowStreamConfig, CONTROLLER_MODE_WATCH_ONLY, MAX_WINDOW_STREAMS};
@@ -21,6 +22,9 @@ use super::super::session_loop::SessionLoopCtx;
 use super::super::types::MAX_VIRTUAL_DISPLAYS_PER_SESSION;
 use super::platform_ops::PlatformOpsReq;
 use super::{HostWindowInputBridge, WindowAudioControlState, VIRTUAL_DISPLAY_RESCUE_WAIT};
+
+/// 单窗开流瞬态失败的有界退避序列（最多 3 次，达到 3 次后封顶直至窗口离场或重新恢复 `Normal`）。
+pub(super) const STREAM_OPEN_RETRY_DELAYS_MS: [u64; 3] = [120, 300, 600];
 
 impl SessionLoopCtx<'_> {
     /// 判断当前对端控制端是否处于只读观看态（`CONTROLLER_MODE_WATCH_ONLY`）。
@@ -319,6 +323,21 @@ impl SessionLoopCtx<'_> {
             mon.set_watched_apps(&tracked_vec);
         }
 
+        let mut non_normal_evict_candidates: HashSet<u32> = self
+            .window_mode
+            .cached_topology
+            .iter()
+            .filter(|w| w.app_id != app_id && w.state != WindowTopologyState::Normal)
+            .map(|w| w.window_id)
+            .collect();
+        for w in &windows {
+            if w.state != WindowTopologyState::Normal {
+                non_normal_evict_candidates.insert(w.window_id);
+            } else {
+                non_normal_evict_candidates.remove(&w.window_id);
+            }
+        }
+
         let mut live_icon_captured = false;
         for item in &mut windows {
             self.window_mode
@@ -326,17 +345,37 @@ impl SessionLoopCtx<'_> {
                 .insert(item.window_id, item.app_id.clone());
             self.window_mode.reconcile_item_content_inset(item);
             if item.state == WindowTopologyState::Normal {
-                self.ensure_stream_for_window_item(item);
-            } else if let Some(&sid) = self.window_mode.window_to_stream.get(&item.window_id) {
-                item.stream_id = sid;
+                self.ensure_stream_for_window_item(item, &non_normal_evict_candidates);
+            } else {
+                self.window_mode.stream_open_retries.remove(&item.window_id);
+                if let Some(&sid) = self.window_mode.window_to_stream.get(&item.window_id) {
+                    item.stream_id = sid;
+                }
             }
             if !live_icon_captured {
                 live_icon_captured = self.maybe_capture_and_emit_live_icon(item);
             }
         }
+        // 循环末统一按权威 `window_to_stream` 对账 `stream_id`，杜绝同拍配额淘汰残留陈旧/重复 `stream_id`。
+        for item in &mut windows {
+            item.stream_id = self
+                .window_mode
+                .window_to_stream
+                .get(&item.window_id)
+                .copied()
+                .unwrap_or(0);
+        }
 
         self.window_mode.sync_allowed_window_ids();
         self.merge_app_windows_into_cached_topology(&app_id, &windows);
+        for item in &mut self.window_mode.cached_topology {
+            item.stream_id = self
+                .window_mode
+                .window_to_stream
+                .get(&item.window_id)
+                .copied()
+                .unwrap_or(0);
+        }
         self.sync_drag_out_watched_windows();
         self.sync_window_audio_and_mute();
         self.refresh_active_controller_if_media_changed(was_active_media);
@@ -350,14 +389,70 @@ impl SessionLoopCtx<'_> {
         self.emit_cached_topology_update();
     }
 
-    pub(super) fn ensure_stream_for_window_item(&mut self, item: &mut WindowTopologyItem) {
+    fn record_stream_open_retry_failure(&mut self, window_id: u32) {
+        let prev_attempts = self
+            .window_mode
+            .stream_open_retries
+            .get(&window_id)
+            .map_or(0, |&(a, _)| a);
+        let next_attempts = prev_attempts.saturating_add(1);
+        let delay = STREAM_OPEN_RETRY_DELAYS_MS
+            .get(usize::from(prev_attempts))
+            .copied()
+            .unwrap_or(0);
+        self.window_mode.stream_open_retries.insert(
+            window_id,
+            (next_attempts, Instant::now() + Duration::from_millis(delay)),
+        );
+    }
+
+    pub(super) fn ensure_stream_for_window_item(
+        &mut self,
+        item: &mut WindowTopologyItem,
+        non_normal_evict_candidates: &HashSet<u32>,
+    ) {
         if let Some(&existing_sid) = self.window_mode.window_to_stream.get(&item.window_id) {
+            self.window_mode.stream_open_retries.remove(&item.window_id);
             item.stream_id = existing_sid;
             return;
         }
+        if let Some(&(attempts, next_due)) =
+            self.window_mode.stream_open_retries.get(&item.window_id)
+        {
+            if usize::from(attempts) > STREAM_OPEN_RETRY_DELAYS_MS.len()
+                || Instant::now() < next_due
+            {
+                return;
+            }
+        }
         let max_streams = usize::from(self.window_mode.capabilities().max_window_streams)
             .clamp(1, MAX_WINDOW_STREAMS);
+        let is_popover = matches!(
+            item.kind,
+            WindowKind::Popover | WindowKind::Menu | WindowKind::Sheet
+        );
         if self.window_mode.window_to_stream.len() >= max_streams {
+            // 活跃右键菜单/浮动弹窗遇流配额已满时，优先淘汰 1 路非 `Normal`（最小化/跨空间/压制）空闲流。
+            if item.state == WindowTopologyState::Normal && is_popover {
+                if let Some(evict_wid) = self
+                    .window_mode
+                    .window_to_stream
+                    .keys()
+                    .copied()
+                    .filter(|wid| non_normal_evict_candidates.contains(wid))
+                    .min()
+                {
+                    if let Some(evict_sid) = self.window_mode.window_to_stream.remove(&evict_wid) {
+                        self.window_mode.stream_to_window.remove(&evict_sid);
+                        self.host.close_window_stream(evict_sid);
+                        self.window_mode.stream_open_retries.remove(&evict_wid);
+                    }
+                }
+            }
+        }
+        if self.window_mode.window_to_stream.len() >= max_streams {
+            // 满配额无法开流时清除陈旧重试项，避免 `else` 分支 2kHz 空转或饿死高 `window_id` 菜单重试。
+            self.window_mode.stream_open_retries.remove(&item.window_id);
             return;
         }
         let scale = item.scale_factor_f32().clamp(1.0, 4.0);
@@ -372,10 +467,6 @@ impl SessionLoopCtx<'_> {
             480
         };
         let res = Resolution::new(raw_w.clamp(2, 3840), raw_h.clamp(2, 3840)).to_even();
-        let is_popover = matches!(
-            item.kind,
-            WindowKind::Popover | WindowKind::Menu | WindowKind::Sheet
-        );
         let target_fps = self
             .host
             .negotiated()
@@ -422,6 +513,7 @@ impl SessionLoopCtx<'_> {
                     "[rc-ui-host] 创建窗口采集失败 (window_id={}): {err}",
                     item.window_id
                 );
+                self.record_stream_open_retry_failure(item.window_id);
                 return;
             }
         };
@@ -448,6 +540,7 @@ impl SessionLoopCtx<'_> {
 
         match self.host.open_window_stream(stream_cfg, capture) {
             Ok(sid) => {
+                self.window_mode.stream_open_retries.remove(&item.window_id);
                 self.window_mode
                     .window_to_stream
                     .insert(item.window_id, sid);
@@ -465,6 +558,7 @@ impl SessionLoopCtx<'_> {
                     "[rc-ui-host] 启动窗口媒体流失败 (window_id={}): {err}",
                     item.window_id
                 );
+                self.record_stream_open_retry_failure(item.window_id);
             }
         }
     }
@@ -535,6 +629,7 @@ impl SessionLoopCtx<'_> {
         self.window_mode
             .vd_migrate_attempted_wids
             .remove(&window_id);
+        self.window_mode.stream_open_retries.remove(&window_id);
         self.window_mode.clear_window_content_inset_state(window_id);
         self.window_mode.sync_allowed_window_ids();
         let prev_len = self.window_mode.cached_topology.len();
@@ -609,6 +704,7 @@ impl SessionLoopCtx<'_> {
             self.window_mode.sent_live_icon_hashes.remove(&wid);
             self.window_mode.in_flight_live_icons.remove(&wid);
             self.window_mode.vd_migrate_attempted_wids.remove(&wid);
+            self.window_mode.stream_open_retries.remove(&wid);
             self.window_mode.clear_window_content_inset_state(wid);
         }
         // 不提前 remove：保留在途标记直至后台工作线程回执落地，确保紧随其后的切回物理屏/锁屏/拆屏仍能感知在途迁窗。
