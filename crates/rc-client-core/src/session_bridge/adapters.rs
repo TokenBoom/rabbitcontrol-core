@@ -659,11 +659,11 @@ pub(in crate::session_bridge) fn decode_audio_packet_samples(
     match pkt.codec {
         AUDIO_CODEC_IMA_ADPCM => decode_ima_adpcm(&pkt.data, pkt.channels).ok(),
         AUDIO_CODEC_PCM16 => {
-            if pkt.data.len() % 2 != 0 {
+            if !pkt.data.len().is_multiple_of(2) {
                 return None;
             }
             let mut samples = Vec::with_capacity(pkt.data.len() / 2);
-            for chunk in pkt.data.chunks_exact(2) {
+            for chunk in pkt.data.as_chunks::<2>().0 {
                 samples.push(i16::from_le_bytes([chunk[0], chunk[1]]));
             }
             Some(samples)

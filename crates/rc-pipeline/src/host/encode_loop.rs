@@ -783,7 +783,7 @@ pub(super) fn run_capture_rebuild(
         }
         Err(e) => {
             let polled = capture.poll_invalidation();
-            let recoverable = !e.is_fatal() && polled.map_or(true, |r| r.is_recoverable());
+            let recoverable = !e.is_fatal() && polled.is_none_or(|r| r.is_recoverable());
             *invalidated = true;
             if recoverable {
                 let reason = polled.unwrap_or(rc_capture::InvalidationReason::AccessLost);

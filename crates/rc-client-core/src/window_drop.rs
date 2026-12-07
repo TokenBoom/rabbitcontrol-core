@@ -891,7 +891,7 @@ impl WindowDropEngine {
 
         let end_offset = offset.checked_add(data.len() as u64);
         if offset != transfer.received_bytes
-            || end_offset.map_or(true, |end| end > transfer.total_bytes)
+            || end_offset.is_none_or(|end| end > transfer.total_bytes)
         {
             let err = format!(
                 "out-of-bounds or out-of-order drop chunk (offset={offset}, len={}, expected={}, total={})",

@@ -179,7 +179,7 @@ impl InputBatcher {
                 if self.pending.is_empty()
                     && self
                         .last_emit
-                        .map_or(true, |t| now.saturating_duration_since(t) >= self.window)
+                        .is_none_or(|t| now.saturating_duration_since(t) >= self.window)
                 {
                     self.critical = true;
                 }
@@ -211,7 +211,7 @@ impl InputBatcher {
                 if self.pending.is_empty()
                     && self
                         .last_emit
-                        .map_or(true, |t| now.saturating_duration_since(t) >= self.window)
+                        .is_none_or(|t| now.saturating_duration_since(t) >= self.window)
                 {
                     self.critical = true;
                 }

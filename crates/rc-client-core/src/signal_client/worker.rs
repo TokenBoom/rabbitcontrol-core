@@ -613,8 +613,8 @@ fn setup_udp_probe_and_upnp(
             .and_then(|s| resolve_udp_probe_target(s, primary.or(reg.peer_addr)))
             .filter(|&alt_ip_addr| {
                 let canon_alt_ip = canonicalize_socket_addr(alt_ip_addr);
-                primary.map_or(true, |p| canon_alt_ip != canonicalize_socket_addr(p))
-                    && alt.map_or(true, |a| canon_alt_ip != canonicalize_socket_addr(a))
+                primary.is_none_or(|p| canon_alt_ip != canonicalize_socket_addr(p))
+                    && alt.is_none_or(|a| canon_alt_ip != canonicalize_socket_addr(a))
             });
         let dual_stack = if reg.udp_probe_token.is_some() {
             resolve_dual_stack_udp_target(

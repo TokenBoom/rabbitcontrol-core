@@ -171,8 +171,7 @@ pub(super) fn run_host_relay_receiver_thread(
                 ));
 
                 let pct = scaled_pct(received_bytes, total_bytes, 90).max(last_status_pct);
-                let due =
-                    last_status_at.map_or(true, |t| t.elapsed() >= Duration::from_millis(250));
+                let due = last_status_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(250));
                 if due || pct >= last_status_pct.saturating_add(5) || received_bytes == total_bytes
                 {
                     last_status_at = Some(Instant::now());

@@ -252,7 +252,7 @@ fn repro_1_deterministic_dead_idr_evcap_avalanche() {
             let base_t = (f as u32) * frame_dt_us + 7_000;
             for (i, d) in dgs.iter().enumerate() {
                 pkt_counter += 1;
-                if f > 1 && pkt_counter % 67 == 0 {
+                if f > 1 && pkt_counter.is_multiple_of(67) {
                     dropped += 1;
                     continue;
                 }
@@ -523,7 +523,7 @@ impl WifiApProxy {
                     // 前 150 包放行保证 QUIC 握手和首帧建立，随后施加 0.6% 无线随机丢包 + AP FIFO 尾丢
                     if h2c_pkt_seq > 150
                         && rand_drop_every_n > 0
-                        && h2c_pkt_seq % rand_drop_every_n == 0
+                        && h2c_pkt_seq.is_multiple_of(rand_drop_every_n)
                     {
                         rd_c.fetch_add(1, Ordering::Relaxed);
                         continue;

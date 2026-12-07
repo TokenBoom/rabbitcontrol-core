@@ -200,7 +200,7 @@ impl Resolution {
 
     /// 是否为偶数尺寸（YUV 4:2:0 编码的前置条件）。
     pub const fn is_even(&self) -> bool {
-        self.width % 2 == 0 && self.height % 2 == 0
+        self.width.is_multiple_of(2) && self.height.is_multiple_of(2)
     }
 
     /// 向下取整到偶数尺寸。

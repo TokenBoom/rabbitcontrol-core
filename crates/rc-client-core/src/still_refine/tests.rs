@@ -101,7 +101,12 @@ fn qoi_lossless_roundtrip_bgra_and_rgba_various_patterns_and_dims() {
 
         // 跨格式解码验证：BGRA 编码再解回 RGBA 应恰好交换 R 与 B 通道。
         let cross = decode_qoi_rgba(&enc_bgra).expect(label);
-        for (src, dst) in raw.chunks_exact(4).zip(cross.pixels.chunks_exact(4)) {
+        for (src, dst) in raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(cross.pixels.as_chunks::<4>().0)
+        {
             assert_eq!(
                 [dst[0], dst[1], dst[2], dst[3]],
                 [src[2], src[1], src[0], src[3]]

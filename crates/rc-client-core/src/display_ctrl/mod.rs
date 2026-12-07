@@ -1021,12 +1021,12 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
     if bytes.is_empty() {
         return Some(Vec::new());
     }
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return None;
     }
     let num_groups = bytes.len() / 4;
     let mut out = Vec::with_capacity(num_groups * 3);
-    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
+    for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let is_last = idx + 1 == num_groups;
         let a = base64_decode_val(chunk[0])?;
         let b = base64_decode_val(chunk[1])?;

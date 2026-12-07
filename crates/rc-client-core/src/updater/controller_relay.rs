@@ -195,7 +195,7 @@ impl ControllerUpdateRelay {
                 let mut last_pct: u8 = 1;
                 let mut on_dl = |done: u64, total: u64| {
                     let pct = scaled_pct(done, total, 50).max(last_pct);
-                    let due = last_emit.map_or(true, |t| t.elapsed() >= Duration::from_millis(250));
+                    let due = last_emit.is_none_or(|t| t.elapsed() >= Duration::from_millis(250));
                     if due || pct >= last_pct.saturating_add(3) {
                         last_emit = Some(Instant::now());
                         last_pct = pct;
@@ -385,7 +385,7 @@ fn stream_verified_file_to_host(
         let pct = 50u8
             .saturating_add(((offset.saturating_mul(42)) / total_bytes).min(42) as u8)
             .max(last_pct);
-        let due = last_emit.map_or(true, |t| t.elapsed() >= Duration::from_millis(250));
+        let due = last_emit.is_none_or(|t| t.elapsed() >= Duration::from_millis(250));
         if due || pct >= last_pct.saturating_add(3) || offset == total_bytes {
             last_emit = Some(Instant::now());
             last_pct = pct;

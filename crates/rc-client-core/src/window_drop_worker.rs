@@ -598,7 +598,7 @@ fn run_worker_loop(
     let mut pending_out: VecDeque<(u64, Vec<u8>)> = VecDeque::new();
 
     let is_window_allowed = |wid: u32, scope: &Option<Arc<RwLock<HashSet<u32>>>>| -> bool {
-        scope.as_ref().map_or(true, |set| {
+        scope.as_ref().is_none_or(|set| {
             wid != 0 && set.read().unwrap_or_else(|e| e.into_inner()).contains(&wid)
         })
     };

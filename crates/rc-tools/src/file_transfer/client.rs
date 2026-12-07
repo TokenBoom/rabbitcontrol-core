@@ -573,7 +573,7 @@ impl FileClientEngine {
                 } else if dl
                     .received_bytes
                     .checked_add(data.len() as u64)
-                    .map_or(true, |next| next > dl.total_bytes)
+                    .is_none_or(|next| next > dl.total_bytes)
                 {
                     fail_reason = Some("download exceeded declared total_bytes".to_string());
                 } else if let Some(file) = dl.file.as_mut() {

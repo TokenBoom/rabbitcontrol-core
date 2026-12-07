@@ -137,7 +137,7 @@ pub(super) fn parse_udp_probe_token(raw: Option<&str>) -> Option<[u8; 16]> {
         return None;
     }
     let mut out = [0u8; 16];
-    for (idx, chunk) in hex.as_bytes().chunks_exact(2).enumerate() {
+    for (idx, chunk) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let s = std::str::from_utf8(chunk).ok()?;
         out[idx] = u8::from_str_radix(s, 16).ok()?;
     }
@@ -751,7 +751,7 @@ impl PersistentUdpProbe {
                         .refresh_tick
                         .fetch_add(1, Ordering::Relaxed)
                         .wrapping_add(1);
-                    if tick % ALT_PORT_REFRESH_EVERY_TICKS == 0
+                    if tick.is_multiple_of(ALT_PORT_REFRESH_EVERY_TICKS)
                         && families.supports_target(alt_target)
                     {
                         let mut alt_nonce = [0u8; 8];

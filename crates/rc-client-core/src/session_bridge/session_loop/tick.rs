@@ -52,7 +52,7 @@ impl SessionLoopState<'_> {
             && should_run_initial_bw_probe(self.active_path_kind)
             && self
                 .bw_probe_hold_until
-                .map_or(true, |until| Instant::now() >= until)
+                .is_none_or(|until| Instant::now() >= until)
         {
             if let Err(e) = self.client.start_bw_probe(now_us) {
                 return LoopStep::ReturnErr(classify_runtime_err_end(
@@ -1121,7 +1121,7 @@ impl SessionLoopState<'_> {
 fn encode_cursor_rgba_b64(shape: &rc_render::CursorShape) -> String {
     let bgra = shape.bgra();
     let mut rgba = Vec::with_capacity(bgra.len());
-    for px in bgra.chunks_exact(4) {
+    for px in bgra.as_chunks::<4>().0 {
         rgba.push(px[2]);
         rgba.push(px[1]);
         rgba.push(px[0]);

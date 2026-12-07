@@ -133,7 +133,7 @@ fn write_input_rejects_overflow_atomically_without_slicing_utf8() {
         guard
             .pty
             .pending_write
-            .extend(std::iter::repeat(b'y').take(PTY_PENDING_WRITE_CAP - 2 - cur));
+            .extend(std::iter::repeat_n(b'y', PTY_PENDING_WRITE_CAP - 2 - cur));
     } else if cur > PTY_PENDING_WRITE_CAP - 2 {
         guard.pty.pending_write.truncate(PTY_PENDING_WRITE_CAP - 2);
     }

@@ -945,7 +945,7 @@ impl HostSession {
                 .as_ref()
                 .map_or(0, |t| t.tx_queued_idr_bytes());
             let total_queued_bytes = self.transport.as_ref().map_or(0, |t| t.tx_queued_bytes());
-            let queue_has_idr_headroom = self.transport.as_ref().map_or(true, |t| {
+            let queue_has_idr_headroom = self.transport.as_ref().is_none_or(|t| {
                 if t.has_live_rtt() {
                     total_queued_bytes < window_quic_soft_threshold
                 } else if t.is_reliable_media() {
@@ -983,7 +983,7 @@ impl HostSession {
                         }
                     }
                 }
-                let idr_cooldown_elapsed = ws.last_idr_sent_at.map_or(true, |sent_at| {
+                let idr_cooldown_elapsed = ws.last_idr_sent_at.is_none_or(|sent_at| {
                     now_u32.wrapping_sub(sent_at) >= WINDOW_IN_FLIGHT_IDR_DEFER_MAX_US
                 });
                 if ws.deferred_idr_request
@@ -1123,7 +1123,7 @@ impl HostSession {
                 self.sync_desktop_bitrate_for_budget(false);
             }
         } else {
-            let periodic_due = self.last_window_rebalance_us.map_or(true, |last| {
+            let periodic_due = self.last_window_rebalance_us.is_none_or(|last| {
                 now_u32.wrapping_sub(last) >= WINDOW_BITRATE_REBALANCE_INTERVAL_US
             });
             if bitrate_dirty || periodic_due {

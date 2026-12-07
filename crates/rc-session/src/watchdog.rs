@@ -232,7 +232,7 @@ impl DeliveryTracker {
 
     /// 把 seq 记入已结案水位。
     fn retire(&mut self, seq: u64) {
-        if self.highest_retired.map_or(true, |r| seq > r) {
+        if self.highest_retired.is_none_or(|r| seq > r) {
             self.highest_retired = Some(seq);
         }
     }
@@ -497,27 +497,29 @@ impl IdrController {
         let _ = now_us;
         match self.state {
             IdrState::Idle => {
-                let replace = self.pending.map_or(true, |cur| {
-                    idr_reason_priority(reason) > idr_reason_priority(cur)
-                });
+                let replace = self
+                    .pending
+                    .is_none_or(|cur| idr_reason_priority(reason) > idr_reason_priority(cur));
                 if replace {
                     self.pending = Some(reason);
                 }
             }
             IdrState::InFlight { .. } => {
                 self.swallowed = Some(reason);
-                if self.reason.map_or(true, |cur| {
-                    idr_reason_priority(reason) > idr_reason_priority(cur)
-                }) {
+                if self
+                    .reason
+                    .is_none_or(|cur| idr_reason_priority(reason) > idr_reason_priority(cur))
+                {
                     self.reason = Some(reason);
                     self.escalated_resend = true;
                 }
             }
             IdrState::AwaitFrame { .. } => {
                 self.swallowed = Some(reason);
-                if self.reason.map_or(true, |cur| {
-                    idr_reason_priority(reason) > idr_reason_priority(cur)
-                }) {
+                if self
+                    .reason
+                    .is_none_or(|cur| idr_reason_priority(reason) > idr_reason_priority(cur))
+                {
                     self.reason = Some(reason);
                 }
             }

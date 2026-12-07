@@ -343,7 +343,7 @@ where
             })
             .filter(|&a| {
                 let ca = canonicalize_socket_addr(a);
-                ca != primary_canon && alt.map_or(true, |x| ca != canonicalize_socket_addr(x))
+                ca != primary_canon && alt.is_none_or(|x| ca != canonicalize_socket_addr(x))
             });
         if is_aborted() {
             return None;
@@ -486,7 +486,7 @@ where
             })
             .filter(|&a| {
                 let ca = canonicalize_socket_addr(a);
-                ca != primary_canon && alt.map_or(true, |x| ca != canonicalize_socket_addr(x))
+                ca != primary_canon && alt.is_none_or(|x| ca != canonicalize_socket_addr(x))
             });
         if is_aborted() {
             return OverlayUpgradeOutcome::NotUpgraded { auth_reg_attempted };

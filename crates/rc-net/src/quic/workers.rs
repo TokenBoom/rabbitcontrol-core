@@ -465,9 +465,8 @@ pub(super) fn pacer_worker(shared: Arc<Shared>) {
 
         // 限频刷新 `conn.stats().path`（≤100 Hz），消除每包唤醒与 `smol-1` 争抢 `quinn` 连接锁；
         // 背压期同样保持刷新，使 `Pacer::max_queued_bytes()` 及时跟踪最新拥塞窗口速率。
-        let should_refresh_stats = last_stats_at.map_or(true, |prev| {
-            now.saturating_duration_since(prev) >= PACER_STATS_REFRESH_INTERVAL
-        });
+        let should_refresh_stats = last_stats_at
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= PACER_STATS_REFRESH_INTERVAL);
         if should_refresh_stats {
             let path = shared.conn.stats().path;
             cached_cwnd_cap = cwnd_tracker.update(

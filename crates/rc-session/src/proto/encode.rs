@@ -281,7 +281,7 @@ pub(crate) fn validate_audio_frame(packet: &AudioFramePacket) -> Result<()> {
     }
     if packet.codec == AUDIO_CODEC_PCM16 {
         let frame_align = 2 * usize::from(packet.channels);
-        if packet.data.len() % frame_align != 0 {
+        if !packet.data.len().is_multiple_of(frame_align) {
             return Err(Error::InvalidConfig(format!(
                 "audio_frame PCM16 data length {} for {}ch must be a multiple of {frame_align}",
                 packet.data.len(),

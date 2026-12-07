@@ -197,13 +197,13 @@ pub fn encode_ima_adpcm(pcm: &[i16], channels: u8) -> Vec<u8> {
             let mut out = Vec::with_capacity(CHANNEL_HEADER_BYTES + nibble_bytes);
             state.write_header(odd_tail, &mut out);
 
-            let mut chunks = pcm.chunks_exact(2);
-            for pair in chunks.by_ref() {
+            let (chunks, rem) = pcm.as_chunks::<2>();
+            for pair in chunks {
                 let lo = state.encode_nibble(pair[0]);
                 let hi = state.encode_nibble(pair[1]);
                 out.push((lo & 0x0F) | ((hi & 0x0F) << 4));
             }
-            if let Some(&last) = chunks.remainder().first() {
+            if let Some(&last) = rem.first() {
                 let lo = state.encode_nibble(last);
                 out.push(lo & 0x0F);
             }
@@ -224,7 +224,7 @@ pub fn encode_ima_adpcm(pcm: &[i16], channels: u8) -> Vec<u8> {
             left.write_header(0, &mut out);
             right.write_header(0, &mut out);
 
-            for pair in pcm.chunks_exact(2) {
+            for pair in pcm.as_chunks::<2>().0 {
                 let lo = left.encode_nibble(pair[0]);
                 let hi = right.encode_nibble(pair[1]);
                 out.push((lo & 0x0F) | ((hi & 0x0F) << 4));

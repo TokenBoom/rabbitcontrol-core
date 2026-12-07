@@ -1015,7 +1015,7 @@ fn quic_delay_5ms_mixed_bursts_zero_rx_loss() {
     let mut next_frame_at = start;
     while Instant::now() < end {
         if Instant::now() >= next_frame_at {
-            let is_idr = seq == 1 || seq % 30 == 0;
+            let is_idr = seq == 1 || seq.is_multiple_of(30);
             let kind = if is_idr { FrameKind::Idr } else { FrameKind::P };
             let payload = if is_idr { &idr_payload } else { &p_payload };
             send_frame(&mut client, &mut fec, seq, kind, payload, 0.0);

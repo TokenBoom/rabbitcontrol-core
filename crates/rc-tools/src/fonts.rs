@@ -570,7 +570,7 @@ fn parse_name_table(data: &[u8]) -> Option<(String, String)> {
         } else {
             &mut best_subfamily
         };
-        if slot.as_ref().map_or(true, |(prev, _)| score > *prev) {
+        if slot.as_ref().is_none_or(|(prev, _)| score > *prev) {
             *slot = Some((score, decoded));
         }
     }
@@ -582,11 +582,13 @@ fn parse_name_table(data: &[u8]) -> Option<(String, String)> {
 
 fn decode_name_string(platform: u16, encoding: u16, bytes: &[u8]) -> Option<String> {
     if platform == 3 || platform == 0 {
-        if bytes.len() % 2 != 0 {
+        if !bytes.len().is_multiple_of(2) {
             return None;
         }
         let units: Vec<u16> = bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
         let s = String::from_utf16_lossy(&units).trim().to_string();

@@ -360,8 +360,8 @@ pub(super) fn evaluate_health_probing_gate(
     } else {
         0.0
     };
-    let rtt_ok = max_rtt_us.map_or(true, |limit| avg_rtt_us <= limit);
-    let loss_ok = max_loss_rate.map_or(true, |limit| loss_rate < limit);
+    let rtt_ok = max_rtt_us.is_none_or(|limit| avg_rtt_us <= limit);
+    let loss_ok = max_loss_rate.is_none_or(|limit| loss_rate < limit);
     if rtt_ok && loss_ok {
         Some(Ok(avg_rtt_us))
     } else {

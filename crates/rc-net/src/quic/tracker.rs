@@ -77,7 +77,7 @@ impl LayerTrackState {
     }
 
     fn note_retired(&mut self, seq: u64) {
-        if self.highest_retired.map_or(true, |h| seq > h) {
+        if self.highest_retired.is_none_or(|h| seq > h) {
             self.highest_retired = Some(seq);
         }
     }

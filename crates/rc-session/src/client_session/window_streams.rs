@@ -143,7 +143,7 @@ impl ClientWindowStream {
         }
         for &(ev_seq, _) in evicted {
             self.frame_wire_seqs.remove(&ev_seq.0);
-            if self.highest_evicted.map_or(true, |prev| ev_seq > prev) {
+            if self.highest_evicted.is_none_or(|prev| ev_seq > prev) {
                 self.highest_evicted = Some(ev_seq);
             }
             self.frames_lost = self.frames_lost.saturating_add(1);
@@ -156,7 +156,7 @@ impl ClientWindowStream {
 
     fn is_newer_than_idr_request(&self, seq: FrameSeq) -> bool {
         self.highest_seq_at_idr_request
-            .map_or(true, |req_hi| seq > req_hi)
+            .is_none_or(|req_hi| seq > req_hi)
     }
 
     fn accept_assembled(
@@ -167,7 +167,7 @@ impl ClientWindowStream {
     ) {
         let is_idr = frame.kind == FrameKind::Idr;
         let frame_wire_seq = self.take_wire_seq(frame.seq);
-        if self.highest_delivered.map_or(true, |hi| frame.seq > hi) {
+        if self.highest_delivered.is_none_or(|hi| frame.seq > hi) {
             self.highest_delivered = Some(frame.seq);
         }
         self.tracker

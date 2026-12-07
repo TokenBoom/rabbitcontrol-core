@@ -919,7 +919,7 @@ impl SignalClientHandle {
                 // 会话级错误（Err）可经 unscoped_key 提前唤醒；无 nonce 的 coord 仅在该 session_id
                 // 仅发过 1 轮 Offer 且到达时间不早于本轮发送时兼容放行，同 session_id 多轮重试严禁消费无 nonce coord 防毒化。
                 let action = guard.get(&unscoped_key).map(|(ts, entry)| match entry {
-                    Err(_) => offer_meta.map_or(true, |(_, sent_at)| *ts >= sent_at),
+                    Err(_) => offer_meta.is_none_or(|(_, sent_at)| *ts >= sent_at),
                     Ok(_) => offer_meta.is_some_and(|(cnt, sent_at)| cnt <= 1 && *ts >= sent_at),
                 });
                 if action == Some(true) {

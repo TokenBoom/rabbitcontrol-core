@@ -443,7 +443,7 @@ mod tool_audio_pair_tests {
             assert_eq!(frame.channels, 2);
             assert_eq!(
                 frame.codec,
-                if expected_seq % 2 == 0 {
+                if expected_seq.is_multiple_of(2) {
                     AUDIO_CODEC_PCM16
                 } else {
                     AUDIO_CODEC_IMA_ADPCM

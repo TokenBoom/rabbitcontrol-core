@@ -98,9 +98,9 @@ impl SwitchableTransport {
         if self.role != Role::Controller {
             return;
         }
-        let due = self.last_cap_probe_at.map_or(true, |last| {
-            now.saturating_duration_since(last) >= CAP_PROBE_RETRY_INTERVAL
-        });
+        let due = self
+            .last_cap_probe_at
+            .is_none_or(|last| now.saturating_duration_since(last) >= CAP_PROBE_RETRY_INTERVAL);
         if due {
             let pkt = encode_cap_frame(KIND_CAP_REQ, self.cap_nonce);
             let _ = self.active.send_datagram(&pkt);
@@ -858,9 +858,8 @@ impl SwitchableTransport {
             let interval_due = if *pings_sent < DEFAULT_HEALTH_PING_COUNT {
                 inflight_pings.is_empty()
             } else {
-                last_ping_sent_at.map_or(true, |t| {
-                    now.saturating_duration_since(t) >= Duration::from_millis(200)
-                })
+                last_ping_sent_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(200))
             };
             if want_more && interval_due {
                 let idx = *pings_sent;

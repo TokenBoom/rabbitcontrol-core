@@ -1183,7 +1183,10 @@ fn owner_ticket_hello_roundtrip_and_payload_bounds() {
     wire[26] = AuthMethod::OwnerTicket as u8;
     let over_len = (MAX_OWNER_TICKET_PAYLOAD_LEN + 1) as u16;
     wire[27..29].copy_from_slice(&over_len.to_le_bytes());
-    wire.extend(std::iter::repeat(0x5Cu8).take(MAX_OWNER_TICKET_PAYLOAD_LEN + 1));
+    wire.extend(std::iter::repeat_n(
+        0x5Cu8,
+        MAX_OWNER_TICKET_PAYLOAD_LEN + 1,
+    ));
     let err = ControlMessage::decode(&wire).unwrap_err();
     assert!(
         matches!(err, Error::Protocol { offset: 27, .. }),

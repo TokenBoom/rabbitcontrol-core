@@ -956,7 +956,7 @@ pub(super) fn send_probe_tick(
 ) {
     if !state
         .last_send
-        .map_or(true, |t| now.saturating_duration_since(t) >= PROBE_INTERVAL)
+        .is_none_or(|t| now.saturating_duration_since(t) >= PROBE_INTERVAL)
     {
         return;
     }

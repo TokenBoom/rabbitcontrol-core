@@ -183,11 +183,11 @@ pub struct AuthUserInfo {
 }
 
 fn is_none_or_empty_str(opt: &Option<String>) -> bool {
-    opt.as_deref().map(str::trim).map_or(true, str::is_empty)
+    opt.as_deref().map(str::trim).is_none_or(str::is_empty)
 }
 
 fn is_none_or_zero_u64(opt: &Option<u64>) -> bool {
-    opt.map_or(true, |v| v == 0)
+    opt.is_none_or(|v| v == 0)
 }
 
 fn sanitize_opt_text(opt: Option<String>, max_bytes: usize) -> Option<String> {

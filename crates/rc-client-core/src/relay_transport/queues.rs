@@ -960,7 +960,7 @@ fn evict_oldest_datagram(guard: &mut RxQueueInner) -> bool {
                         NetEvent::Datagram(p)
                             if extract_payload_media_frame_seq(p) == Some(victim_seq)
                                 && victim_layer
-                                    .map_or(true, |vl| rc_proto::peek_stream_id(p) == Some(vl)) =>
+                                    .is_none_or(|vl| rc_proto::peek_stream_id(p) == Some(vl)) =>
                         {
                             dropped_bytes = dropped_bytes.saturating_add(p.len());
                             false
@@ -1135,7 +1135,7 @@ impl RxQueue {
                     if let Ok(h) = rc_proto::MediaHeader::parse(p) {
                         if h.flags.is_idr() && h.is_last() && !h.flags.is_parity() {
                             let slot = &mut latest_complete_idr[usize::from(h.layer_id)];
-                            if slot.map_or(true, |prev| h.frame_seq.0 > prev) {
+                            if slot.is_none_or(|prev| h.frame_seq.0 > prev) {
                                 *slot = Some(h.frame_seq.0);
                                 has_any_idr = true;
                             }

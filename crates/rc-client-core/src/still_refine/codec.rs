@@ -168,7 +168,7 @@ pub fn encode_qoi(
     let mut prev = Rgba::INIT_PREV;
     let mut run: u8 = 0;
 
-    for (idx, chunk) in pixels.chunks_exact(4).enumerate() {
+    for (idx, chunk) in pixels.as_chunks::<4>().0.iter().enumerate() {
         let px = Rgba::from_slice(chunk, format);
         let is_last = idx + 1 == total_pixels;
 

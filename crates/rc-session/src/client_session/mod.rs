@@ -697,9 +697,9 @@ impl ClientSession {
         self.max_reassembly_depth = self
             .max_reassembly_depth
             .max(self.tracker.in_flight() as u32);
-        let refresh_stats = self.last_net_stats_at.map_or(true, |last| {
-            now.saturating_duration_since(last) >= NET_STATS_CACHE_INTERVAL
-        });
+        let refresh_stats = self
+            .last_net_stats_at
+            .is_none_or(|last| now.saturating_duration_since(last) >= NET_STATS_CACHE_INTERVAL);
         if refresh_stats {
             if let Some(t) = self.transport.as_ref() {
                 self.net_stats_cache = t.stats();

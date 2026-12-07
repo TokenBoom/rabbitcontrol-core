@@ -345,7 +345,7 @@ impl FileHostEngine {
                 } else if up
                     .received_bytes
                     .checked_add(data.len() as u64)
-                    .map_or(true, |next| next > up.total_bytes)
+                    .is_none_or(|next| next > up.total_bytes)
                 {
                     Some("upload exceeded declared total_bytes".to_string())
                 } else if let Err(e) = up.file.write_all(data) {

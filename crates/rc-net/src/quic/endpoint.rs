@@ -342,12 +342,7 @@ impl QuicEndpoint {
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             return Err(Error::Network("cancelled".into()));
         }
-        struct NoopWaker;
-        impl std::task::Wake for NoopWaker {
-            fn wake(self: Arc<Self>) {}
-        }
-        let waker = Waker::from(Arc::new(NoopWaker));
-        let mut cx = Context::from_waker(&waker);
+        let mut cx = Context::from_waker(Waker::noop());
         let mut fut = Box::pin(self.endpoint().accept());
         let incoming = match fut.as_mut().poll(&mut cx) {
             Poll::Pending => return Ok(None),

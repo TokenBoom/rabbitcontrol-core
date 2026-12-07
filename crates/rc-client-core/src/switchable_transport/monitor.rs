@@ -438,7 +438,7 @@ impl RuntimePathMonitor {
                 } else {
                     let interval = self.next_reprobe_interval();
                     self.last_reprobe_at
-                        .map_or(true, |last| now.saturating_duration_since(last) >= interval)
+                        .is_none_or(|last| now.saturating_duration_since(last) >= interval)
                 };
                 if due {
                     self.last_reprobe_at = Some(now);

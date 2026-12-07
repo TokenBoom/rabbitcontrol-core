@@ -69,7 +69,7 @@ pub fn parse_punch_secret(raw: Option<&str>) -> Option<[u8; 16]> {
         return None;
     }
     let mut out = [0u8; 16];
-    for (idx, chunk) in hex.as_bytes().chunks_exact(2).enumerate() {
+    for (idx, chunk) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let s = std::str::from_utf8(chunk).ok()?;
         out[idx] = u8::from_str_radix(s, 16).ok()?;
     }

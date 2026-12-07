@@ -594,7 +594,7 @@ impl HostUpdateWorker {
                 let mut last_pct: u8 = 0;
                 let mut on_progress = |done: u64, total: u64| {
                     let pct = scaled_pct(done, total, 90).max(last_pct);
-                    let due = last_emit.map_or(true, |t| t.elapsed() >= Duration::from_millis(250));
+                    let due = last_emit.is_none_or(|t| t.elapsed() >= Duration::from_millis(250));
                     if due || pct >= last_pct.saturating_add(3) {
                         last_emit = Some(Instant::now());
                         last_pct = pct;

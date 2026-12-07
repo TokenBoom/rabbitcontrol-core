@@ -477,9 +477,8 @@ impl HostDebugTracker {
         if !is_debug_log_enabled() {
             return false;
         }
-        self.last_emit.map_or(true, |prev| {
-            now.saturating_duration_since(prev) >= SAMPLE_INTERVAL
-        })
+        self.last_emit
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= SAMPLE_INTERVAL)
     }
 
     /// 消费一次 1 秒快照并格式化输出到 `debug-host.log`（返回格式化后的行，便于单元测试断言）。
@@ -665,9 +664,8 @@ impl ClientDebugTracker {
         if !is_debug_log_enabled() {
             return false;
         }
-        self.last_emit.map_or(true, |prev| {
-            now.saturating_duration_since(prev) >= SAMPLE_INTERVAL
-        })
+        self.last_emit
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= SAMPLE_INTERVAL)
     }
 
     /// 消费一次 1 秒快照并格式化输出到 `debug-client.log`。

@@ -298,7 +298,7 @@ impl SessionLoopCtx<'_> {
                         if self.terminal_lock_gate.is_locked() {
                             let now_prompt = Instant::now();
                             let should_emit =
-                                self.last_terminal_lock_prompt_sent.map_or(true, |prev| {
+                                self.last_terminal_lock_prompt_sent.is_none_or(|prev| {
                                     now_prompt.saturating_duration_since(prev)
                                         >= TOOL_PERMISSION_DENIED_THROTTLE
                                 });
@@ -637,7 +637,7 @@ impl SessionLoopCtx<'_> {
                 u64::try_from(self.session_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
             let retry_ok = self
                 .still_snapshot_retry_after
-                .map_or(true, |deadline| Instant::now() >= deadline);
+                .is_none_or(|deadline| Instant::now() >= deadline);
             if retry_ok {
                 if let Some(enqueued) = self.still_refine.enqueue_next_slice_with(
                     now_ms,

@@ -130,8 +130,8 @@ impl SessionLoopCtx<'_> {
         // 绝不擦除算力自适应状态或把已降分辨率的流强行拉回高压配置。
         if width == 0
             && height == 0
-            && requested_codec.map_or(true, |c| c == prev_codec)
-            && target_fps.map_or(true, |f| f == cur.fps)
+            && requested_codec.is_none_or(|c| c == prev_codec)
+            && target_fps.is_none_or(|f| f == cur.fps)
         {
             self.push_session_display_caps();
             return;

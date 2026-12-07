@@ -135,7 +135,7 @@ pub fn decode_punch_secret_strict(raw: &str) -> Result<[u8; 16], RcptDecodeError
         return Err(RcptDecodeError::InvalidSecret);
     }
     let mut out = [0u8; 16];
-    for (idx, chunk) in raw.as_bytes().chunks_exact(2).enumerate() {
+    for (idx, chunk) in raw.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let hi = hex_nibble(chunk[0]).ok_or(RcptDecodeError::InvalidSecret)?;
         let lo = hex_nibble(chunk[1]).ok_or(RcptDecodeError::InvalidSecret)?;
         out[idx] = (hi << 4) | lo;

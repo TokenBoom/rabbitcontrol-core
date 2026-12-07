@@ -423,7 +423,7 @@ pub fn classify_nat_samples(
             .local_public_ips
             .iter()
             .any(|ip| canonicalize_ip(*ip) == m1.ip());
-        if is_local_pub && m2.map_or(true, |s| s == m1) && m_alt.map_or(true, |a| a == m1) {
+        if is_local_pub && m2.is_none_or(|s| s == m1) && m_alt.is_none_or(|a| a == m1) {
             return (NatType::Public, None, None);
         }
     }

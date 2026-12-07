@@ -89,7 +89,7 @@ pub fn normalize_mac_addr(raw: &str) -> Option<String> {
 pub fn build_magic_packet(mac: [u8; 6]) -> [u8; MAGIC_PACKET_LEN] {
     let mut pkt = [0u8; MAGIC_PACKET_LEN];
     pkt[..6].fill(0xFF);
-    for chunk in pkt[6..].chunks_exact_mut(6) {
+    for chunk in pkt[6..].as_chunks_mut::<6>().0 {
         chunk.copy_from_slice(&mac);
     }
     pkt
