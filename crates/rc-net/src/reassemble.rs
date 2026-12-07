@@ -91,6 +91,8 @@ struct PartialFrame {
     packet_cnt: u16,
     /// 按 `packet_idx` 索引的槽位；`None` = 该分片未到
     slots: Vec<Option<Vec<u8>>>,
+    /// 已收到的所有不重复分片负载总字节数（仅槽位 `None -> Some` 时累加）
+    total_bytes: usize,
     /// 已收到的分片数
     received: u16,
     /// 首个分片到达时的采样时钟（微秒，来自 gc 注入，供 500ms 停滞上限用）
@@ -119,6 +121,7 @@ impl PartialFrame {
             encode_done_ts: header.encode_done_ts,
             packet_cnt: header.packet_cnt,
             slots,
+            total_bytes: payload.len(),
             received: 1,
             first_seen_us: now_us,
             last_seen_us: now_us,
@@ -129,11 +132,12 @@ impl PartialFrame {
     }
 
     fn insert_slot(&mut self, idx: usize, payload: &[u8], now_us: u32) {
-        if self.slots[idx].is_some() {
+        if idx >= self.slots.len() || self.slots[idx].is_some() {
             return;
         }
         let had_gap = self.highest_idx_seen > self.contiguous_prefix;
         self.slots[idx] = Some(payload.to_vec());
+        self.total_bytes = self.total_bytes.saturating_add(payload.len());
         self.received += 1;
         self.last_seen_us = now_us;
         let idx_u16 = idx as u16;
@@ -347,10 +351,18 @@ impl FrameAssembler {
         let seq = header.frame_seq.0;
         let idx = header.packet_idx as usize;
         let cnt = header.packet_cnt as usize;
-        if cnt == 0 || idx >= cnt {
+        if cnt == 0 || cnt > usize::from(rc_proto::MAX_PACKETS_PER_FRAME) || idx >= cnt {
+            let offset = if cnt == 0 || cnt > usize::from(rc_proto::MAX_PACKETS_PER_FRAME) {
+                22
+            } else {
+                20
+            };
             return Err(Error::Protocol {
-                offset: 20,
-                msg: format!("packet_idx {idx} >= packet_cnt {cnt}"),
+                offset,
+                msg: format!(
+                    "invalid packet_idx {idx} / packet_cnt {cnt} (max {})",
+                    rc_proto::MAX_PACKETS_PER_FRAME
+                ),
             });
         }
         // 已收齐并暂存等待更老帧的重复分片：直接忽略。
@@ -668,7 +680,7 @@ impl FrameAssembler {
         let seq = header.frame_seq.0;
         let idx = header.packet_idx as usize;
         let cnt = header.packet_cnt as usize;
-        if cnt == 0 || idx >= cnt {
+        if cnt == 0 || cnt > usize::from(rc_proto::MAX_PACKETS_PER_FRAME) || idx >= cnt {
             return None;
         }
         if let Some(f) = self.frames.get_mut(&seq) {
@@ -706,7 +718,7 @@ impl FrameAssembler {
         let seq = header.frame_seq.0;
         let idx = header.packet_idx as usize;
         let cnt = header.packet_cnt as usize;
-        if cnt == 0 || idx >= cnt {
+        if cnt == 0 || cnt > usize::from(rc_proto::MAX_PACKETS_PER_FRAME) || idx >= cnt {
             // parse 已挡掉非法头，这里防御直接丢弃（不 panic：恶意流量
             // 的目标是打爆我们，不是让我们崩）。
             return (None, evicted);
@@ -745,12 +757,7 @@ impl FrameAssembler {
 
     /// 把凑齐的部分帧拼成 [`AssembledFrame`]（不直接推进 `highest_retired`）。
     fn build_frame(&self, seq: u64, f: PartialFrame) -> AssembledFrame {
-        let total: usize = f
-            .slots
-            .iter()
-            .map(|s| s.as_ref().map_or(0, |v| v.len()))
-            .sum();
-        let mut data = Vec::with_capacity(total);
+        let mut data = Vec::with_capacity(f.total_bytes);
         // N5：按 packet_idx 顺序拼接，与到达顺序无关。
         for bytes in f.slots.into_iter().flatten() {
             data.extend_from_slice(&bytes);
@@ -793,300 +800,5 @@ impl std::fmt::Debug for FrameAssembler {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use rc_proto::{split_frame, HeaderFlags, MAX_PAYLOAD};
-
-    /// 造一帧的分片：payload 切成 `chunk` 大小的片。
-    fn frame_packets(seq: u64, payload: &[u8], chunk: usize) -> Vec<Vec<u8>> {
-        split_frame(
-            FrameSeq(seq),
-            FrameKind::P,
-            Timestamp(1_000),
-            Timestamp(2_000),
-            0,
-            payload,
-            chunk,
-        )
-    }
-
-    fn parse(pkt: &[u8]) -> (MediaHeader, &[u8]) {
-        MediaHeader::parse_datagram(pkt).expect("test packets are well-formed")
-    }
-
-    #[test]
-    fn assembler_waits_for_all_packets() {
-        // N5/N6：缺片不交付；500ms 内不当作丢失。
-        let mut a = FrameAssembler::new(DEFAULT_MAX_CONCURRENT_FRAMES);
-        a.gc(0); // 注入时钟起点
-
-        let payload: Vec<u8> = (0..1500u32).map(|i| (i % 251) as u8).collect();
-        let pkts = frame_packets(1, &payload, 500);
-        assert_eq!(pkts.len(), 3);
-
-        let (h0, p0) = parse(&pkts[0]);
-        assert!(a.push(&h0, p0).is_none(), "只有 1/3 片，不能交付");
-        let (h2, p2) = parse(&pkts[2]);
-        assert!(a.push(&h2, p2).is_none(), "乱序补上最后一片，仍缺中间片");
-
-        // 300ms 过去：没凑齐，但还不到 500ms 的放弃线（N6）。
-        assert!(a.gc(300_000).is_empty(), "300ms < 500ms，不该被丢");
-        assert_eq!(a.in_flight_frames(), 1);
-
-        let (h1, p1) = parse(&pkts[1]);
-        let frame = a.push(&h1, p1).expect("补齐中间片后必须交付");
-        assert_eq!(frame.seq, FrameSeq(1));
-        assert_eq!(frame.kind, FrameKind::P);
-        assert_eq!(frame.capture_ts, Timestamp(1_000));
-        assert_eq!(frame.encode_done_ts, Timestamp(2_000));
-        assert_eq!(frame.data, payload, "数据必须逐字节还原");
-        assert_eq!(a.in_flight_frames(), 0);
-    }
-
-    #[test]
-    fn assembler_delivers_in_order() {
-        // 到达顺序 2,1,0 → 仍按 packet_idx 重组（N5）。
-        let mut a = FrameAssembler::new(DEFAULT_MAX_CONCURRENT_FRAMES);
-        a.gc(0);
-
-        let payload: Vec<u8> = (0..900u32).map(|i| (i * 7 % 256) as u8).collect();
-        let pkts = frame_packets(7, &payload, 300);
-        assert_eq!(pkts.len(), 3);
-
-        let mut got = None;
-        for i in [2usize, 1, 0] {
-            let (h, p) = parse(&pkts[i]);
-            if let Some(f) = a.push(&h, p) {
-                assert_eq!(i, 0, "只有最后一片（idx 0）到达时才可能凑齐");
-                got = Some(f);
-            }
-        }
-        let frame = got.expect("全乱序到达也必须交付");
-        assert_eq!(frame.data, payload, "按 idx 重组，与到达顺序无关");
-    }
-
-    #[test]
-    fn assembler_gc_drops_stale_frames() {
-        // N6：超过 500ms 未凑齐 → 丢弃并回报序号；恰好 500ms 不丢。
-        let mut a = FrameAssembler::new(DEFAULT_MAX_CONCURRENT_FRAMES);
-        a.gc(1_000); // 时钟起点 1000us
-
-        let pkts = frame_packets(42, &[0xAB; 700], 350);
-        assert_eq!(pkts.len(), 2);
-        let (h, p) = parse(&pkts[0]);
-        assert!(a.push(&h, p).is_none());
-
-        // 恰好 500ms：不丢（严格大于才丢）。
-        assert!(a.gc(501_000).is_empty(), "恰好 500ms 不该丢");
-        assert_eq!(a.in_flight_frames(), 1);
-        // 501ms：丢。
-        let dropped = a.gc(501_001);
-        assert_eq!(dropped, vec![FrameSeq(42)], "调用方拿它去记 LostInNetwork");
-        assert_eq!(a.in_flight_frames(), 0, "缓冲被回收，不泄漏");
-        // 丢掉的帧再补片也不会复活（已按丢失处理）。
-        let (h1, p1) = parse(&pkts[1]);
-        assert!(a.push(&h1, p1).is_none());
-        assert_eq!(a.in_flight_frames(), 0);
-    }
-
-    #[test]
-    fn assembler_respects_concurrency_limit() {
-        // N10：上限 2。满了之后新帧被拒；释放后恢复接受。
-        let mut a = FrameAssembler::new(DEFAULT_MAX_CONCURRENT_FRAMES);
-        a.gc(0);
-
-        let p1 = frame_packets(1, &[1u8; 600], 300); // 2 片
-        let p2 = frame_packets(2, &[2u8; 600], 300);
-        let p3 = frame_packets(3, &[3u8; 600], 300);
-
-        let (h, p) = parse(&p1[0]);
-        assert!(a.push(&h, p).is_none());
-        let (h, p) = parse(&p2[0]);
-        assert!(a.push(&h, p).is_none());
-        assert_eq!(a.in_flight_frames(), 2);
-
-        // 第三帧：被拒（不是把旧帧挤出去）。
-        let (h, p) = parse(&p3[0]);
-        assert!(a.push(&h, p).is_none());
-        assert_eq!(a.in_flight_frames(), 2, "第三帧不得进入缓冲");
-        // 被拒的帧后续分片同样进不来——它已经注定丢失。
-        let (h, p) = parse(&p3[1]);
-        assert!(a.push(&h, p).is_none());
-        assert_eq!(a.in_flight_frames(), 2);
-
-        // 在途帧的分片不受影响，照常补齐。
-        let (h, p) = parse(&p1[1]);
-        assert!(a.push(&h, p).is_some(), "帧 1 凑齐交付，腾出一个槽");
-        let (h, p) = parse(&p2[1]);
-        assert!(a.push(&h, p).is_some(), "帧 2 凑齐交付");
-
-        // 槽位释放后，新帧（注意：序号必须更大）重新被接受。
-        let p4 = frame_packets(4, &[4u8; 600], 300);
-        let (h, p) = parse(&p4[0]);
-        assert!(a.push(&h, p).is_none());
-        assert_eq!(a.in_flight_frames(), 1);
-        let (h, p) = parse(&p4[1]);
-        assert!(a.push(&h, p).is_some());
-    }
-
-    #[test]
-    fn assembler_default_limit_is_two() {
-        // N10 / Q3：默认并发 = 2。改成 8（或 120）是在复刻 RustDesk 的错误。
-        assert_eq!(DEFAULT_MAX_CONCURRENT_FRAMES, 2);
-        // 默认构造真的按 2 执行（上面一条已验证行为，这里验证常量被使用）。
-        let a = FrameAssembler::new(DEFAULT_MAX_CONCURRENT_FRAMES);
-        assert_eq!(a.max_concurrent_frames, 2);
-    }
-
-    #[test]
-    fn empty_frame_assembles_to_one_packet() {
-        // 边界：空负载帧 = 1 个空分片，push 一次立即交付。
-        let mut a = FrameAssembler::new(DEFAULT_MAX_CONCURRENT_FRAMES);
-        a.gc(0);
-
-        let pkts = frame_packets(0, &[], 1200);
-        assert_eq!(pkts.len(), 1, "空负载也产生一个（空）末包");
-        let (h, p) = parse(&pkts[0]);
-        assert_eq!(h.packet_cnt, 1);
-        assert!(p.is_empty());
-
-        let frame = a.push(&h, p).expect("单片帧必须立即交付");
-        assert_eq!(frame.seq, FrameSeq(0));
-        assert!(frame.data.is_empty());
-    }
-
-    #[test]
-    fn duplicate_and_late_packets_do_not_double_deliver() {
-        // 同一分片重复投递 / 已交付帧的迟到分片：都不得再交付或占槽。
-        let mut a = FrameAssembler::new(DEFAULT_MAX_CONCURRENT_FRAMES);
-        a.gc(0);
-        let pkts = frame_packets(9, &[7u8; 100], 100);
-        assert_eq!(pkts.len(), 1);
-        let (h, p) = parse(&pkts[0]);
-        assert!(a.push(&h, p).is_some());
-        assert!(a.push(&h, p).is_none(), "重复分片不能再交付");
-        assert_eq!(a.in_flight_frames(), 0, "重复分片不得新开槽位");
-    }
-
-    #[test]
-    fn parity_packets_do_not_count_as_frame_data() {
-        // 冗余包不占帧槽位（它没有有效的 packet_idx 语义）。
-        let mut a = FrameAssembler::new(DEFAULT_MAX_CONCURRENT_FRAMES);
-        a.gc(0);
-        let pkts = frame_packets(5, &[9u8; 100], 100);
-        let (h, p) = parse(&pkts[0]);
-        let mut parity_hdr = h;
-        parity_hdr.flags.set(HeaderFlags::PARITY);
-        assert!(a.push(&parity_hdr, p).is_none());
-        assert_eq!(a.in_flight_frames(), 0, "冗余包不建帧槽");
-        // 真正的数据分片仍正常交付。
-        assert!(a.push(&h, &[9u8; 100]).is_some());
-    }
-
-    #[test]
-    fn max_payload_constant_still_aligned() {
-        // 防漂移：rc-proto 的预算与重组无关但被本模块的调用方依赖。
-        assert_eq!(MAX_PAYLOAD, 1200);
-    }
-
-    #[test]
-    fn gc_survives_u32_microsecond_wraparound() {
-        // u32 微秒 ~71.5 分钟回绕一次（Stage F 有 8 小时 soak）。
-        // 修复前 saturating_sub 在回绕点把经过时间算成 0，超时帧永远
-        // 滞留在缓冲里。构造 first_seen 贴近回绕点的跨回绕对。
-        let mut a = FrameAssembler::new(DEFAULT_MAX_CONCURRENT_FRAMES);
-        let t0 = u32::MAX - 10_000; // 回绕前 10ms
-        a.gc(t0);
-
-        let pkts = frame_packets(77, &[0xAB; 700], 350);
-        let (h, p) = parse(&pkts[0]);
-        assert!(a.push(&h, p).is_none(), "只到 1/2 片");
-
-        // 跨回绕后恰好 500ms（t0 + 500_000 已绕到 ~490_000）：不丢。
-        assert!(
-            a.gc(t0.wrapping_add(FRAME_STALE_US)).is_empty(),
-            "恰好 500ms 不丢（严格大于才丢），回绕不得影响判定"
-        );
-        assert_eq!(a.in_flight_frames(), 1);
-        // 501ms：必须丢（saturating_sub 版本在此处算出经过时间 ~0，
-        // 永远不丢——这正是回绕 bug）。
-        let dropped = a.gc(t0.wrapping_add(FRAME_STALE_US).wrapping_add(1));
-        assert_eq!(dropped, vec![FrameSeq(77)], "跨回绕的超时判定仍正确");
-        assert_eq!(a.in_flight_frames(), 0);
-    }
-
-    #[test]
-    fn rtt_adaptive_reorder_grace_protects_wan_frames_without_changing_lan() {
-        // LAN (RTT=0 / 10ms / 30ms)：严格维持原始常量不变（零额外延迟）。
-        let mut lan = FrameAssembler::new(DEFAULT_MAX_CONCURRENT_FRAMES);
-        assert_eq!(lan.effective_reorder_grace_us(), REORDER_GRACE_US);
-        assert_eq!(lan.effective_idr_reorder_grace_us(), IDR_REORDER_GRACE_US);
-        assert_eq!(
-            lan.effective_idr_prefix_stall_grace_us(),
-            IDR_PREFIX_STALL_GRACE_US
-        );
-        lan.set_rtt_us(10_000);
-        assert_eq!(lan.effective_reorder_grace_us(), REORDER_GRACE_US);
-        assert_eq!(lan.effective_idr_reorder_grace_us(), IDR_REORDER_GRACE_US);
-        assert_eq!(
-            lan.effective_idr_prefix_stall_grace_us(),
-            IDR_PREFIX_STALL_GRACE_US
-        );
-
-        // 55ms WAN RTT：P 帧乱序宽限 27.5ms，IDR 乱序宽限 55ms，IDR 前序空洞宽限 110ms；
-        // 高 RTT 上限分别钳制在 45ms / 75ms / 140ms。
-        let mut wan = FrameAssembler::new(DEFAULT_MAX_CONCURRENT_FRAMES);
-        wan.set_rtt_us(55_000);
-        assert_eq!(wan.effective_reorder_grace_us(), 27_500);
-        assert_eq!(wan.effective_idr_reorder_grace_us(), 55_000);
-        assert_eq!(wan.effective_idr_prefix_stall_grace_us(), 110_000);
-
-        // 模拟 55ms WAN 下：在途 2-packet IDR 帧 1 收到首片，2ms 后完整 P 帧 2 到达并暂存，
-        // 35ms 时（超过 LAN 30ms 但小于 WAN 55ms 宽限）IDR 末片到达：必须成功凑齐而非提前淘汰！
-        wan.gc_with_capture_ts(0);
-        let idr_pkts = split_frame(
-            FrameSeq(1),
-            FrameKind::Idr,
-            Timestamp(0),
-            Timestamp(0),
-            0,
-            &[0x11; 600],
-            300,
-        );
-        let p_pkts = frame_packets(2, &[0x22; 200], 300);
-        let (h_idr0, b_idr0) = parse(&idr_pkts[0]);
-        let (h_idr1, b_idr1) = parse(&idr_pkts[1]);
-        let (h_p, b_p) = parse(&p_pkts[0]);
-
-        let (deliv, ev) = wan.push_evicting(&h_idr0, b_idr0).unwrap();
-        assert!(deliv.is_none() && ev.is_empty());
-
-        wan.gc_with_capture_ts(2_000);
-        let (deliv, ev) = wan.push_evicting(&h_p, b_p).unwrap();
-        assert!(
-            deliv.is_none() && ev.is_empty(),
-            "P 帧 2 应有序暂存等待在途 IDR"
-        );
-
-        // 35ms 时 gc：未超过 55ms WAN IDR 宽限，不得提前淘汰 IDR！
-        assert!(wan.gc_with_capture_ts(35_000).is_empty());
-        let (deliv, ev) = wan.push_evicting(&h_idr1, b_idr1).unwrap();
-        assert_eq!(deliv.expect("IDR 应完整交付").seq, FrameSeq(1));
-        assert!(ev.is_empty());
-        let ready = wan.drain_ready();
-        assert_eq!(ready.len(), 1);
-        assert_eq!(ready[0].seq, FrameSeq(2));
-
-        // 超高 RTT 上限钳制检查
-        wan.set_rtt_us(500_000);
-        assert_eq!(wan.effective_reorder_grace_us(), REORDER_GRACE_MAX_US);
-        assert_eq!(
-            wan.effective_idr_reorder_grace_us(),
-            IDR_REORDER_GRACE_MAX_US
-        );
-        assert_eq!(
-            wan.effective_idr_prefix_stall_grace_us(),
-            IDR_PREFIX_STALL_GRACE_MAX_US
-        );
-    }
-}
+#[path = "reassemble_tests.rs"]
+mod tests;

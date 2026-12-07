@@ -401,151 +401,98 @@ pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     write_private_file_with_newline(path, bytes, false)
 }
 
-/// 跨进程文件互斥锁守卫（基于 `O_CREAT | O_EXCL` 锁文件，析构时校验 `(dev, ino)` 身份后释放，无需 `unsafe`）。
+/// 跨进程文件互斥锁守卫（基于 `std::fs::File::try_lock()` 内核咨询锁，析构时仅释放锁且不删 `.lock` 文件，无需 `unsafe`）。
 pub struct FileLockGuard {
-    lock_path: PathBuf,
-    #[cfg(unix)]
-    lock_id: Option<(u64, u64)>,
-}
-
-impl FileLockGuard {
-    fn from_open_file(lock_path: PathBuf, file: &fs::File) -> Self {
-        #[cfg(unix)]
-        let lock_id = {
-            use std::os::unix::fs::MetadataExt;
-            file.metadata().ok().map(|m| (m.dev(), m.ino()))
-        };
-        #[cfg(not(unix))]
-        let _ = file;
-        Self {
-            lock_path,
-            #[cfg(unix)]
-            lock_id,
-        }
-    }
+    file: fs::File,
 }
 
 impl Drop for FileLockGuard {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if let Some((exp_dev, exp_ino)) = self.lock_id {
-                if let Ok(meta) = fs::symlink_metadata(&self.lock_path) {
-                    if meta.dev() != exp_dev || meta.ino() != exp_ino {
-                        return;
-                    }
-                } else {
-                    return;
-                }
-            }
-        }
-        let _ = fs::remove_file(&self.lock_path);
+        let _ = self.file.unlock();
     }
 }
 
-/// 为目标配置文件获取跨进程互斥锁（锁文件路径为 `<target>.lock`）；超时（含过期陈旧锁清理）返回 `None`。
+/// 为目标配置文件获取跨进程互斥锁（锁文件路径为 `<target>.lock`）；超时或路径非法返回 `None`。
 pub fn acquire_file_lock(target: &Path, timeout: std::time::Duration) -> Option<FileLockGuard> {
     let file_name = target.file_name()?.to_string_lossy();
     let lock_path = target.with_file_name(format!("{file_name}.lock"));
-    let stale_breaker_path = target.with_file_name(format!("{file_name}.stale.lock"));
-    if let Some(parent) = lock_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = ensure_private_dir(parent);
-        }
-    }
-
     let deadline = std::time::Instant::now() + timeout;
-    let stale_after = std::time::Duration::from_secs(60);
-    let breaker_stale_after = std::time::Duration::from_secs(60);
+    let poll_interval = std::time::Duration::from_millis(15);
 
-    loop {
+    let file = loop {
+        if let Some(parent) = lock_path.parent() {
+            if !parent.as_os_str().is_empty() && ensure_private_dir(parent).is_err() {
+                if is_shared_system_path(&lock_path) && std::time::Instant::now() < deadline {
+                    std::thread::sleep(poll_interval);
+                    continue;
+                }
+                return None;
+            }
+        }
+
+        match fs::symlink_metadata(&lock_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return None;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err)
+                if err.kind() == std::io::ErrorKind::PermissionDenied
+                    && is_shared_system_path(&lock_path) =>
+            {
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(poll_interval);
+                continue;
+            }
+            Err(_) => return None,
+        }
+
         let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
+        opts.read(true).write(true).create(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(file_mode_for(target));
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
         match opts.open(&lock_path) {
-            Ok(mut file) => {
-                let _ = writeln!(file, "{}", std::process::id());
-                sync_shared_system_ownership(&lock_path);
-                return Some(FileLockGuard::from_open_file(lock_path, &file));
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                let needs_stale_check = match fs::symlink_metadata(&lock_path) {
-                    Ok(meta) if meta.file_type().is_symlink() => true,
-                    Ok(meta) => meta
-                        .modified()
-                        .ok()
-                        .and_then(|m| std::time::SystemTime::now().duration_since(m).ok())
-                        .map(|age| age >= stale_after)
-                        .unwrap_or(false),
-                    Err(_) => false,
-                };
-                if needs_stale_check {
-                    // 使用独立 breaker 锁串行化陈旧锁清理并在持锁后复查，避免双等待者并发删掉刚新建的新锁。
-                    let mut b_opts = OpenOptions::new();
-                    b_opts.write(true).create_new(true);
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::OpenOptionsExt;
-                        b_opts.mode(file_mode_for(target));
-                    }
-                    match b_opts.open(&stale_breaker_path) {
-                        Ok(breaker_file) => {
-                            sync_shared_system_ownership(&stale_breaker_path);
-                            let _breaker = FileLockGuard::from_open_file(
-                                stale_breaker_path.clone(),
-                                &breaker_file,
-                            );
-                            if let Ok(meta) = fs::symlink_metadata(&lock_path) {
-                                let still_stale = meta.file_type().is_symlink()
-                                    || meta
-                                        .modified()
-                                        .ok()
-                                        .and_then(|m| {
-                                            std::time::SystemTime::now().duration_since(m).ok()
-                                        })
-                                        .map(|age| age >= stale_after)
-                                        .unwrap_or(false);
-                                if still_stale && fs::remove_file(&lock_path).is_ok() {
-                                    // 立刻尝试抢锁一次；若仍失败则走下方的超时与退避分支，防止移除失败时死循环空转。
-                                    if let Ok(mut file) = opts.open(&lock_path) {
-                                        let _ = writeln!(file, "{}", std::process::id());
-                                        sync_shared_system_ownership(&lock_path);
-                                        return Some(FileLockGuard::from_open_file(
-                                            lock_path, &file,
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                        Err(be) if be.kind() == std::io::ErrorKind::AlreadyExists => {
-                            if let Ok(meta) = fs::symlink_metadata(&stale_breaker_path) {
-                                let breaker_old = meta
-                                    .modified()
-                                    .ok()
-                                    .and_then(|m| {
-                                        std::time::SystemTime::now().duration_since(m).ok()
-                                    })
-                                    .map(|age| age >= breaker_stale_after)
-                                    .unwrap_or(false);
-                                if meta.file_type().is_symlink() || breaker_old {
-                                    let _ = fs::remove_file(&stale_breaker_path);
-                                }
-                            }
-                        }
-                        Err(_) => {}
-                    }
-                }
+            Ok(opened) => break opened,
+            Err(err)
+                if err.kind() == std::io::ErrorKind::PermissionDenied
+                    && is_shared_system_path(&lock_path) =>
+            {
                 if std::time::Instant::now() >= deadline {
                     return None;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(15));
+                std::thread::sleep(poll_interval);
             }
             Err(_) => return None,
+        }
+    };
+
+    if !file.metadata().ok()?.file_type().is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(file_mode_for(target)));
+        sync_shared_system_ownership(&lock_path);
+    }
+
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Some(FileLockGuard { file }),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(poll_interval);
+            }
+            Err(std::fs::TryLockError::Error(_)) => return None,
         }
     }
 }

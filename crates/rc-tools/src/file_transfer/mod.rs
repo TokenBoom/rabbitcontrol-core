@@ -28,4 +28,6 @@ pub use wire::{
 #[cfg(all(test, unix))]
 use client::ClientActiveUpload;
 #[cfg(test)]
-use fs_ops::{part_file_path, validate_single_name};
+use fs_ops::{
+    is_same_dir_entry_for_rename, is_unicode_case_only_change, part_file_path, validate_single_name,
+};

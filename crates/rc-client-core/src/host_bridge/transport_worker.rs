@@ -39,6 +39,20 @@ use super::types::{
     BACKGROUND_P2P_UPGRADE_WINDOW, RELAY_INCOMING_TTL,
 };
 
+pub(super) const CANDIDATE_HELLO_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_PREBUF_EVENTS: usize = 64;
+const MAX_PREBUF_BYTES: usize = 256 * 1024;
+
+fn net_event_payload_bytes(ev: &rc_net::NetEvent) -> usize {
+    match ev {
+        rc_net::NetEvent::Datagram(b)
+        | rc_net::NetEvent::Reliable(b)
+        | rc_net::NetEvent::ReliableUrgent(b) => b.len(),
+        rc_net::NetEvent::Disconnected { reason } => reason.len(),
+        rc_net::NetEvent::Connected | rc_net::NetEvent::PathChanged => 0,
+    }
+}
+
 fn contains_non_cap_reliable(events: &[rc_net::NetEvent]) -> bool {
     events.iter().any(|ev| match ev {
         rc_net::NetEvent::Reliable(b) => {
@@ -48,24 +62,64 @@ fn contains_non_cap_reliable(events: &[rc_net::NetEvent]) -> bool {
     })
 }
 
-fn try_poll_for_first_hello(
+pub(super) fn try_poll_for_first_hello(
     transport: &mut Box<dyn Transport>,
     prebuf: &mut Vec<rc_net::NetEvent>,
 ) -> std::result::Result<bool, ()> {
+    let mut prebuf_bytes: usize = prebuf
+        .iter()
+        .map(net_event_payload_bytes)
+        .fold(0usize, usize::saturating_add);
     match transport.poll(Duration::from_millis(2)) {
         Ok(events) => {
             for ev in events {
                 if let rc_net::NetEvent::Disconnected { .. } = ev {
                     return Err(());
                 }
-                if let rc_net::NetEvent::Datagram(ref b) = ev {
-                    if b.len() == 14 && &b[0..4] == b"RCSW" && b[4] == 1 && b[5] == 0x01 {
-                        let mut ack = b.clone();
-                        ack[5] = 0x02;
+                if let rc_net::NetEvent::Datagram(data) = ev {
+                    if let Some(ack) =
+                        crate::switchable_transport::try_handle_host_cap_req_datagram(&data)
+                    {
                         let _ = transport.send_datagram(&ack);
+                        // 对任意 RCSW CapReq 做覆盖式去重（不按 nonce 区分，防变 nonce 洪泛填满 prebuf）。
+                        if let Some(existing) = prebuf.iter_mut().find(|existing_ev| {
+                            matches!(
+                                existing_ev,
+                                rc_net::NetEvent::Datagram(b)
+                                    if crate::switchable_transport::try_handle_host_cap_req_datagram(b).is_some()
+                            )
+                        }) {
+                            let old_bytes = net_event_payload_bytes(existing);
+                            let next_bytes = prebuf_bytes
+                                .saturating_sub(old_bytes)
+                                .saturating_add(data.len());
+                            if next_bytes > MAX_PREBUF_BYTES {
+                                return Err(());
+                            }
+                            *existing = rc_net::NetEvent::Datagram(data);
+                            prebuf_bytes = next_bytes;
+                        } else {
+                            let ev_bytes = data.len();
+                            if prebuf.len() >= MAX_PREBUF_EVENTS
+                                || prebuf_bytes.saturating_add(ev_bytes) > MAX_PREBUF_BYTES
+                            {
+                                return Err(());
+                            }
+                            prebuf.push(rc_net::NetEvent::Datagram(data));
+                            prebuf_bytes = prebuf_bytes.saturating_add(ev_bytes);
+                        }
                     }
+                    // 非 RCSW 数据报直接丢弃，不入 prebuf（被控端从不接收媒体数据报）。
+                    continue;
+                }
+                let ev_bytes = net_event_payload_bytes(&ev);
+                if prebuf.len() >= MAX_PREBUF_EVENTS
+                    || prebuf_bytes.saturating_add(ev_bytes) > MAX_PREBUF_BYTES
+                {
+                    return Err(());
                 }
                 prebuf.push(ev);
+                prebuf_bytes = prebuf_bytes.saturating_add(ev_bytes);
             }
             Ok(contains_non_cap_reliable(prebuf))
         }
@@ -342,6 +396,68 @@ pub(super) fn race_incoming_hello(
     can_try_direct_p2p: bool,
     has_relay: bool,
     relay_first_delay: Duration,
+    p2p_rx_slot: Option<mpsc::Receiver<Option<PendingP2pTransport>>>,
+    tcp_p2p_rx_slot: Option<mpsc::Receiver<Option<PendingP2pTransport>>>,
+    lan_endpoint: Option<&QuicEndpoint>,
+    mtls_bundle: &Option<SessionMtlsBundle>,
+    require_mtls: bool,
+    actual_addr: SocketAddr,
+    opts: &HostWorkerOptions,
+    updates: &Arc<BoundedHostUpdateQueue>,
+    approver: &UiApprover,
+    password_state: &Mutex<PasswordState>,
+    password_version: &AtomicU64,
+    auth_state: &Mutex<AuthRuntimeState>,
+    config_version: &AtomicU64,
+    active_relay_interrupt: &Arc<Mutex<Option<ActiveRelayInterrupt>>>,
+    session_cancel: &Arc<AtomicBool>,
+    relay_cancel: &Arc<AtomicBool>,
+    bg_cancel: &Arc<AtomicBool>,
+    udp_cancel: &Arc<AtomicBool>,
+    tcp_cancel: &Arc<AtomicBool>,
+    disconnect_flag: &Arc<AtomicBool>,
+    stop_flag: &Arc<AtomicBool>,
+    active_udp_workers: &Arc<super::types::ActiveUdpWorkerTracker>,
+) -> Option<(EstablishedIncomingHost, Option<SwitchHandle>)> {
+    race_incoming_hello_with_timeout(
+        incoming,
+        incoming_relay,
+        can_try_direct_p2p,
+        has_relay,
+        relay_first_delay,
+        p2p_rx_slot,
+        tcp_p2p_rx_slot,
+        lan_endpoint,
+        mtls_bundle,
+        require_mtls,
+        actual_addr,
+        opts,
+        updates,
+        approver,
+        password_state,
+        password_version,
+        auth_state,
+        config_version,
+        active_relay_interrupt,
+        session_cancel,
+        relay_cancel,
+        bg_cancel,
+        udp_cancel,
+        tcp_cancel,
+        disconnect_flag,
+        stop_flag,
+        active_udp_workers,
+        CANDIDATE_HELLO_IDLE_TIMEOUT,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn race_incoming_hello_with_timeout(
+    incoming: &RelayIncoming,
+    incoming_relay: &Arc<BoundedRelayIncomingQueue>,
+    can_try_direct_p2p: bool,
+    has_relay: bool,
+    relay_first_delay: Duration,
     mut p2p_rx_slot: Option<mpsc::Receiver<Option<PendingP2pTransport>>>,
     mut tcp_p2p_rx_slot: Option<mpsc::Receiver<Option<PendingP2pTransport>>>,
     lan_endpoint: Option<&QuicEndpoint>,
@@ -364,6 +480,7 @@ pub(super) fn race_incoming_hello(
     disconnect_flag: &Arc<AtomicBool>,
     stop_flag: &Arc<AtomicBool>,
     active_udp_workers: &Arc<super::types::ActiveUdpWorkerTracker>,
+    candidate_hello_timeout: Duration,
 ) -> Option<(EstablishedIncomingHost, Option<SwitchHandle>)> {
     let race_start = Instant::now();
     let mut relay_rx: Option<RelayDialRx> = if !can_try_direct_p2p && has_relay {
@@ -387,18 +504,19 @@ pub(super) fn race_incoming_hello(
         HostTransportKind,
         String,
         Option<String>,
+        Instant,
     );
     let mut active_switch_handle: Option<SwitchHandle> = None;
     let mut established: Option<EstablishedIncomingHost> = None;
     let mut connected_lan: Option<ConnectedLanSlot> = None;
     let mut lan_prebuf: Vec<rc_net::NetEvent> = Vec::new();
-    let mut connected_p2p: Option<PendingP2pTransport> = None;
+    let mut connected_p2p: Option<(PendingP2pTransport, Instant)> = None;
     let mut p2p_prebuf: Vec<rc_net::NetEvent> = Vec::new();
     let mut p2p_done = p2p_rx_slot.is_none();
-    let mut connected_tcp_p2p: Option<PendingP2pTransport> = None;
+    let mut connected_tcp_p2p: Option<(PendingP2pTransport, Instant)> = None;
     let mut tcp_p2p_prebuf: Vec<rc_net::NetEvent> = Vec::new();
     let mut tcp_p2p_done = tcp_p2p_rx_slot.is_none();
-    let mut connected_relay: Option<(Box<dyn Transport>, String)> = None;
+    let mut connected_relay: Option<(Box<dyn Transport>, String, Instant)> = None;
     let mut relay_prebuf: Vec<rc_net::NetEvent> = Vec::new();
     let mut relay_done = !has_relay;
     let race_deadline = Instant::now() + Duration::from_secs(16);
@@ -474,8 +592,13 @@ pub(super) fn race_incoming_hello(
                                     quic_transport.remote_addr().to_string(),
                                 )
                             };
-                            connected_lan =
-                                Some((Box::new(quic_transport), kind, peer_label, mtls_peer_did));
+                            connected_lan = Some((
+                                Box::new(quic_transport),
+                                kind,
+                                peer_label,
+                                mtls_peer_did,
+                                Instant::now(),
+                            ));
                             lan_prebuf.clear();
                         }
                     }
@@ -496,6 +619,7 @@ pub(super) fn race_incoming_hello(
         if relay_rx.is_none()
             && has_relay
             && !relay_done
+            && connected_relay.is_none()
             && race_start.elapsed() >= relay_first_delay
         {
             relay_rx = Some(spawn_initial_relay_dial(
@@ -514,7 +638,8 @@ pub(super) fn race_incoming_hello(
         if let Some(ref rx) = p2p_rx_slot {
             match rx.try_recv() {
                 Ok(Some(pending)) => {
-                    connected_p2p = Some(pending);
+                    connected_p2p = Some((pending, Instant::now()));
+                    p2p_done = true;
                     p2p_rx_slot = None;
                 }
                 Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
@@ -527,7 +652,8 @@ pub(super) fn race_incoming_hello(
         if let Some(ref rx) = tcp_p2p_rx_slot {
             match rx.try_recv() {
                 Ok(Some(pending)) => {
-                    connected_tcp_p2p = Some(pending);
+                    connected_tcp_p2p = Some((pending, Instant::now()));
+                    tcp_p2p_done = true;
                     tcp_p2p_rx_slot = None;
                 }
                 Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
@@ -540,7 +666,8 @@ pub(super) fn race_incoming_hello(
         if let Some(ref rx) = relay_rx {
             match rx.try_recv() {
                 Ok(Some((t, _kind, lbl))) => {
-                    connected_relay = Some((t, lbl));
+                    connected_relay = Some((t, lbl, Instant::now()));
+                    relay_done = true;
                     relay_rx = None;
                 }
                 Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
@@ -560,13 +687,29 @@ pub(super) fn race_incoming_hello(
             Option<String>,
         );
         let mut chosen: Option<ChosenHelloWinner> = None;
-        if let Some((mut t, kind, lbl, mtls_did)) = connected_lan.take() {
+        if let Some((mut t, kind, lbl, mtls_did, connected_at)) = connected_lan.take() {
             match try_poll_for_first_hello(&mut t, &mut lan_prebuf) {
                 Ok(true) => {
                     chosen = Some((t, kind, lbl, std::mem::take(&mut lan_prebuf), mtls_did));
                 }
                 Ok(false) => {
-                    connected_lan = Some((t, kind, lbl, mtls_did));
+                    if connected_at.elapsed() >= candidate_hello_timeout {
+                        if is_debug_log_enabled() {
+                            log_p2p_event(
+                                DebugLogRole::Host,
+                                &incoming.session_id,
+                                "LAN_HELLO_IDLE_TIMEOUT",
+                                &format!(
+                                    "peer={} elapsed_ms={}",
+                                    lbl,
+                                    connected_at.elapsed().as_millis()
+                                ),
+                            );
+                        }
+                        lan_prebuf.clear();
+                    } else {
+                        connected_lan = Some((t, kind, lbl, mtls_did, connected_at));
+                    }
                 }
                 Err(()) => {
                     lan_prebuf.clear();
@@ -574,7 +717,7 @@ pub(super) fn race_incoming_hello(
             }
         }
         if chosen.is_none() {
-            if let Some(mut pending) = connected_p2p.take() {
+            if let Some((mut pending, connected_at)) = connected_p2p.take() {
                 match try_poll_for_first_hello(&mut pending.transport, &mut p2p_prebuf) {
                     Ok(true) => {
                         chosen = Some((
@@ -586,7 +729,24 @@ pub(super) fn race_incoming_hello(
                         ));
                     }
                     Ok(false) => {
-                        connected_p2p = Some(pending);
+                        if connected_at.elapsed() >= candidate_hello_timeout {
+                            if is_debug_log_enabled() {
+                                log_p2p_event(
+                                    DebugLogRole::Host,
+                                    &incoming.session_id,
+                                    "P2P_HELLO_IDLE_TIMEOUT",
+                                    &format!(
+                                        "peer={} elapsed_ms={}",
+                                        pending.peer_label,
+                                        connected_at.elapsed().as_millis()
+                                    ),
+                                );
+                            }
+                            p2p_done = true;
+                            p2p_prebuf.clear();
+                        } else {
+                            connected_p2p = Some((pending, connected_at));
+                        }
                     }
                     Err(()) => {
                         p2p_done = true;
@@ -596,7 +756,7 @@ pub(super) fn race_incoming_hello(
             }
         }
         if chosen.is_none() {
-            if let Some(mut pending) = connected_tcp_p2p.take() {
+            if let Some((mut pending, connected_at)) = connected_tcp_p2p.take() {
                 match try_poll_for_first_hello(&mut pending.transport, &mut tcp_p2p_prebuf) {
                     Ok(true) => {
                         chosen = Some((
@@ -608,7 +768,24 @@ pub(super) fn race_incoming_hello(
                         ));
                     }
                     Ok(false) => {
-                        connected_tcp_p2p = Some(pending);
+                        if connected_at.elapsed() >= candidate_hello_timeout {
+                            if is_debug_log_enabled() {
+                                log_p2p_event(
+                                    DebugLogRole::Host,
+                                    &incoming.session_id,
+                                    "TCP_P2P_HELLO_IDLE_TIMEOUT",
+                                    &format!(
+                                        "peer={} elapsed_ms={}",
+                                        pending.peer_label,
+                                        connected_at.elapsed().as_millis()
+                                    ),
+                                );
+                            }
+                            tcp_p2p_done = true;
+                            tcp_p2p_prebuf.clear();
+                        } else {
+                            connected_tcp_p2p = Some((pending, connected_at));
+                        }
                     }
                     Err(()) => {
                         tcp_p2p_done = true;
@@ -618,7 +795,7 @@ pub(super) fn race_incoming_hello(
             }
         }
         if chosen.is_none() {
-            if let Some((mut t, lbl)) = connected_relay.take() {
+            if let Some((mut t, lbl, connected_at)) = connected_relay.take() {
                 match try_poll_for_first_hello(&mut t, &mut relay_prebuf) {
                     Ok(true) => {
                         chosen = Some((
@@ -630,7 +807,24 @@ pub(super) fn race_incoming_hello(
                         ));
                     }
                     Ok(false) => {
-                        connected_relay = Some((t, lbl));
+                        if connected_at.elapsed() >= candidate_hello_timeout {
+                            if is_debug_log_enabled() {
+                                log_p2p_event(
+                                    DebugLogRole::Host,
+                                    &incoming.session_id,
+                                    "RELAY_HELLO_IDLE_TIMEOUT",
+                                    &format!(
+                                        "peer={} elapsed_ms={}",
+                                        lbl,
+                                        connected_at.elapsed().as_millis()
+                                    ),
+                                );
+                            }
+                            relay_done = true;
+                            relay_prebuf.clear();
+                        } else {
+                            connected_relay = Some((t, lbl, connected_at));
+                        }
                     }
                     Err(()) => {
                         relay_done = true;
@@ -706,13 +900,13 @@ pub(super) fn race_incoming_hello(
                     }
                     // 若初始走 Relay，且后台 UDP P2P / TCP P2P 已有就绪连接或仍在穿透窗口内，提交给 SwitchableTransport 无损升直连
                     if kind == HostTransportKind::Relay && can_try_direct_p2p {
-                        if let Some(pending) = connected_p2p.take() {
+                        if let Some((pending, _connected_at)) = connected_p2p.take() {
                             tcp_cancel.store(true, Ordering::Release);
                             let _ = sw_handle.accept_switch_candidate(pending_to_candidate(
                                 pending,
                                 require_mtls,
                             ));
-                        } else if let Some(pending) = connected_tcp_p2p.take() {
+                        } else if let Some((pending, _connected_at)) = connected_tcp_p2p.take() {
                             udp_cancel.store(true, Ordering::Release);
                             let _ = sw_handle.accept_switch_candidate(pending_to_candidate(
                                 pending,

@@ -1,3 +1,5 @@
+mod rx_backpressure;
+
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -300,8 +302,8 @@ fn urgent_queue_is_bounded_and_full_maps_to_error() {
 
 #[test]
 fn from_socket_roundtrip_datagram_reliable_and_urgent() {
-    const CERT_PEM: &str = include_str!("../../tests/certs/server-cert.pem");
-    const KEY_PEM: &str = include_str!("../../tests/certs/server-key.pem");
+    const CERT_PEM: &str = include_str!("../../../tests/certs/server-cert.pem");
+    const KEY_PEM: &str = include_str!("../../../tests/certs/server-key.pem");
 
     let host_sock = UdpSocket::bind("127.0.0.1:0").expect("bind host udp");
     let host_addr = host_sock.local_addr().expect("host addr");
@@ -386,8 +388,8 @@ fn from_socket_roundtrip_datagram_reliable_and_urgent() {
 
 #[test]
 fn accept_from_cancelable_refuses_wrong_peer_and_accepts_expected_peer() {
-    const CERT_PEM: &str = include_str!("../../tests/certs/server-cert.pem");
-    const KEY_PEM: &str = include_str!("../../tests/certs/server-key.pem");
+    const CERT_PEM: &str = include_str!("../../../tests/certs/server-cert.pem");
+    const KEY_PEM: &str = include_str!("../../../tests/certs/server-key.pem");
 
     let ident = Identity::from_pem(CERT_PEM, KEY_PEM).expect("identity");
     let certs = Identity::certs_from_pem(CERT_PEM).expect("certs");
@@ -457,8 +459,8 @@ fn accept_from_cancelable_refuses_wrong_peer_and_accepts_expected_peer() {
 
 #[test]
 fn bounded_reliable_backpressure_delivers_over_512_messages_without_drops() {
-    const CERT_PEM: &str = include_str!("../../tests/certs/server-cert.pem");
-    const KEY_PEM: &str = include_str!("../../tests/certs/server-key.pem");
+    const CERT_PEM: &str = include_str!("../../../tests/certs/server-cert.pem");
+    const KEY_PEM: &str = include_str!("../../../tests/certs/server-key.pem");
     const TOTAL: u32 = 700;
 
     let ident = Identity::from_pem(CERT_PEM, KEY_PEM).expect("identity");
@@ -573,8 +575,8 @@ fn bounded_reliable_backpressure_delivers_over_512_messages_without_drops() {
 
 #[test]
 fn accept_with_handshake_timeout_completes_delayed_client_beyond_wait_slice() {
-    const CERT_PEM: &str = include_str!("../../tests/certs/server-cert.pem");
-    const KEY_PEM: &str = include_str!("../../tests/certs/server-key.pem");
+    const CERT_PEM: &str = include_str!("../../../tests/certs/server-cert.pem");
+    const KEY_PEM: &str = include_str!("../../../tests/certs/server-key.pem");
 
     let ident = Identity::from_pem(CERT_PEM, KEY_PEM).expect("identity");
     let certs = Identity::certs_from_pem(CERT_PEM).expect("certs");
@@ -675,8 +677,8 @@ fn accept_with_handshake_timeout_completes_delayed_client_beyond_wait_slice() {
 
 #[test]
 fn accept_with_handshake_timeout_distinguishes_stopped_endpoint_from_bad_client() {
-    const CERT_PEM: &str = include_str!("../../tests/certs/server-cert.pem");
-    const KEY_PEM: &str = include_str!("../../tests/certs/server-key.pem");
+    const CERT_PEM: &str = include_str!("../../../tests/certs/server-cert.pem");
+    const KEY_PEM: &str = include_str!("../../../tests/certs/server-key.pem");
 
     let ident = Identity::from_pem(CERT_PEM, KEY_PEM).expect("identity");
     let certs = Identity::certs_from_pem(CERT_PEM).expect("certs");
@@ -767,8 +769,8 @@ fn quic_pacer_coalesce_horizon_scales_by_rate_and_wake_handle_interrupts_poll() 
     );
     assert_eq!(effective_coalesce_horizon(0), PACER_COALESCE_HORIZON);
 
-    const CERT_PEM: &str = include_str!("../../tests/certs/server-cert.pem");
-    const KEY_PEM: &str = include_str!("../../tests/certs/server-key.pem");
+    const CERT_PEM: &str = include_str!("../../../tests/certs/server-cert.pem");
+    const KEY_PEM: &str = include_str!("../../../tests/certs/server-key.pem");
     let ident = Identity::from_pem(CERT_PEM, KEY_PEM).expect("identity");
     let certs = Identity::certs_from_pem(CERT_PEM).expect("certs");
 
@@ -1027,8 +1029,8 @@ fn realtime_cc_app_limited_recovers_only_on_clean_queue_and_cwnd_tracker_handles
 
 #[test]
 fn quic_transport_exposes_media_payload_hint_within_proto_cap() {
-    const CERT_PEM: &str = include_str!("../../tests/certs/server-cert.pem");
-    const KEY_PEM: &str = include_str!("../../tests/certs/server-key.pem");
+    const CERT_PEM: &str = include_str!("../../../tests/certs/server-cert.pem");
+    const KEY_PEM: &str = include_str!("../../../tests/certs/server-key.pem");
 
     let ident = Identity::from_pem(CERT_PEM, KEY_PEM).expect("identity");
     let certs = Identity::certs_from_pem(CERT_PEM).expect("certs");
@@ -1286,8 +1288,8 @@ fn asymmetric_transport_config_builds_cleanly_for_both_roles() {
 
 #[test]
 fn quic_transport_reports_local_and_remote_addrs_over_loopback() {
-    const CERT_PEM: &str = include_str!("../../tests/certs/server-cert.pem");
-    const KEY_PEM: &str = include_str!("../../tests/certs/server-key.pem");
+    const CERT_PEM: &str = include_str!("../../../tests/certs/server-cert.pem");
+    const KEY_PEM: &str = include_str!("../../../tests/certs/server-key.pem");
 
     let ident = Identity::from_pem(CERT_PEM, KEY_PEM).expect("identity");
     let certs = Identity::certs_from_pem(CERT_PEM).expect("certs");
@@ -1333,8 +1335,8 @@ fn infer_local_ip_and_wildcard_bound_quic_transport_never_return_unspecified_ove
         std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
     );
 
-    const CERT_PEM: &str = include_str!("../../tests/certs/server-cert.pem");
-    const KEY_PEM: &str = include_str!("../../tests/certs/server-key.pem");
+    const CERT_PEM: &str = include_str!("../../../tests/certs/server-cert.pem");
+    const KEY_PEM: &str = include_str!("../../../tests/certs/server-key.pem");
 
     let ident = Identity::from_pem(CERT_PEM, KEY_PEM).expect("identity");
     let certs = Identity::certs_from_pem(CERT_PEM).expect("certs");

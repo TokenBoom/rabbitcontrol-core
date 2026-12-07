@@ -10,6 +10,7 @@ mod policy_and_wol;
 mod reconnect_and_tls;
 mod repro_audit;
 mod timeout_upnp_and_proxy;
+mod unknown_msg_compat;
 
 pub(super) use std::collections::{HashMap, VecDeque};
 pub(super) use std::io::{self, ErrorKind, Read, Write};
@@ -30,9 +31,9 @@ pub(super) use crate::server_config::{ServerConfig, ServerConnectionState, Serve
 pub(super) use crate::upnp::{UpnpMappingLease, UpnpProtocol, UpnpStatus};
 
 pub(super) use super::addr::{
-    effective_lan_addrs, resolve_advertised_addr, resolve_dual_stack_udp_target,
-    resolve_udp_probe_target, sanitize_hostname, sanitize_lan_addrs, split_public_and_lan_addrs,
-    UdpAddressFamilies,
+    effective_lan_addrs, resolve_advertised_addr, resolve_dual_stack_udp_target_with_deadline,
+    resolve_udp_probe_target_with_deadline, reuse_primary_addrs_for_signal_peer, sanitize_hostname,
+    sanitize_lan_addrs, split_public_and_lan_addrs, UdpAddressFamilies,
 };
 pub(super) use super::dispatch::{
     classify_auth_revocation_kick, classify_kicked_reason, dispatch_coord, handle_incoming_message,
@@ -50,7 +51,7 @@ pub(super) use super::port_hold::{
 };
 pub(super) use super::shared_state::SharedState;
 pub(super) use super::transport::{
-    dial_tcp, is_connect_in_progress, probe_server_connectivity,
+    dial_tcp, format_unknown_signal_log_fields, is_connect_in_progress, probe_server_connectivity,
     probe_server_connectivity_with_proxy, should_reset_backoff, DialError, SignalWriter,
 };
 pub(super) use super::types::{
@@ -79,7 +80,8 @@ pub(super) use super::worker::{
     is_overlay_upgrade_trigger_nat, is_strictly_better_nat, nat_upgrade_rank,
     resolve_single_addr_on_interface, select_proxy_fake_tun_physical_bypass,
     try_overlay_vpn_physical_upgrade_with, OverlayUpgradeOutcome, OverlayUpgradeResult,
-    ResolvedProbeTargets, OVERLAY_UPGRADE_TOTAL_BUDGET, PHYSICAL_BYPASS_PROBE_TOTAL_BUDGET,
+    ResolvedProbeTargets, MAX_HANDSHAKE_UNKNOWN_MSGS, OVERLAY_UPGRADE_TOTAL_BUDGET,
+    PHYSICAL_BYPASS_PROBE_TOTAL_BUDGET,
 };
 
 pub(super) fn read_test_frame(stream: &mut TcpStream) -> serde_json::Value {
@@ -144,4 +146,32 @@ pub(super) fn build_test_rcsa(addr: SocketAddr, nonce: [u8; 8]) -> Vec<u8> {
     out.extend_from_slice(&addr.port().to_be_bytes());
     out.extend_from_slice(&nonce);
     out
+}
+
+pub(super) fn resolve_udp_probe_target(
+    udp_probe_addr: &str,
+    peer_addr: Option<SocketAddr>,
+) -> Option<SocketAddr> {
+    resolve_udp_probe_target_with_deadline(
+        udp_probe_addr,
+        peer_addr,
+        Instant::now() + Duration::from_secs(2),
+        &|| false,
+    )
+}
+
+pub(super) fn resolve_dual_stack_udp_target(
+    resolved_primary_list: &[SocketAddr],
+    primary: Option<SocketAddr>,
+    server_host: &str,
+    lan_addrs: &[String],
+) -> Option<SocketAddr> {
+    resolve_dual_stack_udp_target_with_deadline(
+        resolved_primary_list,
+        primary,
+        server_host,
+        lan_addrs,
+        Instant::now() + Duration::from_secs(2),
+        &|| false,
+    )
 }

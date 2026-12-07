@@ -185,9 +185,51 @@ fn file_lock_guard_excludes_concurrent_acquire_until_dropped() {
         "持锁期间再次加锁应超时返回 None"
     );
     drop(guard);
-    assert!(!lock_file.exists(), "Drop 后应自动释放锁文件");
+    assert!(
+        lock_file.exists(),
+        "内核咨询锁 Drop 仅释放锁而不删 .lock 文件（防止跨 inode 并发持锁）"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let lock_mode = fs::symlink_metadata(&lock_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(lock_mode, 0o600);
+    }
     assert!(
         acquire_file_lock(&target, std::time::Duration::from_millis(100)).is_some(),
-        "释放后应可重新获取锁"
+        "释放后应可立即重新获取锁"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn acquire_file_lock_rejects_symlink_and_non_regular_lock_path() {
+    let dir = TestDir::new("filelock-sym");
+    let target = dir.0.join("auth.json");
+    let lock_file = dir.0.join("auth.json.lock");
+    let victim = dir.0.join("victim.txt");
+    fs::write(&victim, b"untouched").unwrap();
+
+    std::os::unix::fs::symlink(&victim, &lock_file).unwrap();
+    assert!(
+        acquire_file_lock(&target, std::time::Duration::from_millis(80)).is_none(),
+        "符号链接锁路径必须被拒绝"
+    );
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+    assert!(fs::symlink_metadata(&lock_file)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+
+    // 目录作为锁路径也必须拒绝。
+    fs::remove_file(&lock_file).unwrap();
+    fs::create_dir(&lock_file).unwrap();
+    assert!(
+        acquire_file_lock(&target, std::time::Duration::from_millis(80)).is_none(),
+        "非普通文件（目录）锁路径必须被拒绝"
     );
 }

@@ -14,8 +14,10 @@ mod hidpi_panel_cap;
 mod item2_polish_regressions;
 mod item2_window_mode;
 mod preempt_and_busy_lan_e2e;
+mod race_hello;
 mod relay_and_preempt;
 mod route_c_host_e2e;
+mod set_stream_debounce;
 mod still_refine_e2e;
 mod tools_and_terminal;
 mod window_clock_and_hidpi;
@@ -104,8 +106,8 @@ pub(super) use super::queues::{
     BusyLanRejectWorker, HostDisplayCtrlOutbox, PersistentOwnerTerminals,
 };
 pub(super) use super::session_loop::{
-    drive_ui_host_session_core, drive_ui_host_session_with_switch_and_tracking, SessionLoopCtx,
-    SessionStallWatchdog,
+    drive_ui_host_session_core, drive_ui_host_session_with_switch_and_tracking, DeferredSetStream,
+    SessionLoopCtx, SessionStallWatchdog, SET_STREAM_MIN_INTERVAL,
 };
 pub(super) use super::tools_worker::{
     compute_effective_tool_permissions, encode_terminal_lock_state, encode_tool_permissions_state,
@@ -122,7 +124,8 @@ pub(super) use super::transport_dial::{
     EstablishedIncomingHost, HandshakeTransportOutcome, PendingP2pTransport,
 };
 pub(super) use super::transport_worker::{
-    race_incoming_hello, serve_relay_incoming, spawn_initial_relay_dial,
+    race_incoming_hello, race_incoming_hello_with_timeout, serve_relay_incoming,
+    spawn_initial_relay_dial, try_poll_for_first_hello, CANDIDATE_HELLO_IDLE_TIMEOUT,
 };
 pub(super) use super::types::{
     generate_temp_code, host_resume_ttl, ActiveControllerPeerHints, ActiveControllerSession,

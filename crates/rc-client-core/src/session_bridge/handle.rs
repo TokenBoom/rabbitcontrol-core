@@ -15,6 +15,7 @@ use crate::platform::PreallocatedRenderSurface;
 use super::adapters::{ActiveRelayInterrupt, LayerLease};
 use super::queues::{BoundedInputQueue, BoundedQueue, BoundedUpdateQueue};
 use super::session_loop::{run_session_thread, SessionThreadArgs};
+use super::tools::file_worker::{WorkerExitGuard, WorkerExitSignal};
 use super::tools::{FileClientHandle, FileClientWorker, ToolClientHandle, ToolClientHub};
 use super::types::{
     SessionCommand, SessionEnd, SessionUpdate, UiSessionConfig, COMMAND_CHANNEL_CAP,
@@ -28,6 +29,39 @@ use super::window_mode::{
 // ─────────────────────────────────────────────────────────────────
 // SessionHandle（公开 API）
 // ─────────────────────────────────────────────────────────────────
+
+/// `SessionHandle::drop` 同步等待 `rc-ui-session` 退出的最长超时（超时后转交 `"rc-session-reaper"` 异步回收）。
+const SESSION_DROP_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub(in crate::session_bridge) fn join_or_reap_session_thread(
+    handle: JoinHandle<()>,
+    exit_signal: Option<Arc<WorkerExitSignal>>,
+    max_wait: Duration,
+) {
+    let exited = if let Some(signal) = exit_signal {
+        signal.wait_timeout(max_wait) || handle.is_finished()
+    } else if let Some(deadline) = Instant::now().checked_add(max_wait) {
+        while !handle.is_finished() && Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            thread::sleep(rem.min(Duration::from_millis(5)));
+        }
+        handle.is_finished()
+    } else {
+        while !handle.is_finished() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        true
+    };
+    if exited {
+        let _ = handle.join();
+    } else {
+        let _ = thread::Builder::new()
+            .name("rc-session-reaper".to_string())
+            .spawn(move || {
+                let _ = handle.join();
+            });
+    }
+}
 
 /// 会话级滚动分发状态：持有对端是否支持像素滚轮的能力位及跨事件亚像素/亚行累加器。
 pub(in crate::session_bridge) struct ScrollDispatchState {
@@ -163,6 +197,7 @@ pub struct SessionHandle {
     pub(in crate::session_bridge) upgrade_surface: Arc<Mutex<Option<PreallocatedRenderSurface>>>,
     pub(in crate::session_bridge) external_network_gen: Arc<AtomicU64>,
     pub(in crate::session_bridge) window_shared: Arc<WindowBridgeShared>,
+    pub(in crate::session_bridge) session_exited: Option<Arc<WorkerExitSignal>>,
     pub(in crate::session_bridge) thread: Option<JoinHandle<()>>,
 }
 
@@ -238,13 +273,18 @@ impl SessionHandle {
         let t_upgrade_surface = Arc::clone(&upgrade_surface);
         let t_external_network_gen = Arc::clone(&external_network_gen);
         let t_window_shared = Arc::clone(&window_shared);
+        let session_exited = Arc::new(WorkerExitSignal::new());
+        let t_session_exited = Arc::clone(&session_exited);
 
         let handle = thread::Builder::new()
             .name("rc-ui-session".to_string())
             .spawn(move || {
+                // 必须作为闭包第一个局部变量声明：确保 file_worker / window_drop / 会话资源全量清理后再通知 Drop。
+                let _session_exit_guard = WorkerExitGuard::new(t_session_exited);
                 crate::platform::promote_current_thread_qos();
 
                 let mut file_worker = file_worker;
+                let window_shared_cleanup = Arc::clone(&t_window_shared);
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     run_session_thread(SessionThreadArgs {
                         cfg,
@@ -273,10 +313,12 @@ impl SessionHandle {
                     Ok(Ok(e)) | Ok(Err(e)) => e,
                     Err(_) => SessionEnd::fatal("会话线程异常退出"),
                 };
-                // 先标记非运行并回收专用文件工作线程（确保 `.rcpart` 清理完毕），再重置本地工具枢纽。
+                // 先标记非运行并回收专用文件工作线程与窗口拖放工作线程（幂等，覆盖早退/panic 路径），
+                // 再重置本地工具枢纽。
                 // 注意：主机侧后台终端继续保留在被控端供下次重连恢复，不在此伪造 Exited(-1)。
                 t_running.store(false, Ordering::Release);
                 file_worker.shutdown();
+                window_shared_cleanup.window_drop.shutdown();
                 {
                     let mut hub = t_tools_hub.lock().unwrap_or_else(|e| e.into_inner());
                     *hub = ToolClientHub::new();
@@ -340,6 +382,7 @@ impl SessionHandle {
             upgrade_surface,
             external_network_gen,
             window_shared,
+            session_exited: Some(session_exited),
             thread: Some(handle),
         })
     }
@@ -782,6 +825,7 @@ impl SessionHandle {
         if self.is_running() {
             self.cmd_tx.push_drop_oldest(SessionCommand::Disconnect);
         }
+        self.session_exited.take();
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -797,44 +841,46 @@ impl SessionHandle {
         if self.is_running() {
             self.cmd_tx.push_drop_oldest(SessionCommand::Disconnect);
         }
+        let exit_signal = self.session_exited.take();
         let Some(handle) = self.thread.take() else {
             self.trigger_disconnect();
             return;
         };
+        let graceful_wait = max_wait.min(GRACEFUL_DISCONNECT_WINDOW);
         let start = Instant::now();
-        let total_deadline = start + max_wait;
-        let graceful_deadline = start + max_wait.min(GRACEFUL_DISCONNECT_WINDOW);
-        while (self.is_running() || !handle.is_finished()) && Instant::now() < graceful_deadline {
-            let remaining = graceful_deadline.saturating_duration_since(Instant::now());
-            thread::sleep(remaining.min(Duration::from_millis(5)));
-        }
-        if self.is_running() || !handle.is_finished() {
-            self.trigger_disconnect();
-            while (self.is_running() || !handle.is_finished()) && Instant::now() < total_deadline {
-                let remaining = total_deadline.saturating_duration_since(Instant::now());
+        let graceful_exited = if let Some(ref signal) = exit_signal {
+            signal.wait_timeout(graceful_wait) || (!self.is_running() && handle.is_finished())
+        } else {
+            let graceful_deadline = start.checked_add(graceful_wait);
+            while (self.is_running() || !handle.is_finished())
+                && graceful_deadline.is_none_or(|d| Instant::now() < d)
+            {
+                let remaining = graceful_deadline.map_or(Duration::from_millis(5), |d| {
+                    d.saturating_duration_since(Instant::now())
+                });
                 thread::sleep(remaining.min(Duration::from_millis(5)));
             }
-        }
-        if handle.is_finished() {
-            let _ = handle.join();
+            !self.is_running() && handle.is_finished()
+        };
+        if !graceful_exited && (self.is_running() || !handle.is_finished()) {
+            self.trigger_disconnect();
+            let remaining_wait = max_wait.saturating_sub(start.elapsed());
+            join_or_reap_session_thread(handle, exit_signal, remaining_wait);
         } else {
-            let _ = thread::Builder::new()
-                .name("rc-session-reaper".to_string())
-                .spawn(move || {
-                    let _ = handle.join();
-                });
+            let _ = handle.join();
         }
     }
 }
 
 impl Drop for SessionHandle {
     fn drop(&mut self) {
+        let exit_signal = self.session_exited.take();
         if let Some(handle) = self.thread.take() {
             self.trigger_disconnect();
             if self.is_running() {
                 self.cmd_tx.push_drop_oldest(SessionCommand::Disconnect);
             }
-            let _ = handle.join();
+            join_or_reap_session_thread(handle, exit_signal, SESSION_DROP_JOIN_TIMEOUT);
         }
     }
 }

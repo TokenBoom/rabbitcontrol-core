@@ -407,6 +407,7 @@ fn upnp_external_addr_injected_into_effective_lan_addrs_with_dedup_cap_and_heart
         wol_relay_history: Mutex::new(VecDeque::new()),
         proxy_override: Mutex::new(None),
         proxy_active: AtomicBool::new(false),
+        unknown_msg_count: AtomicU64::new(0),
         wol_relay_test_sink: Mutex::new(None),
     };
 

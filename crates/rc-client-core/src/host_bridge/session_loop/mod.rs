@@ -54,6 +54,50 @@ use super::window_mode::HostWindowModeState;
 
 pub(super) use watchdog::SessionStallWatchdog;
 
+/// 被控端 `SetStream` 尾沿防抖最小冷却间隔：防止控制端连续切换清晰度/帧率引发硬件管线重建风暴。
+pub(super) const SET_STREAM_MIN_INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DeferredSetStream {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) fps: u32,
+    pub(super) codec: Option<String>,
+}
+
+impl DeferredSetStream {
+    pub(super) fn new(width: u32, height: u32, fps: u32, codec: Option<String>) -> Self {
+        let (w, h) = if width > 0 && height > 0 {
+            (width, height)
+        } else {
+            (0, 0)
+        };
+        Self {
+            width: w,
+            height: h,
+            fps,
+            codec,
+        }
+    }
+
+    pub(super) fn merge(&mut self, width: u32, height: u32, fps: u32, codec: Option<String>) {
+        if width > 0 && height > 0 {
+            self.width = width;
+            self.height = height;
+        }
+        if fps > 0 {
+            self.fps = fps;
+        }
+        if codec.is_some() {
+            self.codec = codec;
+        }
+    }
+
+    pub(super) fn is_noop(&self) -> bool {
+        (self.width == 0 || self.height == 0) && self.fps == 0 && self.codec.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LoopControl {
     Continue,
@@ -205,6 +249,8 @@ pub(super) struct SessionLoopCtx<'a> {
     pub(super) last_relay_bwe_at: Instant,
     pub(super) debug_tracker: crate::debug_log::HostDebugTracker,
     pub(super) initial_pipeline_deadline: Option<Instant>,
+    pub(super) last_set_stream_at: Option<Instant>,
+    pub(super) deferred_set_stream: Option<DeferredSetStream>,
     pub(super) window_mode: HostWindowModeState,
 
     #[cfg(test)]
@@ -602,6 +648,8 @@ impl<'a> SessionLoopCtx<'a> {
             last_relay_bwe_at: Instant::now(),
             debug_tracker: crate::debug_log::HostDebugTracker::new(),
             initial_pipeline_deadline,
+            last_set_stream_at: None,
+            deferred_set_stream: None,
             window_mode,
             #[cfg(test)]
             media_override,
@@ -720,10 +768,12 @@ impl<'a> SessionLoopCtx<'a> {
             return LoopControl::Break;
         }
         if self.host.state() != SessionState::Streaming {
-            if self.host.state() == SessionState::Detached && !self.detached_window_inputs_released
-            {
-                self.window_mode.release_held_inputs(None);
-                self.detached_window_inputs_released = true;
+            if self.host.state() == SessionState::Detached {
+                self.deferred_set_stream = None;
+                if !self.detached_window_inputs_released {
+                    self.window_mode.release_held_inputs(None);
+                    self.detached_window_inputs_released = true;
+                }
             }
             stall_guard.set_exit("non_streaming");
             return LoopControl::Continue;
@@ -747,6 +797,9 @@ impl<'a> SessionLoopCtx<'a> {
 
         // 2) 工具复用通道入站分发与终端核验/更新/文件入站泵，及单应用窗口模式轮询。
         let mut tools_busy = self.dispatch_incoming_tools();
+        if self.poll_deferred_set_stream() {
+            tools_busy = true;
+        }
         if self.poll_window_mode_tick() {
             tools_busy = true;
         }

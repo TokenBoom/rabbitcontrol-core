@@ -1,5 +1,5 @@
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -139,23 +139,42 @@ where
     if is_cancelled() {
         return Err(ProxyDialError::Cancelled);
     }
-    let addrs: Vec<SocketAddr> = (host, port)
-        .to_socket_addrs()
-        .map_err(|e| {
-            if is_proxy_hop {
-                ProxyDialError::ConnectFailed(format!("解析代理服务器地址 {host}:{port} 失败：{e}"))
+    let addrs = crate::dns::resolve_host_port_with_deadline(host, port, deadline, is_cancelled)
+        .map_err(|err| match err {
+            crate::dns::DnsResolveError::Cancelled => ProxyDialError::Cancelled,
+            crate::dns::DnsResolveError::TimedOut => ProxyDialError::Timeout(if is_proxy_hop {
+                format!("解析代理服务器地址 {host}:{port} 超时")
             } else {
-                ProxyDialError::DnsFailed(format!("解析目标地址 {host}:{port} 失败：{e}"))
+                format!("解析目标地址 {host}:{port} 超时")
+            }),
+            crate::dns::DnsResolveError::Empty => {
+                if is_proxy_hop {
+                    ProxyDialError::ConnectFailed(format!(
+                        "代理服务器地址 {host}:{port} 未解析到可用 IP"
+                    ))
+                } else {
+                    ProxyDialError::DnsFailed(format!("目标地址 {host}:{port} 未解析到可用 IP"))
+                }
             }
-        })?
-        .collect();
-    if addrs.is_empty() {
-        return Err(if is_proxy_hop {
-            ProxyDialError::ConnectFailed(format!("代理服务器地址 {host}:{port} 未解析到可用 IP"))
-        } else {
-            ProxyDialError::DnsFailed(format!("目标地址 {host}:{port} 未解析到可用 IP"))
-        });
-    }
+            crate::dns::DnsResolveError::ConcurrencyLimited => {
+                if is_proxy_hop {
+                    ProxyDialError::ConnectFailed(format!(
+                        "解析代理服务器地址 {host}:{port} 失败：{err}"
+                    ))
+                } else {
+                    ProxyDialError::DnsFailed(format!("解析目标地址 {host}:{port} 失败：{err}"))
+                }
+            }
+            crate::dns::DnsResolveError::Io(e) => {
+                if is_proxy_hop {
+                    ProxyDialError::ConnectFailed(format!(
+                        "解析代理服务器地址 {host}:{port} 失败：{e}"
+                    ))
+                } else {
+                    ProxyDialError::DnsFailed(format!("解析目标地址 {host}:{port} 失败：{e}"))
+                }
+            }
+        })?;
 
     match connect_happy_eyeballs_addrs(&addrs, deadline, is_cancelled) {
         Ok(stream) => Ok(stream),

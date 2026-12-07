@@ -41,8 +41,10 @@ const URGENT_MARK_FRAME_LEN: usize = 22;
 const DEFAULT_HEALTH_PING_LOSS_TIMEOUT: Duration = Duration::from_millis(1_000);
 /// 能力协商期重复发送 `CapReq` 数据报的最大间隔。
 pub(super) const CAP_PROBE_RETRY_INTERVAL: Duration = Duration::from_millis(25);
-/// 能力协商总探测窗口（超时后自动退化为仅按需被动应答，不浪费 CPU）。
+/// 能力协商总探测窗口（超时后转入 `Legacy` 态，仅控制端低频重探，不浪费 CPU）。
 pub(super) const CAP_PROBE_WINDOW: Duration = Duration::from_secs(3);
+/// 退化到 `Legacy` 后，仅控制端低频重探 `CapReq` 的间隔（应对建连初期临时丢包导致误锁 `Legacy`）。
+pub(super) const CAP_LEGACY_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CapState {
@@ -50,7 +52,8 @@ pub(super) enum CapState {
     Pending,
     /// 已收到对端合法 `CapReq`/`CapAck`/`CapEnable`：双端启用 `RCSW` 序列号帧包裹。
     Capable,
-    /// 已收到对端原始非 `RCSW` 控制帧且未收到能力标识：对端为老客户端/老服务端，锁定纯透传模式。
+    /// 初始探测窗口内未确认对端能力：保持零包裹纯透传；仅控制端低频重探 `CapReq`，
+    /// 被控端绝不主动发送 `RCSW` 数据报，仅被动应答并允许双方延迟升级至 `Capable`。
     Legacy,
 }
 

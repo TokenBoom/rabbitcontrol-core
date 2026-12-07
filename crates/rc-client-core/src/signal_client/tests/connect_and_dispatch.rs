@@ -389,6 +389,7 @@ fn dispatch_coord_and_peer_offline_enforce_strict_role_and_session_matching() {
         wol_relay_history: Mutex::new(VecDeque::new()),
         proxy_override: Mutex::new(None),
         proxy_active: AtomicBool::new(false),
+        unknown_msg_count: AtomicU64::new(0),
         wol_relay_test_sink: Mutex::new(None),
     });
 

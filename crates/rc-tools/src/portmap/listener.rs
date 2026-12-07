@@ -2,12 +2,15 @@ use std::io::ErrorKind;
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::tunnel::{send_cancellable, SendWindow, LISTENER_POLL_INTERVAL};
 use super::wire::PortMapRuleSnapshot;
+
+pub(super) const ACCEPT_BACKOFF_INITIAL: Duration = Duration::from_millis(50);
+pub(super) const ACCEPT_BACKOFF_MAX: Duration = Duration::from_millis(500);
 
 pub(super) enum ClientListenerEvent {
     Accepted { rule_id: u64, stream: TcpStream },
@@ -157,8 +160,126 @@ impl ClientConn {
     }
 }
 
+pub(super) fn sleep_cancellable(stop: &AtomicBool, duration: Duration) {
+    if duration.is_zero() || stop.load(Ordering::Acquire) {
+        return;
+    }
+    let deadline = Instant::now() + duration;
+    while !stop.load(Ordering::Acquire) {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        thread::sleep(remaining.min(LISTENER_POLL_INTERVAL));
+    }
+}
+
+pub(super) fn is_transient_accept_error(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        ErrorKind::ConnectionAborted
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::TimedOut
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(code) = err.raw_os_error() {
+        if matches!(
+            code,
+            libc::EMFILE
+                | libc::ENFILE
+                | libc::ENOBUFS
+                | libc::ENOMEM
+                | libc::ECONNABORTED
+                | libc::ECONNRESET
+                | libc::EPROTO
+        ) {
+            return true;
+        }
+    }
+    #[cfg(windows)]
+    if let Some(code) = err.raw_os_error() {
+        if matches!(code, 10024 | 10055 | 10053 | 10054) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) fn run_listener_loop_with_sleeper<F, S>(
+    mut accept_fn: F,
+    tx: &SyncSender<ClientListenerEvent>,
+    listener_errors: &Arc<Mutex<Vec<(u64, String)>>>,
+    rule_id: u64,
+    stop: &AtomicBool,
+    backoff_range: (Duration, Duration),
+    mut sleep_fn: S,
+) where
+    F: FnMut() -> std::io::Result<TcpStream>,
+    S: FnMut(&AtomicBool, Duration),
+{
+    let (initial_backoff, max_backoff) = backoff_range;
+    let mut current_backoff = initial_backoff;
+    while !stop.load(Ordering::Acquire) {
+        match accept_fn() {
+            Ok(stream) => {
+                current_backoff = initial_backoff;
+                let _ = stream.set_nodelay(true);
+                if !send_cancellable(tx, ClientListenerEvent::Accepted { rule_id, stream }, stop) {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                sleep_fn(stop, LISTENER_POLL_INTERVAL);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {
+                continue;
+            }
+            Err(e) if is_transient_accept_error(&e) => {
+                sleep_fn(stop, current_backoff);
+                current_backoff = current_backoff.saturating_mul(2).min(max_backoff);
+            }
+            Err(e) => {
+                if !stop.load(Ordering::Acquire) {
+                    let mut errors = listener_errors
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner());
+                    errors.push((rule_id, format!("listener accept failed: {e}")));
+                }
+                break;
+            }
+        }
+    }
+}
+
+pub(super) fn run_listener_loop_with_backoff<F>(
+    accept_fn: F,
+    tx: &SyncSender<ClientListenerEvent>,
+    listener_errors: &Arc<Mutex<Vec<(u64, String)>>>,
+    rule_id: u64,
+    stop: &AtomicBool,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+) where
+    F: FnMut() -> std::io::Result<TcpStream>,
+{
+    run_listener_loop_with_sleeper(
+        accept_fn,
+        tx,
+        listener_errors,
+        rule_id,
+        stop,
+        (initial_backoff, max_backoff),
+        sleep_cancellable,
+    );
+}
+
 pub(super) fn spawn_listener(
     tx: SyncSender<ClientListenerEvent>,
+    listener_errors: Arc<Mutex<Vec<(u64, String)>>>,
     rule_id: u64,
     local_port: u16,
 ) -> Result<ListenerHandle, String> {
@@ -174,25 +295,15 @@ pub(super) fn spawn_listener(
     let thread = thread::Builder::new()
         .name(format!("rc-pm-listen-{rule_id}"))
         .spawn(move || {
-            while !l_stop.load(Ordering::Acquire) {
-                match listener.accept() {
-                    Ok((stream, _peer)) => {
-                        let _ = stream.set_nodelay(true);
-                        if !send_cancellable(
-                            &tx,
-                            ClientListenerEvent::Accepted { rule_id, stream },
-                            &l_stop,
-                        ) {
-                            break;
-                        }
-                    }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                        thread::sleep(LISTENER_POLL_INTERVAL);
-                    }
-                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                    Err(_) => break,
-                }
-            }
+            run_listener_loop_with_backoff(
+                || listener.accept().map(|(stream, _peer)| stream),
+                &tx,
+                &listener_errors,
+                rule_id,
+                &l_stop,
+                ACCEPT_BACKOFF_INITIAL,
+                ACCEPT_BACKOFF_MAX,
+            );
         })
         .map_err(|e| format!("spawn listener thread failed: {e}"))?;
 

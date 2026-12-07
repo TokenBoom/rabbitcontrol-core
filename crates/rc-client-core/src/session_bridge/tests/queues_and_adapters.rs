@@ -568,6 +568,7 @@ fn session_scroll_dispatch_routes_pixel_vs_legacy_line_mode() {
         upgrade_surface: Arc::new(Mutex::new(None)),
         external_network_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         window_shared: Arc::new(crate::session_bridge::window_mode::WindowBridgeShared::new()),
+        session_exited: None,
         thread: None,
     };
 
@@ -714,6 +715,7 @@ fn session_input_handle_and_wake_hook_notify_on_empty_to_nonempty_and_skip_wheel
         upgrade_surface: Arc::new(Mutex::new(None)),
         external_network_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         window_shared: Arc::new(crate::session_bridge::window_mode::WindowBridgeShared::new()),
+        session_exited: None,
         thread: None,
     };
 

@@ -12,7 +12,7 @@ use super::super::compute_bwe::{
 use super::super::media_aux::{clamp_display_max_res, AdaptiveCapsMeta};
 use super::super::queues::{build_active_controller_session, publish_active_controller};
 use super::super::types::HOST_ENCODE_OVERLOAD_TRIP_LIMIT;
-use super::SessionLoopCtx;
+use super::{DeferredSetStream, SessionLoopCtx, SET_STREAM_MIN_INTERVAL};
 
 impl SessionLoopCtx<'_> {
     pub(in crate::host_bridge) fn check_encode_overload_fallback(&mut self) {
@@ -25,6 +25,7 @@ impl SessionLoopCtx<'_> {
         let Some(cur) = self.host.negotiated() else {
             return;
         };
+        self.clear_deferred_set_stream_codec();
         let failed_codec = self.host.active_codec();
         let target = StreamTarget {
             width: cur.width,
@@ -94,27 +95,28 @@ impl SessionLoopCtx<'_> {
         self.push_session_display_caps();
     }
 
-    pub(super) fn handle_set_stream(
-        &mut self,
+    pub(super) fn clear_deferred_set_stream_codec(&mut self) {
+        if let Some(d) = self.deferred_set_stream.as_mut() {
+            d.codec = None;
+            if d.is_noop() {
+                self.deferred_set_stream = None;
+            }
+        }
+    }
+
+    fn resolve_requested_codec(
+        &self,
         width: u32,
         height: u32,
-        fps: u32,
-        codec: Option<String>,
-    ) {
-        let Some(cur) = self.host.negotiated() else {
-            return;
-        };
-        let initial_pending = self.host.is_initial_pipeline_pending();
-        let max_caps_fps = self.host.caps().fps.max(1);
-        let target_fps = (fps > 0).then(|| fps.min(max_caps_fps));
-        let prev_codec = self.host.active_codec();
-        let prev_ceiling_key = self.current_compute_ceiling_key(prev_codec);
+        cur_width: u32,
+        cur_height: u32,
+        codec: Option<&str>,
+    ) -> Option<rc_encode::Codec> {
         let cur_tier = ResolutionTier::from_dimensions(
-            if width > 0 { width } else { cur.width },
-            if height > 0 { height } else { cur.height },
+            if width > 0 { width } else { cur_width },
+            if height > 0 { height } else { cur_height },
         );
-        let requested_codec = codec
-            .as_deref()
+        codec
             .and_then(display_ctrl::StreamCodec::parse_lossy)
             .and_then(|c| match c {
                 display_ctrl::StreamCodec::Av1 => self
@@ -125,14 +127,145 @@ impl SessionLoopCtx<'_> {
                     self.host_hevc_available().then_some(rc_encode::Codec::Hevc)
                 }
                 display_ctrl::StreamCodec::H264 => Some(rc_encode::Codec::H264),
-            });
-        // 若为与当前参数完全一致的幂等 SetStream 回放（如重连后控制端重放已收敛帧率），
-        // 绝不擦除算力自适应状态或把已降分辨率的流强行拉回高压配置。
-        if width == 0
+            })
+    }
+
+    fn is_idempotent_set_stream(
+        width: u32,
+        height: u32,
+        target_fps: Option<u32>,
+        requested_codec: Option<rc_encode::Codec>,
+        cur_fps: u32,
+        prev_codec: rc_encode::Codec,
+    ) -> bool {
+        width == 0
             && height == 0
             && requested_codec.is_none_or(|c| c == prev_codec)
-            && target_fps.is_none_or(|f| f == cur.fps)
+            && target_fps.is_none_or(|f| f == cur_fps)
+    }
+
+    pub(in crate::host_bridge) fn poll_deferred_set_stream(&mut self) -> bool {
+        self.poll_deferred_set_stream_at(Instant::now())
+    }
+
+    pub(in crate::host_bridge) fn poll_deferred_set_stream_at(&mut self, now: Instant) -> bool {
+        if self.deferred_set_stream.is_none() {
+            return false;
+        }
+        if self
+            .last_set_stream_at
+            .is_some_and(|last| now.saturating_duration_since(last) < SET_STREAM_MIN_INTERVAL)
         {
+            return false;
+        }
+        let Some(deferred) = self.deferred_set_stream.take() else {
+            return false;
+        };
+        self.apply_set_stream_now(
+            deferred.width,
+            deferred.height,
+            deferred.fps,
+            deferred.codec,
+        );
+        true
+    }
+
+    pub(super) fn handle_set_stream(
+        &mut self,
+        width: u32,
+        height: u32,
+        fps: u32,
+        codec: Option<String>,
+    ) {
+        self.handle_set_stream_at(width, height, fps, codec, Instant::now());
+    }
+
+    pub(in crate::host_bridge) fn handle_set_stream_at(
+        &mut self,
+        width: u32,
+        height: u32,
+        fps: u32,
+        codec: Option<String>,
+        now: Instant,
+    ) {
+        if self.host.is_initial_pipeline_pending() {
+            self.deferred_set_stream = None;
+            self.apply_set_stream_now(width, height, fps, codec);
+            return;
+        }
+        let Some(cur) = self.host.negotiated() else {
+            return;
+        };
+        if self.deferred_set_stream.is_none() {
+            let max_caps_fps = self.host.caps().fps.max(1);
+            let target_fps = (fps > 0).then(|| fps.min(max_caps_fps));
+            let prev_codec = self.host.active_codec();
+            let requested_codec = self.resolve_requested_codec(
+                width,
+                height,
+                cur.width,
+                cur.height,
+                codec.as_deref(),
+            );
+            if Self::is_idempotent_set_stream(
+                width,
+                height,
+                target_fps,
+                requested_codec,
+                cur.fps,
+                prev_codec,
+            ) {
+                self.push_session_display_caps();
+                return;
+            }
+        }
+        if self
+            .last_set_stream_at
+            .is_some_and(|last| now.saturating_duration_since(last) < SET_STREAM_MIN_INTERVAL)
+        {
+            match self.deferred_set_stream.as_mut() {
+                Some(deferred) => deferred.merge(width, height, fps, codec),
+                None => {
+                    self.deferred_set_stream =
+                        Some(DeferredSetStream::new(width, height, fps, codec));
+                }
+            }
+            return;
+        }
+        if let Some(mut deferred) = self.deferred_set_stream.take() {
+            deferred.merge(width, height, fps, codec);
+            self.apply_set_stream_now(
+                deferred.width,
+                deferred.height,
+                deferred.fps,
+                deferred.codec,
+            );
+        } else {
+            self.apply_set_stream_now(width, height, fps, codec);
+        }
+    }
+
+    fn apply_set_stream_now(&mut self, width: u32, height: u32, fps: u32, codec: Option<String>) {
+        let Some(cur) = self.host.negotiated() else {
+            return;
+        };
+        let initial_pending = self.host.is_initial_pipeline_pending();
+        let max_caps_fps = self.host.caps().fps.max(1);
+        let target_fps = (fps > 0).then(|| fps.min(max_caps_fps));
+        let prev_codec = self.host.active_codec();
+        let prev_ceiling_key = self.current_compute_ceiling_key(prev_codec);
+        let requested_codec =
+            self.resolve_requested_codec(width, height, cur.width, cur.height, codec.as_deref());
+        // 若为与当前参数完全一致的幂等 SetStream 回放（如重连后控制端重放已收敛帧率或冷却期内快撤回原值），
+        // 绝不擦除算力自适应状态、不刷新防抖时间戳，也不把已降分辨率的流强行拉回高压配置。
+        if Self::is_idempotent_set_stream(
+            width,
+            height,
+            target_fps,
+            requested_codec,
+            cur.fps,
+            prev_codec,
+        ) {
             self.push_session_display_caps();
             return;
         }
@@ -314,6 +447,8 @@ impl SessionLoopCtx<'_> {
             self.still_refine.on_stream_reset(n.width, n.height);
         }
         self.push_session_display_caps();
+        // 无论重建成功或失败，均在切流结束后无条件刷新冷却起点，避免慢硬件重建或错误路径绕过冷却。
+        self.last_set_stream_at = Some(Instant::now());
     }
 
     pub(super) fn handle_client_media_caps(
@@ -323,6 +458,7 @@ impl SessionLoopCtx<'_> {
         pref: crate::codec_selector::CodecSelectionPref,
         supports_ext_codec_flags: bool,
     ) {
+        self.clear_deferred_set_stream_codec();
         self.still_refine
             .on_client_media_caps(refinement_caps.as_ref(), pref);
         if let Some(cur) = self.host.negotiated() {
@@ -576,6 +712,7 @@ impl SessionLoopCtx<'_> {
         ) else {
             return;
         };
+        self.clear_deferred_set_stream_codec();
         if failed_codec == rc_encode::Codec::Hevc {
             self.hevc_runtime_failed = true;
         }
@@ -652,6 +789,7 @@ impl SessionLoopCtx<'_> {
     }
 
     pub(super) fn handle_set_codec(&mut self, codec: String) {
+        self.clear_deferred_set_stream_codec();
         let prev_ceiling_key = self.current_compute_ceiling_key(self.host.active_codec());
         self.codec_negotiator
             .reset_breaker_on_manual_or_res_change();
@@ -752,6 +890,7 @@ impl SessionLoopCtx<'_> {
         let was_paused = self.host.is_media_paused();
         let was_initial_pending = self.host.is_initial_pipeline_pending();
         if paused {
+            self.deferred_set_stream = None;
             self.still_refine.on_input_event();
             self.host.pause_media();
             self.sync_window_audio_and_mute();

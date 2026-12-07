@@ -190,6 +190,131 @@ pub fn delete_local_path(path: &str) -> Result<(), String> {
     }
 }
 
+pub(super) fn is_unicode_case_only_change(old_name: &str, new_name: &str) -> bool {
+    let mut a_chars = old_name.chars();
+    let mut b_chars = new_name.chars();
+    loop {
+        match (a_chars.next(), b_chars.next()) {
+            (Some(a), Some(b)) => {
+                if !a.to_uppercase().eq(b.to_uppercase()) {
+                    return false;
+                }
+            }
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn is_same_dir_entry_for_rename(
+    parent: &Path,
+    old_name: &str,
+    valid_name: &str,
+    meta: &fs::Metadata,
+    dest_meta: &fs::Metadata,
+) -> bool {
+    use std::ffi::OsStr;
+    use std::os::unix::fs::{DirEntryExt, MetadataExt};
+
+    if meta.dev() != dest_meta.dev() || meta.ino() != dest_meta.ino() {
+        return false;
+    }
+    if meta.is_dir() || meta.nlink() <= 1 {
+        return true;
+    }
+
+    // 硬链接文件（nlink > 1）：扫描父目录并统计共享同一 (dev, ino) 的条目数与精确名称。
+    let Ok(read_dir) = fs::read_dir(parent) else {
+        return false;
+    };
+    let target_dev = meta.dev();
+    let target_ino = meta.ino();
+    let old_os = OsStr::new(old_name);
+    let valid_os = OsStr::new(valid_name);
+    let case_only = is_unicode_case_only_change(old_name, valid_name);
+
+    let mut same_inode_count: usize = 0;
+    let mut has_exact_old = false;
+    let mut has_exact_valid = false;
+
+    for entry_res in read_dir {
+        let Ok(entry) = entry_res else {
+            return false;
+        };
+        let fname = entry.file_name();
+        if fname == old_os {
+            has_exact_old = true;
+        }
+        if fname == valid_os {
+            has_exact_valid = true;
+        }
+        if has_exact_old && has_exact_valid {
+            return false;
+        }
+        if entry.ino() == target_ino {
+            let Ok(entry_meta) = fs::symlink_metadata(entry.path()) else {
+                return false;
+            };
+            if entry_meta.dev() == target_dev && entry_meta.ino() == target_ino {
+                same_inode_count = same_inode_count.saturating_add(1);
+                if same_inode_count >= 2 && !case_only {
+                    return false;
+                }
+            }
+        }
+    }
+
+    if same_inode_count == 1 {
+        return true;
+    }
+    if same_inode_count >= 2 {
+        if (has_exact_old && has_exact_valid) || !case_only {
+            return false;
+        }
+        return true;
+    }
+    false
+}
+
+#[cfg(not(unix))]
+pub(super) fn is_same_dir_entry_for_rename(
+    parent: &Path,
+    old_name: &str,
+    valid_name: &str,
+    _meta: &fs::Metadata,
+    _dest_meta: &fs::Metadata,
+) -> bool {
+    use std::ffi::OsStr;
+
+    if !is_unicode_case_only_change(old_name, valid_name) {
+        return false;
+    }
+    let Ok(read_dir) = fs::read_dir(parent) else {
+        return false;
+    };
+    let old_os = OsStr::new(old_name);
+    let valid_os = OsStr::new(valid_name);
+    let mut has_exact_old = false;
+    let mut has_exact_valid = false;
+    for entry_res in read_dir {
+        let Ok(entry) = entry_res else {
+            return false;
+        };
+        let fname = entry.file_name();
+        if fname == old_os {
+            has_exact_old = true;
+        }
+        if fname == valid_os {
+            has_exact_valid = true;
+        }
+        if has_exact_old && has_exact_valid {
+            return false;
+        }
+    }
+    !(has_exact_old && has_exact_valid)
+}
+
 /// 安全重命名本地文件或目录（仅允许修改同级单段文件名，严禁路径穿越与覆盖已有条目）。
 pub fn rename_local_path(path: &str, new_name: &str) -> Result<String, String> {
     let trimmed = path.trim();
@@ -222,8 +347,16 @@ pub fn rename_local_path(path: &str, new_name: &str) -> Result<String, String> {
         return Ok(target.to_string_lossy().into_owned());
     }
     let dest = parent.join(valid_name);
-    if !old_name.eq_ignore_ascii_case(valid_name) && fs::symlink_metadata(&dest).is_ok() {
-        return Err(format!("目标名称「{valid_name}」已存在"));
+    match fs::symlink_metadata(&dest) {
+        Ok(dest_meta) => {
+            if !is_same_dir_entry_for_rename(parent, old_name, valid_name, &meta, &dest_meta) {
+                return Err(format!("目标名称「{valid_name}」已存在"));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            // 非 NotFound 错误交由后续 fs::rename 返回准确的 OS 错误。
+        }
     }
     fs::rename(&target, &dest).map_err(|e| format!("重命名失败：{e}"))?;
     Ok(dest.to_string_lossy().into_owned())

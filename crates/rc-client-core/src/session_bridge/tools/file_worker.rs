@@ -19,14 +19,108 @@ pub(in crate::session_bridge) const FILE_CMD_ENQUEUE_TIMEOUT: Duration = Duratio
 /// 文件工作线程命令应答超时上限（防止慢文件系统 / FileProvider 阻塞导致 FFI 线程永久挂起）。
 pub(in crate::session_bridge) const FILE_CMD_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// 文件工作线程停机同步等待上限（防止卡在坏挂载点磁盘 syscall 时永久阻塞会话析构）。
+pub(in crate::session_bridge) const FILE_WORKER_SHUTDOWN_TIMEOUT: Duration =
+    Duration::from_millis(500);
+
+/// `send_cmd_with_timeout` 等待应答期间检测 `stop` 标志的最大切片时长。
+const FILE_CMD_STOP_POLL_SLICE: Duration = Duration::from_millis(50);
+
+/// 工作线程退出同步信号：配合首声明 [`WorkerExitGuard`] 确保 `engine::drop` 完成后再唤醒等待方。
+pub(in crate::session_bridge) struct WorkerExitSignal {
+    exited: Mutex<bool>,
+    cvar: Condvar,
+}
+
+impl WorkerExitSignal {
+    pub(in crate::session_bridge) fn new() -> Self {
+        Self {
+            exited: Mutex::new(false),
+            cvar: Condvar::new(),
+        }
+    }
+
+    pub(in crate::session_bridge) fn mark_exited(&self) {
+        let mut guard = self.exited.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = true;
+        self.cvar.notify_all();
+    }
+
+    pub(in crate::session_bridge) fn wait_timeout(&self, timeout: Duration) -> bool {
+        let mut guard = self.exited.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard {
+            return true;
+        }
+        if timeout.is_zero() {
+            return false;
+        }
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            while !*guard {
+                guard = self.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            return true;
+        };
+        while !*guard {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next_guard, wait_res) = self
+                .cvar
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+            if *guard {
+                return true;
+            }
+            if wait_res.timed_out() {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// 必须作为工作线程闭包的第一个局部变量声明，依赖 Rust 逆序析构保证 `engine::drop`
+/// （含 `.rcpart` 清理）完成后才通知 [`WorkerExitSignal`]。
+pub(in crate::session_bridge) struct WorkerExitGuard {
+    signal: Arc<WorkerExitSignal>,
+}
+
+impl WorkerExitGuard {
+    pub(in crate::session_bridge) fn new(signal: Arc<WorkerExitSignal>) -> Self {
+        Self { signal }
+    }
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        self.signal.mark_exited();
+    }
+}
+
+/// 持锁二次校验 `!stop` 后才更新缓存传输列表，防止被 reaper 剥离的旧线程在关机清空后复活脏条目。
+pub(in crate::session_bridge) fn store_cached_transfers_if_running(
+    cached: &Mutex<Vec<TransferItem>>,
+    stop: &AtomicBool,
+    transfers: Vec<TransferItem>,
+) {
+    let mut guard = cached.lock().unwrap_or_else(|e| e.into_inner());
+    if !stop.load(Ordering::Acquire) {
+        *guard = transfers;
+    }
+}
+
 /// 轻量条件变量唤醒器，用于 `rc-file-client-worker` 零空转低延迟响应命令、线帧与停机。
 #[derive(Clone)]
-struct WorkerWake {
+pub(in crate::session_bridge) struct WorkerWake {
     inner: Arc<(Mutex<u64>, Condvar)>,
 }
 
 impl WorkerWake {
-    fn new() -> Self {
+    pub(in crate::session_bridge) fn new() -> Self {
         Self {
             inner: Arc::new((Mutex::new(0), Condvar::new())),
         }
@@ -93,22 +187,24 @@ pub(in crate::session_bridge) enum FileWorkerCmd {
     Shutdown,
 }
 
+type FileCmdTx = mpsc::SyncSender<FileWorkerCmd>;
+type FileEventsQueue = Arc<BoundedQueue<FileEvent>>;
+
 #[derive(Clone)]
 pub(in crate::session_bridge) struct FileClientHandle {
-    pub(in crate::session_bridge) cmd_tx: mpsc::SyncSender<FileWorkerCmd>,
+    pub(in crate::session_bridge) cmd_tx: FileCmdTx,
     pub(in crate::session_bridge) cached_transfers: Arc<Mutex<Vec<TransferItem>>>,
+    pub(in crate::session_bridge) stop: Arc<AtomicBool>,
     wake: WorkerWake,
 }
 
 impl FileClientHandle {
     #[cfg(test)]
-    pub(in crate::session_bridge) fn from_cmd_tx_for_test(
-        cmd_tx: mpsc::SyncSender<FileWorkerCmd>,
-    ) -> Self {
-        let cached_transfers = Arc::new(Mutex::new(Vec::new()));
+    pub(in crate::session_bridge) fn from_cmd_tx_for_test(cmd_tx: FileCmdTx) -> Self {
         Self {
             cmd_tx,
-            cached_transfers,
+            cached_transfers: Arc::new(Mutex::new(Vec::new())),
+            stop: Arc::new(AtomicBool::new(false)),
             wake: WorkerWake::new(),
         }
     }
@@ -126,10 +222,20 @@ impl FileClientHandle {
         enqueue_timeout: Duration,
         reply_timeout: Duration,
     ) -> Result<R, ToolClientError> {
+        if self.stop.load(Ordering::Acquire) {
+            return Err(ToolClientError::Disconnected(
+                "请先建立远控会话".to_string(),
+            ));
+        }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let mut cmd = make_cmd(reply_tx);
         let enqueue_deadline = Instant::now() + enqueue_timeout;
         loop {
+            if self.stop.load(Ordering::Acquire) {
+                return Err(ToolClientError::Disconnected(
+                    "请先建立远控会话".to_string(),
+                ));
+            }
             match self.cmd_tx.try_send(cmd) {
                 Ok(()) => break,
                 Err(mpsc::TrySendError::Disconnected(_)) => {
@@ -139,6 +245,11 @@ impl FileClientHandle {
                 }
                 Err(mpsc::TrySendError::Full(returned)) => {
                     self.wake.notify();
+                    if self.stop.load(Ordering::Acquire) {
+                        return Err(ToolClientError::Disconnected(
+                            "请先建立远控会话".to_string(),
+                        ));
+                    }
                     let now = Instant::now();
                     if now >= enqueue_deadline {
                         return Err(ToolClientError::Timeout(
@@ -152,18 +263,41 @@ impl FileClientHandle {
             }
         }
         self.wake.notify();
-        match reply_rx.recv_timeout(reply_timeout) {
-            Ok(Ok(val)) => Ok(val),
-            Ok(Err(message)) => Err(ToolClientError::Failed {
-                channel: TOOL_CHANNEL_FILE,
-                message,
-            }),
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(ToolClientError::Timeout(
-                "等待文件工作线程响应超时".to_string(),
-            )),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(ToolClientError::Disconnected(
-                "请先建立远控会话".to_string(),
-            )),
+        let reply_deadline = Instant::now() + reply_timeout;
+        loop {
+            if self.stop.load(Ordering::Acquire) {
+                return Err(ToolClientError::Disconnected(
+                    "请先建立远控会话".to_string(),
+                ));
+            }
+            let remaining = reply_deadline.saturating_duration_since(Instant::now());
+            let slice = remaining.min(FILE_CMD_STOP_POLL_SLICE);
+            match reply_rx.recv_timeout(slice) {
+                Ok(Ok(val)) => return Ok(val),
+                Ok(Err(message)) => {
+                    return Err(ToolClientError::Failed {
+                        channel: TOOL_CHANNEL_FILE,
+                        message,
+                    });
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(ToolClientError::Disconnected(
+                        "请先建立远控会话".to_string(),
+                    ));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if self.stop.load(Ordering::Acquire) {
+                        return Err(ToolClientError::Disconnected(
+                            "请先建立远控会话".to_string(),
+                        ));
+                    }
+                    if Instant::now() >= reply_deadline {
+                        return Err(ToolClientError::Timeout(
+                            "等待文件工作线程响应超时".to_string(),
+                        ));
+                    }
+                }
+            }
         }
     }
 }
@@ -171,26 +305,25 @@ impl FileClientHandle {
 /// 控制端专用文件传输工作线程（H12）：独立拥有 [`FileClientEngine`]，
 /// 将本地文件打开/校验、分块读写、落盘 `sync_all()` 与重命名全部移出 60fps 视频/输入线程与 UI IPC 线程。
 pub(in crate::session_bridge) struct FileClientWorker {
-    wire_in_tx: Option<mpsc::SyncSender<Vec<u8>>>,
-    wire_out_rx: Option<mpsc::Receiver<Vec<u8>>>,
-    cmd_tx: mpsc::SyncSender<FileWorkerCmd>,
-    stop: Arc<AtomicBool>,
-    abort_reason: Arc<Mutex<Option<String>>>,
-    wake: WorkerWake,
-    cached_transfers: Arc<Mutex<Vec<TransferItem>>>,
-    thread: Option<JoinHandle<()>>,
+    pub(in crate::session_bridge) wire_in_tx: Option<mpsc::SyncSender<Vec<u8>>>,
+    pub(in crate::session_bridge) wire_out_rx: Option<mpsc::Receiver<Vec<u8>>>,
+    pub(in crate::session_bridge) cmd_tx: mpsc::SyncSender<FileWorkerCmd>,
+    pub(in crate::session_bridge) stop: Arc<AtomicBool>,
+    pub(in crate::session_bridge) abort_reason: Arc<Mutex<Option<String>>>,
+    pub(in crate::session_bridge) wake: WorkerWake,
+    pub(in crate::session_bridge) cached_transfers: Arc<Mutex<Vec<TransferItem>>>,
+    pub(in crate::session_bridge) exited: Arc<WorkerExitSignal>,
+    pub(in crate::session_bridge) thread: Option<JoinHandle<()>>,
 }
 
 impl FileClientWorker {
     #[cfg(test)]
-    pub(in crate::session_bridge) fn spawn(
-        e: Arc<BoundedQueue<FileEvent>>,
-    ) -> (Self, FileClientHandle) {
+    pub(in crate::session_bridge) fn spawn(e: FileEventsQueue) -> (Self, FileClientHandle) {
         Self::try_spawn(e).expect("spawn rc-file-client-worker thread")
     }
 
     pub(in crate::session_bridge) fn try_spawn(
-        file_events: Arc<BoundedQueue<FileEvent>>,
+        file_events: FileEventsQueue,
     ) -> std::io::Result<(Self, FileClientHandle)> {
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<FileWorkerCmd>(FILE_CLIENT_WORKER_CHAN_CAP);
         let (wire_in_tx, wire_in_rx) = mpsc::sync_channel::<Vec<u8>>(FILE_CLIENT_WORKER_CHAN_CAP);
@@ -199,16 +332,21 @@ impl FileClientWorker {
         let stop = Arc::new(AtomicBool::new(false));
         let abort_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let wake = WorkerWake::new();
+        let exited = Arc::new(WorkerExitSignal::new());
 
         let t_cached = Arc::clone(&cached_transfers);
         let t_stop = Arc::clone(&stop);
         let t_abort_reason = Arc::clone(&abort_reason);
         let t_wake = wake.clone();
+        let t_exited = Arc::clone(&exited);
 
         let handle = thread::Builder::new()
             .name("rc-file-client-worker".to_string())
             .spawn(move || {
-                let mut engine = FileClientEngine::new();
+                // 必须作为闭包第一个局部变量声明：确保 engine::drop（.rcpart 清理）与通道释放完成后再发退出信号。
+                let _exit_guard = WorkerExitGuard::new(t_exited);
+                let (cmd_rx, wire_in_rx, wire_out_tx) = (cmd_rx, wire_in_rx, wire_out_tx);
+                let mut engine = FileClientEngine::new().with_cancel_flag(Arc::clone(&t_stop));
                 let mut pending_out: VecDeque<Vec<u8>> = VecDeque::new();
                 let mut last_upload_progress_at = Instant::now();
 
@@ -232,12 +370,15 @@ impl FileClientWorker {
                         for ev in engine.abort_all_active(&reason) {
                             file_events.push_drop_oldest(ev);
                         }
-                        *t_cached.lock().unwrap_or_else(|e| e.into_inner()) = engine.transfers();
+                        store_cached_transfers_if_running(&t_cached, &t_stop, engine.transfers());
                         did_work = true;
                     }
 
                     // 1) 优先排空所有就绪的控制命令（不被下载数据块饿死）。
                     loop {
+                        if t_stop.load(Ordering::Acquire) {
+                            return;
+                        }
                         match cmd_rx.try_recv() {
                             Ok(FileWorkerCmd::ListRemote { path, reply }) => {
                                 engine.request_list_dir(path);
@@ -280,7 +421,9 @@ impl FileClientWorker {
                                         file_events
                                             .push_drop_oldest(FileEvent::TransferUpdated(it));
                                     }
-                                    *t_cached.lock().unwrap_or_else(|e| e.into_inner()) = transfers;
+                                    store_cached_transfers_if_running(
+                                        &t_cached, &t_stop, transfers,
+                                    );
                                     did_work = true;
                                 }
                                 let _ = reply.send(res);
@@ -298,7 +441,9 @@ impl FileClientWorker {
                                         file_events
                                             .push_drop_oldest(FileEvent::TransferUpdated(it));
                                     }
-                                    *t_cached.lock().unwrap_or_else(|e| e.into_inner()) = transfers;
+                                    store_cached_transfers_if_running(
+                                        &t_cached, &t_stop, transfers,
+                                    );
                                     did_work = true;
                                 }
                                 let _ = reply.send(res);
@@ -309,21 +454,27 @@ impl FileClientWorker {
                                 if let Some(it) = transfers.iter().find(|t| t.id == id).cloned() {
                                     file_events.push_drop_oldest(FileEvent::TransferUpdated(it));
                                 }
-                                *t_cached.lock().unwrap_or_else(|e| e.into_inner()) = transfers;
+                                store_cached_transfers_if_running(&t_cached, &t_stop, transfers);
                                 did_work = true;
                                 let _ = reply.send(Ok(()));
                             }
                             Ok(FileWorkerCmd::ClearFinished { reply }) => {
                                 engine.clear_finished();
-                                *t_cached.lock().unwrap_or_else(|e| e.into_inner()) =
-                                    engine.transfers();
+                                store_cached_transfers_if_running(
+                                    &t_cached,
+                                    &t_stop,
+                                    engine.transfers(),
+                                );
                                 did_work = true;
                                 let _ = reply.send(Ok(()));
                             }
                             Ok(FileWorkerCmd::Remove { id, reply }) => {
                                 engine.remove_transfer(id);
-                                *t_cached.lock().unwrap_or_else(|e| e.into_inner()) =
-                                    engine.transfers();
+                                store_cached_transfers_if_running(
+                                    &t_cached,
+                                    &t_stop,
+                                    engine.transfers(),
+                                );
                                 did_work = true;
                                 let _ = reply.send(Ok(()));
                             }
@@ -335,6 +486,9 @@ impl FileClientWorker {
 
                     // 2) 每轮最多处理 MAX_TOOL_FRAMES_PER_TICK 条入站线帧。
                     for _ in 0..MAX_TOOL_FRAMES_PER_TICK {
+                        if t_stop.load(Ordering::Acquire) {
+                            return;
+                        }
                         match wire_in_rx.try_recv() {
                             Ok(payload) => {
                                 for ev in engine.handle_incoming(&payload) {
@@ -346,6 +500,10 @@ impl FileClientWorker {
                             Err(mpsc::TryRecvError::Empty) => break,
                             Err(mpsc::TryRecvError::Disconnected) => return,
                         }
+                    }
+
+                    if t_stop.load(Ordering::Acquire) {
+                        return;
                     }
 
                     // 3) 待发送缓冲为空时从引擎拉取一批出站线帧，并收集本地事件与上传进度。
@@ -378,12 +536,15 @@ impl FileClientWorker {
                     }
 
                     if transfers_dirty {
-                        *t_cached.lock().unwrap_or_else(|e| e.into_inner()) = engine.transfers();
+                        store_cached_transfers_if_running(&t_cached, &t_stop, engine.transfers());
                     }
 
                     // 4) 非阻塞冲刷出站线帧到有界通道。
                     let mut out_full = false;
                     while let Some(front) = pending_out.front() {
+                        if t_stop.load(Ordering::Acquire) {
+                            return;
+                        }
                         match wire_out_tx.try_send(front.clone()) {
                             Ok(()) => {
                                 pending_out.pop_front();
@@ -409,6 +570,7 @@ impl FileClientWorker {
         let client_handle = FileClientHandle {
             cmd_tx: cmd_tx.clone(),
             cached_transfers: Arc::clone(&cached_transfers),
+            stop: Arc::clone(&stop),
             wake: wake.clone(),
         };
         let worker = Self {
@@ -419,6 +581,7 @@ impl FileClientWorker {
             abort_reason,
             wake,
             cached_transfers,
+            exited,
             thread: Some(handle),
         };
         Ok((worker, client_handle))
@@ -465,13 +628,25 @@ impl FileClientWorker {
     }
 
     pub(in crate::session_bridge) fn shutdown(&mut self) {
+        self.shutdown_bounded(FILE_WORKER_SHUTDOWN_TIMEOUT);
+    }
+
+    pub(in crate::session_bridge) fn shutdown_bounded(&mut self, max_wait: Duration) {
         self.stop.store(true, Ordering::Release);
         self.wire_in_tx.take();
         self.wire_out_rx.take();
         let _ = self.cmd_tx.try_send(FileWorkerCmd::Shutdown);
         self.wake.notify();
         if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+            if self.exited.wait_timeout(max_wait) || handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                let _ = thread::Builder::new()
+                    .name("rc-file-client-reaper".to_string())
+                    .spawn(move || {
+                        let _ = handle.join();
+                    });
+            }
         }
         self.cached_transfers
             .lock()

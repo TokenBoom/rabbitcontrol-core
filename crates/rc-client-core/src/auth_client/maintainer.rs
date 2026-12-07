@@ -186,8 +186,13 @@ impl AuthSessionManager {
     ) -> Result<String, AuthClientError> {
         let auth_path = self.auth_path();
         let cert_mgr = self.cert_manager();
-        let _file_lock =
-            crate::config_paths::acquire_file_lock(&auth_path, Duration::from_secs(15));
+        let Some(_file_lock) =
+            crate::config_paths::acquire_file_lock(&auth_path, self.auth_file_lock_timeout())
+        else {
+            return Err(AuthClientError::Network(
+                "获取本地认证锁超时，已取消本次刷新以避免并发重放".to_string(),
+            ));
+        };
         let disk = match load_auth_session(&auth_path) {
             Some(d) if d.user_id.eq_ignore_ascii_case(current.user_id.trim()) => d,
             _ => {
@@ -383,7 +388,13 @@ impl AuthSessionManager {
         cert_mgr: &Arc<CertManager>,
         baseline_epoch: u64,
     ) -> Result<Option<(StoredAuthSession, Option<String>)>, AuthClientError> {
-        let _file_lock = crate::config_paths::acquire_file_lock(auth_path, Duration::from_secs(10));
+        let Some(_file_lock) =
+            crate::config_paths::acquire_file_lock(auth_path, self.auth_file_lock_timeout())
+        else {
+            return Err(AuthClientError::Network(
+                "获取本地认证锁超时，暂缓启动恢复".to_string(),
+            ));
+        };
         {
             let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ref s) = *guard {

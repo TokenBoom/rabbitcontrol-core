@@ -439,3 +439,173 @@ fn fec_stride_interleaved_window_idr_preserves_layer_id_across_all_parity_packet
         assert_eq!(MediaHeader::parse(&wire).unwrap().layer_id, 2);
     }
 }
+
+#[test]
+fn fec_receiver_rejects_malicious_parity_chunk_len_and_stride_overflow() {
+    let mut rx = FecReceiver::new();
+    rx.gc(1_000);
+
+    let make_parity = |group: u16, start: u32, stride: u32, chunk_len: u16| MediaHeader {
+        frame_seq: FrameSeq(10),
+        capture_ts: Timestamp(start),
+        encode_done_ts: Timestamp(stride),
+        packet_idx: 0,
+        packet_cnt: chunk_len,
+        fec_group: group,
+        flags: HeaderFlags(HF::PARITY),
+        layer_id: 0,
+        payload_len: 16,
+        wire_seq: 0,
+    };
+
+    // 1) chunk_len = 65535 与 MAX_FEC_CHUNK_LEN + 1：不得创建条目。
+    rx.observe(&make_parity(1, 0, 1, u16::MAX), &[0u8; 16]);
+    rx.observe(
+        &make_parity(2, 0, 1, (MAX_FEC_CHUNK_LEN + 1) as u16),
+        &[0u8; 16],
+    );
+    rx.observe(&make_parity(3, 0, 1, 0), &[0u8; 16]);
+
+    // 2) stride > MAX_FEC_STRIDE 以及 start + (chunk_len - 1) * stride 溢出/超 MAX_PACKETS_PER_FRAME。
+    rx.observe(
+        &make_parity(4, 0, (MAX_FEC_STRIDE + 1) as u32, 4),
+        &[0u8; 16],
+    );
+    rx.observe(&make_parity(5, u32::MAX, 4, 4), &[0u8; 16]);
+    rx.observe(
+        &make_parity(6, u32::from(MAX_PACKETS_PER_FRAME) - 2, 2, 4),
+        &[0u8; 16],
+    );
+
+    assert_eq!(
+        rx.tracked_groups(),
+        0,
+        "所有非法 parity 包均不得创建任何跟踪条目"
+    );
+    assert!(rx.groups.is_empty());
+
+    // 3) 重复 parity 不得篡改首条合法 parity 定义的成员集合，且首条 parity 到达时自动裁剪无关数据分片。
+    let mut s = FecSender::new(FecConfig::default());
+    let wrapped = s.wrap_frame(FrameSeq(50), frame_packets(50), 0.03);
+    let group = MediaHeader::parse(&wrapped[0]).unwrap().fec_group;
+    // 先喂入一条不合法/越出该组的数据分片（packet_idx=99, packet_cnt=100）以及除 idx=2 外的合法分片。
+    let junk_data = MediaHeader {
+        frame_seq: FrameSeq(50),
+        capture_ts: Timestamp(10),
+        encode_done_ts: Timestamp(20),
+        packet_idx: 99,
+        packet_cnt: 100,
+        fec_group: group,
+        flags: HeaderFlags::empty(),
+        layer_id: 0,
+        payload_len: 4,
+        wire_seq: 0,
+    };
+    rx.observe(&junk_data, &[0xFF; 4]);
+    for (i, p) in wrapped.iter().enumerate() {
+        if i == 2 {
+            continue;
+        }
+        let (h, body) = MediaHeader::parse_datagram(p).unwrap();
+        rx.observe(&h, body);
+    }
+    // 再喂一条伪造的重复 parity（试图改写 chunk_len=2 / payload 全零），必须被忽略。
+    let fake_dup = MediaHeader {
+        frame_seq: FrameSeq(50),
+        capture_ts: Timestamp(0),
+        encode_done_ts: Timestamp(1),
+        packet_idx: 0,
+        packet_cnt: 2,
+        fec_group: group,
+        flags: HeaderFlags(HF::PARITY),
+        layer_id: 0,
+        payload_len: 4,
+        wire_seq: 0,
+    };
+    rx.observe(&fake_dup, &[0u8; 4]);
+    let (idx, wire) = rx
+        .try_recover(group)
+        .expect("首条 parity 裁剪杂包且屏蔽重复 parity 后必须精确恢复 idx=2");
+    assert_eq!(idx, 2);
+    assert_eq!(&wire, &wrapped[2]);
+    assert_eq!(rx.tracked_groups(), 0);
+    assert!(rx.groups.is_empty());
+}
+
+#[test]
+fn fec_receiver_enforces_bucket_cap_global_cap_wraparound_eviction_and_empty_bucket_cleanup() {
+    let make_data = |group: u16, seq: u64| MediaHeader {
+        frame_seq: FrameSeq(seq),
+        capture_ts: Timestamp(0),
+        encode_done_ts: Timestamp(0),
+        packet_idx: 0,
+        packet_cnt: 4,
+        fec_group: group,
+        flags: HeaderFlags::empty(),
+        layer_id: 0,
+        payload_len: 4,
+        wire_seq: 0,
+    };
+
+    // 1) 同组号桶上限 MAX_ENTRIES_PER_GROUP_ID：超限时淘汰本桶最旧条目。
+    let mut rx_bucket = FecReceiver::new();
+    for i in 0..(MAX_ENTRIES_PER_GROUP_ID + 4) {
+        rx_bucket.gc(1_000 + (i as u32) * 100);
+        rx_bucket.observe(&make_data(7, i as u64 + 1), &[1, 2, 3, 4]);
+    }
+    assert_eq!(rx_bucket.tracked_groups(), MAX_ENTRIES_PER_GROUP_ID);
+    assert_eq!(rx_bucket.groups[&7].len(), MAX_ENTRIES_PER_GROUP_ID);
+    // 最旧的 seq 1..=4 被淘汰，保留最新的 5..=12。
+    let kept_seqs: Vec<u64> = rx_bucket.groups[&7].iter().map(|e| e.seq).collect();
+    assert_eq!(
+        kept_seqs,
+        (5u64..=(MAX_ENTRIES_PER_GROUP_ID as u64 + 4)).collect::<Vec<_>>()
+    );
+
+    // 2) 全局上限 MAX_FEC_TRACKED_GROUPS + 跨 u32::MAX 回绕精确淘汰最旧条目 + 空桶同步清理。
+    let mut rx = FecReceiver::new();
+    let t_before_wrap = u32::MAX - 5_000;
+    // 先在回绕前插入最旧组（group=0）
+    rx.gc(t_before_wrap);
+    rx.observe(&make_data(0, 1), &[0xAA; 4]);
+    // 在回绕后插入其余 255 个组（group=1..256），时间戳数值更小但实际更新。
+    for g in 1..MAX_FEC_TRACKED_GROUPS {
+        rx.gc(1_000 + (g as u32) * 10);
+        rx.observe(&make_data(g as u16, g as u64 + 1), &[0xBB; 4]);
+    }
+    assert_eq!(rx.tracked_groups(), MAX_FEC_TRACKED_GROUPS);
+    assert_eq!(rx.groups.len(), MAX_FEC_TRACKED_GROUPS);
+
+    // 插入第 257 个组（group=500）：跨回绕必须淘汰最旧的 group=0，而不是数值最小的新组 group=1！
+    rx.gc(10_000);
+    rx.observe(&make_data(500, 999), &[0xCC; 4]);
+    assert_eq!(rx.tracked_groups(), MAX_FEC_TRACKED_GROUPS);
+    assert!(
+        !rx.groups.contains_key(&0),
+        "回绕前插入的最旧 group=0 必须被淘汰，且其空桶必须从 groups 中删除"
+    );
+    assert!(
+        rx.groups.contains_key(&1),
+        "回绕后插入的较新 group=1 不得因裸数值更小被误杀"
+    );
+    assert!(rx.groups.contains_key(&500));
+    assert_eq!(
+        rx.groups.len(),
+        MAX_FEC_TRACKED_GROUPS,
+        "严禁残留空桶导致 HashMap 泄漏"
+    );
+    assert_eq!(
+        rx.tracked_groups(),
+        rx.groups.values().map(Vec::len).sum::<usize>(),
+        "total_entries 必须与实际条目数严格一致"
+    );
+
+    // 3) 持续插入远超全局上限的唯一组号，验证总条目数与桶数均严格 <= MAX_FEC_TRACKED_GROUPS。
+    for g in 1000u16..2000u16 {
+        rx.gc(20_000 + u32::from(g));
+        rx.observe(&make_data(g, u64::from(g)), &[0xDD; 4]);
+    }
+    assert_eq!(rx.tracked_groups(), MAX_FEC_TRACKED_GROUPS);
+    assert_eq!(rx.groups.len(), MAX_FEC_TRACKED_GROUPS);
+    assert!(rx.groups.values().all(|v| !v.is_empty()));
+}

@@ -376,3 +376,52 @@ fn write_line_enforces_0600_0700_and_refuses_symlinks() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[cfg(unix)]
+#[test]
+fn open_flags_use_platform_libc_nofollow_and_nonblock() {
+    assert_ne!(libc::O_NOFOLLOW, 0);
+    assert_ne!(libc::O_NONBLOCK, 0);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    assert_eq!(
+        libc::O_NOFOLLOW & libc::O_DIRECT,
+        0,
+        "O_NOFOLLOW 绝不能与 O_DIRECT 重叠（防止 linux/aarch64 常量错位回归）"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn open_debug_log_and_write_line_on_fifo_return_immediately_without_blocking() {
+    let base = std::env::temp_dir().join(format!(
+        "rc-debug-log-fifo-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&base).unwrap();
+    let fifo_path = base.join("debug.fifo");
+
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo_path)
+        .status()
+        .expect("mkfifo should be available on unix");
+    assert!(status.success(), "mkfifo failed: {status}");
+
+    let start = Instant::now();
+    let open_res = open_debug_log_options(&fifo_path).open(&fifo_path);
+    assert!(
+        open_res.is_err(),
+        "带 O_NONBLOCK 打开无读者的 FIFO 必须立即失败，实际: {open_res:?}"
+    );
+    write_line_with_rotation(&fifo_path, "should-not-block", 1024);
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "对 FIFO 打开或写日志不得阻塞，耗时 {:?}",
+        start.elapsed()
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}

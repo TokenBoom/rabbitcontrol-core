@@ -717,3 +717,382 @@ fn terminal_large_paste_over_1mib_lands_intact_on_remote_pty() {
     );
     assert_eq!(landed, payload, "remote file bytes corrupted");
 }
+
+fn build_minimal_sfnt_for_test(family: &str, post_size: usize) -> Vec<u8> {
+    let mut family_u16 = Vec::new();
+    for u in family.encode_utf16() {
+        family_u16.extend_from_slice(&u.to_be_bytes());
+    }
+    let mut name_tbl = Vec::new();
+    name_tbl.extend_from_slice(&0u16.to_be_bytes());
+    name_tbl.extend_from_slice(&1u16.to_be_bytes());
+    name_tbl.extend_from_slice(&18u16.to_be_bytes());
+    name_tbl.extend_from_slice(&3u16.to_be_bytes());
+    name_tbl.extend_from_slice(&1u16.to_be_bytes());
+    name_tbl.extend_from_slice(&0x0409u16.to_be_bytes());
+    name_tbl.extend_from_slice(&1u16.to_be_bytes());
+    name_tbl.extend_from_slice(&(family_u16.len() as u16).to_be_bytes());
+    name_tbl.extend_from_slice(&0u16.to_be_bytes());
+    name_tbl.extend_from_slice(&family_u16);
+
+    let mut post_tbl = vec![0u8; post_size.max(32)];
+    post_tbl[12..16].copy_from_slice(&1u32.to_be_bytes());
+
+    let name_off = 12 + 2 * 16;
+    let name_pad = (name_tbl.len() + 3) & !3;
+    let post_off = name_off + name_pad;
+    let mut sfnt = Vec::new();
+    sfnt.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    sfnt.extend_from_slice(&2u16.to_be_bytes());
+    sfnt.extend_from_slice(&32u16.to_be_bytes());
+    sfnt.extend_from_slice(&1u16.to_be_bytes());
+    sfnt.extend_from_slice(&0u16.to_be_bytes());
+    sfnt.extend_from_slice(b"name");
+    sfnt.extend_from_slice(&0u32.to_be_bytes());
+    sfnt.extend_from_slice(&(name_off as u32).to_be_bytes());
+    sfnt.extend_from_slice(&(name_tbl.len() as u32).to_be_bytes());
+    sfnt.extend_from_slice(b"post");
+    sfnt.extend_from_slice(&0u32.to_be_bytes());
+    sfnt.extend_from_slice(&(post_off as u32).to_be_bytes());
+    sfnt.extend_from_slice(&(post_tbl.len() as u32).to_be_bytes());
+    sfnt.extend_from_slice(&name_tbl);
+    sfnt.resize(post_off, 0);
+    sfnt.extend_from_slice(&post_tbl);
+    sfnt
+}
+
+#[test]
+fn fetch_font_gates_single_in_flight_and_coalesces_to_latest() {
+    let base = std::env::temp_dir().join(format!(
+        "rc-term-font-gate-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let bytes_a = build_minimal_sfnt_for_test("GateFontA", 64);
+    let bytes_b = build_minimal_sfnt_for_test("GateFontB", 96);
+    let bytes_c = build_minimal_sfnt_for_test("GateFontC", 128);
+    std::fs::write(base.join("GateFontA.ttf"), &bytes_a).unwrap();
+    std::fs::write(base.join("GateFontB.ttf"), &bytes_b).unwrap();
+    std::fs::write(base.join("GateFontC.ttf"), &bytes_c).unwrap();
+
+    let catalog = FontCatalog::scan_roots(std::slice::from_ref(&base));
+    let list = catalog.list();
+    assert_eq!(list.len(), 3);
+    let id_a = list
+        .iter()
+        .find(|f| f.family == "GateFontA")
+        .unwrap()
+        .id
+        .clone();
+    let id_b = list
+        .iter()
+        .find(|f| f.family == "GateFontB")
+        .unwrap()
+        .id
+        .clone();
+    let id_c = list
+        .iter()
+        .find(|f| f.family == "GateFontC")
+        .unwrap()
+        .id
+        .clone();
+
+    let mut host = TerminalHostEngine::new();
+    host.set_font_catalog_for_test(catalog);
+    // 模拟已有一笔在途字体加载，验证后续突发请求不会并发派生多线程，且仅保留最新一笔。
+    host.font_load_in_flight = true;
+    host.latest_font_job_seq = Some(999);
+
+    for (req_id, fid) in [(10, id_a.clone()), (11, id_b.clone()), (12, id_c.clone())] {
+        let frame = TerminalWireMsg::FetchFont {
+            req_id,
+            font_id: fid,
+        }
+        .encode()
+        .unwrap();
+        host.handle_incoming(&frame);
+    }
+    assert!(host.font_load_in_flight);
+    let (pending_seq, pending_req, pending_id) = host
+        .pending_font_fetch
+        .clone()
+        .expect("latest pending font fetch must be coalesced");
+    assert_eq!(pending_req, 12);
+    assert_eq!(pending_id, id_c);
+    assert_eq!(host.latest_font_job_seq, Some(pending_seq));
+
+    // 注入过期旧任务的完成回包：必须丢弃旧结果，并在排空循环后立刻拉起唯一待载字体 C。
+    host.font_jobs_tx
+        .send(HostFontJob::FontLoaded {
+            job_seq: 999,
+            req_id: 10,
+            font_id: id_a.clone(),
+            result: Ok((
+                crate::fonts::TerminalFontInfo {
+                    id: id_a,
+                    family: "GateFontA".to_string(),
+                    monospace: true,
+                    size_bytes: bytes_a.len() as u64,
+                },
+                "truetype".to_string(),
+                bytes_a,
+            )),
+        })
+        .unwrap();
+
+    let first_out = host.poll_outgoing(16);
+    assert!(
+        first_out.is_empty(),
+        "stale FontLoaded must not emit frames: {first_out:?}"
+    );
+    assert!(
+        host.font_load_in_flight,
+        "pending font C must be launched immediately after stale FontLoaded clears in-flight"
+    );
+    assert!(host.pending_font_fetch.is_none());
+
+    // 等待唯一真实加载线程完成字体 C 并验证仅收到 req_id=12 / GateFontC。
+    let mut client = TerminalClientEngine::new();
+    // 注册待收 req_id=12 不走 client.request_fetch_font 也可以直接解码线帧核验。
+    let mut meta_seen = None;
+    let mut assembled = Vec::new();
+    let mut finished = false;
+    for _ in 0..100 {
+        for f in host.poll_outgoing(16) {
+            match TerminalWireMsg::decode(&f).unwrap() {
+                TerminalWireMsg::FetchFontMeta {
+                    req_id,
+                    font_id,
+                    family,
+                    ok,
+                    ..
+                } => {
+                    assert_eq!(req_id, 12);
+                    assert_eq!(font_id, id_c);
+                    assert_eq!(family, "GateFontC");
+                    assert!(ok);
+                    meta_seen = Some(req_id);
+                }
+                TerminalWireMsg::FetchFontChunk { req_id, data, .. } => {
+                    assert_eq!(req_id, 12);
+                    assembled.extend_from_slice(&data);
+                }
+                TerminalWireMsg::FetchFontFinish { req_id } => {
+                    assert_eq!(req_id, 12);
+                    finished = true;
+                }
+                other => panic!("unexpected wire msg: {other:?}"),
+            }
+            let _ = client.handle_incoming(&f);
+        }
+        if finished {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(meta_seen, Some(12));
+    assert!(finished);
+    assert_eq!(assembled, bytes_c);
+    assert!(!host.font_load_in_flight);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn fetch_font_same_req_id_and_detach_aliasing_protection_and_background_drain() {
+    let base = std::env::temp_dir().join(format!(
+        "rc-term-font-alias-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let bytes_a = build_minimal_sfnt_for_test("AliasFontA", 64);
+    let bytes_b = build_minimal_sfnt_for_test("AliasFontB", 96);
+    std::fs::write(base.join("AliasFontA.ttf"), &bytes_a).unwrap();
+    std::fs::write(base.join("AliasFontB.ttf"), &bytes_b).unwrap();
+
+    let catalog = FontCatalog::scan_roots(std::slice::from_ref(&base));
+    let list = catalog.list();
+    let id_a = list
+        .iter()
+        .find(|f| f.family == "AliasFontA")
+        .unwrap()
+        .id
+        .clone();
+    let id_b = list
+        .iter()
+        .find(|f| f.family == "AliasFontB")
+        .unwrap()
+        .id
+        .clone();
+
+    let mut host = TerminalHostEngine::new();
+    host.set_font_catalog_for_test(catalog);
+
+    // 模拟旧客户端以 req_id=1 发起 fontA 加载仍在途。
+    let old_seq = 1u64;
+    host.font_load_in_flight = true;
+    host.latest_font_job_seq = Some(old_seq);
+    host.list_fonts_pending = true;
+
+    // 断线脱离：清空等待态，但保留 in_flight 标志防止重连后并发派生第二条线程。
+    host.detach_all();
+    assert!(!host.list_fonts_pending);
+    assert!(host.latest_font_job_seq.is_none());
+    assert!(host.pending_font_fetch.is_none());
+    assert!(host.font_load_in_flight);
+
+    // 新客户端重连后再次发送 req_id=1 请求 fontB（与旧客户端 req_id 相同！）。
+    let frame_b = TerminalWireMsg::FetchFont {
+        req_id: 1,
+        font_id: id_b.clone(),
+    }
+    .encode()
+    .unwrap();
+    host.handle_incoming(&frame_b);
+    let new_seq = host.latest_font_job_seq.unwrap();
+    assert!(host.pending_font_fetch.is_some());
+
+    // 先把旧任务结果塞入通道，此时调用 poll_background 不得窃取（存在在线 pending_font_fetch）。
+    host.font_jobs_tx
+        .send(HostFontJob::FontLoaded {
+            job_seq: old_seq.wrapping_add(10_000),
+            req_id: 1,
+            font_id: id_a.clone(),
+            result: Ok((
+                crate::fonts::TerminalFontInfo {
+                    id: id_a,
+                    family: "AliasFontA".to_string(),
+                    monospace: true,
+                    size_bytes: bytes_a.len() as u64,
+                },
+                "truetype".to_string(),
+                bytes_a,
+            )),
+        })
+        .unwrap();
+    host.poll_background();
+    assert!(
+        host.font_load_in_flight,
+        "poll_background must not steal font_jobs_rx while online request is pending"
+    );
+
+    // poll_outgoing 收到旧任务（尽管 req_id 同为 1，但 job_seq 不等于 new_seq），绝不回发 fontA，转而启动 fontB。
+    let frames = host.poll_outgoing(16);
+    assert!(frames.is_empty());
+    assert!(host.font_load_in_flight);
+    assert_eq!(host.latest_font_job_seq, Some(new_seq));
+
+    let mut received_family = None;
+    let mut received_bytes = Vec::new();
+    let mut done = false;
+    for _ in 0..100 {
+        for f in host.poll_outgoing(16) {
+            match TerminalWireMsg::decode(&f).unwrap() {
+                TerminalWireMsg::FetchFontMeta {
+                    req_id,
+                    font_id,
+                    family,
+                    ok,
+                    ..
+                } => {
+                    assert_eq!(req_id, 1);
+                    assert_eq!(font_id, id_b);
+                    assert!(ok);
+                    received_family = Some(family);
+                }
+                TerminalWireMsg::FetchFontChunk { data, .. } => {
+                    received_bytes.extend_from_slice(&data);
+                }
+                TerminalWireMsg::FetchFontFinish { req_id } => {
+                    assert_eq!(req_id, 1);
+                    done = true;
+                }
+                other => panic!("unexpected msg: {other:?}"),
+            }
+        }
+        if done {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(received_family.as_deref(), Some("AliasFontB"));
+    assert_eq!(received_bytes, bytes_b);
+
+    // 无在线请求时 detach_all + poll_background 应主动排空旧 FontLoaded 并复位 font_load_in_flight。
+    host.font_load_in_flight = true;
+    host.detach_all();
+    host.font_jobs_tx
+        .send(HostFontJob::FontLoaded {
+            job_seq: 9999,
+            req_id: 1,
+            font_id: id_b,
+            result: Err("abandoned".to_string()),
+        })
+        .unwrap();
+    host.poll_background();
+    assert!(!host.font_load_in_flight);
+    assert!(host.outgoing.is_empty());
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn catalog_scanned_none_unwind_does_not_poison_font_catalog() {
+    let mut host = TerminalHostEngine::new();
+    assert!(host.font_catalog.is_none());
+
+    // 模拟扫描线程已在途，同时挂起 ListFonts 和 FetchFont。
+    host.font_scan_in_flight = true;
+    host.list_fonts_pending = true;
+    let fetch = TerminalWireMsg::FetchFont {
+        req_id: 7,
+        font_id: "any-font".to_string(),
+    }
+    .encode()
+    .unwrap();
+    host.handle_incoming(&fetch);
+    assert!(host.font_scan_in_flight);
+    assert!(host.pending_font_fetch.is_some());
+
+    // 模拟扫描线程 panic，unwind guard 发回 CatalogScanned(None)。
+    host.font_jobs_tx
+        .send(HostFontJob::CatalogScanned(None))
+        .unwrap();
+
+    let out: Vec<TerminalWireMsg> = host
+        .poll_outgoing(16)
+        .into_iter()
+        .map(|f| TerminalWireMsg::decode(&f).unwrap())
+        .collect();
+
+    // 绝不能缓存空目录污染后续会话，且标志与等待态全部复位，两路调用方都收到明确回包。
+    assert!(!host.font_scan_in_flight);
+    assert!(host.font_catalog.is_none());
+    assert!(!host.list_fonts_pending);
+    assert!(host.pending_font_fetch.is_none());
+    assert!(host.latest_font_job_seq.is_none());
+    assert!(out
+        .iter()
+        .any(|m| matches!(m, TerminalWireMsg::ListFontsResp { fonts } if fonts.is_empty())));
+    assert!(out.iter().any(|m| matches!(
+        m,
+        TerminalWireMsg::FetchFontMeta {
+            req_id: 7,
+            ok: false,
+            error: Some(_),
+            ..
+        }
+    )));
+}

@@ -150,6 +150,8 @@ pub(super) struct SharedState {
     pub(super) wol_relay_history: Mutex<VecDeque<Instant>>,
     pub(super) proxy_override: Mutex<Option<crate::proxy::ProxyConfig>>,
     pub(super) proxy_active: AtomicBool,
+    /// 累计收到的未知 `type` 信令消息帧数（前向兼容观测计数）。
+    pub(super) unknown_msg_count: AtomicU64,
     #[cfg(test)]
     pub(super) wol_relay_test_sink: WolRelayTestSink,
 }
@@ -310,6 +312,7 @@ impl SharedState {
             wol_relay_history: Mutex::new(VecDeque::new()),
             proxy_override: Mutex::new(None),
             proxy_active: AtomicBool::new(false),
+            unknown_msg_count: AtomicU64::new(0),
             #[cfg(test)]
             wol_relay_test_sink: Mutex::new(None),
         })
@@ -1190,6 +1193,11 @@ impl SharedState {
         } else {
             SleepWake::TimedOut
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn unknown_msg_count(&self) -> u64 {
+        self.unknown_msg_count.load(Ordering::Relaxed)
     }
 
     pub(super) fn signal_stop(&self) {

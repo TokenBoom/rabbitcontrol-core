@@ -13,10 +13,22 @@ use super::wire::{
     encode_cap_frame, encode_commit_frame, encode_data_frame, encode_drain_ack_frame,
     encode_health_frame, encode_prepare_frame, encode_tunnel_control, encode_urgent_mark_frame,
     evaluate_health_probing_gate, parse_sw_frame, CandEventOutcome, CapState, ParsedSwFrame,
-    SwitchState, CAP_PROBE_RETRY_INTERVAL, CAP_PROBE_WINDOW, KIND_CAP_ACK, KIND_CAP_ENABLE,
-    KIND_CAP_REQ, KIND_DATA_RELIABLE, KIND_DATA_URGENT, KIND_HEALTH_PING, KIND_HEALTH_PONG,
+    SwitchState, CAP_LEGACY_RETRY_INTERVAL, CAP_PROBE_RETRY_INTERVAL, CAP_PROBE_WINDOW,
+    KIND_CAP_ACK, KIND_CAP_ENABLE, KIND_CAP_REQ, KIND_DATA_RELIABLE, KIND_DATA_URGENT,
+    KIND_HEALTH_PING, KIND_HEALTH_PONG,
 };
 use super::{SwitchableTransport, DEFAULT_HEALTH_PING_COUNT, DEFAULT_OLD_DRAIN_GRACE};
+
+const MAX_PREBUFFERED_EVENTS: usize = 64;
+const MAX_PREBUFFERED_BYTES: usize = 256 * 1024;
+
+fn net_event_payload_bytes(ev: &NetEvent) -> usize {
+    match ev {
+        NetEvent::Datagram(b) | NetEvent::Reliable(b) | NetEvent::ReliableUrgent(b) => b.len(),
+        NetEvent::Disconnected { reason } => reason.len(),
+        NetEvent::Connected | NetEvent::PathChanged => 0,
+    }
+}
 
 impl SwitchableTransport {
     /// 以初始激活传输与角色构造 [`SwitchableTransport`]，同步返回跨线程控制句柄 [`SwitchHandle`]。
@@ -69,8 +81,54 @@ impl SwitchableTransport {
     }
 
     /// 预载入从建连前握手中已经收到的首包事件（用于 Host 侧防分裂脑 `ClientHello` 重放）。
+    ///
+    /// 受总条数（`MAX_PREBUFFERED_EVENTS`）与总字节（`MAX_PREBUFFERED_BYTES`）硬上限约束；
+    /// 遇预算不足时优先淘汰队列中最旧的 `Datagram`，确保 `ClientHello` 等可靠/控制事件不被误丢。
     pub fn push_prebuffered_events(&mut self, events: impl IntoIterator<Item = NetEvent>) {
-        self.buffered_events.extend(events);
+        let mut total_bytes: usize = self
+            .buffered_events
+            .iter()
+            .map(net_event_payload_bytes)
+            .fold(0usize, usize::saturating_add);
+
+        for ev in events {
+            let ev_bytes = net_event_payload_bytes(&ev);
+            if ev_bytes > MAX_PREBUFFERED_BYTES {
+                continue;
+            }
+            if matches!(ev, NetEvent::Datagram(_)) {
+                if self.buffered_events.len() >= MAX_PREBUFFERED_EVENTS
+                    || total_bytes.saturating_add(ev_bytes) > MAX_PREBUFFERED_BYTES
+                {
+                    continue;
+                }
+                self.buffered_events.push_back(ev);
+                total_bytes = total_bytes.saturating_add(ev_bytes);
+                continue;
+            }
+
+            while self.buffered_events.len() >= MAX_PREBUFFERED_EVENTS
+                || total_bytes.saturating_add(ev_bytes) > MAX_PREBUFFERED_BYTES
+            {
+                let Some(pos) = self
+                    .buffered_events
+                    .iter()
+                    .position(|queued| matches!(queued, NetEvent::Datagram(_)))
+                else {
+                    break;
+                };
+                if let Some(removed) = self.buffered_events.remove(pos) {
+                    total_bytes = total_bytes.saturating_sub(net_event_payload_bytes(&removed));
+                }
+            }
+
+            if self.buffered_events.len() < MAX_PREBUFFERED_EVENTS
+                && total_bytes.saturating_add(ev_bytes) <= MAX_PREBUFFERED_BYTES
+            {
+                self.buffered_events.push_back(ev);
+                total_bytes = total_bytes.saturating_add(ev_bytes);
+            }
+        }
     }
 
     fn is_tx_paused(&self) -> bool {
@@ -81,30 +139,47 @@ impl SwitchableTransport {
     }
 
     pub(super) fn maybe_send_cap_probe(&mut self, now: Instant) {
-        if self.cap_state != CapState::Pending {
-            return;
-        }
-        // 被控端等待老控制端时也必须设置能力探测截止窗口（比控制端宽 1s RTT 裕量），
-        // 避免与不支持热切的老控制端对接时永久停在 Pending、锁死 pending_candidate 与 switch_inflight。
-        let probe_window = if self.role == Role::Controller {
-            CAP_PROBE_WINDOW
-        } else {
-            CAP_PROBE_WINDOW + Duration::from_secs(1)
-        };
-        if now.saturating_duration_since(self.cap_started_at) > probe_window {
-            self.cap_state = CapState::Legacy;
-            return;
-        }
-        if self.role != Role::Controller {
-            return;
-        }
-        let due = self
-            .last_cap_probe_at
-            .is_none_or(|last| now.saturating_duration_since(last) >= CAP_PROBE_RETRY_INTERVAL);
-        if due {
-            let pkt = encode_cap_frame(KIND_CAP_REQ, self.cap_nonce);
-            let _ = self.active.send_datagram(&pkt);
-            self.last_cap_probe_at = Some(now);
+        match self.cap_state {
+            CapState::Capable => {}
+            CapState::Pending => {
+                // 被控端等待老控制端时也必须设置能力探测截止窗口（比控制端宽 1s RTT 裕量），
+                // 避免与不支持热切的老控制端对接时永久停在 Pending、锁死 pending_candidate 与 switch_inflight。
+                let probe_window = if self.role == Role::Controller {
+                    CAP_PROBE_WINDOW
+                } else {
+                    CAP_PROBE_WINDOW + Duration::from_secs(1)
+                };
+                if now.saturating_duration_since(self.cap_started_at) > probe_window {
+                    self.cap_state = CapState::Legacy;
+                    return;
+                }
+                if self.role != Role::Controller {
+                    return;
+                }
+                let due = self.last_cap_probe_at.is_none_or(|last| {
+                    now.saturating_duration_since(last) >= CAP_PROBE_RETRY_INTERVAL
+                });
+                if due {
+                    let pkt = encode_cap_frame(KIND_CAP_REQ, self.cap_nonce);
+                    let _ = self.active.send_datagram(&pkt);
+                    self.last_cap_probe_at = Some(now);
+                }
+            }
+            CapState::Legacy => {
+                // 严格不对称：仅控制端低频重探 `CapReq`；被控端绝不主动发送 `RCSW` 数据报
+                // （首字节 `0x52` 与旧版 `ClientSession` 媒体头首字节碰撞，会导致旧控制端解析失败）。
+                if self.role != Role::Controller {
+                    return;
+                }
+                let due = self.last_cap_probe_at.is_none_or(|last| {
+                    now.saturating_duration_since(last) >= CAP_LEGACY_RETRY_INTERVAL
+                });
+                if due {
+                    let pkt = encode_cap_frame(KIND_CAP_REQ, self.cap_nonce);
+                    let _ = self.active.send_datagram(&pkt);
+                    self.last_cap_probe_at = Some(now);
+                }
+            }
         }
     }
 
@@ -141,10 +216,8 @@ impl SwitchableTransport {
                 self.active.send_reliable(&frame)
             }
         } else if urgent {
-            self.tx_urg_seq = self.tx_urg_seq.saturating_add(1);
             self.active.send_reliable_urgent(data)
         } else {
-            self.tx_rel_seq = self.tx_rel_seq.saturating_add(1);
             self.active.send_reliable(data)
         }
     }
@@ -163,10 +236,8 @@ impl SwitchableTransport {
                     self.active.send_reliable(&frame)?;
                 }
             } else if urgent {
-                self.tx_urg_seq = self.tx_urg_seq.saturating_add(1);
                 self.active.send_reliable_urgent(&payload)?;
             } else {
-                self.tx_rel_seq = self.tx_rel_seq.saturating_add(1);
                 self.active.send_reliable(&payload)?;
             }
         }
@@ -188,10 +259,8 @@ impl SwitchableTransport {
                     let _ = self.active.send_reliable(&frame);
                 }
             } else if urgent {
-                self.tx_urg_seq = self.tx_urg_seq.saturating_add(1);
                 let _ = self.active.send_reliable_urgent(&payload);
             } else {
-                self.tx_rel_seq = self.tx_rel_seq.saturating_add(1);
                 let _ = self.active.send_reliable(&payload);
             }
         }
@@ -332,14 +401,14 @@ impl SwitchableTransport {
                 if let Some(frame) = parse_sw_frame(&bytes) {
                     match frame {
                         ParsedSwFrame::CapReq { nonce } => {
-                            if self.role == Role::Host && self.cap_state != CapState::Legacy {
+                            if self.role == Role::Host {
                                 let ack = encode_cap_frame(KIND_CAP_ACK, nonce);
                                 let _ = self.active.send_datagram(&ack);
                             }
                         }
                         ParsedSwFrame::CapAck { nonce }
                             if self.role == Role::Controller
-                                && self.cap_state == CapState::Pending
+                                && self.cap_state != CapState::Capable
                                 && nonce == self.cap_nonce =>
                         {
                             let enable = encode_cap_frame(KIND_CAP_ENABLE, nonce);
@@ -360,16 +429,17 @@ impl SwitchableTransport {
                 if let Some(frame) = parse_sw_frame(&bytes) {
                     match frame {
                         ParsedSwFrame::CapEnable { .. } => {
-                            if self.cap_state != CapState::Legacy {
+                            if self.cap_state != CapState::Capable {
                                 self.cap_state = CapState::Capable;
                                 self.shared.switch_capable.store(true, Ordering::Release);
                                 self.flush_outbound_control();
                             }
                         }
                         ParsedSwFrame::DataReliable { seq, payload } => {
-                            if self.cap_state == CapState::Pending {
+                            if self.cap_state != CapState::Capable {
                                 self.cap_state = CapState::Capable;
                                 self.shared.switch_capable.store(true, Ordering::Release);
+                                self.flush_outbound_control();
                             }
                             if seq > self.rx_rel_seq {
                                 self.rx_rel_seq = seq;
@@ -414,9 +484,10 @@ impl SwitchableTransport {
                 if let Some(frame) = parse_sw_frame(&bytes) {
                     match frame {
                         ParsedSwFrame::DataUrgent { seq, payload } => {
-                            if self.cap_state == CapState::Pending {
+                            if self.cap_state != CapState::Capable {
                                 self.cap_state = CapState::Capable;
                                 self.shared.switch_capable.store(true, Ordering::Release);
+                                self.flush_outbound_control();
                             }
                             if seq > self.rx_urg_seq {
                                 self.rx_urg_seq = seq;

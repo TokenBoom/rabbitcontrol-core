@@ -1,7 +1,7 @@
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::nat::canonicalize_socket_addr;
 use crate::net_iface::{discover_interfaces, is_proxy_fake_tun_ipv4};
@@ -12,8 +12,9 @@ use crate::upnp::UpnpStatus;
 
 use super::addr::{
     canonicalize_ip, collect_local_public_ips, is_loopback_host, pick_preferred_socket_addr,
-    resolve_advertised_addr, resolve_dual_stack_udp_target, resolve_udp_probe_target,
-    sanitize_hostname, sanitize_lan_addrs_for_storage,
+    resolve_advertised_addr, resolve_dual_stack_udp_target_with_deadline,
+    resolve_udp_probe_target_with_deadline, reuse_primary_addrs_for_signal_peer, sanitize_hostname,
+    sanitize_lan_addrs_for_storage,
 };
 use super::dispatch::{classify_kicked_reason, handle_incoming_message, send_heartbeat_frame};
 use super::nat_filter_probe::spawn_nat_filter_probe_if_eligible;
@@ -39,6 +40,12 @@ use super::types::{
 };
 use super::udp_probe::{parse_udp_probe_token, PersistentUdpProbe};
 use super::upnp::{maybe_spawn_upnp_renew, trigger_upnp_for_bound_udp, UPNP_RENEW_INTERVAL};
+
+/// 注册握手阶段允许忽略的连续未知信令帧上限，防止异常服务端洪泛导致空转至 `handshake_deadline`。
+pub(super) const MAX_HANDSHAKE_UNKNOWN_MSGS: usize = 64;
+
+/// `Registered` 后一次性解析 UDP 探测目标与双栈信令地址的共享 DNS 预算上限（2s）。
+const SIGNAL_UDP_DNS_BUDGET: Duration = Duration::from_secs(2);
 
 struct RegisteredSession {
     reader: SignalReader,
@@ -381,6 +388,7 @@ fn perform_register_handshake(
     }
 
     // 等待服务端首帧返回 `registered`（或 `error`）。
+    let mut handshake_unknown_msgs = 0usize;
     let (
         assigned_id,
         formatted_id,
@@ -488,6 +496,16 @@ fn perform_register_handshake(
                         "注册被拒绝 ({code})：{message}"
                     )));
                 }
+                IncomingSignalMsg::Unknown => {
+                    shared.unknown_msg_count.fetch_add(1, Ordering::Relaxed);
+                    handshake_unknown_msgs += 1;
+                    if handshake_unknown_msgs > MAX_HANDSHAKE_UNKNOWN_MSGS {
+                        return Err(ConnectionOutcome::ConnectFailed(format!(
+                            "注册阶段连续收到过多未知信令消息（超过 {MAX_HANDSHAKE_UNKNOWN_MSGS} 条）"
+                        )));
+                    }
+                    continue;
+                }
                 _ => {
                     return Err(ConnectionOutcome::ConnectFailed(
                         "注册阶段收到非预期信令消息".to_string(),
@@ -551,6 +569,24 @@ fn perform_register_handshake(
     })
 }
 
+fn check_setup_aborted(
+    shared: &SharedState,
+    conn_reconnect_epoch: u64,
+    connected_at: Instant,
+) -> Result<(), ConnectionOutcome> {
+    if shared.stop_flag.load(Ordering::Acquire) {
+        return Err(ConnectionOutcome::Stopped);
+    }
+    if shared.reconnect_epoch.load(Ordering::Acquire) != conn_reconnect_epoch {
+        return Err(ConnectionOutcome::ConnectedThenDropped {
+            reason: shared.format_reconnect_reason(),
+            healthy_duration: connected_at.elapsed(),
+            kicked: false,
+        });
+    }
+    Ok(())
+}
+
 fn setup_udp_probe_and_upnp(
     shared: &Arc<SharedState>,
     cfg: &ServerConfig,
@@ -561,6 +597,11 @@ fn setup_udp_probe_and_upnp(
     on_status: &mut dyn FnMut(ServerStatusSnapshot),
 ) -> Result<(Instant, Option<Arc<PersistentUdpProbe>>), ConnectionOutcome> {
     let connected_at = Instant::now();
+    let dns_deadline = connected_at + SIGNAL_UDP_DNS_BUDGET;
+    let is_dns_cancelled = || {
+        shared.stop_flag.load(Ordering::Acquire)
+            || shared.reconnect_epoch.load(Ordering::Acquire) != conn_reconnect_epoch
+    };
     shared.clear_last_server_activity();
 
     // 先判定是否启用出站代理：代理激活时完全跳过 UDP 探测目标 DNS 解析、UDP `RCSP` 绑定与 UPnP，
@@ -574,6 +615,7 @@ fn setup_udp_probe_and_upnp(
     shared.proxy_active.store(proxy_active, Ordering::Release);
 
     let (
+        resolved_primary_list,
         default_udp_probe_target,
         default_udp_probe_v4,
         default_udp_probe_v6,
@@ -583,6 +625,7 @@ fn setup_udp_probe_and_upnp(
         server_is_loopback,
     ) = if proxy_active {
         (
+            Vec::new(),
             None,
             None,
             None,
@@ -592,17 +635,26 @@ fn setup_udp_probe_and_upnp(
             is_loopback_host(&cfg.server_host),
         )
     } else {
-        // 在 Registered 时一次性解析 UDP 探测目标（主目标、副端口、副私有 IP 与跨地址族双栈目标），避免每 10s 阻塞 DNS。
-        let resolved_primary_list: Vec<SocketAddr> = reg
-            .effective_udp_probe_addr
-            .to_socket_addrs()
-            .map(|it| it.collect())
-            .unwrap_or_default();
+        // 在 Registered 时一次性解析 UDP 探测目标（主目标、副端口、副私有 IP 与跨地址族双栈目标），
+        // 共享单一 2s 可取消 DNS 预算，避免黑洞 DNS 阻塞建连或拖慢停机/重连。
+        let resolved_primary_list: Vec<SocketAddr> = crate::dns::resolve_addr_str_with_deadline(
+            &reg.effective_udp_probe_addr,
+            dns_deadline,
+            &is_dns_cancelled,
+        )
+        .unwrap_or_default();
         let primary = pick_preferred_socket_addr(&resolved_primary_list, reg.peer_addr);
         let alt = reg
             .effective_udp_alt_addr
             .as_deref()
-            .and_then(|s| resolve_udp_probe_target(s, primary.or(reg.peer_addr)))
+            .and_then(|s| {
+                resolve_udp_probe_target_with_deadline(
+                    s,
+                    primary.or(reg.peer_addr),
+                    dns_deadline,
+                    &is_dns_cancelled,
+                )
+            })
             .filter(|&alt_addr| match primary {
                 Some(p) => canonicalize_socket_addr(alt_addr) != canonicalize_socket_addr(p),
                 None => true,
@@ -610,18 +662,27 @@ fn setup_udp_probe_and_upnp(
         let alt_ip = reg
             .effective_udp_alt_ip_addr
             .as_deref()
-            .and_then(|s| resolve_udp_probe_target(s, primary.or(reg.peer_addr)))
+            .and_then(|s| {
+                resolve_udp_probe_target_with_deadline(
+                    s,
+                    primary.or(reg.peer_addr),
+                    dns_deadline,
+                    &is_dns_cancelled,
+                )
+            })
             .filter(|&alt_ip_addr| {
                 let canon_alt_ip = canonicalize_socket_addr(alt_ip_addr);
                 primary.is_none_or(|p| canon_alt_ip != canonicalize_socket_addr(p))
                     && alt.is_none_or(|a| canon_alt_ip != canonicalize_socket_addr(a))
             });
         let dual_stack = if reg.udp_probe_token.is_some() {
-            resolve_dual_stack_udp_target(
+            resolve_dual_stack_udp_target_with_deadline(
                 &resolved_primary_list,
                 primary,
                 &cfg.server_host,
                 clean_lan_addrs,
+                dns_deadline,
+                &is_dns_cancelled,
             )
         } else {
             None
@@ -641,6 +702,7 @@ fn setup_udp_probe_and_upnp(
             }
         }
         (
+            resolved_primary_list,
             primary,
             probe_v4,
             probe_v6,
@@ -651,6 +713,8 @@ fn setup_udp_probe_and_upnp(
                 .is_some_and(|addr| canonicalize_ip(addr.ip()).is_loopback()),
         )
     };
+
+    check_setup_aborted(shared, conn_reconnect_epoch, connected_at)?;
 
     // 显式代理不变量：`proxy_active == true` 时严禁执行任何网卡发现、物理 DNS 解析或物理 UDP 旁路；
     // 回环测试/本地自连（`server_is_loopback == true`）且未开启 debug log 时同样跳过无意义的
@@ -694,6 +758,56 @@ fn setup_udp_probe_and_upnp(
         outbound_iface: chosen_outbound_iface,
     } = probe_selection;
 
+    let (signal_peer_v4, signal_peer_v6) = if proxy_active {
+        (None, None)
+    } else {
+        let mut peer_v4: Option<SocketAddr> = None;
+        let mut peer_v6: Option<SocketAddr> = None;
+        if let Some(peer) = reg.peer_addr.map(canonicalize_socket_addr) {
+            if peer.is_ipv4() {
+                peer_v4 = Some(peer);
+            } else {
+                peer_v6 = Some(peer);
+            }
+        }
+        if peer_v4.is_none() || peer_v6.is_none() {
+            let clean_host = crate::dns::strip_paired_brackets(&cfg.server_host);
+            if !clean_host.is_empty() && cfg.signal_port != 0 {
+                let candidates = reuse_primary_addrs_for_signal_peer(
+                    &reg.effective_udp_probe_addr,
+                    clean_host,
+                    cfg.signal_port,
+                    &resolved_primary_list,
+                )
+                .or_else(|| {
+                    crate::dns::resolve_host_port_with_deadline(
+                        clean_host,
+                        cfg.signal_port,
+                        dns_deadline,
+                        &is_dns_cancelled,
+                    )
+                    .ok()
+                    .map(|addrs| addrs.into_iter().map(canonicalize_socket_addr).collect())
+                });
+                if let Some(addrs) = candidates {
+                    for addr in addrs {
+                        if addr.is_ipv4() && peer_v4.is_none() {
+                            peer_v4 = Some(addr);
+                        } else if addr.is_ipv6() && peer_v6.is_none() {
+                            peer_v6 = Some(addr);
+                        }
+                        if peer_v4.is_some() && peer_v6.is_some() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        (peer_v4, peer_v6)
+    };
+
+    check_setup_aborted(shared, conn_reconnect_epoch, connected_at)?;
+
     shared
         .server_is_loopback
         .store(server_is_loopback, Ordering::Release);
@@ -714,41 +828,6 @@ fn setup_udp_probe_and_upnp(
         .udp_probe_addr_v6
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = udp_probe_v6;
-    let (signal_peer_v4, signal_peer_v6) = if proxy_active {
-        (None, None)
-    } else {
-        let mut peer_v4: Option<SocketAddr> = None;
-        let mut peer_v6: Option<SocketAddr> = None;
-        if let Some(peer) = reg.peer_addr.map(canonicalize_socket_addr) {
-            if peer.is_ipv4() {
-                peer_v4 = Some(peer);
-            } else {
-                peer_v6 = Some(peer);
-            }
-        }
-        if peer_v4.is_none() || peer_v6.is_none() {
-            let clean_host = cfg
-                .server_host
-                .trim()
-                .trim_start_matches('[')
-                .trim_end_matches(']');
-            if !clean_host.is_empty() && cfg.signal_port != 0 {
-                if let Ok(iter) = (clean_host, cfg.signal_port).to_socket_addrs() {
-                    for addr in iter.map(canonicalize_socket_addr) {
-                        if addr.is_ipv4() && peer_v4.is_none() {
-                            peer_v4 = Some(addr);
-                        } else if addr.is_ipv6() && peer_v6.is_none() {
-                            peer_v6 = Some(addr);
-                        }
-                        if peer_v4.is_some() && peer_v6.is_some() {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        (peer_v4, peer_v6)
-    };
     *shared
         .connected_signal_peer_addr
         .lock()

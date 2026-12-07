@@ -30,6 +30,9 @@ pub use wire::{
 #[cfg(test)]
 use host::{HostConn, HostWorkerEvent};
 #[cfg(test)]
-use listener::{ClientConn, ClientConnEvent, ClientConnState};
+use listener::{
+    is_transient_accept_error, run_listener_loop_with_backoff, run_listener_loop_with_sleeper,
+    ClientConn, ClientConnEvent, ClientConnState, ClientListenerEvent,
+};
 #[cfg(test)]
-use tunnel::{send_cancellable, SendWindow, WorkerCountGuard};
+use tunnel::{send_cancellable, SendWindow, WorkerCountGuard, LISTENER_POLL_INTERVAL};

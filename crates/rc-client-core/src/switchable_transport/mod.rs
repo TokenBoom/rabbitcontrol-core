@@ -47,6 +47,16 @@ pub const DEFAULT_SWITCH_STAGE_TIMEOUT: Duration = Duration::from_millis(1_500);
 /// 提交新传输后旧传输保留的排空宽限时长（2s）。
 pub const DEFAULT_OLD_DRAIN_GRACE: Duration = Duration::from_secs(2);
 
+/// 若入站数据报为合法 `RCSW CapReq`，生成对应的 `RCSW CapAck` 应答帧；否则返回 `None`。
+pub(crate) fn try_handle_host_cap_req_datagram(data: &[u8]) -> Option<[u8; 14]> {
+    match wire::parse_sw_frame(data) {
+        Some(wire::ParsedSwFrame::CapReq { nonce }) => {
+            Some(wire::encode_cap_frame(wire::KIND_CAP_ACK, nonce))
+        }
+        _ => None,
+    }
+}
+
 pub(super) type WakeHandleSlot = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
 
 /// 支持运行期无损 Make-Before-Break 热切的 [`rc_net::Transport`] 包装器。
@@ -265,3 +275,7 @@ impl Drop for SwitchableTransport {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_legacy;
+#[cfg(test)]
+mod tests_prebuf;

@@ -591,6 +591,7 @@ impl SessionLoopCtx<'_> {
                 true
             };
             if reconfig_ok {
+                self.deferred_set_stream = None;
                 self.audio_mgr
                     .reset_backoff_for_display_change(Instant::now());
                 self.active_display_id = next_active;
@@ -776,6 +777,7 @@ impl SessionLoopCtx<'_> {
                 };
                 match switch_res {
                     Ok(()) => {
+                        self.deferred_set_stream = None;
                         self.audio_mgr
                             .reset_backoff_for_display_change(Instant::now());
                         self.active_display_id = Some(resolved.id);
@@ -925,6 +927,7 @@ impl SessionLoopCtx<'_> {
                 self.hw_cleanup.virtual_display_count.saturating_sub(1);
         }
         if removed && was_active {
+            self.deferred_set_stream = None;
             let prev_ceiling_key = self.current_compute_ceiling_key(self.host.active_codec());
             let next_max_fps = self.query_display_max_fps(None);
             self.active_display_id = None;

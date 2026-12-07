@@ -298,14 +298,19 @@ fn enqueue_line(role: DebugLogRole, line: String) {
     let _ = tx.try_send((path, line));
 }
 
-#[cfg(target_os = "macos")]
-const OPEN_NOFOLLOW_NONBLOCK_FLAGS: i32 = 0x0100 | 0x0004; // O_NOFOLLOW | O_NONBLOCK
-
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
-const OPEN_NOFOLLOW_NONBLOCK_FLAGS: i32 = 0x20000 | 0x0800; // O_NOFOLLOW | O_NONBLOCK
-
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-const OPEN_NOFOLLOW_NONBLOCK_FLAGS: i32 = 0x10000 | 0x0800; // O_NOFOLLOW | O_NONBLOCK
+fn open_debug_log_options(path: &Path) -> OpenOptions {
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(config_paths::file_mode_for(path));
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    opts
+}
 
 fn write_line_with_rotation(path: &Path, line: &str, max_bytes: u64) {
     if let Some(parent) = path.parent() {
@@ -331,21 +336,7 @@ fn write_line_with_rotation(path: &Path, line: &str, max_bytes: u64) {
             config_paths::sync_shared_system_ownership(&backup_path);
         }
     }
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(config_paths::file_mode_for(path));
-        #[cfg(any(
-            target_os = "macos",
-            all(
-                target_os = "linux",
-                any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
-            )
-        ))]
-        opts.custom_flags(OPEN_NOFOLLOW_NONBLOCK_FLAGS);
-    }
+    let opts = open_debug_log_options(path);
     if let Ok(mut file) = opts.open(path) {
         if !file.metadata().is_ok_and(|m| m.file_type().is_file()) {
             return;
@@ -353,10 +344,9 @@ fn write_line_with_rotation(path: &Path, line: &str, max_bytes: u64) {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(
+            let _ = file.set_permissions(fs::Permissions::from_mode(config_paths::file_mode_for(
                 path,
-                fs::Permissions::from_mode(config_paths::file_mode_for(path)),
-            );
+            )));
             config_paths::sync_shared_system_ownership(path);
         }
         let _ = writeln!(file, "{line}");

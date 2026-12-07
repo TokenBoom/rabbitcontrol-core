@@ -20,6 +20,9 @@ fn default_unix_time_sec() -> u64 {
         .unwrap_or(0)
 }
 
+/// 认证状态文件跨进程互斥锁等待上限（须大于单次 HTTP 连接 5s + 读写 10s = 15s，防止慢刷拖垮登录/重载）。
+pub(super) const AUTH_FILE_LOCK_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// 线程安全的登录状态管理器：串行化 Refresh Token 轮换、启动恢复与后台自动续期。
 pub struct AuthSessionManager {
     pub(super) server_config: Mutex<ServerConfig>,
@@ -29,6 +32,7 @@ pub struct AuthSessionManager {
     pub(super) auth_path: Mutex<PathBuf>,
     pub(super) cert_manager: Mutex<Arc<CertManager>>,
     pub(super) clock_fn: Arc<dyn Fn() -> u64 + Send + Sync>,
+    file_lock_timeout: Duration,
 }
 
 impl fmt::Debug for AuthSessionManager {
@@ -65,6 +69,7 @@ impl AuthSessionManager {
             auth_path: Mutex::new(auth_path),
             cert_manager: Mutex::new(cert_manager),
             clock_fn: Arc::new(default_unix_time_sec),
+            file_lock_timeout: AUTH_FILE_LOCK_TIMEOUT,
         }
     }
 
@@ -72,6 +77,16 @@ impl AuthSessionManager {
     pub fn with_clock(mut self, clock_fn: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
         self.clock_fn = clock_fn;
         self
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_file_lock_timeout(mut self, timeout: Duration) -> Self {
+        self.file_lock_timeout = timeout;
+        self
+    }
+
+    pub(super) fn auth_file_lock_timeout(&self) -> Duration {
+        self.file_lock_timeout
     }
 
     /// 更新当前使用的服务器配置（如首次探测保存 CA 后更新配置）。
@@ -273,14 +288,20 @@ impl AuthSessionManager {
         expected_epoch: Option<u64>,
     ) -> Result<StoredAuthSession, AuthClientError> {
         let auth_path = self.auth_path();
-        let _file_lock =
-            crate::config_paths::acquire_file_lock(&auth_path, Duration::from_secs(10));
+        let Some(_file_lock) =
+            crate::config_paths::acquire_file_lock(&auth_path, self.auth_file_lock_timeout())
+        else {
+            return Err(AuthClientError::Network(
+                "获取本地认证锁超时，已取消写入登录凭据".to_string(),
+            ));
+        };
         self.persist_token_response_to_path(&auth_path, cfg, resp, fallback_user, expected_epoch)
     }
 
     /// 立即清空内存与磁盘中的认证会话及设备证书，并递增会话代次防止并发刷新复活旧态。
     pub fn wipe_local_credentials(&self) {
         let auth_path = self.auth_path();
+        // 登出/强制清理不可失败：此处尽力获取跨进程文件锁以串行化删档，即使超时也必须完成本地凭据清理。
         let _file_lock = crate::config_paths::acquire_file_lock(&auth_path, Duration::from_secs(5));
         let mut sess_guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
         self.session_epoch.fetch_add(1, Ordering::AcqRel);
@@ -307,21 +328,10 @@ impl AuthSessionManager {
         true
     }
 
-    #[cfg(test)]
-    pub(super) fn wipe_local_credentials_if_epoch(&self, expected_epoch: u64) -> bool {
-        let auth_path = self.auth_path();
-        let cert_mgr = self.cert_manager();
-        let _file_lock = crate::config_paths::acquire_file_lock(&auth_path, Duration::from_secs(5));
-        self.wipe_local_credentials_if_epoch_at_with_lock_held(
-            &auth_path,
-            &cert_mgr,
-            expected_epoch,
-        )
-    }
-
     /// 原子清空本地凭据、递增会话代次并返回登出前服务器配置与会话副本（无任何网络 I/O）。
     pub fn take_logout_context_and_wipe(&self) -> (ServerConfig, Option<StoredAuthSession>) {
         let auth_path = self.auth_path();
+        // 登出清理不可失败：此处尽力获取跨进程文件锁，超时仍须立即清空本地凭据与内存会话。
         let _file_lock = crate::config_paths::acquire_file_lock(&auth_path, Duration::from_secs(5));
         let mut sess_guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
         self.session_epoch.fetch_add(1, Ordering::AcqRel);

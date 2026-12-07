@@ -3,7 +3,7 @@ use std::io::{ErrorKind, Read};
 use std::net::Shutdown;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
@@ -32,6 +32,7 @@ pub struct PortMapClientEngine {
     reaper: Vec<ReapedClientWorker>,
     listener_tx: SyncSender<ClientListenerEvent>,
     listener_rx: Option<Receiver<ClientListenerEvent>>,
+    pub(super) listener_errors: Arc<Mutex<Vec<(u64, String)>>>,
     pub(super) conn_tx: SyncSender<ClientConnEvent>,
     conn_rx: Option<Receiver<ClientConnEvent>>,
 }
@@ -57,6 +58,7 @@ impl PortMapClientEngine {
             reaper: Vec::new(),
             listener_tx,
             listener_rx: Some(listener_rx),
+            listener_errors: Arc::new(Mutex::new(Vec::new())),
             conn_tx,
             conn_rx: Some(conn_rx),
         }
@@ -239,10 +241,20 @@ impl PortMapClientEngine {
             }
         }
         self.pending_accepted = kept;
+        let mut errors = self
+            .listener_errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        errors.retain(|(rid, _)| *rid != rule_id);
     }
 
     fn spawn_listener(&self, rule_id: u64, local_port: u16) -> Result<ListenerHandle, String> {
-        spawn_listener(self.listener_tx.clone(), rule_id, local_port)
+        spawn_listener(
+            self.listener_tx.clone(),
+            Arc::clone(&self.listener_errors),
+            rule_id,
+            local_port,
+        )
     }
 
     fn close_rule_connections(&mut self, rule_id: u64) {
@@ -297,6 +309,27 @@ impl PortMapClientEngine {
     pub(super) fn drain_internal_events(&mut self) -> bool {
         self.prune_reaper();
         let mut changed = self.expire_stale_pending_conns();
+
+        // 致命监听错误独立于 MAX_OUTGOING_FRAMES 背压队列，始终无条件排空并上报 Fail 状态。
+        let fatal_errors: Vec<(u64, String)> = {
+            let mut guard = self
+                .listener_errors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for (rule_id, err) in fatal_errors {
+            if let Some(rule) = self.rules.get_mut(&rule_id) {
+                if rule.snapshot.enabled {
+                    if let Some(mut l) = rule.listener.take() {
+                        l.stop_and_join();
+                    }
+                    rule.snapshot.status = PortMapStatus::Fail;
+                    rule.snapshot.error = Some(err);
+                    changed = true;
+                }
+            }
+        }
 
         while self.outgoing.len() < MAX_OUTGOING_FRAMES {
             let ev = if let Some(ev) = self.pending_accepted.pop_front() {

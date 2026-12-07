@@ -17,11 +17,39 @@
 use std::collections::HashMap;
 
 use rc_fec::{FecConfig, FecGroup, FecRecoverer, RecoverResult};
-use rc_proto::{HeaderFlags, HeaderFlags as HF, MediaHeader, HEADER_LEN, MAGIC, MAX_PAYLOAD};
+use rc_proto::{
+    HeaderFlags, HeaderFlags as HF, MediaHeader, HEADER_LEN, MAGIC, MAX_PACKETS_PER_FRAME,
+    MAX_PAYLOAD,
+};
 use rc_types::{FrameSeq, Timestamp};
 
 /// FEC 组条目的超时清理时长（与重组层的帧放弃线一致）。
 pub const FEC_GROUP_STALE_US: u32 = 500_000;
+
+/// 单个 FEC 子组允许的最大数据分片数上限（防止伪造超大 `chunk_len` 触发大分配或 O(N) 扫描）。
+pub const MAX_FEC_CHUNK_LEN: usize = 64;
+
+/// 单个 FEC 子组允许的最大跨步交织步长上限（当前发送端最大为 8）。
+pub const MAX_FEC_STRIDE: usize = 16;
+
+/// 接收侧 FEC 跟踪表允许同时保有的最大 `(group_id, frame_seq, layer_id)` 条目总数。
+pub const MAX_FEC_TRACKED_GROUPS: usize = 256;
+
+/// 单个 `fec_group` 桶内允许同时保有的最大条目数（防同组号碰撞洪泛）。
+pub const MAX_ENTRIES_PER_GROUP_ID: usize = 8;
+
+/// O(1) 判定全局分片序号 `g_idx` 是否属于 `(start, stride, chunk_len)` 定义的 FEC 子组。
+#[inline]
+fn is_group_member(g_idx: usize, start: usize, stride: usize, chunk_len: usize) -> bool {
+    if g_idx < start || stride == 0 || chunk_len == 0 {
+        return false;
+    }
+    let offset = g_idx - start;
+    if !offset.is_multiple_of(stride) {
+        return false;
+    }
+    offset / stride < chunk_len
+}
 
 /// 把编码后的帧切成 FEC 组，生成冗余包。
 ///
@@ -285,6 +313,8 @@ struct GroupEntry {
 pub struct FecReceiver {
     /// 组号 → 条目列表（同组号可有多条：回绕 + 并发帧）
     groups: HashMap<u16, Vec<GroupEntry>>,
+    /// 全部组桶内累计跟踪条目总数（精确维护，供 O(1) 全局容量门控与诊断）
+    total_entries: usize,
     /// 最近一次 gc 注入的时钟（同时是包到达时刻的采样）
     last_now_us: u32,
 }
@@ -300,8 +330,88 @@ impl FecReceiver {
     pub fn new() -> Self {
         Self {
             groups: HashMap::new(),
+            total_entries: 0,
             last_now_us: 0,
         }
+    }
+
+    /// 按 `wrapping_sub` 距今最久语义淘汰全局最旧的一条 FEC 组条目，并在桶变空时同步移除空桶。
+    /// 返回 `true` 表示确实淘汰了一条条目，`false` 表示当前表已空。
+    fn evict_oldest_global(&mut self) -> bool {
+        let now = self.last_now_us;
+        let victim = self
+            .groups
+            .iter()
+            .flat_map(|(&gid, entries)| {
+                entries
+                    .iter()
+                    .enumerate()
+                    .map(move |(idx, e)| (gid, idx, now.wrapping_sub(e.last_seen_us)))
+            })
+            .max_by_key(|&(_, _, age)| age);
+        let Some((victim_group, victim_idx, _)) = victim else {
+            return false;
+        };
+        let mut remove_bucket = false;
+        let mut evicted = false;
+        if let Some(entries) = self.groups.get_mut(&victim_group) {
+            entries.remove(victim_idx);
+            self.total_entries = self.total_entries.saturating_sub(1);
+            remove_bucket = entries.is_empty();
+            evicted = true;
+        }
+        if remove_bucket {
+            self.groups.remove(&victim_group);
+        }
+        evicted
+    }
+
+    /// 查找或新建 `(group, seq, layer_id)` 条目，严格遵守每桶与全局上限。
+    fn get_or_create_entry(&mut self, group: u16, seq: u64, layer_id: u8) -> &mut GroupEntry {
+        if let Some(idx) = self.groups.get(&group).and_then(|entries| {
+            entries
+                .iter()
+                .position(|e| e.seq == seq && e.layer_id == layer_id)
+        }) {
+            return &mut self.groups.get_mut(&group).expect("just checked")[idx];
+        }
+
+        // 先守单桶上限：满时按 wrapping_sub 淘汰本桶最旧条目。
+        if let Some(entries) = self.groups.get_mut(&group) {
+            if entries.len() >= MAX_ENTRIES_PER_GROUP_ID {
+                let now = self.last_now_us;
+                if let Some((victim_idx, _)) = entries
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, e)| now.wrapping_sub(e.last_seen_us))
+                {
+                    entries.remove(victim_idx);
+                    self.total_entries = self.total_entries.saturating_sub(1);
+                }
+            }
+        }
+
+        // 再守全局条目上限：按 wrapping_sub 淘汰全局最旧条目，并清理变空的桶。
+        while self.total_entries >= MAX_FEC_TRACKED_GROUPS {
+            if !self.evict_oldest_global() {
+                self.total_entries = 0;
+                break;
+            }
+        }
+
+        let entries = self.groups.entry(group).or_default();
+        entries.push(GroupEntry {
+            seq,
+            layer_id,
+            start_idx: None,
+            stride: 1,
+            chunk_len: None,
+            data_packets: HashMap::new(),
+            parity: None,
+            last_seen_us: self.last_now_us,
+        });
+        self.total_entries += 1;
+        entries.last_mut().expect("just pushed")
     }
 
     /// 记录收到的包（数据或冗余）。
@@ -312,48 +422,65 @@ impl FecReceiver {
         let group = header.fec_group;
         let seq = header.frame_seq.0;
         let layer_id = header.layer_id;
-
-        if header.flags.is_parity() && header.packet_cnt == 0 {
-            return;
-        }
-
-        let entries = self.groups.entry(group).or_default();
-        let entry = match entries
-            .iter_mut()
-            .find(|e| e.seq == seq && e.layer_id == layer_id)
-        {
-            Some(e) => e,
-            None => {
-                entries.push(GroupEntry {
-                    seq,
-                    layer_id,
-                    start_idx: None,
-                    stride: 1,
-                    chunk_len: None,
-                    data_packets: HashMap::new(),
-                    parity: None,
-                    last_seen_us: self.last_now_us,
-                });
-                entries.last_mut().expect("just pushed")
-            }
-        };
-        entry.last_seen_us = self.last_now_us;
+        let max_packets = usize::from(MAX_PACKETS_PER_FRAME);
 
         if header.flags.is_parity() {
-            entry.start_idx = Some(header.capture_ts.0 as usize);
-            entry.stride = (header.encode_done_ts.0 as usize).max(1);
-            entry.chunk_len = Some(header.packet_cnt as usize);
+            let chunk_len = usize::from(header.packet_cnt);
+            let stride = (header.encode_done_ts.0 as usize).max(1);
+            let start = header.capture_ts.0 as usize;
+            if chunk_len == 0 || chunk_len > MAX_FEC_CHUNK_LEN || stride > MAX_FEC_STRIDE {
+                return;
+            }
+            let Some(last_idx) = (chunk_len - 1)
+                .checked_mul(stride)
+                .and_then(|off| start.checked_add(off))
+            else {
+                return;
+            };
+            if last_idx >= max_packets {
+                return;
+            }
+
+            let now_us = self.last_now_us;
+            let entry = self.get_or_create_entry(group, seq, layer_id);
+            if entry.parity.is_some() {
+                // 忽略重复冗余包，保持首条冗余包定义的组成员集合不变。
+                return;
+            }
+            entry.last_seen_us = now_us;
+            entry.start_idx = Some(start);
+            entry.stride = stride;
+            entry.chunk_len = Some(chunk_len);
             entry.parity = Some(payload.to_vec());
+            entry
+                .data_packets
+                .retain(|&g_idx, _| is_group_member(g_idx, start, stride, chunk_len));
         } else {
-            let global_idx = header.packet_idx as usize;
-            entry.data_packets.entry(global_idx).or_insert_with(|| {
-                let mut wire = vec![0u8; HEADER_LEN + payload.len()];
-                let (head, body) = wire.split_at_mut(HEADER_LEN);
-                let head_arr: &mut [u8; HEADER_LEN] = head.try_into().expect("exact split");
-                header.write(head_arr);
-                body.copy_from_slice(payload);
-                wire
-            });
+            let cnt = usize::from(header.packet_cnt);
+            let global_idx = usize::from(header.packet_idx);
+            if cnt == 0 || cnt > max_packets || global_idx >= cnt {
+                return;
+            }
+
+            let now_us = self.last_now_us;
+            let entry = self.get_or_create_entry(group, seq, layer_id);
+            if let (Some(start), Some(chunk_len)) = (entry.start_idx, entry.chunk_len) {
+                if !is_group_member(global_idx, start, entry.stride, chunk_len) {
+                    return;
+                }
+            }
+            if entry.data_packets.contains_key(&global_idx)
+                || entry.data_packets.len() >= MAX_FEC_CHUNK_LEN
+            {
+                return;
+            }
+            entry.last_seen_us = now_us;
+            let mut wire = vec![0u8; HEADER_LEN + payload.len()];
+            let (head, body) = wire.split_at_mut(HEADER_LEN);
+            let head_arr: &mut [u8; HEADER_LEN] = head.try_into().expect("exact split");
+            header.write(head_arr);
+            body.copy_from_slice(payload);
+            entry.data_packets.insert(global_idx, wire);
         }
     }
 
@@ -363,59 +490,66 @@ impl FecReceiver {
     /// 从最新的条目往回尝试（回绕场景下新帧更可能是当前关注的）。
     /// 恢复成功后该条目即被消费（移除），不会重复恢复。
     pub fn try_recover(&mut self, group: u16) -> Option<(u16, Vec<u8>)> {
-        let entries = self.groups.get_mut(&group)?;
         let mut recovered_out = None;
-        for i in (0..entries.len()).rev() {
-            let (Some(start), Some(chunk_len), Some(parity)) = (
-                entries[i].start_idx,
-                entries[i].chunk_len,
-                entries[i].parity.as_ref(),
-            ) else {
-                continue;
-            };
-            if chunk_len == 0 {
-                continue;
-            }
-            let stride = entries[i].stride.max(1);
-            let present = (0..chunk_len)
-                .filter_map(|local_idx| start.checked_add(local_idx.checked_mul(stride)?))
-                .filter(|g_idx| entries[i].data_packets.contains_key(g_idx))
-                .count();
-            if present == chunk_len {
-                entries.remove(i);
-                continue;
-            }
-            if present + 1 != chunk_len {
-                continue;
-            }
-            let mut recoverer = FecRecoverer::new(group, chunk_len);
-            for local_idx in 0..chunk_len {
-                if let Some(g_idx) = local_idx
-                    .checked_mul(stride)
-                    .and_then(|off| start.checked_add(off))
-                {
-                    if let Some(wire) = entries[i].data_packets.get(&g_idx) {
-                        let _ = recoverer.push_data(local_idx, wire.clone());
-                    }
+        let mut remove_bucket = false;
+        {
+            let entries = self.groups.get_mut(&group)?;
+            for i in (0..entries.len()).rev() {
+                let (Some(start), Some(chunk_len), Some(parity)) = (
+                    entries[i].start_idx,
+                    entries[i].chunk_len,
+                    entries[i].parity.as_ref(),
+                ) else {
+                    continue;
+                };
+                if chunk_len == 0 || chunk_len > MAX_FEC_CHUNK_LEN {
+                    continue;
                 }
-            }
-            recoverer.push_parity(parity.clone());
-            if let RecoverResult::Recovered(padded, local_missing) = recoverer.try_recover() {
-                if let Some(wire) = truncate_to_header(&padded) {
-                    if let Some(missing_global) = local_missing
+                let stride = entries[i].stride.max(1);
+                // 首条冗余包写入时已对 data_packets 做过 is_group_member 裁剪，且后续入站数据包
+                // 均经 is_group_member 门控，因此 data_packets.len() 精确等于当前组内已到分片数（O(1)）。
+                let present = entries[i].data_packets.len();
+                if present == chunk_len {
+                    entries.remove(i);
+                    self.total_entries = self.total_entries.saturating_sub(1);
+                    continue;
+                }
+                if present + 1 != chunk_len {
+                    continue;
+                }
+                let mut recoverer = FecRecoverer::new(group, chunk_len);
+                for local_idx in 0..chunk_len {
+                    if let Some(g_idx) = local_idx
                         .checked_mul(stride)
                         .and_then(|off| start.checked_add(off))
                     {
-                        if let Ok(missing_u16) = u16::try_from(missing_global) {
-                            entries.remove(i);
-                            recovered_out = Some((missing_u16, wire));
-                            break;
+                        if let Some(wire) = entries[i].data_packets.get(&g_idx) {
+                            let _ = recoverer.push_data(local_idx, wire.clone());
+                        }
+                    }
+                }
+                recoverer.push_parity(parity.clone());
+                if let RecoverResult::Recovered(padded, local_missing) = recoverer.try_recover() {
+                    if let Some(wire) = truncate_to_header(&padded) {
+                        if let Some(missing_global) = local_missing
+                            .checked_mul(stride)
+                            .and_then(|off| start.checked_add(off))
+                        {
+                            if let Ok(missing_u16) = u16::try_from(missing_global) {
+                                entries.remove(i);
+                                self.total_entries = self.total_entries.saturating_sub(1);
+                                recovered_out = Some((missing_u16, wire));
+                                break;
+                            }
                         }
                     }
                 }
             }
+            if entries.is_empty() {
+                remove_bucket = true;
+            }
         }
-        if entries.is_empty() {
+        if remove_bucket {
             self.groups.remove(&group);
         }
         recovered_out
@@ -430,15 +564,19 @@ impl FecReceiver {
     /// 永远清不掉）。
     pub fn gc(&mut self, now_us: u32) {
         self.last_now_us = now_us;
+        let mut removed = 0usize;
         self.groups.retain(|_, entries| {
+            let before = entries.len();
             entries.retain(|e| now_us.wrapping_sub(e.last_seen_us) <= FEC_GROUP_STALE_US);
+            removed += before - entries.len();
             !entries.is_empty()
         });
+        self.total_entries = self.total_entries.saturating_sub(removed);
     }
 
     /// 当前跟踪的（组号 × 帧）条目数。诊断 / 测试用。
     pub fn tracked_groups(&self) -> usize {
-        self.groups.values().map(|v| v.len()).sum()
+        self.total_entries
     }
 }
 

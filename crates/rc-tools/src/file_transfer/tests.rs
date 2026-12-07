@@ -567,3 +567,235 @@ fn client_abort_all_active_cleans_rcpart_releases_handles_and_clears_outgoing() 
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn unicode_case_only_change_matches_ntfs_upcase_semantics() {
+    assert!(is_unicode_case_only_change("Foo.txt", "foo.txt"));
+    assert!(is_unicode_case_only_change("Ä.txt", "ä.txt"));
+    assert!(is_unicode_case_only_change("Σ.txt", "ς.txt"));
+    assert!(!is_unicode_case_only_change("Foo", "bar"));
+    assert!(!is_unicode_case_only_change("ß.txt", "SS.txt"));
+    assert!(!is_unicode_case_only_change("abc", "abcd"));
+}
+
+#[test]
+fn rename_case_only_and_same_dir_entry_safety_checks() {
+    let tmp = TempDirGuard::new("rename_case");
+    let dir = tmp.path();
+
+    // 1. 不同文件（不同 inode）：即便仅大小写差异，直接调用辅助函数也必须返回 false（拒绝覆盖）。
+    #[cfg(unix)]
+    {
+        let file_a = dir.join("alpha_one.txt");
+        let file_b = dir.join("beta_two.txt");
+        fs::write(&file_a, b"aaa").unwrap();
+        fs::write(&file_b, b"bbb").unwrap();
+        let meta_a = fs::symlink_metadata(&file_a).unwrap();
+        let meta_b = fs::symlink_metadata(&file_b).unwrap();
+        assert!(
+            !is_same_dir_entry_for_rename(dir, "alpha_one.txt", "ALPHA_ONE.TXT", &meta_a, &meta_b),
+            "distinct inodes must never be treated as the same directory entry"
+        );
+    }
+
+    // 2. 同目录硬链接 Foo 与 BAR（共享同一 inode，nlink >= 2）：
+    //    - Foo -> bar 必须返回 false（封死 APFS 同目录硬链接绕过）；
+    //    - Foo -> BAR 必须返回 false（双精确名同时存在）；
+    //    - Foo -> foo 允许（同一条目的纯大小写变更）。
+    let hl_foo = dir.join("Foo");
+    let hl_bar = dir.join("BAR");
+    fs::write(&hl_foo, b"hardlink-data").unwrap();
+    fs::hard_link(&hl_foo, &hl_bar).unwrap();
+    let meta_foo = fs::symlink_metadata(&hl_foo).unwrap();
+    let meta_bar = fs::symlink_metadata(&hl_bar).unwrap();
+    assert!(
+        !is_same_dir_entry_for_rename(dir, "Foo", "bar", &meta_foo, &meta_bar),
+        "hardlinks Foo/BAR in same dir must reject rename Foo -> bar"
+    );
+    assert!(
+        !is_same_dir_entry_for_rename(dir, "Foo", "BAR", &meta_foo, &meta_bar),
+        "hardlinks Foo/BAR in same dir must reject rename Foo -> BAR"
+    );
+    assert!(
+        is_same_dir_entry_for_rename(dir, "Foo", "foo", &meta_foo, &meta_foo),
+        "case-only rename Foo -> foo without exact sibling 'foo' must be allowed"
+    );
+    // 在不区分大小写文件系统（如 macOS APFS）上，真实调用 rename_local_path("Foo", "bar") 也必须报错！
+    if fs::symlink_metadata(dir.join("bar")).is_ok() {
+        assert!(
+            rename_local_path(hl_foo.to_str().unwrap(), "bar").is_err(),
+            "rename_local_path must reject Foo -> bar when hardlink BAR exists in same dir"
+        );
+    }
+
+    // 3. 跨目录硬链接（本目录内仅 1 条共享该 inode）：应识别为同一条目并允许改大小写。
+    let other_dir = dir.join("other");
+    fs::create_dir(&other_dir).unwrap();
+    let cross_a = dir.join("Cross.txt");
+    fs::write(&cross_a, b"cross").unwrap();
+    fs::hard_link(&cross_a, other_dir.join("Elsewhere.txt")).unwrap();
+    let meta_cross = fs::symlink_metadata(&cross_a).unwrap();
+    assert!(is_same_dir_entry_for_rename(
+        dir,
+        "Cross.txt",
+        "cross.txt",
+        &meta_cross,
+        &meta_cross
+    ));
+
+    // 4. 大小写敏感文件系统验证：同时存在 CaseA.txt 与 casea.txt 时，rename 必须报错且不覆盖后者。
+    let case_upper = dir.join("CaseA.txt");
+    let case_lower = dir.join("casea.txt");
+    fs::write(&case_upper, b"upper").unwrap();
+    if fs::symlink_metadata(&case_lower).is_err() {
+        // 大小写敏感 FS
+        fs::write(&case_lower, b"lower").unwrap();
+        assert!(
+            rename_local_path(case_upper.to_str().unwrap(), "casea.txt").is_err(),
+            "case-sensitive FS must reject overwriting existing casea.txt"
+        );
+        assert_eq!(fs::read(&case_lower).unwrap(), b"lower");
+        assert_eq!(fs::read(&case_upper).unwrap(), b"upper");
+    }
+
+    // 5. 悬空符号链接纯大小写重命名必须成功。
+    #[cfg(unix)]
+    {
+        let dangling = dir.join("DanglingLink");
+        std::os::unix::fs::symlink(dir.join("does-not-exist-target"), &dangling).unwrap();
+        let renamed = rename_local_path(dangling.to_str().unwrap(), "danglinglink")
+            .expect("case-only rename of dangling symlink must succeed");
+        let renamed_meta = fs::symlink_metadata(&renamed).unwrap();
+        assert!(renamed_meta.file_type().is_symlink());
+    }
+
+    // 6. 非 ASCII 纯大小写重命名 Ä.txt -> ä.txt 必须成功并保留内容。
+    let non_ascii = dir.join("Ä.txt");
+    fs::write(&non_ascii, b"umlaut-content").unwrap();
+    let renamed_umlaut = rename_local_path(non_ascii.to_str().unwrap(), "ä.txt")
+        .expect("case-only rename of non-ASCII filename must succeed");
+    assert_eq!(fs::read(&renamed_umlaut).unwrap(), b"umlaut-content");
+}
+
+#[test]
+fn host_and_client_cancel_flag_aborts_before_atomic_rename_and_cleans_rcpart() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    let tmp = TempDirGuard::new("cancel_flag");
+    let dir = tmp.path();
+
+    // 1. Host 上传端：cancel_flag 置位后，UploadFinish 在 sync_all() 之后、fs::rename() 之前中止并清理 .rcpart。
+    let host_target = dir.join("host_target.bin");
+    fs::write(&host_target, b"keep-host-original").unwrap();
+
+    let host_cancel = Arc::new(AtomicBool::new(false));
+    let mut host = FileHostEngine::new().with_cancel_flag(Arc::clone(&host_cancel));
+    let up_start = FileWireMsg::UploadStart {
+        id: 1,
+        remote_dir: dir.to_str().unwrap().to_string(),
+        file_name: "host_target.bin".to_string(),
+        total_bytes: 12,
+    }
+    .encode()
+    .unwrap();
+    let up_chunk = FileWireMsg::UploadChunk {
+        id: 1,
+        offset: 0,
+        data: b"overwrite-me".to_vec(),
+    }
+    .encode()
+    .unwrap();
+    let up_finish = FileWireMsg::UploadFinish { id: 1 }.encode().unwrap();
+
+    host.handle_incoming(&up_start);
+    host.handle_incoming(&up_chunk);
+    let _ = host.poll_outgoing(8);
+
+    // 确认 .rcpart 临时文件存在。
+    assert_eq!(
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".rcpart"))
+            .count(),
+        1
+    );
+
+    host_cancel.store(true, Ordering::Release);
+    host.handle_incoming(&up_finish);
+    let host_out = host.poll_outgoing(8);
+    assert!(host_out.iter().any(|f| matches!(
+        FileWireMsg::decode(f).unwrap(),
+        FileWireMsg::UploadDone {
+            id: 1,
+            ok: false,
+            error: Some(_),
+        }
+    )));
+    // 原目标文件完好无损，且 .rcpart 已被清理。
+    assert_eq!(fs::read(&host_target).unwrap(), b"keep-host-original");
+    assert_eq!(
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".rcpart"))
+            .count(),
+        0
+    );
+
+    // 2. Client 下载端：cancel_flag 置位后，DownloadFinish 在 sync_all() 之后、fs::rename() 之前中止并清理 .rcpart。
+    let client_target = dir.join("client_target.bin");
+    fs::write(&client_target, b"keep-client-original").unwrap();
+
+    let client_cancel = Arc::new(AtomicBool::new(false));
+    let mut client = FileClientEngine::new().with_cancel_flag(Arc::clone(&client_cancel));
+    let dl_id = client
+        .start_download("/remote/client_target.bin", dir.to_str().unwrap())
+        .unwrap();
+    let dl_meta = FileWireMsg::DownloadMeta {
+        id: dl_id,
+        file_name: "client_target.bin".to_string(),
+        total_bytes: 12,
+        ok: true,
+        error: None,
+    }
+    .encode()
+    .unwrap();
+    let dl_chunk = FileWireMsg::DownloadChunk {
+        id: dl_id,
+        offset: 0,
+        data: b"overwrite-dl".to_vec(),
+    }
+    .encode()
+    .unwrap();
+    let dl_finish = FileWireMsg::DownloadFinish { id: dl_id }.encode().unwrap();
+
+    let _ = client.handle_incoming(&dl_meta);
+    let _ = client.handle_incoming(&dl_chunk);
+    assert_eq!(
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".rcpart"))
+            .count(),
+        1
+    );
+
+    client_cancel.store(true, Ordering::Release);
+    let evs = client.handle_incoming(&dl_finish);
+    assert!(evs.iter().any(|ev| matches!(
+        ev,
+        FileEvent::TransferUpdated(item)
+            if item.id == dl_id && item.status == TransferStatus::Failed
+    )));
+    assert_eq!(fs::read(&client_target).unwrap(), b"keep-client-original");
+    assert_eq!(
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".rcpart"))
+            .count(),
+        0
+    );
+}

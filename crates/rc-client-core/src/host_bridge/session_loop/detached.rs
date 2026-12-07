@@ -135,6 +135,7 @@ impl SessionLoopCtx<'_> {
     }
 
     pub(in crate::host_bridge) fn on_detached_resumed(&mut self) {
+        self.deferred_set_stream = None;
         self.epoch_reanchored_in_detached = false;
         self.detached_caps_calibrated = false;
         self.detached_window_inputs_released = false;
@@ -230,6 +231,8 @@ impl SessionLoopCtx<'_> {
     pub(in crate::host_bridge) fn on_detached_replaced(&mut self, factory_consumed_reanchor: bool) {
         // 新会话落成（含 70 分钟 Bye(Refresh) 跨纪元重建）：确保时钟原点已重锚
         // 且被控端 8s 失活看门狗与刷新基准以新纪元零点起算。
+        self.deferred_set_stream = None;
+        self.last_set_stream_at = None;
         self.epoch_reanchored_in_detached = false;
         self.detached_caps_calibrated = false;
         self.detached_window_inputs_released = false;

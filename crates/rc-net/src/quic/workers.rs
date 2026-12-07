@@ -2,9 +2,10 @@
 // 共享状态、后台工作线程与同步桥（无 unsafe 的 block_on）
 // ─────────────────────────────────────────────────────────────────
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::thread::JoinHandle;
@@ -19,8 +20,88 @@ use crate::NetEvent;
 
 use super::endpoint::format_write_error;
 use super::{
-    DATAGRAM_SEND_BUFFER_BYTES, MAX_RELIABLE_MSG, URGENT_QUEUE_CAPACITY, WORKER_IDLE_WAIT,
+    DATAGRAM_RECV_BYTES, DATAGRAM_RECV_CAP, DATAGRAM_SEND_BUFFER_BYTES, MAX_RELIABLE_MSG,
+    URGENT_QUEUE_CAPACITY, WORKER_IDLE_WAIT,
 };
+
+/// 有界入站数据报队列（遵循铁律 1：超条数或超字节上限时丢旧保新，绝不阻塞读线程或 OOM）。
+pub(super) struct DatagramRxQueue {
+    queue: VecDeque<Vec<u8>>,
+    total_bytes: usize,
+    dropped_count: u64,
+    closed: bool,
+    max_packets: usize,
+    max_bytes: usize,
+}
+
+impl DatagramRxQueue {
+    pub(super) fn new() -> Self {
+        Self::with_limits(DATAGRAM_RECV_CAP, DATAGRAM_RECV_BYTES)
+    }
+
+    pub(super) fn with_limits(max_packets: usize, max_bytes: usize) -> Self {
+        Self {
+            queue: VecDeque::new(),
+            total_bytes: 0,
+            dropped_count: 0,
+            closed: false,
+            max_packets,
+            max_bytes,
+        }
+    }
+
+    /// 推入一条已分配好的数据报；单包超过字节上限直接丢弃计数，超队容/字节上限时淘汰最旧包。
+    pub(super) fn push(&mut self, data: Vec<u8>) -> bool {
+        if self.max_packets == 0 || data.len() > self.max_bytes {
+            self.dropped_count = self.dropped_count.saturating_add(1);
+            return false;
+        }
+        while self.queue.len() >= self.max_packets
+            || self.total_bytes.saturating_add(data.len()) > self.max_bytes
+        {
+            let Some(old) = self.queue.pop_front() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(old.len());
+            self.dropped_count = self.dropped_count.saturating_add(1);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(data.len());
+        self.queue.push_back(data);
+        true
+    }
+
+    /// 在单次持锁内批量取出最多 `max` 条数据报，返回 `(本次取出条数, 读线程已退出且队列已空)`。
+    pub(super) fn drain_into(&mut self, max: usize, out: &mut Vec<NetEvent>) -> (usize, bool) {
+        let mut taken = 0usize;
+        while taken < max {
+            let Some(d) = self.queue.pop_front() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(d.len());
+            out.push(NetEvent::Datagram(d));
+            taken += 1;
+        }
+        (taken, self.closed && self.queue.is_empty())
+    }
+
+    pub(super) fn close(&mut self) {
+        self.closed = true;
+    }
+
+    pub(super) fn dropped_count(&self) -> u64 {
+        self.dropped_count
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+}
 
 /// 发送线程与 [`super::QuicTransport`] 共享的状态。
 pub(super) struct Shared {
@@ -29,7 +110,13 @@ pub(super) struct Shared {
     /// pacing 队列（N3）。锁只被发送路径短持有。
     pub(super) pacer: Mutex<Pacer>,
     pub(super) pacer_cv: Condvar,
-    /// 双接收通道（`events_rx` + 有界 `reliable_rx`）的统一唤醒信号，
+    /// 有界丢旧保新入站数据报队列（遵循铁律 1，隔离不可靠媒体突发不饿死输入与断线事件）。
+    pub(super) datagram_rx: Mutex<DatagramRxQueue>,
+    /// 首个连接断开原因（非阻塞写入、永不因数据报积压丢弃）。
+    pub(super) disconnected: Mutex<Option<String>>,
+    /// 快路径标志：`disconnected` 已被写入 `Some(...)` 后置 `true`，避免健康帧热路径加锁。
+    pub(super) disconnected_set: AtomicBool,
+    /// 三路接收通道（`datagram_rx` + 有界 `reliable_rx` + 有界 `urgent_rx`）与断线状态的统一唤醒信号，
     /// 让 [`crate::Transport::poll`] 在任意通道到达事件或关闭时 < 1ms 唤醒。
     pub(super) event_wake_seq: Mutex<u64>,
     pub(super) event_wake_cv: Condvar,
@@ -66,6 +153,33 @@ impl Shared {
             self.notify_event();
         }
     }
+
+    /// 记录首次连接断开原因（已有首因时保留首因），并立即唤醒 `poll()`。
+    pub(super) fn record_disconnected(&self, reason: String) {
+        {
+            let mut slot = self.disconnected.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some(reason);
+            }
+        }
+        self.disconnected_set.store(true, Ordering::Release);
+        self.notify_event();
+    }
+
+    #[inline]
+    pub(super) fn has_disconnected(&self) -> bool {
+        self.disconnected_set.load(Ordering::Acquire)
+    }
+
+    pub(super) fn disconnected_reason(&self) -> Option<String> {
+        if !self.has_disconnected() {
+            return None;
+        }
+        self.disconnected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
 }
 
 /// 后台读线程退出时自动触发事件唤醒的 RAII 守卫，防止所有发送端退出后 `poll` 空等到超时。
@@ -74,6 +188,17 @@ pub(super) struct WakeOnDrop<'a>(pub(super) &'a Shared);
 impl Drop for WakeOnDrop<'_> {
     fn drop(&mut self) {
         self.0.notify_event();
+    }
+}
+
+/// `datagram_reader` 退出时标记 `datagram_rx.closed = true` 的 RAII 守卫。
+/// 必须声明在 [`WakeOnDrop`] **之后**，保证先置位 `closed = true` 再触发 `notify_event()`。
+pub(super) struct CloseDatagramOnDrop<'a>(pub(super) &'a Shared);
+
+impl Drop for CloseDatagramOnDrop<'_> {
+    fn drop(&mut self) {
+        let mut q = self.0.datagram_rx.lock().unwrap_or_else(|e| e.into_inner());
+        q.close();
     }
 }
 
@@ -87,26 +212,30 @@ pub(super) fn spawn_named(name: &str, f: impl FnOnce() + Send + 'static) -> Join
         .expect("spawn transport thread")
 }
 
-/// datagram 接收线程：独自等待 `read_datagram`，结果入事件队列。
-pub(super) fn datagram_reader(conn: quinn::Connection, tx: Sender<NetEvent>, shared: Arc<Shared>) {
+/// datagram 接收线程：独自等待 `read_datagram`，结果入有界丢旧队列。
+pub(super) fn datagram_reader(conn: quinn::Connection, shared: Arc<Shared>) {
+    // 关键析构顺序：先声明 `_wake`，后声明 `_close_dgram`，
+    // 保证退出时先置 `datagram_rx.closed = true`，最后再触发 `notify_event()`。
     let _wake = WakeOnDrop(&shared);
+    let _close_dgram = CloseDatagramOnDrop(&shared);
     loop {
         match block_on(conn.read_datagram()) {
             Ok(bytes) => {
-                shared
-                    .recv_bytes
-                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                if tx.send(NetEvent::Datagram(bytes.to_vec())).is_err() {
-                    return; // 接收端已销毁
+                let len = bytes.len() as u64;
+                // 在锁外完成拷贝分配，缩短持锁窗口。
+                let data = bytes.to_vec();
+                shared.recv_bytes.fetch_add(len, Ordering::Relaxed);
+                let pushed = {
+                    let mut q = shared.datagram_rx.lock().unwrap_or_else(|e| e.into_inner());
+                    q.push(data)
+                };
+                if pushed {
+                    shared.notify_event_if_waiting();
                 }
-                shared.notify_event_if_waiting();
             }
             Err(e) => {
-                // 连接断开（正常关闭 / 超时 / 出错）是最后一个事件。
-                let _ = tx.send(NetEvent::Disconnected {
-                    reason: e.to_string(),
-                });
-                shared.notify_event();
+                // 连接断开（正常关闭 / 超时 / 出错）：写入非阻塞断线状态并唤醒 poll。
+                shared.record_disconnected(e.to_string());
                 return;
             }
         }
@@ -121,10 +250,12 @@ pub(super) fn datagram_reader(conn: quinn::Connection, tx: Sender<NetEvent>, sha
 pub(super) fn control_stream_reader(
     mut stream: quinn::RecvStream,
     reliable_tx: SyncSender<Vec<u8>>,
-    events_tx: Sender<NetEvent>,
     shared: Arc<Shared>,
 ) {
+    // 关键析构顺序：先声明 `_wake`，后重绑 `reliable_tx` 为局部变量，
+    // 保证退出时先 drop `reliable_tx`（使接收端观测到 Disconnected），最后再触发 `notify_event()`。
     let _wake = WakeOnDrop(&shared);
+    let reliable_tx = reliable_tx;
     loop {
         let mut len_buf = [0u8; 4];
         if block_on(stream.read_exact(&mut len_buf)).is_err() {
@@ -132,10 +263,7 @@ pub(super) fn control_stream_reader(
         }
         let len = u32::from_le_bytes(len_buf) as usize;
         if len > MAX_RELIABLE_MSG {
-            let _ = events_tx.send(NetEvent::Disconnected {
-                reason: format!("oversized reliable message: {len} bytes"),
-            });
-            shared.notify_event();
+            shared.record_disconnected(format!("oversized reliable message: {len} bytes"));
             return;
         }
         // 长度 0 是连接引导占位（让对端看见这条流），不作为事件交付。
@@ -154,13 +282,18 @@ pub(super) fn control_stream_reader(
     }
 }
 
-/// Stream B（urgent 输入流）接收线程：解长度前缀帧，低延迟交付 [`NetEvent::ReliableUrgent`]。
+/// Stream B（urgent 输入流）接收线程：解长度前缀帧，经独立有界 `sync_channel` 低延迟交付 [`NetEvent::ReliableUrgent`]。
+///
+/// 保持阻塞 `send` 触发 Stream B 原生流控，绝不丢弃任何键鼠输入事件。
 pub(super) fn urgent_stream_reader(
     mut stream: quinn::RecvStream,
-    tx: Sender<NetEvent>,
+    urgent_tx: SyncSender<Vec<u8>>,
     shared: Arc<Shared>,
 ) {
+    // 关键析构顺序：先声明 `_wake`，后重绑 `urgent_tx` 为局部变量，
+    // 保证退出时先 drop `urgent_tx`（使接收端观测到 Disconnected），最后再触发 `notify_event()`。
     let _wake = WakeOnDrop(&shared);
+    let urgent_tx = urgent_tx;
     loop {
         let mut len_buf = [0u8; 4];
         if block_on(stream.read_exact(&mut len_buf)).is_err() {
@@ -168,10 +301,7 @@ pub(super) fn urgent_stream_reader(
         }
         let len = u32::from_le_bytes(len_buf) as usize;
         if len > MAX_RELIABLE_MSG {
-            let _ = tx.send(NetEvent::Disconnected {
-                reason: format!("oversized reliable message: {len} bytes"),
-            });
-            shared.notify_event();
+            shared.record_disconnected(format!("oversized reliable message: {len} bytes"));
             return;
         }
         // 长度 0 是连接引导占位（让对端看见这条流），不作为事件交付。
@@ -183,7 +313,7 @@ pub(super) fn urgent_stream_reader(
             return;
         }
         shared.recv_bytes.fetch_add(len as u64, Ordering::Relaxed);
-        if tx.send(NetEvent::ReliableUrgent(payload)).is_err() {
+        if urgent_tx.send(payload).is_err() {
             return;
         }
         shared.notify_event();

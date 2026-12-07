@@ -77,7 +77,8 @@ use endpoint::ReliableStream;
 use tracker::ArrivalTracker;
 use workers::{
     control_stream_reader, datagram_reader, ensure_reliable_len, pacer_worker, reliable_writer,
-    spawn_named, urgent_enqueue_error, urgent_stream_reader, urgent_writer, Shared,
+    spawn_named, urgent_enqueue_error, urgent_stream_reader, urgent_writer, DatagramRxQueue,
+    Shared,
 };
 
 /// QUIC 包头 + 加密 + AEAD 的每包固定开销预算（字节）。
@@ -152,6 +153,21 @@ const RELIABLE_RECV_CAPACITY: usize = 256;
 /// 避免单次 `rc-session::tick()` 瞬间涌入超量 `ToolChannel` 帧触发上层溢出丢包，
 /// 剩余帧留在有界通道内于下一次 `poll` 立即零等待取出。
 const MAX_RELIABLE_PER_POLL: usize = 64;
+
+/// Stream B（urgent 输入流）可靠接收的有界通道容量。
+const URGENT_RECV_CAPACITY: usize = 256;
+
+/// 单次 [`Transport::poll`] 最多排空的 urgent 输入帧数量。
+const MAX_URGENT_PER_POLL: usize = 64;
+
+/// 入站数据报有界丢旧队列的最大包数上限（遵循铁律 1 丢旧保新）。
+pub(super) const DATAGRAM_RECV_CAP: usize = 512;
+
+/// 入站数据报有界丢旧队列的最大字节上限（2 MiB）。
+pub(super) const DATAGRAM_RECV_BYTES: usize = 2 * 1024 * 1024;
+
+/// 单次 [`Transport::poll`] 最多排空的数据报数量。
+const MAX_DATAGRAMS_PER_POLL: usize = 512;
 
 /// 底层 QUIC 端点已关闭/停止时 `accept` 返回的错误标记文本。
 pub const ENDPOINT_STOPPED_ERROR_MSG: &str = "endpoint stopped before accept";
@@ -311,12 +327,20 @@ impl TxLossTracker {
 pub struct QuicTransport {
     conn: quinn::Connection,
     shared: Arc<Shared>,
-    events_rx: Receiver<NetEvent>,
+    /// 首次 `poll()` 发射一次 `NetEvent::Connected` 的待发标志。
+    connected_pending: bool,
+    /// `NetEvent::Disconnected` 是否已发射（保证仅发射一次）。
+    disconnected_emitted: bool,
     /// Stream A（控制流）有界可靠接收通道（容量 [`RELIABLE_RECV_CAPACITY`]）。
     ///
     /// `Option` 用于在 [`Drop`] 阶段先释放接收端，立即解除可能阻塞在
     /// `sync_channel::send` 的控制流读线程，避免 `join` 死锁。
     reliable_rx: Option<Receiver<Vec<u8>>>,
+    /// Stream B（urgent 输入流）独立有界可靠接收通道（容量 [`URGENT_RECV_CAPACITY`]）。
+    ///
+    /// `Option` 用于在 [`Drop`] 阶段先释放接收端，立即解除可能阻塞在
+    /// `sync_channel::send` 的 urgent 读线程，避免 `join` 死锁。
+    urgent_rx: Option<Receiver<Vec<u8>>>,
     /// 控制流（Stream A）发送入队口：由 `rc-net-reliable-writer` 后台写线程消费，
     /// 避免 Stream A 流控反压阻塞视频/输入主循环；`Option` 供 [`Drop`] 提前关闭。
     reliable_tx: Option<SyncSender<Vec<u8>>>,
@@ -369,14 +393,18 @@ impl QuicTransport {
             recv: urgent_recv,
         } = urgent;
 
-        let (tx, events_rx) = std::sync::mpsc::channel::<NetEvent>();
         let (reliable_tx, reliable_rx) =
             std::sync::mpsc::sync_channel::<Vec<u8>>(RELIABLE_RECV_CAPACITY);
+        let (urgent_recv_tx, urgent_recv_rx) =
+            std::sync::mpsc::sync_channel::<Vec<u8>>(URGENT_RECV_CAPACITY);
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
             conn: conn.clone(),
             pacer: Mutex::new(Pacer::new(DEFAULT_INITIAL_PACING_BPS)),
             pacer_cv: Condvar::new(),
+            datagram_rx: Mutex::new(DatagramRxQueue::new()),
+            disconnected: Mutex::new(None),
+            disconnected_set: AtomicBool::new(false),
             event_wake_seq: Mutex::new(0),
             event_wake_cv: Condvar::new(),
             poll_waiting: AtomicBool::new(false),
@@ -392,34 +420,28 @@ impl QuicTransport {
         });
         let last_remote = canonical_socket_addr(conn.remote_address());
 
-        // 连接就绪事件排队，poll 首次调用即可见。
-        let _ = tx.send(NetEvent::Connected);
-
         let (reliable_send_tx, reliable_send_rx) =
             std::sync::mpsc::sync_channel::<Vec<u8>>(RELIABLE_SEND_CAPACITY);
 
         // urgent 专职写线程：吸收 connection 级流控的等待，让
         // send_reliable_urgent 对调用方永不被控制流反压挡住。
         // 入队口有界（URGENT_QUEUE_CAPACITY），满队策略见实现处文档。
-        let (urgent_tx, urgent_rx) =
+        let (urgent_send_tx, urgent_send_rx) =
             std::sync::mpsc::sync_channel::<Vec<u8>>(URGENT_QUEUE_CAPACITY);
 
         let threads = vec![
             spawn_named("rc-net-datagram", {
-                let tx = tx.clone();
                 let shared = shared.clone();
                 let conn = conn.clone();
-                move || datagram_reader(conn, tx, shared)
+                move || datagram_reader(conn, shared)
             }),
             spawn_named("rc-net-stream", {
-                let tx = tx.clone();
                 let shared = shared.clone();
-                move || control_stream_reader(control_recv, reliable_tx, tx, shared)
+                move || control_stream_reader(control_recv, reliable_tx, shared)
             }),
             spawn_named("rc-net-stream-urgent", {
-                let tx = tx.clone();
                 let shared = shared.clone();
-                move || urgent_stream_reader(urgent_recv, tx, shared)
+                move || urgent_stream_reader(urgent_recv, urgent_recv_tx, shared)
             }),
             spawn_named("rc-net-reliable-writer", {
                 let shared = shared.clone();
@@ -427,7 +449,7 @@ impl QuicTransport {
             }),
             spawn_named("rc-net-urgent-writer", {
                 let shared = shared.clone();
-                move || urgent_writer(urgent_send, urgent_rx, shared)
+                move || urgent_writer(urgent_send, urgent_send_rx, shared)
             }),
             spawn_named("rc-net-pacer", {
                 let shared = shared.clone();
@@ -439,10 +461,12 @@ impl QuicTransport {
         Ok(Self {
             conn,
             shared,
-            events_rx,
+            connected_pending: true,
+            disconnected_emitted: false,
             reliable_rx: Some(reliable_rx),
+            urgent_rx: Some(urgent_recv_rx),
             reliable_tx: Some(reliable_send_tx),
-            urgent_tx: Some(urgent_tx),
+            urgent_tx: Some(urgent_send_tx),
             last_remote,
             last_remote_check: Instant::now(),
             mtu,
@@ -501,6 +525,15 @@ impl QuicTransport {
     /// 埋点汇总（诊断导出）。
     pub fn trace_summary(&self) -> TraceSummary {
         self.shared.trace.lock().expect("trace").summary()
+    }
+
+    /// 入站数据报有界队列因超上限（条数或字节数）淘汰的旧包累计计数（诊断用）。
+    pub fn rx_dropped_datagrams(&self) -> u64 {
+        self.shared
+            .datagram_rx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dropped_count()
     }
 
     /// 上层把一帧的最终结局回报给传输层埋点（如重组层 gc 丢弃后记
@@ -656,27 +689,47 @@ impl Transport for QuicTransport {
 
     fn poll(&mut self, timeout: Duration) -> Result<Vec<NetEvent>> {
         let mut out = Vec::new();
-        let mut deferred_disconnected = Vec::new();
+        if self.connected_pending {
+            self.connected_pending = false;
+            out.push(NetEvent::Connected);
+        }
         let mut reliable_drained = 0usize;
+        let mut urgent_drained = 0usize;
+        let mut dgram_drained = 0usize;
 
-        let drain_ready = |events_rx: &Receiver<NetEvent>,
+        let drain_ready = |shared: &Shared,
                            reliable_rx: Option<&Receiver<Vec<u8>>>,
+                           urgent_rx: Option<&Receiver<Vec<u8>>>,
                            out: &mut Vec<NetEvent>,
-                           deferred_disconnected: &mut Vec<NetEvent>,
-                           reliable_drained: &mut usize|
-         -> (bool, bool) {
-            let mut events_disc = false;
-            loop {
-                match events_rx.try_recv() {
-                    Ok(ev @ NetEvent::Disconnected { .. }) => deferred_disconnected.push(ev),
-                    Ok(ev) => out.push(ev),
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        events_disc = true;
-                        break;
+                           reliable_drained: &mut usize,
+                           urgent_drained: &mut usize,
+                           dgram_drained: &mut usize|
+         -> (bool, bool, bool) {
+            let mut urgent_disc = urgent_rx.is_none();
+            if let Some(rx) = urgent_rx {
+                while *urgent_drained < MAX_URGENT_PER_POLL {
+                    match rx.try_recv() {
+                        Ok(payload) => {
+                            out.push(NetEvent::ReliableUrgent(payload));
+                            *urgent_drained += 1;
+                        }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            urgent_disc = true;
+                            break;
+                        }
                     }
                 }
             }
+
+            let dgram_budget = MAX_DATAGRAMS_PER_POLL.saturating_sub(*dgram_drained);
+            let dgram_done = {
+                let mut q = shared.datagram_rx.lock().unwrap_or_else(|e| e.into_inner());
+                let (taken, done) = q.drain_into(dgram_budget, out);
+                *dgram_drained += taken;
+                done
+            };
+
             let mut reliable_disc = reliable_rx.is_none();
             if let Some(rx) = reliable_rx {
                 while *reliable_drained < MAX_RELIABLE_PER_POLL {
@@ -693,21 +746,24 @@ impl Transport for QuicTransport {
                     }
                 }
             }
-            (events_disc, reliable_disc)
+            (dgram_done, reliable_disc, urgent_disc)
         };
 
-        // N4 + H1：先无锁快速排空已就绪通道（避免高帧率轮询时每次执行 SeqCst + Mutex 加锁）；
-        // 仅在全部通道为空时再置 `poll_waiting = true` 并通过 condvar 阻塞等待。
-        let (events_disc, reliable_disc) = drain_ready(
-            &self.events_rx,
+        // N4 + H1：先快速排空已就绪通道（避免高帧率轮询时每次执行 SeqCst + event_wake_seq 锁）；
+        // 仅在全部通道为空且无待发 Disconnected 时再置 `poll_waiting = true` 并通过 condvar 阻塞等待。
+        let (dgram_done, reliable_disc, urgent_disc) = drain_ready(
+            &self.shared,
             self.reliable_rx.as_ref(),
+            self.urgent_rx.as_ref(),
             &mut out,
-            &mut deferred_disconnected,
             &mut reliable_drained,
+            &mut urgent_drained,
+            &mut dgram_drained,
         );
+        let pending_disconnected = !self.disconnected_emitted && self.shared.has_disconnected();
         if out.is_empty()
-            && deferred_disconnected.is_empty()
-            && !(events_disc && reliable_disc)
+            && !pending_disconnected
+            && !(dgram_done && reliable_disc && urgent_disc)
             && !timeout.is_zero()
         {
             let cur_ext_wake = self.shared.external_wake_seq.load(Ordering::SeqCst);
@@ -726,12 +782,14 @@ impl Transport for QuicTransport {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
 
-                    let (events_disc, reliable_disc) = drain_ready(
-                        &self.events_rx,
+                    let (dgram_done, reliable_disc, urgent_disc) = drain_ready(
+                        &self.shared,
                         self.reliable_rx.as_ref(),
+                        self.urgent_rx.as_ref(),
                         &mut out,
-                        &mut deferred_disconnected,
                         &mut reliable_drained,
+                        &mut urgent_drained,
+                        &mut dgram_drained,
                     );
 
                     let latest_ext_wake = self.shared.external_wake_seq.load(Ordering::SeqCst);
@@ -739,9 +797,11 @@ impl Transport for QuicTransport {
                         self.last_ext_wake_seq = latest_ext_wake;
                         break;
                     }
+                    let pending_disconnected =
+                        !self.disconnected_emitted && self.shared.has_disconnected();
                     if !out.is_empty()
-                        || !deferred_disconnected.is_empty()
-                        || (events_disc && reliable_disc)
+                        || pending_disconnected
+                        || (dgram_done && reliable_disc && urgent_disc)
                     {
                         break;
                     }
@@ -768,11 +828,13 @@ impl Transport for QuicTransport {
                         if wait_res.timed_out() {
                             drop(seq_guard);
                             let _ = drain_ready(
-                                &self.events_rx,
+                                &self.shared,
                                 self.reliable_rx.as_ref(),
+                                self.urgent_rx.as_ref(),
                                 &mut out,
-                                &mut deferred_disconnected,
                                 &mut reliable_drained,
+                                &mut urgent_drained,
+                                &mut dgram_drained,
                             );
                             break;
                         }
@@ -783,8 +845,32 @@ impl Transport for QuicTransport {
             }
         }
 
-        // 本批次内把 Disconnected 排在已就绪 Reliable 帧之后，确保收尾消息不被提前截断。
-        out.extend(deferred_disconnected);
+        // 仅当两路可靠通道均未触及单拍上限（已排空至 Empty/Disconnected）时才发射 Disconnected，
+        // 避免排在 64 条之后的收尾 Bye / UploadDone 被提前截断；若当拍因 capped 暂缓，
+        // 下一拍会凭 `pending_disconnected` 立即就绪不进入 wait_timeout。
+        if !self.disconnected_emitted
+            && reliable_drained < MAX_RELIABLE_PER_POLL
+            && urgent_drained < MAX_URGENT_PER_POLL
+            && self.shared.has_disconnected()
+        {
+            let _ = drain_ready(
+                &self.shared,
+                self.reliable_rx.as_ref(),
+                self.urgent_rx.as_ref(),
+                &mut out,
+                &mut reliable_drained,
+                &mut urgent_drained,
+                &mut dgram_drained,
+            );
+            let reliable_capped = reliable_drained >= MAX_RELIABLE_PER_POLL;
+            let urgent_capped = urgent_drained >= MAX_URGENT_PER_POLL;
+            if !reliable_capped && !urgent_capped {
+                if let Some(reason) = self.shared.disconnected_reason() {
+                    self.disconnected_emitted = true;
+                    out.push(NetEvent::Disconnected { reason });
+                }
+            }
+        }
 
         // N9：地址变化 = 路径迁移。QUIC 连接 ID 不变，媒体流天然不断，
         // 这里只负责把变化暴露成事件让上层知情；限频 10ms 轮询避免高刷主循环每拍争抢 `quinn` 连接全局锁。
@@ -1070,9 +1156,10 @@ impl Drop for QuicTransport {
             let _guard = self.shared.pacer.lock().unwrap_or_else(|e| e.into_inner());
             self.shared.pacer_cv.notify_all();
         }
-        // 先丢弃有界 reliable 接收端：若控制流读线程正因队列满阻塞在
-        // sync_channel::send，此处立即以 SendError 解除阻塞再 join。
+        // 先丢弃有界 reliable / urgent 接收端：若控制流或 urgent 读线程正因队列满阻塞在
+        // sync_channel::send，此处立即以 SendError 解除阻塞再关闭连接并 join。
         self.reliable_rx = None;
+        self.urgent_rx = None;
         // 关闭连接让阻塞中的读 future 立即出错返回，线程随之退出。
         self.conn
             .close(quinn::VarInt::from(0u32), b"transport dropped");

@@ -2,6 +2,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Component, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use super::fs_ops::{
     create_local_dir, default_home_dir, delete_local_path, expand_tilde, list_local_dir,
@@ -40,6 +42,7 @@ pub struct FileHostEngine {
     downloads: BTreeMap<u64, HostActiveDownload>,
     download_rr_cursor: u64,
     pub(super) default_receive_dir: Option<PathBuf>,
+    cancel_flag: Option<Arc<AtomicBool>>,
 }
 
 impl Default for FileHostEngine {
@@ -57,7 +60,17 @@ impl FileHostEngine {
             downloads: BTreeMap::new(),
             download_rr_cursor: 0,
             default_receive_dir: None,
+            cancel_flag: None,
         }
+    }
+
+    /// 配置可选的协作式取消标志（链式构造）。
+    ///
+    /// 当工作线程在撤权或强制回收前被置位取消时，引擎会在 `sync_all()` 完成后、
+    /// `fs::rename()` 原子落盘之前拦截并删除 `.rcpart` 临时文件，防止旧线程事后覆写目标文件。
+    pub fn with_cancel_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.cancel_flag = Some(flag);
+        self
     }
 
     /// 配置远端上传未指定目标目录时的默认接收目录（链式构造；空路径视为 `None`）。
@@ -405,6 +418,20 @@ impl FileHostEngine {
             return;
         }
         drop(up.file);
+
+        if self
+            .cancel_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Acquire))
+        {
+            let _ = fs::remove_file(&up.part_path);
+            self.enqueue_critical(&FileWireMsg::UploadDone {
+                id,
+                ok: false,
+                error: Some("upload cancelled before atomic rename".to_string()),
+            });
+            return;
+        }
 
         if let Err(e) = fs::rename(&up.part_path, &up.final_path) {
             let _ = fs::remove_file(&up.part_path);

@@ -1,5 +1,5 @@
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -290,15 +290,21 @@ fn dial_relay_tcp_stream(
             }
         })?
     } else {
-        let addrs: Vec<SocketAddr> = relay_addr
-            .to_socket_addrs()
-            .map_err(|e| Error::Network(format!("resolve relay addr {relay_addr:?} failed: {e}")))?
-            .collect();
-        if addrs.is_empty() {
-            return Err(Error::Network(format!(
-                "relay addr {relay_addr:?} resolved to no socket addresses"
-            )));
-        }
+        let is_cancelled = || cancel.load(Ordering::Acquire);
+        let addrs = crate::dns::resolve_addr_str_with_deadline(relay_addr, deadline, &is_cancelled)
+            .map_err(|err| match err {
+                crate::dns::DnsResolveError::Cancelled => {
+                    Error::Network("relay connect cancelled".to_string())
+                }
+                crate::dns::DnsResolveError::Empty => Error::Network(format!(
+                    "relay addr {relay_addr:?} resolved to no socket addresses"
+                )),
+                crate::dns::DnsResolveError::TimedOut
+                | crate::dns::DnsResolveError::ConcurrencyLimited
+                | crate::dns::DnsResolveError::Io(_) => {
+                    Error::Network(format!("resolve relay addr {relay_addr:?} failed: {err}"))
+                }
+            })?;
         connect_any_with_deadline(&addrs, deadline, timeout, cancel)?
     };
     Ok(stream)

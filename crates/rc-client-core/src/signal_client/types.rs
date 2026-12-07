@@ -864,6 +864,9 @@ pub(super) enum IncomingSignalMsg {
         #[serde(default)]
         session_id: Option<String>,
     },
+    /// 前向兼容兜底：服务端下发尚未被本版本客户端识别的新 `type` 信令帧时忽略并保持连接。
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Default)]

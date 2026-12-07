@@ -182,9 +182,15 @@ impl SessionLoopState<'_> {
         }
 
         // 1) 处理来自 UI 的控制命令。
+        // 同拍连续的 `SetStreamParams` 做字段保留合并，遇改变顺序语义的控制命令或排空末尾时冲刷，
+        // 避免拖窗/快点清晰度或帧率菜单在同一拍内向被控端发出一连串冗余 `SetStream`。
+        let mut pending_batch_stream: Option<(u32, u32, u32)> = None;
         for cmd in self.cmd_rx.drain_all() {
             match cmd {
                 SessionCommand::Disconnect => {
+                    if let Some((w, h, fps)) = pending_batch_stream.take() {
+                        self.enqueue_stream_params(w, h, fps);
+                    }
                     self.disconnect_requested = true;
                 }
                 SessionCommand::SetBitrate { bps } => {
@@ -257,13 +263,34 @@ impl SessionLoopState<'_> {
                     if self.client.state() == SessionState::Streaming
                         && !self.client.is_media_paused()
                     {
-                        self.enqueue_stream_params(width, height, fps);
+                        match &mut pending_batch_stream {
+                            Some((bw, bh, bfps)) => {
+                                if width > 0 && height > 0 {
+                                    *bw = width;
+                                    *bh = height;
+                                }
+                                if fps > 0 {
+                                    *bfps = fps;
+                                }
+                            }
+                            None => {
+                                let (nw, nh) = if width > 0 && height > 0 {
+                                    (width, height)
+                                } else {
+                                    (0, 0)
+                                };
+                                pending_batch_stream = Some((nw, nh, fps));
+                            }
+                        }
                         self.pending_stream_params_sync = false;
                     } else {
                         self.pending_stream_params_sync = true;
                     }
                 }
                 SessionCommand::SetCodec { codec } => {
+                    if let Some((w, h, fps)) = pending_batch_stream.take() {
+                        self.enqueue_stream_params(w, h, fps);
+                    }
                     if codec == StreamCodec::Hevc
                         && (!self.client_supports_hevc || !self.host_supports_hevc)
                     {
@@ -285,6 +312,9 @@ impl SessionLoopState<'_> {
                     }
                 }
                 SessionCommand::SetCodecPref { pref } => {
+                    if let Some((w, h, fps)) = pending_batch_stream.take() {
+                        self.enqueue_stream_params(w, h, fps);
+                    }
                     match pref {
                         CodecSelectionPref::Manual(codec) => {
                             let sc = StreamCodec::from(codec);
@@ -329,6 +359,9 @@ impl SessionLoopState<'_> {
                     }
                 }
                 SessionCommand::SetMediaPaused { paused } => {
+                    if let Some((w, h, fps)) = pending_batch_stream.take() {
+                        self.enqueue_stream_params(w, h, fps);
+                    }
                     if self.client.state() != SessionState::Streaming {
                         if paused {
                             self.pending_desktop_upgrade = false;
@@ -397,6 +430,9 @@ impl SessionLoopState<'_> {
                     }
                 }
             }
+        }
+        if let Some((w, h, fps)) = pending_batch_stream.take() {
+            self.enqueue_stream_params(w, h, fps);
         }
     }
 

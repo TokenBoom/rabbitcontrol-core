@@ -2,6 +2,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use super::fs_ops::{
     expand_tilde, open_regular_file_safe, part_file_path, read_retry_eintr, validate_single_name,
@@ -46,6 +48,7 @@ pub struct FileClientEngine {
     pub(super) uploads: BTreeMap<u64, ClientActiveUpload>,
     downloads: BTreeMap<u64, ClientActiveDownload>,
     upload_rr_cursor: u64,
+    cancel_flag: Option<Arc<AtomicBool>>,
 }
 
 impl Default for FileClientEngine {
@@ -65,7 +68,17 @@ impl FileClientEngine {
             uploads: BTreeMap::new(),
             downloads: BTreeMap::new(),
             upload_rr_cursor: 0,
+            cancel_flag: None,
         }
+    }
+
+    /// 配置可选的协作式取消标志（链式构造）。
+    ///
+    /// 当工作线程在会话关闭或强制回收前被置位取消时，引擎会在 `sync_all()` 完成后、
+    /// `fs::rename()` 原子落盘之前拦截并删除 `.rcpart` 临时文件，防止旧线程事后覆写目标文件。
+    pub fn with_cancel_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.cancel_flag = Some(flag);
+        self
     }
 
     /// 拉取本地状态变更产出的事件（例如上传读盘失败时立即触发的 [`FileEvent::TransferUpdated`]）。
@@ -630,6 +643,14 @@ impl FileClientEngine {
             file.sync_all()
                 .map_err(|e| format!("sync local temp file failed: {e}"))?;
             drop(file);
+
+            if self
+                .cancel_flag
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Acquire))
+            {
+                return Err("download cancelled before atomic rename".to_string());
+            }
 
             let part = dl
                 .part_path

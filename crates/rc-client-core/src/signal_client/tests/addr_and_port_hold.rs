@@ -170,6 +170,60 @@ fn resolve_udp_probe_target_prefers_matching_ip_family() {
 }
 
 #[test]
+fn reuse_primary_addrs_for_signal_peer_checks_host_and_rewrites_port() {
+    let v4_probe: SocketAddr = "198.51.100.10:21119".parse().unwrap();
+    let v6_probe: SocketAddr = "[2001:db8::10]:21119".parse().unwrap();
+    let resolved = vec![v4_probe, v6_probe];
+
+    // 同主机（大小写不敏感）且非空时复用 IP 并将端口重写为 signal_port (21116)。
+    let reused = reuse_primary_addrs_for_signal_peer(
+        "Signal.Example.COM:21119",
+        "signal.example.com",
+        21116,
+        &resolved,
+    )
+    .expect("same host should reuse primary resolution");
+    assert_eq!(
+        reused,
+        vec![
+            "198.51.100.10:21116".parse::<SocketAddr>().unwrap(),
+            "[2001:db8::10]:21116".parse::<SocketAddr>().unwrap(),
+        ]
+    );
+
+    // 方括号 IPv6 字面量主机匹配同样重写端口。
+    let reused_v6 = reuse_primary_addrs_for_signal_peer(
+        "[2001:db8::10]:21119",
+        "2001:db8::10",
+        21116,
+        &[v6_probe],
+    )
+    .expect("bracketed IPv6 host should match");
+    assert_eq!(
+        reused_v6,
+        vec!["[2001:db8::10]:21116".parse::<SocketAddr>().unwrap()]
+    );
+
+    // 不同主机绝不误复用。
+    assert!(reuse_primary_addrs_for_signal_peer(
+        "udp-probe.other.com:21119",
+        "signal.example.com",
+        21116,
+        &resolved,
+    )
+    .is_none());
+
+    // 主探测列表为空时不复用。
+    assert!(reuse_primary_addrs_for_signal_peer(
+        "signal.example.com:21119",
+        "signal.example.com",
+        21116,
+        &[],
+    )
+    .is_none());
+}
+
+#[test]
 fn persistent_udp_probe_keeps_stable_port_and_releases_exclusively_for_p2p() {
     let sig_udp = UdpSocket::bind("127.0.0.1:0").unwrap();
     let sig_addr = sig_udp.local_addr().unwrap();
@@ -394,6 +448,7 @@ fn shared_state_current_effective_lan_addrs_and_clear_active_writer() {
         wol_relay_history: Mutex::new(VecDeque::new()),
         proxy_override: Mutex::new(None),
         proxy_active: AtomicBool::new(false),
+        unknown_msg_count: AtomicU64::new(0),
         wol_relay_test_sink: Mutex::new(None),
     };
 
@@ -555,6 +610,7 @@ fn persistent_udp_probe_invalid_target_returns_none_and_clears_local_udp_port() 
         wol_relay_history: Mutex::new(VecDeque::new()),
         proxy_override: Mutex::new(None),
         proxy_active: AtomicBool::new(false),
+        unknown_msg_count: AtomicU64::new(0),
         wol_relay_test_sink: Mutex::new(None),
     };
     shared.local_udp_port.store(

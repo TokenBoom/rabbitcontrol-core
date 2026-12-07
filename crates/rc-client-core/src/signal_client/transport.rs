@@ -709,8 +709,52 @@ fn read_signal_frame_from_io<S: Read>(stream: &mut S, stop_flag: &AtomicBool) ->
     }
 
     match serde_json::from_slice::<IncomingSignalMsg>(&payload) {
+        Ok(IncomingSignalMsg::Unknown) => {
+            if crate::debug_log::is_debug_log_enabled() {
+                let fields = format_unknown_signal_log_fields(&payload);
+                crate::debug_log::log_p2p_event(
+                    crate::debug_log::DebugLogRole::Host,
+                    "-",
+                    "SIGNAL_UNKNOWN",
+                    &fields,
+                );
+            }
+            FrameRead::Message(Box::new(IncomingSignalMsg::Unknown))
+        }
         Ok(msg) => FrameRead::Message(Box::new(msg)),
         Err(err) => FrameRead::Error(format!("解析信令 JSON 失败：{err}")),
+    }
+}
+
+const MAX_UNKNOWN_SIGNAL_TYPE_LOG_CHARS: usize = 64;
+
+#[derive(serde::Deserialize)]
+struct UnknownSignalTypePeek {
+    #[serde(rename = "type", default)]
+    msg_type: Option<String>,
+}
+
+pub(super) fn format_unknown_signal_log_fields(payload: &[u8]) -> String {
+    let raw_type = serde_json::from_slice::<UnknownSignalTypePeek>(payload)
+        .ok()
+        .and_then(|p| p.msg_type);
+    match raw_type {
+        Some(ty) => {
+            let (prefix, truncated) = match ty.char_indices().nth(MAX_UNKNOWN_SIGNAL_TYPE_LOG_CHARS)
+            {
+                Some((byte_idx, _)) => (&ty[..byte_idx], true),
+                None => (ty.as_str(), false),
+            };
+            if truncated {
+                format!(
+                    "type={prefix:?} truncated=true payload_len={}",
+                    payload.len()
+                )
+            } else {
+                format!("type={prefix:?} payload_len={}", payload.len())
+            }
+        }
+        None => format!("type=<missing> payload_len={}", payload.len()),
     }
 }
 

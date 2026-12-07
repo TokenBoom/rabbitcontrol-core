@@ -1,4 +1,5 @@
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::time::Instant;
 
 use crate::nat::{canonicalize_socket_addr, is_global_unicast_ipv6, is_routable_public_ip};
 use crate::server_config::{format_host_port, parse_server_input};
@@ -374,11 +375,60 @@ pub(super) fn pick_preferred_socket_addr(
     addrs.first().copied()
 }
 
-pub(super) fn resolve_udp_probe_target(
+/// 从 `host:port`（含 `[ipv6]:port`）中提取去掉成对方括号后的主机名，不触发任何 DNS 解析。
+pub(super) fn extract_host_from_addr_str(addr: &str) -> Option<&str> {
+    let trimmed = addr.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let after = &rest[close + 1..];
+        if after.is_empty() || after.starts_with(':') {
+            return Some(&rest[..close]);
+        }
+        return None;
+    }
+    if let Some((host, port)) = trimmed.rsplit_once(':') {
+        if !host.is_empty() && !host.contains(':') && !port.is_empty() {
+            return Some(crate::dns::strip_paired_brackets(host));
+        }
+    }
+    None
+}
+
+/// 当 `effective_udp_probe_addr` 与 `clean_host` 指向同一主机（大小写不敏感、去掉成对方括号）
+/// 且主探测解析列表非空时，复用其已解析 IP 并强制将端口重写为 `signal_port`，避免重复 DNS 解析。
+pub(super) fn reuse_primary_addrs_for_signal_peer(
+    effective_udp_probe_addr: &str,
+    clean_host: &str,
+    signal_port: u16,
+    resolved_primary_list: &[SocketAddr],
+) -> Option<Vec<SocketAddr>> {
+    if resolved_primary_list.is_empty() || clean_host.is_empty() || signal_port == 0 {
+        return None;
+    }
+    let probe_host = extract_host_from_addr_str(effective_udp_probe_addr)?;
+    if !probe_host.eq_ignore_ascii_case(clean_host) {
+        return None;
+    }
+    Some(
+        resolved_primary_list
+            .iter()
+            .copied()
+            .map(|addr| canonicalize_socket_addr(SocketAddr::new(addr.ip(), signal_port)))
+            .collect(),
+    )
+}
+
+pub(super) fn resolve_udp_probe_target_with_deadline<F>(
     udp_probe_addr: &str,
     peer_addr: Option<SocketAddr>,
-) -> Option<SocketAddr> {
-    let addrs: Vec<SocketAddr> = udp_probe_addr.to_socket_addrs().ok()?.collect();
+    deadline: Instant,
+    is_cancelled: &F,
+) -> Option<SocketAddr>
+where
+    F: Fn() -> bool,
+{
+    let addrs =
+        crate::dns::resolve_addr_str_with_deadline(udp_probe_addr, deadline, is_cancelled).ok()?;
     pick_preferred_socket_addr(&addrs, peer_addr)
 }
 
@@ -401,12 +451,17 @@ pub(super) fn has_local_global_unicast_ipv6(lan_addrs: &[String]) -> bool {
     false
 }
 
-pub(super) fn resolve_dual_stack_udp_target(
+pub(super) fn resolve_dual_stack_udp_target_with_deadline<F>(
     resolved_primary_list: &[SocketAddr],
     primary: Option<SocketAddr>,
     server_host: &str,
     lan_addrs: &[String],
-) -> Option<SocketAddr> {
+    deadline: Instant,
+    is_cancelled: &F,
+) -> Option<SocketAddr>
+where
+    F: Fn() -> bool,
+{
     let primary = primary?;
     let want_v6 = !primary.is_ipv6();
     if let Some(&other) = resolved_primary_list
@@ -415,16 +470,18 @@ pub(super) fn resolve_dual_stack_udp_target(
     {
         return Some(other);
     }
-    let clean_host = server_host
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']');
+    let clean_host = crate::dns::strip_paired_brackets(server_host);
     if clean_host.parse::<IpAddr>().is_err()
         && (!want_v6
             || has_local_global_unicast_ipv6(lan_addrs)
             || resolved_primary_list.is_empty())
     {
-        if let Ok(addrs) = (clean_host, primary.port()).to_socket_addrs() {
+        if let Ok(addrs) = crate::dns::resolve_host_port_with_deadline(
+            clean_host,
+            primary.port(),
+            deadline,
+            is_cancelled,
+        ) {
             if let Some(other) = addrs.into_iter().find(|a| a.is_ipv6() == want_v6) {
                 return Some(other);
             }

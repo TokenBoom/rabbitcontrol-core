@@ -466,6 +466,10 @@ pub(super) fn handle_incoming_message(
                 }
             }
         }
+        IncomingSignalMsg::Unknown => {
+            shared.unknown_msg_count.fetch_add(1, Ordering::Relaxed);
+            IncomingAction::Continue
+        }
     }
 }
 

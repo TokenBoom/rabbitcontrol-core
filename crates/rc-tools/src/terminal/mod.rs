@@ -24,6 +24,8 @@ pub use wire::{
 };
 
 #[cfg(test)]
+use host::HostFontJob;
+#[cfg(test)]
 use session::append_scrollback;
 #[cfg(all(test, unix))]
 use wire::MAX_DEFERRED_CTRL_FRAMES;

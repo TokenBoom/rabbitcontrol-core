@@ -40,6 +40,84 @@ const CMD_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(2);
 /// UI 同步命令等待应答超时上限（防慢文件系统导致 UI 线程永久挂起）。
 const CMD_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// 窗口拖放后台工作线程停机同步等待上限（防坏挂载点磁盘 syscall 永久阻塞会话析构）。
+pub const WINDOW_DROP_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// UI 同步命令等待应答期间轮询 `stop` 标志的最大切片时长。
+const CMD_STOP_POLL_SLICE: Duration = Duration::from_millis(50);
+
+struct WorkerExitSignal {
+    exited: Mutex<bool>,
+    cvar: Condvar,
+}
+
+impl WorkerExitSignal {
+    fn new() -> Self {
+        Self {
+            exited: Mutex::new(false),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn mark_exited(&self) {
+        let mut guard = self.exited.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = true;
+        self.cvar.notify_all();
+    }
+
+    fn wait_timeout(&self, timeout: Duration) -> bool {
+        let mut guard = self.exited.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard {
+            return true;
+        }
+        if timeout.is_zero() {
+            return false;
+        }
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            while !*guard {
+                guard = self.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            return true;
+        };
+        while !*guard {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next_guard, wait_res) = self
+                .cvar
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+            if *guard {
+                return true;
+            }
+            if wait_res.timed_out() {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+struct WorkerExitGuard {
+    signal: Arc<WorkerExitSignal>,
+}
+
+impl WorkerExitGuard {
+    fn new(signal: Arc<WorkerExitSignal>) -> Self {
+        Self { signal }
+    }
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        self.signal.mark_exited();
+    }
+}
+
 #[derive(Clone)]
 struct WorkerWake {
     inner: Arc<(Mutex<u64>, Condvar)>,
@@ -140,6 +218,7 @@ pub struct WindowDropWorker {
     active_outbound: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     wake: WorkerWake,
+    exited: Arc<WorkerExitSignal>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -239,6 +318,7 @@ impl WindowDropWorker {
         let active_outbound = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let wake = WorkerWake::new();
+        let exited = Arc::new(WorkerExitSignal::new());
 
         let t_events = Arc::clone(&events);
         let t_desired_perms = Arc::clone(&desired_permissions);
@@ -250,10 +330,13 @@ impl WindowDropWorker {
         let t_active_out = Arc::clone(&active_outbound);
         let t_stop = Arc::clone(&stop);
         let t_wake = wake.clone();
+        let t_exited = Arc::clone(&exited);
 
         let spawn_res = thread::Builder::new()
             .name("rc-window-drop-worker".to_string())
             .spawn(move || {
+                // 必须作为闭包第一个局部变量声明：确保 run_worker_loop 内 engine::drop 与通道释放完成后才发退出信号。
+                let _exit_guard = WorkerExitGuard::new(t_exited);
                 run_worker_loop(
                     WindowDropEngine::with_role_and_temp_root(role, initial_permissions, temp_root),
                     delivery_hooks,
@@ -289,11 +372,13 @@ impl WindowDropWorker {
                 active_outbound,
                 stop,
                 wake,
+                exited,
                 thread: Mutex::new(Some(handle)),
             },
             Err(err) => {
                 eprintln!("[rc-window-drop] 启动窗口拖放后台工作线程失败: {err}");
                 stop.store(true, Ordering::Release);
+                exited.mark_exited();
                 Self {
                     cmd_tx: Mutex::new(None),
                     wire_in_tx: Mutex::new(None),
@@ -308,6 +393,7 @@ impl WindowDropWorker {
                     active_outbound,
                     stop,
                     wake,
+                    exited,
                     thread: Mutex::new(None),
                 }
             }
@@ -365,6 +451,9 @@ impl WindowDropWorker {
         source_path: PathBuf,
         override_filename: Option<String>,
     ) -> Result<u64, String> {
+        if self.stop.load(Ordering::Acquire) {
+            return Err("窗口拖放工作线程已关闭".to_string());
+        }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let cmd = WorkerCmd::StartSend {
             direction,
@@ -376,7 +465,7 @@ impl WindowDropWorker {
             reply: Some(reply_tx),
         };
         self.send_cmd_bounded(cmd, CMD_ENQUEUE_TIMEOUT)?;
-        match reply_rx.recv_timeout(CMD_REPLY_TIMEOUT) {
+        match self.recv_reply_bounded(reply_rx, CMD_REPLY_TIMEOUT) {
             Ok(res) => res,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 Err("等待窗口拖放工作线程打开源文件超时".to_string())
@@ -395,6 +484,9 @@ impl WindowDropWorker {
         source_path: PathBuf,
         override_filename: Option<String>,
     ) -> Result<(), String> {
+        if self.stop.load(Ordering::Acquire) {
+            return Err("窗口拖放工作线程已关闭".to_string());
+        }
         let cmd = WorkerCmd::StartSend {
             direction,
             window_id,
@@ -423,6 +515,9 @@ impl WindowDropWorker {
 
     /// 由控制端 UI 线程取消指定 `blob_id` 的在途窗口文件拖放传输并清理临时文件。
     pub fn cancel_transfer(&self, blob_id: u64, reason: impl Into<String>) -> bool {
+        if self.stop.load(Ordering::Acquire) {
+            return false;
+        }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let cmd = WorkerCmd::CancelTransfer {
             blob_id,
@@ -432,12 +527,19 @@ impl WindowDropWorker {
         if self.send_cmd_bounded(cmd, CMD_ENQUEUE_TIMEOUT).is_err() {
             return false;
         }
-        reply_rx.recv_timeout(CMD_REPLY_TIMEOUT).unwrap_or(false)
+        self.recv_reply_bounded(reply_rx, CMD_REPLY_TIMEOUT)
+            .unwrap_or(false)
     }
 
     fn send_cmd_bounded(&self, mut cmd: WorkerCmd, timeout: Duration) -> Result<(), String> {
+        if self.stop.load(Ordering::Acquire) {
+            return Err("窗口拖放工作线程已关闭".to_string());
+        }
         let deadline = Instant::now() + timeout;
         loop {
+            if self.stop.load(Ordering::Acquire) {
+                return Err("窗口拖放工作线程已关闭".to_string());
+            }
             let res = {
                 let guard = self.cmd_tx.lock().unwrap_or_else(|e| e.into_inner());
                 match guard.as_ref() {
@@ -455,6 +557,9 @@ impl WindowDropWorker {
                 }
                 Err(mpsc::TrySendError::Full(returned)) => {
                     self.wake.notify();
+                    if self.stop.load(Ordering::Acquire) {
+                        return Err("窗口拖放工作线程已关闭".to_string());
+                    }
                     let now = Instant::now();
                     if now >= deadline {
                         return Err("窗口拖放工作线程命令队列繁忙，入队超时".to_string());
@@ -462,6 +567,35 @@ impl WindowDropWorker {
                     cmd = returned;
                     let rem = deadline.saturating_duration_since(now);
                     thread::sleep(rem.min(Duration::from_millis(2)));
+                }
+            }
+        }
+    }
+
+    fn recv_reply_bounded<T>(
+        &self,
+        reply_rx: mpsc::Receiver<T>,
+        timeout: Duration,
+    ) -> Result<T, mpsc::RecvTimeoutError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.stop.load(Ordering::Acquire) {
+                return Err(mpsc::RecvTimeoutError::Disconnected);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let slice = remaining.min(CMD_STOP_POLL_SLICE);
+            match reply_rx.recv_timeout(slice) {
+                Ok(val) => return Ok(val),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(mpsc::RecvTimeoutError::Disconnected);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if self.stop.load(Ordering::Acquire) {
+                        return Err(mpsc::RecvTimeoutError::Disconnected);
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(mpsc::RecvTimeoutError::Timeout);
+                    }
                 }
             }
         }
@@ -544,8 +678,13 @@ impl WindowDropWorker {
         self.active_outbound.load(Ordering::Acquire)
     }
 
-    /// 优雅停止后台工作线程并同步 `join()` 回收（幂等；返回前确保全部未完成临时文件已清理）。
+    /// 优雅停止后台工作线程并在默认超时上限内同步 `join()` 回收（幂等；超时后交由后台 reaper 异步回收）。
     pub fn shutdown(&self) {
+        self.shutdown_bounded(WINDOW_DROP_SHUTDOWN_TIMEOUT);
+    }
+
+    /// 在指定超时上限内停止后台工作线程（幂等）；超时仍未退出时交由 `"rc-window-drop-reaper"` 异步回收。
+    pub fn shutdown_bounded(&self, max_wait: Duration) {
         self.stop.store(true, Ordering::Release);
         self.cmd_tx.lock().unwrap_or_else(|e| e.into_inner()).take();
         self.wire_in_tx
@@ -555,7 +694,15 @@ impl WindowDropWorker {
         self.wake.notify();
         let handle = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(h) = handle {
-            let _ = h.join();
+            if self.exited.wait_timeout(max_wait) || h.is_finished() {
+                let _ = h.join();
+            } else {
+                let _ = thread::Builder::new()
+                    .name("rc-window-drop-reaper".to_string())
+                    .spawn(move || {
+                        let _ = h.join();
+                    });
+            }
         }
         self.wire_out_rx
             .lock()
@@ -565,6 +712,21 @@ impl WindowDropWorker {
         self.engine_has_pending_out.store(false, Ordering::Release);
         self.active_inbound.store(0, Ordering::Release);
         self.active_outbound.store(0, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spawn_with_body_for_test(body: impl FnOnce() + Send + 'static) -> Self {
+        let w = Self::spawn(false);
+        w.shutdown();
+        w.stop.store(false, Ordering::Release);
+        *w.exited.exited.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        let exited = Arc::clone(&w.exited);
+        let h = thread::spawn(move || {
+            let _guard = WorkerExitGuard::new(exited);
+            body();
+        });
+        *w.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(h);
+        w
     }
 }
 
@@ -874,16 +1036,16 @@ fn run_worker_loop(
             }
         }
 
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+
         active_inbound.store(engine.active_inbound_count(), Ordering::Release);
         active_outbound.store(engine.active_outbound_count(), Ordering::Release);
         engine_has_pending_out.store(
             !pending_out.is_empty() || engine.has_pending_outbound(),
             Ordering::Release,
         );
-
-        if stop.load(Ordering::Acquire) {
-            break;
-        }
 
         let has_more_work = cancel_epoch.load(Ordering::Acquire) != worker_epoch
             || !deferred_in.is_empty()

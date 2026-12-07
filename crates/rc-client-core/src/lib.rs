@@ -15,6 +15,7 @@ pub mod codec_selector;
 pub mod config_paths;
 pub mod debug_log;
 pub mod display_ctrl;
+pub(crate) mod dns;
 pub mod generated;
 pub mod host_bridge;
 pub mod hud;

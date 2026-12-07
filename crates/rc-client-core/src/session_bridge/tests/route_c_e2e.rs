@@ -1104,6 +1104,7 @@ fn relay_to_tcp_p2p_to_udp_p2p_lossless_hot_switch_and_notify_network_changed() 
         upgrade_surface: Arc::new(Mutex::new(None)),
         external_network_gen: Arc::clone(&ext_net_gen),
         window_shared: Arc::new(crate::session_bridge::window_mode::WindowBridgeShared::new()),
+        session_exited: None,
         thread: None,
     };
 

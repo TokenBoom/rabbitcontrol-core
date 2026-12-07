@@ -19,13 +19,46 @@ use super::wire::{
 
 const MAX_FONT_CHUNKS_PER_POLL: usize = 4;
 
-enum HostFontJob {
-    CatalogScanned(Arc<FontCatalog>),
+pub(super) enum HostFontJob {
+    CatalogScanned(Option<Arc<FontCatalog>>),
     FontLoaded {
+        job_seq: u64,
         req_id: u32,
         font_id: String,
         result: Result<(TerminalFontInfo, String, Vec<u8>), String>,
     },
+}
+
+struct FontScanUnwindGuard {
+    tx: Option<mpsc::Sender<HostFontJob>>,
+}
+
+impl Drop for FontScanUnwindGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(HostFontJob::CatalogScanned(None));
+        }
+    }
+}
+
+struct FontLoadUnwindGuard {
+    tx: Option<mpsc::Sender<HostFontJob>>,
+    job_seq: u64,
+    req_id: u32,
+    font_id: String,
+}
+
+impl Drop for FontLoadUnwindGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(HostFontJob::FontLoaded {
+                job_seq: self.job_seq,
+                req_id: self.req_id,
+                font_id: std::mem::take(&mut self.font_id),
+                result: Err("字体加载线程异常终止".to_string()),
+            });
+        }
+    }
 }
 
 struct HostFontStream {
@@ -41,12 +74,15 @@ struct HostFontStream {
 pub struct TerminalHostEngine {
     pub(super) outgoing: VecDeque<Vec<u8>>,
     pub(super) deferred_ctrl: VecDeque<Vec<u8>>,
-    font_catalog: Option<Arc<FontCatalog>>,
-    font_scan_in_flight: bool,
-    list_fonts_pending: bool,
-    latest_font_req_id: Option<u32>,
+    pub(super) font_catalog: Option<Arc<FontCatalog>>,
+    pub(super) font_scan_in_flight: bool,
+    pub(super) font_load_in_flight: bool,
+    pub(super) list_fonts_pending: bool,
+    next_font_job_seq: u64,
+    pub(super) latest_font_job_seq: Option<u64>,
+    pub(super) pending_font_fetch: Option<(u64, u32, String)>,
     active_font_stream: Option<HostFontStream>,
-    font_jobs_tx: mpsc::Sender<HostFontJob>,
+    pub(super) font_jobs_tx: mpsc::Sender<HostFontJob>,
     font_jobs_rx: mpsc::Receiver<HostFontJob>,
     #[cfg(unix)]
     next_term_id: u32,
@@ -73,8 +109,11 @@ impl TerminalHostEngine {
             deferred_ctrl: VecDeque::new(),
             font_catalog: None,
             font_scan_in_flight: false,
+            font_load_in_flight: false,
             list_fonts_pending: false,
-            latest_font_req_id: None,
+            next_font_job_seq: 1,
+            latest_font_job_seq: None,
+            pending_font_fetch: None,
             active_font_stream: None,
             font_jobs_tx,
             font_jobs_rx,
@@ -186,6 +225,25 @@ impl TerminalHostEngine {
                 self.next_session_seq = 1;
             }
         }
+        // 仅在无在线字体请求时排空后台字体作业，避免窃取在线会话回包同时及时释放已脱离会话的旧字体缓冲。
+        if self.latest_font_job_seq.is_none()
+            && !self.list_fonts_pending
+            && self.pending_font_fetch.is_none()
+        {
+            while let Ok(job) = self.font_jobs_rx.try_recv() {
+                match job {
+                    HostFontJob::CatalogScanned(maybe_cat) => {
+                        self.font_scan_in_flight = false;
+                        if let Some(cat) = maybe_cat {
+                            self.font_catalog = Some(cat);
+                        }
+                    }
+                    HostFontJob::FontLoaded { .. } => {
+                        self.font_load_in_flight = false;
+                    }
+                }
+            }
+        }
     }
 
     /// 脱离所有当前附着的前端视图并清空待发下行队列，同时保持所有后台 PTY 持续运行。
@@ -197,6 +255,102 @@ impl TerminalHostEngine {
         self.outgoing.clear();
         self.deferred_ctrl.clear();
         self.active_font_stream = None;
+        self.list_fonts_pending = false;
+        self.latest_font_job_seq = None;
+        self.pending_font_fetch = None;
+    }
+
+    fn start_font_scan_if_needed(&mut self) -> bool {
+        if self.font_scan_in_flight {
+            return true;
+        }
+        let tx = self.font_jobs_tx.clone();
+        match std::thread::Builder::new()
+            .name("rc-term-font-scan".to_string())
+            .spawn(move || {
+                let mut guard = FontScanUnwindGuard { tx: Some(tx) };
+                let cat = Arc::new(FontCatalog::scan_system());
+                if let Some(tx) = guard.tx.take() {
+                    let _ = tx.send(HostFontJob::CatalogScanned(Some(cat)));
+                }
+            }) {
+            Ok(_) => {
+                self.font_scan_in_flight = true;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn maybe_start_pending_font_load(&mut self) {
+        if self.font_load_in_flight || self.pending_font_fetch.is_none() {
+            return;
+        }
+        let Some(cat) = self.font_catalog.clone() else {
+            if !self.start_font_scan_if_needed() {
+                if let Some((job_seq, req_id, font_id)) = self.pending_font_fetch.take() {
+                    if self.latest_font_job_seq == Some(job_seq) {
+                        self.latest_font_job_seq = None;
+                        self.enqueue_reliable_ctrl(&TerminalWireMsg::FetchFontMeta {
+                            req_id,
+                            font_id,
+                            family: String::new(),
+                            format: String::new(),
+                            total_bytes: 0,
+                            ok: false,
+                            error: Some("无法启动系统字体扫描线程".to_string()),
+                        });
+                    }
+                }
+            }
+            return;
+        };
+
+        let Some((job_seq, req_id, font_id)) = self.pending_font_fetch.take() else {
+            return;
+        };
+        if self.latest_font_job_seq != Some(job_seq) {
+            return;
+        }
+        let tx = self.font_jobs_tx.clone();
+        let thread_font_id = font_id.clone();
+        match std::thread::Builder::new()
+            .name("rc-term-font-load".to_string())
+            .spawn(move || {
+                let mut guard = FontLoadUnwindGuard {
+                    tx: Some(tx),
+                    job_seq,
+                    req_id,
+                    font_id: thread_font_id.clone(),
+                };
+                let result = cat.load_font_bytes(&thread_font_id);
+                if let Some(tx) = guard.tx.take() {
+                    let _ = tx.send(HostFontJob::FontLoaded {
+                        job_seq,
+                        req_id,
+                        font_id: thread_font_id,
+                        result,
+                    });
+                }
+            }) {
+            Ok(_) => {
+                self.font_load_in_flight = true;
+            }
+            Err(e) => {
+                if self.latest_font_job_seq == Some(job_seq) {
+                    self.latest_font_job_seq = None;
+                    self.enqueue_reliable_ctrl(&TerminalWireMsg::FetchFontMeta {
+                        req_id,
+                        font_id,
+                        family: String::new(),
+                        format: String::new(),
+                        total_bytes: 0,
+                        ok: false,
+                        error: Some(format!("无法启动字体加载线程: {e}")),
+                    });
+                }
+            }
+        }
     }
 
     fn handle_list_fonts(&mut self) {
@@ -205,18 +359,12 @@ impl TerminalHostEngine {
             self.enqueue_reliable_ctrl(&TerminalWireMsg::ListFontsResp { fonts });
             return;
         }
-        self.list_fonts_pending = true;
-        if self.font_scan_in_flight {
-            return;
+        if self.start_font_scan_if_needed() {
+            self.list_fonts_pending = true;
+        } else {
+            self.list_fonts_pending = false;
+            self.enqueue_reliable_ctrl(&TerminalWireMsg::ListFontsResp { fonts: Vec::new() });
         }
-        self.font_scan_in_flight = true;
-        let tx = self.font_jobs_tx.clone();
-        let _ = std::thread::Builder::new()
-            .name("rc-term-font-scan".to_string())
-            .spawn(move || {
-                let cat = Arc::new(FontCatalog::scan_system());
-                let _ = tx.send(HostFontJob::CatalogScanned(cat));
-            });
     }
 
     fn handle_fetch_font(&mut self, req_id: u32, font_id: String) {
@@ -232,51 +380,75 @@ impl TerminalHostEngine {
             });
             return;
         }
-        self.latest_font_req_id = Some(req_id);
+        let job_seq = self.next_font_job_seq;
+        self.next_font_job_seq = self.next_font_job_seq.saturating_add(1).max(1);
+        self.latest_font_job_seq = Some(job_seq);
         self.active_font_stream = None;
-        let tx = self.font_jobs_tx.clone();
-        let cached = self.font_catalog.clone();
-        let _ = std::thread::Builder::new()
-            .name("rc-term-font-load".to_string())
-            .spawn(move || {
-                let cat = match cached {
-                    Some(c) => c,
-                    None => {
-                        let scanned = Arc::new(FontCatalog::scan_system());
-                        let _ = tx.send(HostFontJob::CatalogScanned(scanned.clone()));
-                        scanned
-                    }
-                };
-                let result = cat.load_font_bytes(&font_id);
-                let _ = tx.send(HostFontJob::FontLoaded {
-                    req_id,
-                    font_id,
-                    result,
-                });
-            });
+        self.pending_font_fetch = Some((job_seq, req_id, font_id));
+        self.maybe_start_pending_font_load();
     }
 
     fn drain_font_jobs_and_stream(&mut self) {
         while let Ok(job) = self.font_jobs_rx.try_recv() {
             match job {
-                HostFontJob::CatalogScanned(cat) => {
+                HostFontJob::CatalogScanned(maybe_cat) => {
                     self.font_scan_in_flight = false;
-                    self.font_catalog = Some(cat.clone());
-                    if self.list_fonts_pending {
-                        self.list_fonts_pending = false;
-                        self.enqueue_reliable_ctrl(&TerminalWireMsg::ListFontsResp {
-                            fonts: cat.list(),
-                        });
+                    match maybe_cat {
+                        Some(cat) => {
+                            self.font_catalog = Some(cat.clone());
+                            if self.list_fonts_pending {
+                                self.list_fonts_pending = false;
+                                self.enqueue_reliable_ctrl(&TerminalWireMsg::ListFontsResp {
+                                    fonts: cat.list(),
+                                });
+                            }
+                        }
+                        None => {
+                            if self.list_fonts_pending {
+                                self.list_fonts_pending = false;
+                                let fonts = self
+                                    .font_catalog
+                                    .as_ref()
+                                    .map(|c| c.list())
+                                    .unwrap_or_default();
+                                self.enqueue_reliable_ctrl(&TerminalWireMsg::ListFontsResp {
+                                    fonts,
+                                });
+                            }
+                            if self.font_catalog.is_none() {
+                                if let Some((job_seq, req_id, font_id)) =
+                                    self.pending_font_fetch.take()
+                                {
+                                    if self.latest_font_job_seq == Some(job_seq) {
+                                        self.latest_font_job_seq = None;
+                                        self.enqueue_reliable_ctrl(
+                                            &TerminalWireMsg::FetchFontMeta {
+                                                req_id,
+                                                font_id,
+                                                family: String::new(),
+                                                format: String::new(),
+                                                total_bytes: 0,
+                                                ok: false,
+                                                error: Some("系统字体目录扫描失败".to_string()),
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 HostFontJob::FontLoaded {
+                    job_seq,
                     req_id,
                     font_id,
                     result,
                 } => {
-                    if self.latest_font_req_id != Some(req_id) {
+                    self.font_load_in_flight = false;
+                    if self.latest_font_job_seq != Some(job_seq) {
                         continue;
                     }
+                    self.latest_font_job_seq = None;
                     match result {
                         Ok((info, format, bytes)) => {
                             let total_bytes = bytes.len() as u64;
@@ -310,6 +482,7 @@ impl TerminalHostEngine {
                 }
             }
         }
+        self.maybe_start_pending_font_load();
 
         // 仅在出站队列半满以下时推送字体分块，确保 PTY 实时输出与控制消息不被阻塞。
         let mut chunks_sent = 0usize;

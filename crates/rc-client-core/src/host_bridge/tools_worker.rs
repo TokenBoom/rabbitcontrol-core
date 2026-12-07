@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex, RwLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -476,14 +476,90 @@ pub(super) fn flush_tool_channel_with_retry<E>(
     flush_tool_channel_with_retry_checked(pending, max_frames, poll_fn, send_fn, |_| false)
 }
 
+/// 被控端文件工作线程停机同步等待上限（防坏挂载点磁盘 syscall 永久阻塞会话析构）。
+pub(super) const FILE_HOST_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
+
+struct WorkerExitSignal {
+    exited: Mutex<bool>,
+    cvar: Condvar,
+}
+
+impl WorkerExitSignal {
+    fn new() -> Self {
+        Self {
+            exited: Mutex::new(false),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn mark_exited(&self) {
+        let mut guard = self.exited.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = true;
+        self.cvar.notify_all();
+    }
+
+    fn wait_timeout(&self, timeout: Duration) -> bool {
+        let mut guard = self.exited.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard {
+            return true;
+        }
+        if timeout.is_zero() {
+            return false;
+        }
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            while !*guard {
+                guard = self.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            return true;
+        };
+        while !*guard {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next_guard, wait_res) = self
+                .cvar
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+            if *guard {
+                return true;
+            }
+            if wait_res.timed_out() {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+struct WorkerExitGuard {
+    signal: Arc<WorkerExitSignal>,
+}
+
+impl WorkerExitGuard {
+    fn new(signal: Arc<WorkerExitSignal>) -> Self {
+        Self { signal }
+    }
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        self.signal.mark_exited();
+    }
+}
+
 /// Host 侧专用文件传输工作线程（H12）：将 `list_local_dir` / `write_all` / `sync_all` (`F_FULLFSYNC`)
 /// 与 `fs::rename` 全部移出 60fps 视频采集/编码主线程，出入站均采用有界通道（容量 64），
-/// 会话结束或权限热关闭析构时立即置位 `cancel`、丢弃 `in_rx` 缓冲帧并回收线程，确保 `FileHostEngine::drop`
+/// 会话结束或权限热关闭析构时立即置位 `cancel`、丢弃 `in_rx` 缓冲帧并有界回收线程，确保 `FileHostEngine::drop`
 /// 及时清理未完成 `.rcpart` 且绝不继续写盘或 `fs::rename` 落盘。
 pub(super) struct FileHostWorker {
     in_tx: Option<mpsc::SyncSender<Vec<u8>>>,
     out_rx: Option<mpsc::Receiver<Vec<u8>>>,
     pub(super) cancel: Arc<AtomicBool>,
+    exited: Arc<WorkerExitSignal>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -491,12 +567,17 @@ impl FileHostWorker {
     pub(super) fn spawn(default_receive_dir: SharedFileTransferDir) -> Self {
         match Self::try_spawn(default_receive_dir) {
             Ok(worker) => worker,
-            Err(_) => Self {
-                in_tx: None,
-                out_rx: None,
-                cancel: Arc::new(AtomicBool::new(true)),
-                thread: None,
-            },
+            Err(_) => {
+                let exited = Arc::new(WorkerExitSignal::new());
+                exited.mark_exited();
+                Self {
+                    in_tx: None,
+                    out_rx: None,
+                    cancel: Arc::new(AtomicBool::new(true)),
+                    exited,
+                    thread: None,
+                }
+            }
         }
     }
 
@@ -504,16 +585,22 @@ impl FileHostWorker {
         let (in_tx, in_rx) = mpsc::sync_channel::<Vec<u8>>(FILE_HOST_WORKER_CHAN_CAP);
         let (out_tx, out_rx) = mpsc::sync_channel::<Vec<u8>>(FILE_HOST_WORKER_CHAN_CAP);
         let cancel = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(WorkerExitSignal::new());
         let t_cancel = Arc::clone(&cancel);
+        let t_exited = Arc::clone(&exited);
         let handle = thread::Builder::new()
             .name("rc-file-host-worker".to_string())
             .spawn(move || {
+                // 必须作为闭包第一个局部变量声明：确保 engine::drop（.rcpart 清理）与通道释放完成后再发退出信号。
+                let _exit_guard = WorkerExitGuard::new(t_exited);
+                let (in_rx, out_tx) = (in_rx, out_tx);
                 let mut applied_dir = default_receive_dir
                     .read()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
-                let mut engine =
-                    FileHostEngine::new().with_default_receive_dir(applied_dir.clone());
+                let mut engine = FileHostEngine::new()
+                    .with_default_receive_dir(applied_dir.clone())
+                    .with_cancel_flag(Arc::clone(&t_cancel));
                 let mut pending_out: VecDeque<Vec<u8>> = VecDeque::new();
                 let sync_receive_dir =
                     |shared: &RwLock<Option<PathBuf>>,
@@ -632,6 +719,7 @@ impl FileHostWorker {
             in_tx: Some(in_tx),
             out_rx: Some(out_rx),
             cancel,
+            exited,
             thread: Some(handle),
         })
     }
@@ -659,15 +747,30 @@ impl FileHostWorker {
         }
         out
     }
-}
-
-impl Drop for FileHostWorker {
-    fn drop(&mut self) {
+    pub(super) fn shutdown_bounded(&mut self, max_wait: Duration) {
         self.cancel.store(true, Ordering::Release);
         self.in_tx.take();
         self.out_rx.take();
         if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+            if self.exited.wait_timeout(max_wait) || handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                let _ = thread::Builder::new()
+                    .name("rc-file-host-reaper".to_string())
+                    .spawn(move || {
+                        let _ = handle.join();
+                    });
+            }
         }
     }
 }
+
+impl Drop for FileHostWorker {
+    fn drop(&mut self) {
+        self.shutdown_bounded(FILE_HOST_SHUTDOWN_TIMEOUT);
+    }
+}
+
+#[cfg(test)]
+#[path = "tools_worker_shutdown_tests.rs"]
+mod shutdown_tests;

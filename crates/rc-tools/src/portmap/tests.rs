@@ -428,3 +428,274 @@ fn add_rule_with_enabled_false_does_not_bind_local_port() {
         rebound.err()
     );
 }
+
+#[test]
+fn accept_error_classification_distinguishes_transient_poll_and_fatal() {
+    use std::io::{Error, ErrorKind};
+
+    for kind in [
+        ErrorKind::ConnectionAborted,
+        ErrorKind::ConnectionReset,
+        ErrorKind::ConnectionRefused,
+        ErrorKind::TimedOut,
+    ] {
+        assert!(
+            is_transient_accept_error(&Error::from(kind)),
+            "expected {kind:?} to be transient"
+        );
+    }
+
+    // WouldBlock 与 Interrupted 由主循环前置分支单独处理，不归入退避类暂时性错误。
+    assert!(!is_transient_accept_error(&Error::from(
+        ErrorKind::WouldBlock
+    )));
+    assert!(!is_transient_accept_error(&Error::from(
+        ErrorKind::Interrupted
+    )));
+    assert!(!is_transient_accept_error(&Error::from(
+        ErrorKind::InvalidInput
+    )));
+    assert!(!is_transient_accept_error(&Error::from(
+        ErrorKind::PermissionDenied
+    )));
+
+    #[cfg(unix)]
+    {
+        for code in [
+            libc::EMFILE,
+            libc::ENFILE,
+            libc::ENOBUFS,
+            libc::ENOMEM,
+            libc::ECONNABORTED,
+            libc::ECONNRESET,
+            libc::EPROTO,
+        ] {
+            assert!(
+                is_transient_accept_error(&Error::from_raw_os_error(code)),
+                "expected unix errno {code} to be transient"
+            );
+        }
+        assert!(!is_transient_accept_error(&Error::from_raw_os_error(
+            libc::EBADF
+        )));
+        assert!(!is_transient_accept_error(&Error::from_raw_os_error(
+            libc::EINVAL
+        )));
+    }
+}
+
+#[test]
+fn listener_loop_backs_off_on_transient_errors_and_recovers_on_ok() {
+    use std::io::{Error, ErrorKind};
+
+    let (tx, rx) = mpsc::sync_channel::<ClientListenerEvent>(8);
+    let listener_errors = Arc::new(Mutex::new(Vec::<(u64, String)>::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    // 准备一个真实回环连接用于 Ok(stream) 恢复测试。
+    let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = srv.local_addr().unwrap().port();
+    let _cli = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let (accepted_stream, _) = srv.accept().unwrap();
+    let mut ok_stream = Some(accepted_stream);
+
+    let mut step = 0usize;
+    let mut recorded_sleeps: Vec<Duration> = Vec::new();
+    let stop_for_cb = Arc::clone(&stop);
+
+    run_listener_loop_with_sleeper(
+        || {
+            let cur = step;
+            step += 1;
+            match cur {
+                // 0..2: WouldBlock（固定 5ms，不递增退避）
+                0 | 1 => Err(Error::from(ErrorKind::WouldBlock)),
+                // 2..4: Interrupted（立即 continue，不递增退避，不睡眠）
+                2 | 3 => Err(Error::from(ErrorKind::Interrupted)),
+                // 4: 第 1 次暂时性错误 -> 睡 initial(20ms)，退避升至 40ms
+                4 => Err(Error::from(ErrorKind::ConnectionAborted)),
+                // 5: 第 2 次暂时性错误 -> 睡 40ms，退避升至 60ms(cap)
+                5 => Err(Error::from(ErrorKind::ConnectionReset)),
+                // 6: 恢复 Ok(stream) -> 复位退避至 initial(20ms)
+                6 => Ok(ok_stream.take().unwrap()),
+                // 7: 再次暂时性错误 -> 应严格复位回 initial(20ms) 而非 cap(60ms)
+                7 => Err(Error::from(ErrorKind::TimedOut)),
+                // 8: 停止循环（返回 Interrupted 避免额外睡眠）
+                _ => {
+                    stop_for_cb.store(true, Ordering::Release);
+                    Err(Error::from(ErrorKind::Interrupted))
+                }
+            }
+        },
+        &tx,
+        &listener_errors,
+        42,
+        &stop,
+        (Duration::from_millis(20), Duration::from_millis(60)),
+        |_stop, dur| recorded_sleeps.push(dur),
+    );
+
+    // 确认无致命错误上报，且成功投递了 Accepted 事件。
+    assert!(listener_errors.lock().unwrap().is_empty());
+    match rx.try_recv().unwrap() {
+        ClientListenerEvent::Accepted { rule_id, .. } => assert_eq!(rule_id, 42),
+    }
+    assert_eq!(
+        recorded_sleeps,
+        vec![
+            LISTENER_POLL_INTERVAL,
+            LISTENER_POLL_INTERVAL,
+            Duration::from_millis(20),
+            Duration::from_millis(40),
+            Duration::from_millis(20),
+        ],
+        "recorded sleep sequence must prove fixed WouldBlock poll, zero-sleep Interrupted, exponential backoff, and Ok reset"
+    );
+}
+
+#[test]
+fn listener_loop_stop_and_join_is_fast_during_long_backoff() {
+    use std::io::{Error, ErrorKind};
+
+    let (tx, _rx) = mpsc::sync_channel::<ClientListenerEvent>(4);
+    let listener_errors = Arc::new(Mutex::new(Vec::<(u64, String)>::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let l_stop = Arc::clone(&stop);
+    let l_errors = Arc::clone(&listener_errors);
+    let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+
+    let handle = thread::spawn(move || {
+        run_listener_loop_with_backoff(
+            || {
+                let _ = entered_tx.try_send(());
+                Err(Error::from(ErrorKind::ConnectionAborted))
+            },
+            &tx,
+            &l_errors,
+            7,
+            &l_stop,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+    });
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("listener loop must enter accept before stop");
+    let t0 = Instant::now();
+    stop.store(true, Ordering::Release);
+    handle.join().unwrap();
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "stop_and_join during 5s backoff took too long: {elapsed:?}"
+    );
+    assert!(listener_errors.lock().unwrap().is_empty());
+}
+
+fn alloc_isolated_test_port() -> u16 {
+    use std::sync::atomic::AtomicU16;
+    static NEXT_PORT: AtomicU16 = AtomicU16::new(0);
+    let _ = NEXT_PORT.compare_exchange(
+        0,
+        23_000 + (std::process::id() % 4_000) as u16,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+    for _ in 0..256 {
+        let candidate = NEXT_PORT.fetch_add(1, Ordering::AcqRel);
+        if (10_000..32_000).contains(&candidate) {
+            if let Ok(probe) = TcpListener::bind(("127.0.0.1", candidate)) {
+                let port = probe.local_addr().unwrap().port();
+                drop(probe);
+                return port;
+            }
+        }
+    }
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    port
+}
+
+#[test]
+fn fatal_listener_error_transitions_rule_to_fail_under_backpressure_and_recovers_on_reenable() {
+    use std::io::{Error, ErrorKind};
+
+    let mut client = PortMapClientEngine::new();
+    let port = alloc_isolated_test_port();
+
+    let rule = client
+        .add_rule(
+            "fatal-test".to_string(),
+            port,
+            "127.0.0.1".to_string(),
+            8080,
+        )
+        .unwrap();
+    assert_eq!(rule.status, PortMapStatus::Ok);
+
+    // 塞满 outgoing 至 MAX_OUTGOING_FRAMES，验证致命错误不受背压阻挡。
+    for _ in 0..MAX_OUTGOING_FRAMES {
+        client.outgoing.push_back(vec![1, 2, 3]);
+    }
+
+    // 经 run_listener_loop_with_backoff 触发致命错误并写入共享 listener_errors。
+    let (dummy_tx, _dummy_rx) = mpsc::sync_channel::<ClientListenerEvent>(4);
+    let stop = AtomicBool::new(false);
+    run_listener_loop_with_backoff(
+        || Err(Error::new(ErrorKind::InvalidInput, "bad listener fd")),
+        &dummy_tx,
+        &client.listener_errors,
+        rule.id,
+        &stop,
+        Duration::from_millis(10),
+        Duration::from_millis(50),
+    );
+
+    let changed = client.drain_internal_events();
+    assert!(changed, "fatal listener error must mark snapshot changed");
+    let snap = client.list_rules().into_iter().next().unwrap();
+    assert_eq!(snap.status, PortMapStatus::Fail);
+    assert!(
+        snap.error
+            .as_deref()
+            .is_some_and(|e| e.contains("bad listener fd")),
+        "unexpected error: {:?}",
+        snap.error
+    );
+
+    // 禁用前的 listener 已被 stop_and_join 清理并释放端口，重新启用必须能成功恢复 Ok 状态。
+    let recovered = client.set_rule_enabled(rule.id, true).unwrap();
+    assert_eq!(recovered.status, PortMapStatus::Ok);
+    assert_eq!(recovered.error, None);
+    let _conn = TcpStream::connect(("127.0.0.1", port))
+        .expect("re-enabled listener must accept new connections");
+}
+
+#[test]
+fn stale_listener_error_is_discarded_on_disable_and_reenable() {
+    let mut client = PortMapClientEngine::new();
+    let port = alloc_isolated_test_port();
+
+    let rule = client
+        .add_rule("stale-err".to_string(), port, "127.0.0.1".to_string(), 8081)
+        .unwrap();
+    client
+        .listener_errors
+        .lock()
+        .unwrap()
+        .push((rule.id, "stale fatal error".to_string()));
+
+    let _ = client.set_rule_enabled(rule.id, false).unwrap();
+    let _ = client.set_rule_enabled(rule.id, true).unwrap();
+
+    let changed = client.drain_internal_events();
+    assert!(
+        !changed,
+        "stale fatal error from before disable must be purged"
+    );
+    let snap = client.list_rules().into_iter().next().unwrap();
+    assert_eq!(snap.status, PortMapStatus::Ok);
+    assert_eq!(snap.error, None);
+}

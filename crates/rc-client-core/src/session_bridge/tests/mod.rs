@@ -1,10 +1,12 @@
 mod clipboard_gate;
 mod diagnostics;
 mod display_and_upgrade;
+mod file_worker_shutdown;
 mod lifecycle_and_reconnect;
 mod queues_and_adapters;
 mod route_c_e2e;
 mod routing_and_rtt;
+mod set_stream_coalesce;
 mod still_refine_e2e;
 mod tier_fallback;
 mod tools_and_permissions;

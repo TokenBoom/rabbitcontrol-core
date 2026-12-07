@@ -326,6 +326,7 @@ fn dial_tcp_and_signal_stop_interrupt_promptly_without_waiting_on_writer_lock() 
         wol_relay_history: Mutex::new(VecDeque::new()),
         proxy_override: Mutex::new(None),
         proxy_active: AtomicBool::new(false),
+        unknown_msg_count: AtomicU64::new(0),
         wol_relay_test_sink: Mutex::new(None),
     });
 

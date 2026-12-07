@@ -383,6 +383,17 @@ fn background_maintainer_rotates_expiring_token_and_stops_cleanly() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+fn wipe_local_credentials_if_epoch(mgr: &AuthSessionManager, expected_epoch: u64) -> bool {
+    let auth_path = mgr.auth_path();
+    let cert_mgr = mgr.cert_manager();
+    let Some(_file_lock) =
+        crate::config_paths::acquire_file_lock(&auth_path, mgr.auth_file_lock_timeout())
+    else {
+        return false;
+    };
+    mgr.wipe_local_credentials_if_epoch_at_with_lock_held(&auth_path, &cert_mgr, expected_epoch)
+}
+
 #[test]
 fn wipe_local_credentials_if_epoch_skips_stale_epoch() {
     let dir = temp_test_dir("epoch_wipe");
@@ -408,7 +419,7 @@ fn wipe_local_credentials_if_epoch_skips_stale_epoch() {
     let stale_epoch = mgr.session_epoch.load(Ordering::Acquire);
     mgr.session_epoch.fetch_add(1, Ordering::AcqRel);
 
-    assert!(!mgr.wipe_local_credentials_if_epoch(stale_epoch));
+    assert!(!wipe_local_credentials_if_epoch(&mgr, stale_epoch));
     assert!(mgr.current_session().is_some());
 
     let new_login: AuthTokenResponse = serde_json::from_value(serde_json::json!({
@@ -446,7 +457,7 @@ fn wipe_local_credentials_if_epoch_skips_stale_epoch() {
     ));
 
     let current_epoch = mgr.session_epoch.load(Ordering::Acquire);
-    assert!(mgr.wipe_local_credentials_if_epoch(current_epoch));
+    assert!(wipe_local_credentials_if_epoch(&mgr, current_epoch));
     assert!(mgr.current_session().is_none());
 
     let _ = fs::remove_dir_all(&dir);
@@ -862,6 +873,142 @@ fn maintainer_recovers_expired_access_token_after_initial_offline_startup() {
     let sess = mgr.current_session().expect("session recovered");
     assert_eq!(sess.access_token, "acc-recovered");
     assert_eq!(sess.refresh_token, "ref-recovered");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn held_auth_file_lock_fails_closed_without_refresh_http_write_or_wipe() {
+    assert_eq!(
+        super::super::session_manager::AUTH_FILE_LOCK_TIMEOUT,
+        Duration::from_secs(20),
+        "生产环境认证文件锁超时必须大于单次 HTTP 5s+10s=15s"
+    );
+
+    let dir = temp_test_dir("auth_lock_fail_closed");
+    let auth_path = dir.join("auth.json");
+    let cert_mgr = Arc::new(CertManager::load_or_init(dir.join("certs")).unwrap());
+
+    let refresh_hits = Arc::new(AtomicUsize::new(0));
+    let refresh_hits_srv = Arc::clone(&refresh_hits);
+    let server = spawn_mock_server(None, move |_, _, _, _| {
+        refresh_hits_srv.fetch_add(1, Ordering::SeqCst);
+        (
+            200,
+            false,
+            br#"{"access_token":"acc-new","refresh_token":"ref-new","expires_in_sec":900}"#
+                .to_vec(),
+        )
+    });
+
+    let cfg = ServerConfig {
+        enabled: true,
+        server_host: "127.0.0.1".to_string(),
+        api_port: server.port,
+        use_https: false,
+        ..ServerConfig::default()
+    };
+    let stored = StoredAuthSession {
+        user_id: "u1".to_string(),
+        email: "u1@example.com".to_string(),
+        display_name: "U1".to_string(),
+        role: "user".to_string(),
+        must_change_password: false,
+        access_token: "acc-orig".to_string(),
+        refresh_token: "ref-orig".to_string(),
+        access_expires_at_unix_sec: 1_700_000_900,
+        server_host: "127.0.0.1".to_string(),
+        api_port: server.port,
+    };
+    save_auth_session(&auth_path, &stored).unwrap();
+
+    let clock = Arc::new(AtomicU64::new(1_700_000_000));
+    let clock_cb = Arc::clone(&clock);
+    let mgr = AuthSessionManager::new(cfg.clone(), auth_path.clone(), Arc::clone(&cert_mgr))
+        .with_clock(Arc::new(move || clock_cb.load(Ordering::SeqCst)))
+        .with_file_lock_timeout(Duration::from_millis(60));
+    mgr.restore_on_startup().unwrap();
+
+    // 模拟另一进程（如 rc-daemon）正持有 auth.json.lock。
+    let held_lock = crate::config_paths::acquire_file_lock(&auth_path, Duration::from_millis(200))
+        .expect("测试必须成功预占 auth.json.lock");
+
+    let start = Instant::now();
+
+    // 1) perform_refresh_locked（经 ensure_valid_access_token）：必须 fail-closed 返回 Network，
+    //    绝不发 HTTP /refresh，绝不清内存态或磁盘凭据。
+    clock.store(1_700_000_800, Ordering::SeqCst);
+    let err = mgr.ensure_valid_access_token().unwrap_err();
+    assert!(
+        matches!(err, AuthClientError::Network(_)),
+        "拿不到锁时刷新应返回 Network，实际：{err:?}"
+    );
+    assert_eq!(refresh_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        mgr.current_session().unwrap().access_token,
+        "acc-orig",
+        "拿不到锁绝不能清空内存登录态"
+    );
+    assert_eq!(
+        load_auth_session(&auth_path).unwrap().refresh_token,
+        "ref-orig",
+        "拿不到锁绝不能改动或删除磁盘 auth.json"
+    );
+
+    // 2) restore_on_startup_locked（新实例重启恢复，且令牌临期）：同样必须 fail-closed 且 0 HTTP。
+    let mgr_restore =
+        AuthSessionManager::new(cfg.clone(), auth_path.clone(), Arc::clone(&cert_mgr))
+            .with_clock(Arc::new(|| 1_700_000_800))
+            .with_file_lock_timeout(Duration::from_millis(60));
+    let err_restore = mgr_restore.restore_on_startup().unwrap_err();
+    assert!(
+        matches!(err_restore, AuthClientError::Network(_)),
+        "拿不到锁时启动恢复应返回 Network，实际：{err_restore:?}"
+    );
+    assert_eq!(refresh_hits.load(Ordering::SeqCst), 0);
+    assert!(mgr_restore.current_session().is_none());
+    assert_eq!(
+        load_auth_session(&auth_path).unwrap().refresh_token,
+        "ref-orig"
+    );
+
+    // 3) persist_token_response：拿不到锁必须 fail-closed，不写磁盘也不改内存态。
+    let resp: AuthTokenResponse = serde_json::from_value(serde_json::json!({
+        "access_token": "acc-overwrite",
+        "refresh_token": "ref-overwrite",
+        "expires_in_sec": 900
+    }))
+    .unwrap();
+    let err_persist = mgr
+        .persist_token_response(&cfg, resp, Some(&stored), None)
+        .unwrap_err();
+    assert!(
+        matches!(err_persist, AuthClientError::Network(_)),
+        "拿不到锁时写盘应返回 Network，实际：{err_persist:?}"
+    );
+    assert_eq!(
+        load_auth_session(&auth_path).unwrap().refresh_token,
+        "ref-orig"
+    );
+    assert_eq!(mgr.current_session().unwrap().access_token, "acc-orig");
+
+    // 4) wipe_local_credentials_if_epoch：拿不到锁应返回 false 且不清凭据。
+    let epoch = mgr.session_epoch.load(Ordering::Acquire);
+    assert!(!wipe_local_credentials_if_epoch(&mgr, epoch));
+    assert!(mgr.current_session().is_some());
+    assert!(auth_path.exists());
+
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "锁失败单测应快速返回，实际耗时 {:?}",
+        start.elapsed()
+    );
+
+    // 5) 释放锁后刷新立即恢复成功。
+    drop(held_lock);
+    let refreshed = mgr.ensure_valid_access_token().unwrap();
+    assert_eq!(refreshed, "acc-new");
+    assert_eq!(refresh_hits.load(Ordering::SeqCst), 1);
 
     let _ = fs::remove_dir_all(&dir);
 }
