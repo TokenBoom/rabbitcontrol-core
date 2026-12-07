@@ -330,6 +330,7 @@ pub(super) struct HostWindowStream {
     pub(super) pipeline: HostPipeline,
     pub(super) width: u32,
     pub(super) height: u32,
+    pub(super) last_synced_capture_res_gen: u64,
     pub(super) is_floating_popover: bool,
     pub(super) current_bitrate_bps: u32,
     pub(super) last_active_us: Option<u32>,
@@ -617,6 +618,7 @@ impl HostSession {
             pipeline,
             width: cfg.resolution.width,
             height: cfg.resolution.height,
+            last_synced_capture_res_gen: 0,
             is_floating_popover: cfg.is_floating_popover,
             current_bitrate_bps: init_bps,
             last_active_us: None,
@@ -934,6 +936,7 @@ impl HostSession {
         let now_u32 = (self.clock)();
         let mut failed_streams: Vec<u8> = Vec::new();
         let mut bitrate_dirty = false;
+        let mut area_changed = false;
 
         for stream_id in stream_ids {
             let stream_idr_bytes = self
@@ -1000,7 +1003,20 @@ impl HostSession {
                 ws.pipeline.set_max_packet_payload(effective_payload);
                 ws.pipeline.set_fec_loss_rate(effective_fec_loss);
                 ws.pipeline.set_tx_queue_congested(stream_tx_congested);
-                ws.pipeline.tick(now_u32)
+                let res = ws.pipeline.tick(now_u32);
+                if let Some((res_gen, live_res)) = ws.pipeline.live_capture_resolution_with_gen() {
+                    if res_gen != ws.last_synced_capture_res_gen {
+                        ws.last_synced_capture_res_gen = res_gen;
+                        let next_w = live_res.width.max(1);
+                        let next_h = live_res.height.max(1);
+                        if ws.width != next_w || ws.height != next_h {
+                            ws.width = next_w;
+                            ws.height = next_h;
+                            area_changed = true;
+                        }
+                    }
+                }
+                res
             };
 
             match tick_res {
@@ -1126,7 +1142,7 @@ impl HostSession {
             let periodic_due = self.last_window_rebalance_us.is_none_or(|last| {
                 now_u32.wrapping_sub(last) >= WINDOW_BITRATE_REBALANCE_INTERVAL_US
             });
-            if bitrate_dirty || periodic_due {
+            if bitrate_dirty || area_changed || periodic_due {
                 self.rebalance_window_bitrates(now_u32, bitrate_dirty);
             }
         }

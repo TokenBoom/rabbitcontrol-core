@@ -845,3 +845,54 @@ fn window_display_scheme_pref_roundtrips_and_sanitizes() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn per_device_window_display_scheme_roundtrips_normalizes_and_bounds() {
+    let dir = temp_test_dir("per-device-window-scheme");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("prefs.json");
+
+    let mut prefs = AppPrefs::default();
+    assert_eq!(prefs.window_display_scheme_for_device("123 456 789"), None);
+    assert!(prefs.set_window_display_scheme_for_device("123-456-789", "virtual_display"));
+    assert!(
+        !prefs.set_window_display_scheme_for_device("123 456 789", "virtual-display"),
+        "同一设备相同归一化方案再次写入应幂等返回 false"
+    );
+    assert!(prefs.set_window_display_scheme_for_device("  MacBook-Pro.local  ", "physical_screen"));
+    assert!(!prefs.set_window_display_scheme_for_device("   ", "virtual_display"));
+
+    assert_eq!(
+        prefs.window_display_scheme_for_device("123456789"),
+        Some("virtual_display")
+    );
+    assert_eq!(
+        prefs.window_display_scheme_for_device("macbook-pro.local"),
+        Some("physical_screen")
+    );
+    assert_eq!(prefs.window_display_scheme, "physical_screen");
+
+    save_to_path(&path, &prefs).unwrap();
+    let loaded = load_from_path(&path);
+    assert_eq!(
+        loaded.window_display_scheme_for_device("123 456 789"),
+        Some("virtual_display")
+    );
+    assert_eq!(
+        loaded.window_display_scheme_for_device("MACBOOK-PRO.LOCAL"),
+        Some("physical_screen")
+    );
+
+    // 超过 MAX_DEVICE_WINDOW_DISPLAY_SCHEMES 上限时保持严格有界。
+    let mut bounded = AppPrefs::default();
+    for idx in 0..(MAX_DEVICE_WINDOW_DISPLAY_SCHEMES + 10) {
+        assert!(bounded
+            .set_window_display_scheme_for_device(&format!("dev-{idx:03}"), "virtual_display"));
+    }
+    assert_eq!(
+        bounded.device_window_display_schemes.len(),
+        MAX_DEVICE_WINDOW_DISPLAY_SCHEMES
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

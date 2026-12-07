@@ -270,12 +270,18 @@ pub struct AppPrefs {
     /// 是否开启 1 秒帧级对账与网络调试日志输出（默认 `false`，关闭时零文件 I/O 开销）。
     #[serde(default)]
     pub debug_log_enabled: bool,
-    /// 单应用窗口模式采集显示方案偏好（`"physical_screen"` | `"virtual_display"`，默认 `"physical_screen"`）。
+    /// 单应用窗口模式采集显示方案偏好（`"physical_screen"` | `"virtual_display"`，默认 `"physical_screen"`；作为按设备偏好的兜底值）。
     #[serde(
         default = "default_window_display_scheme",
         deserialize_with = "deserialize_window_display_scheme"
     )]
     pub window_display_scheme: String,
+    /// 按设备标识持久化的单应用窗口模式采集显示方案偏好（`device_key -> "physical_screen" | "virtual_display"`，上限 64 台设备）。
+    #[serde(
+        default,
+        deserialize_with = "deserialize_device_window_display_schemes"
+    )]
+    pub device_window_display_schemes: BTreeMap<String, String>,
 }
 
 fn default_upnp_enabled() -> bool {
@@ -365,6 +371,91 @@ where
     }
 }
 
+/// 按设备持久化单应用显示方案偏好的最大设备条目数（防止长期积累导致 prefs.json 无界膨胀）。
+pub const MAX_DEVICE_WINDOW_DISPLAY_SCHEMES: usize = 64;
+
+/// 归一化按设备持久化的设备键（去首尾空白并转小写，拒绝空串、超长 `> 256` 字符或含控制字符的异常键）。
+pub fn normalize_device_window_scheme_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 256 || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let digits: String = trimmed
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect();
+    if digits.len() == 9
+        && digits.as_bytes()[0].is_ascii_digit()
+        && digits.as_bytes()[0] != b'0'
+        && digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some(digits);
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+fn deserialize_device_window_display_schemes<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    let mut out = BTreeMap::new();
+    if let serde_json::Value::Object(map) = val {
+        for (raw_key, raw_val) in map {
+            if out.len() >= MAX_DEVICE_WINDOW_DISPLAY_SCHEMES {
+                break;
+            }
+            let Some(key) = normalize_device_window_scheme_key(&raw_key) else {
+                continue;
+            };
+            if let serde_json::Value::String(scheme) = raw_val {
+                out.insert(key, normalize_window_display_scheme(&scheme).to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
+impl AppPrefs {
+    /// 查询指定设备持久化的单应用窗口模式采集显示方案（未单独设置时返回 `None`，由调用方回退 `window_display_scheme`）。
+    pub fn window_display_scheme_for_device(&self, device_key: &str) -> Option<&str> {
+        let key = normalize_device_window_scheme_key(device_key)?;
+        self.device_window_display_schemes
+            .get(&key)
+            .map(String::as_str)
+    }
+
+    /// 写入指定设备的单应用窗口模式采集显示方案（规范化键值，超上限时按字典序淘汰首项，仅实际变化时返回 `true`）。
+    pub fn set_window_display_scheme_for_device(&mut self, device_key: &str, scheme: &str) -> bool {
+        let Some(key) = normalize_device_window_scheme_key(device_key) else {
+            return false;
+        };
+        let normalized = normalize_window_display_scheme(scheme);
+        if self
+            .device_window_display_schemes
+            .get(&key)
+            .is_some_and(|prev| prev == normalized)
+        {
+            return false;
+        }
+        if !self.device_window_display_schemes.contains_key(&key) {
+            while self.device_window_display_schemes.len() >= MAX_DEVICE_WINDOW_DISPLAY_SCHEMES {
+                if let Some(first_key) = self.device_window_display_schemes.keys().next().cloned() {
+                    self.device_window_display_schemes.remove(&first_key);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.device_window_display_schemes
+            .insert(key, normalized.to_string());
+        true
+    }
+}
+
 pub(super) fn default_bitrate_preset() -> String {
     DEFAULT_BITRATE_PRESET.to_string()
 }
@@ -442,6 +533,7 @@ impl Default for AppPrefs {
             keep_awake_mode: default_keep_awake_mode(),
             debug_log_enabled: false,
             window_display_scheme: default_window_display_scheme(),
+            device_window_display_schemes: BTreeMap::new(),
         }
     }
 }

@@ -293,6 +293,15 @@ impl SessionLoopCtx<'_> {
                     if moved > 0 {
                         self.window_mode.migrated_to_virtual_display = true;
                     }
+                    // 平台层 move_app_windows_to_virtual_display 仅能枚举并迁移在屏（Normal）窗口；
+                    // Minimized/OffSpace 窗口不能提前记入 attempted，留待用户恢复为 Normal 后由拓扑轮询自动迁窗。
+                    for item in &windows {
+                        if item.state == WindowTopologyState::Normal
+                            && matches!(item.kind, WindowKind::Main | WindowKind::Secondary)
+                        {
+                            self.window_mode.record_vd_migrate_attempted(item.window_id);
+                        }
+                    }
                 }
             }
         }
@@ -519,6 +528,9 @@ impl SessionLoopCtx<'_> {
             });
         self.window_mode.sent_live_icon_hashes.remove(&window_id);
         self.window_mode.in_flight_live_icons.remove(&window_id);
+        self.window_mode
+            .vd_migrate_attempted_wids
+            .remove(&window_id);
         self.window_mode.sync_allowed_window_ids();
         let prev_len = self.window_mode.cached_topology.len();
         self.window_mode
@@ -536,7 +548,10 @@ impl SessionLoopCtx<'_> {
                     .values()
                     .any(|aid| aid == &app_id);
             if !still_has_windows && self.window_mode.tracked_apps.remove(&app_id) {
-                if self.window_mode.migrated_to_virtual_display {
+                // 不提前 remove：保留在途标记直至后台工作线程回执落地，确保紧随其后的切回物理屏/锁屏/拆屏仍能感知在途迁窗。
+                let had_in_flight_app =
+                    self.window_mode.vd_migrate_in_flight_apps.contains(&app_id);
+                if self.window_mode.migrated_to_virtual_display || had_in_flight_app {
                     if let Some(ref hooks) = self.window_mode.hooks {
                         let _ = hooks.rescue_app_windows_to_main(&app_id);
                     }
@@ -585,10 +600,13 @@ impl SessionLoopCtx<'_> {
             self.window_mode.window_to_app.remove(&wid);
             self.window_mode.sent_live_icon_hashes.remove(&wid);
             self.window_mode.in_flight_live_icons.remove(&wid);
+            self.window_mode.vd_migrate_attempted_wids.remove(&wid);
         }
+        // 不提前 remove：保留在途标记直至后台工作线程回执落地，确保紧随其后的切回物理屏/锁屏/拆屏仍能感知在途迁窗。
+        let had_in_flight_app = self.window_mode.vd_migrate_in_flight_apps.contains(&app_id);
         self.window_mode.sync_allowed_window_ids();
         if let Some(ref hooks) = self.window_mode.hooks {
-            if self.window_mode.migrated_to_virtual_display {
+            if self.window_mode.migrated_to_virtual_display || had_in_flight_app {
                 let _ = hooks.rescue_app_windows_to_main(&app_id);
             }
             let _ = hooks.close_app(&app_id, quit_app);
@@ -698,11 +716,13 @@ impl SessionLoopCtx<'_> {
     /// 若曾迁窗至窗口虚拟屏，设置 100ms 非阻塞 `pending_vd_destroy` 由 `poll_window_mode_tick` 完成销毁，
     /// 绝不在活跃会话主循环中 `thread::sleep(100ms)`。
     pub(super) fn rescue_and_schedule_window_vd_destroy(&mut self) {
+        let had_in_flight_vd_migration = !self.window_mode.vd_migrate_in_flight_apps.is_empty();
+        self.window_mode.bump_vd_migration_gen();
         let vdid = self.window_mode.window_virtual_display_id.take();
         if let Some(ref hooks) = self.window_mode.hooks {
             if let Some(id) = vdid {
                 let _ = hooks.rescue_windows_from_virtual_display(id);
-            } else if self.window_mode.migrated_to_virtual_display {
+            } else if self.window_mode.migrated_to_virtual_display || had_in_flight_vd_migration {
                 let _ = hooks.rescue_all_windows_to_main();
             }
         }
@@ -713,20 +733,28 @@ impl SessionLoopCtx<'_> {
             .vd_rescue_not_before
             .take()
             .filter(|&d| d > now);
-        let destroy_deadline = if self.window_mode.migrated_to_virtual_display {
-            let fresh = now + VIRTUAL_DISPLAY_RESCUE_WAIT;
-            Some(inherited_deadline.map_or(fresh, |prev| prev.max(fresh)))
-        } else {
-            inherited_deadline
-        };
+        let destroy_deadline =
+            if self.window_mode.migrated_to_virtual_display || had_in_flight_vd_migration {
+                let fresh = now + VIRTUAL_DISPLAY_RESCUE_WAIT;
+                Some(inherited_deadline.map_or(fresh, |prev| prev.max(fresh)))
+            } else {
+                inherited_deadline
+            };
         if let Some(id) = vdid {
             if let Some(deadline) = destroy_deadline {
                 if let Some((prev_vdid, _)) = self.window_mode.pending_vd_destroy.take() {
+                    if self.window_mode.pending_vd_late_rescue {
+                        self.window_mode.pending_vd_late_rescue = false;
+                        if let Some(ref hooks) = self.window_mode.hooks {
+                            let _ = hooks.rescue_windows_from_virtual_display(prev_vdid);
+                        }
+                    }
                     if self.destroy_session_virtual_display(prev_vdid) {
                         self.hw_cleanup.virtual_display_count =
                             self.hw_cleanup.virtual_display_count.saturating_sub(1);
                     }
                 }
+                self.window_mode.pending_vd_late_rescue = false;
                 self.window_mode.pending_vd_destroy = Some((id, deadline));
             } else if self.destroy_session_virtual_display(id) {
                 self.hw_cleanup.virtual_display_count =
@@ -751,6 +779,7 @@ impl SessionLoopCtx<'_> {
             match self.ensure_window_virtual_display() {
                 Ok(vdid) => {
                     self.window_mode.display_scheme = WindowDisplaySchemeMode::VirtualDisplay;
+                    let mut migrated_ok_apps = std::collections::HashSet::new();
                     if let Some(hooks) = self.window_mode.hooks.as_ref().map(Arc::clone) {
                         for app_id in &self.window_mode.tracked_apps {
                             if let Ok(moved) =
@@ -759,8 +788,23 @@ impl SessionLoopCtx<'_> {
                                 if moved > 0 {
                                     self.window_mode.migrated_to_virtual_display = true;
                                 }
+                                migrated_ok_apps.insert(app_id.clone());
                             }
                         }
+                    }
+                    let existing_wids: Vec<u32> = self
+                        .window_mode
+                        .cached_topology
+                        .iter()
+                        .filter(|w| {
+                            w.state == WindowTopologyState::Normal
+                                && matches!(w.kind, WindowKind::Main | WindowKind::Secondary)
+                                && migrated_ok_apps.contains(&w.app_id)
+                        })
+                        .map(|w| w.window_id)
+                        .collect();
+                    for wid in existing_wids {
+                        self.window_mode.record_vd_migrate_attempted(wid);
                     }
                 }
                 Err(message) => {
@@ -791,6 +835,9 @@ impl SessionLoopCtx<'_> {
             return Ok(existing);
         }
         if let Some((pending_id, deadline)) = self.window_mode.pending_vd_destroy.take() {
+            if std::mem::take(&mut self.window_mode.pending_vd_late_rescue) {
+                self.window_mode.migrated_to_virtual_display = true;
+            }
             let now = Instant::now();
             if deadline > now {
                 self.window_mode.vd_rescue_not_before = Some(

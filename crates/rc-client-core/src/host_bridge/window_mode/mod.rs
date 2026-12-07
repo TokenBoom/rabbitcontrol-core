@@ -49,6 +49,9 @@ pub(in crate::host_bridge) type TestWindowCaptureFactory = Arc<
 /// 迁窗至虚拟屏后救回主屏等待 WindowServer 完成重排的短等时长（100ms）。
 pub(in crate::host_bridge) const VIRTUAL_DISPLAY_RESCUE_WAIT: Duration = Duration::from_millis(100);
 
+/// 单会话虚拟屏异步自动迁窗已尝试窗口 ID 去重表软上限（防长会话内存无界增长）。
+const MAX_VD_MIGRATE_ATTEMPTED_WIDS: usize = 256;
+
 /// 根据被控端配置开关与平台钩子推导权威窗口能力位（`window_mode_allowed == false` 时强制清零）。
 pub(in crate::host_bridge) fn compute_host_window_caps(
     window_mode_allowed: bool,
@@ -169,8 +172,12 @@ pub(in crate::host_bridge) struct HostWindowModeState {
     pub(super) pending_window_drop_tx: VecDeque<Vec<u8>>,
 
     pub(super) platform_ops_gen: Arc<AtomicU64>,
+    pub(super) vd_migration_gen: Arc<AtomicU64>,
     platform_ops: Option<WindowPlatformOpsWorker>,
     pub(super) in_flight_live_icons: HashSet<u32>,
+    pub(super) vd_migrate_attempted_wids: HashSet<u32>,
+    pub(in crate::host_bridge) vd_migrate_in_flight_apps: HashSet<String>,
+    pub(in crate::host_bridge) pending_vd_late_rescue: bool,
 
     pub(super) tracked_apps: BTreeSet<String>,
     pub(super) app_pid_hints: HashMap<String, u32>,
@@ -253,8 +260,12 @@ impl HostWindowModeState {
             pending_window_drop_in: VecDeque::new(),
             pending_window_drop_tx: VecDeque::new(),
             platform_ops_gen: Arc::new(AtomicU64::new(1)),
+            vd_migration_gen: Arc::new(AtomicU64::new(1)),
             platform_ops: None,
             in_flight_live_icons: HashSet::new(),
+            vd_migrate_attempted_wids: HashSet::new(),
+            vd_migrate_in_flight_apps: HashSet::new(),
+            pending_vd_late_rescue: false,
             tracked_apps: BTreeSet::new(),
             app_pid_hints: HashMap::new(),
             window_to_stream: HashMap::new(),
@@ -370,7 +381,7 @@ impl HostWindowModeState {
         self.platform_ops_gen.load(Ordering::Acquire)
     }
 
-    /// 递进后台只读平台查询代次并清空在途动态图标去重表，使任何在途陈旧结果在回流时被丢弃。
+    /// 递进后台只读平台查询代次并清空在途动态图标与虚拟屏迁窗去重表，使任何在途陈旧结果在回流时被丢弃。
     pub(super) fn bump_platform_ops_gen(&mut self) {
         let next = self
             .platform_ops_gen
@@ -379,16 +390,61 @@ impl HostWindowModeState {
             .max(1);
         self.platform_ops_gen.store(next, Ordering::Release);
         self.in_flight_live_icons.clear();
+        self.bump_vd_migration_gen();
     }
 
-    /// 懒启动后台只读平台查询工作线程并提交请求；若通道已断开则清除句柄以便后续重建。
+    /// 读取当前虚拟屏异步迁窗代次（与常规平台查询代次解耦，切回物理屏不取消在途图标/列表查询）。
+    #[inline]
+    pub(super) fn current_vd_migration_gen(&self) -> u64 {
+        self.vd_migration_gen.load(Ordering::Acquire)
+    }
+
+    /// 递进虚拟屏异步迁窗代次并清空已尝试/在途去重表（切回物理屏、救窗或重置会话时调用）。
+    pub(in crate::host_bridge) fn bump_vd_migration_gen(&mut self) {
+        let next = self
+            .vd_migration_gen
+            .load(Ordering::Acquire)
+            .wrapping_add(1)
+            .max(1);
+        self.vd_migration_gen.store(next, Ordering::Release);
+        self.vd_migrate_attempted_wids.clear();
+        self.vd_migrate_in_flight_apps.clear();
+    }
+
+    /// 检查去重表是否有空余槽位接收新 `window_id`（先回收已关闭窗槽位；仍满载时 fail-closed 杜绝重复迁窗风暴）。
+    pub(super) fn can_record_vd_migrate_attempted(&mut self, window_id: u32) -> bool {
+        if self.vd_migrate_attempted_wids.contains(&window_id) {
+            return false;
+        }
+        if self.vd_migrate_attempted_wids.len() >= MAX_VD_MIGRATE_ATTEMPTED_WIDS {
+            let active_app_wids = &self.window_to_app;
+            let active_stream_wids = &self.window_to_stream;
+            self.vd_migrate_attempted_wids.retain(|wid| {
+                active_app_wids.contains_key(wid) || active_stream_wids.contains_key(wid)
+            });
+        }
+        self.vd_migrate_attempted_wids.len() < MAX_VD_MIGRATE_ATTEMPTED_WIDS
+    }
+
+    /// 有界记录已完成或已派发虚拟屏迁窗尝试的 `window_id`（仅在成功派发后调用；单窗至多触发一次）。
+    pub(super) fn record_vd_migrate_attempted(&mut self, window_id: u32) -> bool {
+        if !self.can_record_vd_migrate_attempted(window_id) {
+            return false;
+        }
+        self.vd_migrate_attempted_wids.insert(window_id)
+    }
+
+    /// 懒启动后台平台工作线程并提交请求；若通道已断开则清除句柄与在途去重表以便后续重建恢复。
     fn submit_platform_op(&mut self, req: PlatformOpsReq) -> bool {
         if self.platform_ops.is_none() {
             let Some(hooks) = self.hooks.as_ref().map(Arc::clone) else {
                 return false;
             };
-            self.platform_ops =
-                WindowPlatformOpsWorker::spawn(hooks, Arc::clone(&self.platform_ops_gen));
+            self.platform_ops = WindowPlatformOpsWorker::spawn(
+                hooks,
+                Arc::clone(&self.platform_ops_gen),
+                Arc::clone(&self.vd_migration_gen),
+            );
         }
         let Some(ref worker) = self.platform_ops else {
             return false;
@@ -398,6 +454,8 @@ impl HostWindowModeState {
             Err(mpsc::TrySendError::Full(_)) => false,
             Err(mpsc::TrySendError::Disconnected(_)) => {
                 self.platform_ops = None;
+                self.in_flight_live_icons.clear();
+                self.vd_migrate_in_flight_apps.clear();
                 false
             }
         }
@@ -592,27 +650,36 @@ impl HostWindowModeState {
         &mut self,
         skip_sleep: bool,
     ) {
+        let had_in_flight = !self.vd_migrate_in_flight_apps.is_empty();
+        self.bump_vd_migration_gen();
+        let needs_late_rescue = std::mem::take(&mut self.pending_vd_late_rescue);
         let inherited_deadline = self.vd_rescue_not_before.take();
         if let Some((vdid, deadline)) = self.pending_vd_destroy.take() {
-            if !skip_sleep {
+            if needs_late_rescue {
+                if let Some(ref hooks) = self.hooks {
+                    let _ = hooks.rescue_windows_from_virtual_display(vdid);
+                }
+                if !skip_sleep {
+                    thread::sleep(VIRTUAL_DISPLAY_RESCUE_WAIT);
+                }
+            } else if !skip_sleep {
                 let rem = deadline.saturating_duration_since(Instant::now());
                 if !rem.is_zero() {
                     thread::sleep(rem);
                 }
             }
-            let _ = vdid;
         }
         let active_vdid = self.window_virtual_display_id.take();
         if let Some(ref hooks) = self.hooks {
             if let Some(vdid) = active_vdid {
                 let _ = hooks.rescue_windows_from_virtual_display(vdid);
-            } else if self.migrated_to_virtual_display {
+            } else if self.migrated_to_virtual_display || had_in_flight {
                 let _ = hooks.rescue_all_windows_to_main();
             }
         }
         self.notify_router_virtual_display_id(None);
         if !skip_sleep {
-            if self.migrated_to_virtual_display {
+            if self.migrated_to_virtual_display || had_in_flight {
                 thread::sleep(VIRTUAL_DISPLAY_RESCUE_WAIT);
             } else if let Some(deadline) = inherited_deadline {
                 let rem = deadline.saturating_duration_since(Instant::now());

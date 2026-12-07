@@ -33,7 +33,7 @@ const ENCODE_IDLE_BACKOFF_POLL: Duration = Duration::from_millis(50);
 pub(super) enum CapMsg {
     Frame(Box<CapturedFrame>, Vec<rc_types::Rect>),
     Invalidated(rc_capture::InvalidationReason),
-    Rebuilt,
+    Rebuilt(rc_types::Resolution),
     RebuildFailed(rc_capture::InvalidationReason),
 }
 
@@ -773,8 +773,9 @@ pub(super) fn run_capture_rebuild(
     match capture.rebuild() {
         Ok(()) => {
             *invalidated = false;
+            let live_res = capture.display_info().resolution;
             send_cap_ctrl_msg(
-                CapMsg::Rebuilt,
+                CapMsg::Rebuilt(live_res),
                 cap_mailbox,
                 stop_flag,
                 cap_wake,

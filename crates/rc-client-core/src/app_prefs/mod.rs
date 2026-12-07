@@ -23,12 +23,14 @@ use crate::display_ctrl::base64_encode;
 pub use crate::codec_selector::{parse_user_codec_pref, CodecSelectionPref};
 use defaults::CLIENT_LOCK_PBKDF2_ITERS;
 pub use defaults::{
-    normalize_window_display_scheme, recommended_auto_bitrate_bps, AppPrefs, ConnectionMode,
-    DeviceSnapshotRecord, DeviceSnapshotView, SavedPortMapRule, DEFAULT_BITRATE_BPS,
-    DEFAULT_BITRATE_PRESET, DEFAULT_ENCRYPT_CONNECTION, DEFAULT_FPS, DEFAULT_TERMINAL_FONT_SIZE,
-    MAX_BITRATE_BPS, MAX_CLIENT_LOCK_PASSWORD_LEN, MAX_FPS, MAX_PRIVACY_IMAGE_BYTES,
-    MAX_TERMINAL_FONT_SIZE, MAX_WALLPAPER_BYTES, MIN_BITRATE_BPS, MIN_CLIENT_LOCK_PASSWORD_LEN,
-    MIN_FPS, MIN_RESOLUTION_HEIGHT, MIN_RESOLUTION_WIDTH, MIN_TERMINAL_FONT_SIZE,
+    normalize_device_window_scheme_key, normalize_window_display_scheme,
+    recommended_auto_bitrate_bps, AppPrefs, ConnectionMode, DeviceSnapshotRecord,
+    DeviceSnapshotView, SavedPortMapRule, DEFAULT_BITRATE_BPS, DEFAULT_BITRATE_PRESET,
+    DEFAULT_ENCRYPT_CONNECTION, DEFAULT_FPS, DEFAULT_TERMINAL_FONT_SIZE, MAX_BITRATE_BPS,
+    MAX_CLIENT_LOCK_PASSWORD_LEN, MAX_DEVICE_WINDOW_DISPLAY_SCHEMES, MAX_FPS,
+    MAX_PRIVACY_IMAGE_BYTES, MAX_TERMINAL_FONT_SIZE, MAX_WALLPAPER_BYTES, MIN_BITRATE_BPS,
+    MIN_CLIENT_LOCK_PASSWORD_LEN, MIN_FPS, MIN_RESOLUTION_HEIGHT, MIN_RESOLUTION_WIDTH,
+    MIN_TERMINAL_FONT_SIZE,
 };
 pub(crate) use storage::{atomic_write_bytes, config_root_dir, encode_hex_lower};
 pub use storage::{

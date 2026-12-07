@@ -753,3 +753,559 @@ fn fullscreen_hardware_fallback_preserves_existing_host_clock_origin() {
     pending_pipe.stop_capture();
     pending_pipe.shutdown();
 }
+
+/// 回归测试 5：虚拟屏隔离模式下，冷启动延迟出现的主窗或后续新建的次级窗口（`Secondary`）
+/// 经拓扑监控发现后，必须通过后台工作线程异步迁入虚拟屏（每窗至多尝试一次，零风暴、零阻塞媒体主循环），
+/// 且 `Popover` 不触发迁窗。
+#[test]
+fn virtual_display_auto_migrates_late_and_secondary_windows_once_without_blocking() {
+    use crate::window_platform::{WindowTopologyMonitor, WindowTopologySnapshot};
+    use std::collections::VecDeque;
+
+    struct QueueTopoMonitor {
+        snapshots: Arc<Mutex<VecDeque<WindowTopologySnapshot>>>,
+        interaction_notifies: Arc<AtomicU64>,
+    }
+    impl WindowTopologyMonitor for QueueTopoMonitor {
+        fn set_tracked_apps(&mut self, _app_ids: &[String]) {}
+        fn poll_topology(&mut self) -> Option<WindowTopologySnapshot> {
+            self.snapshots.lock().unwrap().pop_front()
+        }
+        fn notify_user_interaction(&mut self) {
+            self.interaction_notifies.fetch_add(1, Ordering::AcqRel);
+        }
+        fn stop(&mut self) {}
+    }
+
+    struct AutoMigrateHooks {
+        topo_queue: Arc<Mutex<VecDeque<WindowTopologySnapshot>>>,
+        interaction_notifies: Arc<AtomicU64>,
+        migrated_calls: Arc<Mutex<Vec<(String, u32)>>>,
+        rescued_vd_ids: Arc<Mutex<Vec<u32>>>,
+    }
+    impl WindowPlatformHooks for AutoMigrateHooks {
+        fn supports_window_mode(&self) -> bool {
+            true
+        }
+        fn max_window_streams(&self) -> u8 {
+            8
+        }
+        fn open_or_launch_app(
+            &self,
+            _app_id: &str,
+            _display_scheme: WindowDisplaySchemeMode,
+        ) -> Result<Vec<WindowTopologyItem>, String> {
+            // 模拟冷启动较慢：首次打开时尚无任何窗口，等后续拓扑快照才出现。
+            Ok(Vec::new())
+        }
+        fn create_topology_monitor(&self) -> Option<Box<dyn WindowTopologyMonitor>> {
+            Some(Box::new(QueueTopoMonitor {
+                snapshots: Arc::clone(&self.topo_queue),
+                interaction_notifies: Arc::clone(&self.interaction_notifies),
+            }))
+        }
+        fn move_app_windows_to_virtual_display(
+            &self,
+            app_id: &str,
+            display_id: u32,
+        ) -> Result<usize, String> {
+            self.migrated_calls
+                .lock()
+                .unwrap()
+                .push((app_id.to_string(), display_id));
+            Ok(1)
+        }
+        fn rescue_windows_from_virtual_display(&self, display_id: u32) -> Result<usize, String> {
+            self.rescued_vd_ids.lock().unwrap().push(display_id);
+            Ok(1)
+        }
+    }
+
+    let topo_queue = Arc::new(Mutex::new(VecDeque::new()));
+    let interaction_notifies = Arc::new(AtomicU64::new(0));
+    let migrated_calls = Arc::new(Mutex::new(Vec::new()));
+    let rescued_vd_ids = Arc::new(Mutex::new(Vec::new()));
+    let hooks: Arc<dyn WindowPlatformHooks> = Arc::new(AutoMigrateHooks {
+        topo_queue: Arc::clone(&topo_queue),
+        interaction_notifies: Arc::clone(&interaction_notifies),
+        migrated_calls: Arc::clone(&migrated_calls),
+        rescued_vd_ids: Arc::clone(&rescued_vd_ids),
+    });
+
+    let capture_factory: crate::host_bridge::window_mode::TestWindowCaptureFactory =
+        Arc::new(|_wid, cfg| {
+            let fake_cfg = FakeBackendConfig {
+                display: DisplayInfo {
+                    id: DisplayId(0),
+                    resolution: Resolution::new(1600, 1000),
+                    scale: 2.0,
+                    hdr: false,
+                },
+                fps: cfg.target_fps,
+                ..FakeBackendConfig::default()
+            };
+            Ok(Box::new(FakeBackend::new(fake_cfg)?))
+        });
+
+    let started_at = Instant::now();
+    let clock: rc_session::SessionClock =
+        Arc::new(move || u32::try_from(started_at.elapsed().as_micros()).unwrap_or(u32::MAX));
+    let mut harness = TestSessionLoopDeps::new(Arc::clone(&clock));
+    let (mut host, _in_tx, _out_rx) = build_hidpi_channel_host(
+        Arc::clone(&harness.clock),
+        1920,
+        1080,
+        60,
+        60,
+        Arc::new(AtomicBool::new(false)),
+    );
+    host.pause_media();
+
+    let mut mock_plat = TestHostPlatformMock::new(
+        Resolution::new(1920, 1080),
+        Resolution::new(3840, 2160),
+        Vec::new(),
+    );
+    mock_plat.window_hooks = Some(Arc::clone(&hooks));
+    mock_plat.window_capture_factory = Some(capture_factory);
+
+    let mut ctx = SessionLoopCtx::new(
+        &mut host,
+        &harness.clock,
+        None,
+        &harness.updates,
+        &harness.password_version,
+        0,
+        &harness.config_version,
+        0,
+        &harness.disconnect_flag,
+        &harness.stop_flag,
+        &harness.close_reason,
+        HostTransportKind::Lan,
+        false,
+        false,
+        &harness.lock_screen_count,
+        None,
+        &mut harness.owner_terminals,
+        Arc::clone(&harness.wake_guard),
+        Arc::clone(&harness.file_transfer_dir),
+        &harness.allow_assist_file_transfer,
+        &harness.window_mode_allowed,
+        None,
+        None,
+        started_at,
+        HostAudioManager::new(false),
+        None,
+        None,
+        None,
+        None,
+        Some(TestHostMediaOverride {
+            native_res: Resolution::new(1920, 1080),
+            max_res: Resolution::new(3840, 2160),
+            auto_hidpi: true,
+            hevc_available: false,
+            encode_caps: rc_pipeline::default_codec_capabilities(false),
+            platform: Some(mock_plat),
+        }),
+    );
+
+    // 1) 在虚拟屏模式下打开一个冷启动尚无窗口的应用：open 阶段调用 1 次迁窗（此时无窗）。
+    ctx.dispatch_display_ctrl_msg(
+        display_ctrl::encode_display_ctrl(&DisplayControlMsg::WindowOpenAppReq {
+            app_id: "com.example.slowapp".to_string(),
+            display_scheme: WindowDisplaySchemeMode::VirtualDisplay,
+        })
+        .unwrap(),
+    );
+    assert_eq!(migrated_calls.lock().unwrap().len(), 1);
+    let vdid = migrated_calls.lock().unwrap()[0].1;
+
+    // 2) 拓扑随后发现冷启动主窗 (wid=8001) 与弹窗 (wid=8002)：主窗触发 1 次后台异步迁窗，弹窗不触发。
+    let main_win = WindowTopologyItem {
+        window_id: 8001,
+        stream_id: 0,
+        app_id: "com.example.slowapp".to_string(),
+        parent_window_id: None,
+        kind: WindowKind::Main,
+        state: WindowTopologyState::Normal,
+        rel_x: 0,
+        rel_y: 0,
+        rel_w: 800,
+        rel_h: 500,
+        scale_factor: 100,
+        title: "SlowApp".to_string(),
+        z_order: 0,
+        resizable: true,
+        is_overlay_preview: false,
+        live_icon_hash: None,
+        content_inset: None,
+    };
+    let popover_win = WindowTopologyItem {
+        window_id: 8002,
+        stream_id: 0,
+        app_id: "com.example.slowapp".to_string(),
+        parent_window_id: Some(8001),
+        kind: WindowKind::Popover,
+        state: WindowTopologyState::Normal,
+        rel_x: 10,
+        rel_y: 10,
+        rel_w: 200,
+        rel_h: 120,
+        scale_factor: 100,
+        title: "Popover".to_string(),
+        z_order: 10,
+        resizable: false,
+        is_overlay_preview: false,
+        live_icon_hash: None,
+        content_inset: None,
+    };
+    topo_queue
+        .lock()
+        .unwrap()
+        .push_back(WindowTopologySnapshot {
+            revision: 1,
+            windows: vec![main_win.clone(), popover_win.clone()],
+        });
+    let _ = ctx.poll_window_mode_tick();
+
+    let dl = Instant::now() + Duration::from_secs(2);
+    while migrated_calls.lock().unwrap().len() < 2 && Instant::now() < dl {
+        let _ = ctx.poll_window_mode_tick();
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        migrated_calls.lock().unwrap().len(),
+        2,
+        "冷启主窗出现后应异步触发一次迁窗"
+    );
+    assert_eq!(
+        migrated_calls.lock().unwrap()[1],
+        ("com.example.slowapp".to_string(), vdid)
+    );
+    // 消费异步回执并确认触发了拓扑交互刷新通知。
+    let dl_notify = Instant::now() + Duration::from_secs(2);
+    while interaction_notifies.load(Ordering::Acquire) == 0 && Instant::now() < dl_notify {
+        let _ = ctx.poll_window_mode_tick();
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(interaction_notifies.load(Ordering::Acquire) >= 1);
+
+    // 3) 同一 wid=8001 再次出现在后续拓扑中绝不重复迁窗（零风暴）。
+    topo_queue
+        .lock()
+        .unwrap()
+        .push_back(WindowTopologySnapshot {
+            revision: 2,
+            windows: vec![main_win.clone(), popover_win],
+        });
+    let _ = ctx.poll_window_mode_tick();
+    thread::sleep(Duration::from_millis(20));
+    let _ = ctx.poll_window_mode_tick();
+    assert_eq!(
+        migrated_calls.lock().unwrap().len(),
+        2,
+        "已尝试过的 wid 不得重复迁窗"
+    );
+
+    // 4) 后续用户按下 Cmd+N 弹出新次级窗 (wid=8003)：应再异步触发 1 次迁窗。
+    let sec_win = WindowTopologyItem {
+        window_id: 8003,
+        kind: WindowKind::Secondary,
+        parent_window_id: Some(8001),
+        title: "Settings".to_string(),
+        ..main_win.clone()
+    };
+    topo_queue
+        .lock()
+        .unwrap()
+        .push_back(WindowTopologySnapshot {
+            revision: 3,
+            windows: vec![main_win, sec_win],
+        });
+    let _ = ctx.poll_window_mode_tick();
+    let dl2 = Instant::now() + Duration::from_secs(2);
+    while migrated_calls.lock().unwrap().len() < 3 && Instant::now() < dl2 {
+        let _ = ctx.poll_window_mode_tick();
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        migrated_calls.lock().unwrap().len(),
+        3,
+        "新增 Secondary 窗口必须自动迁入虚拟屏"
+    );
+
+    ctx.cleanup_window_mode_on_finish();
+}
+
+/// 回归测试 6：冷启动后台迁窗在途时立即切回物理屏（`PhysicalScreen`），不得以 0ms 立即销毁虚拟屏；
+/// 后台迁窗完成后若 `moved > 0`，主循环必须再次救窗并重设 100ms 销毁宽限期，绝不滞留孤立窗口；
+/// 且单窗流在 `capture.rebuild()` 后仅做一次性边沿分辨率同步，后续 `update_window_stream_area` 不会被陈旧重建分辨率反覆覆盖。
+#[test]
+fn in_flight_vd_migration_race_with_physical_switch_delays_destroy_and_rescues_again() {
+    use crate::window_platform::{WindowTopologyMonitor, WindowTopologySnapshot};
+    use std::collections::VecDeque;
+
+    struct QueueTopoMonitor {
+        snapshots: Arc<Mutex<VecDeque<WindowTopologySnapshot>>>,
+    }
+    impl WindowTopologyMonitor for QueueTopoMonitor {
+        fn set_tracked_apps(&mut self, _app_ids: &[String]) {}
+        fn poll_topology(&mut self) -> Option<WindowTopologySnapshot> {
+            self.snapshots.lock().unwrap().pop_front()
+        }
+        fn stop(&mut self) {}
+    }
+
+    struct BarrierMigrateHooks {
+        topo_queue: Arc<Mutex<VecDeque<WindowTopologySnapshot>>>,
+        enter_tx: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+        release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        open_done: AtomicBool,
+        rescued_vd_ids: Arc<Mutex<Vec<u32>>>,
+    }
+    impl WindowPlatformHooks for BarrierMigrateHooks {
+        fn supports_window_mode(&self) -> bool {
+            true
+        }
+        fn max_window_streams(&self) -> u8 {
+            8
+        }
+        fn open_or_launch_app(
+            &self,
+            _app_id: &str,
+            _display_scheme: WindowDisplaySchemeMode,
+        ) -> Result<Vec<WindowTopologyItem>, String> {
+            Ok(Vec::new())
+        }
+        fn create_topology_monitor(&self) -> Option<Box<dyn WindowTopologyMonitor>> {
+            Some(Box::new(QueueTopoMonitor {
+                snapshots: Arc::clone(&self.topo_queue),
+            }))
+        }
+        fn move_app_windows_to_virtual_display(
+            &self,
+            _app_id: &str,
+            _display_id: u32,
+        ) -> Result<usize, String> {
+            if !self.open_done.swap(true, Ordering::AcqRel) {
+                return Ok(0);
+            }
+            if let Some(tx) = self.enter_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(2));
+            }
+            Ok(1)
+        }
+        fn rescue_windows_from_virtual_display(&self, display_id: u32) -> Result<usize, String> {
+            self.rescued_vd_ids.lock().unwrap().push(display_id);
+            Ok(1)
+        }
+    }
+
+    let topo_queue = Arc::new(Mutex::new(VecDeque::new()));
+    let rescued_vd_ids = Arc::new(Mutex::new(Vec::new()));
+    let (enter_tx, enter_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let hooks: Arc<dyn WindowPlatformHooks> = Arc::new(BarrierMigrateHooks {
+        topo_queue: Arc::clone(&topo_queue),
+        enter_tx: Mutex::new(Some(enter_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+        open_done: AtomicBool::new(false),
+        rescued_vd_ids: Arc::clone(&rescued_vd_ids),
+    });
+
+    struct RebuildOnceCap {
+        res: Resolution,
+        invalidated_once: bool,
+    }
+    impl CaptureBackend for RebuildOnceCap {
+        fn next_frame(&mut self, timeout: Duration) -> rc_types::Result<Option<CapturedFrame>> {
+            if !self.invalidated_once {
+                self.invalidated_once = true;
+                return Err(
+                    rc_capture::InvalidationReason::ResolutionChanged.to_capture_error("1x -> 2x")
+                );
+            }
+            thread::sleep(timeout.min(Duration::from_millis(5)));
+            Ok(None)
+        }
+        fn poll_invalidation(&mut self) -> Option<rc_capture::InvalidationReason> {
+            self.invalidated_once
+                .then_some(rc_capture::InvalidationReason::ResolutionChanged)
+        }
+        fn rebuild(&mut self) -> rc_types::Result<()> {
+            self.res = Resolution::new(1600, 1000);
+            Ok(())
+        }
+        fn display_info(&self) -> DisplayInfo {
+            DisplayInfo {
+                id: DisplayId(0),
+                resolution: self.res,
+                scale: 2.0,
+                hdr: false,
+            }
+        }
+    }
+    let capture_factory: crate::host_bridge::window_mode::TestWindowCaptureFactory =
+        Arc::new(|_wid, _cfg| {
+            Ok(Box::new(RebuildOnceCap {
+                res: Resolution::new(800, 500),
+                invalidated_once: false,
+            }))
+        });
+
+    let started_at = Instant::now();
+    let clock: rc_session::SessionClock =
+        Arc::new(move || u32::try_from(started_at.elapsed().as_micros()).unwrap_or(u32::MAX));
+    let mut harness = TestSessionLoopDeps::new(Arc::clone(&clock));
+    let (mut host, _in_tx, _out_rx) = build_hidpi_channel_host(
+        Arc::clone(&harness.clock),
+        1920,
+        1080,
+        60,
+        60,
+        Arc::new(AtomicBool::new(false)),
+    );
+    host.pause_media();
+
+    let mut mock_plat = TestHostPlatformMock::new(
+        Resolution::new(1920, 1080),
+        Resolution::new(3840, 2160),
+        Vec::new(),
+    );
+    mock_plat.window_hooks = Some(Arc::clone(&hooks));
+    mock_plat.window_capture_factory = Some(capture_factory);
+
+    let mut ctx = SessionLoopCtx::new(
+        &mut host,
+        &harness.clock,
+        None,
+        &harness.updates,
+        &harness.password_version,
+        0,
+        &harness.config_version,
+        0,
+        &harness.disconnect_flag,
+        &harness.stop_flag,
+        &harness.close_reason,
+        HostTransportKind::Lan,
+        false,
+        false,
+        &harness.lock_screen_count,
+        None,
+        &mut harness.owner_terminals,
+        Arc::clone(&harness.wake_guard),
+        Arc::clone(&harness.file_transfer_dir),
+        &harness.allow_assist_file_transfer,
+        &harness.window_mode_allowed,
+        None,
+        None,
+        started_at,
+        HostAudioManager::new(false),
+        None,
+        None,
+        None,
+        None,
+        Some(TestHostMediaOverride {
+            native_res: Resolution::new(1920, 1080),
+            max_res: Resolution::new(3840, 2160),
+            auto_hidpi: true,
+            hevc_available: false,
+            encode_caps: rc_pipeline::default_codec_capabilities(false),
+            platform: Some(mock_plat),
+        }),
+    );
+
+    ctx.dispatch_display_ctrl_msg(
+        display_ctrl::encode_display_ctrl(&DisplayControlMsg::WindowOpenAppReq {
+            app_id: "com.example.raceapp".to_string(),
+            display_scheme: WindowDisplaySchemeMode::VirtualDisplay,
+        })
+        .unwrap(),
+    );
+    topo_queue
+        .lock()
+        .unwrap()
+        .push_back(WindowTopologySnapshot {
+            revision: 1,
+            windows: vec![WindowTopologyItem {
+                window_id: 9101,
+                stream_id: 0,
+                app_id: "com.example.raceapp".to_string(),
+                parent_window_id: None,
+                kind: WindowKind::Main,
+                state: WindowTopologyState::Normal,
+                rel_x: 0,
+                rel_y: 0,
+                rel_w: 800,
+                rel_h: 500,
+                scale_factor: 100,
+                title: "RaceApp".to_string(),
+                z_order: 0,
+                resizable: true,
+                is_overlay_preview: false,
+                live_icon_hash: None,
+                content_inset: None,
+            }],
+        });
+    let _ = ctx.poll_window_mode_tick();
+
+    // 等待后台迁窗真正进入 OS 迁移临界区，验证此时切回物理屏不会立即销毁虚拟屏。
+    enter_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker should enter move_app_windows_to_virtual_display");
+    ctx.dispatch_display_ctrl_msg(
+        display_ctrl::encode_display_ctrl(&DisplayControlMsg::WindowDisplayScheme {
+            scheme: WindowDisplaySchemeMode::PhysicalScreen,
+            rescue_to_main: false,
+        })
+        .unwrap(),
+    );
+    assert!(
+        ctx.window_mode.pending_vd_destroy.is_some(),
+        "在途迁窗未结束时切回物理屏必须挂起 pending_vd_destroy 而非立即销毁"
+    );
+    assert_eq!(rescued_vd_ids.lock().unwrap().len(), 1);
+
+    // 放行在途迁窗完成返回 moved=1：主循环必须检测到并发交叠并再次补救救窗。
+    release_tx.send(()).unwrap();
+    let dl = Instant::now() + Duration::from_secs(2);
+    while rescued_vd_ids.lock().unwrap().len() < 2 && Instant::now() < dl {
+        let _ = ctx.poll_window_mode_tick();
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        rescued_vd_ids.lock().unwrap().len(),
+        2,
+        "并发交叠迁窗返回 moved>0 后必须执行二次补救救窗"
+    );
+    assert!(
+        ctx.window_mode.pending_vd_destroy.is_some(),
+        "二次补救后必须继续保留 100ms 宽限期，绝不同拍立即销毁虚拟屏"
+    );
+
+    // 验证单窗流 rebuild 边沿同步：等待 800x500 -> 1600x1000 生效一次后，手动 update_window_stream_area 改为 1800x1100 不得被反覆覆盖。
+    let sid = ctx.host.window_stream_ids()[0];
+    let dl_res = Instant::now() + Duration::from_secs(2);
+    while ctx.host.window_stream_resolution(sid) != Some(Resolution::new(1600, 1000))
+        && Instant::now() < dl_res
+    {
+        let _ = ctx.host.tick(Duration::ZERO);
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        ctx.host.window_stream_resolution(sid),
+        Some(Resolution::new(1600, 1000))
+    );
+    ctx.host.update_window_stream_area(sid, 1800, 1100);
+    let _ = ctx.host.tick(Duration::ZERO);
+    assert_eq!(
+        ctx.host.window_stream_resolution(sid),
+        Some(Resolution::new(1800, 1100)),
+        "后续 update_window_stream_area 不得被旧 rebuild 分辨率反覆覆盖"
+    );
+
+    ctx.cleanup_window_mode_on_finish();
+}

@@ -37,6 +37,13 @@ pub(super) enum PlatformOpsReq {
         window_id: u32,
         app_id: String,
     },
+    /// 虚拟屏隔离模式下，将冷启慢应用或运行期新建的主/次级窗口异步迁入目标虚拟屏（零阻塞媒体主循环）。
+    MigrateAppToVirtualDisplay {
+        generation: u64,
+        vd_generation: u64,
+        app_id: String,
+        virtual_display_id: u32,
+    },
 }
 
 impl PlatformOpsReq {
@@ -45,7 +52,8 @@ impl PlatformOpsReq {
         match self {
             Self::ListApps { generation }
             | Self::GetAppIcons { generation, .. }
-            | Self::CaptureLiveWindowIcon { generation, .. } => *generation,
+            | Self::CaptureLiveWindowIcon { generation, .. }
+            | Self::MigrateAppToVirtualDisplay { generation, .. } => *generation,
         }
     }
 }
@@ -65,6 +73,13 @@ pub(super) enum PlatformOpsResp {
         window_id: u32,
         icon: Option<EncodedLiveWindowIcon>,
     },
+    MigratedAppToVirtualDisplay {
+        generation: u64,
+        vd_generation: u64,
+        app_id: String,
+        virtual_display_id: u32,
+        moved: usize,
+    },
 }
 
 /// 后台线程已完成 Base64 编码的动态窗口图标载荷（避免在媒体主循环执行 Base64 编码）。
@@ -83,10 +98,11 @@ pub(super) struct WindowPlatformOpsWorker {
 }
 
 impl WindowPlatformOpsWorker {
-    /// 启动单个命名后台线程 `rc-win-platform-ops`，共享代次原子计数器以便直接跳过已过期排队请求。
+    /// 启动单个命名后台线程 `rc-win-platform-ops`，共享会话代次与虚拟屏迁移代次原子计数器以便直接跳过已过期排队请求。
     pub(super) fn spawn(
         hooks: Arc<dyn WindowPlatformHooks>,
         current_gen: Arc<AtomicU64>,
+        current_vd_gen: Arc<AtomicU64>,
     ) -> Option<Self> {
         let (req_tx, req_rx) = mpsc::sync_channel::<PlatformOpsReq>(PLATFORM_OPS_REQ_CAP);
         let (resp_tx, resp_rx) = mpsc::sync_channel::<PlatformOpsResp>(PLATFORM_OPS_RESP_CAP);
@@ -157,8 +173,50 @@ impl WindowPlatformOpsWorker {
                                 icon,
                             }
                         }
+                        PlatformOpsReq::MigrateAppToVirtualDisplay {
+                            generation,
+                            vd_generation,
+                            app_id,
+                            virtual_display_id,
+                        } => {
+                            let moved = if vd_generation != current_vd_gen.load(Ordering::Acquire) {
+                                0
+                            } else {
+                                match catch_unwind(AssertUnwindSafe(|| {
+                                    hooks.move_app_windows_to_virtual_display(
+                                        &app_id,
+                                        virtual_display_id,
+                                    )
+                                })) {
+                                    Ok(Ok(n)) => n,
+                                    Ok(Err(err)) => {
+                                        eprintln!(
+                                            "[rc-ui-host] 后台迁窗至虚拟屏失败 (app_id={app_id}, vdid={virtual_display_id}): {err}"
+                                        );
+                                        0
+                                    }
+                                    Err(_) => {
+                                        eprintln!(
+                                            "[rc-ui-host] 后台迁窗至虚拟屏触发 panic (app_id={app_id}, vdid={virtual_display_id})，已拦截隔离"
+                                        );
+                                        0
+                                    }
+                                }
+                            };
+                            PlatformOpsResp::MigratedAppToVirtualDisplay {
+                                generation,
+                                vd_generation,
+                                app_id,
+                                virtual_display_id,
+                                moved,
+                            }
+                        }
                     };
-                    if req_gen != current_gen.load(Ordering::Acquire) {
+                    let must_deliver_side_effect = matches!(
+                        resp,
+                        PlatformOpsResp::MigratedAppToVirtualDisplay { moved, .. } if moved > 0
+                    );
+                    if !must_deliver_side_effect && req_gen != current_gen.load(Ordering::Acquire) {
                         continue;
                     }
                     if resp_tx.send(resp).is_err() {

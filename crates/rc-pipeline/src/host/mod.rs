@@ -130,6 +130,8 @@ pub struct HostPipeline {
     last_wake_gen: u64,
     /// 当前采集失效/挂起原因（正常采集时为 `None`，挂起/重建期间为 `Some`）。
     capture_invalidation: Option<rc_capture::InvalidationReason>,
+    /// 最近一次 `capture.rebuild()` 成功后的最新采集输出分辨率及单调代次（供单窗流边沿同步面积权重，不影响全屏 `cfg.resolution`）。
+    live_capture_resolution: Option<(u64, rc_types::Resolution)>,
     /// 下一次发送 `CapCmd::Rebuild` 的退避截止时刻（重建可恢复失败时置位）。
     rebuild_retry_at: Option<Instant>,
     /// 连续编码过载/失败计数（成功编码任意一帧即归零；供会话层判定编码器运行时熔断降级）。
@@ -392,6 +394,7 @@ impl HostPipeline {
             external_wake,
             last_wake_gen: 0,
             capture_invalidation: None,
+            live_capture_resolution: None,
             rebuild_retry_at: None,
             consecutive_encode_overloads: 0,
             last_dirty_rects: Vec::new(),
@@ -672,9 +675,15 @@ impl HostPipeline {
                         });
                     }
                 }
-                CapMsg::Rebuilt => {
+                CapMsg::Rebuilt(live_res) => {
                     self.capture_invalidation = None;
                     self.rebuild_retry_at = None;
+                    if live_res.width >= 2 && live_res.height >= 2 {
+                        let next_gen = self
+                            .live_capture_resolution
+                            .map_or(1, |(g, _)| g.wrapping_add(1).max(1));
+                        self.live_capture_resolution = Some((next_gen, live_res));
+                    }
                     self.pending_idr = true;
                     if self.pre_encoded_passthrough {
                         self.enter_passthrough_drop_until_idr(true);
@@ -879,6 +888,11 @@ impl HostPipeline {
     /// 当前管线配置只读引用（分辨率、帧率与编解码器）。
     pub fn config(&self) -> &PipelineConfig {
         &self.cfg
+    }
+
+    /// 最近一次采集热重建的 `(代次, 分辨率)`（供单窗流做一次性边沿同步，杜绝与拓扑尺寸反复互覆）。
+    pub fn live_capture_resolution_with_gen(&self) -> Option<(u64, rc_types::Resolution)> {
+        self.live_capture_resolution
     }
 
     /// 采集→调度→编码 1Hz 帧级对账诊断快照（窗口峰值字节在读取后自动归零）。

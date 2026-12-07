@@ -11,14 +11,15 @@ use rc_session::TOOL_CHANNEL_FILE;
 use rc_tools::WindowDropDirection;
 
 use crate::display_ctrl::{
-    DisplayControlMsg, WindowAudioMode, WindowContentInset, WindowTopologyState,
+    DisplayControlMsg, WindowAudioMode, WindowContentInset, WindowDisplaySchemeMode, WindowKind,
+    WindowTopologyState,
 };
 use crate::window_drop::{MAX_WINDOW_DROP_PENDING_IN, WINDOW_DROP_MAX_RELIABLE_TX_QUEUED};
 
 use super::super::audio_bwe::HostAudioSourceMode;
 use super::super::session_loop::SessionLoopCtx;
 use super::super::types::MAX_TOOL_FRAMES_PER_TICK;
-use super::platform_ops::PlatformOpsResp;
+use super::platform_ops::{PlatformOpsReq, PlatformOpsResp};
 
 impl SessionLoopCtx<'_> {
     /// 同步单应用音频源绑定（按共享应用 PID / `app_id` 集合自动重绑）并执行单点静音仲裁。
@@ -261,6 +262,8 @@ impl SessionLoopCtx<'_> {
         }
         if worker_disconnected {
             self.window_mode.platform_ops = None;
+            self.window_mode.in_flight_live_icons.clear();
+            self.window_mode.vd_migrate_in_flight_apps.clear();
         }
         for resp in drained {
             match resp {
@@ -322,6 +325,62 @@ impl SessionLoopCtx<'_> {
                         busy = true;
                     }
                 }
+                PlatformOpsResp::MigratedAppToVirtualDisplay {
+                    generation,
+                    vd_generation,
+                    app_id,
+                    virtual_display_id,
+                    moved,
+                } => {
+                    if generation == current_gen
+                        && vd_generation == self.window_mode.current_vd_migration_gen()
+                    {
+                        self.window_mode.vd_migrate_in_flight_apps.remove(&app_id);
+                    }
+                    if moved == 0 {
+                        continue;
+                    }
+                    if self.window_mode.window_virtual_display_id == Some(virtual_display_id) {
+                        self.window_mode.migrated_to_virtual_display = true;
+                        if !self.window_mode.tracked_apps.contains(&app_id) {
+                            // 后台迁窗在途时目标应用已被关闭/取消追踪：立即将其救回主物理屏，防止孤立窗口滞留虚拟屏。
+                            if let Some(ref hooks) = self.window_mode.hooks {
+                                let _ = hooks.rescue_app_windows_to_main(&app_id);
+                            }
+                        } else if generation == current_gen
+                            && vd_generation == self.window_mode.current_vd_migration_gen()
+                            && active_and_writable
+                            && self.window_mode.display_scheme
+                                == WindowDisplaySchemeMode::VirtualDisplay
+                        {
+                            if let Some(ref mut mon) = self.window_mode.topology_monitor {
+                                mon.notify_user_interaction();
+                            }
+                            busy = true;
+                        }
+                    } else if self
+                        .window_mode
+                        .pending_vd_destroy
+                        .is_some_and(|(id, _)| id == virtual_display_id)
+                    {
+                        // 救窗瞬间与在途后台迁窗发生并发交叠：立即补救并重设 100ms 销毁宽限期，确保 WindowServer 完成重排。
+                        if let Some(ref hooks) = self.window_mode.hooks {
+                            let _ = hooks.rescue_windows_from_virtual_display(virtual_display_id);
+                        }
+                        self.window_mode.pending_vd_late_rescue = false;
+                        self.window_mode.pending_vd_destroy = Some((
+                            virtual_display_id,
+                            Instant::now() + super::VIRTUAL_DISPLAY_RESCUE_WAIT,
+                        ));
+                        busy = true;
+                    } else {
+                        // 虚拟屏已过期销毁或被外部移除后才收到滞后迁窗回执：按该 virtual_display_id 精准救窗并清理落盘恢复日志。
+                        if let Some(ref hooks) = self.window_mode.hooks {
+                            let _ = hooks.rescue_windows_from_virtual_display(virtual_display_id);
+                        }
+                        busy = true;
+                    }
+                }
             }
         }
         busy
@@ -331,21 +390,31 @@ impl SessionLoopCtx<'_> {
     pub(in crate::host_bridge) fn poll_window_mode_tick(&mut self) -> bool {
         let mut busy = false;
 
-        // 0) 非阻塞完成到期的窗口虚拟显示器销毁（即使窗口模式刚被关闭/锁屏也必须回收，杜绝泄漏）。
+        // 0) 先非阻塞消费后台平台工作线程应答，再推进到期虚拟屏销毁（防销毁抢先于刚落地的在途迁窗回执）。
+        if self.drain_platform_ops_responses() {
+            busy = true;
+        }
+
+        // 0.5) 非阻塞完成到期的窗口虚拟显示器销毁（即使窗口模式刚被关闭/锁屏也必须回收，杜绝泄漏）。
         if let Some((vdid, deadline)) = self.window_mode.pending_vd_destroy {
             if Instant::now() >= deadline {
-                self.window_mode.pending_vd_destroy = None;
-                if self.destroy_session_virtual_display(vdid) {
-                    self.hw_cleanup.virtual_display_count =
-                        self.hw_cleanup.virtual_display_count.saturating_sub(1);
+                if self.window_mode.pending_vd_late_rescue {
+                    self.window_mode.pending_vd_late_rescue = false;
+                    if let Some(ref hooks) = self.window_mode.hooks {
+                        let _ = hooks.rescue_windows_from_virtual_display(vdid);
+                    }
+                    // 补救后必须留足 100ms WindowServer 重排宽限期，绝不同拍立即销毁。
+                    self.window_mode.pending_vd_destroy =
+                        Some((vdid, Instant::now() + super::VIRTUAL_DISPLAY_RESCUE_WAIT));
+                } else {
+                    self.window_mode.pending_vd_destroy = None;
+                    if self.destroy_session_virtual_display(vdid) {
+                        self.hw_cleanup.virtual_display_count =
+                            self.hw_cleanup.virtual_display_count.saturating_sub(1);
+                    }
                 }
                 busy = true;
             }
-        }
-
-        // 0.5) 非阻塞消费后台只读平台查询应答（陈旧代次自动丢弃）。
-        if self.drain_platform_ops_responses() {
-            busy = true;
         }
 
         // 1) 排空新发出窗口 IDR 的精确 (stream_id, frame_seq) 回发配对 WindowIdrAck（C-P0-5）。
@@ -375,6 +444,9 @@ impl SessionLoopCtx<'_> {
                     .remove(&item.window_id);
                 self.window_mode
                     .in_flight_live_icons
+                    .remove(&item.window_id);
+                self.window_mode
+                    .vd_migrate_attempted_wids
                     .remove(&item.window_id);
                 self.window_mode
                     .cached_topology
@@ -432,6 +504,7 @@ impl SessionLoopCtx<'_> {
                 self.window_mode.window_to_app.remove(&wid);
                 self.window_mode.sent_live_icon_hashes.remove(&wid);
                 self.window_mode.in_flight_live_icons.remove(&wid);
+                self.window_mode.vd_migrate_attempted_wids.remove(&wid);
             }
 
             let pending_insets: HashMap<u32, WindowContentInset> = {
@@ -443,6 +516,12 @@ impl SessionLoopCtx<'_> {
                 std::mem::take(&mut *guard)
             };
             let mut live_icon_captured = false;
+            let vd_auto_migrate_target = (self.window_mode.display_scheme
+                == WindowDisplaySchemeMode::VirtualDisplay
+                && !self.is_watch_only())
+            .then_some(self.window_mode.window_virtual_display_id)
+            .flatten();
+            let mut apps_to_migrate_to_vd: Vec<(String, Vec<u32>)> = Vec::new();
             for item in &mut snap.windows {
                 self.window_mode
                     .window_to_app
@@ -458,6 +537,25 @@ impl SessionLoopCtx<'_> {
                         .notify_router_content_inset(item.window_id, inset, Some(item));
                 }
                 if item.state == WindowTopologyState::Normal {
+                    if vd_auto_migrate_target.is_some()
+                        && matches!(item.kind, WindowKind::Main | WindowKind::Secondary)
+                        && !self
+                            .window_mode
+                            .vd_migrate_in_flight_apps
+                            .contains(&item.app_id)
+                        && self
+                            .window_mode
+                            .can_record_vd_migrate_attempted(item.window_id)
+                    {
+                        if let Some((_, wids)) = apps_to_migrate_to_vd
+                            .iter_mut()
+                            .find(|(aid, _)| aid == &item.app_id)
+                        {
+                            wids.push(item.window_id);
+                        } else {
+                            apps_to_migrate_to_vd.push((item.app_id.clone(), vec![item.window_id]));
+                        }
+                    }
                     self.ensure_stream_for_window_item(item);
                     if item.stream_id > 0 && item.rel_w > 0 && item.rel_h > 0 {
                         let scale = item.scale_factor_f32().clamp(1.0, 4.0);
@@ -473,6 +571,25 @@ impl SessionLoopCtx<'_> {
                 }
                 if !live_icon_captured {
                     live_icon_captured = self.maybe_capture_and_emit_live_icon(item);
+                }
+            }
+            if let Some(vdid) = vd_auto_migrate_target {
+                let generation = self.window_mode.current_platform_ops_gen();
+                let vd_generation = self.window_mode.current_vd_migration_gen();
+                for (app_id, wids) in apps_to_migrate_to_vd {
+                    if self.window_mode.submit_platform_op(
+                        PlatformOpsReq::MigrateAppToVirtualDisplay {
+                            generation,
+                            vd_generation,
+                            app_id: app_id.clone(),
+                            virtual_display_id: vdid,
+                        },
+                    ) {
+                        for wid in wids {
+                            let _ = self.window_mode.record_vd_migrate_attempted(wid);
+                        }
+                        self.window_mode.vd_migrate_in_flight_apps.insert(app_id);
+                    }
                 }
             }
             self.window_mode.sync_allowed_window_ids();
@@ -650,12 +767,17 @@ impl SessionLoopCtx<'_> {
     /// 停全部窗口流与输入 → 通知对端空拓扑 → 非阻塞救窗并销毁窗口虚拟屏 → 恢复窗口音频施加的宿主静音 → 音频退回系统混音/关闭 → 停监控器与拖放线程。
     fn teardown_window_mode_live(&mut self) {
         let had_empty_topology = self.window_mode.cached_topology.is_empty();
-        self.window_mode.bump_platform_ops_gen();
+        let had_in_flight_vd_migration = !self.window_mode.vd_migrate_in_flight_apps.is_empty();
         self.window_mode.stop_window_streams_and_inputs(self.host);
         if !had_empty_topology || self.window_mode.topology_revision > 0 {
             self.emit_cached_topology_update();
         }
         self.rescue_and_schedule_window_vd_destroy();
+        if had_in_flight_vd_migration && self.window_mode.pending_vd_destroy.is_some() {
+            // `stop_monitors_and_drop_engine` 即将释放后台工作线程通道，防御性要求 100ms 到期后再补救一次，确保零滞留窗口。
+            self.window_mode.pending_vd_late_rescue = true;
+        }
+        self.window_mode.bump_platform_ops_gen();
         if self.window_mode.window_audio_applied_host_mute && !self.explicit_host_muted {
             self.restore_host_mute_for_window_audio();
         }

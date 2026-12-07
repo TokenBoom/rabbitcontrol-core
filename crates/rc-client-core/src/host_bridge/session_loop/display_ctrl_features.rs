@@ -862,12 +862,14 @@ impl SessionLoopCtx<'_> {
             .pending_vd_destroy
             .is_some_and(|(id, _)| id == display_id);
         if was_window_vd {
+            let had_in_flight = !self.window_mode.vd_migrate_in_flight_apps.is_empty();
+            self.window_mode.bump_vd_migration_gen();
             if let Some(ref hooks) = self.window_mode.hooks {
                 let _ = hooks.rescue_windows_from_virtual_display(display_id);
             }
             self.window_mode.notify_router_virtual_display_id(None);
             if !self.skip_test_hw_sleep() {
-                if self.window_mode.migrated_to_virtual_display {
+                if self.window_mode.migrated_to_virtual_display || had_in_flight {
                     thread::sleep(super::super::window_mode::VIRTUAL_DISPLAY_RESCUE_WAIT);
                 } else if let Some(deadline) = self.window_mode.vd_rescue_not_before {
                     let rem = deadline.saturating_duration_since(Instant::now());
@@ -876,11 +878,21 @@ impl SessionLoopCtx<'_> {
                     }
                 }
             }
-        } else if was_pending_window_vd && !self.skip_test_hw_sleep() {
-            if let Some((_, deadline)) = self.window_mode.pending_vd_destroy {
-                let rem = deadline.saturating_duration_since(Instant::now());
-                if !rem.is_zero() {
-                    thread::sleep(rem);
+        } else if was_pending_window_vd {
+            let needs_late_rescue = std::mem::take(&mut self.window_mode.pending_vd_late_rescue);
+            if needs_late_rescue {
+                if let Some(ref hooks) = self.window_mode.hooks {
+                    let _ = hooks.rescue_windows_from_virtual_display(display_id);
+                }
+                if !self.skip_test_hw_sleep() {
+                    thread::sleep(super::super::window_mode::VIRTUAL_DISPLAY_RESCUE_WAIT);
+                }
+            } else if !self.skip_test_hw_sleep() {
+                if let Some((_, deadline)) = self.window_mode.pending_vd_destroy {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if !rem.is_zero() {
+                        thread::sleep(rem);
+                    }
                 }
             }
         }

@@ -2467,3 +2467,78 @@ fn pipelined_encode_loop_drains_to_idle_before_submitting_when_update_pending() 
         "挂起码率更新必须在 in_flight == 0 间隙落盘"
     );
 }
+
+#[test]
+fn capture_rebuild_propagates_live_capture_resolution_without_mutating_cfg() {
+    struct ResChangingCap {
+        res: Arc<Mutex<Resolution>>,
+        invalidated_once: bool,
+    }
+    impl rc_capture::CaptureBackend for ResChangingCap {
+        fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>> {
+            if !self.invalidated_once {
+                self.invalidated_once = true;
+                return Err(rc_capture::InvalidationReason::ResolutionChanged
+                    .to_capture_error("1x -> 2x scale change"));
+            }
+            std::thread::sleep(timeout.min(Duration::from_millis(5)));
+            Ok(None)
+        }
+        fn poll_invalidation(&mut self) -> Option<rc_capture::InvalidationReason> {
+            self.invalidated_once
+                .then_some(rc_capture::InvalidationReason::ResolutionChanged)
+        }
+        fn rebuild(&mut self) -> Result<()> {
+            *self.res.lock().unwrap() = Resolution::new(1920, 1200);
+            Ok(())
+        }
+        fn display_info(&self) -> rc_capture::DisplayInfo {
+            rc_capture::DisplayInfo {
+                id: rc_types::DisplayId(1),
+                resolution: *self.res.lock().unwrap(),
+                scale: 2.0,
+                hdr: false,
+            }
+        }
+    }
+
+    let initial_res = Resolution::new(960, 600);
+    let cap = ResChangingCap {
+        res: Arc::new(Mutex::new(initial_res)),
+        invalidated_once: false,
+    };
+    let enc = rc_encode::FakeEncoder::new(rc_encode::EncoderConfig {
+        resolution: initial_res,
+        fps: 60,
+        ..rc_encode::EncoderConfig::default()
+    })
+    .expect("fake encoder");
+    let mut pipe = HostPipeline::with_backends_paced(
+        PipelineConfig {
+            resolution: initial_res,
+            fps: 60,
+            ..PipelineConfig::default()
+        },
+        Box::new(cap),
+        Box::new(enc),
+        false,
+    )
+    .expect("pipeline");
+
+    assert_eq!(pipe.live_capture_resolution_with_gen(), None);
+    let dl = Instant::now() + Duration::from_secs(2);
+    while pipe.live_capture_resolution_with_gen().is_none() && Instant::now() < dl {
+        let _ = pipe.tick(10_000).expect("tick");
+        pipe.wait_event(Duration::from_millis(5));
+    }
+    assert_eq!(
+        pipe.live_capture_resolution_with_gen(),
+        Some((1, Resolution::new(1920, 1200)))
+    );
+    assert_eq!(
+        pipe.config().resolution,
+        initial_res,
+        "live_capture_resolution 不应篡改初始 cfg.resolution"
+    );
+    pipe.shutdown();
+}
