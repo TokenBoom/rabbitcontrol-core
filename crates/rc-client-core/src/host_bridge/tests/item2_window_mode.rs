@@ -827,7 +827,7 @@ fn stab_p0_4_stab_p0_8_and_drop_p1_2_non_blocking_ops_router_wiring_and_vd_rescu
         .iter()
         .any(|w| w == &vec![301]));
 
-    // 注入 pending_content_inset 并轮询 -> 必须调用 router.set_content_inset。
+    // 注入逻辑点（pt）pending_content_inset 并轮询 -> 2x 屏下不得重复除以 scale，必须直接传递逻辑内边距。
     ctx.window_mode
         .pending_content_insets
         .lock()
@@ -835,18 +835,20 @@ fn stab_p0_4_stab_p0_8_and_drop_p1_2_non_blocking_ops_router_wiring_and_vd_rescu
         .insert(
             301,
             WindowContentInset {
-                x: 20,
-                y: 40,
-                width: 1560,
-                height: 1120,
+                x: 10,
+                y: 20,
+                width: 780,
+                height: 560,
             },
         );
     assert!(ctx.poll_window_mode_tick());
     let insets = state.router_insets.lock().unwrap().clone();
     assert_eq!(insets.len(), 1);
     assert_eq!(insets[0].0, 301);
-    assert!((insets[0].1 - 10.0).abs() < 1e-6); // 20 / 2.0
-    assert!((insets[0].2 - 20.0).abs() < 1e-6); // 40 / 2.0
+    assert!((insets[0].1 - 10.0).abs() < 1e-6); // left = 10pt (no double / 2.0)
+    assert!((insets[0].2 - 20.0).abs() < 1e-6); // top = 20pt
+    assert!((insets[0].3 - 10.0).abs() < 1e-6); // right = 800 - 10 - 780
+    assert!((insets[0].4 - 20.0).abs() < 1e-6); // bottom = 600 - 20 - 560
 
     // 切回 PhysicalScreen：零 100ms 阻塞、调 rescue_windows_from_virtual_display(vd_id)、通知 router VD=None。
     let t_scheme = Instant::now();

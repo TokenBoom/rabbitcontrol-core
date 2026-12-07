@@ -132,16 +132,16 @@ pub enum WindowTopologyState {
     OffSpace,
 }
 
-/// 自定义无边框弹窗的透明阴影裁剪有效内容区域（单位：采集画面像素）。
+/// 自定义无边框弹窗与原生菜单的透明阴影裁剪有效内容区域（单位：逻辑点 pt）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowContentInset {
-    /// 有效内容区左上角 X（像素）。
+    /// 有效内容区左上角 X（逻辑点 pt）。
     pub x: u32,
-    /// 有效内容区左上角 Y（像素）。
+    /// 有效内容区左上角 Y（逻辑点 pt）。
     pub y: u32,
-    /// 有效内容区宽度（像素）。
+    /// 有效内容区宽度（逻辑点 pt）。
     pub width: u32,
-    /// 有效内容区高度（像素）。
+    /// 有效内容区高度（逻辑点 pt）。
     pub height: u32,
 }
 
@@ -194,7 +194,7 @@ pub struct WindowTopologyItem {
     /// Helper/小程序动态 Dock 图标哈希（变更时由宿主经 `WindowLiveIconResp` 单窗推送）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_icon_hash: Option<String>,
-    /// 可选透明阴影裁剪有效内容区（像素）。
+    /// 可选透明阴影裁剪有效内容区（逻辑点 pt）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_inset: Option<WindowContentInset>,
 }

@@ -19,6 +19,7 @@ mod route_c_host_e2e;
 mod still_refine_e2e;
 mod tools_and_terminal;
 mod window_clock_and_hidpi;
+mod window_content_inset;
 mod window_mode;
 
 pub(super) use std::collections::VecDeque;

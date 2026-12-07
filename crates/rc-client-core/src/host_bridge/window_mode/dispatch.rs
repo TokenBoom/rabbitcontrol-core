@@ -324,6 +324,7 @@ impl SessionLoopCtx<'_> {
             self.window_mode
                 .window_to_app
                 .insert(item.window_id, item.app_id.clone());
+            self.window_mode.reconcile_item_content_inset(item);
             if item.state == WindowTopologyState::Normal {
                 self.ensure_stream_for_window_item(item);
             } else if let Some(&sid) = self.window_mode.window_to_stream.get(&item.window_id) {
@@ -534,6 +535,7 @@ impl SessionLoopCtx<'_> {
         self.window_mode
             .vd_migrate_attempted_wids
             .remove(&window_id);
+        self.window_mode.clear_window_content_inset_state(window_id);
         self.window_mode.sync_allowed_window_ids();
         let prev_len = self.window_mode.cached_topology.len();
         self.window_mode
@@ -607,6 +609,7 @@ impl SessionLoopCtx<'_> {
             self.window_mode.sent_live_icon_hashes.remove(&wid);
             self.window_mode.in_flight_live_icons.remove(&wid);
             self.window_mode.vd_migrate_attempted_wids.remove(&wid);
+            self.window_mode.clear_window_content_inset_state(wid);
         }
         // 不提前 remove：保留在途标记直至后台工作线程回执落地，确保紧随其后的切回物理屏/锁屏/拆屏仍能感知在途迁窗。
         let had_in_flight_app = self.window_mode.vd_migrate_in_flight_apps.contains(&app_id);

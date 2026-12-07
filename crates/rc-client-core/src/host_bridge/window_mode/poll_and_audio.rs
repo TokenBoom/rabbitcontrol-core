@@ -449,6 +449,8 @@ impl SessionLoopCtx<'_> {
                     .vd_migrate_attempted_wids
                     .remove(&item.window_id);
                 self.window_mode
+                    .clear_window_content_inset_state(item.window_id);
+                self.window_mode
                     .cached_topology
                     .retain(|w| w.window_id != item.window_id);
             }
@@ -505,7 +507,14 @@ impl SessionLoopCtx<'_> {
                 self.window_mode.sent_live_icon_hashes.remove(&wid);
                 self.window_mode.in_flight_live_icons.remove(&wid);
                 self.window_mode.vd_migrate_attempted_wids.remove(&wid);
+                self.window_mode.clear_window_content_inset_state(wid);
             }
+            self.window_mode
+                .active_content_insets
+                .retain(|wid, _| active_wids.contains(wid));
+            self.window_mode
+                .last_router_content_insets
+                .retain(|wid, _| active_wids.contains(wid));
 
             let pending_insets: HashMap<u32, WindowContentInset> = {
                 let mut guard = self
@@ -515,6 +524,16 @@ impl SessionLoopCtx<'_> {
                     .unwrap_or_else(|e| e.into_inner());
                 std::mem::take(&mut *guard)
             };
+            for (wid, inset) in pending_insets {
+                if !active_wids.contains(&wid) {
+                    continue;
+                }
+                if inset.width == 0 || inset.height == 0 {
+                    self.window_mode.active_content_insets.remove(&wid);
+                } else {
+                    self.window_mode.active_content_insets.insert(wid, inset);
+                }
+            }
             let mut live_icon_captured = false;
             let vd_auto_migrate_target = (self.window_mode.display_scheme
                 == WindowDisplaySchemeMode::VirtualDisplay
@@ -526,16 +545,7 @@ impl SessionLoopCtx<'_> {
                 self.window_mode
                     .window_to_app
                     .insert(item.window_id, item.app_id.clone());
-                if let Some(&inset) = pending_insets.get(&item.window_id) {
-                    if item.content_inset.is_none() {
-                        item.content_inset = Some(inset);
-                    }
-                    self.window_mode
-                        .notify_router_content_inset(item.window_id, inset, Some(item));
-                } else if let Some(inset) = item.content_inset {
-                    self.window_mode
-                        .notify_router_content_inset(item.window_id, inset, Some(item));
-                }
+                self.window_mode.reconcile_item_content_inset(item);
                 if item.state == WindowTopologyState::Normal {
                     if vd_auto_migrate_target.is_some()
                         && matches!(item.kind, WindowKind::Main | WindowKind::Secondary)
@@ -559,10 +569,12 @@ impl SessionLoopCtx<'_> {
                     self.ensure_stream_for_window_item(item);
                     if item.stream_id > 0 && item.rel_w > 0 && item.rel_h > 0 {
                         let scale = item.scale_factor_f32().clamp(1.0, 4.0);
-                        let phys_w =
-                            ((item.rel_w as f32) * scale).round().clamp(2.0, 3840.0) as u32;
-                        let phys_h =
-                            ((item.rel_h as f32) * scale).round().clamp(2.0, 3840.0) as u32;
+                        let (eff_w, eff_h) = item
+                            .content_inset
+                            .filter(|ins| ins.width > 0 && ins.height > 0)
+                            .map_or((item.rel_w, item.rel_h), |ins| (ins.width, ins.height));
+                        let phys_w = ((eff_w as f32) * scale).round().clamp(2.0, 3840.0) as u32;
+                        let phys_h = ((eff_h as f32) * scale).round().clamp(2.0, 3840.0) as u32;
                         self.host
                             .update_window_stream_area(item.stream_id, phys_w, phys_h);
                     }
@@ -629,26 +641,69 @@ impl SessionLoopCtx<'_> {
                 let mut changed = false;
                 let mut router_updates: Vec<(
                     u32,
-                    WindowContentInset,
+                    Option<WindowContentInset>,
                     Option<crate::display_ctrl::WindowTopologyItem>,
                 )> = Vec::with_capacity(pending_insets.len());
-                for item in &mut self.window_mode.cached_topology {
-                    if let Some(&inset) = pending_insets.get(&item.window_id) {
-                        if item.content_inset != Some(inset) {
-                            item.content_inset = Some(inset);
-                            changed = true;
+                for (wid, inset) in pending_insets {
+                    if !self.window_mode.is_window_allowed(wid) {
+                        continue;
+                    }
+                    let mut matched_item: Option<crate::display_ctrl::WindowTopologyItem> = None;
+                    let mut effective_inset: Option<WindowContentInset> =
+                        (inset.width > 0 && inset.height > 0).then_some(inset);
+                    if let Some(item) = self
+                        .window_mode
+                        .cached_topology
+                        .iter_mut()
+                        .find(|w| w.window_id == wid)
+                    {
+                        if let Some(valid_ins) = effective_inset {
+                            if !super::HostWindowModeState::is_content_inset_valid_for_item(
+                                valid_ins, item,
+                            ) {
+                                effective_inset = None;
+                            }
                         }
-                        router_updates.push((item.window_id, inset, Some(item.clone())));
+                        if item.content_inset != effective_inset {
+                            item.content_inset = effective_inset;
+                            changed = true;
+                            if item.state == WindowTopologyState::Normal
+                                && item.stream_id > 0
+                                && item.rel_w > 0
+                                && item.rel_h > 0
+                            {
+                                let scale = item.scale_factor_f32().clamp(1.0, 4.0);
+                                let (eff_w, eff_h) = item
+                                    .content_inset
+                                    .filter(|ins| ins.width > 0 && ins.height > 0)
+                                    .map_or((item.rel_w, item.rel_h), |ins| {
+                                        (ins.width, ins.height)
+                                    });
+                                let phys_w =
+                                    ((eff_w as f32) * scale).round().clamp(2.0, 3840.0) as u32;
+                                let phys_h =
+                                    ((eff_h as f32) * scale).round().clamp(2.0, 3840.0) as u32;
+                                self.host
+                                    .update_window_stream_area(item.stream_id, phys_w, phys_h);
+                            }
+                        }
+                        matched_item = Some(item.clone());
                     }
-                }
-                for (&wid, &inset) in &pending_insets {
-                    if !router_updates.iter().any(|(id, _, _)| *id == wid) {
-                        router_updates.push((wid, inset, None));
+                    match effective_inset {
+                        Some(valid_ins) => {
+                            self.window_mode
+                                .active_content_insets
+                                .insert(wid, valid_ins);
+                        }
+                        None => {
+                            self.window_mode.active_content_insets.remove(&wid);
+                        }
                     }
+                    router_updates.push((wid, effective_inset, matched_item));
                 }
-                for (wid, inset, item_opt) in router_updates {
+                for (wid, inset_opt, item_opt) in router_updates {
                     self.window_mode
-                        .notify_router_content_inset(wid, inset, item_opt.as_ref());
+                        .notify_router_content_inset(wid, inset_opt, item_opt.as_ref());
                 }
                 if changed {
                     self.emit_cached_topology_update();

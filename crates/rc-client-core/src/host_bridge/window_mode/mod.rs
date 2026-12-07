@@ -187,6 +187,10 @@ pub(in crate::host_bridge) struct HostWindowModeState {
     pub(super) cached_topology: Vec<WindowTopologyItem>,
     pub(super) topology_revision: u64,
     pub(super) pending_content_insets: Arc<Mutex<HashMap<u32, WindowContentInset>>>,
+    /// 按窗口持久化的有效透明阴影裁剪逻辑内容区（pt），防止次拍拓扑轮询丢失。
+    pub(super) active_content_insets: HashMap<u32, WindowContentInset>,
+    /// 最近已下发至静默输入路由器的四边逻辑内边距 `(left, top, right, bottom)` 位模式去重表。
+    pub(super) last_router_content_insets: HashMap<u32, [u64; 4]>,
     pub(super) sent_live_icon_hashes: HashMap<u32, String>,
 
     pub(super) display_scheme: WindowDisplaySchemeMode,
@@ -274,6 +278,8 @@ impl HostWindowModeState {
             cached_topology: Vec::new(),
             topology_revision: 0,
             pending_content_insets: Arc::new(Mutex::new(HashMap::new())),
+            active_content_insets: HashMap::new(),
+            last_router_content_insets: HashMap::new(),
             sent_live_icon_hashes: HashMap::new(),
             display_scheme: WindowDisplaySchemeMode::PhysicalScreen,
             window_virtual_display_id: None,
@@ -491,30 +497,105 @@ impl HostWindowModeState {
         }
     }
 
-    /// 将像素级 [`WindowContentInset`] 换算为四边逻辑内边距 `(left, top, right, bottom)` 并同步至静默输入路由器。
-    pub(super) fn notify_router_content_inset(
-        &self,
-        window_id: u32,
+    /// 校验逻辑点 [`WindowContentInset`] 对目标拓扑项是否非零且未越界（允许 2pt 舍入余量，使用 `u64` 杜绝溢出）。
+    #[must_use]
+    pub(super) fn is_content_inset_valid_for_item(
         inset: WindowContentInset,
+        item: &WindowTopologyItem,
+    ) -> bool {
+        if inset.width == 0 || inset.height == 0 {
+            return false;
+        }
+        let x_ok = item.rel_w == 0
+            || u64::from(inset.x) + u64::from(inset.width) <= u64::from(item.rel_w) + 2;
+        let y_ok = item.rel_h == 0
+            || u64::from(inset.y) + u64::from(inset.height) <= u64::from(item.rel_h) + 2;
+        x_ok && y_ok
+    }
+
+    /// 对齐单个拓扑项与持久化 `active_content_insets`：补回已生效裁剪、自愈越界缓存并同步输入路由器。
+    pub(super) fn reconcile_item_content_inset(&mut self, item: &mut WindowTopologyItem) {
+        let candidate_inset = item
+            .content_inset
+            .or_else(|| self.active_content_insets.get(&item.window_id).copied());
+        if let Some(inset) = candidate_inset {
+            if Self::is_content_inset_valid_for_item(inset, item) {
+                item.content_inset = Some(inset);
+                self.active_content_insets.insert(item.window_id, inset);
+                self.notify_router_content_inset(item.window_id, Some(inset), Some(item));
+            } else {
+                item.content_inset = None;
+                self.active_content_insets.remove(&item.window_id);
+                self.notify_router_content_inset(item.window_id, None, Some(item));
+            }
+        } else {
+            self.notify_router_content_inset(item.window_id, None, Some(item));
+        }
+    }
+
+    /// 清理单个已关闭窗口的全部内容裁剪缓存与待消费队列。
+    pub(super) fn clear_window_content_inset_state(&mut self, window_id: u32) {
+        self.active_content_insets.remove(&window_id);
+        self.last_router_content_insets.remove(&window_id);
+        self.pending_content_insets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&window_id);
+    }
+
+    /// 清理全部窗口的内容裁剪缓存与待消费队列（会话退出/重置时调用）。
+    pub(super) fn clear_all_content_inset_state(&mut self) {
+        self.active_content_insets.clear();
+        self.last_router_content_insets.clear();
+        self.pending_content_insets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// 将逻辑点（pt）[`WindowContentInset`] 换算为四边逻辑内边距 `(left, top, right, bottom)`
+    /// 并按四元组位模式精确去重后同步至静默输入路由器；`None` 或零尺寸表示归零清除。
+    pub(super) fn notify_router_content_inset(
+        &mut self,
+        window_id: u32,
+        inset: Option<WindowContentInset>,
         item: Option<&WindowTopologyItem>,
     ) {
         let Some(ref router) = self.input_router else {
             return;
         };
-        let scale = item.map_or(1.0_f64, |w| f64::from(w.scale_factor_f32().clamp(1.0, 4.0)));
-        let left = f64::from(inset.x) / scale;
-        let top = f64::from(inset.y) / scale;
-        let (right, bottom) = match item {
-            Some(w) if w.rel_w > 0 && w.rel_h > 0 && inset.width > 0 && inset.height > 0 => {
-                let cw = f64::from(inset.width) / scale;
-                let ch = f64::from(inset.height) / scale;
-                (
-                    (f64::from(w.rel_w) - left - cw).max(0.0),
-                    (f64::from(w.rel_h) - top - ch).max(0.0),
-                )
+        let (left, top, right, bottom) = match inset {
+            Some(ins) if ins.width > 0 && ins.height > 0 => {
+                let left = f64::from(ins.x);
+                let top = f64::from(ins.y);
+                let (right, bottom) = match item {
+                    Some(w) if w.rel_w > 0 && w.rel_h > 0 => (
+                        (f64::from(w.rel_w) - left - f64::from(ins.width)).max(0.0),
+                        (f64::from(w.rel_h) - top - f64::from(ins.height)).max(0.0),
+                    ),
+                    _ => (0.0, 0.0),
+                };
+                (left, top, right, bottom)
             }
-            _ => (0.0, 0.0),
+            _ => (0.0, 0.0, 0.0, 0.0),
         };
+        let key = [
+            left.to_bits(),
+            top.to_bits(),
+            right.to_bits(),
+            bottom.to_bits(),
+        ];
+        let zero_key = [0.0_f64.to_bits(); 4];
+        if key == zero_key {
+            if self.last_router_content_insets.remove(&window_id).is_none() {
+                return;
+            }
+        } else {
+            if self.last_router_content_insets.get(&window_id) == Some(&key) {
+                return;
+            }
+            self.last_router_content_insets.insert(window_id, key);
+        }
         router
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -639,10 +720,7 @@ impl HostWindowModeState {
         self.tracked_apps.clear();
         self.sent_live_icon_hashes.clear();
         self.last_tracked_audio_pids.clear();
-        self.pending_content_insets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        self.clear_all_content_inset_state();
     }
 
     /// 终局退场阶段 3：在销毁虚拟显示器之前救回全部共享窗口至主物理显示器（仅在终局退场允许同步等待）。
@@ -741,6 +819,7 @@ impl HostWindowModeState {
         self.user_interacted_flag.store(false, Ordering::Release);
         self.pending_window_drop_in.clear();
         self.pending_window_drop_tx.clear();
+        self.clear_all_content_inset_state();
         self.recompute_effective_state(allow_file_transfer, watch_only);
     }
 }
