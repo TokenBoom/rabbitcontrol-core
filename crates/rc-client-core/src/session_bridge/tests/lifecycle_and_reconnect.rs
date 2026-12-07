@@ -1062,6 +1062,7 @@ fn session_loop_auth_phase_isolation_bitrate_cache_rebuilt_replay_path_switch_an
         supports_app_audio: false,
         supports_window_notifications: false,
         supports_window_file_drop: false,
+        supports_window_virtual_display: None,
     };
 
     // 1) Set custom stream params + bitrate while Streaming, then trigger path switch and check Negotiated.
@@ -1630,6 +1631,7 @@ fn capabilities_adaptive_overload_converges_existing_fps_without_synthesizing_ph
             supports_app_audio: false,
             supports_window_notifications: false,
             supports_window_file_drop: false,
+            supports_window_virtual_display: None,
         })
         .unwrap()
     };
@@ -1899,6 +1901,7 @@ fn t8_controller_reconnect_does_not_replay_stale_higher_fps_or_physical_resoluti
             supports_app_audio: false,
             supports_window_notifications: false,
             supports_window_file_drop: false,
+            supports_window_virtual_display: None,
         })
         .unwrap()
     };

@@ -233,7 +233,12 @@ pub trait WindowPlatformHooks: Send + Sync {
         false
     }
 
-    /// 聚合返回当前宿主的完整窗口模式能力摘要（默认由上述 6 个能力查询方法拼装）。
+    /// 是否支持窗口模式隔离 2× HiDPI 虚拟显示器（默认 `Some(false)` 以兼容尚未实现虚拟屏驱动的 Windows；macOS 覆盖返回 `Some(true)`）。
+    fn supports_window_virtual_display(&self) -> Option<bool> {
+        Some(false)
+    }
+
+    /// 聚合返回当前宿主的完整窗口模式能力摘要（默认由上述 7 个能力查询方法拼装）。
     fn capabilities(&self) -> WindowModeCapabilities {
         WindowModeCapabilities {
             supports_window_mode: self.supports_window_mode(),
@@ -242,6 +247,7 @@ pub trait WindowPlatformHooks: Send + Sync {
             supports_app_audio: self.supports_app_audio(),
             supports_window_notifications: self.supports_window_notifications(),
             supports_window_file_drop: self.supports_window_file_drop(),
+            supports_window_virtual_display: self.supports_window_virtual_display(),
         }
     }
 

@@ -50,6 +50,9 @@ pub struct WindowModeCapabilities {
     /// 是否支持窗口内双向文件拖放（`TOOL_CHANNEL_FILE` `0x10..=0x13` 滑动信用窗口）。
     #[serde(default)]
     pub supports_window_file_drop: bool,
+    /// 是否支持窗口模式隔离 2× HiDPI 虚拟显示器（`Some(true)` = 明确支持、`Some(false)` = 明确不支持如当前 Windows、`None` = 旧版宿主未上报）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_window_virtual_display: Option<bool>,
 }
 
 /// 被控端可供单应用模式拉取的单个应用程序元数据（不含图标 Base64，避免列表包超 256 KiB）。

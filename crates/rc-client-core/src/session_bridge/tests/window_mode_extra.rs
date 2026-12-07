@@ -356,6 +356,7 @@ fn session_window_drop_pending_in_overflow_cancels_and_clears_queue() {
         supports_app_audio: true,
         supports_window_notifications: true,
         supports_window_file_drop: true,
+        supports_window_virtual_display: Some(true),
     });
     for _ in 0..crate::window_drop::MAX_WINDOW_DROP_PENDING_IN {
         state
@@ -388,6 +389,7 @@ fn m2_host_capabilities_disable_window_mode_clears_client_window_streams() {
         supports_app_audio: true,
         supports_window_notifications: true,
         supports_window_file_drop: true,
+        supports_window_virtual_display: Some(true),
     });
     let make_item = |window_id: u32, stream_id: u8| WindowTopologyItem {
         window_id,

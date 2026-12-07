@@ -211,3 +211,53 @@ fn all_window_control_messages_roundtrip_json() {
         assert_eq!(decoded, msg);
     }
 }
+
+#[test]
+fn window_virtual_display_capability_tristate_serde_and_legacy_compat() {
+    // 1) 旧版宿主未下发 supports_window_virtual_display 时反序列化为 None。
+    let legacy_json = br#"{
+        "kind": "capabilities",
+        "current_width": 1920,
+        "current_height": 1080,
+        "current_fps": 60,
+        "native_width": 1920,
+        "native_height": 1080,
+        "max_width": 1920,
+        "max_height": 1080,
+        "max_fps": 60,
+        "supports_window_mode": true,
+        "max_window_streams": 8
+    }"#;
+    let decoded_legacy = decode_display_ctrl(legacy_json).expect("decode legacy caps");
+    match decoded_legacy {
+        DisplayControlMsg::Capabilities {
+            supports_window_mode,
+            supports_window_virtual_display,
+            ..
+        } => {
+            assert!(supports_window_mode);
+            assert_eq!(supports_window_virtual_display, None);
+        }
+        other => panic!("unexpected msg: {other:?}"),
+    }
+
+    // 2) Some(true) 与 Some(false) 精确保真，None 不序列化多余字段。
+    for expected in [Some(true), Some(false), None] {
+        let caps = WindowModeCapabilities {
+            supports_window_mode: true,
+            max_window_streams: 8,
+            supports_unicode_text_input: true,
+            supports_app_audio: true,
+            supports_window_notifications: true,
+            supports_window_file_drop: true,
+            supports_window_virtual_display: expected,
+        };
+        let raw = serde_json::to_string(&caps).expect("serialize WindowModeCapabilities");
+        if expected.is_none() {
+            assert!(!raw.contains("supports_window_virtual_display"));
+        }
+        let back: WindowModeCapabilities =
+            serde_json::from_str(&raw).expect("deserialize WindowModeCapabilities");
+        assert_eq!(back.supports_window_virtual_display, expected);
+    }
+}

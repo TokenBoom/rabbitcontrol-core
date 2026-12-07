@@ -363,6 +363,7 @@ fn host_window_caps_and_login_window_ban() {
             supports_app_audio: true,
             supports_window_notifications: true,
             supports_window_file_drop: true,
+            supports_window_virtual_display: Some(false),
         }
     );
 

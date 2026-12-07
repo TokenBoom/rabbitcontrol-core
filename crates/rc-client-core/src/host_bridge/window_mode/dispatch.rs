@@ -277,6 +277,9 @@ impl SessionLoopCtx<'_> {
         let mut windows = match hooks.open_or_launch_app(&app_id, effective_scheme) {
             Ok(w) => w,
             Err(err) => {
+                if self.window_mode.tracked_apps.is_empty() {
+                    self.maybe_cleanup_empty_window_virtual_display();
+                }
                 self.emit_window_ctrl(&DisplayControlMsg::WindowOpenAppResp {
                     app_id,
                     ok: false,
@@ -564,6 +567,9 @@ impl SessionLoopCtx<'_> {
                 if let Some(ref mut mon) = self.window_mode.notif_badge_monitor {
                     mon.set_watched_apps(&tracked_vec);
                 }
+                if self.window_mode.tracked_apps.is_empty() {
+                    self.maybe_cleanup_empty_window_virtual_display();
+                }
             }
         }
         if self.window_mode.cached_topology.len() != prev_len {
@@ -617,6 +623,9 @@ impl SessionLoopCtx<'_> {
         }
         if let Some(ref mut mon) = self.window_mode.notif_badge_monitor {
             mon.set_watched_apps(&tracked_vec);
+        }
+        if self.window_mode.tracked_apps.is_empty() {
+            self.maybe_cleanup_empty_window_virtual_display();
         }
         self.window_mode
             .cached_topology
@@ -763,6 +772,25 @@ impl SessionLoopCtx<'_> {
         }
         self.window_mode.migrated_to_virtual_display = false;
         self.window_mode.display_scheme = WindowDisplaySchemeMode::PhysicalScreen;
+    }
+
+    /// 最后一个受控应用退出或关闭时，非阻塞救回残余窗口并调度销毁空闲窗口模式虚拟屏，
+    /// 避免宿主机桌面滞留不可见空虚拟屏；若短时间（100ms）内再次打开应用，将由 `ensure_window_virtual_display` 无缝复用。
+    fn maybe_cleanup_empty_window_virtual_display(&mut self) {
+        if !self.window_mode.tracked_apps.is_empty() {
+            return;
+        }
+        let has_vd_state = self.window_mode.window_virtual_display_id.is_some()
+            || self.window_mode.migrated_to_virtual_display
+            || !self.window_mode.vd_migrate_in_flight_apps.is_empty()
+            || self.window_mode.display_scheme == WindowDisplaySchemeMode::VirtualDisplay;
+        if !has_vd_state {
+            return;
+        }
+        self.rescue_and_schedule_window_vd_destroy();
+        if let Some(ref mut mon) = self.window_mode.topology_monitor {
+            let _ = mon.set_display_scheme(self.window_mode.display_scheme);
+        }
     }
 
     fn handle_window_display_scheme(

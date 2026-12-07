@@ -388,6 +388,7 @@ pub(super) fn encode_host_display_caps(
         supports_app_audio: window_caps.supports_app_audio,
         supports_window_notifications: window_caps.supports_window_notifications,
         supports_window_file_drop: window_caps.supports_window_file_drop,
+        supports_window_virtual_display: window_caps.supports_window_virtual_display,
     })
 }
 

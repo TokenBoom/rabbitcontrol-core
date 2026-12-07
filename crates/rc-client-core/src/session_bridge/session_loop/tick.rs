@@ -309,6 +309,7 @@ impl SessionLoopState<'_> {
                 supports_app_audio,
                 supports_window_notifications,
                 supports_window_file_drop,
+                supports_window_virtual_display,
                 ..
             } => {
                 self.handle_host_window_capabilities(display_ctrl::WindowModeCapabilities {
@@ -318,6 +319,7 @@ impl SessionLoopState<'_> {
                     supports_app_audio: *supports_app_audio,
                     supports_window_notifications: *supports_window_notifications,
                     supports_window_file_drop: *supports_window_file_drop,
+                    supports_window_virtual_display: *supports_window_virtual_display,
                 });
                 if *supports_pixel_scroll {
                     self.client.set_peer_supports_pixel_scroll(true);

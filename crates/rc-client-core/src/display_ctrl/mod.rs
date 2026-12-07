@@ -383,6 +383,9 @@ pub enum DisplayControlMsg {
         /// 被控端是否支持窗口内双向文件拖放（`TOOL_CHANNEL_FILE` `0x10..=0x13`；旧端缺省为 `false`）。
         #[serde(default)]
         supports_window_file_drop: bool,
+        /// 被控端是否支持窗口模式隔离 2× HiDPI 虚拟显示器（`Some(true)` = 明确支持、`Some(false)` = 明确不支持如当前 Windows、旧端缺省为 `None`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supports_window_virtual_display: Option<bool>,
     },
     /// 控制端 → 被控端：握手入流后上报本端非对称解码能力、细化能力、选型偏好与扩展包头位支持标志。
     ClientMediaCaps {

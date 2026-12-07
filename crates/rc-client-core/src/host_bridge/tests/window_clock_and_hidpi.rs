@@ -1309,3 +1309,276 @@ fn in_flight_vd_migration_race_with_physical_switch_delays_destroy_and_rescues_a
 
     ctx.cleanup_window_mode_on_finish();
 }
+
+#[test]
+fn closing_last_app_or_window_rescues_and_schedules_empty_vd_destroy_while_keeping_multi_app_alive()
+{
+    struct MultiAppVdHooks {
+        rescued_apps: Arc<Mutex<Vec<String>>>,
+        rescued_vds: Arc<Mutex<Vec<u32>>>,
+    }
+
+    impl WindowPlatformHooks for MultiAppVdHooks {
+        fn supports_window_mode(&self) -> bool {
+            true
+        }
+        fn max_window_streams(&self) -> u8 {
+            8
+        }
+        fn supports_window_virtual_display(&self) -> Option<bool> {
+            Some(true)
+        }
+        fn open_or_launch_app(
+            &self,
+            app_id: &str,
+            _scheme: WindowDisplaySchemeMode,
+        ) -> Result<Vec<WindowTopologyItem>, String> {
+            if app_id == "com.example.broken" {
+                return Err("mock launch failed".to_string());
+            }
+            let wid = if app_id == "com.example.a" {
+                7101
+            } else {
+                7201
+            };
+            Ok(vec![WindowTopologyItem {
+                window_id: wid,
+                stream_id: 0,
+                app_id: app_id.to_string(),
+                parent_window_id: None,
+                kind: WindowKind::Main,
+                state: WindowTopologyState::Normal,
+                rel_x: 0,
+                rel_y: 0,
+                rel_w: 800,
+                rel_h: 500,
+                scale_factor: 200,
+                title: app_id.to_string(),
+                z_order: 0,
+                resizable: true,
+                is_overlay_preview: false,
+                live_icon_hash: None,
+                content_inset: None,
+            }])
+        }
+        fn move_app_windows_to_virtual_display(
+            &self,
+            _app_id: &str,
+            _virtual_display_id: u32,
+        ) -> Result<usize, String> {
+            Ok(1)
+        }
+        fn rescue_app_windows_to_main(&self, app_id: &str) -> Result<usize, String> {
+            self.rescued_apps.lock().unwrap().push(app_id.to_string());
+            Ok(1)
+        }
+        fn rescue_windows_from_virtual_display(
+            &self,
+            virtual_display_id: u32,
+        ) -> Result<usize, String> {
+            self.rescued_vds.lock().unwrap().push(virtual_display_id);
+            Ok(1)
+        }
+    }
+
+    let rescued_apps = Arc::new(Mutex::new(Vec::<String>::new()));
+    let rescued_vds = Arc::new(Mutex::new(Vec::<u32>::new()));
+    let hooks: Arc<dyn WindowPlatformHooks> = Arc::new(MultiAppVdHooks {
+        rescued_apps: Arc::clone(&rescued_apps),
+        rescued_vds: Arc::clone(&rescued_vds),
+    });
+    let capture_factory: crate::host_bridge::window_mode::TestWindowCaptureFactory =
+        Arc::new(move |_wid, cfg| {
+            let fake_cfg = FakeBackendConfig {
+                display: DisplayInfo {
+                    id: DisplayId(0),
+                    resolution: Resolution::new(1600, 1000),
+                    scale: 2.0,
+                    hdr: false,
+                },
+                fps: cfg.target_fps,
+                ..FakeBackendConfig::default()
+            };
+            Ok(Box::new(FakeBackend::new(fake_cfg)?))
+        });
+
+    let started_at = Instant::now();
+    let clock: rc_session::SessionClock =
+        Arc::new(move || u32::try_from(started_at.elapsed().as_micros()).unwrap_or(u32::MAX));
+    let mut harness = TestSessionLoopDeps::new(Arc::clone(&clock));
+    let (mut host, _in_tx, _out_rx) = build_hidpi_channel_host(
+        Arc::clone(&harness.clock),
+        1920,
+        1080,
+        60,
+        60,
+        Arc::new(AtomicBool::new(false)),
+    );
+    host.pause_media();
+
+    let mut mock_plat = TestHostPlatformMock::new(
+        Resolution::new(1920, 1080),
+        Resolution::new(1920, 1080),
+        Vec::new(),
+    );
+    let displays = Arc::clone(&mock_plat.displays);
+    mock_plat.window_hooks = Some(Arc::clone(&hooks));
+    mock_plat.window_capture_factory = Some(capture_factory);
+
+    let mut ctx = SessionLoopCtx::new(
+        &mut host,
+        &harness.clock,
+        None,
+        &harness.updates,
+        &harness.password_version,
+        0,
+        &harness.config_version,
+        0,
+        &harness.disconnect_flag,
+        &harness.stop_flag,
+        &harness.close_reason,
+        HostTransportKind::Lan,
+        false,
+        false,
+        &harness.lock_screen_count,
+        None,
+        &mut harness.owner_terminals,
+        Arc::clone(&harness.wake_guard),
+        Arc::clone(&harness.file_transfer_dir),
+        &harness.allow_assist_file_transfer,
+        &harness.window_mode_allowed,
+        None,
+        None,
+        started_at,
+        HostAudioManager::new(false),
+        None,
+        None,
+        None,
+        None,
+        Some(TestHostMediaOverride {
+            native_res: Resolution::new(1920, 1080),
+            max_res: Resolution::new(1920, 1080),
+            auto_hidpi: false,
+            hevc_available: false,
+            encode_caps: rc_pipeline::default_codec_capabilities(false),
+            platform: Some(mock_plat),
+        }),
+    );
+
+    // 1) 在 2x 虚拟屏打开 A 和 B 两个应用。
+    for app_id in ["com.example.a", "com.example.b"] {
+        ctx.dispatch_display_ctrl_msg(
+            display_ctrl::encode_display_ctrl(&DisplayControlMsg::WindowOpenAppReq {
+                app_id: app_id.to_string(),
+                display_scheme: WindowDisplaySchemeMode::VirtualDisplay,
+            })
+            .unwrap(),
+        );
+    }
+    let vd_id = ctx
+        .window_mode
+        .window_virtual_display_id
+        .expect("virtual display should be active");
+    assert_eq!(ctx.window_mode.tracked_apps.len(), 2);
+
+    // 2) 仅关闭 A：A 被救回主屏，但 B 仍在受控，虚拟屏必须继续存活。
+    ctx.dispatch_display_ctrl_msg(
+        display_ctrl::encode_display_ctrl(&DisplayControlMsg::WindowCloseAppReq {
+            app_id: "com.example.a".to_string(),
+            quit_app: false,
+        })
+        .unwrap(),
+    );
+    assert_eq!(rescued_apps.lock().unwrap().as_slice(), &["com.example.a"]);
+    assert_eq!(ctx.window_mode.window_virtual_display_id, Some(vd_id));
+    assert!(ctx.window_mode.pending_vd_destroy.is_none());
+
+    // 3) 关闭最后一个应用 B：救回 B 并挂起 100ms 延迟销毁空虚拟屏（不阻塞主循环）。
+    ctx.dispatch_display_ctrl_msg(
+        display_ctrl::encode_display_ctrl(&DisplayControlMsg::WindowCloseAppReq {
+            app_id: "com.example.b".to_string(),
+            quit_app: false,
+        })
+        .unwrap(),
+    );
+    assert_eq!(
+        rescued_apps.lock().unwrap().as_slice(),
+        &["com.example.a", "com.example.b"]
+    );
+    assert!(ctx.window_mode.window_virtual_display_id.is_none());
+    assert!(
+        matches!(ctx.window_mode.pending_vd_destroy, Some((id, _)) if id == vd_id),
+        "关闭最后一个应用必须为已迁移虚拟屏挂起 100ms 安全销毁"
+    );
+
+    // 4) 若 100ms 内迅速重开失败的应用（Scenario A），必须保留 vd_rescue_not_before 重新挂起 pending_vd_destroy，绝不泄漏空虚拟屏。
+    ctx.dispatch_display_ctrl_msg(
+        display_ctrl::encode_display_ctrl(&DisplayControlMsg::WindowOpenAppReq {
+            app_id: "com.example.broken".to_string(),
+            display_scheme: WindowDisplaySchemeMode::VirtualDisplay,
+        })
+        .unwrap(),
+    );
+    assert!(ctx.window_mode.window_virtual_display_id.is_none());
+    assert!(
+        matches!(ctx.window_mode.pending_vd_destroy, Some((id, _)) if id == vd_id),
+        "100ms 内失败重开必须重新挂起 pending_vd_destroy"
+    );
+    assert_eq!(
+        ctx.window_mode.display_scheme,
+        WindowDisplaySchemeMode::PhysicalScreen
+    );
+
+    // 5) 若 100ms 内迅速重新打开正常应用 A，应直接复用同一虚拟屏，不发生销毁。
+    ctx.dispatch_display_ctrl_msg(
+        display_ctrl::encode_display_ctrl(&DisplayControlMsg::WindowOpenAppReq {
+            app_id: "com.example.a".to_string(),
+            display_scheme: WindowDisplaySchemeMode::VirtualDisplay,
+        })
+        .unwrap(),
+    );
+    assert_eq!(ctx.window_mode.window_virtual_display_id, Some(vd_id));
+    assert!(ctx.window_mode.pending_vd_destroy.is_none());
+    assert!(displays
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|d| d.is_virtual && d.id == vd_id));
+
+    // 6) 通过 WindowCloseReq 关掉 A 的唯一窗口 7101：清空 tracked_apps 并挂起销毁，100ms 后真正销毁虚拟屏。
+    ctx.dispatch_display_ctrl_msg(
+        display_ctrl::encode_display_ctrl(&DisplayControlMsg::WindowCloseReq { window_id: 7101 })
+            .unwrap(),
+    );
+    assert!(ctx.window_mode.tracked_apps.is_empty());
+    assert!(matches!(ctx.window_mode.pending_vd_destroy, Some((id, _)) if id == vd_id));
+    // 快进截止时刻并轮询 tick，验证真实销毁。
+    ctx.window_mode.pending_vd_destroy = Some((vd_id, Instant::now() - Duration::from_millis(1)));
+    let _ = ctx.poll_window_mode_tick();
+    assert!(ctx.window_mode.pending_vd_destroy.is_none());
+    assert!(
+        !displays
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|d| d.is_virtual && d.id == vd_id),
+        "100ms 宽限期结束后空闲虚拟屏必须被真正销毁"
+    );
+
+    // 7) 空会话冷启动失败（Scenario B）：新建的空虚拟屏必须立即回收，不留孤立虚拟屏。
+    ctx.dispatch_display_ctrl_msg(
+        display_ctrl::encode_display_ctrl(&DisplayControlMsg::WindowOpenAppReq {
+            app_id: "com.example.broken".to_string(),
+            display_scheme: WindowDisplaySchemeMode::VirtualDisplay,
+        })
+        .unwrap(),
+    );
+    assert!(ctx.window_mode.window_virtual_display_id.is_none());
+    assert!(ctx.window_mode.pending_vd_destroy.is_none());
+    assert!(
+        !displays.lock().unwrap().iter().any(|d| d.is_virtual),
+        "空会话冷启动失败必须立即销毁新建空虚拟屏"
+    );
+
+    ctx.cleanup_window_mode_on_finish();
+}

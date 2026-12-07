@@ -523,6 +523,7 @@ fn t8_capabilities_backward_compatible_serde_omits_none_and_deserializes_legacy_
         supports_app_audio: false,
         supports_window_notifications: false,
         supports_window_file_drop: false,
+        supports_window_virtual_display: None,
     };
     let encoded_some = display_ctrl::encode_display_ctrl(&with_adaptive).expect("encode Some caps");
     let val_some: serde_json::Value =

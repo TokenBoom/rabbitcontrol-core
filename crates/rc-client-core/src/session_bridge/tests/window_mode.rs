@@ -279,6 +279,7 @@ fn session_window_caps_topology_honest_meta_and_rebuilt_reset() {
         supports_app_audio: true,
         supports_window_notifications: true,
         supports_window_file_drop: true,
+        supports_window_virtual_display: Some(true),
     })
     .unwrap();
     let mut busy = false;
@@ -291,6 +292,7 @@ fn session_window_caps_topology_honest_meta_and_rebuilt_reset() {
                 && c.max_window_streams == 8
                 && c.supports_unicode_text_input
                 && c.supports_window_file_drop
+                && c.supports_window_virtual_display == Some(true)
     )));
     assert!(emitted
         .iter()
@@ -379,6 +381,7 @@ fn session_atomic_window_input_coalescing_unicode_and_watch_only() {
         supports_app_audio: true,
         supports_window_notifications: true,
         supports_window_file_drop: true,
+        supports_window_virtual_display: Some(true),
     });
 
     // 连续向窗 10 发 2 个 MouseMove，再向窗 20 发 1 个 MouseMove 与 UnicodeText ->
@@ -469,6 +472,7 @@ fn session_window_file_drop_credit_flow_and_w2_isolation() {
         supports_app_audio: true,
         supports_window_notifications: true,
         supports_window_file_drop: true,
+        supports_window_virtual_display: Some(true),
     });
     let _ = drain_updates(&updates);
 

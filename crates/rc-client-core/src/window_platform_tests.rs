@@ -17,6 +17,7 @@ fn default_window_platform_hooks_are_safe_noops_and_disabled() {
     assert!(!caps.supports_app_audio);
     assert!(!caps.supports_window_notifications);
     assert!(!caps.supports_window_file_drop);
+    assert_eq!(caps.supports_window_virtual_display, Some(false));
 
     assert!(hooks.list_apps().unwrap().is_empty());
     assert!(hooks
