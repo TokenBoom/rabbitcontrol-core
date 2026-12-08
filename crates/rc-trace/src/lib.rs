@@ -13,6 +13,8 @@
 #![deny(missing_docs)]
 #![deny(unsafe_code)]
 
+use std::collections::HashMap;
+
 use rc_types::{FrameSeq, Timestamp};
 
 /// 帧生命周期中的关键时间点。
@@ -231,33 +233,49 @@ impl FrameTrace {
 /// 时间线收集器（一次会话一个）。
 ///
 /// # 容量
-/// 固定容量环形缓冲，避免长会话内存无限增长。
+/// 固定容量滑动窗口缓冲，避免长会话内存无限增长。
 /// 默认 4096 帧（约 68 秒 @60fps），足以诊断大部分问题。
+///
+/// 内部采用「滑动 `Vec` + 定期压缩 + `seq -> push_id` 索引」：
+/// - `begin()` 均摊 O(1)（每 `capacity` 帧压缩一次前缀）
+/// - `get()` / `get_mut()` 恒为 O(1)
+/// - `frames()` 零拷贝返回连续切片 `&self.frames[self.head..]`
 pub struct TraceCollector {
     frames: Vec<FrameTrace>,
+    /// 活跃区间起始下标；活跃帧永远为 `&self.frames[self.head..]`
+    head: usize,
     capacity: usize,
-    /// 丢弃的最旧帧数（发生回绕时递增）
+    /// 丢弃的最旧帧数（发生回绕时递增，同时等于 `frames[head]` 的 `push_id`）
     evicted: u64,
+    /// `seq.0 -> push_id`（`push_id = evicted + logical_offset`），保留最早活跃条目
+    index: HashMap<u64, u64>,
+    /// 活跃窗口内极罕见重复 `seq` 的额外条目数（常态为 0）
+    duplicate_active: usize,
 }
 
 impl TraceCollector {
     /// 创建收集器。
     pub fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        let initial_cap = capacity.min(1024);
         Self {
-            frames: Vec::with_capacity(capacity.min(1024)),
-            capacity: capacity.max(1),
+            frames: Vec::with_capacity(initial_cap),
+            head: 0,
+            capacity,
             evicted: 0,
+            index: HashMap::with_capacity(initial_cap),
+            duplicate_active: 0,
         }
     }
 
     /// 当前保存的帧数。
     pub fn len(&self) -> usize {
-        self.frames.len()
+        self.frames.len() - self.head
     }
 
     /// 是否为空。
     pub fn is_empty(&self) -> bool {
-        self.frames.is_empty()
+        self.len() == 0
     }
 
     /// 被淘汰的帧数（缓冲回绕）。
@@ -271,39 +289,90 @@ impl TraceCollector {
     /// 淘汰最旧的一帧。**注意**：被淘汰的帧会丢失其时间线，
     /// 因此长会话诊断应定期 dump 而不是等会话结束。
     pub fn begin(&mut self, seq: FrameSeq) -> &mut FrameTrace {
-        if self.frames.len() >= self.capacity {
-            self.frames.remove(0);
+        if self.len() >= self.capacity {
+            let old_push_id = self.evicted;
+            let old_seq = self.frames[self.head].seq.0;
+            self.head += 1;
             self.evicted += 1;
+            if self
+                .index
+                .get(&old_seq)
+                .is_some_and(|&pid| pid <= old_push_id)
+            {
+                self.index.remove(&old_seq);
+                if self.duplicate_active > 0 {
+                    if let Some(offset) = self.frames[self.head..]
+                        .iter()
+                        .position(|f| f.seq.0 == old_seq)
+                    {
+                        self.index.insert(old_seq, self.evicted + offset as u64);
+                        self.duplicate_active -= 1;
+                    }
+                }
+            }
         }
+        if self.head >= self.capacity {
+            self.frames.drain(0..self.head);
+            self.head = 0;
+            self.index.clear();
+            self.duplicate_active = 0;
+            for (offset, frame) in self.frames.iter().enumerate() {
+                let pid = self.evicted + offset as u64;
+                self.index
+                    .entry(frame.seq.0)
+                    .and_modify(|_| self.duplicate_active += 1)
+                    .or_insert(pid);
+            }
+        }
+        let has_active_seq = self.active_slot_index(seq).is_some();
+        let push_id = self.evicted + (self.len() as u64);
         self.frames.push(FrameTrace::new(seq));
-        self.frames.last_mut().unwrap()
+        if has_active_seq {
+            self.duplicate_active += 1;
+        } else {
+            self.index.insert(seq.0, push_id);
+        }
+        self.frames.last_mut().expect("just pushed frame trace")
+    }
+
+    /// 计算 `seq` 在 `self.frames` 中的活跃下标，并校验槽位序号一致。
+    fn active_slot_index(&self, seq: FrameSeq) -> Option<usize> {
+        let &push_id = self.index.get(&seq.0)?;
+        let offset = usize::try_from(push_id.checked_sub(self.evicted)?).ok()?;
+        let idx = self.head.checked_add(offset)?;
+        self.frames
+            .get(idx)
+            .is_some_and(|f| f.seq == seq)
+            .then_some(idx)
     }
 
     /// 按序号查找。
     pub fn get(&self, seq: FrameSeq) -> Option<&FrameTrace> {
-        self.frames.iter().find(|f| f.seq == seq)
+        let idx = self.active_slot_index(seq)?;
+        self.frames.get(idx)
     }
 
     /// 按序号查找（可变）。管线层在 `begin` 之后的各阶段继续打点用；
     /// **不要**对同一序号调用两次 [`Self::begin`]（那会压入重复条目）。
     pub fn get_mut(&mut self, seq: FrameSeq) -> Option<&mut FrameTrace> {
-        self.frames.iter_mut().find(|f| f.seq == seq)
+        let idx = self.active_slot_index(seq)?;
+        self.frames.get_mut(idx)
     }
 
     /// 全部帧（按进入顺序）。
     pub fn frames(&self) -> &[FrameTrace] {
-        &self.frames
+        &self.frames[self.head..]
     }
 
     /// 统计汇总。
     pub fn summary(&self) -> TraceSummary {
         let mut s = TraceSummary {
-            frames: self.frames.len() as u64,
+            frames: self.len() as u64,
             evicted: self.evicted,
             ..Default::default()
         };
         let mut e2e: Vec<u32> = Vec::new();
-        for f in &self.frames {
+        for f in self.frames() {
             match f.outcome {
                 Some(Outcome::Displayed) => s.displayed += 1,
                 Some(Outcome::DroppedRepeat) => s.dropped_repeat += 1,
@@ -331,8 +400,9 @@ impl TraceCollector {
 
     /// 导出为 JSON 数组（每行一帧，便于 `jq` 处理）。
     pub fn export_jsonl(&self) -> String {
-        let mut s = String::with_capacity(self.frames.len() * 160);
-        for f in &self.frames {
+        let active = self.frames();
+        let mut s = String::with_capacity(active.len() * 160);
+        for f in active {
             s.push_str(&f.to_json());
             s.push('\n');
         }
@@ -421,184 +491,4 @@ fn percentile(sorted: &[u32], p: f64) -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn filled(seq: u64, e2e_us: u32, outcome: Outcome) -> FrameTrace {
-        let mut t = FrameTrace::new(FrameSeq(seq));
-        t.mark(Mark::Captured, Timestamp(0));
-        t.mark(Mark::Diffed, Timestamp(1000));
-        t.mark(Mark::EncodeStart, Timestamp(1500));
-        t.mark(Mark::EncodeDone, Timestamp(6000));
-        t.mark(Mark::Sent, Timestamp(7000));
-        t.mark(Mark::Received, Timestamp(12000));
-        t.mark(Mark::Decoded, Timestamp(15000));
-        t.mark(Mark::Presented, Timestamp(1000 + e2e_us));
-        t.finish(outcome);
-        t
-    }
-
-    #[test]
-    fn marks_are_recorded() {
-        let mut t = FrameTrace::new(FrameSeq(1));
-        t.mark(Mark::Captured, Timestamp(100));
-        assert_eq!(t.at(Mark::Captured), Some(Timestamp(100)));
-        assert_eq!(t.at(Mark::Sent), None);
-    }
-
-    #[test]
-    fn duplicate_mark_keeps_first() {
-        let mut t = FrameTrace::new(FrameSeq(1));
-        t.mark(Mark::Captured, Timestamp(100));
-        t.mark(Mark::Captured, Timestamp(500));
-        assert_eq!(t.at(Mark::Captured), Some(Timestamp(100)));
-    }
-
-    #[test]
-    fn outcome_set_once() {
-        let mut t = FrameTrace::new(FrameSeq(1));
-        t.finish(Outcome::Displayed);
-        t.finish(Outcome::DroppedStale);
-        assert_eq!(t.outcome(), Some(Outcome::Displayed));
-    }
-
-    #[test]
-    fn end_to_end_is_presented_minus_captured() {
-        let t = filled(1, 20_000, Outcome::Displayed);
-        // Presented = 1000 + 20000 = 21000, Captured = 0
-        assert_eq!(t.end_to_end_us(), Some(21_000));
-    }
-
-    #[test]
-    fn end_to_end_none_without_presented() {
-        let mut t = FrameTrace::new(FrameSeq(1));
-        t.mark(Mark::Captured, Timestamp(0));
-        assert_eq!(t.end_to_end_us(), None);
-    }
-
-    #[test]
-    fn latency_breakdown_has_expected_segments() {
-        let t = filled(1, 20_000, Outcome::Displayed);
-        let b: std::collections::HashMap<_, _> = t.latency_breakdown().into_iter().collect();
-        assert_eq!(b["diff"], 1000);
-        assert_eq!(b["sched_queue"], 500);
-        assert_eq!(b["encode"], 4500);
-        assert_eq!(b["packetize"], 1000);
-        assert_eq!(b["network"], 5000);
-        assert_eq!(b["decode"], 3000);
-        assert_eq!(b["total"], 21_000);
-    }
-
-    /// 乱序时间戳不得下溢 panic
-    #[test]
-    fn breakdown_handles_out_of_order() {
-        let mut t = FrameTrace::new(FrameSeq(1));
-        t.mark(Mark::Captured, Timestamp(5000));
-        t.mark(Mark::Diffed, Timestamp(1000));
-        let b = t.latency_breakdown();
-        assert_eq!(b[0].1, 0, "out-of-order must saturate to 0, not panic");
-    }
-
-    #[test]
-    fn json_contains_all_marks() {
-        let t = filled(7, 20_000, Outcome::Displayed);
-        let j = t.to_json();
-        assert!(j.contains("\"seq\":7"), "{j}");
-        assert!(j.contains("\"captured_us\":0"), "{j}");
-        assert!(j.contains("\"presented_us\":"), "{j}");
-        assert!(j.contains("\"outcome\":\"displayed\""), "{j}");
-        assert!(j.contains("\"e2e_us\":"), "{j}");
-    }
-
-    #[test]
-    fn collector_evicts_oldest_when_full() {
-        let mut c = TraceCollector::new(2);
-        c.begin(FrameSeq(0));
-        c.begin(FrameSeq(1));
-        c.begin(FrameSeq(2));
-        assert_eq!(c.len(), 2);
-        assert_eq!(c.evicted(), 1);
-        assert!(c.get(FrameSeq(0)).is_none());
-        assert!(c.get(FrameSeq(2)).is_some());
-    }
-
-    #[test]
-    fn collector_summary_counts_outcomes() {
-        let mut c = TraceCollector::new(16);
-        c.begin(FrameSeq(0)).finish(Outcome::Displayed);
-        c.begin(FrameSeq(1)).finish(Outcome::DroppedRepeat);
-        c.begin(FrameSeq(2)).finish(Outcome::DroppedStale);
-        c.begin(FrameSeq(3));
-        let s = c.summary();
-        assert_eq!(s.frames, 4);
-        assert_eq!(s.displayed, 1);
-        assert_eq!(s.dropped_repeat, 1);
-        assert_eq!(s.dropped_stale, 1);
-        assert_eq!(s.unfinished, 1);
-        assert_eq!(s.dropped_total(), 2);
-        assert!((s.display_ratio() - 0.25).abs() < 1e-9);
-    }
-
-    #[test]
-    fn summary_percentiles_use_only_displayed_frames() {
-        let mut c = TraceCollector::new(16);
-        // 3 帧上屏，延迟分别 10/20/30ms
-        for (i, e2e) in [10_000, 20_000, 30_000].iter().enumerate() {
-            let mut t = FrameTrace::new(FrameSeq(i as u64));
-            t.mark(Mark::Captured, Timestamp(0));
-            t.mark(Mark::Presented, Timestamp(*e2e));
-            t.finish(Outcome::Displayed);
-            // 直接塞入内部（通过 begin + 复制）
-            let slot = c.begin(FrameSeq(i as u64));
-            *slot = t;
-        }
-        // 加一帧丢帧，其 e2e 不应参与统计
-        let mut dropped = FrameTrace::new(FrameSeq(99));
-        dropped.mark(Mark::Captured, Timestamp(0));
-        dropped.mark(Mark::Presented, Timestamp(999_000));
-        dropped.finish(Outcome::DroppedStale);
-        *c.begin(FrameSeq(99)) = dropped;
-
-        let s = c.summary();
-        assert_eq!(s.e2e_p50_us, Some(20_000));
-        assert_eq!(s.e2e_p99_us, Some(30_000));
-    }
-
-    #[test]
-    fn summary_with_no_displayed_has_no_percentiles() {
-        let mut c = TraceCollector::new(4);
-        c.begin(FrameSeq(0)).finish(Outcome::DroppedRepeat);
-        let s = c.summary();
-        assert_eq!(s.e2e_p50_us, None);
-    }
-
-    #[test]
-    fn summary_json_is_valid_shape() {
-        let mut c = TraceCollector::new(4);
-        c.begin(FrameSeq(0)).finish(Outcome::Displayed);
-        let j = c.summary().to_json();
-        assert!(j.starts_with('{') && j.ends_with('}'));
-        assert!(j.contains("\"frames\":1"));
-        assert!(j.contains("\"e2e_p50_us\":null"));
-    }
-
-    #[test]
-    fn export_jsonl_one_line_per_frame() {
-        let mut c = TraceCollector::new(4);
-        c.begin(FrameSeq(0)).finish(Outcome::Displayed);
-        c.begin(FrameSeq(1)).finish(Outcome::DroppedRepeat);
-        let out = c.export_jsonl();
-        assert_eq!(out.lines().count(), 2);
-        for line in out.lines() {
-            assert!(line.starts_with('{') && line.ends_with('}'));
-        }
-    }
-
-    #[test]
-    fn percentile_helper_edge_cases() {
-        let v = [1u32, 2, 3, 4, 5];
-        assert_eq!(percentile(&v, 0.0), 1);
-        assert_eq!(percentile(&v, 50.0), 3);
-        assert_eq!(percentile(&v, 100.0), 5);
-    }
-}
+mod tests;
