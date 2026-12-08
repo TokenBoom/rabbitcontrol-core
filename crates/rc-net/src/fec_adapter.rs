@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 
-use rc_fec::{FecConfig, FecGroup, FecRecoverer, RecoverResult};
+use rc_fec::{FecConfig, XorParityBuilder};
 use rc_proto::{
     HeaderFlags, HeaderFlags as HF, MediaHeader, HEADER_LEN, MAGIC, MAX_PACKETS_PER_FRAME,
     MAX_PAYLOAD,
@@ -40,7 +40,7 @@ pub const MAX_ENTRIES_PER_GROUP_ID: usize = 8;
 
 /// O(1) 判定全局分片序号 `g_idx` 是否属于 `(start, stride, chunk_len)` 定义的 FEC 子组。
 #[inline]
-fn is_group_member(g_idx: usize, start: usize, stride: usize, chunk_len: usize) -> bool {
+pub(crate) fn is_group_member(g_idx: usize, start: usize, stride: usize, chunk_len: usize) -> bool {
     if g_idx < start || stride == 0 || chunk_len == 0 {
         return false;
     }
@@ -49,6 +49,98 @@ fn is_group_member(g_idx: usize, start: usize, stride: usize, chunk_len: usize) 
         return false;
     }
     offset / stride < chunk_len
+}
+
+/// 经边界校验后的 FEC 冗余包子组元数据。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ValidatedParityMeta {
+    pub(crate) start: usize,
+    pub(crate) stride: usize,
+    pub(crate) chunk_len: usize,
+}
+
+/// 校验 `PARITY` 包头中的子组参数（防超大 `chunk_len`/`stride` 及全局索引溢出）。
+pub(crate) fn validate_parity_header(header: &MediaHeader) -> Option<ValidatedParityMeta> {
+    let chunk_len = usize::from(header.packet_cnt);
+    let stride = (header.encode_done_ts.0 as usize).max(1);
+    let start = header.capture_ts.0 as usize;
+    if chunk_len == 0 || chunk_len > MAX_FEC_CHUNK_LEN || stride > MAX_FEC_STRIDE {
+        return None;
+    }
+    let last_idx = (chunk_len - 1)
+        .checked_mul(stride)
+        .and_then(|off| start.checked_add(off))?;
+    if last_idx >= usize::from(MAX_PACKETS_PER_FRAME) {
+        return None;
+    }
+    Some(ValidatedParityMeta {
+        start,
+        stride,
+        chunk_len,
+    })
+}
+
+/// 单子组 XOR 恢复判定结果。
+pub(crate) enum GroupRecoverStatus {
+    /// 子组内所有分片均已到齐，无需恢复。
+    Complete,
+    /// 子组恰好缺 1 片并已无损恢复出 `(missing_packet_idx, 完整数据报)`。
+    Recovered(u16, Vec<u8>),
+    /// 缺 ≥2 片、参数非法或恢复包头无效，无法恢复。
+    IncompleteOrUnrecoverable,
+}
+
+/// 共享零拷贝单子组 XOR 恢复核心逻辑（供 [`FecReceiver`] 与 `FrameAssembler` 共同复用）。
+pub(crate) fn recover_subgroup_wire<'a, F>(
+    start: usize,
+    stride: usize,
+    chunk_len: usize,
+    parity: &[u8],
+    get_wire: F,
+) -> GroupRecoverStatus
+where
+    F: Fn(usize) -> Option<&'a [u8]>,
+{
+    if chunk_len == 0 || chunk_len > MAX_FEC_CHUNK_LEN || stride == 0 || stride > MAX_FEC_STRIDE {
+        return GroupRecoverStatus::IncompleteOrUnrecoverable;
+    }
+    let mut missing_global: Option<usize> = None;
+    for local_idx in 0..chunk_len {
+        let Some(g_idx) = local_idx
+            .checked_mul(stride)
+            .and_then(|off| start.checked_add(off))
+        else {
+            return GroupRecoverStatus::IncompleteOrUnrecoverable;
+        };
+        if get_wire(g_idx).is_none() {
+            if missing_global.is_some() {
+                return GroupRecoverStatus::IncompleteOrUnrecoverable;
+            }
+            missing_global = Some(g_idx);
+        }
+    }
+    let Some(missing_g_idx) = missing_global else {
+        return GroupRecoverStatus::Complete;
+    };
+    let Ok(missing_u16) = u16::try_from(missing_g_idx) else {
+        return GroupRecoverStatus::IncompleteOrUnrecoverable;
+    };
+    let mut padded = parity.to_vec();
+    for local_idx in 0..chunk_len {
+        let g_idx = start + local_idx * stride;
+        if g_idx == missing_g_idx {
+            continue;
+        }
+        if let Some(wire) = get_wire(g_idx) {
+            for (dst, &src) in padded.iter_mut().zip(wire.iter()) {
+                *dst ^= src;
+            }
+        }
+    }
+    let Some(wire) = truncate_to_header(&padded) else {
+        return GroupRecoverStatus::IncompleteOrUnrecoverable;
+    };
+    GroupRecoverStatus::Recovered(missing_u16, wire)
 }
 
 /// 把编码后的帧切成 FEC 组，生成冗余包。
@@ -149,30 +241,29 @@ impl FecSender {
             let base_group = self.next_group;
             self.next_group = self.next_group.wrapping_add(stride as u16);
 
-            let mut groups: Vec<FecGroup> = (0..stride)
-                .map(|g| FecGroup::new(base_group.wrapping_add(g as u16)))
-                .collect();
-            let mut group_counts = vec![0usize; stride];
+            let mut builders: Vec<XorParityBuilder> =
+                (0..stride).map(|_| XorParityBuilder::new()).collect();
 
             for (offset, pkt) in sb_pkts.iter_mut().enumerate() {
                 let g = offset % stride;
                 let group_id = base_group.wrapping_add(g as u16);
                 if pkt.len() >= HEADER_LEN && pkt[0..4] == MAGIC.to_le_bytes() {
                     pkt[24..26].copy_from_slice(&group_id.to_le_bytes());
-                    groups[g].push(pkt);
-                    group_counts[g] += 1;
+                    builders[g].push(pkt);
                 }
             }
 
             // 超级块内数据包按原始顺序发送，紧随其后发出 `stride` 个交织校验包。
             interleaved.extend(sb_pkts);
-            for (g, (mut grp, chunk_len)) in groups.into_iter().zip(group_counts).enumerate() {
+            for (g, builder) in builders.into_iter().enumerate() {
+                let chunk_len = builder.count();
                 if self.cfg.parity_count(chunk_len, ratio) == 0 {
                     continue;
                 }
-                let Some(parity) = grp.build_parity() else {
+                let parity = builder.finish();
+                if parity.is_empty() {
                     continue;
-                };
+                }
                 if parity.len() > MAX_PAYLOAD {
                     // 组内最长数据报已经装不进一个合法数据报 → 这组分片本身
                     // 违反 N2，放弃冗余（数据包照发，交给上层诊断）。
@@ -425,21 +516,14 @@ impl FecReceiver {
         let max_packets = usize::from(MAX_PACKETS_PER_FRAME);
 
         if header.flags.is_parity() {
-            let chunk_len = usize::from(header.packet_cnt);
-            let stride = (header.encode_done_ts.0 as usize).max(1);
-            let start = header.capture_ts.0 as usize;
-            if chunk_len == 0 || chunk_len > MAX_FEC_CHUNK_LEN || stride > MAX_FEC_STRIDE {
-                return;
-            }
-            let Some(last_idx) = (chunk_len - 1)
-                .checked_mul(stride)
-                .and_then(|off| start.checked_add(off))
-            else {
+            let Some(meta) = validate_parity_header(header) else {
                 return;
             };
-            if last_idx >= max_packets {
-                return;
-            }
+            let ValidatedParityMeta {
+                start,
+                stride,
+                chunk_len,
+            } = meta;
 
             let now_us = self.last_now_us;
             let entry = self.get_or_create_entry(group, seq, layer_id);
@@ -502,47 +586,21 @@ impl FecReceiver {
                 ) else {
                     continue;
                 };
-                if chunk_len == 0 || chunk_len > MAX_FEC_CHUNK_LEN {
-                    continue;
-                }
                 let stride = entries[i].stride.max(1);
-                // 首条冗余包写入时已对 data_packets 做过 is_group_member 裁剪，且后续入站数据包
-                // 均经 is_group_member 门控，因此 data_packets.len() 精确等于当前组内已到分片数（O(1)）。
-                let present = entries[i].data_packets.len();
-                if present == chunk_len {
-                    entries.remove(i);
-                    self.total_entries = self.total_entries.saturating_sub(1);
-                    continue;
-                }
-                if present + 1 != chunk_len {
-                    continue;
-                }
-                let mut recoverer = FecRecoverer::new(group, chunk_len);
-                for local_idx in 0..chunk_len {
-                    if let Some(g_idx) = local_idx
-                        .checked_mul(stride)
-                        .and_then(|off| start.checked_add(off))
-                    {
-                        if let Some(wire) = entries[i].data_packets.get(&g_idx) {
-                            let _ = recoverer.push_data(local_idx, wire.clone());
-                        }
+                match recover_subgroup_wire(start, stride, chunk_len, parity, |g_idx| {
+                    entries[i].data_packets.get(&g_idx).map(Vec::as_slice)
+                }) {
+                    GroupRecoverStatus::Complete => {
+                        entries.remove(i);
+                        self.total_entries = self.total_entries.saturating_sub(1);
                     }
-                }
-                recoverer.push_parity(parity.clone());
-                if let RecoverResult::Recovered(padded, local_missing) = recoverer.try_recover() {
-                    if let Some(wire) = truncate_to_header(&padded) {
-                        if let Some(missing_global) = local_missing
-                            .checked_mul(stride)
-                            .and_then(|off| start.checked_add(off))
-                        {
-                            if let Ok(missing_u16) = u16::try_from(missing_global) {
-                                entries.remove(i);
-                                self.total_entries = self.total_entries.saturating_sub(1);
-                                recovered_out = Some((missing_u16, wire));
-                                break;
-                            }
-                        }
+                    GroupRecoverStatus::Recovered(missing_u16, wire) => {
+                        entries.remove(i);
+                        self.total_entries = self.total_entries.saturating_sub(1);
+                        recovered_out = Some((missing_u16, wire));
+                        break;
                     }
+                    GroupRecoverStatus::IncompleteOrUnrecoverable => {}
                 }
             }
             if entries.is_empty() {
@@ -581,7 +639,7 @@ impl FecReceiver {
 }
 
 /// 按 XOR 结果里的包头截断补零，返回原始数据报。
-fn truncate_to_header(padded: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn truncate_to_header(padded: &[u8]) -> Option<Vec<u8>> {
     if padded.len() < HEADER_LEN {
         return None;
     }

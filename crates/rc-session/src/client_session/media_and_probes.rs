@@ -75,7 +75,12 @@ impl ClientSession {
         }
         let before = self.tracker.last_complete().map(|f| (f.seq, f.at_us));
         self.tracker.observe(data, now)?;
+        let fec_enabled = !self
+            .transport
+            .as_ref()
+            .is_some_and(|t| t.is_reliable_media());
         let pipeline = self.pipeline.as_mut().expect("Streaming implies pipeline");
+        pipeline.set_fec_enabled(fec_enabled);
         let prev_delivered = pipeline.highest_delivered_seq();
         pipeline.push_datagram(data, now)?;
         let new_delivered = pipeline.highest_delivered_seq();

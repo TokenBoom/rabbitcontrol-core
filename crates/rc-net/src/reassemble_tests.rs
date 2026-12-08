@@ -378,3 +378,283 @@ fn oversized_packet_cnt_is_rejected_in_all_entry_points() {
     }
     assert_eq!(a.in_flight_frames(), 0);
 }
+
+#[test]
+fn single_packet_fast_path_respects_protect_oldest_idr_and_ready_pending_order() {
+    let mut a = FrameAssembler::new(DEFAULT_MAX_CONCURRENT_FRAMES);
+    a.gc(0);
+
+    // 1) 在途 3 片活跃 IDR(10) 收到前 2 片。
+    let idr_payload = vec![0x42u8; 900];
+    let idr_pkts = split_frame(
+        FrameSeq(10),
+        FrameKind::Idr,
+        Timestamp(1_000),
+        Timestamp(1_500),
+        0,
+        &idr_payload,
+        300,
+    );
+    assert_eq!(idr_pkts.len(), 3);
+    let (hi0, bi0) = parse(&idr_pkts[0]);
+    let (hi1, bi1) = parse(&idr_pkts[1]);
+    let (hi2, bi2) = parse(&idr_pkts[2]);
+    assert!(a.push_evicting(&hi0, bi0).unwrap().0.is_none());
+    a.gc(500);
+    assert!(a.push_evicting(&hi1, bi1).unwrap().0.is_none());
+
+    // 2) 单包 P1(11) 走快路径：必须进入 ready_pending 保序暂存，不得提前交付或淘汰 IDR(10)。
+    a.gc(1_000);
+    let p1 = frame_packets(11, &[0x11u8; 80], 500);
+    assert_eq!(p1.len(), 1);
+    let (hp1, bp1) = parse(&p1[0]);
+    let (d1, ev1) = a.push_evicting(&hp1, bp1).unwrap();
+    assert!(d1.is_none(), "单包 P1 必须保序暂存等待更老的在途 IDR");
+    assert!(ev1.is_empty());
+    assert_eq!(a.in_flight_frames(), 2);
+
+    // 3) 重复单包 P1(11) 在 ready_pending 中必须被静默忽略。
+    let (dup1, ev_dup1) = a.push_evicting(&hp1, bp1).unwrap();
+    assert!(dup1.is_none() && ev_dup1.is_empty());
+    assert_eq!(a.in_flight_frames(), 2);
+
+    // 4) 满容下新到单包 P2(12) 触发 protect_oldest_idr：必须直接淘汰 P2(12) 自身并 retire，
+    //    保留活跃 IDR(10) 与 P1(11)！
+    a.gc(1_500);
+    let p2 = split_frame(
+        FrameSeq(12),
+        FrameKind::P,
+        Timestamp(2_222),
+        Timestamp(2_500),
+        0,
+        &[0x22u8; 80],
+        500,
+    );
+    assert_eq!(p2.len(), 1);
+    let (hp2, bp2) = parse(&p2[0]);
+    let (d2, ev2) = a.push_evicting(&hp2, bp2).unwrap();
+    assert!(d2.is_none(), "被 protect_oldest_idr 拒收的单包 P2 不得交付");
+    assert_eq!(ev2, vec![(FrameSeq(12), Timestamp(2_222))]);
+    assert!(a.has_partial(FrameSeq(10)));
+    assert_eq!(a.in_flight_frames(), 2);
+
+    // 5) P2(12) 已被 retire，重传到达必须被忽略且不再重复淘汰。
+    let (d2_dup, ev2_dup) = a.push_evicting(&hp2, bp2).unwrap();
+    assert!(d2_dup.is_none() && ev2_dup.is_empty());
+
+    // 6) IDR(10) 补齐后按序交付 IDR(10) 再由 drain_ready 放出 P1(11)。
+    a.gc(2_000);
+    let (d_idr, ev_idr) = a.push_evicting(&hi2, bi2).unwrap();
+    assert!(ev_idr.is_empty());
+    let f_idr = d_idr.expect("IDR(10) 凑齐交付");
+    assert_eq!(f_idr.seq, FrameSeq(10));
+    assert_eq!(f_idr.data, idr_payload);
+    let ready = a.drain_ready();
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].seq, FrameSeq(11));
+    assert_eq!(ready[0].data, vec![0x11u8; 80]);
+    assert_eq!(a.in_flight_frames(), 0);
+
+    // 7) 满容保护下若 frames 含 {IDR(20), P2(22 multi-pkt)}，新到单包 P1(21) 应淘汰更新的 P2(22)
+    //    并进入 ready_pending 等待 IDR(20)。
+    let idr20 = split_frame(
+        FrameSeq(20),
+        FrameKind::Idr,
+        Timestamp(3_000),
+        Timestamp(3_100),
+        0,
+        &[0xAA; 600],
+        300,
+    );
+    let p22 = split_frame(
+        FrameSeq(22),
+        FrameKind::P,
+        Timestamp(4_000),
+        Timestamp(4_100),
+        0,
+        &[0xCC; 600],
+        300,
+    );
+    let p21 = frame_packets(21, &[0xBB; 100], 300);
+    let (h20_0, b20_0) = parse(&idr20[0]);
+    let (h20_1, b20_1) = parse(&idr20[1]);
+    let (h22_0, b22_0) = parse(&p22[0]);
+    let (h21, b21) = parse(&p21[0]);
+    assert!(a.push_evicting(&h20_0, b20_0).unwrap().0.is_none());
+    assert!(a.push_evicting(&h22_0, b22_0).unwrap().0.is_none());
+    let (d21, ev21) = a.push_evicting(&h21, b21).unwrap();
+    assert!(d21.is_none());
+    assert_eq!(ev21, vec![(FrameSeq(22), Timestamp(4_000))]);
+    assert!(a.has_partial(FrameSeq(20)));
+    let (d20, _) = a.push_evicting(&h20_1, b20_1).unwrap();
+    assert_eq!(d20.expect("IDR(20) delivered").seq, FrameSeq(20));
+    assert_eq!(a.drain_ready()[0].seq, FrameSeq(21));
+}
+
+#[test]
+fn small_frame_fec_with_min_group_size_2_recovers_frame_zero_and_parity_first() {
+    use crate::fec_adapter::FecSender;
+    use rc_fec::FecConfig;
+
+    let mut sender = FecSender::new(FecConfig {
+        min_group_size: 2,
+        min_ratio: 0.5,
+        max_ratio: 0.5,
+        ratio_multiplier: 1.5,
+        max_group_size: 8,
+    });
+
+    // 1) 2 包帧（cnt = 2 < 4），第 0 帧丢包 0 -> 严禁硬编码 cnt < 4 跳过 FEC，必须 100% 恢复！
+    let payload_2: Vec<u8> = (0..180u32).map(|i| ((i * 13 + 5) % 251) as u8).collect();
+    let pkts_2 = split_frame(
+        FrameSeq(0),
+        FrameKind::Idr,
+        Timestamp(100),
+        Timestamp(200),
+        0,
+        &payload_2,
+        100,
+    );
+    assert_eq!(pkts_2.len(), 2);
+    let wire_2 = sender.wrap_frame(FrameSeq(0), pkts_2, 0.1);
+    assert_eq!(wire_2.len(), 3, "2 数据包 + 1 冗余包");
+
+    let mut asm = FrameAssembler::new(DEFAULT_MAX_CONCURRENT_FRAMES);
+    asm.gc(0);
+    // 丢弃第 0 帧的第 0 片，投递第 1 片与冗余包。
+    let (h1, b1) = parse(&wire_2[1]);
+    assert!(asm.push_evicting(&h1, b1).unwrap().0.is_none());
+    let (hp, bp) = parse(&wire_2[2]);
+    assert!(hp.flags.is_parity());
+    assert!(asm.push_evicting(&hp, bp).unwrap().0.is_none());
+    assert_eq!(asm.pending_parity_count(), 1);
+
+    let (rec0, ev0) = asm.try_fec_recover_evicting(hp.fec_group);
+    assert!(ev0.is_empty());
+    let f0 = rec0.expect("min_group_size=2 第 0 帧丢包必须 100% XOR 恢复");
+    assert_eq!(f0.seq, FrameSeq(0));
+    assert_eq!(f0.data, payload_2);
+    assert_eq!(asm.pending_parity_count(), 0);
+
+    // 2) 3 包帧（cnt = 3 < 4），且 PARITY 先于全部数据包到达，丢失中间片 idx=1 -> 必须 100% 恢复！
+    let payload_3: Vec<u8> = (0..260u32).map(|i| ((i * 7 + 11) % 251) as u8).collect();
+    let pkts_3 = split_frame(
+        FrameSeq(1),
+        FrameKind::P,
+        Timestamp(300),
+        Timestamp(400),
+        0,
+        &payload_3,
+        100,
+    );
+    assert_eq!(pkts_3.len(), 3);
+    let wire_3 = sender.wrap_frame(FrameSeq(1), pkts_3, 0.1);
+    assert_eq!(wire_3.len(), 4, "3 数据包 + 1 冗余包");
+
+    // 先投递 PARITY，再投递 idx=0 与 idx=2（跳过 idx=1）。
+    let (hp3, bp3) = parse(&wire_3[3]);
+    assert!(hp3.flags.is_parity());
+    assert!(asm.push_evicting(&hp3, bp3).unwrap().0.is_none());
+    assert!(asm.try_fec_recover_evicting(hp3.fec_group).0.is_none());
+    assert_eq!(asm.pending_parity_count(), 1);
+
+    let (hd0, bd0) = parse(&wire_3[0]);
+    assert!(asm.push_evicting(&hd0, bd0).unwrap().0.is_none());
+    assert!(asm.try_fec_recover_evicting(hd0.fec_group).0.is_none());
+
+    let (hd2, bd2) = parse(&wire_3[2]);
+    assert!(asm.push_evicting(&hd2, bd2).unwrap().0.is_none());
+    let (rec1, ev1) = asm.try_fec_recover_evicting(hd2.fec_group);
+    assert!(ev1.is_empty());
+    let f1 = rec1.expect("PARITY 先于数据到达的 3 包帧必须 100% 恢复");
+    assert_eq!(f1.seq, FrameSeq(1));
+    assert_eq!(f1.data, payload_3);
+    assert_eq!(asm.pending_parity_count(), 0);
+}
+
+#[test]
+fn toggling_set_fec_enabled_mid_frame_never_corrupts_in_flight_slots() {
+    let mut asm = FrameAssembler::with_fec(DEFAULT_MAX_CONCURRENT_FRAMES, true);
+    asm.gc(0);
+
+    // 场景 A：帧 1 创建时 fec_enabled = true（stores_wire = true），中途切 false 再切 true。
+    let payload_a: Vec<u8> = (0..1200u32).map(|i| ((i * 19 + 3) % 251) as u8).collect();
+    let pkts_a = frame_packets(1, &payload_a, 300);
+    assert_eq!(pkts_a.len(), 4);
+
+    let (h0, b0) = parse(&pkts_a[0]);
+    assert!(asm.push_evicting(&h0, b0).unwrap().0.is_none());
+    asm.set_fec_enabled(false);
+    assert!(!asm.fec_enabled());
+    let (h1, b1) = parse(&pkts_a[1]);
+    assert!(asm.push_evicting(&h1, b1).unwrap().0.is_none());
+    let (h2, b2) = parse(&pkts_a[2]);
+    assert!(asm.push_evicting(&h2, b2).unwrap().0.is_none());
+    asm.set_fec_enabled(true);
+    let (h3, b3) = parse(&pkts_a[3]);
+    let frame_a = asm
+        .push_evicting(&h3, b3)
+        .unwrap()
+        .0
+        .expect("帧 1 必须无损拼装");
+    assert_eq!(
+        frame_a.data, payload_a,
+        "stores_wire=true 在途帧中途关闭 FEC 不得混杂槽位格式"
+    );
+
+    // 场景 B：帧 2 创建时 fec_enabled = false（stores_wire = false），中途切 true 再收尾片。
+    asm.set_fec_enabled(false);
+    let payload_b: Vec<u8> = (0..1150u32).map(|i| ((i * 23 + 9) % 251) as u8).collect();
+    let pkts_b = frame_packets(2, &payload_b, 300);
+    assert_eq!(pkts_b.len(), 4);
+
+    let (h0, b0) = parse(&pkts_b[0]);
+    assert!(asm.push_evicting(&h0, b0).unwrap().0.is_none());
+    asm.set_fec_enabled(true);
+    assert!(asm.fec_enabled());
+    let (h1, b1) = parse(&pkts_b[1]);
+    assert!(asm.push_evicting(&h1, b1).unwrap().0.is_none());
+    let (h2, b2) = parse(&pkts_b[2]);
+    assert!(asm.push_evicting(&h2, b2).unwrap().0.is_none());
+    let (h3, b3) = parse(&pkts_b[3]);
+    let frame_b = asm
+        .push_evicting(&h3, b3)
+        .unwrap()
+        .0
+        .expect("帧 2 必须无损拼装");
+    assert_eq!(
+        frame_b.data, payload_b,
+        "stores_wire=false 在途帧中途开启 FEC 不得混杂槽位格式"
+    );
+}
+
+#[test]
+fn zero_loss_keeps_pending_parities_empty_with_zero_retention() {
+    let mut asm = FrameAssembler::new(DEFAULT_MAX_CONCURRENT_FRAMES);
+    asm.gc(0);
+
+    for seq in 0..30u64 {
+        let len = if seq % 3 == 0 { 120 } else { 1500 };
+        let payload: Vec<u8> = (0..len).map(|i| ((i + seq as usize) % 251) as u8).collect();
+        let pkts = frame_packets(seq, &payload, 500);
+        let mut assembled = None;
+        for pkt in &pkts {
+            let (h, b) = parse(pkt);
+            let (direct, ev) = asm.push_evicting(&h, b).unwrap();
+            assert!(ev.is_empty());
+            assert_eq!(
+                asm.pending_parity_count(),
+                0,
+                "0% 丢包无冗余包时 pending_parities 必须恒为空"
+            );
+            assert!(asm.pending_parities.is_empty());
+            if let Some(f) = direct {
+                assembled = Some(f);
+            }
+        }
+        let frame = assembled.expect("每帧必须完整交付");
+        assert_eq!(frame.data, payload);
+        assert_eq!(asm.in_flight_frames(), 0);
+        assert_eq!(asm.pending_parity_count(), 0);
+    }
+}

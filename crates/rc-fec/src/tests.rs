@@ -229,3 +229,56 @@ fn recoverer_rejects_zero_and_oversized_expected() {
         matches!(max_rec.try_recover(), RecoverResult::Complete(v) if v.len() == MAX_FEC_GROUP_SIZE)
     );
 }
+
+#[test]
+fn xor_parity_builder_matches_fec_group_byte_for_byte() {
+    // 1) 空组：count == 0，finish 返回空 Vec（与 FecGroup::build_parity() == None 对应）。
+    let empty_builder = XorParityBuilder::new();
+    assert_eq!(empty_builder.count(), 0);
+    assert!(empty_builder.finish().is_empty());
+    let mut empty_group = FecGroup::new(0);
+    assert!(empty_group.build_parity().is_none());
+
+    // 2) 全空载荷包：count 精确累加，finish 为空。
+    let mut zero_len = XorParityBuilder::new();
+    zero_len.push(&[]);
+    zero_len.push(&[]);
+    assert_eq!(zero_len.count(), 2);
+    assert!(zero_len.finish().is_empty());
+
+    // 3) 变长包序列（短→长→更短→空→更长）：与 FecGroup::build_parity 逐字节完全一致。
+    let cases: [&[&[u8]]; 3] = [
+        &[&[0xFF], &[0x00, 0xAA], &[0x0F]],
+        &[&[], &[0x12, 0x34, 0x56], &[0x78], &[0x9A, 0xBC, 0xDE, 0xF0]],
+        &[
+            &[0b1010_1010, 0b1111_0000, 0x11, 0x22, 0x33],
+            &[0b0101_0101, 0b0000_1111],
+            &[0b1100_1100, 0b1010_1010, 0x44],
+        ],
+    ];
+    for (idx, pkts) in cases.iter().enumerate() {
+        let mut g = FecGroup::new(idx as u16);
+        let mut b = XorParityBuilder::new();
+        for p in *pkts {
+            g.push(p);
+            b.push(p);
+        }
+        assert_eq!(b.count(), g.len(), "case {idx}: count mismatch");
+        assert_eq!(
+            b.finish(),
+            g.build_parity().expect("non-empty parity"),
+            "case {idx}: parity bytes must match FecGroup byte-for-byte"
+        );
+    }
+
+    // 4) reset 复用后计数与结果清零，不残留旧组字节。
+    let mut reusable = XorParityBuilder::new();
+    reusable.push(&[0xAA, 0xBB, 0xCC, 0xDD]);
+    assert_eq!(reusable.count(), 1);
+    reusable.reset();
+    assert_eq!(reusable.count(), 0);
+    reusable.push(&[0x11, 0x22]);
+    reusable.push(&[0x01, 0x02]);
+    assert_eq!(reusable.count(), 2);
+    assert_eq!(reusable.finish(), vec![0x10, 0x20]);
+}

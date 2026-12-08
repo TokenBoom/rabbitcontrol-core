@@ -347,6 +347,12 @@ impl ControllerPipeline {
         self.assembler.set_rtt_us(rtt_us);
     }
 
+    /// 运行期动态开关接收侧 FEC 恢复能力（可靠传输 TCP Relay 下关闭以省去槽位 32B 包头写入，
+    /// 切换回 UDP P2P 时即时恢复；在途帧在创建期已冻结槽位格式，切换零损坏）。
+    pub fn set_fec_enabled(&mut self, enabled: bool) {
+        self.assembler.set_fec_enabled(enabled);
+    }
+
     /// 取出最近经 XOR FEC 恢复出的媒体分片包头（供会话层同步更新传输层丢包追踪，避免已恢复分片过期误记 NACK）。
     pub fn drain_fec_recovered_headers(&mut self) -> Vec<MediaHeader> {
         let headers = self.assembler.drain_fec_recovered_headers();

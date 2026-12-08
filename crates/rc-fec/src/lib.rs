@@ -186,6 +186,55 @@ impl FecGroup {
     }
 }
 
+/// 流式零拷贝 XOR 冗余累加器（发送侧热路径专用）。
+///
+/// 与 [`FecGroup`] 不同，本类型不缓存每个输入包的副本，仅持有单份 XOR 累加缓冲，
+/// 逐包调用 [`XorParityBuilder::push`] 时直接异或进累加器，消除每包 `payload.to_vec()` 分配。
+/// 产出字节与 [`FecGroup::build_parity`] 逐字节等价（短包在末尾按 0 对齐）。
+#[derive(Debug, Default, Clone)]
+pub struct XorParityBuilder {
+    acc: Vec<u8>,
+    count: usize,
+}
+
+impl XorParityBuilder {
+    /// 创建空的流式 XOR 冗余累加器。
+    pub fn new() -> Self {
+        Self {
+            acc: Vec::new(),
+            count: 0,
+        }
+    }
+
+    /// 将一个数据包直接异或进累加器（零中间拷贝；短包末尾按 0 补齐）。
+    pub fn push(&mut self, payload: &[u8]) {
+        self.count += 1;
+        let common = self.acc.len().min(payload.len());
+        for (dst, &src) in self.acc[..common].iter_mut().zip(&payload[..common]) {
+            *dst ^= src;
+        }
+        if payload.len() > common {
+            self.acc.extend_from_slice(&payload[common..]);
+        }
+    }
+
+    /// 已累加的数据包数量。
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    /// 消费累加器并返回最终 XOR 冗余负载（空组或全空载荷时返回空 `Vec`）。
+    pub fn finish(self) -> Vec<u8> {
+        self.acc
+    }
+
+    /// 清空累加缓冲与计数以便复用底层内存容量。
+    pub fn reset(&mut self) {
+        self.acc.clear();
+        self.count = 0;
+    }
+}
+
 /// 接收端的组重组缓冲。
 ///
 /// 累积收到的数据包与冗余包，凑够后尝试恢复。

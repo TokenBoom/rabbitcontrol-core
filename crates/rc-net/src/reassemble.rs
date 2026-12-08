@@ -23,10 +23,13 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use rc_proto::{Codec, MediaHeader};
+use rc_proto::{Codec, MediaHeader, HEADER_LEN};
 use rc_types::{Error, FrameKind, FrameSeq, Result, Timestamp};
 
-use crate::fec_adapter::FecReceiver;
+use crate::fec_adapter::{
+    is_group_member, recover_subgroup_wire, validate_parity_header, GroupRecoverStatus,
+    ValidatedParityMeta, FEC_GROUP_STALE_US, MAX_ENTRIES_PER_GROUP_ID, MAX_FEC_TRACKED_GROUPS,
+};
 
 /// **默认并发帧数 = 2**（对应架构文档 Q3）。不要改成 8 或更大。
 /// 队列越深 = 用户看到的画面越旧。RustDesk 用 120 帧，代价是 2 秒延迟。
@@ -85,13 +88,19 @@ pub struct AssembledFrame {
 struct PartialFrame {
     kind: FrameKind,
     codec: Codec,
+    /// 所属媒体流标识（`0` = 全屏，`1..=255` = 窗口流），供 FEC 恢复按层隔离校验。
+    layer_id: u8,
+    /// 创建期冻结的槽位存储格式：`true` 时 `slots[idx]` 存完整数据报（32B `MediaHeader` + `payload`），
+    /// 供同帧 XOR FEC 直接切片复用；`false` 时仅存 `payload`。
+    /// 即使运行期通过 `set_fec_enabled` 动态切换，已在途帧的槽位格式也绝不混杂损坏。
+    stores_wire: bool,
     capture_ts: Timestamp,
     encode_done_ts: Timestamp,
     /// 总分片数（来自包头，同一帧的所有分片一致）
     packet_cnt: u16,
     /// 按 `packet_idx` 索引的槽位；`None` = 该分片未到
     slots: Vec<Option<Vec<u8>>>,
-    /// 已收到的所有不重复分片负载总字节数（仅槽位 `None -> Some` 时累加）
+    /// 已收到的所有不重复分片负载总字节数（仅槽位 `None -> Some` 时累加，不含 32B 包头）
     total_bytes: usize,
     /// 已收到的分片数
     received: u16,
@@ -108,15 +117,17 @@ struct PartialFrame {
 }
 
 impl PartialFrame {
-    fn new(header: &MediaHeader, payload: &[u8], now_us: u32) -> Self {
+    fn new(header: &MediaHeader, payload: &[u8], now_us: u32, stores_wire: bool) -> Self {
         let cnt = header.packet_cnt as usize;
         let idx = header.packet_idx as usize;
         let mut slots = vec![None; cnt];
-        slots[idx] = Some(payload.to_vec());
+        slots[idx] = Some(encode_slot_bytes(header, payload, stores_wire));
         let contiguous_prefix = if idx == 0 { 1 } else { 0 };
         Self {
             kind: kind_of(header),
             codec: codec_of(header),
+            layer_id: header.layer_id,
+            stores_wire,
             capture_ts: header.capture_ts,
             encode_done_ts: header.encode_done_ts,
             packet_cnt: header.packet_cnt,
@@ -131,12 +142,12 @@ impl PartialFrame {
         }
     }
 
-    fn insert_slot(&mut self, idx: usize, payload: &[u8], now_us: u32) {
+    fn insert_slot(&mut self, idx: usize, header: &MediaHeader, payload: &[u8], now_us: u32) {
         if idx >= self.slots.len() || self.slots[idx].is_some() {
             return;
         }
         let had_gap = self.highest_idx_seen > self.contiguous_prefix;
-        self.slots[idx] = Some(payload.to_vec());
+        self.slots[idx] = Some(encode_slot_bytes(header, payload, self.stores_wire));
         self.total_bytes = self.total_bytes.saturating_add(payload.len());
         self.received += 1;
         self.last_seen_us = now_us;
@@ -185,19 +196,36 @@ impl PartialFrame {
 /// 淘汰残帧清单：每条记录为 `(帧序号, 采集时间戳)`。
 pub type EvictedFrames = Vec<(FrameSeq, Timestamp)>;
 
+/// 仅在真正收到 `PARITY` 包时暂存的轻量 FEC 冗余条目。
+///
+/// 0% 丢包或 TCP 可靠传输下不产生任何条目，彻底消除每包另拷一份到独立 `FecReceiver` 的开销与 500ms 滞留；
+/// 真正发生丢包并收到 `PARITY` 时直接复用 `PartialFrame::slots` 内的完整数据报执行零拷贝 XOR 恢复。
+struct ParityEntry {
+    seq: u64,
+    layer_id: u8,
+    start_idx: usize,
+    stride: usize,
+    chunk_len: usize,
+    parity: Vec<u8>,
+    last_seen_us: u32,
+}
+
 /// 按 frame_seq 累积分片，凑齐后交付完整帧。
 pub struct FrameAssembler {
     /// 同时挂起的帧数上限（N10）
     max_concurrent_frames: usize,
-    /// 是否在本重组器内同步维护 FEC 接收恢复表（未启用 FEC 的会话可关闭以消除每包克隆）。
+    /// 是否在本重组器内启用 FEC 恢复（为 `true` 时在途 `PartialFrame` 槽位直接存完整数据报，
+    /// 无需额外维护独立 `FecReceiver` 拷贝；可靠传输下可通过 [`Self::set_fec_enabled`] 关闭）。
     fec_enabled: bool,
     /// 在途帧，key = `frame_seq.0`
     frames: HashMap<u64, PartialFrame>,
     /// 已收齐但等待更老在途残帧结束（或宽限超时）的有序暂存 P 帧，key = `frame_seq.0`。
     /// 与 `frames` 共享总容量上限 `max_concurrent_frames`（严守铁律 1）。
     ready_pending: BTreeMap<u64, (AssembledFrame, u32)>,
-    /// FEC 恢复（数据与冗余分片都在 push 里喂给它）
-    fec: FecReceiver,
+    /// 仅在真正收到 `PARITY` 包时按 `fec_group` 索引的轻量校验表（0% 丢包下恒空、零分配）。
+    pending_parities: HashMap<u16, Vec<ParityEntry>>,
+    /// `pending_parities` 全部组桶累计条目总数（供 O(1) 全局容量门控与诊断）。
+    pending_parity_count: usize,
     /// 最近经 XOR FEC 恢复出来的媒体包头，供上层同步通知传输层 `ArrivalTracker` 避免过期误记 NACK。
     fec_recovered_headers: Vec<MediaHeader>,
     /// 最近一次 gc 注入的时钟（也用作包到达时刻的采样）
@@ -220,19 +248,37 @@ impl FrameAssembler {
         Self::with_fec(max_concurrent_frames, true)
     }
 
-    /// 按需开关 FEC 恢复表的构造器（未开启 FEC 的会话传 `false` 可避免每包克隆）。
+    /// 按需开关 FEC 恢复表的构造器（未开启 FEC 的会话传 `false` 可省去 32B 包头写入）。
     pub fn with_fec(max_concurrent_frames: usize, fec_enabled: bool) -> Self {
         Self {
             max_concurrent_frames: max_concurrent_frames.max(1),
             fec_enabled,
             frames: HashMap::new(),
             ready_pending: BTreeMap::new(),
-            fec: FecReceiver::new(),
+            pending_parities: HashMap::new(),
+            pending_parity_count: 0,
             fec_recovered_headers: Vec::new(),
             last_now_us: 0,
             rtt_us: 0,
             highest_retired: None,
         }
+    }
+
+    /// 运行期动态开关 FEC 恢复能力（如切换可靠传输 TCP Relay 时关闭、切回 UDP P2P 时开启）。
+    ///
+    /// 已在途的 `PartialFrame` 在创建期已冻结 `stores_wire` 格式，动态切换不会损坏在途帧。
+    pub fn set_fec_enabled(&mut self, enabled: bool) {
+        self.fec_enabled = enabled;
+    }
+
+    /// 当前是否启用了 FEC 恢复能力。
+    pub fn fec_enabled(&self) -> bool {
+        self.fec_enabled
+    }
+
+    /// 当前暂存的待恢复 FEC 冗余条目数（0% 丢包或未收到冗余包时恒为 0；诊断/测试用）。
+    pub fn pending_parity_count(&self) -> usize {
+        self.pending_parity_count
     }
 
     /// 运行期调整重组表并发帧槽位上限（供会话中途 60→120fps 切换时同步放大，不丢弃已在途残帧）。
@@ -266,15 +312,15 @@ impl FrameAssembler {
 
     /// 投入一个已解析的包。返回 `Some(完整帧)` 表示该帧已齐。
     ///
-    /// - 冗余包（`PARITY` 标志）只喂 FEC 恢复器，不占帧槽位；
-    /// - 数据包同时进帧槽位与 FEC 恢复器（恢复时要 XOR 它）；
+    /// - 冗余包（`PARITY` 标志）仅在 `fec_enabled` 时暂存进轻量 `pending_parities`，不占帧槽位；
+    /// - 数据包直接进帧槽位（`stores_wire` 为真时仅存一份完整数据报，无额外 FEC 拷贝）；
     /// - 在途帧的迟到分片照常接受；已交付帧的重复分片被忽略；
     /// - 并发上限满时**新帧被拒**（其分片全部丢弃，N10）。
     pub fn push(&mut self, header: &MediaHeader, payload: &[u8]) -> Option<AssembledFrame> {
-        if self.fec_enabled {
-            self.fec.observe(header, payload);
-        }
         if header.flags.is_parity() {
+            if self.fec_enabled {
+                self.observe_parity(header, payload);
+            }
             return None;
         }
         self.insert_packet(header, payload)
@@ -285,10 +331,10 @@ impl FrameAssembler {
         &mut self,
         group: u16,
     ) -> (Option<AssembledFrame>, EvictedFrames) {
-        if !self.fec_enabled {
+        if !self.fec_enabled || self.pending_parities.is_empty() {
             return (None, Vec::new());
         }
-        let Some((_idx, wire)) = self.fec.try_recover(group) else {
+        let Some(wire) = self.recover_wire_from_pending(group) else {
             return (None, Vec::new());
         };
         match MediaHeader::parse_datagram(&wire) {
@@ -315,12 +361,10 @@ impl FrameAssembler {
     /// 一样填进帧槽位；凑齐则返回 `Some(完整帧)`。缺 ≥2 时（N7）
     /// 永远返回 `None`——不要重试，正确动作是请求 IDR。
     pub fn try_fec_recover(&mut self, group: u16) -> Option<AssembledFrame> {
-        if !self.fec_enabled {
+        if !self.fec_enabled || self.pending_parities.is_empty() {
             return None;
         }
-        let (_idx, wire) = self.fec.try_recover(group)?;
-        // 恢复出的是完整数据报（头 + 负载），重新走非暂存插入路径。
-        // 不再喂 fec.observe：它已经在恢复器里了。
+        let wire = self.recover_wire_from_pending(group)?;
         match MediaHeader::parse_datagram(&wire) {
             Ok((h, payload)) => self.insert_packet(&h, payload),
             Err(_) => None,
@@ -342,10 +386,10 @@ impl FrameAssembler {
         header: &MediaHeader,
         payload: &[u8],
     ) -> Result<(Option<AssembledFrame>, EvictedFrames)> {
-        if self.fec_enabled {
-            self.fec.observe(header, payload);
-        }
         if header.flags.is_parity() {
+            if self.fec_enabled {
+                self.observe_parity(header, payload);
+            }
             return Ok((None, Vec::new()));
         }
         let seq = header.frame_seq.0;
@@ -370,6 +414,32 @@ impl FrameAssembler {
             return Ok((None, Vec::new()));
         }
 
+        // 单包帧免 PartialFrame / slots 堆分配快路径：
+        // 严格经过去重、过期、满容淘汰、protect_oldest_idr 与 complete_assembled_frame 保序裁决。
+        if cnt == 1 && !self.frames.contains_key(&seq) {
+            if self.highest_retired.is_some_and(|h| seq <= h) {
+                return Ok((None, Vec::new()));
+            }
+            let mut evicted = Vec::new();
+            if !self.evict_over_capacity(
+                Some((seq, header.capture_ts)),
+                header.flags.is_idr(),
+                &mut evicted,
+            ) {
+                return Ok((None, evicted));
+            }
+            let frame = AssembledFrame {
+                seq: FrameSeq(seq),
+                kind: kind_of(header),
+                codec: codec_of(header),
+                capture_ts: header.capture_ts,
+                encode_done_ts: header.encode_done_ts,
+                data: payload.to_vec(),
+            };
+            let delivered = self.complete_assembled_frame(seq, frame, &mut evicted);
+            return Ok((delivered, evicted));
+        }
+
         if let Some(f) = self.frames.get_mut(&seq) {
             if idx >= f.packet_cnt as usize {
                 return Err(Error::Protocol {
@@ -377,72 +447,20 @@ impl FrameAssembler {
                     msg: format!("packet_idx {idx} >= packet_cnt {}", f.packet_cnt),
                 });
             }
-            f.insert_slot(idx, payload, self.last_now_us);
+            f.insert_slot(idx, header, payload, self.last_now_us);
         } else {
             // 在途优先于结案拦截：仅对不在途的新帧检查 highest_retired。
             if self.highest_retired.is_some_and(|h| seq <= h) {
                 return Ok((None, Vec::new()));
             }
-            self.frames
-                .insert(seq, PartialFrame::new(header, payload, self.last_now_us));
+            self.frames.insert(
+                seq,
+                PartialFrame::new(header, payload, self.last_now_us, self.fec_enabled),
+            );
         }
 
-        let incoming_is_idr = header.flags.is_idr();
-        let idr_reorder_grace = self.effective_idr_reorder_grace_us();
-        let idr_prefix_stall_grace = self.effective_idr_prefix_stall_grace_us();
         let mut evicted = Vec::new();
-        while self.frames.len() + self.ready_pending.len() > self.max_concurrent_frames {
-            // 保护活跃在途 IDR：仅当最老残帧是仍在宽限内且未触发前序空洞判死的健康 IDR，
-            // 且新到包是依赖它的 P 帧时才保护它；一旦 IDR 已有不可恢复空洞或超时，立即按最旧帧淘汰，
-            // 绝不再为死 IDR 连杀后续新 P 帧。
-            let victim_from_frames = self.frames.keys().min().copied();
-            let protect_oldest_idr = !incoming_is_idr
-                && victim_from_frames.is_some_and(|oldest| {
-                    self.frames.get(&oldest).is_some_and(|p| {
-                        p.kind == FrameKind::Idr
-                            && !p.is_idr_unrecoverable(
-                                self.last_now_us,
-                                idr_reorder_grace,
-                                idr_prefix_stall_grace,
-                            )
-                    })
-                });
-            if protect_oldest_idr {
-                // 优先淘汰最新到达的非 IDR 残帧（如刚到达的 P2），保留在途 IDR 与紧邻的 P1。
-                if let Some((&newest_non_idr, _)) = self
-                    .frames
-                    .iter()
-                    .filter(|(_, p)| p.kind != FrameKind::Idr)
-                    .max_by_key(|(&k, _)| k)
-                {
-                    let p = self.frames.remove(&newest_non_idr).expect("key exists");
-                    self.retire(newest_non_idr);
-                    evicted.push((FrameSeq(newest_non_idr), p.capture_ts));
-                } else if let Some((&newest_ready, _)) = self.ready_pending.iter().next_back() {
-                    if let Some((frame, _)) = self.ready_pending.remove(&newest_ready) {
-                        self.retire(newest_ready);
-                        evicted.push((frame.seq, frame.capture_ts));
-                    }
-                } else if let Some(oldest) = victim_from_frames {
-                    let p = self.frames.remove(&oldest).expect("key exists");
-                    self.retire(oldest);
-                    evicted.push((FrameSeq(oldest), p.capture_ts));
-                } else {
-                    break;
-                }
-            } else if let Some(oldest) = victim_from_frames {
-                let p = self.frames.remove(&oldest).expect("key exists");
-                self.retire(oldest);
-                evicted.push((FrameSeq(oldest), p.capture_ts));
-            } else if let Some((&oldest_ready, _)) = self.ready_pending.iter().next() {
-                if let Some((frame, _)) = self.ready_pending.remove(&oldest_ready) {
-                    self.retire(oldest_ready);
-                    evicted.push((frame.seq, frame.capture_ts));
-                }
-            } else {
-                break;
-            }
-        }
+        self.evict_over_capacity(None, header.flags.is_idr(), &mut evicted);
 
         let ready = self
             .frames
@@ -452,7 +470,8 @@ impl FrameAssembler {
             return Ok((None, evicted));
         }
         let f = self.frames.remove(&seq).expect("just checked");
-        let delivered = self.complete_assembled(seq, f, &mut evicted);
+        let frame = self.build_frame(seq, f);
+        let delivered = self.complete_assembled_frame(seq, frame, &mut evicted);
         Ok((delivered, evicted))
     }
 
@@ -507,12 +526,15 @@ impl FrameAssembler {
             }
         }
         evicted.sort_by_key(|(s, _)| s.0);
+        self.clear_pending_parities_older_than(upto.0);
         evicted
     }
 
     /// 清空全部在途残帧（停机兜底用），返回按帧序号升序排列的 `(FrameSeq, capture_ts)`。
     pub fn drain_in_flight(&mut self) -> Vec<(FrameSeq, Timestamp)> {
         self.fec_recovered_headers.clear();
+        self.pending_parities.clear();
+        self.pending_parity_count = 0;
         let mut keys: Vec<u64> = self.frames.keys().copied().collect();
         keys.sort_unstable();
         let mut out = Vec::with_capacity(keys.len() + self.ready_pending.len());
@@ -572,8 +594,18 @@ impl FrameAssembler {
         if let Some(max) = dropped.last().map(|(s, _)| s.0) {
             self.retire(max);
         }
-        if self.fec_enabled {
-            self.fec.gc(now_us);
+        if !self.pending_parities.is_empty() {
+            let mut removed = 0usize;
+            self.pending_parities.retain(|_, entries| {
+                let before = entries.len();
+                entries.retain(|e| {
+                    now_us.wrapping_sub(e.last_seen_us) <= FEC_GROUP_STALE_US
+                        && !dropped.iter().any(|(s, _)| s.0 == e.seq)
+                });
+                removed += before - entries.len();
+                !entries.is_empty()
+            });
+            self.pending_parity_count = self.pending_parity_count.saturating_sub(removed);
         }
         dropped
     }
@@ -616,20 +648,317 @@ impl FrameAssembler {
         self.frames.keys().any(|&k| k < seq)
     }
 
+    fn evict_oldest_pending_parity_global(&mut self) -> bool {
+        let now = self.last_now_us;
+        let victim = self
+            .pending_parities
+            .iter()
+            .flat_map(|(&gid, entries)| {
+                entries
+                    .iter()
+                    .enumerate()
+                    .map(move |(idx, e)| (gid, idx, now.wrapping_sub(e.last_seen_us)))
+            })
+            .max_by_key(|&(_, _, age)| age);
+        let Some((victim_group, victim_idx, _)) = victim else {
+            return false;
+        };
+        let mut remove_bucket = false;
+        let mut evicted = false;
+        if let Some(entries) = self.pending_parities.get_mut(&victim_group) {
+            entries.remove(victim_idx);
+            self.pending_parity_count = self.pending_parity_count.saturating_sub(1);
+            remove_bucket = entries.is_empty();
+            evicted = true;
+        }
+        if remove_bucket {
+            self.pending_parities.remove(&victim_group);
+        }
+        evicted
+    }
+
+    /// 仅在真正收到 `PARITY` 包时写入轻量 `pending_parities`（0% 丢包下永不触发）。
+    fn observe_parity(&mut self, header: &MediaHeader, payload: &[u8]) {
+        let Some(ValidatedParityMeta {
+            start,
+            stride,
+            chunk_len,
+        }) = validate_parity_header(header)
+        else {
+            return;
+        };
+        let seq = header.frame_seq.0;
+        let layer_id = header.layer_id;
+        if self.ready_pending.contains_key(&seq) {
+            return;
+        }
+        if !self.frames.contains_key(&seq) && self.highest_retired.is_some_and(|h| seq <= h) {
+            return;
+        }
+        let group = header.fec_group;
+        if self.pending_parities.get(&group).is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|e| e.seq == seq && e.layer_id == layer_id)
+        }) {
+            // 忽略重复冗余包，保持首条冗余包定义的组成员集合不变。
+            return;
+        }
+        if let Some(entries) = self.pending_parities.get_mut(&group) {
+            if entries.len() >= MAX_ENTRIES_PER_GROUP_ID {
+                let now = self.last_now_us;
+                if let Some((victim_idx, _)) = entries
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, e)| now.wrapping_sub(e.last_seen_us))
+                {
+                    entries.remove(victim_idx);
+                    self.pending_parity_count = self.pending_parity_count.saturating_sub(1);
+                }
+            }
+        }
+        while self.pending_parity_count >= MAX_FEC_TRACKED_GROUPS {
+            if !self.evict_oldest_pending_parity_global() {
+                self.pending_parity_count = 0;
+                break;
+            }
+        }
+        self.pending_parities
+            .entry(group)
+            .or_default()
+            .push(ParityEntry {
+                seq,
+                layer_id,
+                start_idx: start,
+                stride,
+                chunk_len,
+                parity: payload.to_vec(),
+                last_seen_us: self.last_now_us,
+            });
+        self.pending_parity_count += 1;
+    }
+
+    /// 直接复用 `PartialFrame::slots` 内的完整数据报执行零拷贝 XOR 恢复（逆序匹配最新条目）。
+    fn recover_wire_from_pending(&mut self, group: u16) -> Option<Vec<u8>> {
+        let mut recovered_out = None;
+        let mut remove_bucket = false;
+        let group_le = group.to_le_bytes();
+        {
+            let entries = self.pending_parities.get_mut(&group)?;
+            for i in (0..entries.len()).rev() {
+                let seq = entries[i].seq;
+                let layer_id = entries[i].layer_id;
+                let start_idx = entries[i].start_idx;
+                let stride = entries[i].stride;
+                let chunk_len = entries[i].chunk_len;
+                let parity = entries[i].parity.as_slice();
+
+                if self.ready_pending.contains_key(&seq)
+                    || (!self.frames.contains_key(&seq)
+                        && self.highest_retired.is_some_and(|h| seq <= h))
+                {
+                    entries.remove(i);
+                    self.pending_parity_count = self.pending_parity_count.saturating_sub(1);
+                    continue;
+                }
+
+                let status = if let Some(f) = self.frames.get(&seq) {
+                    if f.layer_id != layer_id || !f.stores_wire {
+                        continue;
+                    }
+                    recover_subgroup_wire(start_idx, stride, chunk_len, parity, |g_idx| {
+                        f.slots
+                            .get(g_idx)
+                            .and_then(|slot| slot.as_deref())
+                            .filter(|wire| wire.len() >= HEADER_LEN && wire[24..26] == group_le)
+                    })
+                } else if chunk_len == 1 {
+                    recover_subgroup_wire(start_idx, stride, 1, parity, |_| None)
+                } else {
+                    continue;
+                };
+
+                match status {
+                    GroupRecoverStatus::Complete => {
+                        entries.remove(i);
+                        self.pending_parity_count = self.pending_parity_count.saturating_sub(1);
+                    }
+                    GroupRecoverStatus::Recovered(missing_u16, wire) => {
+                        if let Ok(h) = MediaHeader::parse(&wire) {
+                            if h.frame_seq.0 == seq
+                                && h.layer_id == layer_id
+                                && h.packet_idx == missing_u16
+                                && is_group_member(
+                                    usize::from(h.packet_idx),
+                                    start_idx,
+                                    stride,
+                                    chunk_len,
+                                )
+                                && !h.flags.is_parity()
+                            {
+                                entries.remove(i);
+                                self.pending_parity_count =
+                                    self.pending_parity_count.saturating_sub(1);
+                                recovered_out = Some(wire);
+                                break;
+                            }
+                        }
+                    }
+                    GroupRecoverStatus::IncompleteOrUnrecoverable => {}
+                }
+            }
+            if entries.is_empty() {
+                remove_bucket = true;
+            }
+        }
+        if remove_bucket {
+            self.pending_parities.remove(&group);
+        }
+        recovered_out
+    }
+
+    fn clear_pending_parities_for_seq(&mut self, seq: u64) {
+        if self.pending_parities.is_empty() {
+            return;
+        }
+        let mut removed = 0usize;
+        self.pending_parities.retain(|_, entries| {
+            let before = entries.len();
+            entries.retain(|e| e.seq != seq);
+            removed += before - entries.len();
+            !entries.is_empty()
+        });
+        self.pending_parity_count = self.pending_parity_count.saturating_sub(removed);
+    }
+
+    fn clear_pending_parities_older_than(&mut self, upto: u64) {
+        if self.pending_parities.is_empty() {
+            return;
+        }
+        let mut removed = 0usize;
+        self.pending_parities.retain(|_, entries| {
+            let before = entries.len();
+            entries.retain(|e| e.seq >= upto);
+            removed += before - entries.len();
+            !entries.is_empty()
+        });
+        self.pending_parity_count = self.pending_parity_count.saturating_sub(removed);
+    }
+
+    /// 满容淘汰循环：同时支持多包已入 `self.frames`（`incoming = None`）与单包快路径虚拟参与
+    /// （`incoming = Some((seq, capture_ts))`），保证两条路径的容量与 `protect_oldest_idr` 裁决 100% 同构。
+    /// 返回 `true` 表示虚拟单包帧存活（或 `incoming = None`）；返回 `false` 表示虚拟单包帧自身被淘汰。
+    fn evict_over_capacity(
+        &mut self,
+        mut incoming: Option<(u64, Timestamp)>,
+        incoming_is_idr: bool,
+        evicted: &mut EvictedFrames,
+    ) -> bool {
+        if self.frames.len() + self.ready_pending.len() + usize::from(incoming.is_some())
+            <= self.max_concurrent_frames
+        {
+            return true;
+        }
+        let idr_reorder_grace = self.effective_idr_reorder_grace_us();
+        let idr_prefix_stall_grace = self.effective_idr_prefix_stall_grace_us();
+        while self.frames.len() + self.ready_pending.len() + usize::from(incoming.is_some())
+            > self.max_concurrent_frames
+        {
+            // 保护活跃在途 IDR：仅当最老残帧是仍在宽限内且未触发前序空洞判死的健康 IDR，
+            // 且新到包是依赖它的 P 帧时才保护它；一旦 IDR 已有不可恢复空洞或超时，立即按最旧帧淘汰，
+            // 绝不再为死 IDR 连杀后续新 P 帧。
+            let existing_min = self.frames.keys().min().copied();
+            let victim_from_frames = match (existing_min, incoming) {
+                (Some(k), Some((seq, _))) => Some(k.min(seq)),
+                (Some(k), None) => Some(k),
+                (None, Some((seq, _))) => Some(seq),
+                (None, None) => None,
+            };
+            let protect_oldest_idr = !incoming_is_idr
+                && victim_from_frames.is_some_and(|oldest| {
+                    incoming.is_none_or(|(seq, _)| oldest != seq)
+                        && self.frames.get(&oldest).is_some_and(|p| {
+                            p.kind == FrameKind::Idr
+                                && !p.is_idr_unrecoverable(
+                                    self.last_now_us,
+                                    idr_reorder_grace,
+                                    idr_prefix_stall_grace,
+                                )
+                        })
+                });
+            if protect_oldest_idr {
+                // 优先淘汰最新到达的非 IDR 残帧（如刚到达的 P2），保留在途 IDR 与紧邻的 P1。
+                let existing_newest_non_idr = self
+                    .frames
+                    .iter()
+                    .filter(|(_, p)| p.kind != FrameKind::Idr)
+                    .map(|(&k, _)| k)
+                    .max();
+                if let Some((seq, ts)) =
+                    incoming.filter(|&(seq, _)| existing_newest_non_idr.is_none_or(|k| seq > k))
+                {
+                    incoming = None;
+                    self.retire(seq);
+                    self.clear_pending_parities_for_seq(seq);
+                    evicted.push((FrameSeq(seq), ts));
+                } else if let Some(newest_non_idr) = existing_newest_non_idr {
+                    let p = self.frames.remove(&newest_non_idr).expect("key exists");
+                    self.retire(newest_non_idr);
+                    self.clear_pending_parities_for_seq(newest_non_idr);
+                    evicted.push((FrameSeq(newest_non_idr), p.capture_ts));
+                } else if let Some((&newest_ready, _)) = self.ready_pending.iter().next_back() {
+                    if let Some((frame, _)) = self.ready_pending.remove(&newest_ready) {
+                        self.retire(newest_ready);
+                        self.clear_pending_parities_for_seq(newest_ready);
+                        evicted.push((frame.seq, frame.capture_ts));
+                    }
+                } else if let Some(oldest) = victim_from_frames {
+                    let p = self.frames.remove(&oldest).expect("key exists");
+                    self.retire(oldest);
+                    self.clear_pending_parities_for_seq(oldest);
+                    evicted.push((FrameSeq(oldest), p.capture_ts));
+                } else {
+                    break;
+                }
+            } else if let Some(oldest) = victim_from_frames {
+                if let Some((seq, ts)) = incoming.filter(|&(seq, _)| oldest == seq) {
+                    incoming = None;
+                    self.retire(seq);
+                    self.clear_pending_parities_for_seq(seq);
+                    evicted.push((FrameSeq(seq), ts));
+                } else {
+                    let p = self.frames.remove(&oldest).expect("key exists");
+                    self.retire(oldest);
+                    self.clear_pending_parities_for_seq(oldest);
+                    evicted.push((FrameSeq(oldest), p.capture_ts));
+                }
+            } else if let Some((&oldest_ready, _)) = self.ready_pending.iter().next() {
+                if let Some((frame, _)) = self.ready_pending.remove(&oldest_ready) {
+                    self.retire(oldest_ready);
+                    self.clear_pending_parities_for_seq(oldest_ready);
+                    evicted.push((frame.seq, frame.capture_ts));
+                }
+            } else {
+                break;
+            }
+        }
+        incoming.is_some()
+    }
+
     /// 完成帧的统一交付/暂存裁决：
     /// - IDR 帧立即淘汰更老残帧与暂存帧并交付；
     /// - 非 IDR 帧会先淘汰已经超过 [`REORDER_GRACE_US`] 的陈旧更老残帧；
     ///   若仍有处于乱序宽限内的更老残帧，则暂存到 `ready_pending` 不误杀；
     /// - 若无更老残帧但 `ready_pending` 中已有更老已解阻帧，则保证严格按 `seq` 升序交付。
-    fn complete_assembled(
+    fn complete_assembled_frame(
         &mut self,
         seq: u64,
-        f: PartialFrame,
+        frame: AssembledFrame,
         evicted: &mut EvictedFrames,
     ) -> Option<AssembledFrame> {
-        if f.kind == FrameKind::Idr {
+        self.clear_pending_parities_for_seq(seq);
+        if frame.kind == FrameKind::Idr {
             evicted.extend(self.evict_older_than(FrameSeq(seq)));
-            let frame = self.build_frame(seq, f);
             self.retire(seq);
             return Some(frame);
         }
@@ -655,11 +984,11 @@ impl FrameAssembler {
         for old_seq in expired_older {
             if let Some(p) = self.frames.remove(&old_seq) {
                 self.retire(old_seq);
+                self.clear_pending_parities_for_seq(old_seq);
                 evicted.push((FrameSeq(old_seq), p.capture_ts));
             }
         }
 
-        let frame = self.build_frame(seq, f);
         if self.has_older_partial(seq) {
             self.ready_pending.insert(seq, (frame, self.last_now_us));
             return None;
@@ -684,11 +1013,12 @@ impl FrameAssembler {
             return None;
         }
         if let Some(f) = self.frames.get_mut(&seq) {
-            f.insert_slot(idx, payload, self.last_now_us);
+            f.insert_slot(idx, header, payload, self.last_now_us);
             if f.received == f.packet_cnt {
                 let f = self.frames.remove(&seq).expect("just borrowed");
                 let frame = self.build_frame(seq, f);
                 self.retire(seq);
+                self.clear_pending_parities_for_seq(seq);
                 return Some(frame);
             }
             return None;
@@ -699,12 +1029,19 @@ impl FrameAssembler {
         if self.frames.len() >= self.max_concurrent_frames {
             return None;
         }
-        let f = PartialFrame::new(header, payload, self.last_now_us);
         if cnt == 1 {
-            let frame = self.build_frame(seq, f);
             self.retire(seq);
-            return Some(frame);
+            self.clear_pending_parities_for_seq(seq);
+            return Some(AssembledFrame {
+                seq: FrameSeq(seq),
+                kind: kind_of(header),
+                codec: codec_of(header),
+                capture_ts: header.capture_ts,
+                encode_done_ts: header.encode_done_ts,
+                data: payload.to_vec(),
+            });
         }
+        let f = PartialFrame::new(header, payload, self.last_now_us, self.fec_enabled);
         self.frames.insert(seq, f);
         None
     }
@@ -728,12 +1065,13 @@ impl FrameAssembler {
         }
 
         if let Some(f) = self.frames.get_mut(&seq) {
-            f.insert_slot(idx, payload, self.last_now_us);
+            f.insert_slot(idx, header, payload, self.last_now_us);
             // 重复分片不计入 received，不会提前触发交付。
             if f.received == f.packet_cnt {
                 let f = self.frames.remove(&seq).expect("just borrowed");
-                let frame = self.complete_assembled(seq, f, &mut evicted);
-                return (frame, evicted);
+                let frame = self.build_frame(seq, f);
+                let delivered = self.complete_assembled_frame(seq, frame, &mut evicted);
+                return (delivered, evicted);
             }
             return (None, evicted);
         }
@@ -746,11 +1084,19 @@ impl FrameAssembler {
             return (None, evicted); // N10：满了拒绝新帧，而不是无限增长
         }
 
-        let f = PartialFrame::new(header, payload, self.last_now_us);
         if cnt == 1 {
-            let frame = self.complete_assembled(seq, f, &mut evicted);
-            return (frame, evicted);
+            let frame = AssembledFrame {
+                seq: FrameSeq(seq),
+                kind: kind_of(header),
+                codec: codec_of(header),
+                capture_ts: header.capture_ts,
+                encode_done_ts: header.encode_done_ts,
+                data: payload.to_vec(),
+            };
+            let delivered = self.complete_assembled_frame(seq, frame, &mut evicted);
+            return (delivered, evicted);
         }
+        let f = PartialFrame::new(header, payload, self.last_now_us, self.fec_enabled);
         self.frames.insert(seq, f);
         (None, evicted)
     }
@@ -759,8 +1105,16 @@ impl FrameAssembler {
     fn build_frame(&self, seq: u64, f: PartialFrame) -> AssembledFrame {
         let mut data = Vec::with_capacity(f.total_bytes);
         // N5：按 packet_idx 顺序拼接，与到达顺序无关。
-        for bytes in f.slots.into_iter().flatten() {
-            data.extend_from_slice(&bytes);
+        if f.stores_wire {
+            for bytes in f.slots.into_iter().flatten() {
+                if bytes.len() >= HEADER_LEN {
+                    data.extend_from_slice(&bytes[HEADER_LEN..]);
+                }
+            }
+        } else {
+            for bytes in f.slots.into_iter().flatten() {
+                data.extend_from_slice(&bytes);
+            }
         }
         AssembledFrame {
             seq: FrameSeq(seq),
@@ -771,6 +1125,19 @@ impl FrameAssembler {
             data,
         }
     }
+}
+
+/// 按槽位存储模式编码单分片缓冲：`stores_wire == true` 时拼接 32B 包头 + 负载，否则仅拷负载。
+fn encode_slot_bytes(header: &MediaHeader, payload: &[u8], stores_wire: bool) -> Vec<u8> {
+    if !stores_wire {
+        return payload.to_vec();
+    }
+    let mut wire = Vec::with_capacity(HEADER_LEN + payload.len());
+    let mut head = [0u8; HEADER_LEN];
+    header.write(&mut head);
+    wire.extend_from_slice(&head);
+    wire.extend_from_slice(payload);
+    wire
 }
 
 /// 从包头标志取帧类型。

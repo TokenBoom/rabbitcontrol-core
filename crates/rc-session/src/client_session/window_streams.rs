@@ -611,6 +611,10 @@ impl ClientSession {
             });
         }
         let now = (self.clock)();
+        let fec_enabled = !self
+            .transport
+            .as_ref()
+            .is_some_and(|t| t.is_reliable_media());
         let mut ready_frames: Vec<WindowEncodedFrame> = Vec::new();
         let mut fec_recovered_headers: Vec<MediaHeader> = Vec::new();
 
@@ -619,6 +623,7 @@ impl ClientSession {
                 .window_streams
                 .get_mut(&stream_id)
                 .expect("checked contains_key");
+            ws.assembler.set_fec_enabled(fec_enabled);
             let seq = header.frame_seq;
             ws.tracker.observe(data, now)?;
 
