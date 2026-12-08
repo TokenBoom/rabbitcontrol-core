@@ -54,6 +54,33 @@ const fn encoder_fallback_ladder(target: rc_encode::Codec) -> &'static [rc_encod
     }
 }
 
+/// 回退至指定编解码器时钳制硬件分辨率硬上限（如 5K `5120×2880` HEVC 失败回退 H.264 时，
+/// 按原始宽高比等比缩放至 `4096×2304` 并偶数对齐，避免因超限导致 H.264 回退直接 `InvalidConfig`）。
+fn clamp_fallback_resolution_for_codec(
+    res: rc_types::Resolution,
+    codec: rc_encode::Codec,
+) -> rc_types::Resolution {
+    if codec != rc_encode::Codec::H264 {
+        return res;
+    }
+    const H264_MAX_W: u64 = 4096;
+    const H264_MAX_H: u64 = 2304;
+    let w = u64::from(res.width);
+    let h = u64::from(res.height);
+    if w == 0 || h == 0 || (w <= H264_MAX_W && h <= H264_MAX_H) {
+        return res;
+    }
+    // 使用 u64 交叉乘法比较 w/H264_MAX_W 与 h/H264_MAX_H，避免浮点精度误差与溢出。
+    let (scaled_w, scaled_h) = if w.saturating_mul(H264_MAX_H) >= h.saturating_mul(H264_MAX_W) {
+        (H264_MAX_W, h.saturating_mul(H264_MAX_W) / w)
+    } else {
+        (w.saturating_mul(H264_MAX_H) / h, H264_MAX_H)
+    };
+    let even_w = ((scaled_w as u32) & !1).max(2);
+    let even_h = ((scaled_h as u32) & !1).max(2);
+    rc_types::Resolution::new(even_w, even_h)
+}
+
 impl HostSession {
     /// 配置握手通过后是否延迟首次媒体管线构建（默认 `false`）。
     ///
@@ -188,6 +215,7 @@ impl HostSession {
 
         let target_codec = self.active_codec;
         let mut actual_codec = target_codec;
+        let mut actual_resolution = pcfg.resolution;
         let mut pipeline = match build_pipeline(
             &pcfg,
             &mut self.pipeline_factory_for,
@@ -201,6 +229,8 @@ impl HostSession {
                 for &fallback_codec in encoder_fallback_ladder(target_codec) {
                     let mut fb_cfg = pcfg.clone();
                     fb_cfg.codec = fallback_codec;
+                    fb_cfg.resolution =
+                        clamp_fallback_resolution_for_codec(pcfg.resolution, fallback_codec);
                     match build_pipeline(
                         &fb_cfg,
                         &mut self.pipeline_factory_for,
@@ -209,6 +239,7 @@ impl HostSession {
                     ) {
                         Ok(p) => {
                             actual_codec = fallback_codec;
+                            actual_resolution = fb_cfg.resolution;
                             recovered = Some(p);
                             break;
                         }
@@ -237,8 +268,10 @@ impl HostSession {
             0.0
         });
         let effective_fps = pipeline.effective_fps();
-        if effective_fps > 0 {
-            if let Some(neg) = self.negotiated.as_mut() {
+        if let Some(neg) = self.negotiated.as_mut() {
+            neg.width = actual_resolution.width;
+            neg.height = actual_resolution.height;
+            if effective_fps > 0 {
                 neg.fps = effective_fps;
             }
         }
@@ -482,8 +515,10 @@ impl HostSession {
                 }
             };
         let try_restore_prev =
-            |session: &mut Self, already_tried_codec: Option<rc_encode::Codec>| {
-                let same_as_failed_target = prev_pcfg.resolution == pcfg.resolution
+            |session: &mut Self,
+             already_tried_codec: Option<rc_encode::Codec>,
+             already_tried_res: rc_types::Resolution| {
+                let same_as_failed_target = prev_pcfg.resolution == already_tried_res
                     && prev_pcfg.fps == pcfg.fps
                     && prev_pcfg.display_id == pcfg.display_id
                     && prev_pcfg.shows_cursor == pcfg.shows_cursor
@@ -522,6 +557,8 @@ impl HostSession {
                     session.live_shows_cursor = prev_pcfg.shows_cursor;
                 }
             };
+        let mut actual_w = target_w;
+        let mut actual_h = target_h;
         let mut pipeline = match build_pipeline(
             &pcfg,
             &mut self.pipeline_factory_for,
@@ -534,10 +571,14 @@ impl HostSession {
                 let mut recovered = None;
                 let mut last_err = primary_err;
                 let mut last_tried = target_codec;
+                let mut last_tried_res = pcfg.resolution;
                 for &fallback_codec in encoder_fallback_ladder(target_codec) {
                     let mut fb_cfg = pcfg.clone();
                     fb_cfg.codec = fallback_codec;
+                    fb_cfg.resolution =
+                        clamp_fallback_resolution_for_codec(pcfg.resolution, fallback_codec);
                     last_tried = fallback_codec;
+                    last_tried_res = fb_cfg.resolution;
                     match build_pipeline(
                         &fb_cfg,
                         &mut self.pipeline_factory_for,
@@ -546,6 +587,8 @@ impl HostSession {
                     ) {
                         Ok(p) => {
                             actual_codec = fallback_codec;
+                            actual_w = fb_cfg.resolution.width;
+                            actual_h = fb_cfg.resolution.height;
                             recovered = Some(p);
                             break;
                         }
@@ -564,7 +607,7 @@ impl HostSession {
                         if was_initial_pending {
                             self.pending_initial_pipeline = false;
                         } else {
-                            try_restore_prev(self, Some(last_tried));
+                            try_restore_prev(self, Some(last_tried), last_tried_res);
                         }
                         return Err(last_err);
                     }
@@ -627,8 +670,8 @@ impl HostSession {
         }
 
         let new_params = SessionParams {
-            width: target_w,
-            height: target_h,
+            width: actual_w,
+            height: actual_h,
             fps: actual_fps,
             bitrate_bps: target_bitrate,
         };

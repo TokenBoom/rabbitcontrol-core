@@ -432,6 +432,45 @@ pub(super) fn default_host_session_config(
 pub(super) type HostPipelineFactory =
     Box<dyn FnMut(&PipelineConfig) -> rc_types::Result<rc_pipeline::HostPipeline> + Send>;
 
+/// 判断硬件管线构造错误是否具备帧率/像素率敏感性、值得降帧重试。
+///
+/// 不可恢复采集错误（如 TCC 屏幕录制拒绝）与静态配置错误（如不支持的编解码器或未注册提供者）
+/// 降低帧率绝不可能成功，必须立即短路避免无意义重复阻塞。
+fn should_retry_lower_fps(err: &rc_types::Error) -> bool {
+    matches!(
+        err,
+        rc_types::Error::Encoder(_)
+            | rc_types::Error::Timeout(_)
+            | rc_types::Error::Capture {
+                recoverable: true,
+                ..
+            }
+    )
+}
+
+/// 根据已归因的 [`crate::ui_error::UiError`] 格式化首次 H.264 硬件管线初始化失败的准确诊断文案。
+fn format_initial_hw_fallback_message(
+    err: &rc_types::Error,
+    codec: rc_encode::Codec,
+    ui_error: &crate::ui_error::UiError,
+) -> String {
+    match ui_error.code.as_str() {
+        crate::ui_error::codes::PLATFORM_MACOS_SCREEN_RECORDING_DENIED => {
+            format!("硬件屏幕采集初始化失败（缺少屏幕录制权限），已降级为测试后端：{err}")
+        }
+        crate::ui_error::codes::CODEC_ENCODER_INIT_FAILED => {
+            format!(
+                "硬件视频编码器（{}）初始化失败，已降级为测试后端：{err}",
+                crate::ui_error::codec_display_name(codec)
+            )
+        }
+        crate::ui_error::codes::VALIDATION_INVALID_CONFIG => {
+            format!("硬件视频管线配置初始化失败，已降级为测试后端：{err}")
+        }
+        _ => format!("硬件屏幕采集初始化失败，已降级为测试后端：{err}"),
+    }
+}
+
 pub(super) fn make_host_pipeline_factory(
     prefer_hardware: bool,
     clock_anchor: HostClockAnchor,
@@ -440,14 +479,42 @@ pub(super) fn make_host_pipeline_factory(
     wake_guard: SharedWakeGuard,
     updates: Arc<BoundedHostUpdateQueue>,
 ) -> HostPipelineFactory {
+    make_host_pipeline_factory_with_real_builder(
+        prefer_hardware,
+        clock_anchor,
+        backend_label,
+        hardware_video_active,
+        wake_guard,
+        updates,
+        real_host_stack,
+    )
+}
+
+pub(super) fn make_host_pipeline_factory_with_real_builder<F>(
+    prefer_hardware: bool,
+    clock_anchor: HostClockAnchor,
+    backend_label: Arc<Mutex<String>>,
+    hardware_video_active: Arc<AtomicBool>,
+    wake_guard: SharedWakeGuard,
+    updates: Arc<BoundedHostUpdateQueue>,
+    mut real_builder: F,
+) -> HostPipelineFactory
+where
+    F: FnMut(
+            &PipelineConfig,
+            Option<u64>,
+        ) -> rc_types::Result<(rc_pipeline::HostPipeline, String, u64)>
+        + Send
+        + 'static,
+{
     Box::new(
         move |pcfg: &PipelineConfig| -> rc_types::Result<rc_pipeline::HostPipeline> {
             // 同会话热切换分辨率/帧率/编解码器时复用既有零点，保证会话钟与采集 PTS 严格单调连续；
             // 发生 `Bye(Refresh)` / `DetachOutcome::Replaced` 纪元重置时放弃旧零点并重新锚定，
             // 防止 71.58 分钟 `u32::MAX` 饱和导致 8s 看门狗与采集时间戳永久卡死。
-            let force_reanchor = clock_anchor
-                .reanchor_next_build
-                .swap(false, Ordering::AcqRel);
+            // 注意：先以 `load` 读取，仅在管线构造成功返回 `Ok(p)` 前清除，避免非 H.264 失败 `return Err`
+            // 提前吃掉跨纪元重锚标志。
+            let force_reanchor = clock_anchor.reanchor_next_build.load(Ordering::Acquire);
             let existing_origin = if force_reanchor {
                 ClockOrigin::Pending(Instant::now())
             } else {
@@ -473,15 +540,19 @@ pub(super) fn make_host_pipeline_factory(
                     ClockOrigin::HostClock(o) => Some(o),
                     _ => None,
                 };
-                let mut final_try = real_host_stack(&hw_cfg, existing_host_us);
-                if final_try.is_err() {
-                    for fb_fps in [240u32, 144, 120, 60] {
-                        if fb_fps < hw_cfg.fps {
-                            let mut fb_cfg = hw_cfg.clone();
-                            fb_cfg.fps = fb_fps;
-                            final_try = real_host_stack(&fb_cfg, existing_host_us);
-                            if final_try.is_ok() {
-                                break;
+                let mut final_try = real_builder(&hw_cfg, existing_host_us);
+                if let Err(ref first_err) = final_try {
+                    if should_retry_lower_fps(first_err) {
+                        for fb_fps in [240u32, 144, 120, 60] {
+                            if fb_fps < hw_cfg.fps {
+                                let mut fb_cfg = hw_cfg.clone();
+                                fb_cfg.fps = fb_fps;
+                                final_try = real_builder(&fb_cfg, existing_host_us);
+                                match final_try {
+                                    Ok(_) => break,
+                                    Err(ref fb_err) if !should_retry_lower_fps(fb_err) => break,
+                                    Err(_) => {}
+                                }
                             }
                         }
                     }
@@ -494,29 +565,47 @@ pub(super) fn make_host_pipeline_factory(
                             .lock()
                             .unwrap_or_else(|e| e.into_inner()) = ClockOrigin::HostClock(origin_us);
                         hardware_video_active.store(true, Ordering::Release);
+                        if force_reanchor {
+                            clock_anchor
+                                .reanchor_next_build
+                                .store(false, Ordering::Release);
+                        }
                         return Ok(p);
                     }
                     Err(err) => {
-                        if hardware_video_active.load(Ordering::Acquire) {
-                            // 活跃硬件会话热切换失败时绝不降级到 FakeEncoder（否则对端 VtDecoder
-                            // 持续收到非 H.264 伪帧导致黑屏），直接返回错误；
-                            // 若本次是 HEVC 尝试，HostSession 会透明回退 H.264，因此仅记录 stderr 不弹错误横幅。
-                            let message = format!("硬件分辨率/帧率热切换失败：{err}");
-                            eprintln!("[rc-ui-host] {message}");
-                            if hw_cfg.codec != rc_encode::Codec::Hevc {
-                                updates.push(HostUpdate::error(message));
-                            }
+                        // 1) 任何非 H.264 编码器尝试失败（无论是延迟首次建流还是活跃会话热切、AV1 还是 HEVC）：
+                        //    绝不推送 `HostUpdate::Error`，也绝不降级 `fake`（避免向硬件解码器灌伪帧且误关
+                        //    `SessionLoopCtx` 硬件开关），直接返回 `Err(err)` 交由 `HostSession` 的
+                        //    `encoder_fallback_ladder`（AV1 → HEVC → H.264）同拍透明回退。
+                        if hw_cfg.codec != rc_encode::Codec::H264 {
+                            eprintln!(
+                                "[rc-ui-host] 硬件 {:?} 管线初始化失败，交由会话层回退下一档编码器：{err}",
+                                hw_cfg.codec
+                            );
                             return Err(err);
                         }
-                        // 注意：在 macOS 上若 SCK / VideoToolbox 初始化失败（常见原因：缺少「屏幕录制」
-                        // 权限或授权后尚未重启进程），降级为 FakeEncoder 会发送非 H.264/HEVC 伪帧，
-                        // 对端若启用硬件 VtDecoder 将无法解出真实画面（表现为黑屏）。
-                        // 因此绝不静默吞错：同时输出 stderr 诊断并向 UI 推送 `HostUpdate::Error`。
-                        let message = format!(
-                            "硬件屏幕采集/编码初始化失败（请确认已授予屏幕/录制权限），已降级为测试后端：{err}"
+
+                        let ui_error = crate::ui_error::classify_host_pipeline_init_error(
+                            &err,
+                            hw_cfg.codec,
+                            crate::ui_error::current_platform(),
                         );
+
+                        // 2) 活跃硬件会话在 H.264 上热切换失败：不降级 `fake`，推送精准归因错误并返回 `Err`
+                        //    交由 `try_restore_prev` 恢复旧流。
+                        if hardware_video_active.load(Ordering::Acquire) {
+                            let message = format!("硬件分辨率/帧率热切换失败：{err}");
+                            eprintln!("[rc-ui-host] {message}");
+                            updates.push(HostUpdate::from_ui_error(message, ui_error));
+                            return Err(err);
+                        }
+
+                        // 3) 首次 H.264 硬件管线初始化失败（已是最终回退档）：按真实失败阶段生成精准文案与
+                        //    结构化 `UiError`，绝不再对编码器失败硬塞「请确认已授予屏幕/录制权限」。
+                        let message =
+                            format_initial_hw_fallback_message(&err, hw_cfg.codec, &ui_error);
                         eprintln!("[rc-ui-host] {message}");
-                        updates.push(HostUpdate::error(message));
+                        updates.push(HostUpdate::from_ui_error(message, ui_error));
 
                         hardware_video_active.store(false, Ordering::Release);
                         *backend_label.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -524,6 +613,11 @@ pub(super) fn make_host_pipeline_factory(
                         let existing_fake = clock_anchor.fake_anchor_from_origin(&existing_origin);
                         let (p, anchor) = fake_stack_anchored(pcfg, existing_fake)?;
                         clock_anchor.set_fake_origin_unless_host_clock(anchor, force_reanchor);
+                        if force_reanchor {
+                            clock_anchor
+                                .reanchor_next_build
+                                .store(false, Ordering::Release);
+                        }
                         return Ok(p);
                     }
                 }
@@ -533,6 +627,11 @@ pub(super) fn make_host_pipeline_factory(
             let existing_fake = clock_anchor.fake_anchor_from_origin(&existing_origin);
             let (p, anchor) = fake_stack_anchored(pcfg, existing_fake)?;
             clock_anchor.set_fake_origin_unless_host_clock(anchor, force_reanchor);
+            if force_reanchor {
+                clock_anchor
+                    .reanchor_next_build
+                    .store(false, Ordering::Release);
+            }
             Ok(p)
         },
     )
@@ -898,7 +997,7 @@ fn real_host_stack(
     hw_cfg: &PipelineConfig,
     existing_origin_us: Option<u64>,
 ) -> rc_types::Result<(rc_pipeline::HostPipeline, String, u64)> {
-    let (encoder, el) = rc_pipeline::select_encoder_labeled(hw_cfg)?;
+    let (encoder, el) = rc_pipeline::select_hardware_encoder_labeled(hw_cfg)?;
     let origin_us = match existing_origin_us {
         Some(o) => o,
         None => rc_pipeline::host_clock_us()
@@ -907,7 +1006,7 @@ fn real_host_stack(
     // 顺序红线：先锚定原点再建 SCK 流，保证硬件 PTS 与会话钟同域同零点。
     let mut pcfg = hw_cfg.clone();
     pcfg.clock_origin_us = Some(origin_us);
-    let (capture, cl) = rc_pipeline::select_capture_labeled(&pcfg)?;
+    let (capture, cl) = rc_pipeline::select_hardware_capture_labeled(&pcfg)?;
     if el == "fake" || cl == "fake" {
         return Err(rc_types::Error::InvalidConfig(format!(
             "real 后端要求真实硬件采集与编码，实际 {cl}+{el}"

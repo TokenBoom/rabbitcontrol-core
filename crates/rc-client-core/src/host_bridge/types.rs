@@ -387,6 +387,14 @@ impl HostUpdate {
         ));
         Self::Error { message, ui_error }
     }
+
+    /// 构造携带已归因 [`crate::ui_error::UiError`] 的 [`HostUpdate::Error`]（避免二次字符串猜测）。
+    pub fn from_ui_error(message: impl Into<String>, ui_error: crate::ui_error::UiError) -> Self {
+        Self::Error {
+            message: message.into(),
+            ui_error: Some(ui_error),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -520,6 +520,36 @@ pub fn select_decoder_labeled(cfg: &PipelineConfig) -> Result<(Box<dyn Decoder>,
     Ok((Box::new(fake), "fake"))
 }
 
+/// 严格按配置向已注册平台硬件提供者构造采集后端（失败直接返回原始 `Err`，绝不静默回退假后端）。
+///
+/// 专用于要求真实硬件管线的热路径/首建路径（如 `real_host_stack`），确保 TCC 权限拒绝、
+/// DXGI 失效或设备不可用等真实 `Error::Capture` 无损向上透传，而不被吞错降级为假后端。
+pub fn select_hardware_capture_labeled(
+    cfg: &PipelineConfig,
+) -> Result<(Box<dyn CaptureBackend>, &'static str)> {
+    let provider = PLATFORM_MEDIA_PROVIDER
+        .get()
+        .ok_or_else(|| Error::InvalidConfig("no hardware capture provider registered".into()))?;
+    provider.create_capture(cfg)
+}
+
+/// 严格按配置向已注册平台硬件提供者构造编码后端（失败直接返回原始 `Err`，绝不静默回退假后端）。
+///
+/// 专用于要求真实硬件管线的热路径/首建路径（如 `real_host_stack`），确保 HEVC/AV1/H.264
+/// 硬件编码器构造失败立即返回原始 `Error::Encoder` / `Error::InvalidConfig`，不误触采集建流
+/// 且便于会话层沿回退梯队透明切回 H.264 或精确归因错误码。
+pub fn select_hardware_encoder_labeled(
+    cfg: &PipelineConfig,
+) -> Result<(Box<dyn Encoder>, &'static str)> {
+    let provider = PLATFORM_MEDIA_PROVIDER.get().ok_or_else(|| {
+        Error::InvalidConfig(format!(
+            "no hardware encoder provider registered for codec {}",
+            cfg.codec.as_str()
+        ))
+    })?;
+    provider.create_encoder(cfg)
+}
+
 /// 严格按配置向已注册平台硬件提供者构造解码器（失败直接返回 `Err`，绝不静默回退假解码器）。
 ///
 /// 专用于运行期编解码器热切路径（[`ControllerPipeline`]），确保硬件解码器创建失败时

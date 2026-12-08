@@ -504,3 +504,129 @@ fn classify_session_reason_p2p_only_prefix_does_not_shadow_specific_errors() {
         )
     );
 }
+
+#[test]
+fn classify_host_pipeline_init_error_separates_encoder_tcc_capture_and_platform() {
+    // 1) 编码器初始化失败（macOS/Windows/Android）一律归为 codec.encoder_init_failed（非模态、零占位符）。
+    let vt_err = rc_types::Error::Encoder(
+        "VTCompressionSessionCreate(Hevc 1920x1080) 失败: OSStatus -12908".to_string(),
+    );
+    let mac_enc =
+        classify_host_pipeline_init_error(&vt_err, rc_encode::Codec::Hevc, ErrorPlatform::Macos);
+    assert_eq!(mac_enc.code, codes::CODEC_ENCODER_INIT_FAILED);
+    assert_eq!(mac_enc.presentation, ErrorPresentation::Banner);
+    assert_eq!(mac_enc.action, ErrorAction::Retry);
+    assert!(mac_enc.message.contains("HEVC"));
+    assert!(!mac_enc.message.contains('{'));
+    assert!(mac_enc.suggestion.contains("VideoToolbox"));
+    assert!(mac_enc.suggestion.contains("权限无关"));
+
+    let win_enc = classify_host_pipeline_init_error(
+        &rc_types::Error::Encoder("MFT H.264 encoder init failed".to_string()),
+        rc_encode::Codec::H264,
+        ErrorPlatform::Windows,
+    );
+    assert_eq!(win_enc.code, codes::CODEC_ENCODER_INIT_FAILED);
+    assert!(win_enc.message.contains("H.264"));
+    assert!(win_enc.suggestion.contains("显卡驱动"));
+
+    // 2) 真实 macOS TCC 屏幕录制拒绝 → platform.macos.screen_recording_denied (Modal)。
+    let tcc_err = rc_types::Error::Capture {
+        recoverable: false,
+        msg: "The user declined TCCs for application, window, display capture".to_string(),
+    };
+    let mac_tcc =
+        classify_host_pipeline_init_error(&tcc_err, rc_encode::Codec::H264, ErrorPlatform::Macos);
+    assert_eq!(mac_tcc.code, codes::PLATFORM_MACOS_SCREEN_RECORDING_DENIED);
+    assert_eq!(mac_tcc.presentation, ErrorPresentation::Modal);
+
+    // 3) Android 采集权限拒绝绝不能误判为 macOS 屏幕录制权限。
+    let android_perm = rc_types::Error::Capture {
+        recoverable: false,
+        msg: "permission denied for screen capture".to_string(),
+    };
+    let and_ui = classify_host_pipeline_init_error(
+        &android_perm,
+        rc_encode::Codec::H264,
+        ErrorPlatform::Android,
+    );
+    assert_eq!(and_ui.code, codes::PLATFORM_ANDROID_MEDIA_PROJECTION_DENIED);
+
+    // 4) 非权限采集失败（如找不到显示器）→ codec.capture_failed (Banner)，DXGI → dxgi_lost。
+    let cap_err = rc_types::Error::Capture {
+        recoverable: true,
+        msg: "找不到可采集的显示器（index=0）".to_string(),
+    };
+    let cap_ui =
+        classify_host_pipeline_init_error(&cap_err, rc_encode::Codec::H264, ErrorPlatform::Macos);
+    assert_eq!(cap_ui.code, codes::CODEC_CAPTURE_FAILED);
+    assert_eq!(cap_ui.presentation, ErrorPresentation::Banner);
+
+    let dxgi_err = rc_types::Error::Capture {
+        recoverable: true,
+        msg: "DXGI AcquireNextFrame access lost".to_string(),
+    };
+    assert_eq!(
+        classify_host_pipeline_init_error(
+            &dxgi_err,
+            rc_encode::Codec::H264,
+            ErrorPlatform::Windows
+        )
+        .code,
+        codes::PLATFORM_WINDOWS_DXGI_LOST
+    );
+
+    // 5) InvalidConfig：编码器提供者缺失/拒绝 → encoder_init_failed；采集提供者/时钟缺失 → invalid_config。
+    assert_eq!(
+        classify_host_pipeline_init_error(
+            &rc_types::Error::InvalidConfig(
+                "no hardware encoder provider registered for codec h264".to_string()
+            ),
+            rc_encode::Codec::H264,
+            ErrorPlatform::Macos
+        )
+        .code,
+        codes::CODEC_ENCODER_INIT_FAILED
+    );
+    assert_eq!(
+        classify_host_pipeline_init_error(
+            &rc_types::Error::InvalidConfig("no hardware capture provider registered".to_string()),
+            rc_encode::Codec::H264,
+            ErrorPlatform::Macos
+        )
+        .code,
+        codes::VALIDATION_INVALID_CONFIG
+    );
+    assert_eq!(
+        classify_host_pipeline_init_error(
+            &rc_types::Error::InvalidConfig("平台未注册低延迟主机时钟".to_string()),
+            rc_encode::Codec::H264,
+            ErrorPlatform::Macos
+        )
+        .code,
+        codes::VALIDATION_INVALID_CONFIG
+    );
+}
+
+#[test]
+fn classify_host_error_prioritizes_encoder_init_over_hot_switch_capture_fallback() {
+    let hot_vt = classify_host_error(
+        "硬件分辨率/帧率热切换失败：VTCompressionSessionCreate(H264 1920x1080) 失败: OSStatus -12908",
+        ErrorPlatform::Macos,
+    );
+    assert_eq!(hot_vt.code, codes::CODEC_ENCODER_INIT_FAILED);
+    assert_eq!(hot_vt.presentation, ErrorPresentation::Banner);
+    assert!(!hot_vt.message.contains('{'));
+
+    let init_enc = classify_host_error(
+        "硬件视频编码器（H.264）初始化失败，已降级为测试后端：encoder busy",
+        ErrorPlatform::Macos,
+    );
+    assert_eq!(init_enc.code, codes::CODEC_ENCODER_INIT_FAILED);
+
+    let real_tcc = classify_host_error(
+        "硬件屏幕采集初始化失败（缺少屏幕录制权限），已降级为测试后端：TCC denied",
+        ErrorPlatform::Macos,
+    );
+    assert_eq!(real_tcc.code, codes::PLATFORM_MACOS_SCREEN_RECORDING_DENIED);
+}

@@ -633,7 +633,12 @@ impl SessionLoopCtx<'_> {
         if !was_initial_pending {
             return;
         }
-        if self.hardware_video_active && self.current_capture_backend().as_deref() == Some("fake") {
+        if self.hardware_video_active
+            && self
+                .current_capture_backend()
+                .as_deref()
+                .is_some_and(|b| b.eq_ignore_ascii_case("fake"))
+        {
             self.hardware_video_active = false;
             self.hardware_media_active = false;
             self.hw_display_ops_active = false;
@@ -808,6 +813,7 @@ impl SessionLoopCtx<'_> {
             display_ctrl::StreamCodec::H264 => Some(rc_encode::Codec::H264),
         });
         if let (Some(c), Some(cur)) = (target_codec, self.host.negotiated()) {
+            let initial_pending = self.host.is_initial_pipeline_pending();
             self.codec_negotiator.set_manual_pref(c);
             let prev_codec = self.host.active_codec();
             let prev_dims = (cur.width, cur.height);
@@ -832,6 +838,7 @@ impl SessionLoopCtx<'_> {
                 eprintln!("[rc-ui-host] 热切换编解码器 ({c:?}) 失败（保持当前管线）: {err}");
             }
             self.heartbeat_watchdog();
+            self.sync_after_initial_pipeline_build(initial_pending);
             let actual_codec = self.host.active_codec();
             if c != rc_encode::Codec::H264 && actual_codec != c {
                 let fail_target = StreamTarget {
@@ -908,10 +915,13 @@ impl SessionLoopCtx<'_> {
             }
         } else {
             let prev_codec = self.host.active_codec();
+            let was_first_desktop_build =
+                was_initial_pending || (was_paused && !self.host.has_pipeline());
             self.heartbeat_watchdog();
             match self.host.resume_media() {
                 Ok(()) => {
                     self.heartbeat_watchdog();
+                    self.sync_after_initial_pipeline_build(was_first_desktop_build);
                     let fell_back = self.handle_codec_fallback_hidpi(
                         prev_codec,
                         self.auto_hidpi_active,

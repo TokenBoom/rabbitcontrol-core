@@ -1263,3 +1263,91 @@ fn deferred_initial_pipeline_builds_once_handles_bitrate_clock_reanchor_and_paus
     );
     host_c.close(ByeReason::Normal).expect("close c");
 }
+
+#[test]
+fn fallback_from_5k_hevc_to_h264_clamps_resolution_and_updates_negotiated() {
+    use rc_types::{DisplayId, Resolution};
+    let (inj, _) = RecordingInjector::new();
+    let mut transport = MockTransport::new();
+    let mut c = caps();
+    c.width = 5120;
+    c.height = 2880;
+    c.fps = 60;
+    transport.deliver_reliable(&hello_msg(c, proto::AuthMethod::None));
+
+    let mut cfg = host_cfg(Box::new(inj));
+    cfg.caps.width = 5120;
+    cfg.caps.height = 2880;
+    cfg.caps.fps = 60;
+    let mut host = HostSession::with_parts(
+        cfg,
+        Box::new(transport),
+        fake_capture(FakeContent::Static),
+        fake_encoder(),
+        zero_clock(),
+    )
+    .expect("with_parts");
+    host.set_defer_initial_pipeline_start(true);
+
+    let seen: Arc<std::sync::Mutex<Vec<(rc_encode::Codec, Resolution)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_cb = Arc::clone(&seen);
+    host.set_pipeline_factory_for(Box::new(move |pcfg| {
+        seen_cb.lock().unwrap().push((pcfg.codec, pcfg.resolution));
+        if pcfg.codec == rc_encode::Codec::Hevc {
+            return Err(Error::Encoder(
+                "VTCompressionSessionCreate(Hevc) 失败: OSStatus -12908".into(),
+            ));
+        }
+        assert!(
+            pcfg.resolution.width <= 4096 && pcfg.resolution.height <= 2304,
+            "回退 H.264 时 5K 分辨率必须已钳制到 4096x2304 以内，实际 {:?}",
+            pcfg.resolution
+        );
+        let cap = FakeBackend::new(FakeBackendConfig {
+            display: DisplayInfo {
+                id: DisplayId(0),
+                resolution: pcfg.resolution,
+                scale: 1.0,
+                hdr: false,
+            },
+            fps: pcfg.fps,
+            content: FakeContent::Static,
+            dirty_rect: None,
+        })?;
+        let enc = FakeEncoder::new(EncoderConfig {
+            codec: pcfg.codec,
+            resolution: pcfg.resolution,
+            fps: pcfg.fps,
+            bitrate_bps: pcfg.bitrate_bps,
+            ..EncoderConfig::default()
+        })?;
+        HostPipeline::with_backends_paced(pcfg.clone(), Box::new(cap), Box::new(enc), true)
+    }));
+
+    host.handshake().expect("handshake");
+    assert!(host.is_initial_pipeline_pending());
+    let granted = host
+        .reconfigure_stream_with_codec(
+            5120,
+            2880,
+            Some(60),
+            Some(Resolution::new(5120, 2880)),
+            Some(rc_encode::Codec::Hevc),
+        )
+        .expect("5K HEVC 失败应自动钳制至 4096x2304 回退 H.264 成功");
+    assert_eq!(host.active_codec(), rc_encode::Codec::H264);
+    assert_eq!((granted.width, granted.height), (4096, 2304));
+    let neg = host.negotiated().expect("negotiated");
+    assert_eq!((neg.width, neg.height), (4096, 2304));
+    let calls = seen.lock().unwrap();
+    assert_eq!(
+        *calls,
+        vec![
+            (rc_encode::Codec::Hevc, Resolution::new(5120, 2880)),
+            (rc_encode::Codec::H264, Resolution::new(4096, 2304)),
+        ]
+    );
+    drop(calls);
+    host.close(ByeReason::Normal).expect("close");
+}

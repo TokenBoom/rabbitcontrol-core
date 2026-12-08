@@ -1,4 +1,4 @@
-//! 跨平台结构化 UI 错误模型与错误归因层（基于 `TokenBoom/rabbitcontrol-spec` v1.0.0）。
+//! 跨平台结构化 UI 错误模型与错误归因层（基于 `TokenBoom/rabbitcontrol-spec` v1.0.2）。
 //!
 //! 统一封装 `generated::error_catalog` 的规范错误码、4 级 UI 展示元数据
 //!（`severity` / `presentation` / `action` / `retryable`）及本地化中文文案，
@@ -787,6 +787,102 @@ pub fn classify_session_reason(reason: &str, platform: ErrorPlatform) -> UiError
     resolve_ui_error(code, platform, &[], None, Some(trimmed.to_string()))
 }
 
+/// 将编解码器枚举映射为用户可读的显示名称（供 `codec.encoder_init_failed` `{codec}` 模板填充）。
+pub(crate) const fn codec_display_name(codec: rc_encode::Codec) -> &'static str {
+    match codec {
+        rc_encode::Codec::H264 => "H.264",
+        rc_encode::Codec::Hevc => "HEVC",
+        rc_encode::Codec::Av1 => "AV1",
+    }
+}
+
+/// 判断采集错误文本是否属于 macOS 屏幕录制 TCC 权限拒绝（按目标平台收窄泛化权限词，防止跨平台误判）。
+fn is_macos_screen_recording_permission_msg(msg: &str, platform: ErrorPlatform) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("screen recording")
+        || lower.contains("tcc")
+        || lower.contains("-3801")
+        || msg.contains("屏幕录制")
+        || msg.contains("屏幕/录制权限")
+    {
+        return true;
+    }
+    matches!(platform, ErrorPlatform::Macos | ErrorPlatform::Generic)
+        && (lower.contains("permission")
+            || lower.contains("declined")
+            || lower.contains("not permitted")
+            || msg.contains("权限"))
+}
+
+/// 判断采集错误文本是否属于 Android MediaProjection 屏幕共享权限拒绝。
+fn is_android_media_projection_permission_msg(msg: &str, platform: ErrorPlatform) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("mediaprojection") || lower.contains("media projection") {
+        return true;
+    }
+    platform == ErrorPlatform::Android
+        && (lower.contains("permission") || lower.contains("denied") || msg.contains("权限"))
+}
+
+/// 按原始 [`rc_types::Error`] 变体与目标编码格式直接归因被控端硬件管线初始化错误。
+///
+/// 严格区分：
+/// - 硬件编码器初始化失败（`Error::Encoder` / 编码器相关 `InvalidConfig`）→ `codec.encoder_init_failed`；
+/// - 屏幕采集权限拒绝（macOS TCC / Android MediaProjection）→ 对应平台权限错误码；
+/// - 非权限采集失败（如 DXGI 失效、显示器不可用）→ `platform.windows.dxgi_lost` / `codec.capture_failed`；
+/// - 非编码配置错误（如主机时钟未注册、非法参数）→ `validation.invalid_config`。
+pub fn classify_host_pipeline_init_error(
+    err: &rc_types::Error,
+    codec: rc_encode::Codec,
+    platform: ErrorPlatform,
+) -> UiError {
+    let detail = Some(err.to_string());
+    match err {
+        rc_types::Error::Encoder(_) | rc_types::Error::EncoderDroppedFrame { .. } => {
+            resolve_ui_error(
+                codes::CODEC_ENCODER_INIT_FAILED,
+                platform,
+                &[("codec", codec_display_name(codec))],
+                None,
+                detail,
+            )
+        }
+        rc_types::Error::Capture { msg, .. } => {
+            let lower = msg.to_ascii_lowercase();
+            let code = if lower.contains("dxgi") {
+                codes::PLATFORM_WINDOWS_DXGI_LOST
+            } else if is_android_media_projection_permission_msg(msg, platform) {
+                codes::PLATFORM_ANDROID_MEDIA_PROJECTION_DENIED
+            } else if is_macos_screen_recording_permission_msg(msg, platform) {
+                codes::PLATFORM_MACOS_SCREEN_RECORDING_DENIED
+            } else {
+                codes::CODEC_CAPTURE_FAILED
+            };
+            resolve_ui_error(code, platform, &[], None, detail)
+        }
+        rc_types::Error::InvalidConfig(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            let is_encoder_config_err = !lower.contains("no hardware capture provider")
+                && (lower.contains("encoder")
+                    || lower.contains("videotoolbox")
+                    || lower.contains("mediacodec")
+                    || msg.contains("编码"));
+            if is_encoder_config_err {
+                resolve_ui_error(
+                    codes::CODEC_ENCODER_INIT_FAILED,
+                    platform,
+                    &[("codec", codec_display_name(codec))],
+                    None,
+                    detail,
+                )
+            } else {
+                err.to_ui_error(platform)
+            }
+        }
+        other => other.to_ui_error(platform),
+    }
+}
+
 /// 将被控端运行错误（`HostUpdate::Error.message`）归因为结构化 [`UiError`]。
 pub fn classify_host_error(message: &str, platform: ErrorPlatform) -> UiError {
     let trimmed = message.trim();
@@ -804,6 +900,12 @@ pub fn classify_host_error(message: &str, platform: ErrorPlatform) -> UiError {
         codes::PLATFORM_MACOS_ACCESSIBILITY_DENIED
     } else if trimmed.contains("输入监控") || lower.contains("input monitoring") {
         codes::PLATFORM_MACOS_INPUT_MONITORING_DENIED
+    } else if trimmed.contains("编码器初始化失败")
+        || trimmed.contains("视频编码器")
+        || lower.contains("vtcompressionsession")
+        || lower.contains("encoder_init_failed")
+    {
+        codes::CODEC_ENCODER_INIT_FAILED
     } else if trimmed.contains("硬件屏幕采集") || trimmed.contains("热切换失败") {
         codes::CODEC_CAPTURE_FAILED
     } else if trimmed.contains("硬件视频管线") || trimmed.contains("编码") {

@@ -13,6 +13,7 @@ mod hidpi_and_codec;
 mod hidpi_panel_cap;
 mod item2_polish_regressions;
 mod item2_window_mode;
+mod pipeline_fallback_regression;
 mod preempt_and_busy_lan_e2e;
 mod race_hello;
 mod relay_and_preempt;
@@ -94,8 +95,9 @@ pub(super) use super::pipeline_factory::{
     compute_hidpi_stream_target_with_panel, default_host_session_config, fake_stack_anchored,
     format_display_addr, format_host_lan_addrs_from_ips, host_hardware_display_backing,
     host_hardware_display_caps, host_hardware_display_native, make_host_pipeline_factory,
-    make_session_clock, make_session_clock_for_anchor, BuiltUiHost, CancellableHostTransport,
-    ClockOrigin, HostClockAnchor, HostListener, HostPipelineFactory,
+    make_host_pipeline_factory_with_real_builder, make_session_clock,
+    make_session_clock_for_anchor, BuiltUiHost, CancellableHostTransport, ClockOrigin,
+    HostClockAnchor, HostListener, HostPipelineFactory,
 };
 pub(super) use super::queues::{
     build_active_controller_session, clear_active_controllers,

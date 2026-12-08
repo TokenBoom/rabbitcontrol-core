@@ -1,12 +1,12 @@
 {
   "spec_repo": "TokenBoom/rabbitcontrol-spec",
-  "spec_version": "1.0.1",
+  "spec_version": "1.0.2",
   "files": [
     {
       "artifact": "rust-core",
       "source": "dist/rust-core/error_catalog.rs",
       "target": "crates/rc-client-core/src/generated/error_catalog.rs",
-      "sha256": "50a1010f6d2aef6888c41b58c2561de2093ee65bc057d56656a444a8e8861079"
+      "sha256": "7781cb5894612afc3d2864eff1fcc566aeeb91a67f2661807d901b6ad955a437"
     }
   ]
 }
