@@ -80,6 +80,18 @@ pub(super) const MAX_TOOL_FRAMES_PER_TICK: usize = 8;
 /// Host 侧专用文件传输工作线程的出入站有界通道容量（H12）。
 pub(super) const FILE_HOST_WORKER_CHAN_CAP: usize = 64;
 
+/// Host 侧入站文件传输待投递队列最大帧数硬上限（防止慢盘或恶意对端导致无界内存增长）。
+pub(super) const MAX_FILE_PENDING_IN_FRAMES: usize = 512;
+
+/// Host 侧入站文件传输待投递队列最大字节硬上限（32 MiB）。
+pub(super) const MAX_FILE_PENDING_IN_BYTES: usize = 32 * 1024 * 1024;
+
+/// Host 侧文件入站缓冲溢出时单次及出站保留的中止通知帧硬上限（覆盖全部 16 上传 + 16 下载并留余量）。
+pub(super) const MAX_FILE_OVERFLOW_ABORT_FRAMES: usize = 64;
+
+/// Host 侧因文件入站缓冲溢出重建 `FileHostWorker` 的最小冷却窗口（防恶意跨拍制造 worker 线程风暴）。
+pub(super) const FILE_HOST_OVERFLOW_RESPAWN_COOLDOWN: Duration = Duration::from_secs(2);
+
 /// 单拍最多泵送的音频帧数量（20ms/帧，4 帧 = 80ms 突发上限）。
 pub(super) const MAX_AUDIO_FRAMES_PER_TICK: usize = 4;
 
@@ -415,8 +427,47 @@ pub(super) struct AuthRuntimeState {
     pub(super) allow_remote_assist: bool,
     pub(super) owner_verifier: Option<Arc<dyn OwnerTicketVerifier>>,
     pub(super) owner_replay_cache: Arc<Mutex<rc_session::OwnerReplayCache>>,
+    pub(super) auth_rate_limiter: Arc<Mutex<rc_session::AuthRateLimiter>>,
     pub(super) mtls_config: Option<SessionMtlsBundle>,
     pub(super) accept_mtls_lan: bool,
+}
+
+/// 当传输层已完成双向 mTLS 验签（`cert_fingerprint.is_some()`）且存在非空对端设备 ID 时，
+/// 返回经认证的对端设备 ID 供限流来源键归并（`device:<did>`）。
+pub(super) fn mtls_did_if_verified(
+    cert_fingerprint: Option<&str>,
+    peer_id: &str,
+) -> Option<String> {
+    cert_fingerprint?;
+    let trimmed = peer_id.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// 计算入站连接的口令爆破限流来源键：
+/// - mTLS 认证路径（存在已验签 `mtls_peer_did`）：`Some("device:<did>")`；
+/// - 信令路径（`Relay` / `P2P` / `TcpP2p` 且存在 `signal_peer_id`）：`Some("signal:<peer_id>")`；
+/// - 匿名中继（`Relay` 且无设备 ID）：`Some("relay:anon")`（绝不退回中继服务器 IP）；
+/// - 无设备 ID 的直连 LAN / P2P：`None`（由 `HostAuthenticator` 回退为去端口 `ip:<remote_addr.ip()>`）。
+pub(super) fn resolve_host_rate_limit_key(
+    transport_kind: HostTransportKind,
+    mtls_peer_did: Option<&str>,
+    signal_peer_id: Option<&str>,
+) -> Option<String> {
+    if let Some(did) = mtls_peer_did.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(format!("device:{did}"));
+    }
+    if !matches!(
+        transport_kind,
+        HostTransportKind::Lan | HostTransportKind::MtlsLan
+    ) {
+        if let Some(peer_id) = signal_peer_id.map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(format!("signal:{peer_id}"));
+        }
+    }
+    if transport_kind == HostTransportKind::Relay {
+        return Some("relay:anon".to_string());
+    }
+    None
 }
 
 pub(super) type SharedActiveControllers = Arc<Mutex<Vec<ActiveControllerSession>>>;

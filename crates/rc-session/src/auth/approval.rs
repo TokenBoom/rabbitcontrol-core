@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use crate::proto::{AuthMethod, SessionParams};
 
 use super::owner_ticket::{OwnerReplayCache, OwnerTicketSigner, OwnerTicketVerifier};
+use super::rate_limit::AuthRateLimiter;
 #[cfg(doc)]
 use super::HostAuthenticator;
 use super::{DEFAULT_AUTH_ITERATIONS, DEFAULT_AUTH_TIMEOUT_US, DEFAULT_CLIENT_AUTH_TIMEOUT_US};
@@ -34,6 +35,11 @@ pub struct HostAuthConfig {
     pub replay_cache: Option<Arc<Mutex<OwnerReplayCache>>>,
     /// 可注入的当前 Unix 秒时钟（`None` 时默认读取系统 Unix 秒）。
     pub unix_time_fn: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
+    /// 跨连接共享的口令爆破失败退避限流器（`None` 时不启用口令限流）。
+    pub rate_limiter: Option<Arc<Mutex<AuthRateLimiter>>>,
+    /// 本次入站连接的显式限流来源键（如 `device:<did>`、`signal:<peer_id>` 或 `relay:anon`）；
+    /// `None` 时回退为去端口后的对端 IP（`ip:<remote_addr.ip()>`）。
+    pub peer_rate_limit_key: Option<String>,
 }
 
 impl fmt::Debug for HostAuthConfig {
@@ -47,6 +53,8 @@ impl fmt::Debug for HostAuthConfig {
             .field("owner_verifier", &self.owner_verifier.is_some())
             .field("replay_cache", &self.replay_cache.is_some())
             .field("unix_time_fn", &self.unix_time_fn.is_some())
+            .field("rate_limiter", &self.rate_limiter.is_some())
+            .field("peer_rate_limit_key", &self.peer_rate_limit_key)
             .finish()
     }
 }
@@ -62,6 +70,8 @@ impl Default for HostAuthConfig {
             owner_verifier: None,
             replay_cache: None,
             unix_time_fn: None,
+            rate_limiter: None,
+            peer_rate_limit_key: None,
         }
     }
 }

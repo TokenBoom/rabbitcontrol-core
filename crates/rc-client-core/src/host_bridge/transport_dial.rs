@@ -44,10 +44,12 @@ pub(super) struct PendingP2pTransport {
 }
 
 /// 会话结束后若启用临时验证码自动轮换（且未停机），在工作线程内原子生成新码并推进版本号，
-/// 确保紧随其后的下一条入站请求不可能复用已过期的旧临时验证码（M7）。
+/// 确保紧随其后的下一条入站请求不可能复用已过期的旧临时验证码（M7）；
+/// 当密码实际轮换变化时同步清零口令爆破退避表。
 pub(super) fn maybe_rotate_password_after_session(
     password_state: &Mutex<PasswordState>,
     password_version: &AtomicU64,
+    auth_state: &Mutex<AuthRuntimeState>,
     updates: &BoundedHostUpdateQueue,
     stop_flag: &AtomicBool,
 ) {
@@ -64,12 +66,20 @@ pub(super) fn maybe_rotate_password_after_session(
             if prev.as_deref() == Some(next.as_str()) {
                 next = generate_temp_code();
             }
+            let changed = prev.as_deref() != Some(next.as_str());
             st.password = Some(next.clone());
             password_version.fetch_add(1, Ordering::AcqRel);
-            Some(next)
+            Some((next, changed))
         }
     };
-    if let Some(password) = rotated {
+    if let Some((password, changed)) = rotated {
+        if changed {
+            let limiter = {
+                let auth = auth_state.lock().unwrap_or_else(|e| e.into_inner());
+                Arc::clone(&auth.auth_rate_limiter)
+            };
+            limiter.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         updates.push(HostUpdate::PasswordRotated { password });
     }
 }
@@ -110,6 +120,7 @@ pub(super) fn build_and_handshake_transport(
     raw_transport: Box<dyn Transport>,
     transport_kind: HostTransportKind,
     peer_label: &str,
+    peer_rate_limit_key: Option<String>,
     actual_addr: SocketAddr,
     opts: &HostWorkerOptions,
     updates: &Arc<BoundedHostUpdateQueue>,
@@ -160,6 +171,8 @@ pub(super) fn build_and_handshake_transport(
         effective_allow_remote,
         live_auth.owner_verifier,
         live_auth.owner_replay_cache,
+        live_auth.auth_rate_limiter,
+        peer_rate_limit_key,
         box_approver,
         Arc::clone(updates),
     ) {

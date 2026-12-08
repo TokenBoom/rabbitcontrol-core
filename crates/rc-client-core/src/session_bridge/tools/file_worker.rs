@@ -1,15 +1,18 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rc_session::TOOL_CHANNEL_FILE;
-use rc_tools::{FileClientEngine, FileEvent, TransferDirection, TransferItem, TransferStatus};
+use rc_tools::{
+    FileClientEngine, FileEvent, FileWireMsg, TransferDirection, TransferItem, TransferStatus,
+};
 
 use super::super::queues::BoundedQueue;
 use super::super::types::{
-    FILE_CLIENT_WORKER_CHAN_CAP, MAX_TOOL_FRAMES_PER_TICK, UPLOAD_PROGRESS_EMIT_INTERVAL,
+    FILE_CLIENT_WORKER_CHAN_CAP, MAX_FILE_OVERFLOW_ABORT_FRAMES, MAX_FILE_PENDING_IN_BYTES,
+    MAX_FILE_PENDING_IN_FRAMES, MAX_TOOL_FRAMES_PER_TICK, UPLOAD_PROGRESS_EMIT_INTERVAL,
 };
 use super::ToolClientError;
 
@@ -22,6 +25,30 @@ pub(in crate::session_bridge) const FILE_CMD_REPLY_TIMEOUT: Duration = Duration:
 /// 文件工作线程停机同步等待上限（防止卡在坏挂载点磁盘 syscall 时永久阻塞会话析构）。
 pub(in crate::session_bridge) const FILE_WORKER_SHUTDOWN_TIMEOUT: Duration =
     Duration::from_millis(500);
+
+const FILE_CLIENT_REAPER_QUEUE_CAP: usize = 32;
+
+fn file_client_reaper_tx() -> &'static mpsc::SyncSender<JoinHandle<()>> {
+    static REAPER_TX: std::sync::OnceLock<mpsc::SyncSender<JoinHandle<()>>> =
+        std::sync::OnceLock::new();
+    REAPER_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<JoinHandle<()>>(FILE_CLIENT_REAPER_QUEUE_CAP);
+        let _ = thread::Builder::new()
+            .name("rc-file-client-reaper".to_string())
+            .spawn(move || {
+                for handle in rx {
+                    let _ = handle.join();
+                }
+            });
+        tx
+    })
+}
+
+fn reap_file_client_thread_async(handle: JoinHandle<()>) {
+    // 复用全局单条常驻 reaper 顺序回收超时 worker，彻底消除 1:1 派生 reaper 线程风暴；
+    // 若有界队列满载，Drop JoinHandle 即 O(1) 非阻塞 detach，不阻塞主循环也不派发额外线程。
+    let _ = file_client_reaper_tx().try_send(handle);
+}
 
 /// `send_cmd_with_timeout` 等待应答期间检测 `stop` 标志的最大切片时长。
 const FILE_CMD_STOP_POLL_SLICE: Duration = Duration::from_millis(50);
@@ -539,18 +566,18 @@ impl FileClientWorker {
                         store_cached_transfers_if_running(&t_cached, &t_stop, engine.transfers());
                     }
 
-                    // 4) 非阻塞冲刷出站线帧到有界通道。
+                    // 4) 非阻塞冲刷出站线帧到有界通道（零克隆 pop_front/push_front）。
                     let mut out_full = false;
-                    while let Some(front) = pending_out.front() {
+                    while let Some(frame) = pending_out.pop_front() {
                         if t_stop.load(Ordering::Acquire) {
                             return;
                         }
-                        match wire_out_tx.try_send(front.clone()) {
+                        match wire_out_tx.try_send(frame) {
                             Ok(()) => {
-                                pending_out.pop_front();
                                 did_work = true;
                             }
-                            Err(mpsc::TrySendError::Full(_)) => {
+                            Err(mpsc::TrySendError::Full(frame)) => {
+                                pending_out.push_front(frame);
                                 out_full = true;
                                 break;
                             }
@@ -585,6 +612,14 @@ impl FileClientWorker {
             thread: Some(handle),
         };
         Ok((worker, client_handle))
+    }
+
+    /// 读取当前缓存的传输任务快照（短锁零 I/O）。
+    pub(in crate::session_bridge) fn cached_transfers(&self) -> Vec<TransferItem> {
+        self.cached_transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// 立即中止所有在途上传/下载任务、清理 `.rcpart` 并丢弃已排队的出站线帧（非阻塞，不受命令队列背压影响）。
@@ -641,11 +676,7 @@ impl FileClientWorker {
             if self.exited.wait_timeout(max_wait) || handle.is_finished() {
                 let _ = handle.join();
             } else {
-                let _ = thread::Builder::new()
-                    .name("rc-file-client-reaper".to_string())
-                    .spawn(move || {
-                        let _ = handle.join();
-                    });
+                reap_file_client_thread_async(handle);
             }
         }
         self.cached_transfers
@@ -659,4 +690,108 @@ impl Drop for FileClientWorker {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// Client 侧入站文件缓冲积压超限时的用户可读中止原因。
+pub(in crate::session_bridge) const CLIENT_FILE_IN_OVERFLOW_REASON: &str =
+    "文件接收缓冲积压超限，已中止本次传输，请重试";
+
+/// 收集 Client 入站文件缓冲溢出时需要立即叫停 Host 的去重传输 ID 集合，
+/// 返回 `(真实 Active 传输 ID 集合, 从待清空队列与触发帧扫描的补充 ID 集合)`。
+pub(in crate::session_bridge) fn collect_client_overflow_cancel_ids(
+    cached: &[TransferItem],
+    pending_in: &VecDeque<Vec<u8>>,
+    trigger_frame: &[u8],
+) -> (BTreeSet<u64>, BTreeSet<u64>) {
+    let mut active_ids = BTreeSet::new();
+    for item in cached {
+        if item.status == TransferStatus::Active {
+            active_ids.insert(item.id);
+        }
+    }
+    let mut scanned_ids = BTreeSet::new();
+    for frame in pending_in
+        .iter()
+        .map(Vec::as_slice)
+        .chain(std::iter::once(trigger_frame))
+    {
+        if let Some((id, Some(_))) = FileWireMsg::extract_transfer_info(frame) {
+            if !active_ids.contains(&id) {
+                scanned_ids.insert(id);
+            }
+        }
+    }
+    (active_ids, scanned_ids)
+}
+
+/// 入队一条 Client 侧 W2 文件入站线帧；超帧数或字节硬上限时执行隔离中止（单拍最多触发 1 次）：
+/// 1) 保留 `pending_tx` 中尚未发出的前拍中止帧，丢弃陈旧数据/普通请求帧；
+/// 2) 优先为 `cached_transfers` 中的真实 `Active` 任务编码 `CancelTransfer`，再按 `MAX_FILE_OVERFLOW_ABORT_FRAMES` 硬上限补齐扫描 ID；
+/// 3) 清空 `pending_in` / `pending_in_bytes` 并调用 `file_worker.abort_all_active`；
+/// 4) 绝不断开远控会话，也不影响同拍非文件通道与 `window_drop`。
+pub(in crate::session_bridge) fn enqueue_client_pending_file_in(
+    pending_in: &mut VecDeque<Vec<u8>>,
+    pending_in_bytes: &mut usize,
+    pending_tx: &mut VecDeque<Vec<u8>>,
+    file_worker: &FileClientWorker,
+    payload: Vec<u8>,
+    file_overflowed_this_tick: &mut bool,
+    tools_busy: &mut bool,
+) {
+    if *file_overflowed_this_tick {
+        return;
+    }
+    let frame_len = payload.len();
+    let would_overflow = pending_in.len() >= MAX_FILE_PENDING_IN_FRAMES
+        || pending_in_bytes.saturating_add(frame_len) > MAX_FILE_PENDING_IN_BYTES;
+    if !would_overflow {
+        pending_in.push_back(payload);
+        *pending_in_bytes = pending_in_bytes.saturating_add(frame_len);
+        return;
+    }
+    *file_overflowed_this_tick = true;
+
+    // 1) 保留前拍尚未发出的中止帧（防跨拍溢出抹丢），丢弃其余陈旧待发帧。
+    let mut already_queued: HashSet<u64> = HashSet::new();
+    pending_tx.retain(|f| {
+        if already_queued.len() >= MAX_FILE_OVERFLOW_ABORT_FRAMES {
+            return false;
+        }
+        match FileWireMsg::extract_abort_notification_id(f) {
+            Some(id) => already_queued.insert(id),
+            None => false,
+        }
+    });
+
+    // 2) 优先编码真实 Active 任务，再按硬上限补齐扫描 ID。
+    let cached = file_worker.cached_transfers();
+    let (active_ids, scanned_ids) =
+        collect_client_overflow_cancel_ids(&cached, pending_in, &payload);
+    for id in active_ids {
+        if !already_queued.insert(id) {
+            continue;
+        }
+        if let Ok(encoded) = (FileWireMsg::CancelTransfer { id }).encode() {
+            if pending_tx.len() >= MAX_FILE_OVERFLOW_ABORT_FRAMES {
+                pending_tx.pop_back();
+                pending_tx.push_front(encoded);
+            } else {
+                pending_tx.push_back(encoded);
+            }
+        }
+    }
+    for id in scanned_ids {
+        if pending_tx.len() >= MAX_FILE_OVERFLOW_ABORT_FRAMES {
+            break;
+        }
+        if already_queued.insert(id) {
+            if let Ok(encoded) = (FileWireMsg::CancelTransfer { id }).encode() {
+                pending_tx.push_back(encoded);
+            }
+        }
+    }
+    pending_in.clear();
+    *pending_in_bytes = 0;
+    file_worker.abort_all_active(CLIENT_FILE_IN_OVERFLOW_REASON);
+    *tools_busy = true;
 }

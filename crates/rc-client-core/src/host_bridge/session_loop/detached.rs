@@ -213,7 +213,7 @@ impl SessionLoopCtx<'_> {
             self.emit_cached_topology_update();
         }
         if !self.current_tool_perms.allow_file_transfer {
-            self.pending_file_in.clear();
+            self.clear_pending_file_in();
             self.pending_file_tx.clear();
             self.file_worker = FileHostWorker::spawn(Arc::clone(&self.file_transfer_dir));
         }
@@ -321,7 +321,8 @@ impl SessionLoopCtx<'_> {
             .host
             .authenticated_owner()
             .map(|o| o.caller_device_id.clone());
-        self.pending_file_in.clear();
+        self.clear_pending_file_in();
+        self.last_file_worker_overflow_respawn = None;
         self.pending_file_tx.clear();
         self.pending_term_tx.clear();
         self.pending_portmap_tx.clear();

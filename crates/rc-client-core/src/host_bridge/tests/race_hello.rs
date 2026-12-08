@@ -90,6 +90,7 @@ fn race_incoming_hello_dials_relay_at_most_once_after_connect_success() {
         allow_remote_assist: true,
         owner_verifier: None,
         owner_replay_cache: Arc::new(Mutex::new(rc_session::OwnerReplayCache::new())),
+        auth_rate_limiter: Arc::new(Mutex::new(rc_session::AuthRateLimiter::new())),
         mtls_config: None,
         accept_mtls_lan: false,
     });
@@ -410,6 +411,7 @@ fn race_incoming_hello_with_timeout_drops_cap_flooding_silent_relay_peer_early()
         allow_remote_assist: true,
         owner_verifier: None,
         owner_replay_cache: Arc::new(Mutex::new(rc_session::OwnerReplayCache::new())),
+        auth_rate_limiter: Arc::new(Mutex::new(rc_session::AuthRateLimiter::new())),
         mtls_config: None,
         accept_mtls_lan: false,
     });

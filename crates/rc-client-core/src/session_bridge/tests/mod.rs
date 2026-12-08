@@ -1,6 +1,7 @@
 mod clipboard_gate;
 mod diagnostics;
 mod display_and_upgrade;
+mod file_in_queue_bounds;
 mod file_worker_shutdown;
 mod lifecycle_and_reconnect;
 mod queues_and_adapters;

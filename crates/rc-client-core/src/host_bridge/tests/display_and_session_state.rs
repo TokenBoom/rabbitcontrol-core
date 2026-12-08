@@ -493,6 +493,7 @@ fn detach_outcome_replaced_resets_display_and_auto_hidpi_state() {
         true,
         None,
         owner_replay,
+        Arc::new(Mutex::new(rc_session::AuthRateLimiter::new())),
         Box::new(AutoApprover),
         Arc::clone(&updates),
     )
@@ -1594,6 +1595,7 @@ fn detached_replace_clamps_caps_fps_to_main_display() {
         true,
         None,
         owner_replay,
+        Arc::new(Mutex::new(rc_session::AuthRateLimiter::new())),
         Box::new(AutoApprover),
         Arc::clone(&updates),
     )

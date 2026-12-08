@@ -1,11 +1,11 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use rc_tools::FileHostEngine;
+use rc_tools::{FileHostEngine, FileWireMsg, TransferDirection};
 
 use crate::display_ctrl::{self, DisplayControlMsg};
 
@@ -479,6 +479,30 @@ pub(super) fn flush_tool_channel_with_retry<E>(
 /// 被控端文件工作线程停机同步等待上限（防坏挂载点磁盘 syscall 永久阻塞会话析构）。
 pub(super) const FILE_HOST_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 
+const FILE_HOST_REAPER_QUEUE_CAP: usize = 32;
+
+fn file_host_reaper_tx() -> &'static mpsc::SyncSender<JoinHandle<()>> {
+    static REAPER_TX: std::sync::OnceLock<mpsc::SyncSender<JoinHandle<()>>> =
+        std::sync::OnceLock::new();
+    REAPER_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<JoinHandle<()>>(FILE_HOST_REAPER_QUEUE_CAP);
+        let _ = thread::Builder::new()
+            .name("rc-file-host-reaper".to_string())
+            .spawn(move || {
+                for handle in rx {
+                    let _ = handle.join();
+                }
+            });
+        tx
+    })
+}
+
+fn reap_file_host_thread_async(handle: JoinHandle<()>) {
+    // 复用全局单条常驻 reaper 顺序回收超时 worker，彻底消除 1:1 派生 reaper 线程风暴；
+    // 若有界队列已满，Drop JoinHandle 即 O(1) 非阻塞 detach，绝不阻塞调用方也不继续派发线程。
+    let _ = file_host_reaper_tx().try_send(handle);
+}
+
 struct WorkerExitSignal {
     exited: Mutex<bool>,
     cvar: Condvar,
@@ -558,6 +582,7 @@ impl Drop for WorkerExitGuard {
 pub(super) struct FileHostWorker {
     in_tx: Option<mpsc::SyncSender<Vec<u8>>>,
     out_rx: Option<mpsc::Receiver<Vec<u8>>>,
+    pub(super) active_transfers: Arc<Mutex<HashMap<u64, bool>>>,
     pub(super) cancel: Arc<AtomicBool>,
     exited: Arc<WorkerExitSignal>,
     thread: Option<JoinHandle<()>>,
@@ -573,6 +598,7 @@ impl FileHostWorker {
                 Self {
                     in_tx: None,
                     out_rx: None,
+                    active_transfers: Arc::new(Mutex::new(HashMap::new())),
                     cancel: Arc::new(AtomicBool::new(true)),
                     exited,
                     thread: None,
@@ -584,8 +610,10 @@ impl FileHostWorker {
     pub(super) fn try_spawn(default_receive_dir: SharedFileTransferDir) -> std::io::Result<Self> {
         let (in_tx, in_rx) = mpsc::sync_channel::<Vec<u8>>(FILE_HOST_WORKER_CHAN_CAP);
         let (out_tx, out_rx) = mpsc::sync_channel::<Vec<u8>>(FILE_HOST_WORKER_CHAN_CAP);
+        let active_transfers: Arc<Mutex<HashMap<u64, bool>>> = Arc::new(Mutex::new(HashMap::new()));
         let cancel = Arc::new(AtomicBool::new(false));
         let exited = Arc::new(WorkerExitSignal::new());
+        let t_active_transfers = Arc::clone(&active_transfers);
         let t_cancel = Arc::clone(&cancel);
         let t_exited = Arc::clone(&exited);
         let handle = thread::Builder::new()
@@ -602,6 +630,7 @@ impl FileHostWorker {
                     .with_default_receive_dir(applied_dir.clone())
                     .with_cancel_flag(Arc::clone(&t_cancel));
                 let mut pending_out: VecDeque<Vec<u8>> = VecDeque::new();
+                let mut synced_active: HashMap<u64, bool> = HashMap::new();
                 let sync_receive_dir =
                     |shared: &RwLock<Option<PathBuf>>,
                      applied: &mut Option<PathBuf>,
@@ -613,6 +642,51 @@ impl FileHostWorker {
                             *applied = current.clone();
                             engine.set_default_receive_dir(current);
                         }
+                    };
+                let reconcile_active = |engine: &FileHostEngine,
+                                        shared: &Mutex<HashMap<u64, bool>>,
+                                        local: &mut HashMap<u64, bool>,
+                                        force_sync: bool| {
+                    let up_ids = engine.active_upload_ids();
+                    let dl_ids = engine.active_download_ids();
+                    let same = !force_sync
+                        && local.len() == up_ids.len() + dl_ids.len()
+                        && up_ids.iter().all(|id| local.get(id) == Some(&true))
+                        && dl_ids.iter().all(|id| local.get(id) == Some(&false));
+                    if same {
+                        return;
+                    }
+                    local.clear();
+                    for id in up_ids {
+                        local.insert(id, true);
+                    }
+                    for id in dl_ids {
+                        local.insert(id, false);
+                    }
+                    let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.clone_from(local);
+                };
+                let handle_payload =
+                    |payload: &[u8],
+                     default_receive_dir: &RwLock<Option<PathBuf>>,
+                     applied_dir: &mut Option<PathBuf>,
+                     engine: &mut FileHostEngine,
+                     shared_active: &Mutex<HashMap<u64, bool>>,
+                     local_active: &mut HashMap<u64, bool>| {
+                        sync_receive_dir(default_receive_dir, applied_dir, engine);
+                        // 启动帧先以短锁预登记（绝不跨磁盘 I/O 持锁），防止打开/建目录期间慢盘阻塞导致漏报。
+                        let pre_registered = if let Some((id, dir)) =
+                            FileWireMsg::extract_transfer_start(payload)
+                        {
+                            let is_upload = dir == TransferDirection::Upload;
+                            let mut guard = shared_active.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.entry(id).or_insert(is_upload);
+                            true
+                        } else {
+                            false
+                        };
+                        engine.handle_incoming(payload);
+                        reconcile_active(engine, shared_active, local_active, pre_registered);
                     };
 
                 loop {
@@ -632,12 +706,14 @@ impl FileHostWorker {
                                 if t_cancel.load(Ordering::Acquire) {
                                     return;
                                 }
-                                sync_receive_dir(
+                                handle_payload(
+                                    &payload,
                                     &default_receive_dir,
                                     &mut applied_dir,
                                     &mut engine,
+                                    &t_active_transfers,
+                                    &mut synced_active,
                                 );
-                                engine.handle_incoming(&payload);
                                 did_work = true;
                             }
                             Err(mpsc::TryRecvError::Empty) => break,
@@ -652,24 +728,25 @@ impl FileHostWorker {
                     // 2) 待发送缓冲为空时从引擎拉取一批出站线帧。
                     if pending_out.is_empty() {
                         let frames = engine.poll_outgoing(MAX_TOOL_FRAMES_PER_TICK);
+                        reconcile_active(&engine, &t_active_transfers, &mut synced_active, false);
                         if !frames.is_empty() {
                             pending_out.extend(frames);
                             did_work = true;
                         }
                     }
 
-                    // 3) 非阻塞投递至有界出站通道；满载时暂停投递并继续监听入站 Cancel。
+                    // 3) 非阻塞投递至有界出站通道（零克隆 pop_front/push_front）；满载时暂停投递并继续监听入站 Cancel。
                     let mut out_full = false;
-                    while let Some(front) = pending_out.front() {
+                    while let Some(frame) = pending_out.pop_front() {
                         if t_cancel.load(Ordering::Acquire) {
                             return;
                         }
-                        match out_tx.try_send(front.clone()) {
+                        match out_tx.try_send(frame) {
                             Ok(()) => {
-                                pending_out.pop_front();
                                 did_work = true;
                             }
-                            Err(mpsc::TrySendError::Full(_)) => {
+                            Err(mpsc::TrySendError::Full(frame)) => {
+                                pending_out.push_front(frame);
                                 out_full = true;
                                 break;
                             }
@@ -686,12 +763,14 @@ impl FileHostWorker {
                                 if t_cancel.load(Ordering::Acquire) {
                                     return;
                                 }
-                                sync_receive_dir(
+                                handle_payload(
+                                    &payload,
                                     &default_receive_dir,
                                     &mut applied_dir,
                                     &mut engine,
+                                    &t_active_transfers,
+                                    &mut synced_active,
                                 );
-                                engine.handle_incoming(&payload);
                             }
                             Err(mpsc::RecvTimeoutError::Timeout) => {}
                             Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -702,12 +781,14 @@ impl FileHostWorker {
                                 if t_cancel.load(Ordering::Acquire) {
                                     return;
                                 }
-                                sync_receive_dir(
+                                handle_payload(
+                                    &payload,
                                     &default_receive_dir,
                                     &mut applied_dir,
                                     &mut engine,
+                                    &t_active_transfers,
+                                    &mut synced_active,
                                 );
-                                engine.handle_incoming(&payload);
                             }
                             Err(_) => return,
                         }
@@ -718,10 +799,38 @@ impl FileHostWorker {
         Ok(Self {
             in_tx: Some(in_tx),
             out_rx: Some(out_rx),
+            active_transfers,
             cancel,
             exited,
             thread: Some(handle),
         })
+    }
+
+    /// 读取工作线程旁路同步的当前活跃传输表快照（`id -> is_upload`，短锁零 I/O）。
+    pub(super) fn snapshot_active_transfers(&self) -> HashMap<u64, bool> {
+        self.active_transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_parked_for_test(
+        in_tx: mpsc::SyncSender<Vec<u8>>,
+        out_rx: mpsc::Receiver<Vec<u8>>,
+        active_transfers: Arc<Mutex<HashMap<u64, bool>>>,
+        cancel: Arc<AtomicBool>,
+        thread: JoinHandle<()>,
+    ) -> Self {
+        let exited = Arc::new(WorkerExitSignal::new());
+        Self {
+            in_tx: Some(in_tx),
+            out_rx: Some(out_rx),
+            active_transfers,
+            cancel,
+            exited,
+            thread: Some(thread),
+        }
     }
 
     pub(super) fn try_send_incoming(
@@ -755,11 +864,7 @@ impl FileHostWorker {
             if self.exited.wait_timeout(max_wait) || handle.is_finished() {
                 let _ = handle.join();
             } else {
-                let _ = thread::Builder::new()
-                    .name("rc-file-host-reaper".to_string())
-                    .spawn(move || {
-                        let _ = handle.join();
-                    });
+                reap_file_host_thread_async(handle);
             }
         }
     }

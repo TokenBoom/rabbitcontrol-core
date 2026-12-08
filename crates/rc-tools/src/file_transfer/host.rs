@@ -94,6 +94,16 @@ impl FileHostEngine {
         self.downloads.len()
     }
 
+    /// 返回当前进行中的上传任务 ID 列表（按 ID 升序）。
+    pub fn active_upload_ids(&self) -> Vec<u64> {
+        self.uploads.keys().copied().collect()
+    }
+
+    /// 返回当前进行中的下载任务 ID 列表（按 ID 升序）。
+    pub fn active_download_ids(&self) -> Vec<u64> {
+        self.downloads.keys().copied().collect()
+    }
+
     fn enqueue_critical(&mut self, msg: &FileWireMsg) {
         if let Ok(frame) = msg.encode() {
             while self.outgoing.len() >= MAX_FILE_HOST_OUTGOING_FRAMES {

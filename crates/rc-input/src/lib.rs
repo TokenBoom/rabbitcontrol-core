@@ -76,9 +76,9 @@ pub enum MouseButton {
     Right = 1,
     /// 中键（滚轮按下）。
     Middle = 2,
-    /// 第一侧键（前进）。
+    /// 第一侧键（后退 / Back，对应 DOM `button = 3`、Windows `XBUTTON1`）。
     X1 = 3,
-    /// 第二侧键（后退）。
+    /// 第二侧键（前进 / Forward，对应 DOM `button = 4`、Windows `XBUTTON2`）。
     X2 = 4,
 }
 

@@ -799,3 +799,222 @@ fn host_and_client_cancel_flag_aborts_before_atomic_rename_and_cleans_rcpart() {
         0
     );
 }
+
+#[test]
+fn file_wire_extract_transfer_info_covers_all_variants_and_rejects_malformed() {
+    let cases = vec![
+        (FileWireMsg::ListDir { path: None }, None, None),
+        (
+            FileWireMsg::ListDirResp {
+                path: "/".into(),
+                entries: Vec::new(),
+                error: None,
+            },
+            None,
+            None,
+        ),
+        (
+            FileWireMsg::Mkdir {
+                parent: "/".into(),
+                name: "a".into(),
+            },
+            None,
+            None,
+        ),
+        (FileWireMsg::Delete { path: "/a".into() }, None, None),
+        (
+            FileWireMsg::Rename {
+                path: "/a".into(),
+                new_name: "b".into(),
+            },
+            None,
+            None,
+        ),
+        (
+            FileWireMsg::UploadStart {
+                id: 11,
+                remote_dir: "/tmp".into(),
+                file_name: "f.bin".into(),
+                total_bytes: 128,
+            },
+            Some((11, Some(TransferDirection::Upload))),
+            Some((11, TransferDirection::Upload)),
+        ),
+        (
+            FileWireMsg::UploadAck {
+                id: 12,
+                ok: true,
+                error: None,
+            },
+            Some((12, Some(TransferDirection::Upload))),
+            None,
+        ),
+        (
+            FileWireMsg::UploadChunk {
+                id: 13,
+                offset: 64,
+                data: vec![0xAA; 4096],
+            },
+            Some((13, Some(TransferDirection::Upload))),
+            None,
+        ),
+        (
+            FileWireMsg::UploadFinish { id: 14 },
+            Some((14, Some(TransferDirection::Upload))),
+            None,
+        ),
+        (
+            FileWireMsg::UploadDone {
+                id: 15,
+                ok: false,
+                error: Some("err".into()),
+            },
+            Some((15, Some(TransferDirection::Upload))),
+            None,
+        ),
+        (
+            FileWireMsg::DownloadStart {
+                id: 21,
+                remote_path: "/tmp/f.bin".into(),
+            },
+            Some((21, Some(TransferDirection::Download))),
+            Some((21, TransferDirection::Download)),
+        ),
+        (
+            FileWireMsg::DownloadMeta {
+                id: 22,
+                file_name: "f.bin".into(),
+                total_bytes: 128,
+                ok: true,
+                error: None,
+            },
+            Some((22, Some(TransferDirection::Download))),
+            None,
+        ),
+        (
+            FileWireMsg::DownloadChunk {
+                id: 23,
+                offset: 0,
+                data: vec![0xBB; 4096],
+            },
+            Some((23, Some(TransferDirection::Download))),
+            None,
+        ),
+        (
+            FileWireMsg::DownloadFinish { id: 24 },
+            Some((24, Some(TransferDirection::Download))),
+            None,
+        ),
+        (
+            FileWireMsg::CancelTransfer { id: 31 },
+            Some((31, None)),
+            None,
+        ),
+    ];
+
+    for (msg, expected_info, expected_start) in cases {
+        let encoded = msg.encode().expect("encode wire msg");
+        assert_eq!(FileWireMsg::extract_transfer_info(&encoded), expected_info);
+        assert_eq!(
+            FileWireMsg::extract_transfer_start(&encoded),
+            expected_start
+        );
+    }
+
+    // 截断、超限、未知帧类型、控制帧带尾随载荷均返回 None。
+    assert_eq!(FileWireMsg::extract_transfer_info(&[]), None);
+    assert_eq!(FileWireMsg::extract_transfer_info(&[1, 0, 0, 0]), None);
+    assert_eq!(FileWireMsg::extract_transfer_info(&[9, 0, 0, 0, 0]), None);
+    let mut trailing_ctrl = FileWireMsg::UploadFinish { id: 1 }.encode().unwrap();
+    trailing_ctrl.push(0xFF);
+    assert_eq!(FileWireMsg::extract_transfer_info(&trailing_ctrl), None);
+    let oversized = vec![2u8; MAX_FILE_WIRE_FRAME_BYTES + 1];
+    assert_eq!(FileWireMsg::extract_transfer_info(&oversized), None);
+
+    // extract_abort_notification_id 仅匹配 CancelTransfer 与 UploadDone(ok=false)。
+    assert_eq!(
+        FileWireMsg::extract_abort_notification_id(
+            &FileWireMsg::CancelTransfer { id: 42 }.encode().unwrap()
+        ),
+        Some(42)
+    );
+    assert_eq!(
+        FileWireMsg::extract_abort_notification_id(
+            &FileWireMsg::UploadDone {
+                id: 43,
+                ok: false,
+                error: Some("overflow".into()),
+            }
+            .encode()
+            .unwrap()
+        ),
+        Some(43)
+    );
+    assert_eq!(
+        FileWireMsg::extract_abort_notification_id(
+            &FileWireMsg::UploadDone {
+                id: 44,
+                ok: true,
+                error: None,
+            }
+            .encode()
+            .unwrap()
+        ),
+        None
+    );
+    assert_eq!(
+        FileWireMsg::extract_abort_notification_id(
+            &FileWireMsg::DownloadChunk {
+                id: 45,
+                offset: 0,
+                data: vec![1, 2, 3],
+            }
+            .encode()
+            .unwrap()
+        ),
+        None
+    );
+    assert_eq!(FileWireMsg::extract_abort_notification_id(&[]), None);
+}
+
+#[test]
+fn file_host_engine_active_ids_track_uploads_and_downloads_accurately() {
+    let tmp = TempDirGuard::new("host-active-ids");
+    let src_file = tmp.path().join("src.bin");
+    fs::write(&src_file, vec![0x5Au8; 1024]).unwrap();
+
+    let mut host = FileHostEngine::new();
+    assert!(host.active_upload_ids().is_empty());
+    assert!(host.active_download_ids().is_empty());
+
+    host.handle_incoming(
+        &FileWireMsg::UploadStart {
+            id: 7,
+            remote_dir: tmp.path().to_str().unwrap().to_string(),
+            file_name: "up.bin".to_string(),
+            total_bytes: 16,
+        }
+        .encode()
+        .unwrap(),
+    );
+    host.handle_incoming(
+        &FileWireMsg::DownloadStart {
+            id: 9,
+            remote_path: src_file.to_str().unwrap().to_string(),
+        }
+        .encode()
+        .unwrap(),
+    );
+    assert_eq!(host.active_upload_ids(), vec![7]);
+    assert_eq!(host.active_download_ids(), vec![9]);
+
+    host.handle_incoming(&FileWireMsg::CancelTransfer { id: 7 }.encode().unwrap());
+    assert!(host.active_upload_ids().is_empty());
+    assert_eq!(host.active_download_ids(), vec![9]);
+
+    // 排空下载直至 DownloadFinish，active_download_ids 应随之清零。
+    for _ in 0..8 {
+        let _ = host.poll_outgoing(4);
+    }
+    assert!(host.active_download_ids().is_empty());
+}

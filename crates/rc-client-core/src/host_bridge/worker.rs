@@ -25,10 +25,10 @@ use super::transport_dial::{
 };
 use super::transport_worker::serve_relay_incoming;
 use super::types::{
-    ActiveControllerPeerHints, ActiveRelayInterrupt, AuthRuntimeState, HostControllerTracking,
-    HostTransportKind, HostUpdate, HostWorkerOptions, PasswordState, SharedActiveControllers,
-    SharedFileTransferDir, DEFAULT_HOST_PORT, HOST_ACCEPT_SLICE, HOST_QUIC_HANDSHAKE_TIMEOUT,
-    RELAY_INCOMING_TTL,
+    resolve_host_rate_limit_key, ActiveControllerPeerHints, ActiveRelayInterrupt, AuthRuntimeState,
+    HostControllerTracking, HostTransportKind, HostUpdate, HostWorkerOptions, PasswordState,
+    SharedActiveControllers, SharedFileTransferDir, DEFAULT_HOST_PORT, HOST_ACCEPT_SLICE,
+    HOST_QUIC_HANDSHAKE_TIMEOUT, RELAY_INCOMING_TTL,
 };
 
 /// 可随时被 `stop_flag` 打断的有界短退避，防止恶意/故障客户端高频触发 accept 错误导致 tight-loop 烧 CPU。
@@ -133,6 +133,7 @@ impl HostWorkerCtx {
                 effective_allow_remote,
                 cur_auth.owner_verifier.clone(),
                 Arc::clone(&cur_auth.owner_replay_cache),
+                Arc::clone(&cur_auth.auth_rate_limiter),
                 box_approver,
                 Arc::clone(&self.updates),
             )
@@ -397,6 +398,7 @@ impl HostWorkerCtx {
         maybe_rotate_password_after_session(
             &self.password_state,
             &self.password_version,
+            &self.auth_state,
             &self.updates,
             &self.stop_flag,
         );
@@ -521,10 +523,16 @@ impl HostWorkerCtx {
                         }
                         None => format!("{} (LAN mTLS)", quic_transport.remote_addr()),
                     };
+                    let peer_rate_limit_key = resolve_host_rate_limit_key(
+                        HostTransportKind::MtlsLan,
+                        mtls_peer_did.as_deref(),
+                        None,
+                    );
                     match build_and_handshake_transport(
                         Box::new(quic_transport),
                         HostTransportKind::MtlsLan,
                         &peer_label,
+                        peer_rate_limit_key,
                         self.actual_addr,
                         &self.opts,
                         &self.updates,
@@ -615,6 +623,7 @@ impl HostWorkerCtx {
                             maybe_rotate_password_after_session(
                                 &self.password_state,
                                 &self.password_version,
+                                &self.auth_state,
                                 &self.updates,
                                 &self.stop_flag,
                             );

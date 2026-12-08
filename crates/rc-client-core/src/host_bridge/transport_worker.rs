@@ -33,10 +33,11 @@ use super::transport_dial::{
     PendingP2pTransport,
 };
 use super::types::{
-    ActiveControllerPeerHints, ActiveRelayInterrupt, AuthRuntimeState, HostControllerTracking,
-    HostSwitchRuntime, HostTransportKind, HostUpdate, HostWorkerOptions, PasswordState,
-    RelayInterruptSlotGuard, SharedActiveControllers, SharedFileTransferDir,
-    BACKGROUND_P2P_UPGRADE_WINDOW, RELAY_INCOMING_TTL,
+    mtls_did_if_verified, resolve_host_rate_limit_key, ActiveControllerPeerHints,
+    ActiveRelayInterrupt, AuthRuntimeState, HostControllerTracking, HostSwitchRuntime,
+    HostTransportKind, HostUpdate, HostWorkerOptions, PasswordState, RelayInterruptSlotGuard,
+    SharedActiveControllers, SharedFileTransferDir, BACKGROUND_P2P_UPGRADE_WINDOW,
+    RELAY_INCOMING_TTL,
 };
 
 pub(super) const CANDIDATE_HELLO_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -127,7 +128,14 @@ pub(super) fn try_poll_for_first_hello(
     }
 }
 
-type RelayDialRx = mpsc::Receiver<Option<(Box<dyn Transport>, HostTransportKind, String)>>;
+type RelayDialRx = mpsc::Receiver<
+    Option<(
+        Box<dyn Transport>,
+        HostTransportKind,
+        String,
+        Option<String>,
+    )>,
+>;
 
 fn pending_to_candidate(pending: PendingP2pTransport, require_mtls: bool) -> CandidateTransport {
     let mtls_verified = if pending.kind == TransportPathKind::TcpP2p {
@@ -312,7 +320,7 @@ pub(super) fn spawn_initial_relay_dial(
                 &df_c,
                 &sf_c,
             )
-            .map(|(t, k, l, _fp)| (t, k, l));
+            .map(|(t, k, l, fp)| (t, k, l, mtls_did_if_verified(fp.as_deref(), &inc_c.peer_id)));
             watch_stop.store(true, Ordering::Release);
             let _ = watcher.join();
             let _ = tx.send(res);
@@ -516,7 +524,8 @@ pub(super) fn race_incoming_hello_with_timeout(
     let mut connected_tcp_p2p: Option<(PendingP2pTransport, Instant)> = None;
     let mut tcp_p2p_prebuf: Vec<rc_net::NetEvent> = Vec::new();
     let mut tcp_p2p_done = tcp_p2p_rx_slot.is_none();
-    let mut connected_relay: Option<(Box<dyn Transport>, String, Instant)> = None;
+    type ConnectedRelaySlot = (Box<dyn Transport>, String, Option<String>, Instant);
+    let mut connected_relay: Option<ConnectedRelaySlot> = None;
     let mut relay_prebuf: Vec<rc_net::NetEvent> = Vec::new();
     let mut relay_done = !has_relay;
     let race_deadline = Instant::now() + Duration::from_secs(16);
@@ -665,8 +674,8 @@ pub(super) fn race_incoming_hello_with_timeout(
         }
         if let Some(ref rx) = relay_rx {
             match rx.try_recv() {
-                Ok(Some((t, _kind, lbl))) => {
-                    connected_relay = Some((t, lbl, Instant::now()));
+                Ok(Some((t, _kind, lbl, mtls_did))) => {
+                    connected_relay = Some((t, lbl, mtls_did, Instant::now()));
                     relay_done = true;
                     relay_rx = None;
                 }
@@ -720,12 +729,16 @@ pub(super) fn race_incoming_hello_with_timeout(
             if let Some((mut pending, connected_at)) = connected_p2p.take() {
                 match try_poll_for_first_hello(&mut pending.transport, &mut p2p_prebuf) {
                     Ok(true) => {
+                        let mtls_did = mtls_did_if_verified(
+                            pending.peer_cert_fingerprint.as_deref(),
+                            &incoming.peer_id,
+                        );
                         chosen = Some((
                             pending.transport,
                             HostTransportKind::P2p,
                             pending.peer_label,
                             std::mem::take(&mut p2p_prebuf),
-                            None,
+                            mtls_did,
                         ));
                     }
                     Ok(false) => {
@@ -759,12 +772,16 @@ pub(super) fn race_incoming_hello_with_timeout(
             if let Some((mut pending, connected_at)) = connected_tcp_p2p.take() {
                 match try_poll_for_first_hello(&mut pending.transport, &mut tcp_p2p_prebuf) {
                     Ok(true) => {
+                        let mtls_did = mtls_did_if_verified(
+                            pending.peer_cert_fingerprint.as_deref(),
+                            &incoming.peer_id,
+                        );
                         chosen = Some((
                             pending.transport,
                             HostTransportKind::TcpP2p,
                             pending.peer_label,
                             std::mem::take(&mut tcp_p2p_prebuf),
-                            None,
+                            mtls_did,
                         ));
                     }
                     Ok(false) => {
@@ -795,7 +812,7 @@ pub(super) fn race_incoming_hello_with_timeout(
             }
         }
         if chosen.is_none() {
-            if let Some((mut t, lbl, connected_at)) = connected_relay.take() {
+            if let Some((mut t, lbl, mtls_did, connected_at)) = connected_relay.take() {
                 match try_poll_for_first_hello(&mut t, &mut relay_prebuf) {
                     Ok(true) => {
                         chosen = Some((
@@ -803,7 +820,7 @@ pub(super) fn race_incoming_hello_with_timeout(
                             HostTransportKind::Relay,
                             lbl,
                             std::mem::take(&mut relay_prebuf),
-                            None,
+                            mtls_did,
                         ));
                     }
                     Ok(false) => {
@@ -823,7 +840,7 @@ pub(super) fn race_incoming_hello_with_timeout(
                             relay_done = true;
                             relay_prebuf.clear();
                         } else {
-                            connected_relay = Some((t, lbl, connected_at));
+                            connected_relay = Some((t, lbl, mtls_did, connected_at));
                         }
                     }
                     Err(()) => {
@@ -849,6 +866,11 @@ pub(super) fn race_incoming_hello_with_timeout(
                 Box::new(sw_transport),
                 kind,
                 &peer_label,
+                resolve_host_rate_limit_key(
+                    kind,
+                    chosen_mtls_did.as_deref(),
+                    Some(&incoming.peer_id),
+                ),
                 actual_addr,
                 opts,
                 updates,
@@ -1421,7 +1443,13 @@ pub(super) fn serve_relay_incoming(
     active_udp_workers.wait_drained(Duration::from_millis(150));
 
     // M7：先于 ClientDisconnected 与下一次连接原子轮换临时密码。
-    maybe_rotate_password_after_session(password_state, password_version, updates, stop_flag);
+    maybe_rotate_password_after_session(
+        password_state,
+        password_version,
+        auth_state,
+        updates,
+        stop_flag,
+    );
     updates.push(HostUpdate::ClientDisconnected { reason });
     if !stop_flag.load(Ordering::Acquire) {
         if is_debug_log_enabled() {

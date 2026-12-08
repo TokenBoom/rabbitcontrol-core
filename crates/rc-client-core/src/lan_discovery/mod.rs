@@ -191,6 +191,24 @@ impl LanDiscoveryHandle {
         device_name: String,
         config: LanDiscoveryConfig,
     ) -> Self {
+        Self::spawn_inner(instance_id, device_name, config, registered_mdns_provider())
+    }
+
+    fn make_platform_mdns_callback(
+        shared: Arc<DiscoveryShared>,
+        expected_gen: u64,
+    ) -> MdnsEventCallback {
+        Arc::new(move |ev| {
+            shared.apply_mdns_event_checked(ev, Some(expected_gen));
+        })
+    }
+
+    pub(super) fn spawn_inner(
+        instance_id: u64,
+        device_name: String,
+        config: LanDiscoveryConfig,
+        platform_provider: Option<Arc<dyn MdnsProvider>>,
+    ) -> Self {
         let shared = Arc::new(DiscoveryShared {
             adv_state: Mutex::new(AdvertisingState::default()),
             advertising_dirty: AtomicBool::new(false),
@@ -216,11 +234,9 @@ impl LanDiscoveryHandle {
         };
 
         let mdns = if config.enable_mdns {
-            if let Some(provider) = registered_mdns_provider() {
-                let cb_shared = Arc::clone(&shared);
-                let on_event: MdnsEventCallback = Arc::new(move |ev| {
-                    cb_shared.apply_mdns_event_checked(ev, None);
-                });
+            if let Some(provider) = platform_provider {
+                let init_gen = shared.refresh_gen.load(Ordering::Acquire);
+                let on_event = Self::make_platform_mdns_callback(Arc::clone(&shared), init_gen);
                 let guard = provider.start_browsing(on_event).ok();
                 Some(ActiveMdnsBackend::Platform {
                     provider,
@@ -391,13 +407,23 @@ impl LanDiscoveryHandle {
     }
 
     /// 切网后立刻清空已缓存的局域网节点表，并通知所有活跃通道重新探测网卡、重发主动查询并刷新 mDNS 公告。
+    ///
+    /// 锁顺序严格遵守 `mdns_sync_lock` →（短作用域 `peers` 并立即释放）→ `browse_guard` → `provider.*`，
+    /// 避免在持 `peers` 锁期间调用 `provider` 导致同步回调 `on_event -> peers.lock()` 触发 AB-AA 自死锁，
+    /// 同时串行化并发 `clear_and_refresh` 防止旧代次倒置覆盖新订阅。
     pub fn clear_and_refresh(&self) {
-        let next_gen = self.shared.refresh_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        self.shared
-            .peers
+        let _sync_guard = self
+            .mdns_sync_lock
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+            .unwrap_or_else(|e| e.into_inner());
+        let next_gen = self.shared.refresh_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        {
+            self.shared
+                .peers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
         if self.thread.is_none() {
             self.shared
                 .refresh_applied_gen
@@ -405,7 +431,23 @@ impl LanDiscoveryHandle {
         }
         if let Some(ref backend) = self.mdns {
             match backend {
-                ActiveMdnsBackend::Platform { provider, .. } => provider.refresh(),
+                ActiveMdnsBackend::Platform {
+                    provider,
+                    browse_guard,
+                } => {
+                    let mut guard = browse_guard.lock().unwrap_or_else(|e| e.into_inner());
+                    // 1. 先释放旧订阅（旧回调闭包绑定旧 gen，释放瞬间在途事件会被 refresh_gen 守卫拦截）。
+                    drop(guard.take());
+                    // 2. 再通知平台 provider 清空缓存并重启浏览（先于新 AddSubscriber）。
+                    provider.refresh();
+                    // 3. 仅在未停机时用最新 refresh_gen 重建订阅，避免刷新后失明或停机后泄漏守卫。
+                    if !self.shared.stop_flag.load(Ordering::Acquire) {
+                        let cur_gen = self.shared.refresh_gen.load(Ordering::Acquire);
+                        let on_event =
+                            Self::make_platform_mdns_callback(Arc::clone(&self.shared), cur_gen);
+                        *guard = provider.start_browsing(on_event).ok();
+                    }
+                }
                 ActiveMdnsBackend::Builtin(builtin) => builtin.refresh(),
             }
         }

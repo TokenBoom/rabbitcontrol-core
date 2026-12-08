@@ -12,7 +12,7 @@
 //! - 密码以 `String` 常驻内存、不做内存擦除（zeroize）：零依赖优先的取舍，
 //!   M4 服务化引入 Keychain 时一并处理。
 //! - 信道加密与 host 身份由 QUIC TLS 1.3 + 固定信任证书负责；本模块不做
-//!   PAKE/SRP，也不做失败限频/锁定（属 M4 服务化）。
+//!   PAKE/SRP，口令认证失败退避限流由 [`AuthRateLimiter`] 提供跨连接保护。
 //! - 盐生成是本模块唯一的随机性来源（OS 熵 16 字节）；核心 proof 函数纯
 //!   确定性，便于离线测试。
 
@@ -21,6 +21,7 @@ mod client;
 mod crypto;
 mod host;
 mod owner_ticket;
+mod rate_limit;
 
 pub use approval::{
     ApprovalRequest, ApprovalVerdict, AutoApprover, ClientAuthConfig, ConnectionApprover,
@@ -32,12 +33,19 @@ pub use host::{HostAuthAction, HostAuthenticator};
 pub use owner_ticket::{
     OwnerReplayCache, OwnerTicketSigner, OwnerTicketVerifier, VerifiedOwnerTicket,
 };
+pub use rate_limit::{
+    derive_peer_rate_limit_key, AuthRateLimiter, AUTH_RATE_LIMIT_FAILURE_THRESHOLD,
+    AUTH_RATE_LIMIT_IDLE_EXPIRE_SECS, AUTH_RATE_LIMIT_MAX_BACKOFF_SECS,
+    AUTH_RATE_LIMIT_MAX_ENTRIES,
+};
 
 #[cfg(test)]
 use crypto::{pbkdf2_hmac_sha256, sha256, HmacSha256};
 #[cfg(test)]
 use owner_ticket::OWNER_REPLAY_CACHE_CAP;
 
+#[cfg(test)]
+mod rate_limit_tests;
 #[cfg(test)]
 mod tests;
 

@@ -56,6 +56,12 @@ pub(in crate::session_bridge) const TERMINAL_EVENT_CHANNEL_CAP: usize = 512;
 pub(in crate::session_bridge) const MAX_TOOL_FRAMES_PER_TICK: usize = 8;
 /// 控制端专用文件工作线程的有界通道容量（H12）。
 pub(in crate::session_bridge) const FILE_CLIENT_WORKER_CHAN_CAP: usize = 64;
+/// Client 侧入站文件传输待投递队列最大帧数硬上限（防止慢盘或恶意对端导致无界内存增长）。
+pub(in crate::session_bridge) const MAX_FILE_PENDING_IN_FRAMES: usize = 512;
+/// Client 侧入站文件传输待投递队列最大字节硬上限（32 MiB）。
+pub(in crate::session_bridge) const MAX_FILE_PENDING_IN_BYTES: usize = 32 * 1024 * 1024;
+/// Client 侧文件入站缓冲溢出时单次及出站保留的中止通知帧硬上限（覆盖全部 16 上传 + 16 下载并留余量）。
+pub(in crate::session_bridge) const MAX_FILE_OVERFLOW_ABORT_FRAMES: usize = 64;
 /// 远程终端允许的最大行列尺寸（M10）。
 pub(in crate::session_bridge) const MAX_TERMINAL_DIM: u16 = 512;
 /// 单次远程终端输入字节上限（64 KiB，M10）。

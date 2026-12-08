@@ -50,10 +50,10 @@ mod host_session;
 pub mod testkit;
 
 pub use auth::{
-    ApprovalRequest, ApprovalVerdict, AutoApprover, ClientAuthAction, ClientAuthConfig,
-    ClientAuthenticator, ConnectionApprover, DenyApprover, HostAuthAction, HostAuthConfig,
-    HostAuthenticator, OwnerReplayCache, OwnerTicketSigner, OwnerTicketVerifier, ScriptedApprover,
-    VerifiedOwnerTicket, DEFAULT_AUTH_ITERATIONS, DEFAULT_AUTH_TIMEOUT_US,
+    ApprovalRequest, ApprovalVerdict, AuthRateLimiter, AutoApprover, ClientAuthAction,
+    ClientAuthConfig, ClientAuthenticator, ConnectionApprover, DenyApprover, HostAuthAction,
+    HostAuthConfig, HostAuthenticator, OwnerReplayCache, OwnerTicketSigner, OwnerTicketVerifier,
+    ScriptedApprover, VerifiedOwnerTicket, DEFAULT_AUTH_ITERATIONS, DEFAULT_AUTH_TIMEOUT_US,
 };
 pub use client_session::{
     ClientRunSummary, ClientSession, ClientSessionConfig, ClientTickReport,

@@ -355,7 +355,106 @@ struct ChunkHeader {
     offset: u64,
 }
 
+#[derive(Deserialize)]
+struct ControlHeaderProbe<'a> {
+    #[serde(borrow)]
+    k: std::borrow::Cow<'a, str>,
+    #[serde(default)]
+    id: Option<u64>,
+    #[serde(default)]
+    ok: Option<bool>,
+}
+
+fn parse_wire_transfer_hint(frame: &[u8]) -> Option<(u64, Option<TransferDirection>, bool)> {
+    if frame.len() < FRAME_HEADER_PREFIX_LEN || frame.len() > MAX_FILE_WIRE_FRAME_BYTES {
+        return None;
+    }
+    let kind = frame[0];
+    let hdr_len = u32::from_le_bytes([frame[1], frame[2], frame[3], frame[4]]) as usize;
+    let hdr_end = FRAME_HEADER_PREFIX_LEN.checked_add(hdr_len)?;
+    if hdr_end > frame.len() {
+        return None;
+    }
+    let header_bytes = &frame[FRAME_HEADER_PREFIX_LEN..hdr_end];
+    match kind {
+        FRAME_KIND_UPLOAD_CHUNK => {
+            let hdr: ChunkHeader = serde_json::from_slice(header_bytes).ok()?;
+            Some((hdr.id, Some(TransferDirection::Upload), false))
+        }
+        FRAME_KIND_DOWNLOAD_CHUNK => {
+            let hdr: ChunkHeader = serde_json::from_slice(header_bytes).ok()?;
+            Some((hdr.id, Some(TransferDirection::Download), false))
+        }
+        FRAME_KIND_CONTROL => {
+            if hdr_end != frame.len() {
+                return None;
+            }
+            let probe: ControlHeaderProbe<'_> = serde_json::from_slice(header_bytes).ok()?;
+            let id = probe.id?;
+            match probe.k.as_ref() {
+                "upload_start" => Some((id, Some(TransferDirection::Upload), true)),
+                "upload_ack" | "upload_finish" | "upload_done" => {
+                    Some((id, Some(TransferDirection::Upload), false))
+                }
+                "download_start" => Some((id, Some(TransferDirection::Download), true)),
+                "download_meta" | "download_finish" => {
+                    Some((id, Some(TransferDirection::Download), false))
+                }
+                "cancel_transfer" => Some((id, None, false)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 impl FileWireMsg {
+    /// 从二进制线帧头部零拷贝提取传输 ID 与方向（不拷贝数据块载荷，绝不修改线格式）。
+    ///
+    /// - 对于目录浏览/创建/删除/重命名等无传输 ID 的控制帧或非法/超限帧，返回 `None`；
+    /// - 上传相关帧返回 `Some((id, Some(TransferDirection::Upload)))`；
+    /// - 下载相关帧返回 `Some((id, Some(TransferDirection::Download)))`；
+    /// - 方向无关的 `CancelTransfer` 返回 `Some((id, None))`。
+    pub fn extract_transfer_info(frame: &[u8]) -> Option<(u64, Option<TransferDirection>)> {
+        let (id, dir, _) = parse_wire_transfer_hint(frame)?;
+        Some((id, dir))
+    }
+
+    /// 若二进制线帧为传输启动控制帧（`UploadStart` / `DownloadStart`），
+    /// 零拷贝提取其 `(id, direction)`；否则返回 `None`。
+    pub fn extract_transfer_start(frame: &[u8]) -> Option<(u64, TransferDirection)> {
+        let (id, dir, is_start) = parse_wire_transfer_hint(frame)?;
+        if is_start {
+            dir.map(|d| (id, d))
+        } else {
+            None
+        }
+    }
+
+    /// 若二进制线帧为中止通知控制帧（`CancelTransfer` 或 `UploadDone { ok: false }`），
+    /// 零拷贝提取其关联传输 ID；否则返回 `None`。
+    pub fn extract_abort_notification_id(frame: &[u8]) -> Option<u64> {
+        if frame.len() < FRAME_HEADER_PREFIX_LEN || frame.len() > MAX_FILE_WIRE_FRAME_BYTES {
+            return None;
+        }
+        if frame[0] != FRAME_KIND_CONTROL {
+            return None;
+        }
+        let hdr_len = u32::from_le_bytes([frame[1], frame[2], frame[3], frame[4]]) as usize;
+        let hdr_end = FRAME_HEADER_PREFIX_LEN.checked_add(hdr_len)?;
+        if hdr_end != frame.len() {
+            return None;
+        }
+        let probe: ControlHeaderProbe<'_> =
+            serde_json::from_slice(&frame[FRAME_HEADER_PREFIX_LEN..hdr_end]).ok()?;
+        let id = probe.id?;
+        match probe.k.as_ref() {
+            "cancel_transfer" => Some(id),
+            "upload_done" if probe.ok == Some(false) => Some(id),
+            _ => None,
+        }
+    }
+
     /// 将消息编码为长度受控的二进制线帧（`<= 192 KiB`）。
     pub fn encode(&self) -> Result<Vec<u8>, String> {
         match self {

@@ -16,6 +16,7 @@ use crate::proto::{
 use super::approval::{ApprovalRequest, ApprovalVerdict, ConnectionApprover, HostAuthConfig};
 use super::crypto::verify_proof;
 use super::owner_ticket::{default_unix_time_sec, OwnerReplayCache, VerifiedOwnerTicket};
+use super::rate_limit::derive_peer_rate_limit_key;
 
 /// host 侧动作（由 `HostSession` 翻译成线上消息与断开）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +42,8 @@ enum HostState {
         salt: [u8; AUTH_SALT_LEN],
         iterations: u32,
         pending_request: ApprovalRequest,
+        /// 与 `on_hello_at` 门禁一致的口令限流来源键。
+        rate_limit_key: String,
         /// 首次轮询时锚定的挑战计时起点（微秒，会话钟），防未认证对端永久占用连接（H2）。
         started_at_us: Option<u64>,
     },
@@ -91,16 +94,19 @@ impl HostAuthenticator {
         }
     }
 
+    fn now_unix_sec(&self) -> u64 {
+        self.cfg
+            .unix_time_fn
+            .as_ref()
+            .map(|f| f())
+            .unwrap_or_else(default_unix_time_sec)
+    }
+
     /// 收到 Hello 的裁定（使用配置注入的 `unix_time_fn` 或默认系统 Unix 秒）。
     /// `remote_addr` 为 accept 得到的对端传输层地址（进入 [`ApprovalRequest`]
     /// 的唯一途径——弹窗不得展示 client 自报地址）。
     pub fn on_hello(&mut self, hello: &Hello, remote_addr: SocketAddr) -> HostAuthAction {
-        let now_unix_sec = self
-            .cfg
-            .unix_time_fn
-            .as_ref()
-            .map(|f| f())
-            .unwrap_or_else(default_unix_time_sec);
+        let now_unix_sec = self.now_unix_sec();
         self.on_hello_at(hello, remote_addr, now_unix_sec)
     }
 
@@ -210,8 +216,24 @@ impl HostAuthenticator {
                 "Hello.auth_payload must be empty for AuthMethod::Password (got {} bytes)",
                 hello.auth_payload.len()
             )),
-            // 行 5：有密码 + Password + 空载荷 → 生成一次性随机盐并发挑战
+            // 行 5：有密码 + Password + 空载荷 → 先过口令限流门禁（严格在 OwnerTicket 早退之后），
+            // 再生成一次性随机盐并发挑战
             (true, AuthMethod::Password, true) => {
+                let rate_limit_key = derive_peer_rate_limit_key(
+                    self.cfg.peer_rate_limit_key.as_deref(),
+                    remote_addr,
+                );
+                if let Some(limiter) = self.cfg.rate_limiter.as_ref() {
+                    let check_res = {
+                        let guard = limiter.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.check(&rate_limit_key, now_unix_sec)
+                    };
+                    if let Err(retry_after) = check_res {
+                        return self.reject(format!(
+                            "password auth rate-limited for key={rate_limit_key} (retry_after={retry_after}s)"
+                        ));
+                    }
+                }
                 let mut salt = [0u8; AUTH_SALT_LEN];
                 OsRng.fill_bytes(&mut salt);
                 let iterations = self.cfg.iterations.clamp(1, MAX_AUTH_ITERATIONS);
@@ -226,6 +248,7 @@ impl HostAuthenticator {
                     salt,
                     iterations,
                     pending_request,
+                    rate_limit_key,
                     started_at_us: None,
                 };
                 HostAuthAction::Challenge(AuthChallenge { salt, iterations })
@@ -235,20 +258,49 @@ impl HostAuthenticator {
     }
 
     /// 收到 AuthResponse 的裁定（只应出现在密码 Challenge 之后；否则视为
-    /// 协议违规并 `Conclude(Rejected)`——宁拒不猜）。
+    /// 协议违规并 `Conclude(Rejected)`——宁拒不猜）。使用配置注入的 `unix_time_fn` 或默认系统 Unix 秒。
     pub fn on_auth_response(&mut self, response: &AuthResponse) -> HostAuthAction {
+        let now_unix_sec = self.now_unix_sec();
+        self.on_auth_response_at(response, now_unix_sec)
+    }
+
+    /// 收到 AuthResponse 的确定性裁定（显式注入 `now_unix_sec`，供离线单测与状态机直测使用）。
+    ///
+    /// 在调用 PBKDF2 `verify_proof` 之前以短锁再次校验限流窗口，命中退避直接拒绝以阻断 CPU 放大；
+    /// 锁绝不跨越 PBKDF2 计算。
+    pub fn on_auth_response_at(
+        &mut self,
+        response: &AuthResponse,
+        now_unix_sec: u64,
+    ) -> HostAuthAction {
         let prev = std::mem::replace(&mut self.state, HostState::Init);
         match prev {
             HostState::AwaitingResponse {
                 salt,
                 iterations,
                 pending_request,
+                rate_limit_key,
                 ..
             } => {
+                if let Some(limiter) = self.cfg.rate_limiter.as_ref() {
+                    let check_res = {
+                        let guard = limiter.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.check(&rate_limit_key, now_unix_sec)
+                    };
+                    if let Err(retry_after) = check_res {
+                        return self.reject(format!(
+                            "password auth response rate-limited before PBKDF2 for key={rate_limit_key} (retry_after={retry_after}s)"
+                        ));
+                    }
+                }
                 let verified = self.cfg.password.as_deref().is_some_and(|pwd| {
                     verify_proof(pwd.as_bytes(), &salt, iterations, &response.proof)
                 });
                 if verified {
+                    if let Some(limiter) = self.cfg.rate_limiter.as_ref() {
+                        let mut guard = limiter.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.record_success(&rate_limit_key);
+                    }
                     self.state = HostState::PendingApproval {
                         request: pending_request,
                         submitted: false,
@@ -259,6 +311,10 @@ impl HostAuthenticator {
                     };
                     HostAuthAction::Wait
                 } else {
+                    if let Some(limiter) = self.cfg.rate_limiter.as_ref() {
+                        let mut guard = limiter.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.record_failure(&rate_limit_key, now_unix_sec);
+                    }
                     self.reject("password proof verification failed".into())
                 }
             }

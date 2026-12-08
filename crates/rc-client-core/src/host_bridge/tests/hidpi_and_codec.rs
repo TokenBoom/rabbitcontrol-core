@@ -143,6 +143,7 @@ fn client_media_caps_and_fps_change_adapt_hidpi_physical_resolution_within_codec
         true,
         None,
         owner_replay,
+        Arc::new(Mutex::new(rc_session::AuthRateLimiter::new())),
         Box::new(AutoApprover),
         Arc::clone(&updates),
     )
@@ -1115,6 +1116,8 @@ fn t1_120hz_fps_clamp_hevc_native_hidpi_hard_dim_cap_and_h264_first_connect_guar
             true,
             None,
             owner_replay,
+            Arc::new(Mutex::new(rc_session::AuthRateLimiter::new())),
+            None,
             Box::new(AutoApprover),
         );
         assert_eq!(

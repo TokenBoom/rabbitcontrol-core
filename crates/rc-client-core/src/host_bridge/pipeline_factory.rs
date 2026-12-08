@@ -375,6 +375,8 @@ pub(super) fn default_host_session_config(
     allow_remote_assist: bool,
     owner_verifier: Option<Arc<dyn OwnerTicketVerifier>>,
     owner_replay_cache: Arc<Mutex<rc_session::OwnerReplayCache>>,
+    auth_rate_limiter: Arc<Mutex<rc_session::AuthRateLimiter>>,
+    peer_rate_limit_key: Option<String>,
     approver: Box<dyn ConnectionApprover>,
 ) -> (HostSessionConfig, bool) {
     let injector: Box<dyn rc_input::InputInjector> = build_injector(prefer_hardware);
@@ -421,6 +423,8 @@ pub(super) fn default_host_session_config(
             allow_remote_assist,
             owner_verifier,
             replay_cache: Some(owner_replay_cache),
+            rate_limiter: Some(auth_rate_limiter),
+            peer_rate_limit_key,
             ..HostAuthConfig::default()
         },
         approver,
@@ -823,6 +827,7 @@ pub(super) fn build_host_session(
     allow_remote_assist: bool,
     owner_verifier: Option<Arc<dyn OwnerTicketVerifier>>,
     owner_replay_cache: Arc<Mutex<rc_session::OwnerReplayCache>>,
+    auth_rate_limiter: Arc<Mutex<rc_session::AuthRateLimiter>>,
     approver: Box<dyn ConnectionApprover>,
     updates: Arc<BoundedHostUpdateQueue>,
 ) -> Result<BuiltUiHost, String> {
@@ -835,6 +840,8 @@ pub(super) fn build_host_session(
         allow_remote_assist,
         owner_verifier,
         owner_replay_cache,
+        auth_rate_limiter,
+        None,
         approver,
     );
 
@@ -896,6 +903,8 @@ pub(super) fn build_transport_host_session(
     allow_remote_assist: bool,
     owner_verifier: Option<Arc<dyn OwnerTicketVerifier>>,
     owner_replay_cache: Arc<Mutex<rc_session::OwnerReplayCache>>,
+    auth_rate_limiter: Arc<Mutex<rc_session::AuthRateLimiter>>,
+    peer_rate_limit_key: Option<String>,
     approver: Box<dyn ConnectionApprover>,
     updates: Arc<BoundedHostUpdateQueue>,
 ) -> Result<BuiltUiHost, String> {
@@ -908,6 +917,8 @@ pub(super) fn build_transport_host_session(
         allow_remote_assist,
         owner_verifier,
         owner_replay_cache,
+        auth_rate_limiter,
+        peer_rate_limit_key,
         approver,
     );
 

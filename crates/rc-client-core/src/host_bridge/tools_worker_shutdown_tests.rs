@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, RwLock};
 use std::thread;
@@ -43,6 +44,7 @@ fn file_host_worker_drop_returns_promptly_when_worker_thread_is_parked() {
     let worker = FileHostWorker {
         in_tx: Some(in_tx),
         out_rx: Some(out_rx),
+        active_transfers: Arc::new(Mutex::new(HashMap::new())),
         cancel: Arc::clone(&cancel),
         exited: Arc::clone(&exited),
         thread: Some(parked),

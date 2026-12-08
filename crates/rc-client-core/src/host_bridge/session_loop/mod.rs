@@ -193,6 +193,9 @@ pub(super) struct SessionLoopCtx<'a> {
     pub(super) portmap_host: PortMapHostEngine,
     pub(super) update_worker: crate::updater::HostUpdateWorker,
     pub(super) pending_file_in: VecDeque<Vec<u8>>,
+    pub(super) pending_file_in_bytes: usize,
+    pub(super) file_in_worker_stalled: bool,
+    pub(super) last_file_worker_overflow_respawn: Option<Instant>,
     pub(super) pending_file_tx: VecDeque<Vec<u8>>,
     pub(super) pending_term_tx: VecDeque<Vec<u8>>,
     pub(super) pending_portmap_tx: VecDeque<Vec<u8>>,
@@ -596,6 +599,9 @@ impl<'a> SessionLoopCtx<'a> {
             portmap_host,
             update_worker,
             pending_file_in: VecDeque::new(),
+            pending_file_in_bytes: 0,
+            file_in_worker_stalled: false,
+            last_file_worker_overflow_respawn: None,
             pending_file_tx: VecDeque::new(),
             pending_term_tx: VecDeque::new(),
             pending_portmap_tx: VecDeque::new(),
@@ -838,19 +844,15 @@ impl<'a> SessionLoopCtx<'a> {
         self.last_busy = r.busy || tools_busy || audio_busy;
         if !self.last_busy && self.host.state() == SessionState::Streaming {
             let has_active_media = self.host.has_active_media();
-            let wait_budget = if self.pending_file_in.is_empty()
-                && self.pending_display_tx.is_empty()
-                && self.pending_update_tx.is_empty()
-                && !self.window_mode.has_pending_outbound()
-            {
-                if has_active_media {
-                    Duration::from_micros(500)
-                } else {
-                    Duration::from_millis(3)
-                }
-            } else {
-                Duration::from_micros(500)
-            };
+            let other_pending = !self.pending_display_tx.is_empty()
+                || !self.pending_update_tx.is_empty()
+                || self.window_mode.has_pending_outbound();
+            let wait_budget = compute_idle_wait_budget(
+                has_active_media,
+                other_pending,
+                self.pending_file_in.is_empty(),
+                self.file_in_worker_stalled,
+            );
             if has_active_media {
                 self.host.wait_media_event(wait_budget);
             } else {
@@ -961,6 +963,29 @@ impl<'a> SessionLoopCtx<'a> {
             reason,
             preempted_by_incoming: self.preempted_by_incoming,
         }
+    }
+}
+
+pub(in crate::host_bridge) fn compute_idle_wait_budget(
+    has_active_media: bool,
+    other_pending: bool,
+    pending_file_in_empty: bool,
+    file_in_worker_stalled: bool,
+) -> Duration {
+    if pending_file_in_empty && !other_pending {
+        if has_active_media {
+            Duration::from_micros(500)
+        } else {
+            Duration::from_millis(3)
+        }
+    } else if !has_active_media
+        && !pending_file_in_empty
+        && file_in_worker_stalled
+        && !other_pending
+    {
+        Duration::from_millis(2)
+    } else {
+        Duration::from_micros(500)
     }
 }
 

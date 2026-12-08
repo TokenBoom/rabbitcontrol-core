@@ -162,7 +162,8 @@ impl HostSession {
         self.cfg.approver.cancel();
         self.pending_auth = None;
         self.detached_candidate_deadline_us = None;
-        self.peer_addr = FALLBACK_PEER_ADDR;
+        self.peer_addr = transport.remote_addr().unwrap_or(FALLBACK_PEER_ADDR);
+        self.cfg.auth.peer_rate_limit_key = None;
         self.transport = Some(transport);
         Ok(())
     }
@@ -263,6 +264,7 @@ impl HostSession {
             match endpoint.accept(DETACHED_ACCEPT_TIMEOUT) {
                 Ok(t) => {
                     self.peer_addr = t.remote_addr();
+                    self.cfg.auth.peer_rate_limit_key = None;
                     self.pending_auth = None;
                     self.detached_candidate_deadline_us =
                         Some(now_us.saturating_add(self.detached_candidate_timeout_us()));

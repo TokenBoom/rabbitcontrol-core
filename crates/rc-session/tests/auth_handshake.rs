@@ -1020,3 +1020,509 @@ mod quic_session_auth {
         host_driver.join().expect("host driver join");
     }
 }
+
+// ─────────────────────────────────────────────────────────────────
+// Issue #23：口令在线爆破限流、PBKDF2 前双门拦截、OwnerTicket 豁免与 peer_addr 透传
+// ─────────────────────────────────────────────────────────────────
+
+mod rate_limit_handshake {
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use rc_capture::{DisplayInfo, FakeBackend, FakeBackendConfig, FakeContent};
+    use rc_encode::{EncoderConfig, FakeEncoder};
+    use rc_input::{InputEvent, InputInjector};
+    use rc_pipeline::PipelineConfig;
+    use rc_session::auth::{
+        compute_proof, AuthRateLimiter, AutoApprover, ClientAuthConfig, ClientAuthenticator,
+        HostAuthAction, HostAuthConfig, HostAuthenticator, OwnerTicketSigner, OwnerTicketVerifier,
+        VerifiedOwnerTicket,
+    };
+    use rc_session::proto::{
+        AuthMethod, AuthResponse, AuthStatus, ControlMessage, Hello, SessionParams, AUTH_SALT_LEN,
+        PROTOCOL_VERSION,
+    };
+    use rc_session::{HostSession, HostSessionConfig, MockTransport, SessionState};
+    use rc_types::{Error, Resolution, Result};
+
+    fn sample_params() -> SessionParams {
+        SessionParams {
+            width: 1280,
+            height: 720,
+            fps: 60,
+            bitrate_bps: 4_000_000,
+        }
+    }
+
+    fn make_password_hello(session_id: u64) -> Hello {
+        Hello {
+            version: PROTOCOL_VERSION,
+            session_id,
+            requested: sample_params(),
+            auth_method: AuthMethod::Password,
+            auth_payload: Vec::new(),
+        }
+    }
+
+    struct StubOwnerAuth;
+
+    impl OwnerTicketSigner for StubOwnerAuth {
+        fn ticket_payload(&self) -> Vec<u8> {
+            b"stub-owner-ticket".to_vec()
+        }
+
+        fn sign_challenge(
+            &self,
+            hello_session_id: u64,
+            salt: &[u8; AUTH_SALT_LEN],
+        ) -> Result<Vec<u8>> {
+            let mut sig = hello_session_id.to_le_bytes().to_vec();
+            sig.extend_from_slice(salt);
+            Ok(sig)
+        }
+    }
+
+    impl OwnerTicketVerifier for StubOwnerAuth {
+        fn verify_ticket(&self, payload: &[u8], _now_unix_sec: u64) -> Result<VerifiedOwnerTicket> {
+            if payload != b"stub-owner-ticket" {
+                return Err(Error::InvalidConfig("bad ticket".into()));
+            }
+            Ok(VerifiedOwnerTicket {
+                ticket_id: format!("tkt-{}", NEXT_TICKET_SEQ.fetch_add(1, Ordering::Relaxed)),
+                user_id: "user-owner".into(),
+                caller_device_id: "dev-owner".into(),
+                caller_pubkey_hex: "00".repeat(32),
+                target_device_id: "dev-host".into(),
+                session_id_str: "sid-owner".into(),
+                expires_at_unix_sec: u64::MAX,
+            })
+        }
+
+        fn verify_challenge_signature(
+            &self,
+            _ticket: &VerifiedOwnerTicket,
+            hello_session_id: u64,
+            salt: &[u8; AUTH_SALT_LEN],
+            signature: &[u8],
+        ) -> Result<()> {
+            let mut expected = hello_session_id.to_le_bytes().to_vec();
+            expected.extend_from_slice(salt);
+            if signature == expected.as_slice() {
+                Ok(())
+            } else {
+                Err(Error::InvalidConfig("bad signature".into()))
+            }
+        }
+    }
+
+    static NEXT_TICKET_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn make_host_cfg(
+        limiter: Arc<Mutex<AuthRateLimiter>>,
+        now_sec: Arc<AtomicU64>,
+        peer_key: Option<String>,
+    ) -> HostAuthConfig {
+        HostAuthConfig {
+            password: Some("correct-horse-battery".into()),
+            iterations: 64,
+            owner_verifier: Some(Arc::new(StubOwnerAuth)),
+            unix_time_fn: Some(Arc::new(move || now_sec.load(Ordering::Acquire))),
+            rate_limiter: Some(limiter),
+            peer_rate_limit_key: peer_key,
+            ..HostAuthConfig::default()
+        }
+    }
+
+    #[test]
+    fn five_wrong_passwords_trigger_dual_gate_skip_pbkdf2_and_exempt_owner_ticket() {
+        let limiter = Arc::new(Mutex::new(AuthRateLimiter::new()));
+        let now_sec = Arc::new(AtomicU64::new(10_000));
+        let attacker_ip_base = "203.0.113.10";
+        let other_ip: SocketAddr = "198.51.100.7:41000".parse().unwrap();
+
+        // 并发提前拿到一次 Challenge（模拟攻击者在 5 次失败前并行开启的多条连接），
+        // 用于验证 Gate 2（on_auth_response_at）在 PBKDF2 之前直接拦截。
+        let mut inflight_host = HostAuthenticator::new(make_host_cfg(
+            Arc::clone(&limiter),
+            Arc::clone(&now_sec),
+            None,
+        ));
+        let inflight_addr: SocketAddr = format!("{attacker_ip_base}:40000").parse().unwrap();
+        let inflight_ch = match inflight_host.on_hello(&make_password_hello(900), inflight_addr) {
+            HostAuthAction::Challenge(ch) => ch,
+            other => panic!("expected Challenge for pre-lockout inflight conn, got {other:?}"),
+        };
+
+        // 同 IP 不同源端口连续输错 5 次口令 -> 前 5 次都进入挑战并验密失败，第 5 次后触发 2s 锁定。
+        for i in 0..5u16 {
+            let mut host = HostAuthenticator::new(make_host_cfg(
+                Arc::clone(&limiter),
+                Arc::clone(&now_sec),
+                None,
+            ));
+            let addr: SocketAddr = format!("{attacker_ip_base}:{}", 41000 + i).parse().unwrap();
+            let ch = match host.on_hello(&make_password_hello(u64::from(i + 1)), addr) {
+                HostAuthAction::Challenge(ch) => ch,
+                other => panic!("attempt {} must issue Challenge, got {other:?}", i + 1),
+            };
+            let bad_proof = compute_proof(b"wrong-password", &ch.salt, ch.iterations);
+            assert_eq!(
+                host.on_auth_response(&AuthResponse { proof: bad_proof }),
+                HostAuthAction::Conclude(AuthStatus::Rejected)
+            );
+        }
+        assert_eq!(
+            limiter
+                .lock()
+                .unwrap()
+                .failure_count(&format!("ip:{attacker_ip_base}")),
+            5
+        );
+
+        // 1) Gate 1：第 6 次 Hello(Password) 在发 AuthChallenge 之前直接拒绝（完全跳过挑战与 PBKDF2）。
+        let mut gated_hello_host = HostAuthenticator::new(make_host_cfg(
+            Arc::clone(&limiter),
+            Arc::clone(&now_sec),
+            None,
+        ));
+        let addr6: SocketAddr = format!("{attacker_ip_base}:49999").parse().unwrap();
+        assert_eq!(
+            gated_hello_host.on_hello(&make_password_hello(6), addr6),
+            HostAuthAction::Conclude(AuthStatus::Rejected),
+            "Gate 1 must reject locked IP before issuing AuthChallenge"
+        );
+
+        // 2) Gate 2：锁定期内，此前已拿到 Challenge 的并行连接即使提交【正确密码 proof】，
+        //    也必须在调用 PBKDF2 verify_proof 之前直接拒绝，且失败计数保持 5（证明未进入 verify_proof / record_success）。
+        let valid_proof = compute_proof(
+            b"correct-horse-battery",
+            &inflight_ch.salt,
+            inflight_ch.iterations,
+        );
+        assert_eq!(
+            inflight_host.on_auth_response(&AuthResponse { proof: valid_proof }),
+            HostAuthAction::Conclude(AuthStatus::Rejected),
+            "Gate 2 must reject before PBKDF2 while locked"
+        );
+        assert_eq!(
+            limiter
+                .lock()
+                .unwrap()
+                .failure_count(&format!("ip:{attacker_ip_base}")),
+            5,
+            "Gate 2 short-circuit must not alter failure count"
+        );
+
+        // 3) 不同来源 IP 完全不受影响，可正常以正确密码通过。
+        let mut other_host = HostAuthenticator::new(make_host_cfg(
+            Arc::clone(&limiter),
+            Arc::clone(&now_sec),
+            None,
+        ));
+        let other_ch = match other_host.on_hello(&make_password_hello(77), other_ip) {
+            HostAuthAction::Challenge(ch) => ch,
+            other => panic!("other IP must not be locked, got {other:?}"),
+        };
+        let other_proof = compute_proof(
+            b"correct-horse-battery",
+            &other_ch.salt,
+            other_ch.iterations,
+        );
+        assert_eq!(
+            other_host.on_auth_response(&AuthResponse { proof: other_proof }),
+            HostAuthAction::Wait
+        );
+        let mut auto = AutoApprover;
+        assert_eq!(
+            other_host.poll_approval(1_000, &mut auto),
+            HostAuthAction::Conclude(AuthStatus::Ok)
+        );
+
+        // 4) 同源机主 OwnerTicket 自控在口令锁定期必须 100% 放行！
+        let mut owner_host = HostAuthenticator::new(make_host_cfg(
+            Arc::clone(&limiter),
+            Arc::clone(&now_sec),
+            None,
+        ));
+        let owner_client = ClientAuthenticator::new(ClientAuthConfig {
+            owner_signer: Some(Arc::new(StubOwnerAuth)),
+            ..ClientAuthConfig::default()
+        });
+        let (owner_method, owner_payload) = owner_client.hello_auth();
+        assert_eq!(owner_method, AuthMethod::OwnerTicket);
+        let owner_hello = Hello {
+            version: PROTOCOL_VERSION,
+            session_id: 888,
+            requested: sample_params(),
+            auth_method: owner_method,
+            auth_payload: owner_payload,
+        };
+        let owner_ch = match owner_host.on_hello(&owner_hello, addr6) {
+            HostAuthAction::Challenge(ch) => ch,
+            other => panic!("OwnerTicket must bypass password rate limiter, got {other:?}"),
+        };
+        let sig = StubOwnerAuth
+            .sign_challenge(888, &owner_ch.salt)
+            .expect("sign");
+        assert_eq!(
+            owner_host.on_owner_auth_response(&sig),
+            HostAuthAction::Conclude(AuthStatus::Ok)
+        );
+
+        // 5) 虚拟时钟推进 2s 解除锁定 -> 正确密码通过并清零该来源失败计数。
+        now_sec.fetch_add(2, Ordering::AcqRel);
+        let mut recovered_host = HostAuthenticator::new(make_host_cfg(
+            Arc::clone(&limiter),
+            Arc::clone(&now_sec),
+            None,
+        ));
+        let ch_ok = match recovered_host.on_hello(&make_password_hello(99), addr6) {
+            HostAuthAction::Challenge(ch) => ch,
+            other => panic!("must unlock after 2s virtual clock advance, got {other:?}"),
+        };
+        let ok_proof = compute_proof(b"correct-horse-battery", &ch_ok.salt, ch_ok.iterations);
+        assert_eq!(
+            recovered_host.on_auth_response(&AuthResponse { proof: ok_proof }),
+            HostAuthAction::Wait
+        );
+        assert_eq!(
+            recovered_host.poll_approval(1_000, &mut auto),
+            HostAuthAction::Conclude(AuthStatus::Ok)
+        );
+        assert_eq!(
+            limiter
+                .lock()
+                .unwrap()
+                .failure_count(&format!("ip:{attacker_ip_base}")),
+            0,
+            "successful password auth must clear failure counter"
+        );
+    }
+
+    struct NoopInjector;
+    impl InputInjector for NoopInjector {
+        fn inject(&mut self, _events: &[InputEvent]) -> Result<()> {
+            Ok(())
+        }
+        fn set_screen_size(&mut self, _w: u32, _h: u32) {}
+    }
+
+    fn dummy_media() -> (
+        Box<dyn rc_capture::CaptureBackend>,
+        Box<dyn rc_encode::Encoder>,
+    ) {
+        let capture = Box::new(
+            FakeBackend::new(FakeBackendConfig {
+                display: DisplayInfo {
+                    id: rc_types::DisplayId(0),
+                    resolution: Resolution::new(64, 64),
+                    scale: 1.0,
+                    hdr: false,
+                },
+                fps: 30,
+                content: FakeContent::Static,
+                dirty_rect: None,
+            })
+            .expect("fake capture"),
+        );
+        let encoder = Box::new(
+            FakeEncoder::new(EncoderConfig {
+                resolution: Resolution::new(64, 64),
+                fps: 30,
+                bitrate_bps: 1_000_000,
+                ..EncoderConfig::default()
+            })
+            .expect("fake encoder"),
+        );
+        (capture, encoder)
+    }
+
+    #[test]
+    fn host_session_init_common_and_offer_transport_propagate_remote_addr() {
+        let initial_peer: SocketAddr = "192.168.10.20:51234".parse().unwrap();
+        let offered_peer: SocketAddr = "10.20.30.40:60001".parse().unwrap();
+
+        let mut t1 = MockTransport::new();
+        t1.set_remote_addr(Some(initial_peer));
+        t1.deliver_reliable(&ControlMessage::Hello(Hello {
+            version: PROTOCOL_VERSION,
+            session_id: 1,
+            requested: sample_params(),
+            auth_method: AuthMethod::None,
+            auth_payload: Vec::new(),
+        }));
+
+        let mut cfg = HostSessionConfig::new(
+            "127.0.0.1:9901".parse().unwrap(),
+            sample_params(),
+            Box::new(NoopInjector),
+        );
+        cfg.pipeline = PipelineConfig {
+            resolution: Resolution::new(64, 64),
+            fps: 30,
+            bitrate_bps: 1_000_000,
+            prefer_hardware: false,
+            ..PipelineConfig::default()
+        };
+        cfg.handshake_timeout = Duration::from_millis(200);
+
+        let (cap, enc) = dummy_media();
+        let mut host = HostSession::with_parts(cfg, Box::new(t1), cap, enc, Arc::new(|| 0))
+            .expect("with_parts");
+        assert_eq!(
+            host.peer_addr(),
+            initial_peer,
+            "HostSession::init_common must read transport.remote_addr()"
+        );
+
+        host.handshake().expect("handshake");
+        assert_eq!(host.state(), SessionState::Streaming);
+        host.on_disconnected(1_000);
+        assert_eq!(host.state(), SessionState::Detached);
+
+        let mut t2 = MockTransport::new();
+        t2.set_remote_addr(Some(offered_peer));
+        host.offer_transport(Box::new(t2)).expect("offer_transport");
+        assert_eq!(
+            host.peer_addr(),
+            offered_peer,
+            "HostSession::offer_transport must read transport.remote_addr()"
+        );
+    }
+
+    /// 100% 确定性单线程传输包装：收到 host 发出的 `AuthChallenge` 时立即在同线程回灌 `AuthResponse`，
+    /// 彻底消除多线程与 `MockTransport` 零超时 poll 间的调度竞态。
+    struct AutoPasswordReplyTransport {
+        inner: MockTransport,
+        password: &'static [u8],
+    }
+
+    impl rc_net::Transport for AutoPasswordReplyTransport {
+        fn send_datagram(&mut self, data: &[u8]) -> Result<()> {
+            self.inner.send_datagram(data)
+        }
+
+        fn send_reliable(&mut self, data: &[u8]) -> Result<()> {
+            self.inner.send_reliable(data)?;
+            if let Ok(ControlMessage::AuthChallenge(ch)) = ControlMessage::decode(data) {
+                let proof = compute_proof(self.password, &ch.salt, ch.iterations);
+                self.inner
+                    .deliver_reliable(&ControlMessage::AuthResponse(AuthResponse { proof }));
+            }
+            Ok(())
+        }
+
+        fn poll(&mut self, timeout: Duration) -> Result<Vec<rc_net::NetEvent>> {
+            self.inner.poll(timeout)
+        }
+
+        fn stats(&self) -> rc_net::NetStats {
+            self.inner.stats()
+        }
+
+        fn remote_addr(&self) -> Option<SocketAddr> {
+            self.inner.remote_addr()
+        }
+    }
+
+    #[test]
+    fn detached_offer_transport_clears_stale_peer_rate_limit_key() {
+        let limiter = Arc::new(Mutex::new(AuthRateLimiter::new()));
+        let now_sec = Arc::new(AtomicU64::new(30_000));
+        let initial_peer: SocketAddr = "192.168.10.20:51234".parse().unwrap();
+        let new_peer: SocketAddr = "198.51.100.99:55555".parse().unwrap();
+
+        let mut host_t1 = MockTransport::new();
+        host_t1.set_remote_addr(Some(initial_peer));
+        host_t1.deliver_reliable(&ControlMessage::Hello(make_password_hello(101)));
+        let auto_t1 = AutoPasswordReplyTransport {
+            inner: host_t1,
+            password: b"host-secret",
+        };
+
+        let mut cfg = HostSessionConfig::new(
+            "127.0.0.1:9901".parse().unwrap(),
+            sample_params(),
+            Box::new(NoopInjector),
+        );
+        cfg.pipeline = PipelineConfig {
+            resolution: Resolution::new(64, 64),
+            fps: 30,
+            bitrate_bps: 1_000_000,
+            prefer_hardware: false,
+            ..PipelineConfig::default()
+        };
+        cfg.handshake_timeout = Duration::from_millis(200);
+        cfg.auth = HostAuthConfig {
+            password: Some("host-secret".into()),
+            iterations: 32,
+            unix_time_fn: Some(Arc::new({
+                let clk = Arc::clone(&now_sec);
+                move || clk.load(Ordering::Acquire)
+            })),
+            rate_limiter: Some(Arc::clone(&limiter)),
+            peer_rate_limit_key: Some("device:old".into()),
+            ..HostAuthConfig::default()
+        };
+
+        // 1) 首轮连接带 peer_rate_limit_key = Some("device:old") 单线程确定性完成握手进入 Streaming。
+        let (cap, enc) = dummy_media();
+        let mut host = HostSession::with_parts(cfg, Box::new(auto_t1), cap, enc, Arc::new(|| 0))
+            .expect("with_parts");
+        host.handshake().expect("initial handshake");
+        assert_eq!(host.state(), SessionState::Streaming);
+
+        // 2) 断线进入 Detached 后，经 offer_transport 注入来自 new_peer 的新连接并提交错误密码。
+        host.on_disconnected(1_000);
+        assert_eq!(host.state(), SessionState::Detached);
+
+        let (mut host_t2, mut client_t2) = rc_session::pair();
+        host_t2.set_remote_addr(Some(new_peer));
+        host.offer_transport(Box::new(host_t2))
+            .expect("offer_transport");
+
+        let mut hello_buf = Vec::new();
+        ControlMessage::Hello(make_password_hello(202)).encode(&mut hello_buf);
+        rc_net::Transport::send_reliable(&mut client_t2, &hello_buf).expect("send hello 2");
+
+        // 第一拍 tick_detached 收到 Hello 并发出 AuthChallenge。
+        let out1 = host.tick_detached(2_000).expect("tick_detached 1");
+        assert_eq!(out1, rc_session::DetachOutcome::Waiting);
+
+        let challenge = rc_net::Transport::poll(&mut client_t2, Duration::ZERO)
+            .expect("poll client 2")
+            .into_iter()
+            .find_map(|ev| match ev {
+                rc_net::NetEvent::Reliable(raw) => match ControlMessage::decode(&raw).ok()? {
+                    ControlMessage::AuthChallenge(ch) => Some(ch),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("must receive AuthChallenge on detached candidate");
+
+        // 提交错误密码 proof。
+        let bad_proof = compute_proof(b"wrong-password", &challenge.salt, challenge.iterations);
+        let mut resp_buf = Vec::new();
+        ControlMessage::AuthResponse(AuthResponse { proof: bad_proof }).encode(&mut resp_buf);
+        rc_net::Transport::send_reliable(&mut client_t2, &resp_buf).expect("send bad auth resp");
+
+        let out2 = host.tick_detached(3_000).expect("tick_detached 2");
+        assert_eq!(out2, rc_session::DetachOutcome::Waiting);
+
+        // 3) 断言：失败计数必须记在 ip:198.51.100.99 上，绝不能污染旧连接的 device:old！
+        let guard = limiter.lock().unwrap();
+        assert_eq!(
+            guard.failure_count("device:old"),
+            0,
+            "stale peer_rate_limit_key from previous connection must not be polluted"
+        );
+        assert_eq!(
+            guard.failure_count("ip:198.51.100.99"),
+            1,
+            "new detached candidate failure must be accounted under ip:<new_peer>"
+        );
+    }
+}

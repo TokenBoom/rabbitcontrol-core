@@ -501,6 +501,7 @@ fn detached_resume_revokes_file_transfer_and_clears_pending_file_state() {
         true,
         None,
         owner_replay,
+        Arc::new(Mutex::new(rc_session::AuthRateLimiter::new())),
         Box::new(AutoApprover),
         Arc::clone(&updates),
     )

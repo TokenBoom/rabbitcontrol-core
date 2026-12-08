@@ -500,3 +500,216 @@ fn mdns_announcement_includes_ula_aaaa_after_gua_and_parses_os_ula() {
         ]
     );
 }
+
+#[derive(Default)]
+struct MockPlatformMdnsState {
+    ops: Vec<&'static str>,
+    callbacks: Vec<MdnsEventCallback>,
+    sync_emit_on_start: Option<MdnsEvent>,
+}
+
+struct MockDropGuard {
+    state: Arc<Mutex<MockPlatformMdnsState>>,
+}
+
+impl Drop for MockDropGuard {
+    fn drop(&mut self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ops
+            .push("drop_guard");
+    }
+}
+
+struct MockPlatformMdnsProvider {
+    state: Arc<Mutex<MockPlatformMdnsState>>,
+}
+
+impl MdnsProvider for MockPlatformMdnsProvider {
+    fn start_browsing(&self, on_event: MdnsEventCallback) -> Result<Box<dyn Any + Send>, String> {
+        let sync_ev = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.ops.push("start_browsing");
+            st.callbacks.push(Arc::clone(&on_event));
+            st.sync_emit_on_start.clone()
+        };
+        if let Some(ev) = sync_ev {
+            // 验证同步回调不会与 clear_and_refresh() 的 peers 锁产生 AB-AA 自死锁。
+            on_event(ev);
+        }
+        Ok(Box::new(MockDropGuard {
+            state: Arc::clone(&self.state),
+        }))
+    }
+
+    fn set_advertising(
+        &self,
+        _instance_id: u64,
+        _record: Option<MdnsServiceRecord>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn refresh(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ops
+            .push("refresh");
+    }
+}
+
+#[test]
+fn platform_mdns_refresh_gen_guards_stale_events_and_orders_resubscribe() {
+    let state = Arc::new(Mutex::new(MockPlatformMdnsState {
+        ops: Vec::new(),
+        callbacks: Vec::new(),
+        sync_emit_on_start: Some(MdnsEvent::Upsert {
+            instance_id: 9001,
+            name: "SyncPeer".to_string(),
+            addrs: vec!["192.168.10.2:9901".parse().unwrap()],
+            requires_password: false,
+            device_id: Some("111222333".to_string()),
+        }),
+    }));
+    let provider: Arc<dyn MdnsProvider> = Arc::new(MockPlatformMdnsProvider {
+        state: Arc::clone(&state),
+    });
+
+    let cfg = LanDiscoveryConfig {
+        enable_legacy_multicast: false,
+        enable_mdns: true,
+        enable_active_probe: false,
+    };
+    let mut handle = LanDiscoveryHandle::spawn_inner(42, "Self".to_string(), cfg, Some(provider));
+
+    // 启动同步回调应写入初始代次（gen=0）节点。
+    assert_eq!(
+        handle.lookup_lan_addr("111222333"),
+        Some("192.168.10.2:9901".parse().unwrap())
+    );
+
+    // 清空同步回放，准备验证 clear_and_refresh 顺序与旧回调拦截。
+    state.lock().unwrap().sync_emit_on_start = None;
+    let cb_gen0 = Arc::clone(&state.lock().unwrap().callbacks[0]);
+
+    handle.clear_and_refresh();
+
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(
+            st.ops,
+            vec!["start_browsing", "drop_guard", "refresh", "start_browsing"],
+            "必须严格按 drop(old_guard) -> refresh -> start_browsing 顺序执行"
+        );
+        assert_eq!(st.callbacks.len(), 2);
+    }
+    assert!(handle.lookup_lan_addr("111222333").is_none());
+
+    // 旧代次（gen=0）晚到事件必须被 refresh_gen 守卫拦截。
+    cb_gen0(MdnsEvent::Upsert {
+        instance_id: 9002,
+        name: "StalePeer".to_string(),
+        addrs: vec!["192.168.10.3:9901".parse().unwrap()],
+        requires_password: false,
+        device_id: Some("222333444".to_string()),
+    });
+    assert!(handle.lookup_lan_addr("222333444").is_none());
+
+    // 新代次（gen=1）回调事件应正常写入。
+    let cb_gen1 = Arc::clone(&state.lock().unwrap().callbacks[1]);
+    cb_gen1(MdnsEvent::Upsert {
+        instance_id: 9003,
+        name: "FreshPeer".to_string(),
+        addrs: vec!["192.168.20.4:9901".parse().unwrap()],
+        requires_password: true,
+        device_id: Some("333444555".to_string()),
+    });
+    assert_eq!(
+        handle.lookup_lan_addr("333444555"),
+        Some("192.168.20.4:9901".parse().unwrap())
+    );
+
+    // 同步回调在 clear_and_refresh 内再次触发也不得自死锁。
+    state.lock().unwrap().sync_emit_on_start = Some(MdnsEvent::Upsert {
+        instance_id: 9004,
+        name: "FreshSyncAfterRefresh".to_string(),
+        addrs: vec!["192.168.30.5:9901".parse().unwrap()],
+        requires_password: false,
+        device_id: Some("444555666".to_string()),
+    });
+    handle.clear_and_refresh();
+    assert!(handle.lookup_lan_addr("333444555").is_none());
+    assert_eq!(
+        handle.lookup_lan_addr("444555666"),
+        Some("192.168.30.5:9901".parse().unwrap())
+    );
+
+    handle.stop();
+}
+
+#[test]
+fn platform_mdns_concurrent_clear_and_refresh_keeps_latest_generation_active() {
+    let state = Arc::new(Mutex::new(MockPlatformMdnsState::default()));
+    let provider: Arc<dyn MdnsProvider> = Arc::new(MockPlatformMdnsProvider {
+        state: Arc::clone(&state),
+    });
+    let cfg = LanDiscoveryConfig {
+        enable_legacy_multicast: false,
+        enable_mdns: true,
+        enable_active_probe: false,
+    };
+    let handle = Arc::new(LanDiscoveryHandle::spawn_inner(
+        42,
+        "Self".to_string(),
+        cfg,
+        Some(provider),
+    ));
+
+    let barrier = Arc::new(std::sync::Barrier::new(4));
+    let mut threads = Vec::new();
+    for _ in 0..4 {
+        let h = Arc::clone(&handle);
+        let b = Arc::clone(&barrier);
+        threads.push(std::thread::spawn(move || {
+            b.wait();
+            for _ in 0..5 {
+                h.clear_and_refresh();
+            }
+        }));
+    }
+    for t in threads {
+        t.join().expect("join refresh thread");
+    }
+
+    // 最后一个注册的回调必须绑定最新 refresh_gen，能正常写入；更早的回调全部失效。
+    let (stale_cb, latest_cb) = {
+        let st = state.lock().unwrap();
+        assert_eq!(st.callbacks.len(), 21);
+        (
+            Arc::clone(&st.callbacks[st.callbacks.len() - 2]),
+            Arc::clone(st.callbacks.last().unwrap()),
+        )
+    };
+    stale_cb(MdnsEvent::Upsert {
+        instance_id: 8001,
+        name: "Stale".to_string(),
+        addrs: vec!["10.0.0.1:9901".parse().unwrap()],
+        requires_password: false,
+        device_id: Some("555666777".to_string()),
+    });
+    assert!(handle.lookup_lan_addr("555666777").is_none());
+
+    latest_cb(MdnsEvent::Upsert {
+        instance_id: 8002,
+        name: "Latest".to_string(),
+        addrs: vec!["10.0.0.2:9901".parse().unwrap()],
+        requires_password: false,
+        device_id: Some("666777888".to_string()),
+    });
+    assert_eq!(
+        handle.lookup_lan_addr("666777888"),
+        Some("10.0.0.2:9901".parse().unwrap())
+    );
+}

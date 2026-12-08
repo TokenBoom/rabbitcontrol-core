@@ -21,6 +21,7 @@ use super::super::display_ctrl::{
 };
 use super::super::queues::{flush_pending_display_tx_checked, flush_pending_tool_queue};
 use super::super::routing::should_run_initial_bw_probe;
+use super::super::tools::file_worker::enqueue_client_pending_file_in;
 use super::super::types::{
     SessionUpdate, LOCAL_TOOL_DENIED_THROTTLE, MAX_TOOL_FRAMES_PER_TICK, PORTMAP_SNAPSHOT_INTERVAL,
     RUN_IDLE_POLL_BUDGET, RUN_POLL_BUDGET,
@@ -234,11 +235,17 @@ impl SessionLoopState<'_> {
         audio_busy
     }
 
+    fn clear_pending_file_in(&mut self) {
+        self.pending_file_in.clear();
+        self.pending_file_in_bytes = 0;
+    }
+
     /// 2b) W2/W3/W4 工具复用通道与显示控制通道收发。
     fn pump_tools_and_display_ctrl(&mut self) -> (bool, bool) {
         let incoming_tools = self.client.drain_tool_messages();
         let mut tools_busy = !incoming_tools.is_empty();
         let mut non_file_incoming: Vec<(u8, Vec<u8>)> = Vec::new();
+        let mut file_overflowed_this_tick = false;
 
         const MAX_STILL_TILES_PER_TICK: usize = 2;
         const MAX_STILL_TICK_BUDGET: Duration = Duration::from_micros(1_500);
@@ -249,8 +256,16 @@ impl SessionLoopState<'_> {
             if channel == TOOL_CHANNEL_FILE {
                 if rc_tools::is_window_drop_frame(&payload) {
                     self.handle_incoming_window_drop_frame(payload);
-                } else {
-                    self.pending_file_in.push_back(payload);
+                } else if self.peer_tool_perms.allow_file_transfer {
+                    enqueue_client_pending_file_in(
+                        &mut self.pending_file_in,
+                        &mut self.pending_file_in_bytes,
+                        &mut self.pending_file_tx,
+                        self.file_worker,
+                        payload,
+                        &mut file_overflowed_this_tick,
+                        &mut tools_busy,
+                    );
                 }
             } else if channel == TOOL_CHANNEL_DISPLAY_CTRL {
                 self.handle_incoming_display_ctrl_budgeted(
@@ -477,7 +492,7 @@ impl SessionLoopState<'_> {
                     allow_port_map: *allow_port_map,
                 };
                 if !self.peer_tool_perms.allow_file_transfer {
-                    self.pending_file_in.clear();
+                    self.clear_pending_file_in();
                     self.pending_file_tx.clear();
                     self.file_worker
                         .abort_all_active("目标设备已禁用文件传输权限，当前传输已中止");
@@ -911,23 +926,28 @@ impl SessionLoopState<'_> {
         let poll_portmap = self.pending_portmap_tx.is_empty();
         let mut new_term_events: Vec<TerminalEvent> = Vec::new();
 
-        // H12：非阻塞冲刷入站文件帧至专用文件工作线程（满载时留待下拍重试，零丢帧；权限被禁时立即清空）。
+        // H12：非阻塞冲刷入站文件帧至专用文件工作线程（零克隆 pop_front/push_front，满载时留待下拍重试；权限被禁时立即清空）。
         if self.peer_tool_perms.allow_file_transfer {
-            while let Some(front) = self.pending_file_in.front() {
-                match self.file_worker.try_send_incoming(front.clone()) {
+            while let Some(frame) = self.pending_file_in.pop_front() {
+                let frame_len = frame.len();
+                match self.file_worker.try_send_incoming(frame) {
                     Ok(()) => {
-                        self.pending_file_in.pop_front();
+                        self.pending_file_in_bytes =
+                            self.pending_file_in_bytes.saturating_sub(frame_len);
                         *tools_busy = true;
                     }
-                    Err(mpsc::TrySendError::Full(_)) => break,
+                    Err(mpsc::TrySendError::Full(frame)) => {
+                        self.pending_file_in.push_front(frame);
+                        break;
+                    }
                     Err(mpsc::TrySendError::Disconnected(_)) => {
-                        self.pending_file_in.clear();
+                        self.clear_pending_file_in();
                         break;
                     }
                 }
             }
         } else {
-            self.pending_file_in.clear();
+            self.clear_pending_file_in();
         }
 
         // H12：在 `tools_hub.lock()` 之外非阻塞拉取文件工作线程产出的出站线帧（权限被禁时跳过拉取并清空队列，防止空读刷屏）。

@@ -376,6 +376,10 @@ impl HostSession {
         clock: SessionClock,
         state: SessionState,
     ) -> Self {
+        let peer_addr = transport
+            .as_ref()
+            .and_then(|t| t.remote_addr())
+            .unwrap_or(FALLBACK_PEER_ADDR);
         let owner_replay_cache = cfg
             .auth
             .replay_cache
@@ -428,7 +432,7 @@ impl HostSession {
             dirty_candidates_total: 0,
             accept_errors_total: 0,
             probe_datagrams_sent_total: 0,
-            peer_addr: FALLBACK_PEER_ADDR,
+            peer_addr,
             pending_auth: None,
             authenticated_owner: None,
             owner_replay_cache,

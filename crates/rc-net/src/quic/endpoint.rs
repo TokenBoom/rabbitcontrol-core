@@ -352,6 +352,10 @@ impl QuicEndpoint {
             Poll::Ready(Some(inc)) => inc,
         };
         drop(fut);
+        if self.endpoint().open_connections() >= MAX_CONCURRENT_SERVER_CONNECTIONS {
+            incoming.refuse();
+            return Ok(None);
+        }
         let hs_deadline = Instant::now()
             .checked_add(handshake_timeout)
             .ok_or_else(|| Error::InvalidConfig("accept handshake timeout overflow".into()))?;
@@ -482,6 +486,12 @@ impl QuicEndpoint {
             )?
             .ok_or_else(|| Error::Network(ENDPOINT_STOPPED_ERROR_MSG.into()))?;
 
+            if self.endpoint().open_connections() >= MAX_CONCURRENT_SERVER_CONNECTIONS {
+                incoming.refuse();
+                return Err(Error::Network(
+                    "too many concurrent QUIC connections".into(),
+                ));
+            }
             if let Some(exp) = expected_canon {
                 if canonical_ip_port(incoming.remote_address()) != exp {
                     incoming.refuse();
@@ -622,12 +632,24 @@ fn build_mtls_server_config(mtls: &MtlsConfig) -> Result<quinn::ServerConfig> {
     finish_server_config(tls)
 }
 
+/// QUIC 服务端单端点并发握手与连接上限（`quinn 0.11` 对应 `ServerConfig::max_incoming` 与
+/// `Endpoint::open_connections()` 门禁）：将默认 65,536 待处理握手收敛至 32，
+/// 防止未认证半开握手耗尽资源，同时为 `BusyLanReject`、断线重连、抢占与热切保留充足并发槽位。
+const MAX_CONCURRENT_SERVER_CONNECTIONS: usize = 32;
+/// 单个未接受 `Incoming` 的最大握手缓冲字节数（默认 10 MiB 收敛至 64 KiB）。
+const MAX_INCOMING_BUFFER_BYTES: u64 = 64 * 1024;
+/// 端点级全部未接受 `Incoming` 的总握手缓冲上限（默认 100 MiB 收敛至 2 MiB）。
+const MAX_INCOMING_BUFFER_TOTAL_BYTES: u64 = 2 * 1024 * 1024;
+
 fn finish_server_config(tls: rustls::ServerConfig) -> Result<quinn::ServerConfig> {
     let quic_server = quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(tls))
         .map_err(|e| Error::InvalidConfig(format!("quic server crypto: {e}")))?;
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_server));
     server_config
         .migration(true) // N9：允许连接迁移
+        .max_incoming(MAX_CONCURRENT_SERVER_CONNECTIONS)
+        .incoming_buffer_size(MAX_INCOMING_BUFFER_BYTES)
+        .incoming_buffer_size_total(MAX_INCOMING_BUFFER_TOTAL_BYTES)
         .transport_config(transport_config_for_role(Role::Host));
     Ok(server_config)
 }

@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -6,6 +7,7 @@ use rc_session::{
     TOOL_CHANNEL_AUDIO_CTRL, TOOL_CHANNEL_DISPLAY_CTRL, TOOL_CHANNEL_FILE, TOOL_CHANNEL_PORTMAP,
     TOOL_CHANNEL_TERMINAL,
 };
+use rc_tools::{FileWireMsg, TransferDirection};
 
 use crate::debug_log::{is_debug_log_enabled, log_p2p_event, DebugLogRole};
 use crate::display_ctrl::{self, DisplayControlMsg};
@@ -27,10 +29,14 @@ use super::super::transport_dial::{
     rebuild_host_p2p_mtls, spawn_host_reprobe_p2p_candidate, spawn_host_switch_relay_candidate,
 };
 use super::super::types::{
-    HostTransportKind, PreemptDecision, LAN_STALE_SIGNAL_GRACE, MAX_TOOL_FRAMES_PER_TICK,
-    PREEMPT_CHECK_INTERVAL, RELAY_INCOMING_TTL, TOOL_PERMISSION_DENIED_THROTTLE,
+    HostTransportKind, PreemptDecision, FILE_HOST_OVERFLOW_RESPAWN_COOLDOWN,
+    LAN_STALE_SIGNAL_GRACE, MAX_FILE_OVERFLOW_ABORT_FRAMES, MAX_FILE_PENDING_IN_BYTES,
+    MAX_FILE_PENDING_IN_FRAMES, MAX_TOOL_FRAMES_PER_TICK, PREEMPT_CHECK_INTERVAL,
+    RELAY_INCOMING_TTL, TOOL_PERMISSION_DENIED_THROTTLE,
 };
 use super::{HostMouseMode, SessionLoopCtx};
+
+const HOST_FILE_IN_OVERFLOW_REASON: &str = "文件接收缓冲积压超限，已中止本次传输，请重试";
 
 impl SessionLoopCtx<'_> {
     pub(in crate::host_bridge) fn sync_runtime_tool_permissions(&mut self) {
@@ -50,7 +56,7 @@ impl SessionLoopCtx<'_> {
                 self.is_watch_only(),
             );
             if file_revoked {
-                self.pending_file_in.clear();
+                self.clear_pending_file_in();
                 self.pending_file_tx.clear();
                 self.file_worker = FileHostWorker::spawn(Arc::clone(&self.file_transfer_dir));
             }
@@ -246,6 +252,123 @@ impl SessionLoopCtx<'_> {
         }
     }
 
+    pub(in crate::host_bridge) fn clear_pending_file_in(&mut self) {
+        self.pending_file_in.clear();
+        self.pending_file_in_bytes = 0;
+        self.file_in_worker_stalled = false;
+    }
+
+    fn enqueue_pending_file_in(
+        &mut self,
+        payload: Vec<u8>,
+        file_overflowed_this_tick: &mut bool,
+        tools_busy: &mut bool,
+    ) {
+        if *file_overflowed_this_tick {
+            return;
+        }
+        let frame_len = payload.len();
+        let would_overflow = self.pending_file_in.len() >= MAX_FILE_PENDING_IN_FRAMES
+            || self.pending_file_in_bytes.saturating_add(frame_len) > MAX_FILE_PENDING_IN_BYTES;
+        if !would_overflow {
+            self.pending_file_in.push_back(payload);
+            self.pending_file_in_bytes = self.pending_file_in_bytes.saturating_add(frame_len);
+            return;
+        }
+        *file_overflowed_this_tick = true;
+
+        // 溢出隔离中止（绝不断开远控会话，0ms 阻塞 60fps 主循环，单拍最多触发 1 次）：
+        // 1) 保留 pending_file_tx 中前拍尚未发出的中止通知帧，丢弃陈旧数据块/普通响应帧。
+        let mut already_queued: HashSet<u64> = HashSet::new();
+        self.pending_file_tx.retain(|f| {
+            if already_queued.len() >= MAX_FILE_OVERFLOW_ABORT_FRAMES {
+                return false;
+            }
+            match FileWireMsg::extract_abort_notification_id(f) {
+                Some(id) => already_queued.insert(id),
+                None => false,
+            }
+        });
+
+        // 2) 优先编码真实活跃任务（snapshot_active_transfers），再按硬上限补齐 pending_file_in + 触发帧中的 ID。
+        let active_map: BTreeMap<u64, bool> = self
+            .file_worker
+            .snapshot_active_transfers()
+            .into_iter()
+            .collect();
+        let mut scanned_map: BTreeMap<u64, bool> = BTreeMap::new();
+        for frame in self
+            .pending_file_in
+            .iter()
+            .map(Vec::as_slice)
+            .chain(std::iter::once(payload.as_slice()))
+        {
+            if let Some((id, Some(dir))) = FileWireMsg::extract_transfer_info(frame) {
+                if !active_map.contains_key(&id) && !already_queued.contains(&id) {
+                    scanned_map
+                        .entry(id)
+                        .or_insert(dir == TransferDirection::Upload);
+                }
+            }
+        }
+        let encode_abort = |id: u64, is_upload: bool| -> Option<Vec<u8>> {
+            let msg = if is_upload {
+                FileWireMsg::UploadDone {
+                    id,
+                    ok: false,
+                    error: Some(HOST_FILE_IN_OVERFLOW_REASON.to_string()),
+                }
+            } else {
+                FileWireMsg::CancelTransfer { id }
+            };
+            msg.encode().ok()
+        };
+        for (&id, &is_upload) in &active_map {
+            if !already_queued.insert(id) {
+                continue;
+            }
+            if let Some(encoded) = encode_abort(id, is_upload) {
+                if self.pending_file_tx.len() >= MAX_FILE_OVERFLOW_ABORT_FRAMES {
+                    self.pending_file_tx.pop_back();
+                    self.pending_file_tx.push_front(encoded);
+                } else {
+                    self.pending_file_tx.push_back(encoded);
+                }
+            }
+        }
+        for (id, is_upload) in scanned_map {
+            if self.pending_file_tx.len() >= MAX_FILE_OVERFLOW_ABORT_FRAMES {
+                break;
+            }
+            if already_queued.insert(id) {
+                if let Some(encoded) = encode_abort(id, is_upload) {
+                    self.pending_file_tx.push_back(encoded);
+                }
+            }
+        }
+        self.clear_pending_file_in();
+
+        // 3) 冷却窗口外：先对旧 worker 显式调用 shutdown_bounded(Duration::ZERO) 交由常驻单 reaper 回收（0ms 阻塞），
+        //    再重建新 worker；冷却期内不再重复 spawn，仅向既有 worker 非阻塞投递活跃 CancelTransfer 止损。
+        let now = Instant::now();
+        let can_respawn = self.last_file_worker_overflow_respawn.is_none_or(|prev| {
+            now.saturating_duration_since(prev) >= FILE_HOST_OVERFLOW_RESPAWN_COOLDOWN
+        });
+        if can_respawn {
+            self.last_file_worker_overflow_respawn = Some(now);
+            let new_worker = FileHostWorker::spawn(Arc::clone(&self.file_transfer_dir));
+            let mut old_worker = std::mem::replace(&mut self.file_worker, new_worker);
+            old_worker.shutdown_bounded(Duration::ZERO);
+        } else {
+            for &id in active_map.keys() {
+                if let Ok(cancel_frame) = (FileWireMsg::CancelTransfer { id }).encode() {
+                    let _ = self.file_worker.try_send_incoming(cancel_frame);
+                }
+            }
+        }
+        *tools_busy = true;
+    }
+
     pub(in crate::host_bridge) fn dispatch_incoming_tools(&mut self) -> bool {
         // 2) 工具复用通道入站分发（W2 文件异步交由专用工作线程 / W3 终端 / W4 端口映射 / 音频控制）。
         let incoming_tools = self.host.drain_tool_messages();
@@ -284,13 +407,18 @@ impl SessionLoopCtx<'_> {
                 }
             }
         }
+        let mut file_overflowed_this_tick = false;
         for (channel, payload) in incoming_tools {
             match channel {
                 TOOL_CHANNEL_FILE => {
                     if rc_tools::is_window_drop_frame(&payload) {
                         self.handle_incoming_window_drop_frame(payload);
                     } else if self.current_tool_perms.allow_file_transfer {
-                        self.pending_file_in.push_back(payload);
+                        self.enqueue_pending_file_in(
+                            payload,
+                            &mut file_overflowed_this_tick,
+                            &mut tools_busy,
+                        );
                     }
                 }
                 TOOL_CHANNEL_TERMINAL => {
@@ -390,23 +518,31 @@ impl SessionLoopCtx<'_> {
             }
         }
 
-        // H12：非阻塞冲刷入站文件帧至 `rc-file-host-worker` 有界通道（满载时留待下拍重试，零丢帧）。
+        // H12：非阻塞冲刷入站文件帧至 `rc-file-host-worker` 有界通道（零克隆 pop_front/push_front，满载时留待下拍重试）。
         if self.current_tool_perms.allow_file_transfer {
-            while let Some(front) = self.pending_file_in.front() {
-                match self.file_worker.try_send_incoming(front.clone()) {
+            let mut pushed_any = false;
+            while let Some(frame) = self.pending_file_in.pop_front() {
+                let frame_len = frame.len();
+                match self.file_worker.try_send_incoming(frame) {
                     Ok(()) => {
-                        self.pending_file_in.pop_front();
+                        self.pending_file_in_bytes =
+                            self.pending_file_in_bytes.saturating_sub(frame_len);
+                        pushed_any = true;
                         tools_busy = true;
                     }
-                    Err(mpsc::TrySendError::Full(_)) => break,
+                    Err(mpsc::TrySendError::Full(frame)) => {
+                        self.pending_file_in.push_front(frame);
+                        break;
+                    }
                     Err(mpsc::TrySendError::Disconnected(_)) => {
-                        self.pending_file_in.clear();
+                        self.clear_pending_file_in();
                         break;
                     }
                 }
             }
+            self.file_in_worker_stalled = !self.pending_file_in.is_empty() && !pushed_any;
         } else {
-            self.pending_file_in.clear();
+            self.clear_pending_file_in();
         }
         tools_busy
     }

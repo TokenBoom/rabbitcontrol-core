@@ -156,6 +156,7 @@ pub(in crate::session_bridge) struct SessionLoopState<'a> {
     pub(super) last_portmap_snapshot: Vec<PortMapRuleSnapshot>,
 
     pub(super) pending_file_in: VecDeque<Vec<u8>>,
+    pub(super) pending_file_in_bytes: usize,
     pub(super) pending_file_tx: VecDeque<Vec<u8>>,
     pub(super) pending_term_tx: VecDeque<Vec<u8>>,
     pub(super) pending_portmap_tx: VecDeque<Vec<u8>>,
@@ -627,6 +628,7 @@ impl<'a> SessionLoopState<'a> {
             last_portmap_poll_at: Instant::now(),
             last_portmap_snapshot: Vec::new(),
             pending_file_in: VecDeque::new(),
+            pending_file_in_bytes: 0,
             pending_file_tx: VecDeque::new(),
             pending_term_tx: VecDeque::new(),
             pending_portmap_tx: VecDeque::new(),

@@ -736,7 +736,7 @@ fn spawn_initial_relay_dial_registers_connected_handle_and_interrupt_shuts_down_
         &stop_flag,
     );
 
-    let (mut host_transport, kind, _label) = rx
+    let (mut host_transport, kind, _label, _mtls_did) = rx
         .recv_timeout(Duration::from_secs(5))
         .expect("relay dial thread must send result")
         .expect("spawn_initial_relay_dial must succeed");
@@ -1017,6 +1017,7 @@ fn race_incoming_hello_aborts_immediately_on_connect_cancel() {
         allow_remote_assist: true,
         owner_verifier: None,
         owner_replay_cache: Arc::new(Mutex::new(rc_session::OwnerReplayCache::new())),
+        auth_rate_limiter: Arc::new(Mutex::new(rc_session::AuthRateLimiter::new())),
         mtls_config: None,
         accept_mtls_lan: false,
     });
@@ -1133,6 +1134,7 @@ fn race_incoming_hello_wins_via_lan_endpoint_without_waiting_16s() {
         allow_remote_assist: true,
         owner_verifier: None,
         owner_replay_cache: Arc::new(Mutex::new(rc_session::OwnerReplayCache::new())),
+        auth_rate_limiter: Arc::new(Mutex::new(rc_session::AuthRateLimiter::new())),
         mtls_config: None,
         accept_mtls_lan: false,
     });

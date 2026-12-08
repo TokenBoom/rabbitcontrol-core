@@ -154,6 +154,7 @@ pub struct HostHandle {
 fn bind_initial_listener(
     cfg: &UiHostConfig,
     shared_owner_replay: &Arc<Mutex<rc_session::OwnerReplayCache>>,
+    shared_auth_rate_limiter: &Arc<Mutex<rc_session::AuthRateLimiter>>,
     approver: &UiApprover,
     updates: &Arc<BoundedHostUpdateQueue>,
 ) -> Result<(HostListener, SocketAddr), String> {
@@ -222,6 +223,7 @@ fn bind_initial_listener(
                     initial_allow_remote,
                     cfg.owner_verifier.clone(),
                     Arc::clone(shared_owner_replay),
+                    Arc::clone(shared_auth_rate_limiter),
                     make_approver(cfg.require_approval, approver),
                     Arc::clone(updates),
                 )
@@ -410,11 +412,13 @@ impl HostHandle {
         }));
         let password_version = Arc::new(AtomicU64::new(0));
         let shared_owner_replay = Arc::new(Mutex::new(rc_session::OwnerReplayCache::new()));
+        let shared_auth_rate_limiter = Arc::new(Mutex::new(rc_session::AuthRateLimiter::new()));
         let auth_state = Arc::new(Mutex::new(AuthRuntimeState {
             allow_owner_control: cfg.allow_owner_control,
             allow_remote_assist: cfg.allow_remote_assist,
             owner_verifier: cfg.owner_verifier.clone(),
             owner_replay_cache: Arc::clone(&shared_owner_replay),
+            auth_rate_limiter: Arc::clone(&shared_auth_rate_limiter),
             mtls_config: cfg.mtls_config.clone(),
             accept_mtls_lan: cfg.accept_mtls_lan,
         }));
@@ -435,8 +439,13 @@ impl HostHandle {
         // 上层可按需调用 `HostHandle::set_window_mode_allowed` 运行期动态覆盖。
         let window_mode_allowed = Arc::new(AtomicBool::new(!cfg.forbid_passwordless_auto_approve));
 
-        let (first_listener, actual_addr) =
-            bind_initial_listener(&cfg, &shared_owner_replay, &approver, &updates)?;
+        let (first_listener, actual_addr) = bind_initial_listener(
+            &cfg,
+            &shared_owner_replay,
+            &shared_auth_rate_limiter,
+            &approver,
+            &updates,
+        )?;
 
         let shared_signal_client: SharedSignalClient =
             Arc::new(RwLock::new(cfg.signal_client.clone()));
@@ -620,26 +629,48 @@ impl HostHandle {
     }
 
     /// 更新访问密码与会话结束自动轮换策略（对下一次新握手生效）。
+    ///
+    /// 仅当访问密码实际发生变化时清零口令爆破退避表，防止前端幂等配置同步或仅改 `auto_rotate` 误清退避锁。
     pub fn set_password_mode(&self, password: Option<String>, auto_rotate: bool) {
-        {
+        let password_changed = {
             let mut st = self
                 .password_state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            let changed = st.password != password;
             st.password = password;
             st.auto_rotate = auto_rotate;
+            changed
+        };
+        if password_changed {
+            let limiter = {
+                let auth = self.auth_state.lock().unwrap_or_else(|e| e.into_inner());
+                Arc::clone(&auth.auth_rate_limiter)
+            };
+            limiter.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         self.password_version.fetch_add(1, Ordering::AcqRel);
     }
 
     /// 更新访问密码（保留既有自动轮换策略，对下一次新握手生效）。
+    ///
+    /// 仅当访问密码实际发生变化时清零口令爆破退避表。
     pub fn set_password(&self, password: Option<String>) {
-        {
+        let password_changed = {
             let mut st = self
                 .password_state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            let changed = st.password != password;
             st.password = password;
+            changed
+        };
+        if password_changed {
+            let limiter = {
+                let auth = self.auth_state.lock().unwrap_or_else(|e| e.into_inner());
+                Arc::clone(&auth.auth_rate_limiter)
+            };
+            limiter.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         self.password_version.fetch_add(1, Ordering::AcqRel);
     }

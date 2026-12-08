@@ -4,11 +4,13 @@ pub(in crate::host_bridge) mod mock;
 
 mod approver_and_handle;
 mod audio_and_bitrate;
+mod auth_rate_limit;
 mod compute_bwe;
 mod controller_tracking;
 mod desktop_unlock;
 mod display_and_session_state;
 mod display_refresh_and_bwe;
+mod file_in_queue_bounds;
 mod hidpi_and_codec;
 mod hidpi_panel_cap;
 mod item2_polish_regressions;
@@ -108,8 +110,9 @@ pub(super) use super::queues::{
     BusyLanRejectWorker, HostDisplayCtrlOutbox, PersistentOwnerTerminals,
 };
 pub(super) use super::session_loop::{
-    drive_ui_host_session_core, drive_ui_host_session_with_switch_and_tracking, DeferredSetStream,
-    SessionLoopCtx, SessionStallWatchdog, SET_STREAM_MIN_INTERVAL,
+    compute_idle_wait_budget, drive_ui_host_session_core,
+    drive_ui_host_session_with_switch_and_tracking, DeferredSetStream, SessionLoopCtx,
+    SessionStallWatchdog, SET_STREAM_MIN_INTERVAL,
 };
 pub(super) use super::tools_worker::{
     compute_effective_tool_permissions, encode_terminal_lock_state, encode_tool_permissions_state,
@@ -130,22 +133,24 @@ pub(super) use super::transport_worker::{
     spawn_initial_relay_dial, try_poll_for_first_hello, CANDIDATE_HELLO_IDLE_TIMEOUT,
 };
 pub(super) use super::types::{
-    generate_temp_code, host_resume_ttl, ActiveControllerPeerHints, ActiveControllerSession,
-    ActiveRelayInterrupt, ActiveUdpWorkerTracker, AuthRuntimeState, DriveSessionOutcome,
-    HostApprovalPrompt, HostCommand, HostControllerTracking, HostSwitchRuntime, HostTransportKind,
-    HostUpdate, HostWorkerOptions, PasswordState, PreemptDecision, RelayInterruptSlotGuard,
-    SharedActiveControllers, SharedFileTransferDir, SharedSignalClient, SharedWakeGuard,
-    UiHostConfig, AUDIO_RECOVERY_INITIAL_BACKOFF, AUDIO_RECOVERY_MAX_BACKOFF,
-    AUDIO_RECOVERY_MID_BACKOFF, AUDIO_RECOVERY_STABLE_WINDOW, BACKGROUND_P2P_UPGRADE_WINDOW,
-    DEFAULT_HOST_PORT, DISPLAY_CTRL_QUEUE_CAP, FAKE_ENCODE_COST_US, FILE_HOST_WORKER_CHAN_CAP,
-    HOST_ACCEPT_SLICE, HOST_ENCODE_OVERLOAD_TRIP_LIMIT, HOST_LAN_RESUME_TTL,
-    HOST_QUIC_HANDSHAKE_TIMEOUT, HOST_REPROBE_MIN_COOLDOWN, HOST_UPDATE_CHANNEL_CAP,
-    LAN_STALE_SIGNAL_GRACE, MAX_AUDIO_FRAMES_PER_TICK, MAX_TOOL_FRAMES_PER_TICK,
-    MAX_VIRTUAL_DISPLAYS_PER_SESSION, PREEMPT_ANY_IDLE_THRESHOLD_US, PREEMPT_CHECK_INTERVAL,
-    PREEMPT_OWNER_IDLE_THRESHOLD_US, RELAY_BACKOFF_COOLDOWN, RELAY_CONNECT_TIMEOUT,
-    RELAY_DROP_BURST_THRESHOLD, RELAY_HIGH_QUEUE_HOLD, RELAY_INCOMING_QUEUE_CAP,
-    RELAY_INCOMING_TTL, RELAY_MIN_BITRATE_BPS, RELAY_QUEUE_HIGH_BYTES, RELAY_QUEUE_LOW_BYTES,
-    RELAY_RAMP_INTERVAL, SWITCH_SIGNAL_PROTECT_WINDOW, TEMP_CODE_LEN,
+    generate_temp_code, host_resume_ttl, mtls_did_if_verified, resolve_host_rate_limit_key,
+    ActiveControllerPeerHints, ActiveControllerSession, ActiveRelayInterrupt,
+    ActiveUdpWorkerTracker, AuthRuntimeState, DriveSessionOutcome, HostApprovalPrompt, HostCommand,
+    HostControllerTracking, HostSwitchRuntime, HostTransportKind, HostUpdate, HostWorkerOptions,
+    PasswordState, PreemptDecision, RelayInterruptSlotGuard, SharedActiveControllers,
+    SharedFileTransferDir, SharedSignalClient, SharedWakeGuard, UiHostConfig,
+    AUDIO_RECOVERY_INITIAL_BACKOFF, AUDIO_RECOVERY_MAX_BACKOFF, AUDIO_RECOVERY_MID_BACKOFF,
+    AUDIO_RECOVERY_STABLE_WINDOW, BACKGROUND_P2P_UPGRADE_WINDOW, DEFAULT_HOST_PORT,
+    DISPLAY_CTRL_QUEUE_CAP, FAKE_ENCODE_COST_US, FILE_HOST_OVERFLOW_RESPAWN_COOLDOWN,
+    FILE_HOST_WORKER_CHAN_CAP, HOST_ACCEPT_SLICE, HOST_ENCODE_OVERLOAD_TRIP_LIMIT,
+    HOST_LAN_RESUME_TTL, HOST_QUIC_HANDSHAKE_TIMEOUT, HOST_REPROBE_MIN_COOLDOWN,
+    HOST_UPDATE_CHANNEL_CAP, LAN_STALE_SIGNAL_GRACE, MAX_AUDIO_FRAMES_PER_TICK,
+    MAX_FILE_OVERFLOW_ABORT_FRAMES, MAX_FILE_PENDING_IN_BYTES, MAX_FILE_PENDING_IN_FRAMES,
+    MAX_TOOL_FRAMES_PER_TICK, MAX_VIRTUAL_DISPLAYS_PER_SESSION, PREEMPT_ANY_IDLE_THRESHOLD_US,
+    PREEMPT_CHECK_INTERVAL, PREEMPT_OWNER_IDLE_THRESHOLD_US, RELAY_BACKOFF_COOLDOWN,
+    RELAY_CONNECT_TIMEOUT, RELAY_DROP_BURST_THRESHOLD, RELAY_HIGH_QUEUE_HOLD,
+    RELAY_INCOMING_QUEUE_CAP, RELAY_INCOMING_TTL, RELAY_MIN_BITRATE_BPS, RELAY_QUEUE_HIGH_BYTES,
+    RELAY_QUEUE_LOW_BYTES, RELAY_RAMP_INTERVAL, SWITCH_SIGNAL_PROTECT_WINDOW, TEMP_CODE_LEN,
     TOOL_PERMISSION_DENIED_THROTTLE,
 };
 pub(super) use super::worker::{accept_error_backoff, run_host_worker, sleep_cancelable};

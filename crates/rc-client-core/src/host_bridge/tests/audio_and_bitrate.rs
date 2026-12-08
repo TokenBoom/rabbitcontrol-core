@@ -653,6 +653,7 @@ fn pure_tool_epoch_refresh_stays_detached_reanchors_clock_and_preserves_watchdog
         true,
         None,
         owner_replay,
+        Arc::new(Mutex::new(rc_session::AuthRateLimiter::new())),
         Box::new(AutoApprover),
         Arc::clone(&updates),
     )

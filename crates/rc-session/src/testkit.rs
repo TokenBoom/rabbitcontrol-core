@@ -22,6 +22,7 @@
 //! 不得读钟。
 
 use std::collections::VecDeque;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -44,6 +45,8 @@ struct OwnState {
     urgent_sent: Vec<Vec<u8>>,
     /// 脚本化投递队列：`deliver` 预置、`poll` 取走（先于互连事件交付）。
     deliver: VecDeque<NetEvent>,
+    /// 可选对端模拟地址（默认 `None`，`Transport::remote_addr()` 原样返回）。
+    remote_addr: Option<SocketAddr>,
 }
 
 /// 互连链路：A→B 与 B→A 两条单向事件队列（无损无延迟、不设容量界）。
@@ -93,6 +96,11 @@ impl MockTransport {
             link: None,
             is_a: true,
         }
+    }
+
+    /// 预置模拟对端地址（供 `Transport::remote_addr()` 返回，测试按 IP 限流与 `peer_addr` 透传）。
+    pub fn set_remote_addr(&mut self, addr: Option<SocketAddr>) {
+        self.own.lock().expect("mock own lock").remote_addr = addr;
     }
 
     /// 预置一条下一拍 poll 要交付的事件（按投递序）。
@@ -201,6 +209,10 @@ impl Transport for MockTransport {
 
     fn stats(&self) -> NetStats {
         NetStats::default()
+    }
+
+    fn remote_addr(&self) -> Option<SocketAddr> {
+        self.own.lock().expect("mock own lock").remote_addr
     }
 }
 
