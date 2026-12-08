@@ -757,3 +757,246 @@ fn relay_tx_queue_full_returns_would_block_and_closed_returns_network_error() {
     );
     assert!(matches!(urg_closed, rc_types::Error::Network(_)));
 }
+
+#[test]
+fn relay_rx_queue_pure_p_frame_backlog_skips_trim_and_keeps_idr_index_empty() {
+    let q = RxQueue::new(256, MAX_RX_QUEUE_BYTES);
+    let mut batch = Vec::with_capacity(102);
+    for seq in 1u64..=100 {
+        batch.push(make_valid_media_payload(seq, 0, 1, false, false, 16));
+    }
+    // 非末片 IDR 分片（LAST=0）与带 PARITY 位的 IDR 冗余包均不可记为完整 IDR。
+    batch.push(make_valid_media_payload(101, 0, 2, true, false, 16));
+    let mut idr_parity_with_last = make_valid_media_payload(102, 0, 1, true, true, 16);
+    idr_parity_with_last[26] |= rc_proto::HeaderFlags::LAST;
+    batch.push(idr_parity_with_last);
+
+    q.push_datagram_batch(&mut batch);
+    {
+        let guard = q.inner.lock().unwrap();
+        assert!(
+            !guard.idr_index.has_any_idr(),
+            "纯 P 帧、未收齐 IDR 分片与 PARITY 包均不得污染 latest_idr 索引"
+        );
+        assert_eq!(guard.idr_index.latest_idr_for(0), None);
+        assert!(!guard.idr_index.is_dirty());
+    }
+
+    let events = q.poll(Duration::ZERO);
+    assert_eq!(events.len(), 102);
+    let seqs: Vec<u64> = events
+        .iter()
+        .map(|ev| match ev {
+            NetEvent::Datagram(p) => rc_proto::MediaHeader::parse(p).unwrap().frame_seq.0,
+            other => panic!("unexpected event: {other:?}"),
+        })
+        .collect();
+    let expected: Vec<u64> = (1u64..=102).collect();
+    assert_eq!(seqs, expected);
+    let guard = q.inner.lock().unwrap();
+    assert_eq!(guard.total_bytes, 0);
+    assert!(!guard.idr_index.has_any_idr());
+    assert!(!guard.idr_index.is_dirty());
+}
+
+#[test]
+fn relay_rx_queue_evicting_latest_idr_sets_dirty_and_rebuilds_accurately() {
+    // 场景 A：队列仅含 1 帧完整 IDR(10) 且被溢出淘汰，重建后不应误裁后续 seq < 10 的参考链。
+    let q_no_fallback = RxQueue::new(4, MAX_RX_QUEUE_BYTES);
+    q_no_fallback.push_datagram(make_valid_media_payload(10, 0, 1, true, false, 16));
+    q_no_fallback.push_datagram(make_valid_media_payload(8, 0, 1, false, false, 16));
+    q_no_fallback.push_datagram(make_valid_media_payload(11, 0, 1, false, false, 16));
+    q_no_fallback.push_datagram(make_valid_media_payload(12, 0, 1, false, false, 16));
+    {
+        let guard = q_no_fallback.inner.lock().unwrap();
+        assert_eq!(guard.idr_index.latest_idr_for(0), Some(10));
+        assert!(!guard.idr_index.is_dirty());
+    }
+    // 推入第 5 条触发满队淘汰队首 IDR(10)
+    q_no_fallback.push_datagram(make_valid_media_payload(13, 0, 1, false, false, 16));
+    {
+        let guard = q_no_fallback.inner.lock().unwrap();
+        assert!(
+            guard.idr_index.is_dirty(),
+            "淘汰最新 IDR 必须置位 idr_dirty"
+        );
+        assert_eq!(guard.idr_index.latest_idr_for(0), None);
+    }
+    let seqs_a: Vec<u64> = q_no_fallback
+        .poll(Duration::ZERO)
+        .into_iter()
+        .map(|ev| match ev {
+            NetEvent::Datagram(p) => rc_proto::MediaHeader::parse(&p).unwrap().frame_seq.0,
+            other => panic!("unexpected event: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        seqs_a,
+        vec![8, 11, 12, 13],
+        "IDR(10) 已被淘汰，重建后队列无 IDR，seq=8 绝不可被误裁"
+    );
+
+    // 场景 B：队首乱序最新 IDR(20) 被淘汰后，队内仍存次新完整 IDR(10)，
+    // 重建必须回退到次新 IDR(10)：仅裁 P(5)，保留 IDR(10)、P(15)、P(16)。
+    let q_fallback = RxQueue::new(4, MAX_RX_QUEUE_BYTES);
+    q_fallback.push_datagram(make_valid_media_payload(20, 0, 1, true, false, 16));
+    q_fallback.push_datagram(make_valid_media_payload(5, 0, 1, false, false, 16));
+    q_fallback.push_datagram(make_valid_media_payload(10, 0, 1, true, false, 16));
+    q_fallback.push_datagram(make_valid_media_payload(15, 0, 1, false, false, 16));
+    {
+        let guard = q_fallback.inner.lock().unwrap();
+        assert_eq!(guard.idr_index.latest_idr_for(0), Some(20));
+        assert!(!guard.idr_index.is_dirty());
+    }
+    q_fallback.push_datagram(make_valid_media_payload(16, 0, 1, false, false, 16));
+    {
+        let guard = q_fallback.inner.lock().unwrap();
+        assert!(guard.idr_index.is_dirty());
+        assert_eq!(guard.idr_index.latest_idr_for(0), None);
+    }
+    let seqs_b: Vec<u64> = q_fallback
+        .poll(Duration::ZERO)
+        .into_iter()
+        .map(|ev| match ev {
+            NetEvent::Datagram(p) => rc_proto::MediaHeader::parse(&p).unwrap().frame_seq.0,
+            other => panic!("unexpected event: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        seqs_b,
+        vec![10, 15, 16],
+        "淘汰最新 IDR(20) 后应精确回退至次新 IDR(10)，裁掉 P(5) 且不误裁 10/15/16"
+    );
+    let guard = q_fallback.inner.lock().unwrap();
+    assert_eq!(guard.total_bytes, 0);
+    assert!(!guard.idr_index.is_dirty());
+    assert!(!guard.idr_index.has_any_idr());
+}
+
+#[test]
+fn relay_rx_queue_malformed_victim_layer_none_eviction_marks_idr_dirty_across_layers() {
+    // 构造头部畸形但携带 RCV1 + seq=50 的数据报（packet_cnt=0 使 MediaHeader::parse 返回 Err => victim_layer=None）。
+    let mut malformed_50 = vec![0u8; rc_proto::HEADER_LEN + 16];
+    malformed_50[0..4].copy_from_slice(b"RCV1");
+    malformed_50[4..12].copy_from_slice(&50u64.to_le_bytes());
+
+    let make_layer_pkt = |layer_id: u8, seq: u64, is_idr: bool| {
+        let mut pkt = make_valid_media_payload(seq, 0, 1, is_idr, false, 16);
+        pkt[27] = layer_id;
+        pkt
+    };
+
+    let q = RxQueue::new(5, MAX_RX_QUEUE_BYTES);
+    q.push_datagram(malformed_50);
+    q.push_datagram(make_layer_pkt(0, 30, false));
+    q.push_datagram(make_layer_pkt(0, 40, true)); // layer 0 次新 IDR
+    q.push_datagram(make_layer_pkt(0, 50, true)); // 与畸形头同 seq=50
+    q.push_datagram(make_layer_pkt(1, 50, true)); // 窗口层同 seq=50
+    {
+        let guard = q.inner.lock().unwrap();
+        assert_eq!(guard.idr_index.latest_idr_for(0), Some(50));
+        assert_eq!(guard.idr_index.latest_idr_for(1), Some(50));
+        assert!(!guard.idr_index.is_dirty());
+    }
+
+    // 推入第 6 条：触发淘汰队首畸形包（victim_layer=None, victim_seq=50），
+    // retain 会清除全部层 seq=50 的数据报（含 layer 0 与 layer 1 的最新 IDR），必须清空两层并置 idr_dirty=true。
+    q.push_datagram(make_layer_pkt(1, 45, false));
+    {
+        let guard = q.inner.lock().unwrap();
+        assert!(
+            guard.idr_index.is_dirty(),
+            "victim_layer == None 命中任一层最新 IDR 必须置位 idr_dirty"
+        );
+        assert_eq!(guard.idr_index.latest_idr_for(0), None);
+        assert_eq!(guard.idr_index.latest_idr_for(1), None);
+    }
+
+    q.push_datagram(make_layer_pkt(0, 42, false));
+    q.push_datagram(make_layer_pkt(1, 46, false));
+
+    let kept: Vec<(u8, u64)> = q
+        .poll(Duration::ZERO)
+        .into_iter()
+        .map(|ev| match ev {
+            NetEvent::Datagram(p) => {
+                let h = rc_proto::MediaHeader::parse(&p).unwrap();
+                (h.layer_id, h.frame_seq.0)
+            }
+            other => panic!("unexpected event: {other:?}"),
+        })
+        .collect();
+    // layer 0 重建回退至 IDR(40)（裁掉 P(30)，保留 IDR(40) 与 P(42)）；
+    // layer 1 重建后无 IDR（P(45)、P(46) 绝不可被旧 IDR(50) 误裁）。
+    assert_eq!(kept, vec![(0, 40), (1, 45), (0, 42), (1, 46)]);
+    let guard = q.inner.lock().unwrap();
+    assert_eq!(guard.total_bytes, 0);
+    assert!(!guard.idr_index.is_dirty());
+    assert!(!guard.idr_index.has_any_idr());
+}
+
+#[test]
+fn relay_rx_queue_poll_drain_resets_idr_index_for_reconnect_seq_zero() {
+    let q = RxQueue::new(64, MAX_RX_QUEUE_BYTES);
+    let make_layer_pkt = |layer_id: u8, seq: u64, is_idr: bool| {
+        let mut pkt = make_valid_media_payload(seq, 0, 1, is_idr, false, 16);
+        pkt[27] = layer_id;
+        pkt
+    };
+
+    // 1) len <= 2 排空路径：推入高序号完整 IDR（layer 0 seq=100, layer 1 seq=200），poll 后必须无条件清零索引。
+    q.push_datagram(make_layer_pkt(0, 100, true));
+    q.push_datagram(make_layer_pkt(1, 200, true));
+    {
+        let guard = q.inner.lock().unwrap();
+        assert_eq!(guard.idr_index.latest_idr_for(0), Some(100));
+        assert_eq!(guard.idr_index.latest_idr_for(1), Some(200));
+    }
+    assert_eq!(q.poll(Duration::ZERO).len(), 2);
+    {
+        let guard = q.inner.lock().unwrap();
+        assert!(!guard.idr_index.has_any_idr());
+        assert!(!guard.idr_index.is_dirty());
+    }
+
+    // 模拟重连后帧序号从 0 重新递增（len > 2），不得被上轮 IDR(100/200) 误裁。
+    let mut reconnect_batch = vec![
+        make_layer_pkt(0, 0, false),
+        make_layer_pkt(0, 1, false),
+        make_layer_pkt(0, 2, false),
+        make_layer_pkt(1, 0, false),
+        make_layer_pkt(1, 1, false),
+    ];
+    q.push_datagram_batch(&mut reconnect_batch);
+    let kept: Vec<(u8, u64)> = q
+        .poll(Duration::ZERO)
+        .into_iter()
+        .map(|ev| match ev {
+            NetEvent::Datagram(p) => {
+                let h = rc_proto::MediaHeader::parse(&p).unwrap();
+                (h.layer_id, h.frame_seq.0)
+            }
+            other => panic!("unexpected event: {other:?}"),
+        })
+        .collect();
+    assert_eq!(kept, vec![(0, 0), (0, 1), (0, 2), (1, 0), (1, 1)]);
+
+    // 2) len > 2 裁剪排空路径后再接 seq=0 新会话同样不得残留旧 IDR。
+    q.push_datagram(make_layer_pkt(0, 498, false));
+    q.push_datagram(make_layer_pkt(0, 499, false));
+    q.push_datagram(make_layer_pkt(0, 500, true));
+    let trimmed = q.poll(Duration::ZERO);
+    assert_eq!(trimmed.len(), 1);
+    q.push_datagram(make_layer_pkt(0, 0, false));
+    q.push_datagram(make_layer_pkt(0, 1, false));
+    q.push_datagram(make_layer_pkt(0, 2, false));
+    let seqs_after: Vec<u64> = q
+        .poll(Duration::ZERO)
+        .into_iter()
+        .map(|ev| match ev {
+            NetEvent::Datagram(p) => rc_proto::MediaHeader::parse(&p).unwrap().frame_seq.0,
+            other => panic!("unexpected event: {other:?}"),
+        })
+        .collect();
+    assert_eq!(seqs_after, vec![0, 1, 2]);
+}

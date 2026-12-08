@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use rc_net::NetEvent;
 use rc_types::{Error, Result};
 
+use super::rx_idr_index::RxLatestIdrIndex;
 use super::types::{CH_DATAGRAM, MEDIA_MAGIC};
 
 /// 从带 5 字节中继帧头的 `CH_DATAGRAM` 帧中提取 `rc-proto` `frame_seq`（供整帧原子淘汰）。
@@ -919,6 +920,7 @@ impl TxQueue {
 pub(super) struct RxQueueInner {
     pub(super) events: VecDeque<NetEvent>,
     pub(super) total_bytes: usize,
+    pub(super) idr_index: RxLatestIdrIndex,
     closed: bool,
     shutdown: bool,
     pub(super) external_wake_seq: u64,
@@ -968,6 +970,7 @@ fn evict_oldest_datagram(guard: &mut RxQueueInner) -> bool {
                         _ => true,
                     });
                     guard.total_bytes = guard.total_bytes.saturating_sub(dropped_bytes);
+                    guard.idr_index.on_evict_frame(victim_layer, victim_seq);
                 }
             }
         }
@@ -983,6 +986,7 @@ impl RxQueue {
             inner: Mutex::new(RxQueueInner {
                 events: VecDeque::with_capacity(cap.min(64)),
                 total_bytes: 0,
+                idr_index: RxLatestIdrIndex::default(),
                 closed: false,
                 shutdown: false,
                 external_wake_seq: 0,
@@ -1012,6 +1016,7 @@ impl RxQueue {
                 return false;
             }
         }
+        guard.idr_index.observe_datagram(&payload);
         guard.total_bytes = guard.total_bytes.saturating_add(incoming_bytes);
         guard.events.push_back(NetEvent::Datagram(payload));
         true
@@ -1123,47 +1128,29 @@ impl RxQueue {
             }
         }
         if guard.events.is_empty() {
+            guard.idr_index.clear();
             return Vec::new();
         }
-        // 按 `layer_id`（`p[27]`）独立统计每个流最新完整 IDR 的 `frame_seq`：
-        // 仅淘汰同一 `layer_id` 且 `seq < latest_idr[layer_id]` 的旧帧，彻底杜绝中继多窗互毁 IDR 雪崩（C-P0-2）。
+        // 按 `layer_id` 增量追踪最新完整 IDR（仅在 `idr_dirty` 时单趟重建，稳态 P 帧 O(1) 跳过裁剪）。
         if guard.events.len() > 2 {
-            let mut latest_complete_idr: [Option<u64>; 256] = [None; 256];
-            let mut has_any_idr = false;
-            for ev in guard.events.iter().rev() {
-                if let NetEvent::Datagram(p) = ev {
-                    if let Ok(h) = rc_proto::MediaHeader::parse(p) {
-                        if h.flags.is_idr() && h.is_last() && !h.flags.is_parity() {
-                            let slot = &mut latest_complete_idr[usize::from(h.layer_id)];
-                            if slot.is_none_or(|prev| h.frame_seq.0 > prev) {
-                                *slot = Some(h.frame_seq.0);
-                                has_any_idr = true;
-                            }
-                        }
-                    }
-                }
+            if guard.idr_index.is_dirty() {
+                let RxQueueInner {
+                    events, idr_index, ..
+                } = &mut *guard;
+                idr_index.rebuild_from_events(events);
             }
-            if has_any_idr {
-                let mut trimmed_bytes = 0usize;
-                guard.events.retain(|ev| match ev {
-                    NetEvent::Datagram(p) => {
-                        let stale = rc_proto::peek_stream_id(p)
-                            .and_then(|layer_id| latest_complete_idr[usize::from(layer_id)])
-                            .is_some_and(|idr_seq| {
-                                extract_payload_media_frame_seq(p).is_some_and(|seq| seq < idr_seq)
-                            });
-                        if stale {
-                            trimmed_bytes = trimmed_bytes.saturating_add(p.len());
-                            false
-                        } else {
-                            true
-                        }
-                    }
-                    _ => true,
-                });
+            if guard.idr_index.has_any_idr() {
+                let trimmed_bytes = {
+                    let RxQueueInner {
+                        events, idr_index, ..
+                    } = &mut *guard;
+                    idr_index.trim_stale_datagrams(events)
+                };
                 guard.total_bytes = guard.total_bytes.saturating_sub(trimmed_bytes);
             }
         }
+        // 排空队列时无论 len <= 2 还是 > 2 均无条件重置索引，杜绝跨 poll / 重连后 seq=0 被旧 IDR 误裁。
+        guard.idr_index.clear();
         let mut out = Vec::with_capacity(guard.events.len().min(64));
         while let Some(ev) = guard.events.pop_front() {
             guard.total_bytes = guard.total_bytes.saturating_sub(event_payload_bytes(&ev));

@@ -338,3 +338,109 @@ fn tx_queue_atomic_batch_mid_frame_abandon_returns_zero_preserves_last_idr_and_1
         "IDR 数据包排空后，同帧 FEC 冗余包仍须提升为 IDR 并计入 queued_idr_bytes_for_stream"
     );
 }
+
+#[test]
+fn rx_queue_multilayer_interleaved_idr_preserves_reliable_urgent_disconnected_order() {
+    let q = RxQueue::new(128, MAX_RX_QUEUE_BYTES);
+    q.push_reliable(NetEvent::Reliable(b"rel-head".to_vec()));
+    q.push_datagram(make_layer_media_payload(0, 5, 0, 1, false, false, 16));
+    q.push_datagram(make_layer_media_payload(1, 10, 0, 1, false, false, 16));
+    q.push_datagram(make_layer_media_payload(2, 12, 0, 1, false, false, 16));
+    q.push_reliable(NetEvent::ReliableUrgent(b"urg-mid".to_vec()));
+    // layer 0: 两个完整 IDR(10) 与 IDR(20)，最终仅保留 >= 20
+    q.push_datagram(make_layer_media_payload(0, 10, 0, 1, true, false, 16));
+    q.push_datagram(make_layer_media_payload(0, 15, 0, 1, false, false, 16));
+    // layer 1: 完整 IDR(15) + 未收齐 IDR(30) 首片（LAST=0 不得触发按 30 裁剪）
+    q.push_datagram(make_layer_media_payload(1, 15, 0, 2, true, false, 16));
+    q.push_datagram(make_layer_media_payload(1, 15, 1, 2, true, false, 16));
+    q.push_datagram(make_layer_media_payload(1, 16, 0, 1, false, false, 16));
+    q.push_datagram(make_layer_media_payload(1, 30, 0, 2, true, false, 16));
+    // layer 2: 完整 IDR(18) + 后续 P(19)
+    q.push_datagram(make_layer_media_payload(2, 18, 0, 1, true, false, 16));
+    q.push_datagram(make_layer_media_payload(0, 20, 0, 1, true, false, 16));
+    q.push_datagram(make_layer_media_payload(2, 19, 0, 1, false, false, 16));
+    q.push_reliable(NetEvent::Reliable(b"rel-tail".to_vec()));
+    q.push_disconnected("peer-closed".to_string());
+
+    {
+        let guard = q.inner.lock().unwrap();
+        assert_eq!(guard.idr_index.latest_idr_for(0), Some(20));
+        assert_eq!(guard.idr_index.latest_idr_for(1), Some(15));
+        assert_eq!(guard.idr_index.latest_idr_for(2), Some(18));
+        assert!(!guard.idr_index.is_dirty());
+    }
+
+    let events = q.poll(Duration::ZERO);
+    let summary: Vec<String> = events
+        .into_iter()
+        .map(|ev| match ev {
+            NetEvent::Datagram(p) => {
+                let h = rc_proto::MediaHeader::parse(&p).unwrap();
+                format!("D:{}:{}:{}", h.layer_id, h.frame_seq.0, h.packet_idx)
+            }
+            NetEvent::Reliable(b) => format!("R:{}", String::from_utf8_lossy(&b)),
+            NetEvent::ReliableUrgent(b) => format!("U:{}", String::from_utf8_lossy(&b)),
+            NetEvent::Disconnected { reason } => format!("X:{reason}"),
+            other => format!("O:{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            "R:rel-head",
+            "U:urg-mid",
+            "D:1:15:0",
+            "D:1:15:1",
+            "D:1:16:0",
+            "D:1:30:0",
+            "D:2:18:0",
+            "D:0:20:0",
+            "D:2:19:0",
+            "R:rel-tail",
+            "X:peer-closed",
+        ],
+        "多 layer_id 裁剪必须严格按层隔离，且 Reliable/ReliableUrgent/Disconnected 顺序与内容 100% 保留"
+    );
+
+    let guard = q.inner.lock().unwrap();
+    assert_eq!(guard.total_bytes, 0);
+    assert!(!guard.idr_index.has_any_idr());
+    assert!(!guard.idr_index.is_dirty());
+}
+
+#[test]
+fn rx_queue_window_layer_latest_idr_eviction_rebuilds_without_affecting_other_layers() {
+    // 窗口层 layer=2 最新 IDR(30) 在队首被溢出淘汰，layer=0 最新 IDR(10) 与 layer=2 次新 IDR(20) 保留。
+    let q = RxQueue::new(5, MAX_RX_QUEUE_BYTES);
+    q.push_datagram(make_layer_media_payload(2, 30, 0, 1, true, false, 16));
+    q.push_datagram(make_layer_media_payload(0, 5, 0, 1, false, false, 16));
+    q.push_datagram(make_layer_media_payload(0, 10, 0, 1, true, false, 16));
+    q.push_datagram(make_layer_media_payload(2, 15, 0, 1, false, false, 16));
+    q.push_datagram(make_layer_media_payload(2, 20, 0, 1, true, false, 16));
+
+    // 推入第 6 条触发淘汰队首 layer=2 IDR(30)
+    q.push_datagram(make_layer_media_payload(2, 25, 0, 1, false, false, 16));
+    {
+        let guard = q.inner.lock().unwrap();
+        assert!(guard.idr_index.is_dirty());
+        assert_eq!(guard.idr_index.latest_idr_for(0), Some(10));
+        assert_eq!(guard.idr_index.latest_idr_for(2), None);
+    }
+
+    let kept: Vec<(u8, u64)> = q
+        .poll(Duration::ZERO)
+        .into_iter()
+        .map(|ev| match ev {
+            NetEvent::Datagram(p) => {
+                let h = rc_proto::MediaHeader::parse(&p).unwrap();
+                (h.layer_id, h.frame_seq.0)
+            }
+            other => panic!("unexpected event: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        kept,
+        vec![(0, 10), (2, 20), (2, 25)],
+        "layer=2 淘汰最新 IDR(30) 后应精确回退到次新 IDR(20)，layer=0 仍按 IDR(10) 裁剪"
+    );
+}

@@ -17,6 +17,7 @@
 mod connect;
 mod io_loop;
 mod queues;
+mod rx_idr_index;
 mod tls;
 mod transport;
 mod types;
