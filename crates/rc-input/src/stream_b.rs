@@ -8,6 +8,7 @@
 //!   - `0x08`：[`StreamBEvent::UnicodeText`]（`0x08 + byte_len: u16 LE + utf8`，单条文本限长 `<= 512` 字节且严格校验有效 UTF-8）。
 //! - 解码端支持按能力协商开关（`allow_window_events` / `allow_unicode_text`）显式门控，未协商时遇扩展类型直接报 [`Error::Protocol`]。
 
+use crate::channel::{input_event_is_key, EncodedInputShard};
 use crate::{decode_one, encode_one, event_wire_size, InputEvent};
 use rc_net::Transport;
 use rc_types::{Error, Result};
@@ -229,17 +230,16 @@ fn decode_stream_b_one(
     }
 }
 
-/// 将一批 [`StreamBEvent`] 按事件边界自动分片并通过输入专用 `send_reliable_urgent` 发送。
+/// 将一批 [`StreamBEvent`] 按 `u16::MAX`（65535 字节）事件段上限纯编码为一片或多片
+/// [`EncodedInputShard`]（不执行网络发送）。
 ///
-/// - 空批直接返回 `Ok(0)` 且不发送任何消息；
-/// - 发送前校验全部 `UnicodeText` 字节数 `<= MAX_UNICODE_TEXT_BYTES`（512 字节）；
-/// - 超过单条消息 `u16::MAX`（65535 字节）上限时按事件边界拆分为多条独立可解的消息。
-pub fn send_stream_b_events(
-    transport: &mut dyn Transport,
-    events: &[StreamBEvent],
-) -> Result<usize> {
+/// - 空批返回空 `Vec`；
+/// - 编码前校验全部 `UnicodeText` 字节数 `<= MAX_UNICODE_TEXT_BYTES`（512 字节）；
+/// - 每片独立记录 `has_key`（仅非 `MouseMove`/`Sync` 的 [`StreamBEvent::Input`] 置位）与
+///   `target_window_after`（该片末尾最后一次 [`StreamBEvent::TargetWindow`] 的窗口 ID）。
+pub fn encode_stream_b_events_sharded(events: &[StreamBEvent]) -> Result<Vec<EncodedInputShard>> {
     if events.is_empty() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
     for (idx, ev) in events.iter().enumerate() {
         if let StreamBEvent::UnicodeText(text) = ev {
@@ -253,10 +253,11 @@ pub fn send_stream_b_events(
         }
     }
 
-    let mut total = 0usize;
-    let mut buf = Vec::new();
+    let mut shards = Vec::with_capacity(1);
     let mut start = 0usize;
     let mut seg = 0usize;
+    let mut has_key = false;
+    let mut target_window_after: Option<u32> = None;
     for (i, ev) in events.iter().enumerate() {
         let size = stream_b_event_wire_size(ev);
         debug_assert!(
@@ -264,18 +265,49 @@ pub fn send_stream_b_events(
             "single StreamBEvent wire size {size} exceeds segment limit"
         );
         if seg > 0 && seg + size > MAX_STREAM_B_SEGMENT {
-            buf.clear();
-            encode_stream_b_events(&events[start..i], &mut buf)?;
-            transport.send_reliable_urgent(&buf)?;
-            total += buf.len();
+            let mut bytes = Vec::with_capacity(2 + seg);
+            encode_stream_b_events(&events[start..i], &mut bytes)?;
+            shards.push(EncodedInputShard {
+                bytes,
+                has_key,
+                target_window_after,
+            });
             start = i;
             seg = 0;
+            has_key = false;
+            target_window_after = None;
         }
         seg += size;
+        match ev {
+            StreamBEvent::Input(inner) => has_key |= input_event_is_key(inner),
+            StreamBEvent::TargetWindow(wid) => target_window_after = Some(*wid),
+            StreamBEvent::UnicodeText(_) => {}
+        }
     }
-    buf.clear();
-    encode_stream_b_events(&events[start..], &mut buf)?;
-    transport.send_reliable_urgent(&buf)?;
-    total += buf.len();
+    let mut bytes = Vec::with_capacity(2 + seg);
+    encode_stream_b_events(&events[start..], &mut bytes)?;
+    shards.push(EncodedInputShard {
+        bytes,
+        has_key,
+        target_window_after,
+    });
+    Ok(shards)
+}
+
+/// 将一批 [`StreamBEvent`] 按事件边界自动分片并通过输入专用 `send_reliable_urgent` 发送。
+///
+/// - 空批直接返回 `Ok(0)` 且不发送任何消息；
+/// - 发送前校验全部 `UnicodeText` 字节数 `<= MAX_UNICODE_TEXT_BYTES`（512 字节）；
+/// - 超过单条消息 `u16::MAX`（65535 字节）上限时按事件边界拆分为多条独立可解的消息。
+pub fn send_stream_b_events(
+    transport: &mut dyn Transport,
+    events: &[StreamBEvent],
+) -> Result<usize> {
+    let shards = encode_stream_b_events_sharded(events)?;
+    let mut total = 0usize;
+    for shard in &shards {
+        transport.send_reliable_urgent(&shard.bytes)?;
+        total += shard.bytes.len();
+    }
     Ok(total)
 }

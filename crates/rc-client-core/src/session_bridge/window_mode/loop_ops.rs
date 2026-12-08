@@ -2,41 +2,161 @@
 
 #![deny(unsafe_code)]
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::Ordering;
 
 use rc_input::{InputEvent, StreamBEvent};
-use rc_session::{ReconnectOutcome, SessionState, TOOL_CHANNEL_FILE};
+use rc_session::{ClientSession, ReconnectOutcome, SessionState, TOOL_CHANNEL_FILE};
 
 use crate::display_ctrl::{self, DisplayControlMsg, WindowModeCapabilities};
 use crate::window_drop::{MAX_WINDOW_DROP_PENDING_IN, WINDOW_DROP_MAX_RELIABLE_TX_QUEUED};
 
 use super::super::session_loop::SessionLoopState;
 use super::super::types::{SessionUpdate, MAX_TOOL_FRAMES_PER_TICK};
-use super::WindowDropUpdateEvent;
+use super::{
+    is_critical_window_input, WindowDropUpdateEvent, MAX_EVENTS_PER_WINDOW_BATCH,
+    MAX_PENDING_WINDOW_INPUT_BATCHES, MAX_PENDING_WINDOW_INPUT_EVENTS,
+};
 
-/// 将连续的同目标窗口 `MouseMove` 合并保留最后一条，绝不跨窗合并或吞掉关键事件。
-fn coalesce_same_window_moves(items: Vec<(u32, StreamBEvent)>) -> Vec<(u32, Vec<StreamBEvent>)> {
-    let mut groups: Vec<(u32, Vec<StreamBEvent>)> = Vec::new();
+fn total_pending_window_events(pending: &VecDeque<(u32, Vec<StreamBEvent>)>) -> usize {
+    pending.iter().map(|(_, b)| b.len()).sum()
+}
+
+fn has_non_critical_pending_event(pending: &VecDeque<(u32, Vec<StreamBEvent>)>) -> bool {
+    pending
+        .iter()
+        .any(|(_, b)| b.iter().any(|e| !is_critical_window_input(e)))
+}
+
+/// 满容时淘汰一条事件：优先淘汰最旧的非关键 `MouseMove`/`Sync`，仍满再淘汰最旧事件并清理空批次。
+fn evict_one_pending_window_event(pending: &mut VecDeque<(u32, Vec<StreamBEvent>)>) -> bool {
+    for b_idx in 0..pending.len() {
+        if let Some(e_idx) = pending[b_idx]
+            .1
+            .iter()
+            .position(|e| !is_critical_window_input(e))
+        {
+            pending[b_idx].1.remove(e_idx);
+            if pending[b_idx].1.is_empty() {
+                pending.remove(b_idx);
+            }
+            return true;
+        }
+    }
+    while let Some((_, batch)) = pending.front_mut() {
+        if batch.is_empty() {
+            pending.pop_front();
+            continue;
+        }
+        batch.remove(0);
+        if batch.is_empty() {
+            pending.pop_front();
+        }
+        return true;
+    }
+    false
+}
+
+/// 将新排空的 `(target_window_id, StreamBEvent)` 合入有界待发队列：
+/// - 同窗口相邻纯 `MouseMove` 原地覆盖合并（不增总事件数）；
+/// - 严格受总事件上限 [`MAX_PENDING_WINDOW_INPUT_EVENTS`]（512）、单批上限 [`MAX_EVENTS_PER_WINDOW_BATCH`]（256）
+///   与批次数上限 [`MAX_PENDING_WINDOW_INPUT_BATCHES`]（128）约束，杜绝同窗口持续背压下内存无界增长；
+/// - 满容时优先淘汰最旧非关键移动，严禁非关键移动挤掉按键/`UnicodeText`。
+pub(in crate::session_bridge) fn enqueue_pending_window_inputs(
+    pending: &mut VecDeque<(u32, Vec<StreamBEvent>)>,
+    items: impl IntoIterator<Item = (u32, StreamBEvent)>,
+) {
+    let mut total_events = total_pending_window_events(pending);
     for (wid, ev) in items {
-        if let Some((last_wid, batch)) = groups.last_mut() {
-            if *last_wid == wid {
-                if matches!(ev, StreamBEvent::Input(InputEvent::MouseMove { .. }))
+        let is_move = matches!(ev, StreamBEvent::Input(InputEvent::MouseMove { .. }));
+        if is_move {
+            if let Some((last_wid, batch)) = pending.back_mut() {
+                if *last_wid == wid
                     && matches!(
                         batch.last(),
                         Some(StreamBEvent::Input(InputEvent::MouseMove { .. }))
                     )
                 {
                     *batch.last_mut().expect("non-empty batch") = ev;
-                } else {
-                    batch.push(ev);
+                    continue;
                 }
+            }
+        }
+
+        let critical = is_critical_window_input(&ev);
+        if total_events >= MAX_PENDING_WINDOW_INPUT_EVENTS {
+            if !critical && !has_non_critical_pending_event(pending) {
+                continue;
+            }
+            while total_events >= MAX_PENDING_WINDOW_INPUT_EVENTS {
+                if evict_one_pending_window_event(pending) {
+                    total_events = total_events.saturating_sub(1);
+                } else {
+                    break;
+                }
+            }
+        }
+
+        if let Some((last_wid, batch)) = pending.back_mut() {
+            if *last_wid == wid && batch.len() < MAX_EVENTS_PER_WINDOW_BATCH {
+                batch.push(ev);
+                total_events += 1;
                 continue;
             }
         }
-        groups.push((wid, vec![ev]));
+
+        if pending.len() >= MAX_PENDING_WINDOW_INPUT_BATCHES {
+            if let Some(pos) = pending
+                .iter()
+                .position(|(_, b)| b.iter().all(|e| !is_critical_window_input(e)))
+            {
+                if let Some((_, removed)) = pending.remove(pos) {
+                    total_events = total_events.saturating_sub(removed.len());
+                }
+            } else if !critical {
+                continue;
+            } else if let Some((_, removed)) = pending.pop_front() {
+                total_events = total_events.saturating_sub(removed.len());
+            }
+        }
+        pending.push_back((wid, vec![ev]));
+        total_events += 1;
     }
-    groups
+}
+
+/// 逐批窥视队首调 `ClientSession::send_stream_b_events_for_window`：
+/// - `Ok` 则弹出队首；
+/// - 遇 `is_would_block()` 保留队首 `break` 并返 `busy = true` 触发快速重试；
+/// - `Streaming` 态遇非状态类 `InvalidConfig`（如非法超长载荷）弹出队首避免永久队头卡死。
+pub(in crate::session_bridge) fn flush_pending_window_inputs(
+    pending: &mut VecDeque<(u32, Vec<StreamBEvent>)>,
+    client: &mut ClientSession,
+) -> bool {
+    let mut busy = false;
+    while let Some((target_wid, batch)) = pending.front() {
+        if batch.is_empty() {
+            pending.pop_front();
+            continue;
+        }
+        match client.send_stream_b_events_for_window(*target_wid, batch) {
+            Ok(_) => {
+                pending.pop_front();
+                busy = true;
+            }
+            Err(e) if e.is_would_block() => {
+                busy = true;
+                break;
+            }
+            Err(rc_types::Error::InvalidConfig(_)) if client.state() == SessionState::Streaming => {
+                pending.pop_front();
+                busy = true;
+            }
+            Err(_) => {
+                break;
+            }
+        }
+    }
+    busy
 }
 
 impl SessionLoopState<'_> {
@@ -122,6 +242,7 @@ impl SessionLoopState<'_> {
             self.window_mode.last_watch_only = watch_only;
             if watch_only {
                 self.window_shared.window_input_tx.clear();
+                self.window_mode.clear_pending_window_inputs();
             }
             self.sync_window_drop_permissions();
         }
@@ -132,29 +253,33 @@ impl SessionLoopState<'_> {
             busy = true;
         }
 
-        // 2) 单线程消费原子窗口输入队列（watch_only 态排空拒发；未协商窗口模式时丢弃窗口输入）。
+        // 2) 单线程消费原子窗口输入队列并合入 pending_window_input_tx（watch_only 态清空拒发；
+        //    遇 Stream B WouldBlock 保留队首并在后续 tick 继续合并移动与保序重发）。
         let raw_inputs = self.window_shared.window_input_tx.drain_all();
-        if !raw_inputs.is_empty() && !watch_only && self.client.state() == SessionState::Streaming {
-            let allow_win = self.window_mode.peer_caps.supports_window_mode;
-            let allow_unicode = self.window_mode.peer_caps.supports_unicode_text_input;
-            let filtered: Vec<(u32, StreamBEvent)> = raw_inputs
-                .into_iter()
-                .filter(|(wid, ev)| match ev {
+        if watch_only || self.client.state() != SessionState::Streaming {
+            self.window_mode.clear_pending_window_inputs();
+        } else {
+            if !raw_inputs.is_empty() {
+                let allow_win = self.window_mode.peer_caps.supports_window_mode;
+                let allow_unicode = self.window_mode.peer_caps.supports_unicode_text_input;
+                let filtered = raw_inputs.into_iter().filter(|(wid, ev)| match ev {
                     StreamBEvent::UnicodeText(_) => allow_unicode && (*wid == 0 || allow_win),
                     StreamBEvent::Input(_) | StreamBEvent::TargetWindow(_) => {
                         *wid == 0 || allow_win
                     }
-                })
-                .collect();
-            for (target_wid, batch) in coalesce_same_window_moves(filtered) {
-                if !batch.is_empty()
-                    && self
-                        .client
-                        .send_stream_b_events_for_window(target_wid, &batch)
-                        .is_ok()
-                {
-                    busy = true;
-                }
+                });
+                enqueue_pending_window_inputs(
+                    &mut self.window_mode.pending_window_input_tx,
+                    filtered,
+                );
+            }
+            if !self.window_mode.pending_window_input_tx.is_empty()
+                && flush_pending_window_inputs(
+                    &mut self.window_mode.pending_window_input_tx,
+                    &mut self.client,
+                )
+            {
+                busy = true;
             }
         }
 
@@ -196,6 +321,9 @@ impl SessionLoopState<'_> {
         if !caps.supports_window_mode {
             let had_streams = !self.client.registered_window_stream_ids().is_empty();
             self.client.clear_window_streams();
+            self.window_mode
+                .pending_window_input_tx
+                .retain(|(wid, _)| *wid == 0);
             if had_streams {
                 self.sync_controller_meta();
             }
@@ -429,6 +557,7 @@ impl SessionLoopState<'_> {
         self.window_shared
             .window_input_tx
             .set_wake_handle(self.client.transport_wake_handle());
+        self.window_mode.clear_pending_window_inputs();
         self.window_mode.pending_window_drop_in.clear();
         self.window_mode.pending_window_drop_tx.clear();
 
@@ -485,6 +614,7 @@ impl SessionLoopState<'_> {
     pub(in crate::session_bridge) fn shutdown_window_mode(&mut self) {
         self.client.clear_window_streams();
         self.window_shared.window_input_tx.clear();
+        self.window_mode.clear_pending_window_inputs();
         self.window_mode.pending_window_drop_in.clear();
         self.window_mode.pending_window_drop_tx.clear();
         self.window_shared.window_drop.shutdown();

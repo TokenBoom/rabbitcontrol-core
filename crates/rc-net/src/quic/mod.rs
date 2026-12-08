@@ -10,10 +10,10 @@
 //!   用本模块自带的 [`workers::block_on`]（std 的 `Wake` + thread parking，无 unsafe）
 //!   独自等待各自的 future，结果经 `std::sync::mpsc` 汇入事件队列；
 //! - **发送不阻塞**：`send_datagram` 只入 pacing 队列，真正写 socket 由
-//!   发送线程按速率放行（N3）；控制流的 reliable 写用 [`workers::block_on`] 直接
-//!   完成（QUIC 流控让它天然反压）；urgent（输入）流的写再进一层专职
-//!   写线程的入队口——connection 级流控窗口被控制流占满时，被挡住的
-//!   是写线程而不是输入的调用方（见 [`Transport::send_reliable_urgent`]）。
+//!   发送线程按速率放行（N3）；控制流（Stream A）与输入流（Stream B / urgent）
+//!   各自配备专职写线程与有界 `try_send` 入队口（容量分别为
+//!   [`RELIABLE_SEND_CAPACITY`] 与 [`URGENT_QUEUE_CAPACITY`]），队列满时立即返回
+//!   [`rc_types::Error::would_block`] 而不阻塞调用方，根除双端同时满灌导致的互相死锁。
 //!
 //! 这样 [`Transport::poll`] 只剩「带超时地取事件」（N4），路径上没有任何
 //! 嵌套 runtime 或 `Future` 暴露给调用方。
@@ -139,8 +139,9 @@ const TRACK_STALE_US: u32 = FRAME_STALE_US;
 /// 上层应当降频或合并移动类事件后重试。
 const URGENT_QUEUE_CAPACITY: usize = 64;
 
-/// 控制流（Stream A）发送入队口容量（异步写线程隔离流控反压，避免阻塞视频/输入 tick）。
-const RELIABLE_SEND_CAPACITY: usize = 128;
+/// 控制流（Stream A）发送入队口容量（与接收侧 [`RELIABLE_RECV_CAPACITY`] 对称；
+/// 专职写线程隔离 QUIC 流控反压，队满时非阻塞返回 [`rc_types::Error::would_block`]）。
+const RELIABLE_SEND_CAPACITY: usize = 256;
 
 /// 控制流（Stream A）可靠接收的有界通道容量。
 ///
@@ -661,13 +662,23 @@ impl Transport for QuicTransport {
         self.shared
             .reliable_tx_queued
             .fetch_add(1, Ordering::AcqRel);
-        if tx.send(data.to_vec()).is_err() {
-            self.shared
-                .reliable_tx_queued
-                .fetch_sub(1, Ordering::AcqRel);
-            return Err(Error::Network("reliable writer stopped".into()));
+        match tx.try_send(data.to_vec()) {
+            Ok(()) => Ok(()),
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                self.shared
+                    .reliable_tx_queued
+                    .fetch_sub(1, Ordering::AcqRel);
+                Err(Error::would_block(format!(
+                    "reliable send queue full ({RELIABLE_SEND_CAPACITY})"
+                )))
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                self.shared
+                    .reliable_tx_queued
+                    .fetch_sub(1, Ordering::AcqRel);
+                Err(Error::Network("reliable writer stopped".into()))
+            }
         }
-        Ok(())
     }
 
     /// 输入走独立 urgent 流：只校验并入队，**永不阻塞调用方**。
@@ -675,10 +686,10 @@ impl Transport for QuicTransport {
     /// - 连接级流控的等待由专职写线程（`rc-net-urgent-writer`）吸收；
     ///   一旦拿到信用，stream priority 保证输入字节先于控制数据发出；
     /// - 入队口是**有界**通道（容量 [`URGENT_QUEUE_CAPACITY`] = 64）：
-    ///   消费侧卡死、队列满时立即返回错误——既不静默无界堆积，也不替
+    ///   消费侧卡死、队列满时立即返回 [`Error::would_block`]——既不静默无界堆积，也不替
     ///   上层偷偷丢输入。rc-net 不知道哪条输入消息可丢（移动事件可丢、
     ///   按键不可丢），丢弃 / 合并的决策留给持有输入语义的上层
-    ///   （rc-input / rc-pipeline：降频、合并移动事件后重试）。
+    ///   （rc-input / rc-session：降频、合并移动事件并保底按键抬起后重试）。
     fn send_reliable_urgent(&mut self, data: &[u8]) -> Result<()> {
         ensure_reliable_len(data)?;
         let Some(tx) = self.urgent_tx.as_ref() else {

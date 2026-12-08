@@ -1,8 +1,9 @@
 use std::time::Duration;
 
 use rc_input::{
-    decode_events, decode_stream_b_events, encode_events, encode_stream_b_events,
-    send_stream_b_events, stream_b_event_wire_size, InputEvent, InputInjector, MouseButton,
+    decode_events, decode_stream_b_events, encode_events, encode_events_sharded,
+    encode_stream_b_events, encode_stream_b_events_sharded, send_stream_b_events,
+    stream_b_event_wire_size, EncodedInputShard, InputEvent, InputInjector, MouseButton,
     StreamBEvent, MAX_UNICODE_TEXT_BYTES, TYPE_TARGET_WINDOW, TYPE_UNICODE_TEXT,
 };
 use rc_net::{NetEvent, NetStats, Transport};
@@ -208,6 +209,148 @@ fn send_stream_b_events_splits_oversized_batches_cleanly() {
     let mut decoded_all = Vec::new();
     for msg in &transport.urgent {
         decoded_all.extend(decode_stream_b_events(msg, true, true).expect("each chunk decodable"));
+    }
+    assert_eq!(decoded_all, events);
+}
+
+#[test]
+fn encode_events_sharded_tracks_has_key_and_splits_at_u16_boundary() {
+    assert!(encode_events_sharded(&[]).unwrap().is_empty());
+
+    // 仅含 MouseMove / Sync 的分片：has_key == false
+    let non_key = vec![InputEvent::MouseMove { x: 10, y: 20 }, InputEvent::Sync];
+    let shards = encode_events_sharded(&non_key).unwrap();
+    assert_eq!(shards.len(), 1);
+    assert!(!shards[0].has_key);
+    assert_eq!(shards[0].target_window_after, None);
+    assert_eq!(decode_events(&shards[0].bytes).unwrap(), non_key);
+
+    // 各类关键事件逐一校验 has_key == true
+    for key_ev in [
+        InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: true,
+        },
+        InputEvent::MouseWheel {
+            delta: 3,
+            horizontal: false,
+        },
+        InputEvent::MouseWheelPixel { dx: 0, dy: -12 },
+        InputEvent::Key {
+            scancode: 0x1E,
+            pressed: false,
+            modifiers: 0,
+        },
+    ] {
+        let s = encode_events_sharded(&[key_ev]).unwrap();
+        assert_eq!(s.len(), 1);
+        assert!(s[0].has_key, "{key_ev:?} 必须置位 has_key");
+        assert_eq!(s[0].target_window_after, None);
+    }
+
+    // 13107 × 5B MouseMove = 65535B（恰好满第 0 片，无关键事件）+ 1 条 Key（落第 1 片，has_key=true）
+    let mut big: Vec<InputEvent> = (0..13_107u32)
+        .map(|i| InputEvent::MouseMove { x: i as u16, y: 0 })
+        .collect();
+    big.push(InputEvent::Key {
+        scancode: 0x1C,
+        pressed: true,
+        modifiers: 0,
+    });
+    big.push(InputEvent::MouseMove { x: 99, y: 88 });
+
+    let shards: Vec<EncodedInputShard> = encode_events_sharded(&big).unwrap();
+    assert_eq!(shards.len(), 2);
+    assert!(
+        !shards[0].has_key,
+        "第 0 片仅有 MouseMove，has_key 应为 false"
+    );
+    assert!(shards[1].has_key, "第 1 片含 Key，has_key 应为 true");
+    assert_eq!(shards[0].target_window_after, None);
+    assert_eq!(shards[1].target_window_after, None);
+
+    let mut roundtrip = Vec::with_capacity(big.len());
+    for shard in &shards {
+        roundtrip.extend(decode_events(&shard.bytes).unwrap());
+    }
+    assert_eq!(roundtrip, big);
+}
+
+#[test]
+fn encode_stream_b_events_sharded_tracks_has_key_and_target_window_after() {
+    assert!(encode_stream_b_events_sharded(&[]).unwrap().is_empty());
+
+    // 超限 UnicodeText 拒绝
+    let too_long = StreamBEvent::UnicodeText("a".repeat(MAX_UNICODE_TEXT_BYTES + 1));
+    assert!(matches!(
+        encode_stream_b_events_sharded(&[too_long]),
+        Err(Error::InvalidConfig(_))
+    ));
+
+    // TargetWindow 与 UnicodeText 本身不置位 has_key（与 HostSession::handle_extended_stream_b 一致）
+    let text_only = vec![
+        StreamBEvent::TargetWindow(77),
+        StreamBEvent::UnicodeText("你好".to_string()),
+        StreamBEvent::Input(InputEvent::MouseMove { x: 1, y: 2 }),
+        StreamBEvent::TargetWindow(88),
+    ];
+    let s = encode_stream_b_events_sharded(&text_only).unwrap();
+    assert_eq!(s.len(), 1);
+    assert!(!s[0].has_key);
+    assert_eq!(s[0].target_window_after, Some(88));
+    assert_eq!(
+        decode_stream_b_events(&s[0].bytes, true, true).unwrap(),
+        text_only
+    );
+
+    // 构造跨 2 个分片的混合流：
+    // 第 0 片含 TargetWindow(10) -> 多条 400B UnicodeText -> TargetWindow(20)，无关键键鼠事件；
+    // 第 1 片含多条 400B UnicodeText + Key（无 TargetWindow），应记录 has_key=true, target_window_after=None；
+    // 第 2 片追加 TargetWindow(30) + Move，应记录 has_key=false, target_window_after=Some(30)。
+    let mut events = Vec::new();
+    events.push(StreamBEvent::TargetWindow(10));
+    for _ in 0..160 {
+        events.push(StreamBEvent::UnicodeText("x".repeat(400))); // 403B × 160 = 64480B
+    }
+    events.push(StreamBEvent::TargetWindow(20)); // +5B => 64490B，仍在第 0 片
+                                                 // 再塞 4 条 403B（1612B）触发第 1 片，且第 1 片仅含文本与 Key
+    for _ in 0..162 {
+        events.push(StreamBEvent::UnicodeText("y".repeat(400)));
+    }
+    events.push(StreamBEvent::Input(InputEvent::Key {
+        scancode: 0x20,
+        pressed: false,
+        modifiers: 0,
+    }));
+    // 填满第 1 片后再跨到第 2 片并切换 TargetWindow(30)
+    for _ in 0..10 {
+        events.push(StreamBEvent::UnicodeText("z".repeat(400)));
+    }
+    events.push(StreamBEvent::TargetWindow(30));
+    events.push(StreamBEvent::Input(InputEvent::MouseMove { x: 5, y: 6 }));
+
+    let shards = encode_stream_b_events_sharded(&events).unwrap();
+    assert!(
+        shards.len() >= 3,
+        "应拆分为至少 3 片，实际 {}",
+        shards.len()
+    );
+    assert!(!shards[0].has_key);
+    assert_eq!(shards[0].target_window_after, Some(20));
+
+    // 找到含 Key 的分片并验证其 has_key == true 且无 TargetWindow
+    let key_shards: Vec<&EncodedInputShard> = shards.iter().filter(|sh| sh.has_key).collect();
+    assert_eq!(key_shards.len(), 1);
+    assert_eq!(key_shards[0].target_window_after, None);
+
+    // 末片应记录最后的 TargetWindow(30)
+    let last = shards.last().unwrap();
+    assert!(!last.has_key);
+    assert_eq!(last.target_window_after, Some(30));
+
+    let mut decoded_all = Vec::new();
+    for shard in &shards {
+        decoded_all.extend(decode_stream_b_events(&shard.bytes, true, true).unwrap());
     }
     assert_eq!(decoded_all, events);
 }

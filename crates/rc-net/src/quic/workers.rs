@@ -353,7 +353,7 @@ pub(super) fn write_framed(stream: &mut quinn::SendStream, data: &[u8]) -> Resul
 /// 合并移动类事件再重试。
 pub(super) fn urgent_enqueue_error(err: TrySendError<Vec<u8>>) -> Error {
     match err {
-        TrySendError::Full(_) => Error::Network(format!(
+        TrySendError::Full(_) => Error::would_block(format!(
             "urgent queue full ({URGENT_QUEUE_CAPACITY}): consumer stalled; \
              coalesce/drop stale move events at the caller"
         )),

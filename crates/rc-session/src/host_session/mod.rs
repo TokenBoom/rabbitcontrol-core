@@ -310,6 +310,10 @@ pub struct HostSession {
     stream_b_caps_explicit: bool,
     /// Stream B 当前生效的目标窗口 ID（`0` = 全屏桌面，`> 0` = 目标窗口）。
     stream_b_target_window: u32,
+    // ── Stream A 关键控制 O(1) 粘性重试槽（tick 开头优先冲刷，断连/重启/停机清空）──
+    pending_probe_pong: Option<Vec<u8>>,
+    pending_idr_ack: Option<u64>,
+    pending_clipboard_tx: Option<String>,
 }
 
 impl Drop for HostSession {
@@ -485,6 +489,9 @@ impl HostSession {
             allow_stream_b_unicode_text: false,
             stream_b_caps_explicit: false,
             stream_b_target_window: 0,
+            pending_probe_pong: None,
+            pending_idr_ack: None,
+            pending_clipboard_tx: None,
         }
     }
 
@@ -574,6 +581,7 @@ impl HostSession {
             });
         }
         let mut report = HostTickReport::default();
+        self.flush_pending_critical_controls(&mut report);
         let mut poll_outcome = HostTransportPollOutcome::default();
         // 先以 Duration::ZERO 非阻塞排空已到达的输入/控制消息，绝不在 pipeline.tick()
         // 之前阻塞在空传输轮询上。
@@ -759,15 +767,18 @@ impl HostSession {
                                 self.last_idr_sent_at = Some((self.clock)());
                                 self.deferred_idr_request = false;
                             }
-                            for seq in idr_seqs {
+                            for seq in &idr_seqs {
                                 let mut buf = Vec::new();
                                 ControlMessage::IdrAck { frame_seq: seq.0 }.encode(&mut buf);
                                 match self.transport.as_mut() {
-                                    Some(t) => {
-                                        if t.send_reliable(&buf).is_err() {
+                                    Some(t) => match t.send_reliable(&buf) {
+                                        Ok(()) => self.pending_idr_ack = None,
+                                        Err(e) if e.is_would_block() => {
+                                            self.pending_idr_ack = idr_seqs.last().map(|s| s.0);
                                             break;
                                         }
-                                    }
+                                        Err(_) => break,
+                                    },
                                     None => break,
                                 }
                             }

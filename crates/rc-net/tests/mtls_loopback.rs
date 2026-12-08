@@ -435,9 +435,11 @@ fn mtls_rejects_missing_client_cert() {
         let mut saw_disconnect = false;
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline && !saw_disconnect {
-            if client.send_reliable(b"probe").is_err() {
-                saw_disconnect = true;
-                break;
+            if let Err(err) = client.send_reliable(b"probe") {
+                if !err.is_would_block() {
+                    saw_disconnect = true;
+                    break;
+                }
             }
             for ev in client.poll(Duration::from_millis(20)).unwrap_or_default() {
                 if matches!(ev, NetEvent::Disconnected { .. }) {

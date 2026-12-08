@@ -179,11 +179,19 @@ impl ClientSession {
                 pipeline.set_transport_rtt_us(rtt_us);
             }
             if let Some(req) = self.idr.poll(now, rtt_us) {
-                // T17：尽力而为——连接将死时的发送失败由 poll 的断线信号
-                // 接管（重连成功后去抖已清，恢复路径会重新请求）。
-                if self.send_idr_request(req.reason).is_ok() {
-                    report.idr_requests_sent = 1;
-                    report.busy = true;
+                match self.send_idr_request(req.reason) {
+                    Ok(()) => {
+                        self.pending_idr_request = None;
+                        report.idr_requests_sent += 1;
+                        report.busy = true;
+                    }
+                    Err(e) if e.is_would_block() => {
+                        self.queue_pending_idr_request(req.reason);
+                        report.busy = true;
+                    }
+                    Err(_) => {
+                        // T17：连接将死时尽力而为，由 poll 的断线信号接管。
+                    }
                 }
             }
         }
@@ -237,7 +245,33 @@ impl ClientSession {
                 )))
             }
         }
-        self.send_idr_request(IdrReason::ReconnectRecovery)
+        match self.send_idr_request(IdrReason::ReconnectRecovery) {
+            Ok(()) => {
+                self.pending_idr_request = None;
+                Ok(())
+            }
+            Err(e) if e.is_would_block() => {
+                self.queue_pending_idr_request(IdrReason::ReconnectRecovery);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 按优先级合入待发 `IdrReason` 粘性槽（`ReconnectRecovery > DecoderNeedKeyframe > WatchdogStall`），
+    /// 防止后续看门狗 `WatchdogStall` 把尚未发出的高优先级恢复 IDR 降级覆盖。
+    pub(super) fn queue_pending_idr_request(&mut self, reason: IdrReason) {
+        let rank = |r: IdrReason| -> u8 {
+            match r {
+                IdrReason::WatchdogStall => 0,
+                IdrReason::DecoderNeedKeyframe => 1,
+                IdrReason::ReconnectRecovery => 2,
+            }
+        };
+        match self.pending_idr_request {
+            Some(existing) if rank(existing) >= rank(reason) => {}
+            _ => self.pending_idr_request = Some(reason),
+        }
     }
 
     /// 设置控制端媒体暂停状态（纯工具模式原地热升级支持）。
@@ -340,8 +374,77 @@ impl ClientSession {
         self.fast_probe_armed_at_us = None;
         self.fast_probe_armed_at_instant = None;
         self.consecutive_unanswered_pings = 0;
+        self.pending_probe_ping = None;
+        self.pending_probe_ping_since_us = None;
+        self.pending_fast_probe = false;
+        self.pending_fast_probe_since_us = None;
         self.probe = crate::probe::ProbeEngine::new();
         self.watchdog.arm(u32::try_from(now_us).unwrap_or(u32::MAX));
+    }
+
+    /// 内部辅助：尝试发送一条快速探测 `ProbePing`；仅底层 `send_reliable` 返回 `Ok(())` 时
+    /// 推进 `fast_probe_id_next` 并武装 2s 快检计时，遇 `WouldBlock` 置 `pending_fast_probe = true`
+    /// 并锚定首次滞留时刻供黑洞兜底检测使用。
+    pub(super) fn try_send_fast_probe(&mut self, now_us: u64) -> Result<()> {
+        let probe_id = self.fast_probe_id_next;
+        let mut buf = Vec::new();
+        ControlMessage::ProbePing {
+            probe_id,
+            sender_clock_us: now_us,
+        }
+        .encode(&mut buf);
+        let Some(t) = self.transport.as_mut() else {
+            return Ok(());
+        };
+        match t.send_reliable(&buf) {
+            Ok(()) => {
+                self.pending_fast_probe = false;
+                self.pending_fast_probe_since_us = None;
+                self.fast_probe_id_next = self.fast_probe_id_next.wrapping_add(1);
+                if self.fast_probe_id_next < FAST_PROBE_ID_BASE {
+                    self.fast_probe_id_next = FAST_PROBE_ID_BASE;
+                }
+                // 保留首次武装时刻，避免重复触发快检将 2s 超时无限向后推迟。
+                self.fast_probe_armed_at_us.get_or_insert(now_us);
+                self.fast_probe_armed_at_instant
+                    .get_or_insert_with(Instant::now);
+                Ok(())
+            }
+            Err(e) if e.is_would_block() => {
+                self.pending_fast_probe = true;
+                self.pending_fast_probe_since_us.get_or_insert(now_us);
+                Err(e)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 内部辅助：使用最新 `now_us` 补发因 `WouldBlock` 挂起的 `ProbePing`，
+    /// 避免把本地发送队列阻塞时长算进 RTT；仅真正发出 `Ok(())` 才递增 `consecutive_unanswered_pings`。
+    pub(super) fn try_send_pending_probe_ping(&mut self, now_us: u64) -> Result<bool> {
+        let Some(probe_id) = self.pending_probe_ping else {
+            return Ok(false);
+        };
+        let mut buf = Vec::new();
+        ControlMessage::ProbePing {
+            probe_id,
+            sender_clock_us: now_us,
+        }
+        .encode(&mut buf);
+        let Some(t) = self.transport.as_mut() else {
+            return Ok(false);
+        };
+        match t.send_reliable(&buf) {
+            Ok(()) => {
+                self.pending_probe_ping = None;
+                self.pending_probe_ping_since_us = None;
+                self.probe.refresh_pending_sent_at(probe_id, now_us);
+                self.consecutive_unanswered_pings =
+                    self.consecutive_unanswered_pings.saturating_add(1);
+                Ok(true)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// 切网/路径异常快速探测（时间注入）：立刻在 reliable 流上发送一条 `ProbePing`
@@ -356,24 +459,7 @@ impl ClientSession {
                 )))
             }
         }
-        let probe_id = self.fast_probe_id_next;
-        self.fast_probe_id_next = self.fast_probe_id_next.wrapping_add(1);
-        if self.fast_probe_id_next < FAST_PROBE_ID_BASE {
-            self.fast_probe_id_next = FAST_PROBE_ID_BASE;
-        }
-        let mut buf = Vec::new();
-        ControlMessage::ProbePing {
-            probe_id,
-            sender_clock_us: now_us,
-        }
-        .encode(&mut buf);
-        if let Some(t) = self.transport.as_mut() {
-            let _ = t.send_reliable(&buf);
-        }
-        // 保留首次武装时刻，避免重复触发快检将 2s 超时无限向后推迟。
-        self.fast_probe_armed_at_us.get_or_insert(now_us);
-        self.fast_probe_armed_at_instant
-            .get_or_insert_with(Instant::now);
+        let _ = self.try_send_fast_probe(now_us);
         Ok(())
     }
 
@@ -396,16 +482,7 @@ impl ClientSession {
             }
         }
         if let Some(armed_us) = self.fast_probe_armed_at_us {
-            let elapsed_us = if now_us >= armed_us {
-                now_us.saturating_sub(armed_us)
-            } else if armed_us <= u64::from(u32::MAX)
-                && armed_us > u64::from(u32::MAX).saturating_sub(CLIENT_FAST_PROBE_TIMEOUT_US)
-            {
-                // 32 位回绕会话钟在接近 u32::MAX 处回绕到小值时按模差计算，避免失明。
-                u64::from((now_us as u32).wrapping_sub(armed_us as u32))
-            } else {
-                0
-            };
+            let elapsed_us = elapsed_since_us(now_us, armed_us, CLIENT_FAST_PROBE_TIMEOUT_US);
             let saturated_expired = now_us >= u64::from(u32::MAX)
                 && self.fast_probe_armed_at_instant.is_some_and(|t| {
                     t.elapsed() >= Duration::from_micros(CLIENT_FAST_PROBE_TIMEOUT_US)
@@ -422,19 +499,61 @@ impl ClientSession {
                 self.last_peer_rx_us = Some(now_us);
             }
         }
-        if let Some(ping) = self.probe.pump(now_us) {
-            let mut buf = Vec::new();
-            ping.encode(&mut buf);
-            // T17：心跳尽力而为——连接将死时丢一条 ping 无害（探测超时
-            // 自会结算），断线/Bye(Refresh) 由 poll 的权威信号接管。
-            if let Some(t) = self.transport.as_mut() {
-                let _ = t.send_reliable(&buf);
+        if self.pending_fast_probe {
+            let _ = self.try_send_fast_probe(now_us);
+            if self.pending_fast_probe {
+                if let Some(since_us) = self.pending_fast_probe_since_us {
+                    let stalled_us =
+                        elapsed_since_us(now_us, since_us, CLIENT_FAST_PROBE_TIMEOUT_US);
+                    // note_peer_rx 收到任意对端入站包时已清零 pending_fast_probe，
+                    // 因此此处仍为 true 即严格等价于自 since_us 以来零对端入站。
+                    if stalled_us >= CLIENT_FAST_PROBE_TIMEOUT_US {
+                        self.on_disconnected(now_us);
+                        return Ok(());
+                    }
+                }
             }
-            self.consecutive_unanswered_pings = self.consecutive_unanswered_pings.saturating_add(1);
         }
+        if self.pending_probe_ping.is_some() {
+            let _ = self.try_send_pending_probe_ping(now_us);
+        }
+        if self.pending_probe_ping.is_none() {
+            if let Some(ping) = self.probe.pump(now_us) {
+                let probe_id = match ping {
+                    ControlMessage::ProbePing { probe_id, .. } => Some(probe_id),
+                    _ => None,
+                };
+                let mut buf = Vec::new();
+                ping.encode(&mut buf);
+                if let Some(t) = self.transport.as_mut() {
+                    match t.send_reliable(&buf) {
+                        Ok(()) => {
+                            self.consecutive_unanswered_pings =
+                                self.consecutive_unanswered_pings.saturating_add(1);
+                        }
+                        Err(e) if e.is_would_block() => {
+                            self.pending_probe_ping = probe_id;
+                            if self.pending_probe_ping.is_some() {
+                                self.pending_probe_ping_since_us.get_or_insert(now_us);
+                            }
+                        }
+                        Err(_) => {
+                            // T17：连接将死时尽力而为，断线/Bye(Refresh) 由 poll 权威信号接管。
+                        }
+                    }
+                }
+            }
+        }
+        let probe_ping_blackholed = self.peer_idle_timeout_us > 0
+            && self.pending_probe_ping.is_some()
+            && self.pending_probe_ping_since_us.is_some_and(|since_us| {
+                elapsed_since_us(now_us, since_us, self.peer_idle_timeout_us)
+                    >= self.peer_idle_timeout_us
+            });
         if self.peer_idle_timeout_us > 0
-            && self.consecutive_unanswered_pings >= CLIENT_IDLE_MIN_UNANSWERED_PINGS
             && self.idle_since_last_peer_rx_us(now_us) >= self.peer_idle_timeout_us
+            && (self.consecutive_unanswered_pings >= CLIENT_IDLE_MIN_UNANSWERED_PINGS
+                || probe_ping_blackholed)
         {
             self.on_disconnected(now_us);
             return Ok(());
@@ -460,6 +579,8 @@ impl ClientSession {
         self.consecutive_unanswered_pings = 0;
         self.fast_probe_armed_at_us = None;
         self.fast_probe_armed_at_instant = None;
+        self.pending_fast_probe = false;
+        self.pending_fast_probe_since_us = None;
     }
 
     /// 清除对端活跃度与快检看门狗状态（离开 Streaming 时调用）。
@@ -468,6 +589,10 @@ impl ClientSession {
         self.consecutive_unanswered_pings = 0;
         self.fast_probe_armed_at_us = None;
         self.fast_probe_armed_at_instant = None;
+        self.pending_fast_probe = false;
+        self.pending_fast_probe_since_us = None;
+        self.pending_probe_ping = None;
+        self.pending_probe_ping_since_us = None;
     }
 
     /// Welcome 之后发起一次带宽粗测（`BwProbeRequest` 走 reliable 控制流；
@@ -487,7 +612,6 @@ impl ClientSession {
             return Ok(()); // 每会话仅一次
         }
         let probe_id = self.bw_probe_next_id;
-        self.bw_probe_next_id = self.bw_probe_next_id.wrapping_add(1);
         let total_bytes = crate::probe::BW_PROBE_MAX_TOTAL_BYTES;
         let mut buf = Vec::new();
         ControlMessage::BwProbeRequest {
@@ -495,11 +619,20 @@ impl ClientSession {
             total_bytes,
         }
         .encode(&mut buf);
-        // T17：尽力而为——连接将死时探测流发不出去，超时结算自会退化为
-        //「保持协商值」，断线信号由 poll 接管。
         if let Some(t) = self.transport.as_mut() {
-            let _ = t.send_reliable(&buf);
+            match t.send_reliable(&buf) {
+                Ok(()) => {}
+                Err(e) if e.is_would_block() => {
+                    // 瞬时背压：保持 bw_probe_started = false 且不启动 self.bw，下拍重试；严禁返 Err 误杀会话。
+                    return Ok(());
+                }
+                Err(_) => {
+                    // T17：尽力而为——连接将死时断线信号由 poll 接管。
+                    return Ok(());
+                }
+            }
         }
+        self.bw_probe_next_id = self.bw_probe_next_id.wrapping_add(1);
         self.bw.start(probe_id, total_bytes, now_us);
         self.bw_probe_started = true;
         Ok(())
@@ -552,6 +685,7 @@ impl ClientSession {
     /// 设置控制端手动/自动目标码率上限，防止后续结算的初始 `BwProbe` 反向抬高或覆盖。
     pub fn set_manual_bitrate_cap(&mut self, bps: u32) {
         self.manual_bitrate_cap = Some(bps.max(1));
+        self.pending_set_bitrate_probe = None;
     }
 
     /// 带宽粗测结算（即时最高块或超时两路共用）：记录估速并按 B6 下发
@@ -578,7 +712,15 @@ impl ClientSession {
                     // T17：尽力而为——连接将死时发不出去只影响这一次调整
                     //（host 保持原值），断线信号由 poll 接管。
                     if let Some(t) = self.transport.as_mut() {
-                        let _ = t.send_reliable(&buf);
+                        match t.send_reliable(&buf) {
+                            Ok(()) => {
+                                self.pending_set_bitrate_probe = None;
+                            }
+                            Err(e) if e.is_would_block() => {
+                                self.pending_set_bitrate_probe = Some(bps);
+                            }
+                            Err(_) => {}
+                        }
                     }
                 }
             }
@@ -662,6 +804,19 @@ impl ClientSession {
     /// 活跃媒体管线的 1Hz 帧级对账诊断快照（无活跃管线时返回 `None`）。
     pub fn pipeline_diag_snapshot(&self) -> Option<rc_pipeline::ControllerDiagSnapshot> {
         self.pipeline.as_ref().map(|p| p.diag_snapshot())
+    }
+}
+
+/// 32 位回绕安全的微秒耗时计算（兼顾普通 u64 推进与接近 `u32::MAX` 回绕场景）。
+fn elapsed_since_us(now_us: u64, since_us: u64, window_us: u64) -> u64 {
+    if now_us >= since_us {
+        now_us.saturating_sub(since_us)
+    } else if since_us <= u64::from(u32::MAX)
+        && since_us > u64::from(u32::MAX).saturating_sub(window_us)
+    {
+        u64::from((now_us as u32).wrapping_sub(since_us as u32))
+    } else {
+        0
     }
 }
 

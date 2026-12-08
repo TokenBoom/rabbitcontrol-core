@@ -154,12 +154,14 @@ impl ClientSession {
         });
         let mut buf = Vec::new();
         hello.encode(&mut buf);
-        if let Err(e) = self
-            .transport
-            .as_mut()
-            .expect("Connected implies transport")
-            .send_reliable(&buf)
-        {
+        if let Err(e) = crate::send_reliable_retry_no_poll(
+            self.transport
+                .as_mut()
+                .expect("Connected implies transport")
+                .as_mut(),
+            &buf,
+            crate::HANDSHAKE_RELIABLE_RETRY_WAIT,
+        ) {
             return Err(self.handshake_fail(e));
         }
         auth.on_hello_sent(u64::from((self.clock)()));
@@ -323,19 +325,27 @@ impl ClientSession {
                     ClientAuthAction::Respond(resp) => {
                         let mut buf = Vec::new();
                         ControlMessage::AuthResponse(resp).encode(&mut buf);
-                        self.transport
-                            .as_mut()
-                            .expect("Connected implies transport")
-                            .send_reliable(&buf)?;
+                        crate::send_reliable_retry_no_poll(
+                            self.transport
+                                .as_mut()
+                                .expect("Connected implies transport")
+                                .as_mut(),
+                            &buf,
+                            crate::HANDSHAKE_RELIABLE_RETRY_WAIT,
+                        )?;
                         Ok(ClientHandshakeStep::Authenticating)
                     }
                     ClientAuthAction::RespondOwner(signature) => {
                         let mut buf = Vec::new();
                         ControlMessage::OwnerAuthResponse { signature }.encode(&mut buf);
-                        self.transport
-                            .as_mut()
-                            .expect("Connected implies transport")
-                            .send_reliable(&buf)?;
+                        crate::send_reliable_retry_no_poll(
+                            self.transport
+                                .as_mut()
+                                .expect("Connected implies transport")
+                                .as_mut(),
+                            &buf,
+                            crate::HANDSHAKE_RELIABLE_RETRY_WAIT,
+                        )?;
                         Ok(ClientHandshakeStep::Authenticating)
                     }
                     ClientAuthAction::Failed(reason) => {
@@ -385,6 +395,8 @@ impl ClientSession {
         self.audio_ctrl_rx = None;
         self.tool_rx_overflow_dropped = 0;
         self.audio_rx.clear();
+        self.clear_pending_critical_controls();
+        self.clear_input_backpressure();
         self.note_peer_rx(u64::from((self.clock)()));
         self.maybe_send_controller_meta()?;
         Ok(())
@@ -464,6 +476,8 @@ impl ClientSession {
         self.tool_rx.clear();
         self.audio_ctrl_rx = None;
         self.audio_rx.clear();
+        self.clear_pending_critical_controls();
+        self.clear_input_backpressure();
         self.clear_peer_liveness();
         if self.state != SessionState::Closed {
             self.state = SessionState::Closed;

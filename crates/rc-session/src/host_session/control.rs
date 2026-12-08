@@ -39,6 +39,76 @@ enum ControlFlow {
 }
 
 impl HostSession {
+    /// 是否存在尚未冲刷的关键控制粘性重试槽（用于工具帧让渡优先级）。
+    #[inline]
+    pub(super) fn has_pending_critical_control(&self) -> bool {
+        self.pending_probe_pong.is_some()
+            || self.pending_idr_ack.is_some()
+            || self.pending_clipboard_tx.is_some()
+    }
+
+    /// 清空全部关键控制粘性重试槽（断连/重启/停机时调用）。
+    pub(super) fn clear_pending_critical_controls(&mut self) {
+        self.pending_probe_pong = None;
+        self.pending_idr_ack = None;
+        self.pending_clipboard_tx = None;
+    }
+
+    /// 优先冲刷被控端关键控制粘性重试槽（任一槽遇 `WouldBlock` 或断连即暂停，下拍继续）。
+    pub(super) fn flush_pending_critical_controls(&mut self, report: &mut HostTickReport) {
+        if !self.has_pending_critical_control() {
+            return;
+        }
+        if let Some(ref pong_bytes) = self.pending_probe_pong {
+            let Some(t) = self.transport.as_mut() else {
+                return;
+            };
+            match t.send_reliable(pong_bytes) {
+                Ok(()) => {
+                    self.pending_probe_pong = None;
+                    report.busy = true;
+                }
+                Err(_) => return,
+            }
+        }
+        if let Some(frame_seq) = self.pending_idr_ack {
+            let mut buf = Vec::new();
+            ControlMessage::IdrAck { frame_seq }.encode(&mut buf);
+            let Some(t) = self.transport.as_mut() else {
+                return;
+            };
+            match t.send_reliable(&buf) {
+                Ok(()) => {
+                    self.pending_idr_ack = None;
+                    report.busy = true;
+                }
+                Err(_) => return,
+            }
+        }
+        if let Some(text) = self.pending_clipboard_tx.clone() {
+            if self.is_watch_only() || self.clipboard.is_none() {
+                self.pending_clipboard_tx = None;
+            } else {
+                match ControlMessage::clipboard_notify(text) {
+                    Ok(msg) => {
+                        let mut buf = Vec::new();
+                        msg.encode(&mut buf);
+                        let Some(t) = self.transport.as_mut() else {
+                            return;
+                        };
+                        if t.send_reliable(&buf).is_ok() {
+                            self.pending_clipboard_tx = None;
+                            report.busy = true;
+                        }
+                    }
+                    Err(_) => {
+                        self.pending_clipboard_tx = None;
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn poll_and_dispatch_transport(
         &mut self,
         budget: Duration,
@@ -257,6 +327,7 @@ impl HostSession {
     /// 在新会话落成、重连恢复或驱动器时钟归零时调用，清除旧纪元的变更计数基线、
     /// 回声基准、挂起槽与节流时间戳。未启用剪贴板时为空操作。
     pub fn reset_clipboard_epoch(&mut self) {
+        self.pending_clipboard_tx = None;
         if let Some((channel, backend)) = self.clipboard.as_mut() {
             channel.reset_epoch();
             backend.on_epoch_reset();
@@ -290,15 +361,23 @@ impl HostSession {
             }
         };
         if let ClipboardAction::SendToPeer(text) = action {
-            match ControlMessage::clipboard_notify(text) {
+            match ControlMessage::clipboard_notify(text.clone()) {
                 Ok(msg) => {
                     let mut buf = Vec::new();
                     msg.encode(&mut buf);
                     if let Some(t) = self.transport.as_mut() {
-                        if let Err(e) = t.send_reliable(&buf) {
-                            eprintln!(
-                                "rc-session host: 发送 ClipboardNotify 失败（不拆会话）: {e}"
-                            );
+                        match t.send_reliable(&buf) {
+                            Ok(()) => {
+                                self.pending_clipboard_tx = None;
+                            }
+                            Err(e) if e.is_would_block() => {
+                                self.pending_clipboard_tx = Some(text);
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "rc-session host: 发送 ClipboardNotify 失败（不拆会话）: {e}"
+                                );
+                            }
                         }
                     }
                 }
@@ -324,6 +403,8 @@ impl HostSession {
             self.clipboard_received_while_disabled += 1;
             return Ok(());
         };
+        // CB5：收到对端新剪贴板后立即作废尚未发出的旧本机挂起发送槽，保持后到权威。
+        self.pending_clipboard_tx = None;
         if let Err(e) = channel.on_peer_text(backend.as_mut(), text) {
             eprintln!("rc-session host: 剪贴板后端写入失败（不拆会话）: {e}");
         }
@@ -358,6 +439,9 @@ impl HostSession {
                     "send_tool_message requires Streaming state, got {other:?}"
                 )))
             }
+        }
+        if self.has_pending_critical_control() {
+            return Err(Error::would_block("session critical control pending"));
         }
         let msg = ControlMessage::tool_channel(channel, payload)?;
         let mut buf = Vec::new();
@@ -494,7 +578,13 @@ impl HostSession {
                     }
                     .encode(&mut ack_buf);
                     if let Some(t) = self.transport.as_mut() {
-                        let _ = t.send_reliable(&ack_buf);
+                        match t.send_reliable(&ack_buf) {
+                            Ok(()) => self.pending_idr_ack = None,
+                            Err(e) if e.is_would_block() => {
+                                self.pending_idr_ack = Some(last_seq);
+                            }
+                            Err(_) => {}
+                        }
                     }
                 }
                 Ok(ControlFlow::Handled)
@@ -503,15 +593,20 @@ impl HostSession {
             msg @ ControlMessage::ProbePing { .. } => {
                 // 应答钟 = 本端会话钟 u32 零扩展（B9：与 client 探测钟同源
                 // 同纪元）；pong_for 的 echoed 原样回显 t0、responder 打 t1。
-                // T17：应答尽力而为——连接将死时的发送失败由 poll 的断线
-                // 信号接管（Detached），不值得为一条 pong 拆会话。
+                // 遇 WouldBlock 写入 pending_probe_pong 下拍优先补发，防保活丢包误断线。
                 let responder_now_us = u64::from((self.clock)());
                 let pong = crate::probe::pong_for(&msg, responder_now_us)
                     .expect("ProbePing 臂的输入必为 ProbePing 变体");
                 let mut buf = Vec::new();
                 pong.encode(&mut buf);
                 if let Some(t) = self.transport.as_mut() {
-                    let _ = t.send_reliable(&buf);
+                    match t.send_reliable(&buf) {
+                        Ok(()) => self.pending_probe_pong = None,
+                        Err(e) if e.is_would_block() => {
+                            self.pending_probe_pong = Some(buf);
+                        }
+                        Err(_) => {}
+                    }
                 }
                 Ok(ControlFlow::Handled)
             }
@@ -611,6 +706,9 @@ impl HostSession {
                 let now_watch_only = meta.mode == crate::proto::CONTROLLER_MODE_WATCH_ONLY;
                 self.controller_meta = Some(meta);
                 self.controller_meta_gen = self.controller_meta_gen.wrapping_add(1);
+                if now_watch_only {
+                    self.pending_clipboard_tx = None;
+                }
                 if was_watch_only && !now_watch_only {
                     // 离开只读观看态时重置剪贴板基线，防止观看期间本机复制内容在切换瞬间意外外发。
                     self.reset_clipboard_epoch();

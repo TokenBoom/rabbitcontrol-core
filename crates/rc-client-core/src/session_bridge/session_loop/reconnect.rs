@@ -28,6 +28,7 @@ impl SessionLoopState<'_> {
         if !self.in_reconnecting {
             self.in_reconnecting = true;
             self.streaming_started.store(false, Ordering::Release);
+            self.window_mode.clear_pending_window_inputs();
             self.pending_control
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

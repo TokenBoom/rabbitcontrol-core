@@ -630,3 +630,15 @@ fn classify_host_error_prioritizes_encoder_init_over_hot_switch_capture_fallback
     );
     assert_eq!(real_tcc.code, codes::PLATFORM_MACOS_SCREEN_RECORDING_DENIED);
 }
+
+#[test]
+fn would_block_error_maps_to_network_timeout_ui_error() {
+    let err = rc_types::Error::would_block("reliable send queue full (256)");
+    let ui = err.to_ui_error_generic();
+    assert_eq!(ui.code, codes::NETWORK_TIMEOUT);
+    assert!(ui.retryable);
+    assert!(ui
+        .detail
+        .as_deref()
+        .is_some_and(|d| d.contains("reliable send queue full")));
+}

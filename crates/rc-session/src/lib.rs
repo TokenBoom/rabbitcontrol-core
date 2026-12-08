@@ -92,7 +92,85 @@ pub use testkit::{pair, MockTransport};
 /// 依赖 rc-net，经这里取同一常量）。
 pub const DEFAULT_SESSION_MTU: usize = rc_net::quic::DEFAULT_MTU;
 
+use std::time::{Duration, Instant};
+
+use rc_net::Transport;
+use rc_types::Result;
+
 use crate::proto::ByeReason;
+
+/// 握手与重连控制消息遇瞬时 `WouldBlock` 时的无 poll 短重试上限（50ms）。
+pub(crate) const HANDSHAKE_RELIABLE_RETRY_WAIT: Duration = Duration::from_millis(50);
+
+/// 停机 `Bye` 消息遇瞬时 `WouldBlock` 时的排空重试上限（50ms）。
+pub(crate) const SHUTDOWN_RELIABLE_DRAIN_WAIT: Duration = Duration::from_millis(50);
+
+/// 握手/重连路径专用可靠发送重试：遇 `Error::is_would_block()` 时仅短退避让出（1–2ms 步进，
+/// 最多 `max_wait`），**绝对不调用 `transport.poll()`**，杜绝静默吞掉 `Welcome`/`AuthChallenge`/`Switch*`。
+pub(crate) fn send_reliable_retry_no_poll(
+    transport: &mut dyn Transport,
+    data: &[u8],
+    max_wait: Duration,
+) -> Result<()> {
+    let mut last_err = match transport.send_reliable(data) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.is_would_block() => e,
+        Err(e) => return Err(e),
+    };
+    if max_wait.is_zero() {
+        return Err(last_err);
+    }
+    let deadline = Instant::now() + max_wait;
+    let mut step = Duration::from_millis(1);
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(last_err);
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(step.min(remaining));
+        step = (step * 2).min(Duration::from_millis(2));
+        match transport.send_reliable(data) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.is_would_block() => last_err = e,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// 停机 `Bye` 路径专用可靠发送重试：遇 `Error::is_would_block()` 时最多等待 `max_wait`，
+/// 期间顺带调用 `transport.poll(Duration::ZERO)` 驱动 `SwitchableTransport` 解除暂停并推进排空。
+pub(crate) fn send_reliable_drain_shutdown(
+    transport: &mut dyn Transport,
+    data: &[u8],
+    max_wait: Duration,
+) -> Result<()> {
+    let mut last_err = match transport.send_reliable(data) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.is_would_block() => e,
+        Err(e) => return Err(e),
+    };
+    if max_wait.is_zero() {
+        return Err(last_err);
+    }
+    let deadline = Instant::now() + max_wait;
+    let mut step = Duration::from_millis(1);
+    loop {
+        let _ = transport.poll(Duration::ZERO);
+        match transport.send_reliable(data) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.is_would_block() => last_err = e,
+            Err(e) => return Err(e),
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(last_err);
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(step.min(remaining));
+        step = (step * 2).min(Duration::from_millis(2));
+    }
+}
 
 /// 会话时钟：微秒，相对会话零点。照抄 run_real 的 clock Arc 模式
 /// （`crates/rc-loopback/src/lib.rs` 的 `run_real`）：由构造方注入，两侧

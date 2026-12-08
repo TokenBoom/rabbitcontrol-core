@@ -800,6 +800,102 @@ fn bridge_transport_gates_pending_control_until_streaming_started() {
 }
 
 #[test]
+fn bridge_transport_flush_pending_control_retains_head_on_would_block_without_holding_lock() {
+    use super::super::adapters::BridgeTransport;
+    use rc_net::{NetEvent, NetStats, Transport};
+    use std::sync::atomic::AtomicUsize;
+
+    struct FlakyControlTransport {
+        sent_reliable: Arc<Mutex<Vec<Vec<u8>>>>,
+        pending_ref: Arc<Mutex<VecDeque<Vec<u8>>>>,
+        lock_was_free_during_send: Arc<AtomicBool>,
+        would_block_remaining: Arc<AtomicUsize>,
+    }
+
+    impl Transport for FlakyControlTransport {
+        fn send_datagram(&mut self, _data: &[u8]) -> rc_types::Result<()> {
+            Ok(())
+        }
+        fn send_reliable(&mut self, data: &[u8]) -> rc_types::Result<()> {
+            // 验证 flush_pending_control 绝未持 pending_control 锁跨越 send_reliable()：
+            // 若持锁此处 try_lock 必失败。
+            if self.pending_ref.try_lock().is_ok() {
+                self.lock_was_free_during_send
+                    .store(true, Ordering::Release);
+            } else {
+                self.lock_was_free_during_send
+                    .store(false, Ordering::Release);
+                panic!("pending_control mutex must NOT be held across inner.send_reliable()");
+            }
+            let mut cur = self.would_block_remaining.load(Ordering::Acquire);
+            while cur > 0 {
+                match self.would_block_remaining.compare_exchange_weak(
+                    cur,
+                    cur - 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return Err(rc_types::Error::would_block("tx queue full")),
+                    Err(next) => cur = next,
+                }
+            }
+            self.sent_reliable.lock().unwrap().push(data.to_vec());
+            Ok(())
+        }
+        fn poll(&mut self, _timeout: Duration) -> rc_types::Result<Vec<NetEvent>> {
+            Ok(Vec::new())
+        }
+        fn stats(&self) -> NetStats {
+            NetStats::default()
+        }
+    }
+
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let pending = Arc::new(Mutex::new(VecDeque::from([
+        b"ctrl-1".to_vec(),
+        b"ctrl-2".to_vec(),
+        b"ctrl-3".to_vec(),
+    ])));
+    let lock_free = Arc::new(AtomicBool::new(false));
+    let wb_left = Arc::new(AtomicUsize::new(2));
+
+    let mut bt = BridgeTransport {
+        inner: Box::new(FlakyControlTransport {
+            sent_reliable: Arc::clone(&sent),
+            pending_ref: Arc::clone(&pending),
+            lock_was_free_during_send: Arc::clone(&lock_free),
+            would_block_remaining: Arc::clone(&wb_left),
+        }),
+        pending_control: Arc::clone(&pending),
+        disconnect_flag: Arc::new(AtomicBool::new(false)),
+        relay_shutdown: None,
+        streaming_started: Arc::new(AtomicBool::new(true)),
+    };
+
+    // 第 1 拍：ctrl-1 遇 WouldBlock -> 必须保留在队首，不丢帧、不越序发 ctrl-2。
+    bt.poll(Duration::ZERO).unwrap();
+    assert!(lock_free.load(Ordering::Acquire));
+    assert!(sent.lock().unwrap().is_empty());
+    assert_eq!(
+        pending.lock().unwrap().iter().cloned().collect::<Vec<_>>(),
+        vec![b"ctrl-1".to_vec(), b"ctrl-2".to_vec(), b"ctrl-3".to_vec()]
+    );
+
+    // 第 2 拍：ctrl-1 仍遇 WouldBlock -> 继续保留在队首。
+    bt.poll(Duration::ZERO).unwrap();
+    assert!(sent.lock().unwrap().is_empty());
+    assert_eq!(pending.lock().unwrap().len(), 3);
+
+    // 第 3 拍：背压解除 -> 全部 3 条按严格 FIFO 顺序发出且队列清空。
+    bt.poll(Duration::ZERO).unwrap();
+    assert_eq!(
+        *sent.lock().unwrap(),
+        vec![b"ctrl-1".to_vec(), b"ctrl-2".to_vec(), b"ctrl-3".to_vec()]
+    );
+    assert!(pending.lock().unwrap().is_empty());
+}
+
+#[test]
 fn shared_renderer_cursor_shape_and_compositing_defer_nonblocking_under_contention() {
     let fake = rc_render::FakeRenderer::new(rc_render::FakeRendererConfig::default()).unwrap();
     let inner: RendererHandle = Arc::new(Mutex::new(Box::new(fake)));

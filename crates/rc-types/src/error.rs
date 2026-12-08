@@ -74,6 +74,22 @@ pub enum Error {
 }
 
 impl Error {
+    /// 构造非阻塞发送队满（背压）错误，复用 [`std::io::ErrorKind::WouldBlock`]。
+    ///
+    /// 用于可靠传输（`send_reliable` / `send_reliable_urgent`）等严格非阻塞有界队列接口：
+    /// 调用方通过 [`Error::is_would_block`] 区分暂态背压与永久断连（[`Error::Network`]）。
+    pub fn would_block(msg: impl Into<String>) -> Self {
+        Self::Io(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            msg.into(),
+        ))
+    }
+
+    /// 判断本错误是否为非阻塞队满 / 暂态背压（[`std::io::ErrorKind::WouldBlock`]）。
+    pub fn is_would_block(&self) -> bool {
+        matches!(self, Self::Io(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+    }
+
     /// 是否属于「致命错误」——需要中断当前阶段而不是重试。
     ///
     /// 采集错误通常是可恢复的（切分辨率、锁屏），

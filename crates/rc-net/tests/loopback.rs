@@ -168,17 +168,19 @@ fn reliable_stream_preserves_order() {
     let (mut client, mut host) = common::pair();
 
     const N: usize = 300;
-    for i in 0..N {
-        client
-            .send_reliable(format!("msg-{i:05}").as_bytes())
-            .expect("send_reliable");
-    }
-
-    let mut msgs: Vec<Vec<u8>> = Vec::new();
+    let mut msgs: Vec<Vec<u8>> = Vec::with_capacity(N);
+    let mut next_send = 0usize;
     let deadline = Instant::now() + Duration::from_secs(10);
     while msgs.len() < N {
         assert!(Instant::now() < deadline, "reliable 消息未在 10s 内收齐");
-        for ev in host.poll(Duration::from_millis(50)).expect("poll") {
+        while next_send < N {
+            match client.send_reliable(format!("msg-{next_send:05}").as_bytes()) {
+                Ok(()) => next_send += 1,
+                Err(e) if e.is_would_block() => break,
+                Err(e) => panic!("send_reliable failed at {next_send}: {e}"),
+            }
+        }
+        for ev in host.poll(Duration::from_millis(10)).expect("poll") {
             if let NetEvent::Reliable(m) = ev {
                 msgs.push(m);
             }
@@ -430,7 +432,16 @@ fn urgent_input_beats_control_backlog() {
             urgent_send_took = Some(t.elapsed());
         }
         let m = mk(i);
-        client.send_reliable(&m).expect("send_reliable");
+        loop {
+            match client.send_reliable(&m) {
+                Ok(()) => break,
+                Err(e) if e.is_would_block() => {
+                    assert!(Instant::now() < flood_deadline, "灌流 30s 未完成");
+                    std::thread::yield_now();
+                }
+                Err(e) => panic!("send_reliable failed at {i}: {e}"),
+            }
+        }
         msgs.push(m);
         assert!(Instant::now() < flood_deadline, "灌流 30s 未完成");
     }

@@ -5,30 +5,16 @@ use std::time::{Duration, Instant};
 
 use rand::RngCore;
 use rc_net::{NetEvent, Role, Transport};
-use rc_types::Result;
 
 use super::handle::{SwitchHandle, SwitchPathEvent, SwitchSharedState, TransportPathKind};
 use super::reaper::reap_transport_async;
 use super::wire::{
-    encode_cap_frame, encode_commit_frame, encode_data_frame, encode_drain_ack_frame,
-    encode_health_frame, encode_prepare_frame, encode_tunnel_control, encode_urgent_mark_frame,
-    evaluate_health_probing_gate, parse_sw_frame, CandEventOutcome, CapState, ParsedSwFrame,
-    SwitchState, CAP_LEGACY_RETRY_INTERVAL, CAP_PROBE_RETRY_INTERVAL, CAP_PROBE_WINDOW,
-    KIND_CAP_ACK, KIND_CAP_ENABLE, KIND_CAP_REQ, KIND_DATA_RELIABLE, KIND_DATA_URGENT,
+    encode_cap_frame, encode_commit_frame, encode_drain_ack_frame, encode_health_frame,
+    encode_prepare_frame, encode_urgent_mark_frame, evaluate_health_probing_gate, parse_sw_frame,
+    CandEventOutcome, CapState, ParsedSwFrame, SwitchState, KIND_CAP_ACK, KIND_CAP_ENABLE,
     KIND_HEALTH_PING, KIND_HEALTH_PONG,
 };
 use super::{SwitchableTransport, DEFAULT_HEALTH_PING_COUNT, DEFAULT_OLD_DRAIN_GRACE};
-
-const MAX_PREBUFFERED_EVENTS: usize = 64;
-const MAX_PREBUFFERED_BYTES: usize = 256 * 1024;
-
-fn net_event_payload_bytes(ev: &NetEvent) -> usize {
-    match ev {
-        NetEvent::Datagram(b) | NetEvent::Reliable(b) | NetEvent::ReliableUrgent(b) => b.len(),
-        NetEvent::Disconnected { reason } => reason.len(),
-        NetEvent::Connected | NetEvent::PathChanged => 0,
-    }
-}
 
 impl SwitchableTransport {
     /// 以初始激活传输与角色构造 [`SwitchableTransport`]，同步返回跨线程控制句柄 [`SwitchHandle`]。
@@ -68,7 +54,9 @@ impl SwitchableTransport {
             tx_urg_seq: 0,
             rx_rel_seq: 0,
             rx_urg_seq: 0,
-            paused_tx: VecDeque::new(),
+            paused_rel_tx: VecDeque::new(),
+            paused_urg_tx: VecDeque::new(),
+            pending_cand_pongs: VecDeque::new(),
             switch_state: SwitchState::Idle,
             next_switch_id: switch_base,
             buffered_events: VecDeque::new(),
@@ -80,196 +68,11 @@ impl SwitchableTransport {
         (me, handle)
     }
 
-    /// 预载入从建连前握手中已经收到的首包事件（用于 Host 侧防分裂脑 `ClientHello` 重放）。
-    ///
-    /// 受总条数（`MAX_PREBUFFERED_EVENTS`）与总字节（`MAX_PREBUFFERED_BYTES`）硬上限约束；
-    /// 遇预算不足时优先淘汰队列中最旧的 `Datagram`，确保 `ClientHello` 等可靠/控制事件不被误丢。
-    pub fn push_prebuffered_events(&mut self, events: impl IntoIterator<Item = NetEvent>) {
-        let mut total_bytes: usize = self
-            .buffered_events
-            .iter()
-            .map(net_event_payload_bytes)
-            .fold(0usize, usize::saturating_add);
-
-        for ev in events {
-            let ev_bytes = net_event_payload_bytes(&ev);
-            if ev_bytes > MAX_PREBUFFERED_BYTES {
-                continue;
-            }
-            if matches!(ev, NetEvent::Datagram(_)) {
-                if self.buffered_events.len() >= MAX_PREBUFFERED_EVENTS
-                    || total_bytes.saturating_add(ev_bytes) > MAX_PREBUFFERED_BYTES
-                {
-                    continue;
-                }
-                self.buffered_events.push_back(ev);
-                total_bytes = total_bytes.saturating_add(ev_bytes);
-                continue;
-            }
-
-            while self.buffered_events.len() >= MAX_PREBUFFERED_EVENTS
-                || total_bytes.saturating_add(ev_bytes) > MAX_PREBUFFERED_BYTES
-            {
-                let Some(pos) = self
-                    .buffered_events
-                    .iter()
-                    .position(|queued| matches!(queued, NetEvent::Datagram(_)))
-                else {
-                    break;
-                };
-                if let Some(removed) = self.buffered_events.remove(pos) {
-                    total_bytes = total_bytes.saturating_sub(net_event_payload_bytes(&removed));
-                }
-            }
-
-            if self.buffered_events.len() < MAX_PREBUFFERED_EVENTS
-                && total_bytes.saturating_add(ev_bytes) <= MAX_PREBUFFERED_BYTES
-            {
-                self.buffered_events.push_back(ev);
-                total_bytes = total_bytes.saturating_add(ev_bytes);
-            }
-        }
-    }
-
-    fn is_tx_paused(&self) -> bool {
-        matches!(
-            self.switch_state,
-            SwitchState::InitiatorDraining { .. } | SwitchState::ResponderDraining { .. }
-        )
-    }
-
-    pub(super) fn maybe_send_cap_probe(&mut self, now: Instant) {
-        match self.cap_state {
-            CapState::Capable => {}
-            CapState::Pending => {
-                // 被控端等待老控制端时也必须设置能力探测截止窗口（比控制端宽 1s RTT 裕量），
-                // 避免与不支持热切的老控制端对接时永久停在 Pending、锁死 pending_candidate 与 switch_inflight。
-                let probe_window = if self.role == Role::Controller {
-                    CAP_PROBE_WINDOW
-                } else {
-                    CAP_PROBE_WINDOW + Duration::from_secs(1)
-                };
-                if now.saturating_duration_since(self.cap_started_at) > probe_window {
-                    self.cap_state = CapState::Legacy;
-                    return;
-                }
-                if self.role != Role::Controller {
-                    return;
-                }
-                let due = self.last_cap_probe_at.is_none_or(|last| {
-                    now.saturating_duration_since(last) >= CAP_PROBE_RETRY_INTERVAL
-                });
-                if due {
-                    let pkt = encode_cap_frame(KIND_CAP_REQ, self.cap_nonce);
-                    let _ = self.active.send_datagram(&pkt);
-                    self.last_cap_probe_at = Some(now);
-                }
-            }
-            CapState::Legacy => {
-                // 严格不对称：仅控制端低频重探 `CapReq`；被控端绝不主动发送 `RCSW` 数据报
-                // （首字节 `0x52` 与旧版 `ClientSession` 媒体头首字节碰撞，会导致旧控制端解析失败）。
-                if self.role != Role::Controller {
-                    return;
-                }
-                let due = self.last_cap_probe_at.is_none_or(|last| {
-                    now.saturating_duration_since(last) >= CAP_LEGACY_RETRY_INTERVAL
-                });
-                if due {
-                    let pkt = encode_cap_frame(KIND_CAP_REQ, self.cap_nonce);
-                    let _ = self.active.send_datagram(&pkt);
-                    self.last_cap_probe_at = Some(now);
-                }
-            }
-        }
-    }
-
-    pub(super) fn flush_outbound_control(&mut self) {
-        if self.cap_state != CapState::Capable || self.is_tx_paused() {
-            return;
-        }
-        let msgs: Vec<Vec<u8>> = self
-            .shared
-            .outbound_control
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain(..)
-            .collect();
-        for raw in msgs {
-            let frame = encode_tunnel_control(&raw);
-            let _ = self.active.send_reliable(&frame);
-        }
-    }
-
-    pub(super) fn send_reliable_wire(&mut self, urgent: bool, data: &[u8]) -> Result<()> {
-        if self.is_tx_paused() {
-            self.paused_tx.push_back((urgent, data.to_vec()));
-            return Ok(());
-        }
-        if self.cap_state == CapState::Capable {
-            if urgent {
-                self.tx_urg_seq = self.tx_urg_seq.saturating_add(1);
-                let frame = encode_data_frame(KIND_DATA_URGENT, self.tx_urg_seq, data);
-                self.active.send_reliable_urgent(&frame)
-            } else {
-                self.tx_rel_seq = self.tx_rel_seq.saturating_add(1);
-                let frame = encode_data_frame(KIND_DATA_RELIABLE, self.tx_rel_seq, data);
-                self.active.send_reliable(&frame)
-            }
-        } else if urgent {
-            self.active.send_reliable_urgent(data)
-        } else {
-            self.active.send_reliable(data)
-        }
-    }
-
-    fn flush_paused_onto_active(&mut self) -> Result<()> {
-        let paused: Vec<(bool, Vec<u8>)> = self.paused_tx.drain(..).collect();
-        for (urgent, payload) in paused {
-            if self.cap_state == CapState::Capable {
-                if urgent {
-                    self.tx_urg_seq = self.tx_urg_seq.saturating_add(1);
-                    let frame = encode_data_frame(KIND_DATA_URGENT, self.tx_urg_seq, &payload);
-                    self.active.send_reliable_urgent(&frame)?;
-                } else {
-                    self.tx_rel_seq = self.tx_rel_seq.saturating_add(1);
-                    let frame = encode_data_frame(KIND_DATA_RELIABLE, self.tx_rel_seq, &payload);
-                    self.active.send_reliable(&frame)?;
-                }
-            } else if urgent {
-                self.active.send_reliable_urgent(&payload)?;
-            } else {
-                self.active.send_reliable(&payload)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// 析构前尽力将切径暂停期内缓冲的可靠帧（如 `ControlMessage::Bye`）刷入当前激活传输，
-    /// 忽略单条错误继续，避免 `Drop` 丢失收尾控制帧。
-    pub(super) fn flush_paused_best_effort(&mut self) {
-        while let Some((urgent, payload)) = self.paused_tx.pop_front() {
-            if self.cap_state == CapState::Capable {
-                if urgent {
-                    self.tx_urg_seq = self.tx_urg_seq.saturating_add(1);
-                    let frame = encode_data_frame(KIND_DATA_URGENT, self.tx_urg_seq, &payload);
-                    let _ = self.active.send_reliable_urgent(&frame);
-                } else {
-                    self.tx_rel_seq = self.tx_rel_seq.saturating_add(1);
-                    let frame = encode_data_frame(KIND_DATA_RELIABLE, self.tx_rel_seq, &payload);
-                    let _ = self.active.send_reliable(&frame);
-                }
-            } else if urgent {
-                let _ = self.active.send_reliable_urgent(&payload);
-            } else {
-                let _ = self.active.send_reliable(&payload);
-            }
-        }
-    }
-
-    fn abort_switch_and_rollback(&mut self) {
+    pub(super) fn abort_switch_and_rollback(&mut self) {
         if !matches!(self.switch_state, SwitchState::Idle) {
             self.shared.switches_aborted.fetch_add(1, Ordering::AcqRel);
         }
+        self.pending_cand_pongs.clear();
         if let Some(cand) = self.candidate.take() {
             reap_transport_async(cand);
         }
@@ -289,6 +92,7 @@ impl SwitchableTransport {
             self.abort_switch_and_rollback();
             return;
         };
+        self.pending_cand_pongs.clear();
         if self.pacing_rate_bps > 0 {
             new_transport.set_pacing_rate(self.pacing_rate_bps);
         }
@@ -368,6 +172,7 @@ impl SwitchableTransport {
         self.shared
             .non_rcsw_candidate_aborted
             .store(false, Ordering::Release);
+        self.pending_cand_pongs.clear();
         self.candidate = Some(req.candidate.transport);
         self.switch_state = SwitchState::HealthProbing {
             switch_id,
@@ -653,10 +458,23 @@ impl SwitchableTransport {
                             nonce,
                         } => {
                             let pong = encode_health_frame(KIND_HEALTH_PONG, switch_id, idx, nonce);
-                            if let Some(ref mut cand) = self.candidate {
-                                if cand.send_reliable(&pong).is_err() {
-                                    self.abort_switch_and_rollback();
+                            if !self.pending_cand_pongs.is_empty() {
+                                if self.pending_cand_pongs.len() < 32 {
+                                    self.pending_cand_pongs.push_back(pong.to_vec());
+                                }
+                                if !self.flush_pending_cand_pongs() {
                                     return CandEventOutcome::Aborted;
+                                }
+                            } else if let Some(ref mut cand) = self.candidate {
+                                match cand.send_reliable(&pong) {
+                                    Ok(()) => {}
+                                    Err(e) if e.is_would_block() => {
+                                        self.pending_cand_pongs.push_back(pong.to_vec());
+                                    }
+                                    Err(_) => {
+                                        self.abort_switch_and_rollback();
+                                        return CandEventOutcome::Aborted;
+                                    }
                                 }
                             }
                         }
@@ -856,32 +674,55 @@ impl SwitchableTransport {
         let last_urg = self.tx_urg_seq;
         let prep = encode_prepare_frame(*my_id, last_rel, last_urg);
         let urg_mark = encode_urgent_mark_frame(*my_id, last_urg);
-        let active_ok = self.active.send_reliable(&prep).is_ok()
-            && self.active.send_reliable_urgent(&urg_mark).is_ok();
-        let force_drain_at = if is_degrade || is_relay_upgrade {
+        let (force_drain_at, pending_urg_mark) = if is_degrade || is_relay_upgrade {
             // 降级切换（旧直连黑洞）或中继升直连（移动网络下旧 TCP Relay 队头阻塞/缓冲膨胀）：
-            // 除旧通道尽力发送外，同步在候选通道镜像 SwitchPrepare，确保响应端经低延迟新通道
-            // 立即进入排空并停写旧流，避免拥塞旧通道绑架切径信令导致 1.5s 超时回滚。
-            let cand_ok = self
-                .candidate
-                .as_mut()
-                .is_some_and(|cand| cand.send_reliable(&prep).is_ok());
-            if !cand_ok {
+            // 先在候选通道镜像 SwitchPrepare（若遇 WouldBlock 则尚未发出 prep，本拍跳过等待下拍重试）；
+            // 一旦候选通道 prep 发出即立刻进入 InitiatorDraining 暂停新数据发射，并在旧通道尽力补发 prep 与 urg_mark。
+            let Some(ref mut cand) = self.candidate else {
                 self.abort_switch_and_rollback();
                 return;
+            };
+            match cand.send_reliable(&prep) {
+                Ok(()) => {}
+                Err(e) if e.is_would_block() => return,
+                Err(_) => {
+                    self.abort_switch_and_rollback();
+                    return;
+                }
             }
+            let _ = self.active.send_reliable(&prep);
+            let pending_urg = match self.active.send_reliable_urgent(&urg_mark) {
+                Ok(()) => None,
+                Err(e) if e.is_would_block() => Some(urg_mark.to_vec()),
+                Err(_) => None,
+            };
             let grace = if is_degrade {
                 (*stage_timeout / 4).min(Duration::from_millis(200))
             } else {
                 (*stage_timeout / 2).min(Duration::from_millis(400))
             };
-            Some(now + grace)
+            (Some(now + grace), pending_urg)
         } else {
-            if !active_ok {
-                self.abort_switch_and_rollback();
-                return;
+            // 普通热切：`prep` 与 `urg_mark` 拆分推进——若 `prep` 本身遇 WouldBlock 则保持 HealthProbing 下拍重试；
+            // 一旦 `prep` 发出成功即立刻进入 InitiatorDraining 锁定 `last_rel`，若 `urg_mark` 遇 WouldBlock 则存入
+            // `pending_urg_mark` 槽在后续 step_switch_machine 优先补发，绝不回退留空窗口破坏 `last_rel`。
+            match self.active.send_reliable(&prep) {
+                Ok(()) => {}
+                Err(e) if e.is_would_block() => return,
+                Err(_) => {
+                    self.abort_switch_and_rollback();
+                    return;
+                }
             }
-            None
+            let pending_urg = match self.active.send_reliable_urgent(&urg_mark) {
+                Ok(()) => None,
+                Err(e) if e.is_would_block() => Some(urg_mark.to_vec()),
+                Err(_) => {
+                    self.abort_switch_and_rollback();
+                    return;
+                }
+            };
+            (None, pending_urg)
         };
         self.switch_state = SwitchState::InitiatorDraining {
             switch_id: *my_id,
@@ -892,6 +733,7 @@ impl SwitchableTransport {
             drain_ack_received: false,
             peer_last_rel_seq: 0,
             peer_last_urg_seq: 0,
+            pending_urg_mark,
             force_drain_at,
             deadline: now + *stage_timeout,
         };
@@ -906,6 +748,40 @@ impl SwitchableTransport {
             | SwitchState::ResponderDraining { deadline, .. } => now >= *deadline,
         };
         if expired {
+            self.abort_switch_and_rollback();
+            return;
+        }
+
+        // 1.2) 优先冲刷候选通道上次因 WouldBlock 挂起的 HealthPong，防误判丢包中止热切
+        if !self.flush_pending_cand_pongs() {
+            return;
+        }
+
+        // 1.5) 若 InitiatorDraining 有上次因 WouldBlock 挂起的 SwitchUrgentMark，优先补发
+        let mut urg_mark_fatal = false;
+        if let SwitchState::InitiatorDraining {
+            pending_urg_mark,
+            force_drain_at,
+            ..
+        } = &mut self.switch_state
+        {
+            if let Some(mark) = pending_urg_mark.as_ref() {
+                match self.active.send_reliable_urgent(mark) {
+                    Ok(()) => {
+                        *pending_urg_mark = None;
+                    }
+                    Err(e) if e.is_would_block() => {}
+                    Err(_) => {
+                        if force_drain_at.is_some() {
+                            *pending_urg_mark = None;
+                        } else {
+                            urg_mark_fatal = true;
+                        }
+                    }
+                }
+            }
+        }
+        if urg_mark_fatal {
             self.abort_switch_and_rollback();
             return;
         }
@@ -937,13 +813,18 @@ impl SwitchableTransport {
                 let nonce = rand::thread_rng().next_u64();
                 let ping = encode_health_frame(KIND_HEALTH_PING, *switch_id, idx, nonce);
                 if let Some(ref mut cand) = self.candidate {
-                    if cand.send_reliable(&ping).is_err() {
-                        self.abort_switch_and_rollback();
-                        return;
+                    match cand.send_reliable(&ping) {
+                        Ok(()) => {
+                            inflight_pings.insert(idx, (nonce, now));
+                            *pings_sent += 1;
+                            *last_ping_sent_at = Some(now);
+                        }
+                        Err(e) if e.is_would_block() => {}
+                        Err(_) => {
+                            self.abort_switch_and_rollback();
+                            return;
+                        }
                     }
-                    inflight_pings.insert(idx, (nonce, now));
-                    *pings_sent += 1;
-                    *last_ping_sent_at = Some(now);
                 }
             }
         }
@@ -1029,11 +910,16 @@ impl SwitchableTransport {
                     self.tx_urg_seq,
                 );
                 if let Some(ref mut cand) = self.candidate {
-                    if cand.send_reliable(&ack).is_err() {
-                        self.abort_switch_and_rollback();
-                        return;
+                    match cand.send_reliable(&ack) {
+                        Ok(()) => {
+                            *drain_ack_sent = true;
+                        }
+                        Err(e) if e.is_would_block() => {}
+                        Err(_) => {
+                            self.abort_switch_and_rollback();
+                            return;
+                        }
                     }
-                    *drain_ack_sent = true;
                 }
             }
         }
@@ -1068,11 +954,15 @@ impl SwitchableTransport {
         if let Some((switch_id, kind, mtls, fp, avg_rtt_us)) = commit_ready {
             let commit = encode_commit_frame(switch_id);
             if let Some(ref mut cand) = self.candidate {
-                if cand.send_reliable(&commit).is_err() {
-                    self.abort_switch_and_rollback();
-                    return;
+                match cand.send_reliable(&commit) {
+                    Ok(()) => {
+                        self.commit_switch_to_candidate(kind, mtls, fp, avg_rtt_us);
+                    }
+                    Err(e) if e.is_would_block() => {}
+                    Err(_) => {
+                        self.abort_switch_and_rollback();
+                    }
                 }
-                self.commit_switch_to_candidate(kind, mtls, fp, avg_rtt_us);
             }
         }
     }

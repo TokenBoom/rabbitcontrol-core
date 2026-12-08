@@ -185,6 +185,7 @@ impl HostSession {
         self.resume_window.detach(now_us);
         self.rstats.disconnects += 1;
         self.transport = None; // 死连接即弃（Drop 关闭）；重连用新 transport
+        self.clear_pending_critical_controls();
         self.tool_rx.clear();
         self.rejected_tool_channels.clear();
         self.audio_ctrl_rx = None;
@@ -468,13 +469,16 @@ impl HostSession {
         // 时 bit1 待决保留、下一条补带（发现 6 语义不变）。
         let mut buf = Vec::new();
         ControlMessage::Welcome(welcome.clone()).encode(&mut buf);
-        self.transport
-            .as_mut()
-            .ok_or_else(|| {
-                Error::InvalidConfig("handle_reconnect requires a live transport".into())
-            })?
-            .send_reliable(&buf)?;
+        let transport = self.transport.as_mut().ok_or_else(|| {
+            Error::InvalidConfig("handle_reconnect requires a live transport".into())
+        })?;
+        crate::send_reliable_retry_no_poll(
+            transport.as_mut(),
+            &buf,
+            crate::HANDSHAKE_RELIABLE_RETRY_WAIT,
+        )?;
         if hit {
+            self.clear_pending_critical_controls();
             // 复用管线 + 主动要 IDR（R4 双保险的 host 侧；client 侧还有
             // IdrRequest{reason=2}，pending_idr 粘住语义幂等）；
             // 预编码透传模式额外置位 `passthrough_drop_until_idr`，拦断重连瞬间残留的旧 GOP 尾 P 帧。
@@ -561,7 +565,11 @@ impl HostSession {
                 reason: ByeReason::Refresh,
             }
             .encode(&mut buf);
-            let _ = t.send_reliable(&buf);
+            let _ = crate::send_reliable_retry_no_poll(
+                t.as_mut(),
+                &buf,
+                crate::HANDSHAKE_RELIABLE_RETRY_WAIT,
+            );
         }
         if self.pipeline_alive || self.has_active_window_streams() {
             self.teardown_pipeline();
@@ -576,6 +584,7 @@ impl HostSession {
         // 发现 4：基准截断存 u32（会话钟域），配合上面的 wrapping 差。
         self.refresh_base_us = Some(now_us as u32);
         self.rstats.refreshes += 1;
+        self.clear_pending_critical_controls();
         self.tool_rx.clear();
         self.rejected_tool_channels.clear();
         self.audio_ctrl_rx = None;
@@ -685,7 +694,13 @@ impl HostSession {
                 let mut buf = Vec::new();
                 ControlMessage::Bye { reason: why }.encode(&mut buf);
                 if let Some(t) = self.transport.as_mut() {
-                    if t.send_reliable(&buf).is_ok() {
+                    if crate::send_reliable_drain_shutdown(
+                        t.as_mut(),
+                        &buf,
+                        crate::SHUTDOWN_RELIABLE_DRAIN_WAIT,
+                    )
+                    .is_ok()
+                    {
                         self.bye_sent = true;
                         bye_queued = true;
                     }
@@ -701,6 +716,7 @@ impl HostSession {
                 drain_transport_until_quiet_or_disconnected(t.as_mut(), Duration::from_millis(50));
             }
         }
+        self.clear_pending_critical_controls();
         self.tool_rx.clear();
         self.rejected_tool_channels.clear();
         self.audio_ctrl_rx = None;

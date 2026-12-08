@@ -22,6 +22,7 @@ mod handle;
 mod monitor;
 mod reaper;
 mod switch;
+mod tx_queue;
 mod wire;
 
 use std::collections::VecDeque;
@@ -75,7 +76,9 @@ pub struct SwitchableTransport {
     pub(super) tx_urg_seq: u64,
     pub(super) rx_rel_seq: u64,
     pub(super) rx_urg_seq: u64,
-    pub(super) paused_tx: VecDeque<(bool, Vec<u8>)>,
+    pub(super) paused_rel_tx: VecDeque<Vec<u8>>,
+    pub(super) paused_urg_tx: VecDeque<Vec<u8>>,
+    pub(super) pending_cand_pongs: VecDeque<Vec<u8>>,
     pub(in crate::switchable_transport) switch_state: SwitchState,
     pub(super) next_switch_id: u64,
     pub(super) buffered_events: VecDeque<NetEvent>,
@@ -117,14 +120,20 @@ impl Transport for SwitchableTransport {
 
         self.maybe_send_cap_probe(now);
         self.accept_pending_candidate_if_idle(now);
+        if !self.is_tx_paused() {
+            let _ = self.flush_paused_onto_active();
+        }
         self.flush_outbound_control();
 
-        // 有候选热切在途时，缩短主 poll 超时以便毫秒级推进健康探测与状态机
-        let effective_timeout = if matches!(self.switch_state, SwitchState::Idle) {
-            timeout
-        } else {
-            timeout.min(Duration::from_millis(5))
-        };
+        // 有候选热切在途或暂停队列仍有待冲刷帧时，缩短主 poll 超时以便毫秒级推进健康探测、状态机与续刷
+        let has_pending_paused = !self.is_tx_paused()
+            && (!self.paused_rel_tx.is_empty() || !self.paused_urg_tx.is_empty());
+        let effective_timeout =
+            if matches!(self.switch_state, SwitchState::Idle) && !has_pending_paused {
+                timeout
+            } else {
+                timeout.min(Duration::from_millis(5))
+            };
 
         let active_events = self.active.poll(effective_timeout)?;
         for ev in active_events {
@@ -228,7 +237,9 @@ impl Transport for SwitchableTransport {
     }
 
     fn reliable_tx_queued_len(&self) -> usize {
-        self.active.reliable_tx_queued_len()
+        self.active
+            .reliable_tx_queued_len()
+            .saturating_add(self.paused_rel_tx.len())
     }
 
     fn has_live_rtt(&self) -> bool {
@@ -267,7 +278,7 @@ impl Transport for SwitchableTransport {
 
 impl Drop for SwitchableTransport {
     fn drop(&mut self) {
-        if !self.paused_tx.is_empty() {
+        if !self.paused_rel_tx.is_empty() || !self.paused_urg_tx.is_empty() {
             self.flush_paused_best_effort();
         }
     }
@@ -275,6 +286,8 @@ impl Drop for SwitchableTransport {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_backpressure;
 #[cfg(test)]
 mod tests_legacy;
 #[cfg(test)]

@@ -124,6 +124,8 @@ impl ClientSession {
         self.audio_ctrl_rx = None;
         self.audio_rx.clear();
         self.last_sent_target_window = 0;
+        self.clear_pending_critical_controls();
+        self.clear_input_backpressure();
         self.clear_peer_liveness();
         self.state = SessionState::Reconnecting;
         self.refresh_pending = false;
@@ -299,6 +301,8 @@ impl ClientSession {
         self.audio_rx.clear();
         self.clear_window_streams();
         self.last_sent_target_window = 0;
+        self.clear_pending_critical_controls();
+        self.clear_input_backpressure();
         self.clear_peer_liveness();
         self.session_id_current = self.session_id_current.wrapping_add(1);
         self.refresh_pending = true;
@@ -350,21 +354,25 @@ impl ClientSession {
                 if w.host_flags.resume_accepted() {
                     self.peer_supports_pixel_scroll = w.host_flags.supports_pixel_scroll();
                     self.peer_supports_controller_meta = w.host_flags.supports_controller_meta();
-                    // resume 命中：管线复用（FrameSeq 延续），立即强制 IDR
-                    //（R4 client 侧半边），清 T16 在途去抖（坑 6：旧连接的
-                    // IdrAck 永远不会来）、重置看门狗基准；时钟/RTT/偏移
-                    // 延续（纪元未变）；T15 带宽粗测允许重新发起。
-                    // 修复卡 B-1：IDrRequest 发送失败（连接将死）不再裸
-                    // 上抛——完整停机后返回 Err（此时尚未迁移 Streaming，
-                    // 停机序列经保留管线照常收口）。
-                    if let Err(e) = self.send_idr_request(IdrReason::ReconnectRecovery) {
-                        let stop = StopReason::Disconnected(format!(
-                            "send IdrRequest after resume failed: {e}"
-                        ));
-                        self.stop_with(stop, None);
-                        return Err(e);
-                    }
+                    // resume 命中：管线复用（FrameSeq 延续），先重置 IdrController 与旧待发槽，
+                    // 再尝试发 IdrRequest{ReconnectRecovery}；遇 WouldBlock 落入 pending_idr_request
+                    // 由下拍 tick 优先补发，严禁误杀会话（Blocker-3）。
+                    self.clear_pending_critical_controls();
+                    self.clear_input_backpressure();
                     self.idr = IdrController::new(IdrControllerConfig::default());
+                    match self.send_idr_request(IdrReason::ReconnectRecovery) {
+                        Ok(()) => {}
+                        Err(e) if e.is_would_block() => {
+                            self.pending_idr_request = Some(IdrReason::ReconnectRecovery);
+                        }
+                        Err(e) => {
+                            let stop = StopReason::Disconnected(format!(
+                                "send IdrRequest after resume failed: {e}"
+                            ));
+                            self.stop_with(stop, None);
+                            return Err(e);
+                        }
+                    }
                     self.watchdog.arm(u32::try_from(now_us).unwrap_or(u32::MAX));
                     self.state = SessionState::Streaming;
                     self.reconnect_phase = ReconnectPhase::Idle;
@@ -545,6 +553,8 @@ impl ClientSession {
                         self.audio_rx.clear();
                         self.clear_window_streams();
                         self.last_sent_target_window = 0;
+                        self.clear_pending_critical_controls();
+                        self.clear_input_backpressure();
                         self.net_stats_cache = rc_net::NetStats::default();
                         self.last_net_stats_at = None;
                         self.note_peer_rx(now_us);
@@ -571,12 +581,14 @@ impl ClientSession {
                     ClientAuthAction::Respond(resp) => {
                         let mut buf = Vec::new();
                         ControlMessage::AuthResponse(resp).encode(&mut buf);
-                        if let Err(e) = self
-                            .transport
-                            .as_mut()
-                            .expect("Reconnecting 期发送前必有连接")
-                            .send_reliable(&buf)
-                        {
+                        if let Err(e) = crate::send_reliable_retry_no_poll(
+                            self.transport
+                                .as_mut()
+                                .expect("Reconnecting 期发送前必有连接")
+                                .as_mut(),
+                            &buf,
+                            crate::HANDSHAKE_RELIABLE_RETRY_WAIT,
+                        ) {
                             let stop = StopReason::Disconnected(format!(
                                 "send AuthResponse while rebuilding failed: {e}"
                             ));
@@ -588,12 +600,14 @@ impl ClientSession {
                     ClientAuthAction::RespondOwner(signature) => {
                         let mut buf = Vec::new();
                         ControlMessage::OwnerAuthResponse { signature }.encode(&mut buf);
-                        if let Err(e) = self
-                            .transport
-                            .as_mut()
-                            .expect("Reconnecting 期发送前必有连接")
-                            .send_reliable(&buf)
-                        {
+                        if let Err(e) = crate::send_reliable_retry_no_poll(
+                            self.transport
+                                .as_mut()
+                                .expect("Reconnecting 期发送前必有连接")
+                                .as_mut(),
+                            &buf,
+                            crate::HANDSHAKE_RELIABLE_RETRY_WAIT,
+                        ) {
                             let stop = StopReason::Disconnected(format!(
                                 "send OwnerAuthResponse while rebuilding failed: {e}"
                             ));
@@ -670,10 +684,14 @@ impl ClientSession {
         };
         let mut buf = Vec::new();
         msg.encode(&mut buf);
-        self.transport
-            .as_mut()
-            .expect("Reconnecting 期发送前必有连接")
-            .send_reliable(&buf)?;
+        crate::send_reliable_retry_no_poll(
+            self.transport
+                .as_mut()
+                .expect("Reconnecting 期发送前必有连接")
+                .as_mut(),
+            &buf,
+            crate::HANDSHAKE_RELIABLE_RETRY_WAIT,
+        )?;
         Ok(())
     }
 
@@ -695,10 +713,14 @@ impl ClientSession {
         });
         let mut buf = Vec::new();
         hello.encode(&mut buf);
-        self.transport
-            .as_mut()
-            .expect("Reconnecting 期发送前必有连接")
-            .send_reliable(&buf)?;
+        crate::send_reliable_retry_no_poll(
+            self.transport
+                .as_mut()
+                .expect("Reconnecting 期发送前必有连接")
+                .as_mut(),
+            &buf,
+            crate::HANDSHAKE_RELIABLE_RETRY_WAIT,
+        )?;
         auth.on_hello_sent(now_us);
         self.auth_phase = AuthPhase::Authenticating(auth);
         Ok(())
@@ -716,7 +738,13 @@ impl ClientSession {
                 let mut buf = Vec::new();
                 ControlMessage::Bye { reason: why }.encode(&mut buf);
                 if let Some(t) = self.transport.as_mut() {
-                    if t.send_reliable(&buf).is_ok() {
+                    if crate::send_reliable_drain_shutdown(
+                        t.as_mut(),
+                        &buf,
+                        crate::SHUTDOWN_RELIABLE_DRAIN_WAIT,
+                    )
+                    .is_ok()
+                    {
                         self.bye_sent = true;
                     }
                 }
@@ -772,6 +800,8 @@ impl ClientSession {
         self.audio_rx.clear();
         self.clear_window_streams();
         self.last_sent_target_window = 0;
+        self.clear_pending_critical_controls();
+        self.clear_input_backpressure();
         self.clear_peer_liveness();
         if let Some(t) = self.transport.as_ref() {
             self.net_stats_cache = t.stats();

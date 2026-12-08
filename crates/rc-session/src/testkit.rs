@@ -47,6 +47,12 @@ struct OwnState {
     deliver: VecDeque<NetEvent>,
     /// 可选对端模拟地址（默认 `None`，`Transport::remote_addr()` 原样返回）。
     remote_addr: Option<SocketAddr>,
+    /// 脚本化 `send_reliable` 瞬时背压队列：`true` = 返回 `Error::would_block(...)`，`false` = 放行。
+    reliable_would_block_script: VecDeque<bool>,
+    /// 脚本化 `send_reliable_urgent` 瞬时背压队列：`true` = 返回 `Error::would_block(...)`，`false` = 放行。
+    urgent_would_block_script: VecDeque<bool>,
+    /// `poll()` 被调用的累计次数（验证无 poll 重试路径绝不吞帧）。
+    poll_calls: usize,
 }
 
 /// 互连链路：A→B 与 B→A 两条单向事件队列（无损无延迟、不设容量界）。
@@ -101,6 +107,43 @@ impl MockTransport {
     /// 预置模拟对端地址（供 `Transport::remote_addr()` 返回，测试按 IP 限流与 `peer_addr` 透传）。
     pub fn set_remote_addr(&mut self, addr: Option<SocketAddr>) {
         self.own.lock().expect("mock own lock").remote_addr = addr;
+    }
+
+    /// 注入接下来 `count` 次 `send_reliable` 返回 `Error::would_block`（测试 Stream A 瞬时队满）。
+    pub fn set_reliable_would_block(&mut self, count: usize) {
+        let mut own = self.own.lock().expect("mock own lock");
+        own.reliable_would_block_script.clear();
+        for _ in 0..count {
+            own.reliable_would_block_script.push_back(true);
+        }
+    }
+
+    /// 注入接下来 `count` 次 `send_reliable_urgent` 返回 `Error::would_block`（测试 Stream B 瞬时队满）。
+    pub fn set_urgent_would_block(&mut self, count: usize) {
+        let mut own = self.own.lock().expect("mock own lock");
+        own.urgent_would_block_script.clear();
+        for _ in 0..count {
+            own.urgent_would_block_script.push_back(true);
+        }
+    }
+
+    /// 按序列脚本化 `send_reliable` 的 `WouldBlock` 注入（`true` = `WouldBlock`，`false` = 正常放行）。
+    pub fn script_reliable_would_block(&mut self, pattern: impl IntoIterator<Item = bool>) {
+        let mut own = self.own.lock().expect("mock own lock");
+        own.reliable_would_block_script.clear();
+        own.reliable_would_block_script.extend(pattern);
+    }
+
+    /// 按序列脚本化 `send_reliable_urgent` 的 `WouldBlock` 注入（`true` = `WouldBlock`，`false` = 正常放行）。
+    pub fn script_urgent_would_block(&mut self, pattern: impl IntoIterator<Item = bool>) {
+        let mut own = self.own.lock().expect("mock own lock");
+        own.urgent_would_block_script.clear();
+        own.urgent_would_block_script.extend(pattern);
+    }
+
+    /// 返回 `Transport::poll` 被调用的累计次数（用于验证握手无 poll 重试不吞帧）。
+    pub fn poll_calls(&self) -> usize {
+        self.own.lock().expect("mock own lock").poll_calls
     }
 
     /// 预置一条下一拍 poll 要交付的事件（按投递序）。
@@ -171,6 +214,9 @@ impl Transport for MockTransport {
 
     fn send_reliable(&mut self, data: &[u8]) -> Result<()> {
         let mut own = self.own.lock().expect("mock own lock");
+        if own.reliable_would_block_script.pop_front() == Some(true) {
+            return Err(Error::would_block("mock stream A full"));
+        }
         own.reliable_sent.push(data.to_vec());
         if let Some(link) = &self.link {
             let mut l = link.lock().expect("mock link lock");
@@ -184,6 +230,9 @@ impl Transport for MockTransport {
     /// 输入到底走了哪条流（S4 的通道纪律断言会失效）。
     fn send_reliable_urgent(&mut self, data: &[u8]) -> Result<()> {
         let mut own = self.own.lock().expect("mock own lock");
+        if own.urgent_would_block_script.pop_front() == Some(true) {
+            return Err(Error::would_block("mock stream B full"));
+        }
         own.urgent_sent.push(data.to_vec());
         if let Some(link) = &self.link {
             let mut l = link.lock().expect("mock link lock");
@@ -197,6 +246,7 @@ impl Transport for MockTransport {
     fn poll(&mut self, _timeout: std::time::Duration) -> Result<Vec<NetEvent>> {
         let mut out: Vec<NetEvent> = {
             let mut own = self.own.lock().expect("mock own lock");
+            own.poll_calls += 1;
             own.deliver.drain(..).collect()
         };
         if let Some(link) = &self.link {

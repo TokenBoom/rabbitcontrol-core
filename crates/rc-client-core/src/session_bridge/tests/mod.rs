@@ -1,3 +1,4 @@
+mod backpressure_window_and_lock;
 mod clipboard_gate;
 mod diagnostics;
 mod display_and_upgrade;

@@ -89,6 +89,8 @@ pub(super) enum SwitchState {
         drain_ack_received: bool,
         peer_last_rel_seq: u64,
         peer_last_urg_seq: u64,
+        /// `SwitchPrepare` 发出后若 `SwitchUrgentMark` 遇 `WouldBlock`，暂存待后续 `step_switch_machine` 优先补发。
+        pending_urg_mark: Option<Vec<u8>>,
         force_drain_at: Option<Instant>,
         deadline: Instant,
     },

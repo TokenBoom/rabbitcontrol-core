@@ -373,15 +373,29 @@ impl BridgeTransport {
         if !self.streaming_started.load(Ordering::Acquire) {
             return;
         }
-        let msgs: Vec<Vec<u8>> = {
-            let mut q = self
-                .pending_control
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            q.drain(..).collect()
-        };
-        for msg in msgs {
-            let _ = self.inner.send_reliable(&msg);
+        loop {
+            let next_msg = {
+                let mut q = self
+                    .pending_control
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                q.pop_front()
+            };
+            let Some(msg) = next_msg else {
+                break;
+            };
+            match self.inner.send_reliable(&msg) {
+                Ok(()) => {}
+                Err(e) if e.is_would_block() => {
+                    let mut q = self
+                        .pending_control
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    q.push_front(msg);
+                    break;
+                }
+                Err(_) => break,
+            }
         }
     }
 }

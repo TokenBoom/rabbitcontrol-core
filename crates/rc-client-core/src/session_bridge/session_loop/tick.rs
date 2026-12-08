@@ -42,6 +42,7 @@ impl SessionLoopState<'_> {
         if self.client.state() != SessionState::Streaming {
             if self.client.state() == SessionState::Reconnecting {
                 self.streaming_started.store(false, Ordering::Release);
+                self.window_mode.clear_pending_window_inputs();
                 self.pending_control
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -105,6 +106,7 @@ impl SessionLoopState<'_> {
         }
         if self.client.state() != SessionState::Streaming {
             self.streaming_started.store(false, Ordering::Release);
+            self.window_mode.clear_pending_window_inputs();
             self.pending_control
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

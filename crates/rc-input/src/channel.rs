@@ -56,6 +56,34 @@ use std::time::{Duration, Instant};
 /// 单条消息事件段的最大字节数：`len` 前缀是 u16，事件段必须 ≤ 65535。
 const MAX_EVENT_SEGMENT: usize = u16::MAX as usize;
 
+/// 单片已编码的 Stream B（`ReliableUrgent`）输入消息及其语义元数据。
+///
+/// 由 [`encode_events_sharded`] 或 [`crate::encode_stream_b_events_sharded`] 生成，
+/// 供上层会话逐片执行非阻塞发送；遇 `WouldBlock` 时可将剩余片直接保留在有界重发队列中，
+/// 杜绝整批重编导致首片重复发送或目标窗口 / `InputAck` 序号失同步。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodedInputShard {
+    /// 单条独立可解的 Stream B 线格式字节（`[len: u16 LE][events...]`）。
+    pub bytes: Vec<u8>,
+    /// 本片是否包含关键输入事件（`MouseButton` / `MouseWheel` / `MouseWheelPixel` / `Key`）。
+    ///
+    /// 判定口径与 `rc-session` 两侧（`batch_is_key` / `handle_extended_stream_b`）严格一致：
+    /// 仅当包含 `InputEvent::MouseMove` 与 `InputEvent::Sync` 之外的 [`InputEvent`] 时为 `true`；
+    /// `StreamBEvent::TargetWindow` 与 `StreamBEvent::UnicodeText` 不置位 `has_key`。
+    pub has_key: bool,
+    /// 若本片包含至少一条 `StreamBEvent::TargetWindow(wid)`，记录本片末尾最后一次切换的目标窗口 ID；
+    /// 否则为 `None`。
+    pub target_window_after: Option<u32>,
+}
+
+/// 判定单条 [`InputEvent`] 是否为关键事件（与 `rc-session::testkit::batch_is_key` 口径严格一致）。
+#[inline]
+pub(crate) fn input_event_is_key(ev: &InputEvent) -> bool {
+    !matches!(ev, InputEvent::MouseMove { .. } | InputEvent::Sync)
+}
+
+pub use crate::stream_b::encode_stream_b_events_sharded;
+
 /// 控制端 / 受控端共用的输入通道会话半边。
 ///
 /// 本结构只持批处理器状态（无 IO、无线程）；transport / capture /
@@ -152,6 +180,50 @@ pub fn inject_message(msg: &[u8], injector: &mut dyn InputInjector) -> Result<us
     Ok(events.len())
 }
 
+/// 将一批 [`InputEvent`] 按 `u16::MAX`（65535 字节）事件段上限纯编码为一片或多片
+/// [`EncodedInputShard`]（不执行网络发送）。
+///
+/// 空批返回空 `Vec`。每片均为独立可解的 `[len: u16 LE][events...]` 线格式消息，
+/// 且 `has_key` 按该片内实际事件判定、`target_window_after` 恒为 `None`。
+pub fn encode_events_sharded(events: &[InputEvent]) -> Result<Vec<EncodedInputShard>> {
+    if events.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut shards = Vec::with_capacity(1);
+    let mut start = 0usize;
+    let mut seg = 0usize;
+    let mut has_key = false;
+    for (i, ev) in events.iter().enumerate() {
+        let size = event_wire_size(ev);
+        debug_assert!(
+            size <= MAX_EVENT_SEGMENT,
+            "单事件线格式 {size} 字节超过消息事件段上限（不可能）"
+        );
+        if seg > 0 && seg + size > MAX_EVENT_SEGMENT {
+            let mut bytes = Vec::with_capacity(2 + seg);
+            encode_events(&events[start..i], &mut bytes);
+            shards.push(EncodedInputShard {
+                bytes,
+                has_key,
+                target_window_after: None,
+            });
+            start = i;
+            seg = 0;
+            has_key = false;
+        }
+        seg += size;
+        has_key |= input_event_is_key(ev);
+    }
+    let mut bytes = Vec::with_capacity(2 + seg);
+    encode_events(&events[start..], &mut bytes);
+    shards.push(EncodedInputShard {
+        bytes,
+        has_key,
+        target_window_after: None,
+    });
+    Ok(shards)
+}
+
 /// 把一批事件编码成一个或多个消息并通过输入专用的 urgent reliable
 /// 流发送（I1：不与媒体 pacing 队列、也不与控制消息共享流）。
 ///
@@ -165,35 +237,12 @@ pub fn inject_message(msg: &[u8], injector: &mut dyn InputInjector) -> Result<us
 ///
 /// 空批直接返回 0，不产生消息。返回值是发出的全部消息字节总数。
 pub fn send_events(transport: &mut dyn Transport, events: &[InputEvent]) -> Result<usize> {
-    if events.is_empty() {
-        return Ok(0);
-    }
-    // 单事件线格式最大 5 字节，恒 ≤ MAX_EVENT_SEGMENT，
-    // 因此「片已装 1 条事件装不下下一条」⇒ 先发当前片即可，不会卡死。
+    let shards = encode_events_sharded(events)?;
     let mut total = 0usize;
-    let mut buf = Vec::with_capacity(2 + events.len() * 5);
-    let mut start = 0usize; // 当前片在 events 里的起点
-    let mut seg = 0usize; // 当前片的事件段字节数
-    for (i, ev) in events.iter().enumerate() {
-        let size = event_wire_size(ev);
-        debug_assert!(
-            size <= MAX_EVENT_SEGMENT,
-            "单事件线格式 {size} 字节超过消息事件段上限（不可能）"
-        );
-        if seg > 0 && seg + size > MAX_EVENT_SEGMENT {
-            buf.clear();
-            encode_events(&events[start..i], &mut buf);
-            transport.send_reliable_urgent(&buf)?;
-            total += buf.len();
-            start = i;
-            seg = 0;
-        }
-        seg += size;
+    for shard in &shards {
+        transport.send_reliable_urgent(&shard.bytes)?;
+        total += shard.bytes.len();
     }
-    buf.clear();
-    encode_events(&events[start..], &mut buf);
-    transport.send_reliable_urgent(&buf)?;
-    total += buf.len();
     Ok(total)
 }
 

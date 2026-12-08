@@ -27,9 +27,6 @@ use crate::SessionState;
 
 use super::{ClientSession, ClientTickReport};
 
-/// 控制端在途关键批回执表上限（与 `control.rs` 一致）。
-const PENDING_WINDOW_KEY_ACK_CAP: usize = 8192;
-
 /// 控制端旁路重组产出的单应用窗口完整压缩帧。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowEncodedFrame {
@@ -482,13 +479,25 @@ impl ClientSession {
         if events.is_empty() {
             return Ok(0);
         }
+        // 先冲刷既有待发 Stream B 分片；若仍非空，保持 last_sent_target_window 不变并返 WouldBlock。
+        if !self.pending_urgent_tx.is_empty() {
+            match self.flush_pending_urgent_tx() {
+                Ok(_) => {}
+                Err(e) if e.is_would_block() => {
+                    return Err(Error::would_block("pending urgent input draining"));
+                }
+                Err(e) => return Err(e),
+            }
+            if !self.pending_urgent_tx.is_empty() {
+                return Err(Error::would_block("pending urgent input draining"));
+            }
+        }
         let mut wire_batch: Vec<rc_input::StreamBEvent> = Vec::with_capacity(events.len() + 1);
         let mut active_target = self.last_sent_target_window;
         if active_target != target_window_id {
             wire_batch.push(rc_input::StreamBEvent::TargetWindow(target_window_id));
             active_target = target_window_id;
         }
-        let mut has_key = false;
         for ev in events {
             match ev {
                 rc_input::StreamBEvent::TargetWindow(wid) => {
@@ -498,7 +507,6 @@ impl ClientSession {
                     }
                 }
                 rc_input::StreamBEvent::Input(inner) => {
-                    has_key |= crate::testkit::batch_is_key(&[*inner]);
                     wire_batch.push(rc_input::StreamBEvent::Input(*inner));
                 }
                 rc_input::StreamBEvent::UnicodeText(text) => {
@@ -506,21 +514,53 @@ impl ClientSession {
                 }
             }
         }
-        let transport = self.transport.as_mut().ok_or_else(|| {
-            Error::InvalidConfig("send_stream_b_events_for_window requires live transport".into())
-        })?;
-        let sent = rc_input::send_stream_b_events(transport.as_mut(), &wire_batch)?;
-        self.last_sent_target_window = active_target;
-        self.input_bytes_total += u64::try_from(sent).unwrap_or(u64::MAX);
-        if has_key {
-            self.key_batch_seq_next += 1;
-            self.pending_input_acks
-                .push_back((self.key_batch_seq_next, u64::from((self.clock)())));
-            while self.pending_input_acks.len() > PENDING_WINDOW_KEY_ACK_CAP {
-                self.pending_input_acks.pop_front();
+        if wire_batch.is_empty() {
+            return Ok(0);
+        }
+        let shards = rc_input::encode_stream_b_events_sharded(&wire_batch)?;
+        let mut sent_any = false;
+        let mut sent_bytes = 0usize;
+        let mut iter = shards.into_iter();
+        while let Some(shard) = iter.next() {
+            let res = self
+                .transport
+                .as_mut()
+                .ok_or_else(|| {
+                    Error::InvalidConfig(
+                        "send_stream_b_events_for_window requires live transport".into(),
+                    )
+                })?
+                .send_reliable_urgent(&shard.bytes);
+            match res {
+                Ok(()) => {
+                    sent_any = true;
+                    let len = shard.bytes.len();
+                    sent_bytes += len;
+                    self.input_bytes_total += u64::try_from(len).unwrap_or(u64::MAX);
+                    if let Some(wid) = shard.target_window_after {
+                        self.last_sent_target_window = wid;
+                    }
+                    if shard.has_key {
+                        self.record_key_batch_sent();
+                    }
+                }
+                Err(e) if e.is_would_block() => {
+                    if !sent_any {
+                        // 第 0 片即遇 WouldBlock：保持 last_sent_target_window 不变，返回 Err 让上层留队合并移动。
+                        return Err(e);
+                    }
+                    // 第 0 片已发出而后续片遇 WouldBlock：剩余片压入 pending_urgent_tx，
+                    // 返回 Ok(sent_bytes) 杜绝上层重发第 0 片导致重复按键 / UnicodeText。
+                    self.push_pending_urgent_shard(shard);
+                    for rest in iter {
+                        self.push_pending_urgent_shard(rest);
+                    }
+                    return Ok(sent_bytes);
+                }
+                Err(e) => return Err(e),
             }
         }
-        Ok(sent)
+        Ok(sent_bytes)
     }
 
     /// 便捷入口：向指定目标窗口发送一条 UTF-8 Unicode 文本事件（自动处理 `TargetWindow` 前缀）。

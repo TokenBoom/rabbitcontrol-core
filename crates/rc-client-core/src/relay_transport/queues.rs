@@ -590,7 +590,7 @@ impl TxQueue {
             return Err(Error::Network("relay transport closed".to_string()));
         }
         if guard.urgent.len() >= self.reliable_cap {
-            return Err(Error::Network("relay urgent tx queue full".to_string()));
+            return Err(Error::would_block("relay urgent tx queue full"));
         }
         guard.urgent.push_back(frame);
         self.cv.notify_one();
@@ -603,7 +603,7 @@ impl TxQueue {
             return Err(Error::Network("relay transport closed".to_string()));
         }
         if guard.reliable.len() >= self.reliable_cap {
-            return Err(Error::Network("relay reliable tx queue full".to_string()));
+            return Err(Error::would_block("relay reliable tx queue full"));
         }
         guard.reliable.push_back(frame);
         self.queued_reliable_len

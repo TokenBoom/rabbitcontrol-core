@@ -712,3 +712,48 @@ fn relay_tx_queue_promotes_idr_fec_parity_under_tail_drop_and_counts_abandoned_i
     }
     assert_eq!(q_tiny.abandoned_idr_frames(), 1);
 }
+
+#[test]
+fn relay_tx_queue_full_returns_would_block_and_closed_returns_network_error() {
+    let q = TxQueue::new(4, 4096, 2);
+
+    // Stream A (reliable) 满队返回 WouldBlock，不混同于断连
+    q.enqueue_reliable(vec![1u8; 8]).unwrap();
+    q.enqueue_reliable(vec![2u8; 8]).unwrap();
+    let rel_full = q.enqueue_reliable(vec![3u8; 8]).unwrap_err();
+    assert!(
+        rel_full.is_would_block(),
+        "relay reliable full must return WouldBlock, got {rel_full:?}"
+    );
+    assert!(!rel_full.is_fatal());
+
+    // Stream B (urgent) 满队同样返回 WouldBlock，且与 Stream A 独立计数
+    q.enqueue_urgent(vec![10u8; 8]).unwrap();
+    q.enqueue_urgent(vec![11u8; 8]).unwrap();
+    let urg_full = q.enqueue_urgent(vec![12u8; 8]).unwrap_err();
+    assert!(
+        urg_full.is_would_block(),
+        "relay urgent full must return WouldBlock, got {urg_full:?}"
+    );
+
+    // 消费一条后立即恢复可入队
+    let popped_urg = q.pop_next().unwrap();
+    assert_eq!(popped_urg, vec![10u8; 8]);
+    q.enqueue_urgent(vec![12u8; 8]).unwrap();
+
+    // 关闭队列后返回非 WouldBlock 的 Error::Network
+    q.mark_closed();
+    let rel_closed = q.enqueue_reliable(vec![4u8; 8]).unwrap_err();
+    assert!(
+        !rel_closed.is_would_block(),
+        "closed relay reliable must not be WouldBlock, got {rel_closed:?}"
+    );
+    assert!(matches!(rel_closed, rc_types::Error::Network(_)));
+
+    let urg_closed = q.enqueue_urgent(vec![13u8; 8]).unwrap_err();
+    assert!(
+        !urg_closed.is_would_block(),
+        "closed relay urgent must not be WouldBlock, got {urg_closed:?}"
+    );
+    assert!(matches!(urg_closed, rc_types::Error::Network(_)));
+}

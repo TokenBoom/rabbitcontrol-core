@@ -49,8 +49,8 @@ use rc_types::{Error, Result};
 use crate::auth::{ClientAuthConfig, ClientAuthenticator};
 use crate::clipboard::{ClipboardBackend, ClipboardChannel};
 #[cfg(test)]
-use crate::proto::{self, ControlMessage, IdrReason};
-use crate::proto::{AudioFramePacket, ByeReason, ControllerMeta, SessionParams};
+use crate::proto::{self, ControlMessage};
+use crate::proto::{AudioFramePacket, ByeReason, ControllerMeta, IdrReason, SessionParams};
 use crate::reconnect::{Backoff, ReconnectConfig, ReconnectStats};
 use crate::watchdog::{
     DeliveryTracker, IdrController, IdrControllerConfig, StallWatchdog, DEFAULT_STALL_US,
@@ -73,6 +73,9 @@ pub const CLIENT_FAST_PROBE_TIMEOUT_US: u64 = 2_000_000;
 
 /// `transport.stats()` 缓存刷新间隔（10ms）：避免 120Hz 高频 tick 每拍多次争抢 `quinn` 连接全局锁。
 const NET_STATS_CACHE_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Stream B 待发输入分片队列硬上限（防持续背压下内存无界增长）。
+pub(super) const MAX_PENDING_URGENT_SHARDS: usize = 64;
 
 /// 控制端会话配置。
 pub struct ClientSessionConfig {
@@ -297,6 +300,17 @@ pub struct ClientSession {
     recently_unregistered_at: HashMap<u8, u32>,
     /// Stream B 最近一次发送的目标窗口 ID（`0` = 全屏桌面，`> 0` = 单应用窗口）。
     last_sent_target_window: u32,
+    /// Stream B 遇 `WouldBlock` 暂存的待发输入分片有界队列（硬上限 [`MAX_PENDING_URGENT_SHARDS`]）。
+    pending_urgent_tx: VecDeque<rc_input::EncodedInputShard>,
+    // ── Stream A 关键控制 O(1) 粘性重试槽（在 tick() 开头优先于工具帧冲刷，断连/重连/停机清空）──
+    pending_controller_meta: Option<ControllerMeta>,
+    pending_idr_request: Option<IdrReason>,
+    pending_probe_ping: Option<u32>,
+    pending_probe_ping_since_us: Option<u64>,
+    pending_fast_probe: bool,
+    pending_fast_probe_since_us: Option<u64>,
+    pending_clipboard_tx: Option<String>,
+    pending_set_bitrate_probe: Option<u32>,
 }
 
 /// 握手期鉴权子态（私有状态机，不改动公开的 [`SessionState`]）。
@@ -509,6 +523,15 @@ impl ClientSession {
             unregistered_window_drop_at: HashMap::new(),
             recently_unregistered_at: HashMap::new(),
             last_sent_target_window: 0,
+            pending_urgent_tx: VecDeque::new(),
+            pending_controller_meta: None,
+            pending_idr_request: None,
+            pending_probe_ping: None,
+            pending_probe_ping_since_us: None,
+            pending_fast_probe: false,
+            pending_fast_probe_since_us: None,
+            pending_clipboard_tx: None,
+            pending_set_bitrate_probe: None,
         }
     }
 
@@ -606,17 +629,22 @@ impl ClientSession {
         }
         let mut report = ClientTickReport::default();
 
+        // 0) 优先冲刷关键控制粘性重试槽（优先于工具帧与媒体轮询，断连/重连/停机清空）。
+        self.flush_pending_critical_controls(&mut report);
+
         // ① 输入泵（urgent 流；超时 0：事件到 capture 缓冲即刻取走）。
         let sent = self.pump_input_tick(now);
         report.input_bytes_sent = sent;
-        self.input_bytes_total += u64::try_from(sent).unwrap_or(u64::MAX);
         report.busy |= sent > 0;
 
         // ② poll 分发。修复卡 B-1：poll 错误不再 `?` 裸上抛（会卡死在
         // Streaming、绕过 S6/S8「先完整停机再返回 Err」的纪律）——置脏
         // 跳出分发，尾部 stop_with 完整停机序列后才返回 Err。
-        // 若输入合批器仍有未冲刷移动事件，将本拍 poll 上限收紧至 1ms 以便及时发包、消除拖动滞后。
-        let effective_poll_budget = if self.input.has_pending() {
+        // 若输入合批器、Stream B 重发分片队列或关键控制重试槽非空，将本拍 poll 上限收紧至 ≤1ms 以便快速重试。
+        let effective_poll_budget = if self.input.has_pending()
+            || !self.pending_urgent_tx.is_empty()
+            || self.has_pending_critical_control()
+        {
             poll_budget.min(Duration::from_millis(1))
         } else {
             poll_budget

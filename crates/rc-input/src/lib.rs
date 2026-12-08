@@ -58,9 +58,11 @@ pub mod channel;
 pub mod stream_b;
 
 pub use batch::{InputBatcher, ModifierState, DEFAULT_WINDOW};
+pub use channel::{encode_events_sharded, EncodedInputShard};
 pub use stream_b::{
-    decode_stream_b_events, encode_stream_b_events, send_stream_b_events, stream_b_event_wire_size,
-    StreamBEvent, MAX_UNICODE_TEXT_BYTES, TYPE_TARGET_WINDOW, TYPE_UNICODE_TEXT,
+    decode_stream_b_events, encode_stream_b_events, encode_stream_b_events_sharded,
+    send_stream_b_events, stream_b_event_wire_size, StreamBEvent, MAX_UNICODE_TEXT_BYTES,
+    TYPE_TARGET_WINDOW, TYPE_UNICODE_TEXT,
 };
 
 use rc_types::{Error, Result};

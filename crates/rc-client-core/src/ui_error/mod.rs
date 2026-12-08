@@ -512,7 +512,7 @@ impl IntoUiError for rc_types::Error {
             }
             rc_types::Error::Io(io_err) => {
                 let code = match io_err.kind() {
-                    ErrorKind::TimedOut => codes::NETWORK_TIMEOUT,
+                    ErrorKind::TimedOut | ErrorKind::WouldBlock => codes::NETWORK_TIMEOUT,
                     ErrorKind::ConnectionRefused => codes::NETWORK_CONNECTION_REFUSED,
                     ErrorKind::ConnectionReset
                     | ErrorKind::ConnectionAborted

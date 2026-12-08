@@ -885,25 +885,8 @@ impl<'a> SessionLoopState<'a> {
             bg_cancel.store(true, Ordering::Release);
         }
 
-        if self.lock_on_disconnect.load(Ordering::Acquire)
-            && self.client.state() == SessionState::Streaming
-        {
-            if let Some(payload) = display_ctrl::encode_display_ctrl(&DisplayControlMsg::LockScreen)
-            {
-                if self
-                    .client
-                    .send_tool_message(TOOL_CHANNEL_DISPLAY_CTRL, payload)
-                    .is_ok()
-                {
-                    let flush_until = Instant::now() + Duration::from_millis(150);
-                    while Instant::now() < flush_until
-                        && self.client.state() == SessionState::Streaming
-                    {
-                        let _ = self.client.tick(Duration::from_millis(5), Instant::now());
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                }
-            }
+        if self.lock_on_disconnect.load(Ordering::Acquire) {
+            let _ = send_lock_screen_with_retry(&mut self.client, Duration::from_millis(150));
         }
 
         // 优雅关闭（若尚未 Closed，发 Bye(Normal) 并执行 S6 停机序列）。
@@ -913,4 +896,38 @@ impl<'a> SessionLoopState<'a> {
 
         self.end_state
     }
+}
+
+/// 停机断连锁屏保底发送：在 `max_wait` 预算内遇 `WouldBlock` 时先跑一拍 `client.tick`
+/// 清空关键控制粘性槽并驱动底层传输，再重试发送 `DisplayControlMsg::LockScreen` 直至成功或超时。
+pub(in crate::session_bridge) fn send_lock_screen_with_retry(
+    client: &mut ClientSession,
+    max_wait: Duration,
+) -> bool {
+    if client.state() != SessionState::Streaming {
+        return false;
+    }
+    let Some(payload) = display_ctrl::encode_display_ctrl(&DisplayControlMsg::LockScreen) else {
+        return false;
+    };
+    let flush_until = Instant::now() + max_wait;
+    let mut sent = false;
+    while Instant::now() < flush_until && client.state() == SessionState::Streaming {
+        if !sent {
+            match client.send_tool_message(TOOL_CHANNEL_DISPLAY_CTRL, payload.clone()) {
+                Ok(()) => {
+                    sent = true;
+                }
+                Err(e) if e.is_would_block() => {
+                    let _ = client.tick(Duration::from_millis(5), Instant::now());
+                    thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = client.tick(Duration::from_millis(5), Instant::now());
+        thread::sleep(Duration::from_millis(5));
+    }
+    sent
 }

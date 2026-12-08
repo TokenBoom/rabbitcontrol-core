@@ -196,7 +196,7 @@ impl From<WindowDropEvent> for WindowDropUpdateEvent {
 
 /// 判定一条窗口流输入是否为关键事件（不可轻易因移动事件挤占而丢弃）。
 #[inline]
-fn is_critical_window_input(ev: &StreamBEvent) -> bool {
+pub(super) fn is_critical_window_input(ev: &StreamBEvent) -> bool {
     match ev {
         StreamBEvent::Input(inner) => {
             !matches!(inner, InputEvent::MouseMove { .. } | InputEvent::Sync)
@@ -346,10 +346,18 @@ impl WindowBridgeShared {
     }
 }
 
+/// 单应用窗口待重发输入队列的批次上限（遇 Stream B `WouldBlock` 时有界暂存）。
+pub(super) const MAX_PENDING_WINDOW_INPUT_BATCHES: usize = 128;
+/// 单应用窗口待重发输入队列的总事件数硬上限（同窗口高频持续背压绝不无界增长）。
+pub(super) const MAX_PENDING_WINDOW_INPUT_EVENTS: usize = 512;
+/// 单应用窗口待重发输入队列的单批次事件数硬上限。
+pub(super) const MAX_EVENTS_PER_WINDOW_BATCH: usize = 256;
+
 /// 会话工作线程内部的单应用窗口模式状态。
 pub(in crate::session_bridge) struct SessionWindowModeState {
     pub(super) last_synced_sink_gen: u64,
     pub(super) peer_caps: WindowModeCapabilities,
+    pub(super) pending_window_input_tx: VecDeque<(u32, Vec<StreamBEvent>)>,
     pub(super) pending_window_drop_in: VecDeque<Vec<u8>>,
     pub(super) pending_window_drop_tx: VecDeque<Vec<u8>>,
     pub(super) last_watch_only: bool,
@@ -362,6 +370,7 @@ impl SessionWindowModeState {
         Self {
             last_synced_sink_gen: 0,
             peer_caps: WindowModeCapabilities::default(),
+            pending_window_input_tx: VecDeque::new(),
             pending_window_drop_in: VecDeque::new(),
             pending_window_drop_tx: VecDeque::new(),
             last_watch_only: initial_watch_only,
@@ -369,4 +378,14 @@ impl SessionWindowModeState {
             sent_paused_window_caps: false,
         }
     }
+
+    /// 断连/重建/切 `watch_only` 时清空窗口待发输入队列。
+    pub(in crate::session_bridge) fn clear_pending_window_inputs(&mut self) {
+        self.pending_window_input_tx.clear();
+    }
 }
+
+#[cfg(test)]
+pub(in crate::session_bridge) use loop_ops::{
+    enqueue_pending_window_inputs, flush_pending_window_inputs,
+};

@@ -336,14 +336,19 @@ impl HostSession {
         Ok(true)
     }
 
-    /// 向当前 transport 发送一条控制消息（经 reliable 流写出）。
+    /// 向当前 transport 发送一条握手/鉴权控制消息（经 reliable 流写出，遇瞬时 WouldBlock 无 poll 短重试）。
     fn send_control(&mut self, msg: &ControlMessage) -> Result<()> {
         let mut buf = Vec::new();
         msg.encode(&mut buf);
-        self.transport
+        let transport = self
+            .transport
             .as_mut()
-            .ok_or_else(|| Error::InvalidConfig("send_control requires a live transport".into()))?
-            .send_reliable(&buf)
+            .ok_or_else(|| Error::InvalidConfig("send_control requires a live transport".into()))?;
+        crate::send_reliable_retry_no_poll(
+            transport.as_mut(),
+            &buf,
+            crate::HANDSHAKE_RELIABLE_RETRY_WAIT,
+        )
     }
 
     /// 尽力回发 `Welcome{auth_status: Rejected}`（A5：无原因文本上线，
@@ -733,6 +738,7 @@ impl HostSession {
         self.deferred_idr_request = false;
         // H6：新会话落成重置剪贴板纪元态（避免跨纪元时钟归零卡死节流窗口）。
         self.reset_clipboard_epoch();
+        self.clear_pending_critical_controls();
         self.tool_rx.clear();
         self.rejected_tool_channels.clear();
         self.audio_ctrl_rx = None;
@@ -755,6 +761,7 @@ impl HostSession {
         self.pending_auth = None;
         self.detached_candidate_deadline_us = None;
         self.last_client_rx_us = None;
+        self.clear_pending_critical_controls();
         self.tool_rx.clear();
         self.rejected_tool_channels.clear();
         self.audio_ctrl_rx = None;
@@ -852,7 +859,7 @@ pub fn reject_transport_busy_controlled_cancelable(
     });
     let mut buf = Vec::new();
     reject.encode(&mut buf);
-    transport.send_reliable(&buf)?;
+    crate::send_reliable_retry_no_poll(transport, &buf, crate::HANDSHAKE_RELIABLE_RETRY_WAIT)?;
 
     drain_transport_until_quiet_or_disconnected(transport, Duration::from_millis(50));
     Ok(())
@@ -865,7 +872,7 @@ pub fn send_bye_and_drain(
 ) -> Result<()> {
     let mut buf = Vec::new();
     ControlMessage::Bye { reason }.encode(&mut buf);
-    transport.send_reliable(&buf)?;
+    crate::send_reliable_drain_shutdown(transport, &buf, crate::SHUTDOWN_RELIABLE_DRAIN_WAIT)?;
     drain_transport_until_quiet_or_disconnected(transport, Duration::from_millis(50));
     Ok(())
 }

@@ -2938,9 +2938,9 @@ fn switchable_transport_drop_flushes_paused_reliable_bye_to_peer() {
     let bye_payload = b"rc-bye-normal-during-tx-pause";
     sw_h.send_reliable(bye_payload).unwrap();
     assert_eq!(
-        sw_h.paused_tx.len(),
+        sw_h.paused_rel_tx.len(),
         1,
-        "send_reliable during tx pause must buffer into paused_tx"
+        "send_reliable during tx pause must buffer into paused_rel_tx"
     );
 
     // Drop 前对端尚未收到该帧

@@ -287,17 +287,29 @@ fn stream_roles_are_assigned_by_id_not_arrival_order() {
 #[test]
 fn urgent_queue_is_bounded_and_full_maps_to_error() {
     // 容量确为 URGENT_QUEUE_CAPACITY（有界），满队必须映射为
-    // 说明原因的错误——不是静默丢弃，也不是无界堆积。
+    // WouldBlock 背压错误（说明原因），断连则映射为非 WouldBlock 的 Network 错误。
     assert_eq!(URGENT_QUEUE_CAPACITY, 64);
-    let (tx, _rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(URGENT_QUEUE_CAPACITY);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(URGENT_QUEUE_CAPACITY);
     for _ in 0..URGENT_QUEUE_CAPACITY {
         tx.try_send(vec![0u8; 8]).expect("容量内必须可入队");
     }
     let err = urgent_enqueue_error(tx.try_send(vec![0u8; 8]).unwrap_err());
-    match err {
-        Error::Network(msg) => assert!(msg.contains("full"), "满队错误必须说明原因：{msg}"),
-        other => panic!("满队必须映射为网络错误，got {other:?}"),
-    }
+    assert!(
+        err.is_would_block(),
+        "满队必须映射为 WouldBlock 暂态背压错误，got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("full"),
+        "满队错误必须说明原因：{err}"
+    );
+
+    drop(rx);
+    let disc_err = urgent_enqueue_error(tx.try_send(vec![0u8; 8]).unwrap_err());
+    assert!(
+        !disc_err.is_would_block(),
+        "写端关闭不得被误标为 WouldBlock，got {disc_err:?}"
+    );
+    assert!(matches!(disc_err, Error::Network(_)));
 }
 
 #[test]
@@ -510,12 +522,25 @@ fn bounded_reliable_backpressure_delivers_over_512_messages_without_drops() {
     let mut client = wake_sender.join().expect("wake sender join");
 
     // 连续灌入 700 条（> 512 且 > RELIABLE_RECV_CAPACITY=256）4 KiB 可靠帧，
-    // 接收侧故意延迟消费以触发有界通道与 QUIC 流控反压，验证零丢帧且每次 poll <= 64 帧。
+    // 接收侧故意延迟消费以触发有界通道与 QUIC 流控反压，验证非阻塞 WouldBlock 重试后零丢帧且每次 poll <= 64 帧。
     let sender = std::thread::spawn(move || {
         let mut buf = vec![0u8; 4096];
+        let send_deadline = Instant::now() + Duration::from_secs(10);
         for seq in 0..TOTAL {
             buf[..4].copy_from_slice(&seq.to_le_bytes());
-            client.send_reliable(&buf).expect("send reliable frame");
+            loop {
+                match client.send_reliable(&buf) {
+                    Ok(()) => break,
+                    Err(e) if e.is_would_block() => {
+                        assert!(
+                            Instant::now() < send_deadline,
+                            "send_reliable WouldBlock 未在 10s 内恢复（seq={seq}）"
+                        );
+                        std::thread::yield_now();
+                    }
+                    Err(e) => panic!("send reliable frame failed at seq={seq}: {e}"),
+                }
+            }
         }
         client
     });
@@ -557,9 +582,13 @@ fn bounded_reliable_backpressure_delivers_over_512_messages_without_drops() {
     // 验证当有界队列满载阻塞读线程时，Drop 仍能迅速释放而不死锁。
     let flooder = std::thread::spawn(move || {
         let payload = vec![0xABu8; 1024];
-        for _ in 0..(RELIABLE_RECV_CAPACITY + 64) {
-            if client.send_reliable(&payload).is_err() {
-                break;
+        let flood_deadline = Instant::now() + Duration::from_secs(3);
+        let mut sent = 0usize;
+        while sent < RELIABLE_RECV_CAPACITY + 64 && Instant::now() < flood_deadline {
+            match client.send_reliable(&payload) {
+                Ok(()) => sent += 1,
+                Err(e) if e.is_would_block() => std::thread::yield_now(),
+                Err(_) => break,
             }
         }
     });

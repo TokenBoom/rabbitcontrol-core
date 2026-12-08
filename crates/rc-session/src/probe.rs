@@ -221,6 +221,16 @@ impl ProbeEngine {
         self.samples.back().map(|s| s.rtt_us)
     }
 
+    /// 遇 `WouldBlock` 延迟补发同一 `probe_id` 时，用实际发出时刻刷新该条在途记录的 `t0`，
+    /// 避免把本地发送队列阻塞时长算进网络 RTT。
+    pub(crate) fn refresh_pending_sent_at(&mut self, probe_id: u32, new_sent_us: u64) {
+        if let Some((_, t0)) = self.pending.iter_mut().find(|(id, _)| *id == probe_id) {
+            *t0 = new_sent_us;
+        } else {
+            self.pending.push_back((probe_id, new_sent_us));
+        }
+    }
+
     /// 运行期底层路径切换后清空旧路径的 RTT/偏移滑动窗口与在途探测，
     /// 避免旧高延迟路径（如 800ms TCP Relay）在中位数窗口中拖尾 3–4 秒；
     /// 保留累计计数 `pings_sent` / `pongs_received` / `probes_lost` 与单调 `next_id`。

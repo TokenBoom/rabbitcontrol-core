@@ -108,16 +108,26 @@ pub trait Transport: Send {
     /// 由后台线程平滑写出（N3），本方法立即返回。
     fn send_datagram(&mut self, data: &[u8]) -> Result<()>;
 
-    /// 发送控制/输入（可靠有序）。消息按长度前缀成帧，保证边界。
+    /// 发送控制消息（可靠有序，**严格非阻塞有界入队**）。消息按长度前缀成帧，保证边界。
+    ///
+    /// # 背压契约
+    /// - 发送队列满时**绝不阻塞调用方**，立即返回满足 [`rc_types::Error::is_would_block`] 的
+    ///   [`rc_types::Error::would_block`] 暂态错误（调用方应留待后续拍次重试，而非视为断连）；
+    /// - 仅在底层连接永久关闭或单条消息越限时返回 [`rc_types::Error::Network`]。
     fn send_reliable(&mut self, data: &[u8]) -> Result<()>;
 
-    /// 发送输入事件（可靠有序，**独立 urgent 流**）。
+    /// 发送输入事件（可靠有序，**独立 urgent 流，严格非阻塞有界入队**）。
     ///
     /// 语义：输入消息永不排在控制消息之后——控制流被大流量灌满时，
     /// urgent 消息不受控制流的队头阻塞（[`quic::QuicTransport`] 用独立的
     /// 第二条 reliable 流实现，并叠加 quinn stream priority）。
     /// 接收侧以 [`NetEvent::ReliableUrgent`] 交付，边界与有序性同
     /// [`NetEvent::Reliable`]。
+    ///
+    /// # 背压契约
+    /// 与 [`Transport::send_reliable`] 完全对称：发送队列满时立即返回
+    /// [`rc_types::Error::would_block`]（`err.is_would_block() == true`），
+    /// 永久关闭时返回 [`rc_types::Error::Network`]。
     ///
     /// 默认实现委托 [`Transport::send_reliable`]：单流实现与测试替身
     /// 无需感知独立流即可编译（降级为「与控制共享流」的旧行为）。

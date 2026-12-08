@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use rc_types::{Error, FrameSeq, Result};
 
-use super::{ClientSession, ControlFlow};
+use super::{ClientSession, ClientTickReport, ControlFlow, MAX_PENDING_URGENT_SHARDS};
 use crate::clipboard::{
     ClipboardAction, ClipboardBackend, ClipboardChannel, ClipboardConfig, ClipboardStats,
 };
@@ -19,25 +19,219 @@ const MAX_PENDING_TOOL_MESSAGES: usize = 2048;
 const MAX_PENDING_AUDIO_FRAMES: usize = 32;
 
 impl ClientSession {
+    /// 记录一条已成功发出的含关键事件分片（与 host 侧 `key_batches_total` 100% 逐片对齐）。
+    pub(super) fn record_key_batch_sent(&mut self) {
+        self.key_batch_seq_next += 1;
+        self.pending_input_acks
+            .push_back((self.key_batch_seq_next, u64::from((self.clock)())));
+        while self.pending_input_acks.len() > PENDING_ACK_CAP {
+            self.pending_input_acks.pop_front();
+        }
+    }
+
+    /// 将遇 `WouldBlock` 的输入分片压入有界待发队列（硬上限 [`MAX_PENDING_URGENT_SHARDS`] = 64）。
+    ///
+    /// 满容时优先淘汰最旧的纯移动分片（`!has_key && target_window_after.is_none()`），
+    /// 最大限度保护按键按下/抬起与 `TargetWindow` 状态同步。
+    pub(super) fn push_pending_urgent_shard(&mut self, shard: rc_input::EncodedInputShard) {
+        if self.pending_urgent_tx.len() >= MAX_PENDING_URGENT_SHARDS {
+            if let Some(pos) = self
+                .pending_urgent_tx
+                .iter()
+                .position(|s| !s.has_key && s.target_window_after.is_none())
+            {
+                self.pending_urgent_tx.remove(pos);
+            } else if !shard.has_key && shard.target_window_after.is_none() {
+                return;
+            } else if let Some(pos) = self
+                .pending_urgent_tx
+                .iter()
+                .position(|s| s.target_window_after.is_none())
+            {
+                self.pending_urgent_tx.remove(pos);
+            } else {
+                self.pending_urgent_tx.pop_front();
+            }
+        }
+        self.pending_urgent_tx.push_back(shard);
+    }
+
+    /// 冲刷 Stream B 待发分片队列：逐片窥视发送，成功才弹出并推进 `key_batch_seq_next` 与
+    /// `last_sent_target_window`；遇 `WouldBlock` 保留队首并返回 `Err(e)`。
+    pub(super) fn flush_pending_urgent_tx(&mut self) -> Result<usize> {
+        let mut sent_bytes = 0usize;
+        self.flush_pending_urgent_tx_counting(&mut sent_bytes)?;
+        Ok(sent_bytes)
+    }
+
+    /// 带累计字节输出的 `pending_urgent_tx` 冲刷内部实现（即使中途遇 `WouldBlock` 也精确回报已发字节）。
+    pub(super) fn flush_pending_urgent_tx_counting(
+        &mut self,
+        sent_bytes: &mut usize,
+    ) -> Result<()> {
+        while let Some(front) = self.pending_urgent_tx.front() {
+            let res = self
+                .transport
+                .as_mut()
+                .ok_or_else(|| {
+                    Error::InvalidConfig("flush_pending_urgent_tx requires live transport".into())
+                })?
+                .send_reliable_urgent(&front.bytes);
+            match res {
+                Ok(()) => {
+                    let shard = self
+                        .pending_urgent_tx
+                        .pop_front()
+                        .expect("front was just peeked");
+                    let len = shard.bytes.len();
+                    *sent_bytes += len;
+                    self.input_bytes_total += u64::try_from(len).unwrap_or(u64::MAX);
+                    if let Some(wid) = shard.target_window_after {
+                        self.last_sent_target_window = wid;
+                    }
+                    if shard.has_key {
+                        self.record_key_batch_sent();
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// 断连/重建/刷新/停机时清空输入背压队列与批处理器状态。
+    pub(super) fn clear_input_backpressure(&mut self) {
+        self.pending_urgent_tx.clear();
+        self.input = rc_input::InputBatcher::new(self.cfg.input_window);
+    }
+
+    /// 是否存在尚未冲刷的关键控制粘性重试槽（用于工具帧让渡优先级与 poll 预算收紧）。
+    #[inline]
+    pub(super) fn has_pending_critical_control(&self) -> bool {
+        self.pending_controller_meta.is_some()
+            || self.pending_idr_request.is_some()
+            || self.pending_probe_ping.is_some()
+            || self.pending_fast_probe
+            || self.pending_clipboard_tx.is_some()
+            || self.pending_set_bitrate_probe.is_some()
+    }
+
+    /// 清空全部关键控制粘性重试槽（断连/重连/停机时调用）。
+    pub(super) fn clear_pending_critical_controls(&mut self) {
+        self.pending_controller_meta = None;
+        self.pending_idr_request = None;
+        self.pending_probe_ping = None;
+        self.pending_probe_ping_since_us = None;
+        self.pending_fast_probe = false;
+        self.pending_fast_probe_since_us = None;
+        self.pending_clipboard_tx = None;
+        self.pending_set_bitrate_probe = None;
+    }
+
+    /// 优先冲刷全部关键控制粘性重试槽（任一槽遇 `WouldBlock` 或断连即暂停，下拍继续）。
+    pub(super) fn flush_pending_critical_controls(&mut self, report: &mut ClientTickReport) {
+        if !self.has_pending_critical_control() {
+            return;
+        }
+        let now_us = u64::from((self.clock)());
+        if self.pending_fast_probe {
+            match self.try_send_fast_probe(now_us) {
+                Ok(()) => report.busy = true,
+                Err(_) => return,
+            }
+        }
+        if self.pending_probe_ping.is_some() {
+            match self.try_send_pending_probe_ping(now_us) {
+                Ok(true) => report.busy = true,
+                Ok(false) => {}
+                Err(_) => return,
+            }
+        }
+        if let Some(reason) = self.pending_idr_request {
+            match self.send_idr_request(reason) {
+                Ok(()) => {
+                    self.pending_idr_request = None;
+                    report.idr_requests_sent += 1;
+                    report.busy = true;
+                }
+                Err(_) => return,
+            }
+        }
+        if let Some(meta) = self.pending_controller_meta.clone() {
+            if !self.peer_supports_controller_meta {
+                self.pending_controller_meta = None;
+            } else {
+                match ControlMessage::controller_meta(meta) {
+                    Ok(msg) => {
+                        let mut buf = Vec::new();
+                        msg.encode(&mut buf);
+                        let Some(t) = self.transport.as_mut() else {
+                            return;
+                        };
+                        match t.send_reliable(&buf) {
+                            Ok(()) => {
+                                self.pending_controller_meta = None;
+                                report.busy = true;
+                            }
+                            Err(_) => return,
+                        }
+                    }
+                    Err(_) => {
+                        self.pending_controller_meta = None;
+                    }
+                }
+            }
+        }
+        if let Some(bps) = self.pending_set_bitrate_probe {
+            if self.manual_bitrate_cap.is_some() {
+                self.pending_set_bitrate_probe = None;
+            } else {
+                let mut buf = Vec::new();
+                ControlMessage::SetBitrate {
+                    bps,
+                    reason: crate::proto::BitrateReason::Probe,
+                }
+                .encode(&mut buf);
+                let Some(t) = self.transport.as_mut() else {
+                    return;
+                };
+                match t.send_reliable(&buf) {
+                    Ok(()) => {
+                        self.pending_set_bitrate_probe = None;
+                        report.busy = true;
+                    }
+                    Err(_) => return,
+                }
+            }
+        }
+        if let Some(text) = self.pending_clipboard_tx.clone() {
+            if self.is_watch_only() || self.clipboard.is_none() {
+                self.pending_clipboard_tx = None;
+            } else {
+                match ControlMessage::clipboard_notify(text) {
+                    Ok(msg) => {
+                        let mut buf = Vec::new();
+                        msg.encode(&mut buf);
+                        let Some(t) = self.transport.as_mut() else {
+                            return;
+                        };
+                        if t.send_reliable(&buf).is_ok() {
+                            self.pending_clipboard_tx = None;
+                            report.busy = true;
+                        }
+                    }
+                    Err(_) => {
+                        self.pending_clipboard_tx = None;
+                    }
+                }
+            }
+        }
+    }
+
     /// ① 输入泵（urgent 流；超时 0：事件到 capture 缓冲即刻取走）。
     pub(super) fn pump_input_tick(&mut self, now: Instant) -> usize {
-        // T17：发送失败（连接将死）不当错误——尽力而为；权威的断线/
-        // Bye(Refresh) 信号由紧随的 poll 给出，届时走重连而不是停机。
-        // T18：pump_sender 展开为内联（capture → batcher → send_events），
-        // 以便对**关键批**记账（seq 与发送时刻）——host 的 InputAck 按
-        // 同一口径（testkit::batch_is_key）计数，两侧对齐。
-        let capture = self.cfg.capture.as_mut();
-        let transport = &mut **self
-            .transport
-            .as_mut()
-            .expect("Streaming implies transport");
-        let mut sent = 0usize;
-        // 修复卡 B-3（I9 可诊断性）：捕获器错误不再 unwrap_or_default
-        // 静默吞——计数 + 首次限流 stderr（log_ignore_once 同款每种一次
-        // 的机制，此处内联以带上错误详情），持续失败可诊断；错误不中断
-        // tick（捕获故障不等价于会话死亡，与输入发送失败同一尽力而为
-        // 语义）。
-        match capture.next_events(Duration::ZERO) {
+        // 每拍始终先将采集到的输入喂入 InputBatcher（持续原地合并移动并完整保留键鼠按下/抬起）。
+        match self.cfg.capture.next_events(Duration::ZERO) {
             Ok(events) => {
                 for ev in events {
                     self.input.push(ev, now);
@@ -52,31 +246,64 @@ impl ClientSession {
                 }
             }
         }
+
+        let mut sent = 0usize;
+        if !self.pending_urgent_tx.is_empty() {
+            let _ = self.flush_pending_urgent_tx_counting(&mut sent);
+            if !self.pending_urgent_tx.is_empty() {
+                // 待发分片尚未排空：本拍跳过 self.input.poll(now)，让新输入继续在 InputBatcher 中合并保序。
+                return sent;
+            }
+        }
+
         let batch = self.input.poll(now);
-        if !batch.is_empty() {
-            // 向全屏发输入时若上次 Stream B 目标非 0，自动前置 `TargetWindow(0)` 归零；
-            // 上次本就是 0 时走既有 `send_events` 零开销路径（对旧端逐字节兼容）。
-            let send_res = if self.last_sent_target_window == 0 {
-                rc_input::channel::send_events(transport, &batch)
-            } else {
-                let mut wire_batch = Vec::with_capacity(batch.len() + 1);
-                wire_batch.push(rc_input::StreamBEvent::TargetWindow(0));
-                wire_batch.extend(batch.iter().copied().map(rc_input::StreamBEvent::Input));
-                let res = rc_input::send_stream_b_events(transport, &wire_batch);
-                if res.is_ok() {
-                    self.last_sent_target_window = 0;
-                }
-                res
-            };
-            if let Ok(n) = send_res {
-                sent = n;
-                if crate::testkit::batch_is_key(&batch) {
-                    self.key_batch_seq_next += 1;
-                    self.pending_input_acks
-                        .push_back((self.key_batch_seq_next, u64::from((self.clock)())));
-                    while self.pending_input_acks.len() > PENDING_ACK_CAP {
-                        self.pending_input_acks.pop_front();
+        if batch.is_empty() {
+            return sent;
+        }
+
+        // 向全屏发输入时若上次 Stream B 目标非 0，自动前置 `TargetWindow(0)` 归零；
+        // 上次本就是 0 时走既有 `encode_events_sharded` 零开销路径（对旧端逐字节兼容）。
+        let shards = if self.last_sent_target_window == 0 {
+            rc_input::encode_events_sharded(&batch)
+        } else {
+            let mut wire_batch = Vec::with_capacity(batch.len() + 1);
+            wire_batch.push(rc_input::StreamBEvent::TargetWindow(0));
+            wire_batch.extend(batch.iter().copied().map(rc_input::StreamBEvent::Input));
+            rc_input::encode_stream_b_events_sharded(&wire_batch)
+        };
+        let Ok(shards) = shards else {
+            return sent;
+        };
+
+        let mut iter = shards.into_iter();
+        while let Some(shard) = iter.next() {
+            let res = self
+                .transport
+                .as_mut()
+                .expect("Streaming implies transport")
+                .send_reliable_urgent(&shard.bytes);
+            match res {
+                Ok(()) => {
+                    let len = shard.bytes.len();
+                    sent += len;
+                    self.input_bytes_total += u64::try_from(len).unwrap_or(u64::MAX);
+                    if let Some(wid) = shard.target_window_after {
+                        self.last_sent_target_window = wid;
                     }
+                    if shard.has_key {
+                        self.record_key_batch_sent();
+                    }
+                }
+                Err(e) if e.is_would_block() => {
+                    self.push_pending_urgent_shard(shard);
+                    for rest in iter {
+                        self.push_pending_urgent_shard(rest);
+                    }
+                    break;
+                }
+                Err(_) => {
+                    // T17：连接将死时尽力而为，由紧随的 poll 给出权威断线信号。
+                    break;
                 }
             }
         }
@@ -126,36 +353,66 @@ impl ClientSession {
         let msg = ControlMessage::controller_meta(meta.clone())?;
         let was_watch_only = self.is_watch_only();
         let now_watch_only = meta.mode == crate::proto::CONTROLLER_MODE_WATCH_ONLY;
-        self.controller_meta = Some(meta);
+        self.controller_meta = Some(meta.clone());
+        if now_watch_only {
+            self.pending_clipboard_tx = None;
+        }
         if was_watch_only && !now_watch_only {
             self.reset_clipboard_epoch();
         }
         if self.state != SessionState::Streaming || !self.peer_supports_controller_meta {
+            self.pending_controller_meta = None;
             return Ok(());
         }
         let mut buf = Vec::new();
         msg.encode(&mut buf);
-        self.transport
+        match self
+            .transport
             .as_mut()
             .expect("Streaming implies transport")
             .send_reliable(&buf)
+        {
+            Ok(()) => {
+                self.pending_controller_meta = None;
+                Ok(())
+            }
+            Err(e) if e.is_would_block() => {
+                self.pending_controller_meta = Some(meta);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// 内部辅助：仅当 `peer_supports_controller_meta == true` 且存在已配置 `controller_meta` 时发送。
     pub(super) fn maybe_send_controller_meta(&mut self) -> Result<()> {
         if !self.peer_supports_controller_meta {
+            self.pending_controller_meta = None;
             return Ok(());
         }
         let Some(meta) = self.controller_meta.clone() else {
+            self.pending_controller_meta = None;
             return Ok(());
         };
-        let msg = ControlMessage::controller_meta(meta)?;
+        let msg = ControlMessage::controller_meta(meta.clone())?;
         let mut buf = Vec::new();
         msg.encode(&mut buf);
-        self.transport
+        match self
+            .transport
             .as_mut()
             .expect("Streaming implies transport")
             .send_reliable(&buf)
+        {
+            Ok(()) => {
+                self.pending_controller_meta = None;
+                Ok(())
+            }
+            Err(e) if e.is_would_block() => {
+                self.pending_controller_meta = Some(meta);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// 输入单向延迟样本（微秒；InputAck 换算）。
@@ -192,6 +449,7 @@ impl ClientSession {
     /// 在重连恢复（`Resumed`）、全新重建（`Rebuilt`）或驱动器时钟归零时调用，
     /// 清除旧纪元的变更计数基线、回声基准、挂起槽与节流时间戳。未启用剪贴板时为空操作。
     pub fn reset_clipboard_epoch(&mut self) {
+        self.pending_clipboard_tx = None;
         if let Some((channel, backend)) = self.clipboard.as_mut() {
             channel.reset_epoch();
             backend.on_epoch_reset();
@@ -225,15 +483,23 @@ impl ClientSession {
             }
         };
         if let ClipboardAction::SendToPeer(text) = action {
-            match ControlMessage::clipboard_notify(text) {
+            match ControlMessage::clipboard_notify(text.clone()) {
                 Ok(msg) => {
                     let mut buf = Vec::new();
                     msg.encode(&mut buf);
                     if let Some(t) = self.transport.as_mut() {
-                        if let Err(e) = t.send_reliable(&buf) {
-                            eprintln!(
-                                "rc-session client: 发送 ClipboardNotify 失败（不拆会话）: {e}"
-                            );
+                        match t.send_reliable(&buf) {
+                            Ok(()) => {
+                                self.pending_clipboard_tx = None;
+                            }
+                            Err(e) if e.is_would_block() => {
+                                self.pending_clipboard_tx = Some(text);
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "rc-session client: 发送 ClipboardNotify 失败（不拆会话）: {e}"
+                                );
+                            }
                         }
                     }
                 }
@@ -259,6 +525,8 @@ impl ClientSession {
             self.clipboard_received_while_disabled += 1;
             return Ok(());
         };
+        // CB5：收到对端新剪贴板后立即作废尚未发出的旧本机挂起发送槽，保持后到权威。
+        self.pending_clipboard_tx = None;
         if let Err(e) = channel.on_peer_text(backend.as_mut(), text) {
             eprintln!("rc-session client: 剪贴板后端写入失败（不拆会话）: {e}");
         }
@@ -293,6 +561,9 @@ impl ClientSession {
                     "send_tool_message requires Streaming state, got {other:?}"
                 )))
             }
+        }
+        if self.has_pending_critical_control() {
+            return Err(Error::would_block("session critical control pending"));
         }
         let msg = ControlMessage::tool_channel(channel, payload)?;
         let mut buf = Vec::new();
