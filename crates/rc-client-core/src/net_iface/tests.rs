@@ -1,3 +1,7 @@
+use std::net::IpAddr;
+
+use crate::nat::NatType;
+
 use super::*;
 
 #[test]
@@ -765,7 +769,7 @@ fn apply_outbound_interface_darwin_dual_stack_binds_both_v6_and_v4() {
         ipv6: None,
     };
     let err = apply_outbound_interface(&v4_sock, &bad_iface, false).unwrap_err();
-    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
 }
 
 #[test]

@@ -14,6 +14,32 @@ use super::super::tools_worker::handle_terminal_unlock_request;
 use super::super::types::MAX_VIRTUAL_DISPLAYS_PER_SESSION;
 use super::{HostMouseMode, SessionLoopCtx};
 
+enum DisplaySwitchFailurePolicy {
+    Rollback { emit_virtual_display_error: bool },
+    NoRollback,
+}
+
+enum MainDisplayIdUpdate {
+    Keep,
+    Set(Option<u32>),
+}
+
+struct DisplaySwitchTx {
+    next_active: Option<u32>,
+    next_max_fps: u32,
+    disp_res: Resolution,
+    next_max: Resolution,
+    next_auto_hidpi: bool,
+    next_display_hidpi: bool,
+    next_native_panel: Option<Resolution>,
+    main_display_id: MainDisplayIdUpdate,
+    injector_bounds: (f64, f64, u32, u32),
+    use_main_presets: bool,
+    reset_audio_backoff: bool,
+    heartbeat_after_reconfigure: bool,
+    failure_policy: DisplaySwitchFailurePolicy,
+}
+
 impl SessionLoopCtx<'_> {
     pub(in crate::host_bridge) fn dispatch_display_ctrl_msg(&mut self, mut payload: Vec<u8>) {
         self.heartbeat_watchdog();
@@ -463,19 +489,162 @@ impl SessionLoopCtx<'_> {
         }
     }
 
+    fn apply_display_switch_tx(&mut self, tx: DisplaySwitchTx) {
+        let prev_active = self.active_display_id;
+        let prev_native = self.session_native_res;
+        let prev_max = self.session_max_res;
+        let prev_auto_hidpi = self.auto_hidpi_active;
+        let prev_display_hidpi = self.session_display_hidpi;
+        let prev_caps_fps = self.host.caps().fps;
+        let prev_ceiling_key = self.current_compute_ceiling_key(self.host.active_codec());
+
+        self.host
+            .set_capture_options(tx.next_active, self.shows_cursor);
+        self.host.update_caps_fps(tx.next_max_fps);
+        let prev_codec = self.host.active_codec();
+        let mut had_negotiated = false;
+        let reconfig_res = if let Some(cur) = self.host.negotiated() {
+            had_negotiated = true;
+            let target_fps = cur.fps.min(tx.next_max_fps);
+            let target_stream_res = if tx.next_auto_hidpi {
+                self.compute_session_hidpi_target_with_panel(
+                    tx.next_native_panel,
+                    tx.disp_res,
+                    Some(tx.next_max),
+                    target_fps,
+                    prev_codec,
+                )
+            } else {
+                tx.disp_res
+            };
+            self.heartbeat_watchdog();
+            let res = self
+                .host
+                .force_reconfigure_stream(
+                    target_stream_res.width,
+                    target_stream_res.height,
+                    Some(target_fps),
+                    Some(tx.next_max),
+                    None,
+                )
+                .map(|_| ());
+            if tx.heartbeat_after_reconfigure {
+                self.heartbeat_watchdog();
+            }
+            res
+        } else {
+            Ok(())
+        };
+
+        if let (
+            Err(err),
+            DisplaySwitchFailurePolicy::Rollback {
+                emit_virtual_display_error,
+            },
+        ) = (&reconfig_res, &tx.failure_policy)
+        {
+            if *emit_virtual_display_error {
+                eprintln!("[rc-ui-host] 切换至虚拟屏失败（回滚）: {err}");
+            }
+            self.active_display_id = prev_active;
+            self.session_native_res = prev_native;
+            self.session_max_res = prev_max;
+            self.auto_hidpi_active = prev_auto_hidpi;
+            self.session_display_hidpi = prev_display_hidpi;
+            self.host.update_caps_fps(prev_caps_fps);
+            self.host
+                .set_capture_options(prev_active, self.shows_cursor);
+            if *emit_virtual_display_error {
+                if let Some(ep) =
+                    display_ctrl::encode_display_ctrl(&DisplayControlMsg::VirtualDisplayError {
+                        message: format!("虚拟屏已创建但切换采集失败：{err}"),
+                    })
+                {
+                    self.pending_display_tx.push_transient(ep);
+                }
+            }
+            return;
+        }
+
+        self.deferred_set_stream = None;
+        if tx.reset_audio_backoff {
+            self.audio_mgr
+                .reset_backoff_for_display_change(Instant::now());
+        }
+        self.active_display_id = tx.next_active;
+        if let MainDisplayIdUpdate::Set(main_id) = tx.main_display_id {
+            self.session_main_display_id = main_id;
+        }
+        self.session_native_res = tx.disp_res;
+        self.session_max_res = tx.next_max;
+        self.session_native_panel = tx.next_native_panel;
+        self.auto_hidpi_active = tx.next_auto_hidpi;
+        self.session_display_hidpi = tx.next_display_hidpi;
+        if had_negotiated {
+            let _ = self.handle_codec_fallback_hidpi(
+                prev_codec,
+                tx.next_auto_hidpi,
+                tx.disp_res,
+                tx.next_max,
+            );
+        }
+        self.reset_compute_bwe_for_change(Some(prev_ceiling_key), true);
+        self.host.set_injector_screen_bounds(
+            tx.injector_bounds.0,
+            tx.injector_bounds.1,
+            tx.injector_bounds.2,
+            tx.injector_bounds.3,
+        );
+        let (caps_native, presets) = if tx.use_main_presets {
+            let nat = self.original_native_res.unwrap_or(tx.disp_res);
+            (
+                nat,
+                build_hardware_display_presets(
+                    self.prefer_hardware,
+                    self.hardware_video_active,
+                    Some(nat),
+                ),
+            )
+        } else {
+            (
+                tx.disp_res,
+                display_ctrl::build_resolution_presets(
+                    tx.disp_res.width,
+                    tx.disp_res.height,
+                    self.session_max_res.width,
+                    self.session_max_res.height,
+                ),
+            )
+        };
+        if let Some(n) = self.host.negotiated() {
+            self.still_refine.on_stream_reset(n.width, n.height);
+        }
+        let capture_backend = self.current_capture_backend();
+        if let Some(cp) = encode_host_display_caps(
+            self.host,
+            caps_native,
+            self.session_native_res,
+            self.session_max_res,
+            self.session_display_hidpi,
+            presets,
+            self.host_hevc_available(),
+            &self.codec_negotiator,
+            self.hardware_media_active,
+            self.still_refine.stream_epoch(),
+            &self.adaptive_caps,
+            capture_backend,
+            self.window_mode.capabilities(),
+        ) {
+            self.pending_display_tx.set_caps(cp);
+        }
+    }
+
     fn handle_switch_display(&mut self, display_id: u32) {
         if !self.hw_display_ops_active {
             return;
         }
         let displays = self.list_session_displays();
         if let Some(target) = displays.iter().find(|d| d.id == display_id) {
-            let prev_active = self.active_display_id;
-            let prev_native = self.session_native_res;
-            let prev_max = self.session_max_res;
-            let prev_auto_hidpi = self.auto_hidpi_active;
-            let prev_display_hidpi = self.session_display_hidpi;
-            let prev_caps_fps = self.host.caps().fps;
-            let prev_ceiling_key = self.current_compute_ceiling_key(self.host.active_codec());
             let next_active = if target.is_main {
                 None
             } else {
@@ -555,119 +724,37 @@ impl SessionLoopCtx<'_> {
                     ),
                 }
             };
-            self.host
-                .set_capture_options(next_active, self.shows_cursor);
-            self.host.update_caps_fps(next_max_fps);
-            let prev_codec = self.host.active_codec();
             let next_native_panel = if next_auto_hidpi {
                 self.display_native_resolution_for(Some(target.id))
             } else {
                 None
             };
-            let reconfig_ok = if let Some(cur) = self.host.negotiated() {
-                let target_fps = cur.fps.min(next_max_fps);
-                let target_stream_res = if next_auto_hidpi {
-                    self.compute_session_hidpi_target_with_panel(
-                        next_native_panel,
-                        disp_res,
-                        Some(next_max),
-                        target_fps,
-                        prev_codec,
-                    )
+            self.apply_display_switch_tx(DisplaySwitchTx {
+                next_active,
+                next_max_fps,
+                disp_res,
+                next_max,
+                next_auto_hidpi,
+                next_display_hidpi,
+                next_native_panel,
+                main_display_id: if target.is_main {
+                    MainDisplayIdUpdate::Set(Some(target.id))
                 } else {
-                    disp_res
-                };
-                self.heartbeat_watchdog();
-                self.host
-                    .force_reconfigure_stream(
-                        target_stream_res.width,
-                        target_stream_res.height,
-                        Some(target_fps),
-                        Some(next_max),
-                        None,
-                    )
-                    .is_ok()
-            } else {
-                true
-            };
-            if reconfig_ok {
-                self.deferred_set_stream = None;
-                self.audio_mgr
-                    .reset_backoff_for_display_change(Instant::now());
-                self.active_display_id = next_active;
-                if target.is_main {
-                    self.session_main_display_id = Some(target.id);
-                }
-                self.session_native_res = disp_res;
-                self.session_max_res = next_max;
-                self.session_native_panel = next_native_panel;
-                self.auto_hidpi_active = next_auto_hidpi;
-                self.session_display_hidpi = next_display_hidpi;
-                let _ = self.handle_codec_fallback_hidpi(
-                    prev_codec,
-                    next_auto_hidpi,
-                    disp_res,
-                    next_max,
-                );
-                self.reset_compute_bwe_for_change(Some(prev_ceiling_key), true);
-                self.host.set_injector_screen_bounds(
+                    MainDisplayIdUpdate::Keep
+                },
+                injector_bounds: (
                     target.origin_x,
                     target.origin_y,
                     target.width,
                     target.height,
-                );
-                let (caps_native, presets) = if target.is_main {
-                    let nat = self.original_native_res.unwrap_or(disp_res);
-                    (
-                        nat,
-                        build_hardware_display_presets(
-                            self.prefer_hardware,
-                            self.hardware_video_active,
-                            Some(nat),
-                        ),
-                    )
-                } else {
-                    (
-                        disp_res,
-                        display_ctrl::build_resolution_presets(
-                            disp_res.width,
-                            disp_res.height,
-                            self.session_max_res.width,
-                            self.session_max_res.height,
-                        ),
-                    )
-                };
-                if let Some(n) = self.host.negotiated() {
-                    self.still_refine.on_stream_reset(n.width, n.height);
-                }
-                let capture_backend = self.current_capture_backend();
-                if let Some(cp) = encode_host_display_caps(
-                    self.host,
-                    caps_native,
-                    self.session_native_res,
-                    self.session_max_res,
-                    self.session_display_hidpi,
-                    presets,
-                    self.host_hevc_available(),
-                    &self.codec_negotiator,
-                    self.hardware_media_active,
-                    self.still_refine.stream_epoch(),
-                    &self.adaptive_caps,
-                    capture_backend,
-                    self.window_mode.capabilities(),
-                ) {
-                    self.pending_display_tx.set_caps(cp);
-                }
-            } else {
-                self.active_display_id = prev_active;
-                self.session_native_res = prev_native;
-                self.session_max_res = prev_max;
-                self.auto_hidpi_active = prev_auto_hidpi;
-                self.session_display_hidpi = prev_display_hidpi;
-                self.host.update_caps_fps(prev_caps_fps);
-                self.host
-                    .set_capture_options(prev_active, self.shows_cursor);
-            }
+                ),
+                use_main_presets: target.is_main,
+                reset_audio_backoff: true,
+                heartbeat_after_reconfigure: false,
+                failure_policy: DisplaySwitchFailurePolicy::Rollback {
+                    emit_virtual_display_error: false,
+                },
+            });
         }
         if let Some(dp) = self.encode_displays_state(self.active_display_id) {
             self.pending_display_tx.push_transient(dp);
@@ -731,12 +818,6 @@ impl SessionLoopCtx<'_> {
                     .cloned()
                     .unwrap_or(vinfo);
                 self.virtual_display_hidpi.insert(resolved.id, hidpi);
-                let prev_active = self.active_display_id;
-                let prev_native = self.session_native_res;
-                let prev_max = self.session_max_res;
-                let prev_display_hidpi = self.session_display_hidpi;
-                let prev_caps_fps = self.host.caps().fps;
-                let prev_ceiling_key = self.current_compute_ceiling_key(self.host.active_codec());
                 let next_max_fps = self.query_display_max_fps(Some(resolved.id));
                 let vres = Resolution::new(resolved.width, resolved.height).to_even();
                 let next_max = if hidpi {
@@ -756,90 +837,28 @@ impl SessionLoopCtx<'_> {
                 };
                 let next_display_hidpi =
                     hidpi && next_max.width > vres.width && next_max.height > vres.height;
-                self.host
-                    .set_capture_options(Some(resolved.id), self.shows_cursor);
-                self.host.update_caps_fps(next_max_fps);
-                let prev_codec = self.host.active_codec();
-                let switch_res = if let Some(cur) = self.host.negotiated() {
-                    let target_fps = cur.fps.min(next_max_fps);
-                    self.heartbeat_watchdog();
-                    self.host
-                        .force_reconfigure_stream(
-                            vres.width,
-                            vres.height,
-                            Some(target_fps),
-                            Some(next_max),
-                            None,
-                        )
-                        .map(|_| ())
-                } else {
-                    Ok(())
-                };
-                match switch_res {
-                    Ok(()) => {
-                        self.deferred_set_stream = None;
-                        self.audio_mgr
-                            .reset_backoff_for_display_change(Instant::now());
-                        self.active_display_id = Some(resolved.id);
-                        self.session_native_res = vres;
-                        self.session_max_res = next_max;
-                        self.session_native_panel = None;
-                        self.session_display_hidpi = next_display_hidpi;
-                        self.auto_hidpi_active = false;
-                        let _ = self.handle_codec_fallback_hidpi(prev_codec, false, vres, next_max);
-                        self.reset_compute_bwe_for_change(Some(prev_ceiling_key), true);
-                        self.host.set_injector_screen_bounds(
-                            resolved.origin_x,
-                            resolved.origin_y,
-                            resolved.width,
-                            resolved.height,
-                        );
-                        let presets = display_ctrl::build_resolution_presets(
-                            vres.width,
-                            vres.height,
-                            self.session_max_res.width,
-                            self.session_max_res.height,
-                        );
-                        if let Some(n) = self.host.negotiated() {
-                            self.still_refine.on_stream_reset(n.width, n.height);
-                        }
-                        let capture_backend = self.current_capture_backend();
-                        if let Some(cp) = encode_host_display_caps(
-                            self.host,
-                            vres,
-                            self.session_native_res,
-                            self.session_max_res,
-                            self.session_display_hidpi,
-                            presets,
-                            self.host_hevc_available(),
-                            &self.codec_negotiator,
-                            self.hardware_media_active,
-                            self.still_refine.stream_epoch(),
-                            &self.adaptive_caps,
-                            capture_backend,
-                            self.window_mode.capabilities(),
-                        ) {
-                            self.pending_display_tx.set_caps(cp);
-                        }
-                    }
-                    Err(err) => {
-                        eprintln!("[rc-ui-host] 切换至虚拟屏失败（回滚）: {err}");
-                        self.active_display_id = prev_active;
-                        self.session_native_res = prev_native;
-                        self.session_max_res = prev_max;
-                        self.session_display_hidpi = prev_display_hidpi;
-                        self.host.update_caps_fps(prev_caps_fps);
-                        self.host
-                            .set_capture_options(prev_active, self.shows_cursor);
-                        if let Some(ep) = display_ctrl::encode_display_ctrl(
-                            &DisplayControlMsg::VirtualDisplayError {
-                                message: format!("虚拟屏已创建但切换采集失败：{err}"),
-                            },
-                        ) {
-                            self.pending_display_tx.push_transient(ep);
-                        }
-                    }
-                }
+                self.apply_display_switch_tx(DisplaySwitchTx {
+                    next_active: Some(resolved.id),
+                    next_max_fps,
+                    disp_res: vres,
+                    next_max,
+                    next_auto_hidpi: false,
+                    next_display_hidpi,
+                    next_native_panel: None,
+                    main_display_id: MainDisplayIdUpdate::Keep,
+                    injector_bounds: (
+                        resolved.origin_x,
+                        resolved.origin_y,
+                        resolved.width,
+                        resolved.height,
+                    ),
+                    use_main_presets: false,
+                    reset_audio_backoff: true,
+                    heartbeat_after_reconfigure: false,
+                    failure_policy: DisplaySwitchFailurePolicy::Rollback {
+                        emit_virtual_display_error: true,
+                    },
+                });
                 if let Some(dp) = self.encode_displays_state(self.active_display_id) {
                     self.pending_display_tx.push_transient(dp);
                 }
@@ -927,12 +946,7 @@ impl SessionLoopCtx<'_> {
                 self.hw_cleanup.virtual_display_count.saturating_sub(1);
         }
         if removed && was_active {
-            self.deferred_set_stream = None;
-            let prev_ceiling_key = self.current_compute_ceiling_key(self.host.active_codec());
             let next_max_fps = self.query_display_max_fps(None);
-            self.active_display_id = None;
-            self.host.set_capture_options(None, self.shows_cursor);
-            self.host.update_caps_fps(next_max_fps);
             #[cfg(test)]
             let ((main_native, main_max), next_auto_hidpi) = match self.media_override {
                 Some(ref ov) => (
@@ -960,11 +974,7 @@ impl SessionLoopCtx<'_> {
                 ),
                 self.prefer_hardware && self.hardware_video_active,
             );
-            let caps_native = self.original_native_res.unwrap_or(main_native);
-            self.session_native_res = main_native;
-            self.session_max_res = main_max;
-            self.auto_hidpi_active = next_auto_hidpi;
-            self.session_display_hidpi = next_auto_hidpi
+            let next_display_hidpi = next_auto_hidpi
                 && main_max.width > main_native.width
                 && main_max.height > main_native.height;
             let (main_id, main_origin) = self
@@ -973,74 +983,33 @@ impl SessionLoopCtx<'_> {
                 .find(|d| d.is_main)
                 .map(|d| (Some(d.id), (d.origin_x, d.origin_y)))
                 .unwrap_or((None, (0.0, 0.0)));
+            // 先写回主屏 ID，确保 main_id == None 时 display_native_resolution_for 不回落查询旧主屏。
             self.session_main_display_id = main_id;
-            self.session_native_panel = if next_auto_hidpi {
+            let next_native_panel = if next_auto_hidpi {
                 self.display_native_resolution_for(main_id)
             } else {
                 None
             };
-            self.host.set_injector_screen_bounds(
-                main_origin.0,
-                main_origin.1,
-                main_native.width,
-                main_native.height,
-            );
-            if let Some(cur) = self.host.negotiated() {
-                let prev_codec = self.host.active_codec();
-                let target_fps = cur.fps.min(next_max_fps);
-                let target_stream_res = if next_auto_hidpi {
-                    self.compute_session_hidpi_target(
-                        main_native,
-                        Some(self.session_max_res),
-                        target_fps,
-                        prev_codec,
-                    )
-                } else {
-                    main_native
-                };
-                self.heartbeat_watchdog();
-                let _ = self.host.force_reconfigure_stream(
-                    target_stream_res.width,
-                    target_stream_res.height,
-                    Some(target_fps),
-                    Some(self.session_max_res),
-                    None,
-                );
-                self.heartbeat_watchdog();
-                let _ = self.handle_codec_fallback_hidpi(
-                    prev_codec,
-                    next_auto_hidpi,
-                    main_native,
-                    self.session_max_res,
-                );
-            }
-            self.reset_compute_bwe_for_change(Some(prev_ceiling_key), true);
-            let presets = build_hardware_display_presets(
-                self.prefer_hardware,
-                self.hardware_video_active,
-                Some(caps_native),
-            );
-            if let Some(n) = self.host.negotiated() {
-                self.still_refine.on_stream_reset(n.width, n.height);
-            }
-            let capture_backend = self.current_capture_backend();
-            if let Some(cp) = encode_host_display_caps(
-                self.host,
-                caps_native,
-                self.session_native_res,
-                self.session_max_res,
-                self.session_display_hidpi,
-                presets,
-                self.host_hevc_available(),
-                &self.codec_negotiator,
-                self.hardware_media_active,
-                self.still_refine.stream_epoch(),
-                &self.adaptive_caps,
-                capture_backend,
-                self.window_mode.capabilities(),
-            ) {
-                self.pending_display_tx.set_caps(cp);
-            }
+            self.apply_display_switch_tx(DisplaySwitchTx {
+                next_active: None,
+                next_max_fps,
+                disp_res: main_native,
+                next_max: main_max,
+                next_auto_hidpi,
+                next_display_hidpi,
+                next_native_panel,
+                main_display_id: MainDisplayIdUpdate::Keep,
+                injector_bounds: (
+                    main_origin.0,
+                    main_origin.1,
+                    main_native.width,
+                    main_native.height,
+                ),
+                use_main_presets: true,
+                reset_audio_backoff: false,
+                heartbeat_after_reconfigure: true,
+                failure_policy: DisplaySwitchFailurePolicy::NoRollback,
+            });
         }
         if let Some(dp) = self.encode_displays_state(self.active_display_id) {
             self.pending_display_tx.push_transient(dp);
