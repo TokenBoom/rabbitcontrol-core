@@ -156,6 +156,10 @@ pub struct ClipboardChannel {
     pending: Option<String>,
     /// 最近一次产出 `SendToPeer` 的会话时刻（微秒）；`None` 表示尚未发过。
     last_sent_us: Option<u64>,
+    /// `change_count()` 最小轮询间隔（微秒）；默认 `0`（不节流，兼容虚拟时钟/零时钟单测）。
+    min_poll_interval_us: u64,
+    /// 最近一次放行执行 `backend.change_count()` 的会话时刻（微秒）；`None` 表示未轮询或已重置纪元。
+    last_poll_us: Option<u64>,
     stats: ClipboardStats,
 }
 
@@ -168,8 +172,20 @@ impl ClipboardChannel {
             last_written: None,
             pending: None,
             last_sent_us: None,
+            min_poll_interval_us: 0,
+            last_poll_us: None,
             stats: ClipboardStats::default(),
         }
+    }
+
+    /// 设置平台后端 `change_count()` 最小轮询间隔（微秒）；`0` 表示每拍轮询。
+    pub fn set_min_poll_interval_us(&mut self, us: u64) {
+        self.min_poll_interval_us = us;
+    }
+
+    /// 返回当前配置的 `change_count()` 最小轮询间隔（微秒）。
+    pub fn min_poll_interval_us(&self) -> u64 {
+        self.min_poll_interval_us
     }
 
     /// 判断 `now_us` 相对上次外发是否已过节流窗口（首次发送恒为 `true`）。
@@ -198,44 +214,57 @@ impl ClipboardChannel {
         backend: &mut dyn ClipboardBackend,
         now_us: u64,
     ) -> Result<ClipboardAction> {
-        let count = backend.change_count()?;
-        if backend.take_external_invalidation() {
-            self.last_written = None;
-        }
-        let Some(prev) = self.last_count else {
-            self.last_count = Some(count);
-            return Ok(ClipboardAction::Idle);
+        let should_poll_backend = if self.min_poll_interval_us > 0 && self.last_count.is_some() {
+            match self.last_poll_us {
+                // `now_us < last` 视为 32 位时钟回绕或重锚，立即放行防止节流卡死。
+                Some(last) if now_us >= last && now_us - last < self.min_poll_interval_us => false,
+                _ => true,
+            }
+        } else {
+            true
         };
 
-        if count != prev {
-            let maybe_text = backend.read_text()?;
-            self.last_count = Some(count);
+        if should_poll_backend {
+            self.last_poll_us = Some(now_us);
+            let count = backend.change_count()?;
+            if backend.take_external_invalidation() {
+                self.last_written = None;
+            }
+            let Some(prev) = self.last_count else {
+                self.last_count = Some(count);
+                return Ok(ClipboardAction::Idle);
+            };
 
-            match maybe_text {
-                None => {
-                    self.last_written = None;
-                    self.stats.non_text_dropped += 1;
-                }
-                Some(text) => {
-                    if self.last_written.as_deref() == Some(text.as_str()) {
-                        self.stats.echo_suppressed += 1;
-                    } else if text.len() > self.cfg.max_text_bytes {
+            if count != prev {
+                let maybe_text = backend.read_text()?;
+                self.last_count = Some(count);
+
+                match maybe_text {
+                    None => {
                         self.last_written = None;
-                        self.stats.oversize_dropped += 1;
-                    } else {
-                        // 本机出现了与 last_written 不同的新文本，清除旧回声基准，
-                        // 以免后续对端再次发送旧值时被误判为重复而跳过写入。
-                        self.last_written = None;
-                        if self.window_elapsed(now_us) {
-                            if self.pending.take().is_some() {
+                        self.stats.non_text_dropped += 1;
+                    }
+                    Some(text) => {
+                        if self.last_written.as_deref() == Some(text.as_str()) {
+                            self.stats.echo_suppressed += 1;
+                        } else if text.len() > self.cfg.max_text_bytes {
+                            self.last_written = None;
+                            self.stats.oversize_dropped += 1;
+                        } else {
+                            // 本机出现了与 last_written 不同的新文本，清除旧回声基准，
+                            // 以免后续对端再次发送旧值时被误判为重复而跳过写入。
+                            self.last_written = None;
+                            if self.window_elapsed(now_us) {
+                                if self.pending.take().is_some() {
+                                    self.stats.coalesced += 1;
+                                }
+                                self.last_sent_us = Some(now_us);
+                                self.stats.sent += 1;
+                                return Ok(ClipboardAction::SendToPeer(text));
+                            }
+                            if self.pending.replace(text).is_some() {
                                 self.stats.coalesced += 1;
                             }
-                            self.last_sent_us = Some(now_us);
-                            self.stats.sent += 1;
-                            return Ok(ClipboardAction::SendToPeer(text));
-                        }
-                        if self.pending.replace(text).is_some() {
-                            self.stats.coalesced += 1;
                         }
                     }
                 }
@@ -281,16 +310,18 @@ impl ClipboardChannel {
     }
 
     /// 重置纪元态（基线 `last_count`、回声基准 `last_written`、挂起槽 `pending`、
-    /// 节流时间戳 `last_sent_us`），保留累计 [`ClipboardStats`]。
+    /// 节流时间戳 `last_sent_us` 与轮询时间戳 `last_poll_us`），保留累计 [`ClipboardStats`]
+    /// 及配置项 `min_poll_interval_us`。
     ///
     /// 在新会话落成、重连恢复或时钟纪元归零时调用，避免跨纪元复用旧的
     /// `last_sent_us`（时钟归零后 `now_us.saturating_sub(last)` 恒为 0 导致节流卡死）
-    /// 或断线前的变更计数与回声基准（H6）。
+    /// 或断线前的变更计数与回声基准（H6），并保证首拍重锚基线不受轮询间隔阻挡。
     pub fn reset_epoch(&mut self) {
         self.last_count = None;
         self.last_written = None;
         self.pending = None;
         self.last_sent_us = None;
+        self.last_poll_us = None;
     }
 
     /// 返回当前统计快照。
@@ -300,342 +331,5 @@ impl ClipboardChannel {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::testkit::FakeClipboard;
-
-    /// B4/CB4 确定性证明：基线拍之后首次变更**当拍**即产 `SendToPeer`（零节流延迟）。
-    #[test]
-    fn first_change_sends_immediately() {
-        let mut ch = ClipboardChannel::new(ClipboardConfig::default());
-        let mut cb = FakeClipboard::new();
-
-        // 首拍建立基线
-        assert_eq!(
-            ch.pump_local(&mut cb, 0).expect("baseline"),
-            ClipboardAction::Idle
-        );
-
-        // 本地复制后当拍即发
-        cb.simulate_local_copy(Some("hello"));
-        assert_eq!(
-            ch.pump_local(&mut cb, 1_000).expect("first change"),
-            ClipboardAction::SendToPeer("hello".to_string())
-        );
-        assert_eq!(ch.stats().sent, 1);
-        assert_eq!(ch.stats().coalesced, 0);
-    }
-
-    /// CB6：首拍只记基线返回 Idle；无变更连推多拍全 Idle、stats 全零。
-    #[test]
-    fn initial_baseline_does_not_send() {
-        let mut ch = ClipboardChannel::new(ClipboardConfig::default());
-        let mut cb = FakeClipboard::new();
-        // 连接前剪贴板已有敏感内容
-        cb.simulate_local_copy(Some("pre-existing-password"));
-
-        assert_eq!(
-            ch.pump_local(&mut cb, 0).expect("baseline"),
-            ClipboardAction::Idle
-        );
-        for t in [10_000, 100_000, 500_000, 1_000_000] {
-            assert_eq!(
-                ch.pump_local(&mut cb, t).expect("idle"),
-                ClipboardAction::Idle
-            );
-        }
-        assert_eq!(ch.stats(), ClipboardStats::default());
-    }
-
-    /// 100ms 窗口内 3 次变更 → 到期冲刷恰 1 条、内容 = 第 3 次；coalesced = 2。
-    #[test]
-    fn changes_within_window_coalesce_to_latest() {
-        let mut ch = ClipboardChannel::new(ClipboardConfig::default());
-        let mut cb = FakeClipboard::new();
-
-        // 基线 + 启动窗口的首发
-        assert_eq!(ch.pump_local(&mut cb, 0).unwrap(), ClipboardAction::Idle);
-        cb.simulate_local_copy(Some("init"));
-        assert_eq!(
-            ch.pump_local(&mut cb, 10_000).unwrap(),
-            ClipboardAction::SendToPeer("init".to_string())
-        );
-
-        // 100ms 窗口内（10_000..110_000）连续 3 次变更
-        cb.simulate_local_copy(Some("first"));
-        assert_eq!(
-            ch.pump_local(&mut cb, 20_000).unwrap(),
-            ClipboardAction::Idle
-        );
-
-        cb.simulate_local_copy(Some("second"));
-        assert_eq!(
-            ch.pump_local(&mut cb, 50_000).unwrap(),
-            ClipboardAction::Idle
-        );
-
-        cb.simulate_local_copy(Some("third"));
-        assert_eq!(
-            ch.pump_local(&mut cb, 80_000).unwrap(),
-            ClipboardAction::Idle
-        );
-
-        // 窗口到期（110_000）：冲刷恰 1 条且为第 3 次
-        assert_eq!(
-            ch.pump_local(&mut cb, 110_000).unwrap(),
-            ClipboardAction::SendToPeer("third".to_string())
-        );
-        // 后续无再发
-        assert_eq!(
-            ch.pump_local(&mut cb, 250_000).unwrap(),
-            ClipboardAction::Idle
-        );
-
-        assert_eq!(ch.stats().sent, 2);
-        assert_eq!(ch.stats().coalesced, 2);
-    }
-
-    /// 窗口内冲刷不发生（对端零消息）；窗口过后的第一拍恰冲刷一条。
-    #[test]
-    fn pending_flushes_only_after_window() {
-        let mut ch = ClipboardChannel::new(ClipboardConfig::default());
-        let mut cb = FakeClipboard::new();
-
-        assert_eq!(ch.pump_local(&mut cb, 0).unwrap(), ClipboardAction::Idle);
-        cb.simulate_local_copy(Some("a"));
-        assert_eq!(
-            ch.pump_local(&mut cb, 1_000).unwrap(),
-            ClipboardAction::SendToPeer("a".to_string())
-        );
-
-        cb.simulate_local_copy(Some("b"));
-        // 窗口内多次泵均不冲刷
-        for t in [2_000, 50_000, 100_999] {
-            assert_eq!(ch.pump_local(&mut cb, t).unwrap(), ClipboardAction::Idle);
-        }
-        assert_eq!(ch.stats().sent, 1);
-
-        // 窗口过后第一拍（1_000 + 100_000 = 101_000）恰冲刷一条
-        assert_eq!(
-            ch.pump_local(&mut cb, 101_000).unwrap(),
-            ClipboardAction::SendToPeer("b".to_string())
-        );
-        assert_eq!(ch.stats().sent, 2);
-        assert_eq!(
-            ch.pump_local(&mut cb, 200_000).unwrap(),
-            ClipboardAction::Idle
-        );
-    }
-
-    /// CB5：`on_peer_text` 写入后 `pump_local` 观测到变更计数递增 → Idle、`echo_suppressed +1`、零外发。
-    #[test]
-    fn own_write_echo_is_suppressed() {
-        let mut ch = ClipboardChannel::new(ClipboardConfig::default());
-        let mut cb = FakeClipboard::new();
-
-        assert_eq!(ch.pump_local(&mut cb, 0).unwrap(), ClipboardAction::Idle);
-
-        assert_eq!(
-            ch.on_peer_text(&mut cb, "from-peer").unwrap(),
-            ClipboardAction::WrittenLocal("from-peer".to_string())
-        );
-        assert_eq!(cb.writes(), &["from-peer"]);
-
-        // write_text 递增了 change_count，下一拍必须判为回声抑制
-        assert_eq!(
-            ch.pump_local(&mut cb, 10_000).unwrap(),
-            ClipboardAction::Idle
-        );
-        assert_eq!(ch.stats().sent, 0);
-        assert_eq!(ch.stats().received, 1);
-        assert_eq!(ch.stats().echo_suppressed, 1);
-    }
-
-    /// 用户再复制与 `last_written` 相同文本 → 抑制（对端已有同值，信息无损）。
-    #[test]
-    fn identical_local_copy_is_suppressed() {
-        let mut ch = ClipboardChannel::new(ClipboardConfig::default());
-        let mut cb = FakeClipboard::new();
-
-        assert_eq!(ch.pump_local(&mut cb, 0).unwrap(), ClipboardAction::Idle);
-        assert_eq!(
-            ch.on_peer_text(&mut cb, "same").unwrap(),
-            ClipboardAction::WrittenLocal("same".to_string())
-        );
-        // 吸收 write_text 的首次回声
-        assert_eq!(
-            ch.pump_local(&mut cb, 10_000).unwrap(),
-            ClipboardAction::Idle
-        );
-        assert_eq!(ch.stats().echo_suppressed, 1);
-
-        // 用户再次本地复制同一文本
-        cb.simulate_local_copy(Some("same"));
-        assert_eq!(
-            ch.pump_local(&mut cb, 500_000).unwrap(),
-            ClipboardAction::Idle
-        );
-        assert_eq!(ch.stats().sent, 0);
-        assert_eq!(ch.stats().echo_suppressed, 2);
-    }
-
-    /// 挂起 `"old"` 期间收到对端 `"new"` → `superseded_local +1`，此后任何拍都不再发出 `"old"`。
-    #[test]
-    fn incoming_notify_discards_pending() {
-        let mut ch = ClipboardChannel::new(ClipboardConfig::default());
-        let mut cb = FakeClipboard::new();
-
-        assert_eq!(ch.pump_local(&mut cb, 0).unwrap(), ClipboardAction::Idle);
-        cb.simulate_local_copy(Some("start"));
-        assert_eq!(
-            ch.pump_local(&mut cb, 1_000).unwrap(),
-            ClipboardAction::SendToPeer("start".to_string())
-        );
-
-        // 窗口内本地变更进入 pending
-        cb.simulate_local_copy(Some("old"));
-        assert_eq!(
-            ch.pump_local(&mut cb, 20_000).unwrap(),
-            ClipboardAction::Idle
-        );
-
-        // 对端通知到达：写入 "new" 并作废 pending("old")
-        assert_eq!(
-            ch.on_peer_text(&mut cb, "new").unwrap(),
-            ClipboardAction::WrittenLocal("new".to_string())
-        );
-        assert_eq!(ch.stats().superseded_local, 1);
-
-        // 窗口过后多拍均不再发出 "old"
-        for t in [120_000, 300_000, 1_000_000] {
-            assert_eq!(ch.pump_local(&mut cb, t).unwrap(), ClipboardAction::Idle);
-        }
-        assert_eq!(ch.stats().sent, 1);
-        assert_eq!(ch.stats().echo_suppressed, 1);
-    }
-
-    /// CB3：70KB → 无 Send、`oversize_dropped +1`、绝不截断。
-    #[test]
-    fn oversize_text_dropped_not_truncated() {
-        let mut ch = ClipboardChannel::new(ClipboardConfig::default());
-        let mut cb = FakeClipboard::new();
-
-        assert_eq!(ch.pump_local(&mut cb, 0).unwrap(), ClipboardAction::Idle);
-
-        // 70KB 多字节中文字符串（约 70_000 字节 > 65535）
-        let huge = "中".repeat(24_000); // 72_000 bytes
-        assert!(huge.len() > MAX_CLIPBOARD_TEXT_BYTES);
-        cb.simulate_local_copy(Some(&huge));
-
-        assert_eq!(
-            ch.pump_local(&mut cb, 10_000).unwrap(),
-            ClipboardAction::Idle
-        );
-        assert_eq!(
-            ch.pump_local(&mut cb, 500_000).unwrap(),
-            ClipboardAction::Idle
-        );
-        assert_eq!(ch.stats().sent, 0);
-        assert_eq!(ch.stats().oversize_dropped, 1);
-    }
-
-    /// `read_text = None`（复制图片等非文本）→ 不发、`non_text_dropped +1`。
-    #[test]
-    fn non_text_change_not_synced() {
-        let mut ch = ClipboardChannel::new(ClipboardConfig::default());
-        let mut cb = FakeClipboard::new();
-
-        assert_eq!(ch.pump_local(&mut cb, 0).unwrap(), ClipboardAction::Idle);
-
-        cb.simulate_local_copy(None);
-        assert_eq!(
-            ch.pump_local(&mut cb, 10_000).unwrap(),
-            ClipboardAction::Idle
-        );
-        assert_eq!(ch.stats().sent, 0);
-        assert_eq!(ch.stats().non_text_dropped, 1);
-    }
-
-    /// `Some("")` → 发送空文本（线 len=0），对端 `write_text("")` 被调用。
-    #[test]
-    fn empty_text_syncs_clear() {
-        let mut sender = ClipboardChannel::new(ClipboardConfig::default());
-        let mut receiver = ClipboardChannel::new(ClipboardConfig::default());
-        let mut cb_a = FakeClipboard::new();
-        let mut cb_b = FakeClipboard::new();
-
-        assert_eq!(
-            sender.pump_local(&mut cb_a, 0).unwrap(),
-            ClipboardAction::Idle
-        );
-        cb_a.simulate_local_copy(Some(""));
-
-        let action = sender.pump_local(&mut cb_a, 10_000).unwrap();
-        assert_eq!(action, ClipboardAction::SendToPeer(String::new()));
-
-        let rx_action = receiver.on_peer_text(&mut cb_b, "").unwrap();
-        assert_eq!(rx_action, ClipboardAction::WrittenLocal(String::new()));
-        assert_eq!(cb_b.writes(), &[String::new()]);
-    }
-
-    /// 对端连发两条相同文本 → 第二条不写本机（`writes` 长度不变）。
-    #[test]
-    fn inbound_identical_text_skips_write() {
-        let mut ch = ClipboardChannel::new(ClipboardConfig::default());
-        let mut cb = FakeClipboard::new();
-
-        assert_eq!(
-            ch.on_peer_text(&mut cb, "dup").unwrap(),
-            ClipboardAction::WrittenLocal("dup".to_string())
-        );
-        assert_eq!(cb.writes().len(), 1);
-        assert_eq!(ch.stats().received, 1);
-
-        assert_eq!(
-            ch.on_peer_text(&mut cb, "dup").unwrap(),
-            ClipboardAction::Idle
-        );
-        assert_eq!(cb.writes().len(), 1);
-        assert_eq!(ch.stats().received, 1);
-    }
-
-    /// H6 回归：时钟纪元归零后调用 `reset_epoch()` 清除旧纪元 `last_sent_us` /
-    /// `last_count` / `last_written` / `pending` 且保留统计；新纪元从 0 起算不卡死节流。
-    #[test]
-    fn reset_epoch_allows_sync_after_clock_reset_and_preserves_stats() {
-        let mut ch = ClipboardChannel::new(ClipboardConfig::default());
-        let mut cb = FakeClipboard::new();
-
-        // 旧纪元高位时刻发送一条文本，再塞一条窗口内挂起文本
-        assert_eq!(
-            ch.pump_local(&mut cb, 4_000_000_000).unwrap(),
-            ClipboardAction::Idle
-        );
-        cb.simulate_local_copy(Some("old-epoch"));
-        assert_eq!(
-            ch.pump_local(&mut cb, 4_000_010_000).unwrap(),
-            ClipboardAction::SendToPeer("old-epoch".to_string())
-        );
-        cb.simulate_local_copy(Some("pending-old"));
-        assert_eq!(
-            ch.pump_local(&mut cb, 4_000_020_000).unwrap(),
-            ClipboardAction::Idle
-        );
-        assert_eq!(ch.stats().sent, 1);
-
-        // 重置纪元态并把会话钟归零到 0
-        ch.reset_epoch();
-        assert_eq!(ch.stats().sent, 1, "reset_epoch 保留累计统计");
-
-        // 新纪元首拍记录基线（不把旧挂起/既有内容外发）
-        assert_eq!(ch.pump_local(&mut cb, 0).unwrap(), ClipboardAction::Idle);
-
-        // 新纪元本地变更在 t=1_000 立即 leading-edge 外发（不会被旧 last_sent_us 卡死）
-        cb.simulate_local_copy(Some("new-epoch"));
-        assert_eq!(
-            ch.pump_local(&mut cb, 1_000).unwrap(),
-            ClipboardAction::SendToPeer("new-epoch".to_string())
-        );
-        assert_eq!(ch.stats().sent, 2);
-    }
-}
+#[path = "clipboard_tests.rs"]
+mod tests;

@@ -322,6 +322,15 @@ impl HostSession {
         self.clipboard = Some((ClipboardChannel::new(ClipboardConfig::default()), backend));
     }
 
+    /// 设置剪贴板后端 `change_count()` 最小轮询间隔（微秒）；`0` 表示每拍轮询。
+    ///
+    /// 未启用剪贴板时为空操作；需在 [`Self::enable_clipboard`] 之后调用。
+    pub fn set_clipboard_min_poll_interval_us(&mut self, us: u64) {
+        if let Some((channel, _)) = self.clipboard.as_mut() {
+            channel.set_min_poll_interval_us(us);
+        }
+    }
+
     /// 重置剪贴板通道的会话纪元态（保留后端与累计统计，H6）。
     ///
     /// 在新会话落成、重连恢复或驱动器时钟归零时调用，清除旧纪元的变更计数基线、

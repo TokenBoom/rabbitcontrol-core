@@ -351,6 +351,8 @@ impl ConnectEnv<'_> {
                 Arc::clone(&self.live_watch_only),
                 self.cfg.clipboard_outbound_gate.clone(),
             )));
+            // 50ms = 20Hz，与 macOS 后台剪贴板线程对齐，远低于 B4 <200ms 预算（Issue #42）。
+            client.set_clipboard_min_poll_interval_us(50_000);
         }
 
         match client.handshake() {
@@ -566,6 +568,8 @@ fn connect_direct_ip_session(
             Arc::clone(&env.live_watch_only),
             cfg.clipboard_outbound_gate.clone(),
         )));
+        // 50ms = 20Hz，与 macOS 后台剪贴板线程对齐，远低于 B4 <200ms 预算（Issue #42）。
+        client.set_clipboard_min_poll_interval_us(50_000);
     }
 
     // ── 自定义 connect 工厂：每次建连/重连均丢弃旧端点并按目标地址族重新绑定 `[::]:0` / `0.0.0.0:0`（避免切网后旧 UDP 套接字失效） ──

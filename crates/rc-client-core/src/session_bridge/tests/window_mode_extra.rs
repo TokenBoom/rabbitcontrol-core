@@ -652,3 +652,89 @@ fn paused_window_mode_syncs_codec_pref_on_active_windows_and_reopen_after_close(
     assert!(caps3_idx < open3_idx);
     assert!(!state.pending_codec_pref_sync);
 }
+
+/// Issue #42 回归：控制端 `tick_streaming()` 每拍仅通过 `ClientSession::post_poll_tick`
+/// 调用 1 次 `change_count()`（不再在 `tick.rs` 顶部冗余双调），且透传
+/// `set_clipboard_min_poll_interval_us(50_000)` 生效。
+#[test]
+fn controller_tick_streaming_polls_clipboard_change_count_once_per_tick() {
+    use crate::session_bridge::clipboard_gate::ToggleableClipboardBackend;
+
+    struct CountingBackend {
+        calls: Arc<std::sync::atomic::AtomicU64>,
+        count: Arc<std::sync::atomic::AtomicU64>,
+        text: Arc<Mutex<String>>,
+    }
+
+    impl rc_session::ClipboardBackend for CountingBackend {
+        fn change_count(&mut self) -> rc_types::Result<u64> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            Ok(self.count.load(Ordering::Acquire))
+        }
+        fn read_text(&mut self) -> rc_types::Result<Option<String>> {
+            Ok(Some(self.text.lock().unwrap().clone()))
+        }
+        fn write_text(&mut self, text: &str) -> rc_types::Result<()> {
+            *self.text.lock().unwrap() = text.to_string();
+            self.count.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+
+    let (mut state, transport, _updates, _window_shared, watch_only) =
+        make_test_session_loop(false, false);
+    let calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let count = Arc::new(std::sync::atomic::AtomicU64::new(1));
+    let text = Arc::new(Mutex::new("init".to_string()));
+    state.clipboard_enabled_flag.store(true, Ordering::Release);
+    state
+        .client
+        .enable_clipboard(Box::new(ToggleableClipboardBackend::new(
+            Box::new(CountingBackend {
+                calls: Arc::clone(&calls),
+                count: Arc::clone(&count),
+                text: Arc::clone(&text),
+            }),
+            Arc::clone(&state.clipboard_enabled_flag),
+            Arc::clone(&watch_only),
+        )));
+
+    // 1) 默认 min_poll_interval_us == 0：每拍恰好调用 1 次 change_count()（绝非 2 次）。
+    for tick_idx in 1u64..=5 {
+        *state.clock_anchor.lock().unwrap() -= Duration::from_millis(16);
+        let _ = state.tick_streaming();
+        assert_eq!(
+            calls.load(Ordering::Acquire),
+            tick_idx,
+            "第 {tick_idx} 拍 tick_streaming 应仅调用 1 次 change_count()"
+        );
+    }
+
+    // 2) 开启 50ms 最小轮询间隔后，16ms 步进连跑 10 拍（约 160ms）调用次数显著受控，
+    //    且本地复制依然正常外发 ClipboardNotify。
+    state.client.set_clipboard_min_poll_interval_us(50_000);
+    let calls_before = calls.load(Ordering::Acquire);
+    transport.sent_reliable.lock().unwrap().clear();
+    *text.lock().unwrap() = "copied-during-throttled-ticks".to_string();
+    count.store(2, Ordering::Release);
+    for _ in 0..10 {
+        *state.clock_anchor.lock().unwrap() -= Duration::from_millis(16);
+        let _ = state.tick_streaming();
+    }
+    let delta_calls = calls.load(Ordering::Acquire) - calls_before;
+    assert!(
+        delta_calls <= 4,
+        "50ms 节流下 10 拍（160ms）最多放行 4 次 change_count()，实测 {delta_calls}"
+    );
+    let outbound: Vec<String> = transport
+        .sent_reliable
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|raw| match ControlMessage::decode(raw) {
+            Ok(ControlMessage::ClipboardNotify { text }) => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(outbound, vec!["copied-during-throttled-ticks".to_string()]);
+}

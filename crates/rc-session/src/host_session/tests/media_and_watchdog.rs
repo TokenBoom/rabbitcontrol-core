@@ -38,6 +38,55 @@ fn host_reset_clipboard_epoch_on_reconnect_allows_sync_after_clock_reset() {
     host.close(ByeReason::Normal).expect("close");
 }
 
+/// Issue #42 回归：`HostSession::set_clipboard_min_poll_interval_us` 正确透传至
+/// `ClipboardChannel`，60fps 1 秒（60 拍）内对 `change_count()` 的调用严格 `<= 21`。
+#[test]
+fn host_clipboard_min_poll_interval_throttles_change_count() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct CountingSharedClipboard {
+        inner: crate::testkit::SharedFakeClipboard,
+        calls: Arc<AtomicU64>,
+    }
+
+    impl crate::ClipboardBackend for CountingSharedClipboard {
+        fn change_count(&mut self) -> rc_types::Result<u64> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            self.inner.change_count()
+        }
+        fn read_text(&mut self) -> rc_types::Result<Option<String>> {
+            self.inner.read_text()
+        }
+        fn write_text(&mut self, text: &str) -> rc_types::Result<()> {
+            self.inner.write_text(text)
+        }
+    }
+
+    let (inj, _) = RecordingInjector::new();
+    let (mut host, _handle) = handshaken(Box::new(inj), caps());
+    let shared = crate::testkit::SharedFakeClipboard::new();
+    let calls = Arc::new(AtomicU64::new(0));
+    host.enable_clipboard(Box::new(CountingSharedClipboard {
+        inner: shared.clone(),
+        calls: Arc::clone(&calls),
+    }));
+    host.set_clipboard_min_poll_interval_us(50_000);
+
+    for frame in 0u64..60 {
+        if frame == 10 {
+            shared.simulate_local_copy(Some("host-copy"));
+        }
+        host.pump_clipboard(frame * 16_667).expect("pump");
+    }
+    assert!(
+        calls.load(Ordering::Acquire) <= 21,
+        "HostSession 50ms 节流下 60 拍调用 change_count() 应 <= 21，实测 {}",
+        calls.load(Ordering::Acquire)
+    );
+    assert_eq!(host.clipboard_stats().sent, 1);
+    host.close(ByeReason::Normal).expect("close");
+}
+
 #[test]
 fn host_reconfigure_stream_rebuilds_pipeline_and_continues_streaming() {
     use rc_capture::{DisplayInfo, FakeBackend, FakeBackendConfig, FakeContent};

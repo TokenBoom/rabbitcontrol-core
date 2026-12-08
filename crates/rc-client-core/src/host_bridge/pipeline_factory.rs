@@ -876,6 +876,8 @@ pub(super) fn build_host_session(
     if clipboard_enabled {
         if let Some(cb) = create_clipboard_backend(prefer_hardware) {
             host.enable_clipboard(cb);
+            // 50ms = 20Hz，与 macOS 后台剪贴板线程对齐，远低于 B4 <200ms 预算（Issue #42）。
+            host.set_clipboard_min_poll_interval_us(50_000);
         }
     }
 
@@ -982,6 +984,8 @@ pub(super) fn build_transport_host_session(
     if clipboard_enabled {
         if let Some(cb) = create_clipboard_backend(prefer_hardware) {
             host.enable_clipboard(cb);
+            // 50ms = 20Hz，与 macOS 后台剪贴板线程对齐，远低于 B4 <200ms 预算（Issue #42）。
+            host.set_clipboard_min_poll_interval_us(50_000);
         }
     }
 

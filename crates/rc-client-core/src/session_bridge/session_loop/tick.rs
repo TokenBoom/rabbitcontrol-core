@@ -70,11 +70,6 @@ impl SessionLoopState<'_> {
             self.sync_renderer_pacing_disabled();
         }
 
-        if self.clipboard_enabled_flag.load(Ordering::Acquire)
-            && !self.live_watch_only.load(Ordering::Acquire)
-        {
-            let _ = self.client.pump_clipboard(now_us);
-        }
         let budget = if self.last_busy {
             RUN_POLL_BUDGET
         } else {
