@@ -191,7 +191,7 @@ impl Drop for ZeroizingByteQueue {
 /// `zeroize_popped` 为 `true` 时在出队后擦除敏感帧缓冲（用于携带 `TerminalUnlockRequest` 的显示控制队列）。
 pub(in crate::session_bridge) fn flush_pending_tool_queue_checked<E>(
     pending: &mut VecDeque<Vec<u8>>,
-    mut send_fn: impl FnMut(Vec<u8>) -> Result<(), E>,
+    mut send_fn: impl FnMut(&[u8]) -> Result<(), E>,
     is_fatal_err: impl Fn(&E) -> bool,
 ) -> bool {
     flush_pending_tool_queue_impl(pending, false, &mut send_fn, &is_fatal_err)
@@ -199,7 +199,7 @@ pub(in crate::session_bridge) fn flush_pending_tool_queue_checked<E>(
 
 pub(in crate::session_bridge) fn flush_pending_display_tx_checked<E>(
     pending: &mut VecDeque<Vec<u8>>,
-    mut send_fn: impl FnMut(Vec<u8>) -> Result<(), E>,
+    mut send_fn: impl FnMut(&[u8]) -> Result<(), E>,
     is_fatal_err: impl Fn(&E) -> bool,
 ) -> bool {
     flush_pending_tool_queue_impl(pending, true, &mut send_fn, &is_fatal_err)
@@ -208,15 +208,14 @@ pub(in crate::session_bridge) fn flush_pending_display_tx_checked<E>(
 fn flush_pending_tool_queue_impl<E>(
     pending: &mut VecDeque<Vec<u8>>,
     zeroize_popped: bool,
-    send_fn: &mut impl FnMut(Vec<u8>) -> Result<(), E>,
+    send_fn: &mut impl FnMut(&[u8]) -> Result<(), E>,
     is_fatal_err: &impl Fn(&E) -> bool,
 ) -> bool {
     use zeroize::Zeroize;
 
     let mut sent_any = false;
     while let Some(front) = pending.front() {
-        let copy = front.clone();
-        match send_fn(copy) {
+        match send_fn(front.as_slice()) {
             Ok(()) => {
                 if let Some(mut popped) = pending.pop_front() {
                     if zeroize_popped {
@@ -242,7 +241,7 @@ fn flush_pending_tool_queue_impl<E>(
 /// 下一拍严格按 FIFO 顺序重试，绝不丢弃任何可靠工具帧。
 pub(in crate::session_bridge) fn flush_pending_tool_queue<E>(
     pending: &mut VecDeque<Vec<u8>>,
-    send_fn: impl FnMut(Vec<u8>) -> Result<(), E>,
+    send_fn: impl FnMut(&[u8]) -> Result<(), E>,
 ) -> bool {
     flush_pending_tool_queue_checked(pending, send_fn, |_| false)
 }

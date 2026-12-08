@@ -382,3 +382,53 @@ fn split_frame_panics_above_max_packets_per_frame() {
         1,
     );
 }
+
+#[test]
+fn split_frame_wire_bytes_exact_for_empty_single_and_multi_packet() {
+    let cases: &[(&[u8], usize, usize)] = &[
+        (&[], 1200, 1),              // 空载荷必须产出 1 个空末包
+        (b"single-packet", 1200, 1), // 单包
+        (&[0xABu8; 2400], 1200, 2),  // 整除多包
+        (&[0xCDu8; 2501], 1200, 3),  // 非整除多包
+    ];
+    for (idx_case, (payload, max_payload, expected_cnt)) in cases.iter().enumerate() {
+        let dgrams = split_frame_with_wire_seq_and_stream(
+            FrameSeq(100 + idx_case as u64),
+            FrameKind::Idr,
+            HeaderFlags(HeaderFlags::HEVC),
+            7,
+            Timestamp(123_456),
+            Timestamp(123_789),
+            9,
+            Some(0x2345),
+            payload,
+            *max_payload,
+        );
+        assert_eq!(dgrams.len(), *expected_cnt);
+
+        let mut reassembled = Vec::new();
+        for (i, dgram) in dgrams.iter().enumerate() {
+            let (hdr, body) = MediaHeader::parse_datagram(dgram).expect("valid datagram");
+            assert_eq!(hdr.frame_seq, FrameSeq(100 + idx_case as u64));
+            assert_eq!(hdr.capture_ts, Timestamp(123_456));
+            assert_eq!(hdr.encode_done_ts, Timestamp(123_789));
+            assert_eq!(hdr.packet_idx, i as u16);
+            assert_eq!(hdr.packet_cnt, *expected_cnt as u16);
+            assert_eq!(hdr.fec_group, 9);
+            assert_eq!(hdr.layer_id, 7);
+            assert_eq!(hdr.wire_seq, 0x2345);
+            assert!(hdr.flags.is_idr());
+            assert!(hdr.flags.is_hevc());
+            assert!(hdr.flags.has_wire_seq());
+            assert_eq!(hdr.flags.is_last(), i + 1 == *expected_cnt);
+            assert_eq!(hdr.payload_len as usize, body.len());
+
+            // 逐字节比对头部序列化布局
+            let mut expected_head = [0u8; HEADER_LEN];
+            hdr.write(&mut expected_head);
+            assert_eq!(&dgram[..HEADER_LEN], &expected_head);
+            reassembled.extend_from_slice(body);
+        }
+        assert_eq!(reassembled.as_slice(), *payload);
+    }
+}

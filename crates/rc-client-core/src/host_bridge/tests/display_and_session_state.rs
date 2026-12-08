@@ -1048,7 +1048,7 @@ fn host_display_ctrl_outbox_preserves_sticky_slots_under_burst_and_backpressure(
     assert!(outbox.flush(
         8,
         |frame| -> std::result::Result<(), &'static str> {
-            flushed.push(frame);
+            flushed.push(frame.to_vec());
             Ok(())
         },
         |_| false,

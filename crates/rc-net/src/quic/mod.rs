@@ -76,9 +76,9 @@ pub use endpoint::QuicEndpoint;
 use endpoint::ReliableStream;
 use tracker::ArrivalTracker;
 use workers::{
-    control_stream_reader, datagram_reader, ensure_reliable_len, pacer_worker, reliable_writer,
-    spawn_named, urgent_enqueue_error, urgent_stream_reader, urgent_writer, DatagramRxQueue,
-    Shared,
+    control_stream_reader, datagram_reader, ensure_reliable_len, frame_reliable_payload,
+    pacer_worker, reliable_writer, spawn_named, urgent_enqueue_error, urgent_stream_reader,
+    urgent_writer, DatagramRxQueue, Shared,
 };
 
 /// QUIC 包头 + 加密 + AEAD 的每包固定开销预算（字节）。
@@ -659,10 +659,11 @@ impl Transport for QuicTransport {
         let Some(tx) = self.reliable_tx.as_ref() else {
             return Err(Error::Network("reliable writer stopped".into()));
         };
+        let framed = frame_reliable_payload(data);
         self.shared
             .reliable_tx_queued
             .fetch_add(1, Ordering::AcqRel);
-        match tx.try_send(data.to_vec()) {
+        match tx.try_send(framed) {
             Ok(()) => Ok(()),
             Err(std::sync::mpsc::TrySendError::Full(_)) => {
                 self.shared
@@ -695,7 +696,8 @@ impl Transport for QuicTransport {
         let Some(tx) = self.urgent_tx.as_ref() else {
             return Err(Error::Network("urgent writer stopped".into()));
         };
-        tx.try_send(data.to_vec()).map_err(urgent_enqueue_error)
+        tx.try_send(frame_reliable_payload(data))
+            .map_err(urgent_enqueue_error)
     }
 
     fn poll(&mut self, timeout: Duration) -> Result<Vec<NetEvent>> {

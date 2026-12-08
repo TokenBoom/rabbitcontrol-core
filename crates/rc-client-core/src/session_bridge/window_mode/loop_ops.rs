@@ -513,7 +513,7 @@ impl SessionLoopState<'_> {
             if let Some(front) = self.window_mode.pending_window_drop_tx.front() {
                 match self
                     .client
-                    .send_tool_message(TOOL_CHANNEL_FILE, front.clone())
+                    .send_tool_message_slice(TOOL_CHANNEL_FILE, front)
                 {
                     Ok(()) => {
                         self.window_mode.pending_window_drop_tx.pop_front();
@@ -533,7 +533,7 @@ impl SessionLoopState<'_> {
             };
             match self
                 .client
-                .send_tool_message(TOOL_CHANNEL_FILE, frame.clone())
+                .send_tool_message_slice(TOOL_CHANNEL_FILE, &frame)
             {
                 Ok(()) => {
                     sent += 1;

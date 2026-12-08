@@ -633,9 +633,10 @@ impl Pacer {
             self.set_last_idr_frame_seq(incoming_layer, incoming_seq);
         } else if incoming_seq.is_some()
             && (self.last_idr_frame_seq_for(incoming_layer) == incoming_seq
-                || self.queue.iter().rev().any(|q| {
-                    q.is_idr && q.layer_id == incoming_layer && q.frame_seq == incoming_seq
-                }))
+                || (self.queued_idr_bytes_for_stream(incoming_layer) > 0
+                    && self.queue.iter().rev().any(|q| {
+                        q.is_idr && q.layer_id == incoming_layer && q.frame_seq == incoming_seq
+                    })))
         {
             pkt.is_idr = true;
         } else if incoming_seq.is_some() && self.last_idr_frame_seq_for(incoming_layer).is_some() {

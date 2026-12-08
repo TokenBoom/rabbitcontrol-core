@@ -441,6 +441,14 @@ impl HostSession {
     /// 仅 [`SessionState::Streaming`] 允许调用；校验 `channel` 在 `1..=5` 且
     /// `payload.len() <= MAX_TOOL_PAYLOAD_BYTES`。
     pub fn send_tool_message(&mut self, channel: u8, payload: Vec<u8>) -> Result<()> {
+        self.send_tool_message_slice(channel, &payload)
+    }
+
+    /// 零克隆借用发送一条工具复用消息（0x10，经 Stream A reliable 控制流写出）。
+    ///
+    /// 与 [`Self::send_tool_message`] 语义、校验、关键控制让渡及线格式 100% 一致，
+    /// 适用于背压重试队列直接借用队首切片发送，避免 256 KiB 级帧克隆。
+    pub fn send_tool_message_slice(&mut self, channel: u8, payload: &[u8]) -> Result<()> {
         match self.state {
             SessionState::Streaming => {}
             other => {
@@ -452,9 +460,8 @@ impl HostSession {
         if self.has_pending_critical_control() {
             return Err(Error::would_block("session critical control pending"));
         }
-        let msg = ControlMessage::tool_channel(channel, payload)?;
         let mut buf = Vec::new();
-        msg.encode(&mut buf);
+        ControlMessage::encode_tool_channel_slice(channel, payload, &mut buf)?;
         self.transport
             .as_mut()
             .ok_or_else(|| {

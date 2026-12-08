@@ -22,7 +22,7 @@ fn flush_tool_channel_with_retry_preserves_order_and_drops_nothing_on_backpressu
             if attempt == 2 {
                 Err("backpressure")
             } else {
-                sent.push(frame);
+                sent.push(frame.to_vec());
                 Ok(())
             }
         },
@@ -55,7 +55,7 @@ fn flush_tool_channel_with_retry_preserves_order_and_drops_nothing_on_backpressu
             Vec::new()
         },
         |frame| {
-            sent.push(frame);
+            sent.push(frame.to_vec());
             Ok::<(), ()>(())
         },
     );
@@ -71,7 +71,7 @@ fn flush_tool_channel_with_retry_preserves_order_and_drops_nothing_on_backpressu
             (0..n).filter_map(|_| source.pop_front()).collect()
         },
         |frame| {
-            sent.push(frame);
+            sent.push(frame.to_vec());
             Ok::<(), ()>(())
         },
     );

@@ -84,26 +84,27 @@ impl HostDisplayCtrlOutbox {
         slot: &mut Option<Vec<u8>>,
         remaining_budget: &mut usize,
         sent_any: &mut bool,
-        send_fn: &mut impl FnMut(Vec<u8>) -> Result<(), E>,
+        send_fn: &mut impl FnMut(&[u8]) -> Result<(), E>,
         is_fatal_err: &impl Fn(&E) -> bool,
     ) -> bool {
         if *remaining_budget == 0 {
             return false;
         }
-        let Some(frame) = slot.take() else {
+        let Some(frame) = slot.as_deref() else {
             return true;
         };
-        match send_fn(frame.clone()) {
+        match send_fn(frame) {
             Ok(()) => {
+                *slot = None;
                 *sent_any = true;
                 *remaining_budget -= 1;
                 true
             }
-            Err(ref e) if is_fatal_err(e) => true,
-            Err(_) => {
-                *slot = Some(frame);
-                false
+            Err(ref e) if is_fatal_err(e) => {
+                *slot = None;
+                true
             }
+            Err(_) => false,
         }
     }
 
@@ -111,14 +112,14 @@ impl HostDisplayCtrlOutbox {
         fifo: &mut VecDeque<Vec<u8>>,
         remaining_budget: &mut usize,
         sent_any: &mut bool,
-        send_fn: &mut impl FnMut(Vec<u8>) -> Result<(), E>,
+        send_fn: &mut impl FnMut(&[u8]) -> Result<(), E>,
         is_fatal_err: &impl Fn(&E) -> bool,
     ) -> bool {
         while *remaining_budget > 0 {
             let Some(front) = fifo.front() else {
                 return true;
             };
-            match send_fn(front.clone()) {
+            match send_fn(front.as_slice()) {
                 Ok(()) => {
                     fifo.pop_front();
                     *sent_any = true;
@@ -136,7 +137,7 @@ impl HostDisplayCtrlOutbox {
     pub(super) fn flush<E>(
         &mut self,
         max_frames: usize,
-        mut send_fn: impl FnMut(Vec<u8>) -> Result<(), E>,
+        mut send_fn: impl FnMut(&[u8]) -> Result<(), E>,
         is_fatal_err: impl Fn(&E) -> bool,
     ) -> bool {
         let mut budget = max_frames;

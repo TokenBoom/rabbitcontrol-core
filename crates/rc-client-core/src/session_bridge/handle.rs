@@ -132,6 +132,11 @@ impl SessionInputHandle {
     }
 }
 
+thread_local! {
+    static UI_INPUT_MAP_SCRATCH: std::cell::RefCell<Vec<InputEvent>> =
+        std::cell::RefCell::new(Vec::with_capacity(2));
+}
+
 pub(in crate::session_bridge) fn dispatch_ui_input_to_queue(
     input_tx: &BoundedInputQueue,
     watch_only: &AtomicBool,
@@ -146,21 +151,47 @@ pub(in crate::session_bridge) fn dispatch_ui_input_to_queue(
     let pixel_scroll = scroll_state
         .peer_supports_pixel_scroll
         .load(Ordering::Acquire);
-    let (mapped, unmapped_key) =
+    let map_into = |buf: &mut Vec<InputEvent>| -> bool {
+        buf.clear();
         if matches!(ev, crate::input_bridge::UiInputEvent::MouseWheel { .. }) {
             let mut acc = scroll_state
                 .wheel_accumulator
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            crate::input_bridge::map_ui_input_event(ev, video_size, &mut acc, pixel_scroll)
+            crate::input_bridge::map_ui_input_event_into(
+                ev,
+                video_size,
+                &mut acc,
+                pixel_scroll,
+                buf,
+            )
         } else {
             let mut scratch = crate::input_bridge::WheelAccumulator::default();
-            crate::input_bridge::map_ui_input_event(ev, video_size, &mut scratch, pixel_scroll)
-        };
-    for input_ev in mapped {
-        input_tx.push(input_ev);
-    }
-    unmapped_key
+            crate::input_bridge::map_ui_input_event_into(
+                ev,
+                video_size,
+                &mut scratch,
+                pixel_scroll,
+                buf,
+            )
+        }
+    };
+    UI_INPUT_MAP_SCRATCH.with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            let unmapped_key = map_into(&mut buf);
+            for input_ev in buf.drain(..) {
+                input_tx.push(input_ev);
+            }
+            unmapped_key
+        } else {
+            let mut fallback = Vec::with_capacity(2);
+            let unmapped_key = map_into(&mut fallback);
+            for input_ev in fallback {
+                input_tx.push(input_ev);
+            }
+            unmapped_key
+        }
+    })
 }
 
 /// UI 侧会话句柄：持有有界通道与后台会话线程。

@@ -280,3 +280,41 @@ fn pacer_per_stream_parity_promotion_and_abandoned_isolation() {
         "窗口 1 被放弃帧 seq=2 不得残留任何尾片"
     );
 }
+
+#[test]
+fn pacer_per_stream_idr_shutter_preserves_steady_p_and_out_of_order_idr_parity_semantics() {
+    let pkt_payload = 1200 - rc_proto::HEADER_LEN;
+    let mut p = Pacer::new(36_000_000);
+
+    // 1) 流 0 稳态纯 P 帧（queued_idr_bytes_for_stream(0) == 0），同时流 1 存在在途 IDR：
+    //    流 0 的 P 帧快门 O(1) 跳过扫描且不被误提升为 IDR；流 1 的 IDR 字节精确隔离计数。
+    for idx in 0..10u16 {
+        p.enqueue(make_stream_pkt(1, 50, idx, 10, true, pkt_payload));
+    }
+    for seq in 1..=3u64 {
+        for idx in 0..8u16 {
+            p.enqueue(make_stream_pkt(0, seq, idx, 8, false, pkt_payload));
+        }
+    }
+    assert_eq!(p.queued_idr_bytes_for_stream(0), 0);
+    assert_eq!(p.queued_idr_bytes_for_stream(1), 10 * 1200);
+    assert_eq!(p.queued_idr_bytes(), 10 * 1200);
+
+    // 2) 流 1 插入一帧 P 帧（清除 stream 1 的 last_idr_frame_seq），随后到达流 1 的 IDR(seq=50) 迟到 PARITY 包：
+    //    因 queued_idr_bytes_for_stream(1) > 0，回扫仍命中 seq=50 并正确提升该 PARITY 包为 is_idr。
+    for idx in 0..4u16 {
+        p.enqueue(make_stream_pkt(1, 51, idx, 4, false, pkt_payload));
+    }
+    p.enqueue(make_stream_parity_pkt(1, 50, 0, 1, pkt_payload));
+    assert_eq!(
+        p.queued_idr_bytes_for_stream(1),
+        11 * 1200,
+        "流 1 在途 IDR 的迟到 PARITY 包必须仍被提升并计入 queued_idr_bytes_for_stream(1)"
+    );
+    assert_eq!(p.queued_idr_bytes_for_stream(0), 0);
+
+    // 3) 流 0 再收同号 seq=50 的普通 P 包（与流 1 IDR 同 seq 但不同 layer_id）：绝不跨流误提升。
+    p.enqueue(make_stream_pkt(0, 50, 0, 1, false, pkt_payload));
+    assert_eq!(p.queued_idr_bytes_for_stream(0), 0);
+    assert_eq!(p.queued_idr_bytes_for_stream(1), 11 * 1200);
+}

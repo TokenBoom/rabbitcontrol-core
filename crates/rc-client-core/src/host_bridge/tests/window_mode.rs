@@ -2096,7 +2096,7 @@ fn host_bridge_stream_b_window_events_enabled_at_streaming_start_and_sticky_topo
     let sent = outbox.flush(
         4,
         |frame| -> Result<(), &'static str> {
-            flushed.push(frame);
+            flushed.push(frame.to_vec());
             Ok(())
         },
         |_| false,
@@ -2134,7 +2134,7 @@ fn host_bridge_stream_b_window_events_enabled_at_streaming_start_and_sticky_topo
     assert!(causal_outbox.flush(
         1,
         |frame| -> Result<(), &'static str> {
-            causal_flushed.push(frame);
+            causal_flushed.push(frame.to_vec());
             Ok(())
         },
         |_| false,
@@ -2149,7 +2149,7 @@ fn host_bridge_stream_b_window_events_enabled_at_streaming_start_and_sticky_topo
     assert!(causal_outbox.flush(
         2,
         |frame| -> Result<(), &'static str> {
-            causal_flushed.push(frame);
+            causal_flushed.push(frame.to_vec());
             Ok(())
         },
         |_| false,

@@ -204,10 +204,7 @@ impl SessionLoopCtx<'_> {
                 break;
             }
             if let Some(front) = self.window_mode.pending_window_drop_tx.front() {
-                match self
-                    .host
-                    .send_tool_message(TOOL_CHANNEL_FILE, front.clone())
-                {
+                match self.host.send_tool_message_slice(TOOL_CHANNEL_FILE, front) {
                     Ok(()) => {
                         self.window_mode.pending_window_drop_tx.pop_front();
                         sent += 1;
@@ -224,10 +221,7 @@ impl SessionLoopCtx<'_> {
             let Some(frame) = self.window_mode.window_drop.try_recv_outbound() else {
                 break;
             };
-            match self
-                .host
-                .send_tool_message(TOOL_CHANNEL_FILE, frame.clone())
-            {
+            match self.host.send_tool_message_slice(TOOL_CHANNEL_FILE, &frame) {
                 Ok(()) => {
                     sent += 1;
                     busy = true;

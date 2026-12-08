@@ -895,3 +895,82 @@ fn blackhole_with_stream_a_would_block_triggers_watchdog_and_reset_clock_clears_
             .unwrap();
     }
 }
+
+#[test]
+fn send_tool_message_slice_respects_critical_control_yield_and_retries_without_cloning() {
+    let mut p = handshaken_pair(false);
+    let t0 = Instant::now();
+
+    // 1) 参数校验与 send_tool_message 一致：非法 channel / 超长载荷均报 InvalidConfig。
+    assert!(matches!(
+        p.client.send_tool_message_slice(0, b"bad-ch"),
+        Err(rc_types::Error::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        p.host.send_tool_message_slice(6, b"bad-ch"),
+        Err(rc_types::Error::InvalidConfig(_))
+    ));
+    let oversized = vec![0x5Au8; rc_session::proto::MAX_TOOL_PAYLOAD_BYTES + 1];
+    assert!(matches!(
+        p.client
+            .send_tool_message_slice(TOOL_CHANNEL_FILE, &oversized),
+        Err(rc_types::Error::InvalidConfig(_))
+    ));
+
+    // 2) Client 侧关键控制槽非空时（pending_probe_ping），send_tool_message_slice 必须立即让渡 WouldBlock。
+    p.client.pump_probes(100_000).unwrap();
+    p.client_handle.set_reliable_would_block(1);
+    p.clock_us.store(2_000_000, Ordering::Release);
+    p.client.pump_probes(2_000_000).unwrap();
+    let payload = b"zero-clone-tool-frame-256k-payload".as_slice();
+    let yield_err = p
+        .client
+        .send_tool_message_slice(TOOL_CHANNEL_FILE, payload)
+        .expect_err("client critical control pending must yield WouldBlock");
+    assert!(yield_err.is_would_block());
+
+    // 排空关键控制槽后，再遇传输层 1 次 WouldBlock → 直接用同一切片零克隆重试成功送达。
+    p.client.tick(Duration::ZERO, t0).unwrap();
+    p.client_handle.set_reliable_would_block(1);
+    let wb_err = p
+        .client
+        .send_tool_message_slice(TOOL_CHANNEL_FILE, payload)
+        .expect_err("transport WouldBlock must surface");
+    assert!(wb_err.is_would_block());
+    p.client
+        .send_tool_message_slice(TOOL_CHANNEL_FILE, payload)
+        .expect("retry with same borrowed slice must succeed");
+    p.host.tick(Duration::ZERO).unwrap();
+    assert_eq!(
+        p.host.drain_tool_messages(),
+        vec![(TOOL_CHANNEL_FILE, payload.to_vec())]
+    );
+
+    // 3) Host 侧关键控制槽非空（ProbePing 触发 pending_probe_pong）时，send_tool_message_slice 同样必须让渡。
+    p.host_handle.set_reliable_would_block(1);
+    p.clock_us.store(4_000_000, Ordering::Release);
+    p.client.pump_probes(4_000_000).unwrap();
+    p.host.tick(Duration::ZERO).unwrap();
+    let host_payload = b"host-zero-clone-reply".as_slice();
+    let host_yield = p
+        .host
+        .send_tool_message_slice(TOOL_CHANNEL_FILE, host_payload)
+        .expect_err("host critical control pending must yield WouldBlock");
+    assert!(host_yield.is_would_block());
+
+    // Host 下一拍冲刷 pending_probe_pong 后，借用切片发送成功送达 Client。
+    p.host.tick(Duration::ZERO).unwrap();
+    p.host
+        .send_tool_message_slice(TOOL_CHANNEL_FILE, host_payload)
+        .expect("host send_tool_message_slice after control flush");
+    p.client.tick(Duration::ZERO, t0).unwrap();
+    assert_eq!(
+        p.client.drain_tool_messages(),
+        vec![(TOOL_CHANNEL_FILE, host_payload.to_vec())]
+    );
+
+    p.host.close(rc_session::proto::ByeReason::Normal).unwrap();
+    p.client
+        .close(rc_session::proto::ByeReason::Normal)
+        .unwrap();
+}

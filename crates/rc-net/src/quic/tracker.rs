@@ -2,7 +2,7 @@
 // 帧到达跟踪（丢包估计的输入侧，N8；支持按 layer_id 分槽隔离，C-P1-1）
 // ─────────────────────────────────────────────────────────────────
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use rc_proto::MediaHeader;
 
@@ -17,14 +17,79 @@ const WIRE_SEQ_REORDER_WINDOW: i16 = 16;
 /// 单次跳跃允许登记的最大缺失线缆帧数（防恶意伪造跳号引发 DoS）。
 const MAX_WIRE_GAP_RECORD: i16 = 256;
 
+/// 内联位图可覆盖的最大分片数（2 × 64 = 128 片，绝大多数 1080p/2K/4K 帧零堆分配）。
+const INLINE_SEEN_BITS: u16 = 128;
+
+/// 帧分片去重位图：`<= 128` 分片使用内联 `[u64; 2]` 零堆分配，`129..=4096` 分片回退 `Vec<u64>`。
+enum SeenBitmap {
+    Inline([u64; 2]),
+    Heap(Vec<u64>),
+}
+
+impl SeenBitmap {
+    fn new(expected: u16) -> Self {
+        if expected <= INLINE_SEEN_BITS {
+            Self::Inline([0; 2])
+        } else {
+            let words = usize::from(expected).div_ceil(64);
+            Self::Heap(vec![0; words])
+        }
+    }
+
+    /// 标记分片序号 `idx` 到达；强制拦截 `idx >= expected` 与重复位，仅 `0 -> 1` 时返回 `true`。
+    fn insert(&mut self, idx: u16, expected: u16) -> bool {
+        if idx >= expected {
+            return false;
+        }
+        let word_idx = usize::from(idx >> 6);
+        let mask = 1u64 << (idx & 63);
+        let words: &mut [u64] = match self {
+            Self::Inline(arr) => arr.as_mut_slice(),
+            Self::Heap(vec) => vec.as_mut_slice(),
+        };
+        let Some(word) = words.get_mut(word_idx) else {
+            return false;
+        };
+        if *word & mask != 0 {
+            return false;
+        }
+        *word |= mask;
+        true
+    }
+}
+
 /// 一个未结算帧的到达状态。
 struct TrackedFrame {
     /// 应到分片数（首片包头声明的 `packet_cnt`，同一帧以首片为准）
     expected: u16,
-    /// 已到的分片序号（**按 `packet_idx` 去重**：重复投递不重复计数）
-    seen: HashSet<u16>,
+    /// 已到的去重分片数（仅在位图 `0 -> 1` 时递增）
+    seen_count: u16,
+    /// 已到的分片序号位图（**按 `packet_idx` 去重**：重复投递不重复计数）
+    seen: SeenBitmap,
     /// 首片到达时刻（微秒，调用方注入的时钟）
     first_seen_us: u32,
+}
+
+impl TrackedFrame {
+    fn new(expected: u16, first_idx: u16, first_seen_us: u32) -> Self {
+        let mut seen = SeenBitmap::new(expected);
+        let inserted = seen.insert(first_idx, expected);
+        Self {
+            expected,
+            seen_count: u16::from(inserted),
+            seen,
+            first_seen_us,
+        }
+    }
+
+    fn insert(&mut self, idx: u16) -> bool {
+        if self.seen.insert(idx, self.expected) {
+            self.seen_count = self.seen_count.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// 单个媒体流（按 `layer_id` 隔离）的结案水位与 `wire_seq` 追踪槽位。
@@ -237,7 +302,7 @@ impl ArrivalTracker {
     /// （与重组层 [`crate::reassemble::FrameAssembler::insert_packet`] 同一纪律）。
     pub(super) fn observe(&mut self, h: &MediaHeader, now_us: u32, loss: &mut LossEstimator) {
         let cnt = h.packet_cnt;
-        if cnt == 0 || h.packet_idx >= cnt {
+        if cnt == 0 || cnt > rc_proto::MAX_PACKETS_PER_FRAME || h.packet_idx >= cnt {
             return; // 非法头不参与统计（parse 已挡，双保险）
         }
         let layer_id = h.layer_id;
@@ -251,10 +316,11 @@ impl ArrivalTracker {
         let key = (layer_id, seq);
         if let Some(f) = self.frames.get_mut(&key) {
             // 仍在途的帧：分片照常入账，哪怕本流更新的帧已把结案线推到 seq 之上。
-            if !f.seen.insert(h.packet_idx) {
-                return; // 重复分片：缺包帧不得被判完整
+            // 若对端伪造更大 `packet_cnt` 携带 `idx >= f.expected`，`f.insert` 强制忽略且零 panic。
+            if !f.insert(h.packet_idx) {
+                return; // 重复或越界分片：缺包帧不得被判完整
             }
-            if f.seen.len() >= f.expected as usize {
+            if f.seen_count >= f.expected {
                 let f = self.frames.remove(&key).expect("just borrowed");
                 let layer = self.layer_mut(layer_id);
                 layer.record_frame_packets(f.expected);
@@ -279,16 +345,8 @@ impl ArrivalTracker {
             layer.note_retired(seq);
             return;
         }
-        let mut seen = HashSet::with_capacity(4);
-        seen.insert(h.packet_idx);
-        self.frames.insert(
-            key,
-            TrackedFrame {
-                expected: cnt,
-                seen,
-                first_seen_us: now_us,
-            },
-        );
+        self.frames
+            .insert(key, TrackedFrame::new(cnt, h.packet_idx, now_us));
         // 上界保护：异常 / 恶意流量不得让跟踪表无限增长（与 N10 同一精神）。
         if self.frames.len() > RECV_TRACK_LIMIT {
             self.evict_oldest(loss);
@@ -328,7 +386,7 @@ impl ArrivalTracker {
     fn settle_one(&mut self, key: (u8, u64), loss: &mut LossEstimator) {
         let (layer_id, seq) = key;
         if let Some(f) = self.frames.remove(&key) {
-            let arrived = f.seen.len() as u64;
+            let arrived = u64::from(f.seen_count);
             loss.observe_arrival(arrived);
             // 饱和防御：恶意的不一致包头（同帧不同 cnt）不得让缺失数为负。
             let missing = (f.expected as u64).saturating_sub(arrived);

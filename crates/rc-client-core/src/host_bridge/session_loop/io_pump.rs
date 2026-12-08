@@ -709,7 +709,7 @@ impl SessionLoopCtx<'_> {
                 &mut self.pending_file_tx,
                 MAX_TOOL_FRAMES_PER_TICK,
                 |n| self.file_worker.try_recv_outgoing(n),
-                |frame| self.host.send_tool_message(TOOL_CHANNEL_FILE, frame),
+                |frame| self.host.send_tool_message_slice(TOOL_CHANNEL_FILE, frame),
             ) {
                 *tools_busy = true;
             }
@@ -726,7 +726,10 @@ impl SessionLoopCtx<'_> {
                     &mut self.pending_term_tx,
                     MAX_TOOL_FRAMES_PER_TICK,
                     |n| self.owner_terminals.engine.poll_outgoing(n),
-                    |frame| self.host.send_tool_message(TOOL_CHANNEL_TERMINAL, frame),
+                    |frame| {
+                        self.host
+                            .send_tool_message_slice(TOOL_CHANNEL_TERMINAL, frame)
+                    },
                 );
                 if sent_term || flushed_pty {
                     *tools_busy = true;
@@ -741,7 +744,10 @@ impl SessionLoopCtx<'_> {
                 &mut self.pending_portmap_tx,
                 MAX_TOOL_FRAMES_PER_TICK,
                 |n| self.portmap_host.poll_outgoing(n),
-                |frame| self.host.send_tool_message(TOOL_CHANNEL_PORTMAP, frame),
+                |frame| {
+                    self.host
+                        .send_tool_message_slice(TOOL_CHANNEL_PORTMAP, frame)
+                },
             ) {
                 *tools_busy = true;
             }
@@ -802,17 +808,17 @@ impl SessionLoopCtx<'_> {
             MAX_TOOL_FRAMES_PER_TICK,
             |frame| {
                 self.host
-                    .send_tool_message(TOOL_CHANNEL_DISPLAY_CTRL, frame)
+                    .send_tool_message_slice(TOOL_CHANNEL_DISPLAY_CTRL, frame)
             },
             |e| matches!(e, rc_types::Error::InvalidConfig(_)),
         ) {
             *tools_busy = true;
         }
-        if self.pending_update_tx.flush(
+        if self.pending_update_tx.flush_slice(
             MAX_TOOL_FRAMES_PER_TICK,
             |frame| {
                 self.host
-                    .send_tool_message(TOOL_CHANNEL_DISPLAY_CTRL, frame)
+                    .send_tool_message_slice(TOOL_CHANNEL_DISPLAY_CTRL, frame)
             },
             |e| matches!(e, rc_types::Error::InvalidConfig(_)),
         ) {

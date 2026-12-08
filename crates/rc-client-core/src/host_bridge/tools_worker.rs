@@ -445,7 +445,7 @@ pub(super) fn flush_tool_channel_with_retry_checked<E>(
     pending: &mut VecDeque<Vec<u8>>,
     max_frames: usize,
     poll_fn: impl FnOnce(usize) -> Vec<Vec<u8>>,
-    mut send_fn: impl FnMut(Vec<u8>) -> Result<(), E>,
+    mut send_fn: impl FnMut(&[u8]) -> Result<(), E>,
     is_fatal_err: impl Fn(&E) -> bool,
 ) -> bool {
     if pending.is_empty() {
@@ -453,7 +453,7 @@ pub(super) fn flush_tool_channel_with_retry_checked<E>(
     }
     let mut sent_any = false;
     while let Some(front) = pending.front() {
-        match send_fn(front.clone()) {
+        match send_fn(front.as_slice()) {
             Ok(()) => {
                 pending.pop_front();
                 sent_any = true;
@@ -471,7 +471,7 @@ pub(super) fn flush_tool_channel_with_retry<E>(
     pending: &mut VecDeque<Vec<u8>>,
     max_frames: usize,
     poll_fn: impl FnOnce(usize) -> Vec<Vec<u8>>,
-    send_fn: impl FnMut(Vec<u8>) -> Result<(), E>,
+    send_fn: impl FnMut(&[u8]) -> Result<(), E>,
 ) -> bool {
     flush_tool_channel_with_retry_checked(pending, max_frames, poll_fn, send_fn, |_| false)
 }

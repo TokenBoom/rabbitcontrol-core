@@ -26,6 +26,19 @@ impl ControlMessage {
         Ok(ControlMessage::ToolChannel { channel, payload })
     }
 
+    /// 零克隆校验并直接将一条 `ToolChannel` 消息追加编码到 `out`（线格式与
+    /// [`Self::tool_channel`] + [`Self::encode`] 100% 逐字节一致）。
+    pub fn encode_tool_channel_slice(channel: u8, payload: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        validate_tool_message(channel, payload.len())?;
+        out.reserve(6 + payload.len());
+        out.push(TYPE_TOOL_CHANNEL);
+        out.push(channel);
+        let len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(payload);
+        Ok(())
+    }
+
     /// 校验并构造一条 `ControllerMeta` 消息（各字符串字段字节数须 ≤
     /// [`MAX_CONTROLLER_META_FIELD_BYTES`]、`mode` 须在 `0..=2`）。
     pub fn controller_meta(meta: ControllerMeta) -> Result<Self> {

@@ -319,7 +319,7 @@ fn flush_pending_tool_queue_retains_unsent_frames_on_backpressure() {
         if calls == 2 {
             Err("full")
         } else {
-            delivered.push(frame);
+            delivered.push(frame.to_vec());
             Ok(())
         }
     });
@@ -328,7 +328,7 @@ fn flush_pending_tool_queue_retains_unsent_frames_on_backpressure() {
     assert_eq!(q.len(), 2);
 
     let sent_rest = flush_pending_tool_queue(&mut q, |frame| {
-        delivered.push(frame);
+        delivered.push(frame.to_vec());
         Ok::<(), ()>(())
     });
     assert!(sent_rest);

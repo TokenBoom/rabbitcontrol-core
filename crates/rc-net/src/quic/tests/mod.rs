@@ -1,4 +1,5 @@
 mod rx_backpressure;
+mod tracker_bitmap_tests;
 
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};

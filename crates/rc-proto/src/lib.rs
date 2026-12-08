@@ -551,31 +551,35 @@ pub fn split_frame_with_wire_seq_and_stream(
 ) -> Vec<Vec<u8>> {
     assert!(max_payload > 0 && max_payload <= MAX_PAYLOAD);
 
-    let chunks: Vec<&[u8]> = if payload.is_empty() {
-        vec![&[]]
-    } else {
-        payload.chunks(max_payload).collect()
-    };
-    let packet_cnt = chunks.len();
+    let packet_cnt = payload.len().div_ceil(max_payload).max(1);
     assert!(
         (1..=usize::from(MAX_PACKETS_PER_FRAME)).contains(&packet_cnt),
         "frame packet_cnt {packet_cnt} out of range 1..={MAX_PACKETS_PER_FRAME}"
     );
 
+    let mut base_flags = HeaderFlags(HeaderFlags::from_kind(kind).0 | extra_flags.0);
+    let wire_seq_val = if let Some(ws) = wire_seq {
+        base_flags.set(HeaderFlags::HAS_WIRE_SEQ);
+        ws
+    } else {
+        base_flags.clear(HeaderFlags::HAS_WIRE_SEQ);
+        0
+    };
+
     let mut out = Vec::with_capacity(packet_cnt);
-    for (i, chunk) in chunks.iter().enumerate() {
+    for i in 0..packet_cnt {
+        let chunk: &[u8] = if payload.is_empty() {
+            &[]
+        } else {
+            let start = i * max_payload;
+            let end = (start + max_payload).min(payload.len());
+            &payload[start..end]
+        };
         let is_last = i == packet_cnt - 1;
-        let mut flags = HeaderFlags(HeaderFlags::from_kind(kind).0 | extra_flags.0);
+        let mut flags = base_flags;
         if is_last {
             flags.set(HeaderFlags::LAST);
         }
-        let wire_seq_val = if let Some(ws) = wire_seq {
-            flags.set(HeaderFlags::HAS_WIRE_SEQ);
-            ws
-        } else {
-            flags.clear(HeaderFlags::HAS_WIRE_SEQ);
-            0
-        };
         let h = MediaHeader {
             frame_seq,
             capture_ts,
@@ -589,13 +593,11 @@ pub fn split_frame_with_wire_seq_and_stream(
             wire_seq: wire_seq_val,
         };
 
-        let mut buf = vec![0u8; HEADER_LEN + chunk.len()];
-        {
-            let (head, body) = buf.split_at_mut(HEADER_LEN);
-            let head_arr: &mut [u8; HEADER_LEN] = head.try_into().unwrap();
-            h.write(head_arr);
-            body.copy_from_slice(chunk);
-        }
+        let mut head = [0u8; HEADER_LEN];
+        h.write(&mut head);
+        let mut buf = Vec::with_capacity(HEADER_LEN + chunk.len());
+        buf.extend_from_slice(&head);
+        buf.extend_from_slice(chunk);
         out.push(buf);
     }
     out

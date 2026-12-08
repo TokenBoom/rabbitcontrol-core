@@ -197,6 +197,28 @@ impl WheelAccumulator {
         delta_mode: u8,
         peer_supports_pixel_scroll: bool,
     ) -> Vec<InputEvent> {
+        let mut out = Vec::new();
+        self.push_wheel_into(
+            delta_x,
+            delta_y,
+            line_height_px,
+            delta_mode,
+            peer_supports_pixel_scroll,
+            &mut out,
+        );
+        out
+    }
+
+    /// 零分配复用缓冲版 [`Self::push_wheel`]：将产出的 0..=2 条事件追加写入 `out`。
+    pub(crate) fn push_wheel_into(
+        &mut self,
+        delta_x: f64,
+        delta_y: f64,
+        line_height_px: f64,
+        delta_mode: u8,
+        peer_supports_pixel_scroll: bool,
+        out: &mut Vec<InputEvent>,
+    ) {
         let use_pixel = peer_supports_pixel_scroll && delta_mode == 0;
         if self.last_pixel_mode != Some(use_pixel) {
             self.reset();
@@ -205,7 +227,7 @@ impl WheelAccumulator {
 
         let needs_line_height = !use_pixel && (delta_mode == 0 || delta_mode > 2);
         if needs_line_height && (!line_height_px.is_finite() || line_height_px <= 0.0) {
-            return Vec::new();
+            return;
         }
 
         if use_pixel {
@@ -213,10 +235,8 @@ impl WheelAccumulator {
             // dy > 0 向上滚（DOM deltaY < 0），dx > 0 向左滚（DOM deltaX < 0）。
             let dx = Self::step_axis(&mut self.rem_x, -delta_x);
             let dy = Self::step_axis(&mut self.rem_y, -delta_y);
-            if dx == 0 && dy == 0 {
-                Vec::new()
-            } else {
-                vec![InputEvent::MouseWheelPixel { dx, dy }]
+            if dx != 0 || dy != 0 {
+                out.push(InputEvent::MouseWheelPixel { dx, dy });
             }
         } else {
             let (lines_x, lines_y) = match delta_mode {
@@ -227,7 +247,6 @@ impl WheelAccumulator {
                 ),
                 _ => (delta_x / line_height_px, -delta_y / line_height_px),
             };
-            let mut out = Vec::new();
             let dy = Self::step_axis(&mut self.rem_y, lines_y);
             if dy != 0 {
                 out.push(InputEvent::MouseWheel {
@@ -242,7 +261,6 @@ impl WheelAccumulator {
                     horizontal: true,
                 });
             }
-            out
         }
     }
 
@@ -278,15 +296,15 @@ impl WheelAccumulator {
     }
 }
 
-/// 将 [`UiInputEvent`] 映射为 0..=2 条 [`InputEvent`]（带会话级滚轮累加器与对端能力协商分发）。
-///
-/// 返回 `(events, unmapped_key)`；遇到未收录的 DOM `KeyboardEvent.code` 时 `unmapped_key == true`。
-pub fn map_ui_input_event(
+/// 零分配复用缓冲版 [`map_ui_input_event`]：将映射得到的 0..=2 条 [`InputEvent`]
+/// 追加写入 `out`，返回 `unmapped_key`（遇到未收录 DOM `KeyboardEvent.code` 时为 `true`）。
+pub(crate) fn map_ui_input_event_into(
     ev: &UiInputEvent,
     video_size: Option<(u32, u32)>,
     wheel_acc: &mut WheelAccumulator,
     peer_supports_pixel_scroll: bool,
-) -> (Vec<InputEvent>, bool) {
+    out: &mut Vec<InputEvent>,
+) -> bool {
     match ev {
         UiInputEvent::MouseMove {
             x,
@@ -295,33 +313,34 @@ pub fn map_ui_input_event(
             stage_h,
         } => {
             let (nx, ny) = normalize_pointer_in_video(*x, *y, *stage_w, *stage_h, video_size);
-            (vec![InputEvent::MouseMove { x: nx, y: ny }], false)
+            out.push(InputEvent::MouseMove { x: nx, y: ny });
+            false
         }
-        UiInputEvent::MouseButton { button, pressed } => match map_dom_mouse_button(*button) {
-            Some(btn) => (
-                vec![InputEvent::MouseButton {
+        UiInputEvent::MouseButton { button, pressed } => {
+            if let Some(btn) = map_dom_mouse_button(*button) {
+                out.push(InputEvent::MouseButton {
                     button: btn,
                     pressed: *pressed,
-                }],
-                false,
-            ),
-            None => (Vec::new(), false),
-        },
+                });
+            }
+            false
+        }
         UiInputEvent::MouseWheel {
             delta_y_px,
             line_height_px,
             delta_x_px,
             delta_mode,
-        } => (
-            wheel_acc.push_wheel(
+        } => {
+            wheel_acc.push_wheel_into(
                 *delta_x_px,
                 *delta_y_px,
                 *line_height_px,
                 *delta_mode,
                 peer_supports_pixel_scroll,
-            ),
-            false,
-        ),
+                out,
+            );
+            false
+        }
         UiInputEvent::Key {
             code,
             pressed,
@@ -332,18 +351,36 @@ pub fn map_ui_input_event(
         } => match scancode_for(code) {
             Some(scancode) => {
                 let modifiers = modifier_bits(*ctrl, *shift, *alt, *meta);
-                (
-                    vec![InputEvent::Key {
-                        scancode,
-                        pressed: *pressed,
-                        modifiers,
-                    }],
-                    false,
-                )
+                out.push(InputEvent::Key {
+                    scancode,
+                    pressed: *pressed,
+                    modifiers,
+                });
+                false
             }
-            None => (Vec::new(), true),
+            None => true,
         },
     }
+}
+
+/// 将 [`UiInputEvent`] 映射为 0..=2 条 [`InputEvent`]（带会话级滚轮累加器与对端能力协商分发）。
+///
+/// 返回 `(events, unmapped_key)`；遇到未收录的 DOM `KeyboardEvent.code` 时 `unmapped_key == true`。
+pub fn map_ui_input_event(
+    ev: &UiInputEvent,
+    video_size: Option<(u32, u32)>,
+    wheel_acc: &mut WheelAccumulator,
+    peer_supports_pixel_scroll: bool,
+) -> (Vec<InputEvent>, bool) {
+    let mut out = Vec::with_capacity(2);
+    let unmapped = map_ui_input_event_into(
+        ev,
+        video_size,
+        wheel_acc,
+        peer_supports_pixel_scroll,
+        &mut out,
+    );
+    (out, unmapped)
 }
 
 /// DOM wheel 的 `deltaY`（CSS 像素，向下为正）→ 行数（`InputEvent::MouseWheel` 规范单位 = 行）。

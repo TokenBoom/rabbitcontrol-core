@@ -337,3 +337,78 @@ fn wheel_accumulator_guards_reversal_nan_and_i16_clamping() {
     );
     assert_eq!(acc.remainder(), (0.0, 0.0));
 }
+
+#[test]
+fn map_ui_input_event_into_matches_map_ui_input_event_for_all_variants() {
+    let events = vec![
+        UiInputEvent::MouseMove {
+            x: 320.0,
+            y: 180.0,
+            stage_w: 1280.0,
+            stage_h: 720.0,
+        },
+        UiInputEvent::MouseButton {
+            button: 3,
+            pressed: true,
+        },
+        UiInputEvent::MouseButton {
+            button: 99,
+            pressed: false,
+        },
+        UiInputEvent::MouseWheel {
+            delta_x_px: 1.5,
+            delta_y_px: -2.25,
+            line_height_px: 16.0,
+            delta_mode: 0,
+        },
+        UiInputEvent::MouseWheel {
+            delta_x_px: 0.5,
+            delta_y_px: -0.75,
+            line_height_px: 16.0,
+            delta_mode: 0,
+        },
+        UiInputEvent::MouseWheel {
+            delta_x_px: 2.0,
+            delta_y_px: 3.0,
+            line_height_px: 16.0,
+            delta_mode: 1,
+        },
+        UiInputEvent::Key {
+            code: "KeyA".to_string(),
+            pressed: true,
+            ctrl: true,
+            shift: false,
+            alt: true,
+            meta: false,
+        },
+        UiInputEvent::Key {
+            code: "UnknownDomCode".to_string(),
+            pressed: true,
+            ctrl: false,
+            shift: false,
+            alt: false,
+            meta: false,
+        },
+    ];
+
+    for pixel_scroll in [false, true] {
+        let mut acc_alloc = WheelAccumulator::new();
+        let mut acc_into = WheelAccumulator::new();
+        let mut scratch = Vec::with_capacity(2);
+        for ev in &events {
+            let (expected_evs, expected_unmapped) =
+                map_ui_input_event(ev, Some((1920, 1080)), &mut acc_alloc, pixel_scroll);
+            scratch.clear();
+            let got_unmapped = map_ui_input_event_into(
+                ev,
+                Some((1920, 1080)),
+                &mut acc_into,
+                pixel_scroll,
+                &mut scratch,
+            );
+            assert_eq!(got_unmapped, expected_unmapped);
+            assert_eq!(scratch, expected_evs);
+            assert_eq!(acc_into.remainder(), acc_alloc.remainder());
+        }
+    }
+}

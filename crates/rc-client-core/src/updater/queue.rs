@@ -204,9 +204,23 @@ impl PendingUpdateTxQueue {
     }
 
     /// 每拍最多冲刷 `max_frames` 帧；遇暂时背压保留队首供下拍重试，遇致命编码/配置错误丢弃当前帧避免队头阻塞。
-    pub fn flush<E, F, P>(&mut self, max_frames: usize, mut send: F, mut is_fatal: P) -> bool
+    pub fn flush<E, F, P>(&mut self, max_frames: usize, mut send: F, is_fatal: P) -> bool
     where
         F: FnMut(Vec<u8>) -> Result<(), E>,
+        P: FnMut(&E) -> bool,
+    {
+        self.flush_slice(max_frames, |frame| send(frame.to_vec()), is_fatal)
+    }
+
+    /// 零克隆借用版 [`Self::flush`]：直接借用队首切片发送，避免背压重试期重复克隆。
+    pub(crate) fn flush_slice<E, F, P>(
+        &mut self,
+        max_frames: usize,
+        mut send: F,
+        mut is_fatal: P,
+    ) -> bool
+    where
+        F: FnMut(&[u8]) -> Result<(), E>,
         P: FnMut(&E) -> bool,
     {
         let mut sent_any = false;
@@ -214,7 +228,7 @@ impl PendingUpdateTxQueue {
             let Some(front) = self.entries.front() else {
                 break;
             };
-            match send(front.payload().to_vec()) {
+            match send(front.payload()) {
                 Ok(()) => {
                     self.entries.pop_front();
                     sent_any = true;

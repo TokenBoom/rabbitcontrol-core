@@ -331,17 +331,23 @@ pub(super) fn ensure_reliable_len(data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// 把一条消息以 4 字节小端长度前缀成帧写入流（控制 / urgent 共用），
-/// 返回写出的总字节数（含前缀）。
-///
-/// quinn 的流控会让 write_all 反压，[`block_on`] 不会忙等。
-pub(super) fn write_framed(stream: &mut quinn::SendStream, data: &[u8]) -> Result<usize> {
-    ensure_reliable_len(data)?;
+/// 把一条已通过 [`ensure_reliable_len`] 校验的消息一次性打包为 `[len_le4 | data]`，
+/// 避免发送入队与写线程二次分配拷贝。
+pub(super) fn frame_reliable_payload(data: &[u8]) -> Vec<u8> {
+    debug_assert!(data.len() <= MAX_RELIABLE_MSG);
     let mut framed = Vec::with_capacity(4 + data.len());
     framed.extend_from_slice(&(data.len() as u32).to_le_bytes());
     framed.extend_from_slice(data);
+    framed
+}
+
+/// 将已前置 4 字节小端长度前缀的成帧消息直接写入流（控制 / urgent 共用），
+/// 返回写出的总字节数（含 4 字节前缀）。
+///
+/// quinn 的流控会让 write_all 反压，[`block_on`] 不会忙等。
+pub(super) fn write_preframed(stream: &mut quinn::SendStream, framed: &[u8]) -> Result<usize> {
     let n = framed.len();
-    block_on(stream.write_all(&framed))
+    block_on(stream.write_all(framed))
         .map_err(|e| Error::Network(format!("reliable write: {}", format_write_error(&e))))?;
     Ok(n)
 }
@@ -379,9 +385,9 @@ pub(super) fn reliable_writer(
     let _drained = DrainedGuard(&shared);
     loop {
         match rx.recv() {
-            Ok(msg) => {
+            Ok(framed) => {
                 shared.reliable_tx_queued.fetch_sub(1, Ordering::AcqRel);
-                match write_framed(&mut stream, &msg) {
+                match write_preframed(&mut stream, &framed) {
                     Ok(n) => {
                         shared.sent_bytes.fetch_add(n as u64, Ordering::Relaxed);
                     }
@@ -409,7 +415,7 @@ pub(super) fn urgent_writer(
             return;
         }
         match rx.recv_timeout(WORKER_IDLE_WAIT) {
-            Ok(msg) => match write_framed(&mut stream, &msg) {
+            Ok(framed) => match write_preframed(&mut stream, &framed) {
                 Ok(n) => {
                     shared.sent_bytes.fetch_add(n as u64, Ordering::Relaxed);
                 }

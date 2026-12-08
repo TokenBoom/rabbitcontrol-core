@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use rc_audio::{NullAudioPlayer, PcmFrame};
@@ -533,10 +533,11 @@ impl SessionLoopState<'_> {
                     "smart" => {
                         let cached = self
                             .last_cursor_shape_id
-                            .and_then(|id| self.cursor_shape_cache.get(&id).cloned());
+                            .and_then(|id| self.cursor_shape_cache.get(&id))
+                            .map(|(s, sc)| (Arc::clone(s), *sc));
                         self.emit_cursor_shape_state(
                             self.last_cursor_visible,
-                            cached.as_ref().map(|(s, sc)| (s, *sc)),
+                            cached.as_ref().map(|(s, sc)| (s.as_ref(), *sc)),
                             true,
                         );
                     }
@@ -590,7 +591,10 @@ impl SessionLoopState<'_> {
                         *cached_scale = sanitized_scale_pct;
                     }
                 }
-                let cached = self.cursor_shape_cache.get(shape_id).cloned();
+                let cached = self
+                    .cursor_shape_cache
+                    .get(shape_id)
+                    .map(|(s, sc)| (Arc::clone(s), *sc));
                 if cached.is_some() {
                     self.last_cursor_shape_id = Some(*shape_id);
                 } else {
@@ -600,7 +604,7 @@ impl SessionLoopState<'_> {
                 if self.mouse_mode == "smart" {
                     self.emit_cursor_shape_state(
                         *visible,
-                        cached.as_ref().map(|(s, sc)| (s, *sc)),
+                        cached.as_ref().map(|(s, sc)| (s.as_ref(), *sc)),
                         false,
                     );
                 }
@@ -738,6 +742,7 @@ impl SessionLoopState<'_> {
     fn cache_cursor_shape(&mut self, shape: rc_render::CursorShape, scale_pct: u16) {
         const MAX_CURSOR_SHAPE_CACHE: usize = 64;
         let id = shape.id();
+        let shape = Arc::new(shape);
         if let std::collections::hash_map::Entry::Occupied(mut entry) =
             self.cursor_shape_cache.entry(id)
         {
@@ -1018,7 +1023,7 @@ impl SessionLoopState<'_> {
             if let Some(ctrl) = self.pending_audio_ctrl.as_ref() {
                 if self
                     .client
-                    .send_tool_message(TOOL_CHANNEL_AUDIO_CTRL, ctrl.clone())
+                    .send_tool_message_slice(TOOL_CHANNEL_AUDIO_CTRL, ctrl)
                     .is_ok()
                 {
                     self.pending_audio_ctrl = None;
@@ -1063,7 +1068,7 @@ impl SessionLoopState<'_> {
                     false
                 } else {
                     flush_pending_tool_queue(queue, |frame| {
-                        client.send_tool_message(channel, frame)
+                        client.send_tool_message_slice(channel, frame)
                     })
                 }
             };
@@ -1106,7 +1111,7 @@ impl SessionLoopState<'_> {
                 &mut self.pending_display_tx,
                 |frame| {
                     self.client
-                        .send_tool_message(TOOL_CHANNEL_DISPLAY_CTRL, frame)
+                        .send_tool_message_slice(TOOL_CHANNEL_DISPLAY_CTRL, frame)
                 },
                 |e| matches!(e, rc_types::Error::InvalidConfig(_)),
             ) {
@@ -1118,7 +1123,7 @@ impl SessionLoopState<'_> {
                 };
                 match self
                     .client
-                    .send_tool_message(TOOL_CHANNEL_DISPLAY_CTRL, frame.clone())
+                    .send_tool_message_slice(TOOL_CHANNEL_DISPLAY_CTRL, frame)
                 {
                     Ok(()) => {
                         self.pending_update_tx.pop_front();

@@ -746,7 +746,6 @@ impl HostSession {
         self.last_applied_pacing_bps = pacing_bps;
         let now_u32 = (self.clock)();
         self.rebalance_window_bitrates(now_u32, is_manual);
-        eprintln!("rc-session host: SetBitrate {bps}bps (reason={reason}) 已下发编码线程");
         Ok(())
     }
 
