@@ -362,20 +362,60 @@ fn l3_unauthorized_drop_start_flood_is_bounded_by_chan_cap() {
         }
     }
 
-    // 等待后台消费完毕，随后一次性排空并验证排队拒绝帧数严格受 2 * CHAN_CAP 封顶（wire_out_tx + pending_out）。
-    thread::sleep(Duration::from_millis(50));
+    // 投递 1 条合法窗口 (100) 的哨兵 DropStart 作为 FIFO 栅栏：
+    // 当 active_inbound_count() >= 1 时，前序全部 4 * CHAN_CAP 条未授权 DropStart 必已被工作线程完全消费。
+    let sentinel_blob_id = 999_999u64;
+    let sentinel = WindowDropWireMsg::DropStart {
+        blob_id: sentinel_blob_id,
+        direction: WindowDropDirection::DragIn,
+        window_id: 100,
+        x: 0,
+        y: 0,
+        filename: "sentinel.bin".to_string(),
+        total_bytes: 16,
+    }
+    .encode()
+    .unwrap();
+    let sentinel_send_dl = Instant::now() + Duration::from_secs(2);
+    loop {
+        match worker.try_send_inbound(sentinel.clone()) {
+            Ok(()) => break,
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                assert!(
+                    Instant::now() < sentinel_send_dl,
+                    "worker stopped draining inbound"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                panic!("worker unexpectedly disconnected");
+            }
+        }
+    }
+    let ready_deadline = Instant::now() + Duration::from_secs(3);
+    while worker.active_inbound_count() < 1 && Instant::now() < ready_deadline {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        worker.active_inbound_count() >= 1,
+        "哨兵 DropStart 必须在 3s 内被工作线程消费"
+    );
+
     let mut drained = 0usize;
     let drain_deadline = Instant::now() + Duration::from_millis(200);
     while Instant::now() < drain_deadline {
         if let Some(raw) = worker.try_recv_outbound() {
-            assert!(matches!(
-                WindowDropWireMsg::decode(&raw),
+            match WindowDropWireMsg::decode(&raw) {
                 Ok(WindowDropWireMsg::DropFinishOrCancel {
+                    blob_id,
                     state: WindowDropFinishState::Failed,
                     ..
-                })
-            ));
-            drained += 1;
+                }) if blob_id != sentinel_blob_id => {
+                    drained += 1;
+                }
+                Ok(WindowDropWireMsg::DropAck { blob_id, .. }) if blob_id == sentinel_blob_id => {}
+                other => panic!("unexpected outbound frame during L3 drain: {other:?}"),
+            }
         } else {
             thread::sleep(Duration::from_millis(5));
         }

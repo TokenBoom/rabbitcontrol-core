@@ -361,7 +361,7 @@ fn host_loop_disabled_still_refine_or_active_input_never_snapshots() {
     let still_frame = make_still_test_rgba_frame(width, height);
     let emit_frames = Arc::new(AtomicBool::new(true));
     let snapshot_calls = Arc::new(AtomicU64::new(0));
-    let (host, in_tx, _out_rx, _out_dgrams, media_override) = build_controlled_still_host(
+    let (host, in_tx, out_rx, out_dgrams, media_override) = build_controlled_still_host(
         width,
         height,
         Arc::clone(&emit_frames),
@@ -389,13 +389,43 @@ fn host_loop_disabled_still_refine_or_active_input_never_snapshots() {
             supports_window_file_drop: false,
         },
     );
-    // 先让首帧编码产出后再关闭运行期开关，随后切静屏超过 700ms：snapshot_calls 必须恒为 0！
-    thread::sleep(Duration::from_millis(120));
+    // 等待 Capabilities 回执且首帧已产出，再关闭运行期开关并用 MouseModeState 往返作为确定性 FIFO 栅栏。
+    let ack_caps = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
+        matches!(m, DisplayControlMsg::Capabilities { .. })
+    });
+    assert!(
+        ack_caps
+            .iter()
+            .any(|m| matches!(m, DisplayControlMsg::Capabilities { .. })),
+        "expected Capabilities response after ClientMediaCaps, got {ack_caps:?}"
+    );
+    let first_frame_dl = Instant::now() + Duration::from_secs(3);
+    while out_dgrams.load(Ordering::Acquire) == 0 && Instant::now() < first_frame_dl {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        out_dgrams.load(Ordering::Acquire) > 0,
+        "expected initial video datagram before disabling still_refine"
+    );
     send_display_ctrl_event(
         &in_tx,
         &DisplayControlMsg::StillRefineConfig { enabled: false },
     );
-    thread::sleep(Duration::from_millis(60));
+    send_display_ctrl_event(
+        &in_tx,
+        &DisplayControlMsg::SetMouseMode {
+            mode: "smart".to_string(),
+        },
+    );
+    let fence_msgs = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
+        matches!(m, DisplayControlMsg::MouseModeState { .. })
+    });
+    assert!(
+        fence_msgs
+            .iter()
+            .any(|m| matches!(m, DisplayControlMsg::MouseModeState { .. })),
+        "expected MouseModeState FIFO fence after StillRefineConfig(false), got {fence_msgs:?}"
+    );
     emit_frames.store(false, Ordering::Release);
     thread::sleep(Duration::from_millis(700));
     assert_eq!(
@@ -404,7 +434,13 @@ fn host_loop_disabled_still_refine_or_active_input_never_snapshots() {
         "disabled still_refinement must never call snapshot_still_frame"
     );
 
-    // 重新开启，同时每 60ms 发送输入事件（共 600ms > 500ms 静止窗口）阻止静止窗口满 500ms -> 仍不得触发抓帧！
+    // 先注入一次输入事件刷新静止计时（避免 700ms 静屏后开启瞬间抢先抓帧），再重新开启并每 60ms 持续输入（共 600ms > 500ms 静止窗口）！
+    let mut prime_wire = Vec::new();
+    rc_input::encode_events(
+        &[rc_input::InputEvent::MouseMove { x: 5, y: 20 }],
+        &mut prime_wire,
+    );
+    let _ = in_tx.send(NetEvent::ReliableUrgent(prime_wire));
     send_display_ctrl_event(
         &in_tx,
         &DisplayControlMsg::StillRefineConfig { enabled: true },

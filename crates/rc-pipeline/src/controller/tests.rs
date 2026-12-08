@@ -103,11 +103,13 @@ struct FaultyPipelinedDecoder {
     min_in_flight_to_release: usize,
     released: bool,
     flushed: Arc<AtomicUsize>,
+    submitted: Arc<AtomicUsize>,
 }
 
 impl FaultyPipelinedDecoder {
     fn new() -> (Self, Arc<AtomicUsize>) {
         let flushed = Arc::new(AtomicUsize::new(0));
+        let submitted = Arc::new(AtomicUsize::new(0));
         (
             Self {
                 in_flight: VecDeque::new(),
@@ -118,9 +120,14 @@ impl FaultyPipelinedDecoder {
                 min_in_flight_to_release: 1,
                 released: false,
                 flushed: Arc::clone(&flushed),
+                submitted,
             },
             flushed,
         )
+    }
+
+    fn submitted_counter(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.submitted)
     }
 }
 
@@ -155,6 +162,7 @@ impl Decoder for FaultyPipelinedDecoder {
         _kind: FrameKind,
         _deadline_ts: Timestamp,
     ) -> Result<DecodeSubmitStatus> {
+        self.submitted.fetch_add(1, Ordering::Release);
         if self.drop_internally_on_submit {
             // 模拟底层静默丢弃在途帧（制造上层/底层失步：上层以为在途，底层 in_flight_count == 0）
             self.in_flight.clear();
@@ -248,7 +256,14 @@ fn pipelined_fatal_error_finishes_remaining_in_flight_frames_without_leak() {
 
     push_test_frame(&mut ctrl, 1, FrameKind::Idr);
     push_test_frame(&mut ctrl, 2, FrameKind::P);
-    std::thread::sleep(Duration::from_millis(50));
+    let dl = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < dl {
+        let _ = ctrl.take_keyframe_request();
+        if ctrl.has_fatal_error() && ctrl.trace().summary().decode_errors >= 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
     ctrl.shutdown();
 
     let sum = ctrl.trace().summary();
@@ -317,6 +332,7 @@ fn pipelined_per_frame_nonfatal_error_preserves_sibling_frame() {
 fn pipelined_stalled_decoder_with_queued_slot_shuts_down_within_budget() {
     let (mut dec, flushed) = FaultyPipelinedDecoder::new();
     dec.stall_forever = true;
+    let submitted = dec.submitted_counter();
     let ren = FakeRenderer::new(FakeRendererConfig::default()).expect("假渲染器");
     let cfg = PipelineConfig {
         async_decode: true,
@@ -328,7 +344,14 @@ fn pipelined_stalled_decoder_with_queued_slot_shuts_down_within_budget() {
     // 塞满 2 帧在途 + 2 帧排队（总深度受 ASYNC_DECODE_TOTAL_CAP=4 约束）+ 溢出帧被拒
     push_test_frame(&mut ctrl, 1, FrameKind::Idr);
     push_test_frame(&mut ctrl, 2, FrameKind::P);
-    std::thread::sleep(Duration::from_millis(20));
+    let submit_dl = Instant::now() + Duration::from_secs(3);
+    while submitted.load(Ordering::Acquire) < 2 && Instant::now() < submit_dl {
+        std::thread::yield_now();
+    }
+    assert!(
+        submitted.load(Ordering::Acquire) >= 2,
+        "前两帧必须在 3s 内进入解码器在途槽"
+    );
     push_test_frame(&mut ctrl, 3, FrameKind::P);
     push_test_frame(&mut ctrl, 4, FrameKind::P);
 

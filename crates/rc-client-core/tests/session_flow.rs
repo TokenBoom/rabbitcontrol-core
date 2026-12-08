@@ -58,11 +58,15 @@ struct HostRunResult {
     current_bitrate_bps: u32,
 }
 
-/// 在临时端口 `127.0.0.1:0` 上拉起进程内假后端 `HostSession`，返回监听地址与线程句柄。
-fn spawn_inprocess_host(
+/// 在临时端口 `127.0.0.1:0` 上拉起进程内假后端 `HostSession`，返回监听地址、实时码率观测器与线程句柄。
+fn spawn_inprocess_host_with_bitrate(
     injector: RecordingInjector,
     max_duration: Duration,
-) -> (SocketAddr, thread::JoinHandle<HostRunResult>) {
+) -> (
+    SocketAddr,
+    Arc<std::sync::atomic::AtomicU32>,
+    thread::JoinHandle<HostRunResult>,
+) {
     let origin: OriginSlot = Arc::new(Mutex::new(None));
     let clock = origin_clock(Arc::clone(&origin));
     let mut host = HostSession::new(
@@ -121,17 +125,44 @@ fn spawn_inprocess_host(
     }));
 
     let addr = host.local_addr().expect("host local_addr");
+    let live_bitrate = Arc::new(std::sync::atomic::AtomicU32::new(
+        host.current_bitrate_bps(),
+    ));
+    let live_bitrate_bg = Arc::clone(&live_bitrate);
     let handle = thread::spawn(move || {
         host.accept_and_handshake(CONNECT_TIMEOUT)
             .expect("host accept_and_handshake");
         let started = Instant::now();
-        let _summary = host
-            .run(&mut || started.elapsed() >= max_duration)
-            .expect("host run");
+        while started.elapsed() < max_duration
+            && host.state() == rc_session::SessionState::Streaming
+        {
+            let r = host.tick(Duration::from_millis(2)).expect("host tick");
+            live_bitrate_bg.store(
+                host.current_bitrate_bps(),
+                std::sync::atomic::Ordering::Release,
+            );
+            if r.closed.is_some() {
+                break;
+            }
+        }
+        if host.state() != rc_session::SessionState::Closed {
+            let _ = host.close(rc_session::proto::ByeReason::Normal);
+        }
+        let final_bps = host.current_bitrate_bps();
+        live_bitrate_bg.store(final_bps, std::sync::atomic::Ordering::Release);
         HostRunResult {
-            current_bitrate_bps: host.current_bitrate_bps(),
+            current_bitrate_bps: final_bps,
         }
     });
+    (addr, live_bitrate, handle)
+}
+
+/// 在临时端口 `127.0.0.1:0` 上拉起进程内假后端 `HostSession`，返回监听地址与线程句柄。
+fn spawn_inprocess_host(
+    injector: RecordingInjector,
+    max_duration: Duration,
+) -> (SocketAddr, thread::JoinHandle<HostRunResult>) {
+    let (addr, _live_bitrate, handle) = spawn_inprocess_host_with_bitrate(injector, max_duration);
     (addr, handle)
 }
 
@@ -297,13 +328,14 @@ fn watch_mode_sends_no_input() {
             .iter()
             .any(|u| matches!(u, SessionUpdate::Negotiated { .. })));
 
-        for _ in 0..5 {
+        let input_deadline = Instant::now() + Duration::from_secs(5);
+        while observer.injected_count() == 0 && Instant::now() < input_deadline {
             session.send_input(InputEvent::MouseMove { x: 1000, y: 2000 });
             session.send_input(InputEvent::MouseButton {
                 button: MouseButton::Left,
                 pressed: true,
             });
-            thread::sleep(Duration::from_millis(30));
+            thread::sleep(Duration::from_millis(10));
         }
 
         session.send(SessionCommand::Disconnect);
@@ -320,7 +352,8 @@ fn watch_mode_sends_no_input() {
 #[test]
 fn set_bitrate_command_flows_to_host() {
     let injector = RecordingInjector::new();
-    let (host_addr, host_thread) = spawn_inprocess_host(injector, Duration::from_secs(10));
+    let (host_addr, live_bitrate, host_thread) =
+        spawn_inprocess_host_with_bitrate(injector, Duration::from_secs(10));
     let session = SessionHandle::spawn(ui_cfg(host_addr, false));
 
     let updates = collect_until(&session, Duration::from_secs(5), |list| {
@@ -331,11 +364,14 @@ fn set_bitrate_command_flows_to_host() {
         .iter()
         .any(|u| matches!(u, SessionUpdate::Negotiated { .. })));
 
-    // 稍等初次带宽粗测在回环上结算完毕，再下发手动 SetBitrate(reason=2)。
-    thread::sleep(Duration::from_millis(300));
     let target_bps = 3_500_000;
     session.send(SessionCommand::SetBitrate { bps: target_bps });
-    thread::sleep(Duration::from_millis(250));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while live_bitrate.load(std::sync::atomic::Ordering::Acquire) != target_bps
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(5));
+    }
 
     session.send(SessionCommand::Disconnect);
     session.join();
@@ -392,7 +428,10 @@ fn input_events_reach_injector_normalized() {
         None,
     ));
 
-    thread::sleep(Duration::from_millis(250));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while observer.injected_count() < 5 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
     session.send(SessionCommand::Disconnect);
     session.join();
     let _ = host_thread.join().expect("host thread join");

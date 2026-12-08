@@ -182,10 +182,18 @@ fn quic_handshake_streams_and_closes_over_loopback() {
     // host 在子线程 run；主线程驱动 client。
     let stop = Arc::new(AtomicBool::new(false));
     let stop_for_host = Arc::clone(&stop);
+    let (host_done_tx, host_done_rx) = std::sync::mpsc::sync_channel::<()>(1);
     let mut host = host;
     let host_thread = thread::spawn(move || {
+        struct NotifyOnDrop(std::sync::mpsc::SyncSender<()>);
+        impl Drop for NotifyOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.try_send(());
+            }
+        }
+        let _notify = NotifyOnDrop(host_done_tx);
         let summary = host
-            .run(&mut || stop_for_host.load(Ordering::Relaxed))
+            .run(&mut || stop_for_host.load(Ordering::Acquire))
             .expect("host run");
         (summary, host)
     });
@@ -206,12 +214,11 @@ fn quic_handshake_streams_and_closes_over_loopback() {
         client.pipeline().displayed()
     );
 
-    // client 优雅关闭 → host 观测 Bye 并停机。
+    // client 优雅关闭 → 等待 host 观测 Bye 并自行停机（仅超时才置 stop 兜底）。
     let client_summary = client.close(ByeReason::Normal).expect("client close");
     assert_eq!(client.state(), SessionState::Closed);
-    // 给 host 一点时间处理 Bye（回环 µs 级；这里只是让 stop 兜底不抢跑）。
-    thread::sleep(Duration::from_millis(200));
-    stop.store(true, Ordering::Relaxed);
+    let _ = host_done_rx.recv_timeout(Duration::from_secs(3));
+    stop.store(true, Ordering::Release);
     let (host_summary, host) = host_thread.join().expect("host thread");
 
     assert_eq!(host.state(), SessionState::Closed);
@@ -245,10 +252,34 @@ fn quic_host_survives_client_abrupt_disconnect() {
     let (host, client, _origin) = quic_pair();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_for_host = Arc::clone(&stop);
+    let (detached_tx, detached_rx) = std::sync::mpsc::sync_channel::<()>(1);
     let mut host = host;
     let host_thread = thread::spawn(move || {
+        struct DropSender(Option<std::sync::mpsc::SyncSender<()>>);
+        impl Drop for DropSender {
+            fn drop(&mut self) {
+                self.0.take();
+            }
+        }
+        let mut notify = DropSender(Some(detached_tx));
+        while !stop_for_host.load(Ordering::Acquire) && host.state() == SessionState::Streaming {
+            let r = host.tick(Duration::from_millis(2)).expect("host tick");
+            if r.closed.is_some() {
+                break;
+            }
+        }
+        let entered_detached = host.state() == SessionState::Detached;
+        let mut run_polls = 0u32;
         let summary = host
-            .run(&mut || stop_for_host.load(Ordering::Relaxed))
+            .run(&mut || {
+                run_polls = run_polls.saturating_add(1);
+                if entered_detached && run_polls >= 2 {
+                    if let Some(tx) = notify.0.take() {
+                        let _ = tx.try_send(());
+                    }
+                }
+                stop_for_host.load(Ordering::Acquire)
+            })
             .expect("host run");
         (summary, host)
     });
@@ -264,10 +295,11 @@ fn quic_host_survives_client_abrupt_disconnect() {
     }
     drop(client);
 
-    // host 观测 Disconnected（回环上 CONNECTION_CLOSE 即刻可达）→ Detached
-    // 保持窗口；无重连到达，stop 后退出并按红线拆除。
-    thread::sleep(Duration::from_millis(300));
-    stop.store(true, Ordering::Relaxed);
+    // 等待 host 确定性观测 Disconnected 并进入 Detached 保持窗口后再置 stop 退出。
+    detached_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("host 必须在 5s 内观测到客户端断连并进入 Detached");
+    stop.store(true, Ordering::Release);
     let (host_summary, host) = host_thread.join().expect("host 线程必须退出（不挂死）");
 
     assert_eq!(host.state(), SessionState::Closed);
@@ -547,10 +579,18 @@ fn quic_multi_packet_large_frames_survive_n2_budget() {
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_for_host = Arc::clone(&stop);
+    let (host_done_tx, host_done_rx) = std::sync::mpsc::sync_channel::<()>(1);
     let mut host = host;
     let host_thread = thread::spawn(move || {
+        struct NotifyOnDrop(std::sync::mpsc::SyncSender<()>);
+        impl Drop for NotifyOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.try_send(());
+            }
+        }
+        let _notify = NotifyOnDrop(host_done_tx);
         let summary = host
-            .run(&mut || stop_for_host.load(Ordering::Relaxed))
+            .run(&mut || stop_for_host.load(Ordering::Acquire))
             .expect("host run");
         (summary, host)
     });
@@ -574,11 +614,11 @@ fn quic_multi_packet_large_frames_survive_n2_budget() {
         frames.len()
     );
 
-    // 优雅收尾：client Bye(Normal) → host 观测并有序停机。
+    // 优雅收尾：client Bye(Normal) → 等待 host 观测并有序停机（超时再置 stop 兜底）。
     let client_summary = client.close(ByeReason::Normal).expect("client close");
     assert_eq!(client.state(), SessionState::Closed);
-    thread::sleep(Duration::from_millis(200));
-    stop.store(true, Ordering::Relaxed);
+    let _ = host_done_rx.recv_timeout(Duration::from_secs(3));
+    stop.store(true, Ordering::Release);
     let (host_summary, host_after) = host_thread.join().expect("host thread");
 
     assert_eq!(host_after.state(), SessionState::Closed, "host 必须 Closed");
@@ -783,8 +823,16 @@ fn verify_host_tx_loss_activates_fec(loss: f32, seed: u64) {
     let stop_for_host = Arc::clone(&stop);
     let fec_observed = Arc::new(AtomicBool::new(false));
     let fec_observed_for_host = Arc::clone(&fec_observed);
+    let (host_done_tx, host_done_rx) = std::sync::mpsc::sync_channel::<()>(1);
     let host_thread = thread::spawn(move || {
-        while !stop_for_host.load(Ordering::Relaxed) && host.state() == SessionState::Streaming {
+        struct NotifyOnDrop(std::sync::mpsc::SyncSender<()>);
+        impl Drop for NotifyOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.try_send(());
+            }
+        }
+        let _notify = NotifyOnDrop(host_done_tx);
+        while !stop_for_host.load(Ordering::Acquire) && host.state() == SessionState::Streaming {
             let report = host.tick(Duration::from_millis(5)).expect("host tick");
             if host.fec_active() {
                 fec_observed_for_host.store(true, Ordering::Relaxed);
@@ -812,8 +860,8 @@ fn verify_host_tx_loss_activates_fec(loss: f32, seed: u64) {
     }
     let displayed = client.pipeline().displayed();
     let _ = client.close(ByeReason::Normal).expect("client close");
-    thread::sleep(Duration::from_millis(150));
-    stop.store(true, Ordering::Relaxed);
+    let _ = host_done_rx.recv_timeout(Duration::from_secs(3));
+    stop.store(true, Ordering::Release);
     let mut host_after = host_thread.join().expect("host thread");
     if host_after.state() == SessionState::Streaming {
         let _ = host_after.close(ByeReason::Normal);

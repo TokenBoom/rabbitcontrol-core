@@ -1151,7 +1151,24 @@ fn owner_background_terminals_persist_across_reconnect_and_isolate_guests() {
     tools1
         .terminal_input(owner_term_id, b"echo PERSIST_OWNER_OK\n")
         .expect("input to background pty");
-    thread::sleep(Duration::from_millis(180));
+    // 通过同可靠通道上的 terminal_list 往返作为确定性 FIFO 栅栏，确保输入帧已在被控端投递进 PTY 后再断连。
+    tools1.terminal_list().expect("fifo fence list");
+    let mut fence_acked = false;
+    let fence_dl = Instant::now() + Duration::from_secs(5);
+    while !fence_acked && Instant::now() < fence_dl {
+        while let Some(ev) = owner1.try_recv_terminal_event() {
+            if matches!(ev, TerminalEvent::SessionList { .. }) {
+                fence_acked = true;
+            }
+        }
+        if !fence_acked {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    assert!(
+        fence_acked,
+        "terminal_list FIFO fence must complete before disconnect"
+    );
 
     // 排空历史更新，便于每次断连后精确等待被控端回到 HostUpdate::Listening 再发起下一次建连。
     let drain_host_updates = |h: &HostHandle| {

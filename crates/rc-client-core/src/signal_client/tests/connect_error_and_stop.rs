@@ -106,11 +106,17 @@ fn auth_token_provider_failure_sets_structured_relogin_required_ui_error() {
 fn detach_and_stop_returns_within_max_wait_even_when_worker_is_blocked() {
     let gate = Arc::new((Mutex::new(false), Condvar::new()));
     let gate_bg = Arc::clone(&gate);
+    let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
     let provider: TokenProvider = Arc::new(move || {
+        let _ = entered_tx.try_send(());
         let (lock, cv) = &*gate_bg;
         let mut released = lock.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
         while !*released {
-            released = cv.wait(released).unwrap();
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            released = cv.wait_timeout(released, rem).unwrap().0;
         }
         Err("released".to_string())
     });
@@ -132,8 +138,9 @@ fn detach_and_stop_returns_within_max_wait_even_when_worker_is_blocked() {
         },
         |_| {},
     );
-    // Give worker a moment to enter blocked token_provider
-    thread::sleep(Duration::from_millis(20));
+    entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("worker must enter blocked token_provider");
 
     let t0 = Instant::now();
     client.detach_and_stop(Duration::from_millis(60));
@@ -153,11 +160,17 @@ fn detach_and_stop_returns_within_max_wait_even_when_worker_is_blocked() {
 fn set_drop_max_wait_bounds_drop_of_shared_arc_handle() {
     let gate = Arc::new((Mutex::new(false), Condvar::new()));
     let gate_bg = Arc::clone(&gate);
+    let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
     let provider: TokenProvider = Arc::new(move || {
+        let _ = entered_tx.try_send(());
         let (lock, cv) = &*gate_bg;
         let mut released = lock.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
         while !*released {
-            released = cv.wait(released).unwrap();
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            released = cv.wait_timeout(released, rem).unwrap().0;
         }
         Err("released".to_string())
     });
@@ -179,7 +192,9 @@ fn set_drop_max_wait_bounds_drop_of_shared_arc_handle() {
         |_| {},
     ));
     let clone = Arc::clone(&client);
-    thread::sleep(Duration::from_millis(20));
+    entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("worker must enter blocked token_provider");
 
     client.set_drop_max_wait(Some(Duration::ZERO));
     client.request_stop();

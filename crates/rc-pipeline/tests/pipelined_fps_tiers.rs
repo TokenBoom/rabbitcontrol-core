@@ -246,7 +246,8 @@ fn measure_tier_in_flight(fps: u32, burst_frames: usize) -> usize {
 
     release_gate.store(true, Ordering::Release);
     pipe.stop_capture();
-    for _ in 0..80 {
+    let drain_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < drain_deadline {
         let _ = pipe.tick(now_us).expect("drain");
         if !pipe.has_pending_encodes() && !pipe.has_pending_work() {
             break;

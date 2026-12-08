@@ -816,4 +816,10 @@ impl PersistentUdpProbe {
             _ => None,
         }
     }
+
+    #[cfg(test)]
+    pub(in crate::signal_client) fn has_pending_rx_for_test(&self) -> bool {
+        let g = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(&g.sock, Some(s) if s.peek(&mut [0u8; 256]).is_ok())
+    }
 }

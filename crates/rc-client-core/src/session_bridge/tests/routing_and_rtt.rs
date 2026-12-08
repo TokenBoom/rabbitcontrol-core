@@ -1380,7 +1380,7 @@ fn race_lan_and_p2p_cancels_loser_prefers_first_ok_and_fails_closed_on_mtls() {
         false,
         &no_disc,
         move |_lan_cancel| {
-            let _ = p2p_fail_rx.recv();
+            let _ = p2p_fail_rx.recv_timeout(Duration::from_secs(3));
             thread::sleep(Duration::from_millis(25));
             Ok((
                 Box::new(DropTrackTransport {

@@ -1368,6 +1368,8 @@ fn network_generation_increments_on_nat_ip_change_and_reconnect() {
     let observed_addr: Arc<Mutex<SocketAddr>> =
         Arc::new(Mutex::new("198.51.100.10:40001".parse().unwrap()));
     let observed_addr_bg = Arc::clone(&observed_addr);
+    let udp_replies = Arc::new(AtomicUsize::new(0));
+    let udp_replies_bg = Arc::clone(&udp_replies);
 
     let udp_thread = thread::spawn(move || {
         let mut buf = [0u8; 64];
@@ -1378,7 +1380,9 @@ fn network_generation_increments_on_nat_ip_change_and_reconnect() {
                     nonce.copy_from_slice(&buf[14..22]);
                     let obs = *observed_addr_bg.lock().unwrap();
                     let rcsa = build_test_rcsa(obs, nonce);
-                    let _ = udp_sock.send_to(&rcsa, from);
+                    if udp_sock.send_to(&rcsa, from).is_ok() {
+                        udp_replies_bg.fetch_add(1, Ordering::Release);
+                    }
                 }
             }
         }
@@ -1459,16 +1463,26 @@ fn network_generation_increments_on_nat_ip_change_and_reconnect() {
     );
 
     // 同一观测公网地址刷新不应误递增 network_generation
+    let replies_before = udp_replies.load(Ordering::Acquire);
     client.shared.trigger_lightweight_probe_refresh();
-    thread::sleep(Duration::from_millis(40));
+    let dl_same = Instant::now() + Duration::from_secs(3);
+    while udp_replies.load(Ordering::Acquire) <= replies_before && Instant::now() < dl_same {
+        thread::yield_now();
+    }
+    assert!(
+        udp_replies.load(Ordering::Acquire) > replies_before,
+        "mock UDP probe server must reply to lightweight refresh"
+    );
     client.shared.trigger_lightweight_probe_refresh();
     assert_eq!(client.network_generation(), gen_after_connect);
 
     // 观测到新的 public_v4 -> network_generation 必须递增
     *observed_addr.lock().unwrap() = "198.51.100.77:40099".parse().unwrap();
-    client.shared.trigger_lightweight_probe_refresh();
-    thread::sleep(Duration::from_millis(50));
-    client.shared.trigger_lightweight_probe_refresh();
+    let dl_ip = Instant::now() + Duration::from_secs(3);
+    while client.network_generation() == gen_after_connect && Instant::now() < dl_ip {
+        client.shared.trigger_lightweight_probe_refresh();
+        thread::sleep(Duration::from_millis(5));
+    }
     let gen_after_ip_change = client.network_generation();
     assert!(
         gen_after_ip_change > gen_after_connect,
@@ -2167,6 +2181,7 @@ fn connect_request_connection_mode_and_connect_cancel_wire_and_dispatch() {
     // 5) Mock 信令服务端端到端：request_connect_with_options(p2p_only) + send_connect_cancel + 下行 ConnectCancel
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
+    let (server_done_tx, server_done_rx) = mpsc::sync_channel::<()>(1);
     let server_jh = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         stream
@@ -2224,7 +2239,7 @@ fn connect_request_connection_mode_and_connect_cancel_wire_and_dispatch() {
                 "target_id": "100200300"
             }),
         );
-        thread::sleep(Duration::from_millis(200));
+        let _ = server_done_rx.recv_timeout(Duration::from_secs(5));
     });
 
     let srv_cfg = ServerConfig {
@@ -2266,6 +2281,7 @@ fn connect_request_connection_mode_and_connect_cancel_wire_and_dispatch() {
     assert_eq!(got[0].session_id, "host-sid-abort");
     assert_eq!(got[0].target_id.as_deref(), Some("100200300"));
 
+    let _ = server_done_tx.try_send(());
     handle.stop();
     let _ = server_jh.join();
 }

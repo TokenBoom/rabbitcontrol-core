@@ -465,6 +465,17 @@ impl PtyProcess {
     pub fn is_reader_eof(&self) -> bool {
         self.reader_eof.load(Ordering::Acquire)
     }
+
+    #[cfg(test)]
+    pub(crate) fn buffered_output_contains(&self, needle: &[u8]) -> bool {
+        if needle.is_empty() {
+            return true;
+        }
+        let g = self.output_buf.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes: Vec<u8> = g.iter().copied().collect();
+        drop(g);
+        bytes.windows(needle.len()).any(|w| w == needle)
+    }
 }
 
 impl Drop for PtyProcess {

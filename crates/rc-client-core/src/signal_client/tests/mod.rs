@@ -111,6 +111,17 @@ pub(super) fn write_test_frame(stream: &mut TcpStream, val: &serde_json::Value) 
     stream.flush().unwrap();
 }
 
+pub(super) fn wait_probe_readable(probe: &PersistentUdpProbe, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if probe.has_pending_rx_for_test() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    false
+}
+
 pub(super) fn wait_until_connected(
     handle: &SignalClientHandle,
     timeout: Duration,

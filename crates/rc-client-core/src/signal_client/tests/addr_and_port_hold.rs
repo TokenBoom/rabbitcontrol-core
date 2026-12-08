@@ -959,7 +959,10 @@ fn slot_port_hold_drop_sends_rcsp_refresh_after_rebinding_probe_socket() {
     let obs: SocketAddr = "117.14.138.62:4295".parse().unwrap();
     let ans = build_test_rcsa(obs, refresh_nonce);
     srv.send_to(&ans, from).unwrap();
-    thread::sleep(Duration::from_millis(20));
+    assert!(
+        wait_probe_readable(&probe, Duration::from_secs(2)),
+        "RCSA datagram must arrive on probe socket"
+    );
 
     let nat_profile = Mutex::new(NatProfile {
         nat_type: NatType::UdpBlocked,

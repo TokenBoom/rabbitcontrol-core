@@ -145,9 +145,15 @@ fn send_cancellable_exits_promptly_when_channel_full_and_stop_set() {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_clone = Arc::clone(&stop);
 
+    let (ready_tx, ready_rx) = mpsc::channel();
     let started = std::time::Instant::now();
-    let handle = thread::spawn(move || send_cancellable(&tx, 2, &stop_clone));
-    thread::sleep(Duration::from_millis(20));
+    let handle = thread::spawn(move || {
+        let _ = ready_tx.send(());
+        send_cancellable(&tx, 2, &stop_clone)
+    });
+    ready_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker thread must start");
     stop.store(true, Ordering::Release);
     let sent = handle.join().unwrap();
     assert!(!sent);
@@ -374,7 +380,19 @@ fn stale_accepted_sockets_are_drained_on_rule_disable_keeping_other_rules() {
     // Connect to BOTH local listeners BEFORE draining events so both sit in listener_rx.
     let _c1 = TcpStream::connect(("127.0.0.1", p1)).unwrap();
     let _c2 = TcpStream::connect(("127.0.0.1", p2)).unwrap();
-    thread::sleep(Duration::from_millis(30));
+    let accept_deadline = Instant::now() + Duration::from_secs(3);
+    while client.pending_accepted.len() < 2 {
+        let rem = accept_deadline
+            .checked_duration_since(Instant::now())
+            .expect("both local listeners must accept before disabling r1");
+        let ev = client
+            .listener_rx
+            .as_ref()
+            .expect("listener_rx")
+            .recv_timeout(rem)
+            .expect("both local listeners must accept before disabling r1");
+        client.pending_accepted.push_back(ev);
+    }
 
     // Disable r1 -> must discard stale Accepted for r1 while keeping r2's Accepted!
     let _ = client.set_rule_enabled(r1.id, false).unwrap();

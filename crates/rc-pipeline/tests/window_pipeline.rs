@@ -257,8 +257,11 @@ fn multi_stream_pipelines_share_global_frame_seq_wake_and_preserve_layer_id_in_f
     let mut win1_parity = 0usize;
     let mut win2_parity = 0usize;
 
-    for step in 0..400u32 {
-        let now = step * 16_000;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut step = 0u32;
+    while std::time::Instant::now() < deadline {
+        let now = step.wrapping_mul(16_000);
+        step = step.wrapping_add(1);
         clock_us.store(now, Ordering::Relaxed);
         for (pipe, expected_sid, seqs, mut parity_cnt) in [
             (&mut desktop, 0u8, &mut desktop_seqs, None),
@@ -342,9 +345,14 @@ fn window_closed_invalidation_stops_pipeline_cleanly_without_rebuild_loop() {
         .expect("window pipeline");
 
         let mut got_fatal = None;
-        for step in 0..200u32 {
-            match pipe.tick(step * 16_000) {
-                Ok(_) => std::thread::sleep(Duration::from_millis(2)),
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut step = 0u32;
+        while std::time::Instant::now() < deadline {
+            match pipe.tick(step.wrapping_mul(16_000)) {
+                Ok(_) => {
+                    step = step.wrapping_add(1);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
                 Err(e) => {
                     got_fatal = Some(e);
                     break;

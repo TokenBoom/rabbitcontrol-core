@@ -228,8 +228,9 @@ fn drive(
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    // 排空异步编码完成。
-    for _ in 0..200 {
+    // 排空异步编码完成（有界 3s 截止防高并发截断）。
+    let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < drain_deadline {
         if host.has_pending_encodes() {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }

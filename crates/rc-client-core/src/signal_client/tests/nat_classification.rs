@@ -484,7 +484,7 @@ fn lightweight_refresh_recent_nonces_4_slot_ring_accepts_delayed_rcsa_and_evicts
     // 首条刷新的延迟 RCSA 此时才飞回，仍应被 4 槽环接受并更新 NatProfile
     let obs1: SocketAddr = "198.51.100.77:42001".parse().unwrap();
     srv.send_to(&build_test_rcsa(obs1, nonce1), from1).unwrap();
-    thread::sleep(Duration::from_millis(20));
+    assert!(wait_probe_readable(&probe, Duration::from_secs(2)));
     probe.send_lightweight_refresh(&nat_profile);
     assert_eq!(nat_profile.lock().unwrap().public_v4, Some(obs1));
 
@@ -501,7 +501,7 @@ fn lightweight_refresh_recent_nonces_4_slot_ring_accepts_delayed_rcsa_and_evicts
     let obs_evicted: SocketAddr = "198.51.100.88:42002".parse().unwrap();
     srv.send_to(&build_test_rcsa(obs_evicted, nonce2), from1)
         .unwrap();
-    thread::sleep(Duration::from_millis(20));
+    assert!(wait_probe_readable(&probe, Duration::from_secs(2)));
     probe.send_lightweight_refresh(&nat_profile);
     let (_nonce7, _) = recv_pkt();
     assert_eq!(nat_profile.lock().unwrap().public_v4, Some(obs1));
@@ -510,7 +510,7 @@ fn lightweight_refresh_recent_nonces_4_slot_ring_accepts_delayed_rcsa_and_evicts
     let obs_kept: SocketAddr = "198.51.100.99:42003".parse().unwrap();
     srv.send_to(&build_test_rcsa(obs_kept, nonce4), from4)
         .unwrap();
-    thread::sleep(Duration::from_millis(20));
+    assert!(wait_probe_readable(&probe, Duration::from_secs(2)));
     probe.send_lightweight_refresh(&nat_profile);
     let (_nonce8, _) = recv_pkt();
     assert_eq!(nat_profile.lock().unwrap().public_v4, Some(obs_kept));
@@ -559,7 +559,7 @@ fn unconnected_dual_stack_probe_reuses_single_port_and_rejects_unlisted_source()
     rogue_srv
         .send_to(&build_test_rcsa(rogue_obs, nonce6), probe_v4_dst)
         .unwrap();
-    thread::sleep(Duration::from_millis(20));
+    assert!(wait_probe_readable(&probe, Duration::from_secs(2)));
     probe.send_lightweight_refresh(&nat_profile);
     assert!(nat_profile.lock().unwrap().public_v6.is_none());
     assert!(nat_profile.lock().unwrap().public_v4.is_none());
@@ -573,8 +573,14 @@ fn unconnected_dual_stack_probe_reuses_single_port_and_rejects_unlisted_source()
     v6_srv
         .send_to(&build_test_rcsa(obs_v6, nonce6), from6)
         .unwrap();
-    thread::sleep(Duration::from_millis(20));
-    probe.send_lightweight_refresh(&nat_profile);
+    for _ in 0..2 {
+        assert!(wait_probe_readable(&probe, Duration::from_secs(2)));
+        probe.send_lightweight_refresh(&nat_profile);
+        let p = nat_profile.lock().unwrap();
+        if p.public_v4 == Some(obs_v4) && p.public_v6 == Some(obs_v6) {
+            break;
+        }
+    }
     let prof = nat_profile.lock().unwrap().clone();
     assert_eq!(prof.public_v4, Some(obs_v4));
     assert_eq!(prof.public_v6, Some(obs_v6));
@@ -919,7 +925,7 @@ fn valid_rcsa_recovers_from_udp_blocked_and_probe_timeouts_are_relaxed() {
     // 2) 回包有效 RCSA -> 再次轻量刷新收包后必须立即脱离 UdpBlocked 降级为 ConeUnverified
     let obs: SocketAddr = "198.51.100.66:43210".parse().unwrap();
     srv.send_to(&build_test_rcsa(obs, nonce), from).unwrap();
-    thread::sleep(Duration::from_millis(20));
+    assert!(wait_probe_readable(&probe, Duration::from_secs(2)));
 
     assert!(
         probe.send_lightweight_refresh(&nat_profile),
@@ -1013,7 +1019,7 @@ fn lightweight_refresh_sends_alt_port_rcsp_v2_every_4th_tick_without_polluting_n
     alt_srv
         .send_to(&build_test_rcsa(alt_obs, alt_nonce), alt_from)
         .unwrap();
-    thread::sleep(Duration::from_millis(20));
+    assert!(wait_probe_readable(&probe, Duration::from_secs(2)));
 
     // 第 5 次刷新排空副口 RCSA（零污染），并发送主口新探测包
     probe.send_lightweight_refresh(&nat_profile);
@@ -1033,7 +1039,7 @@ fn lightweight_refresh_sends_alt_port_rcsp_v2_every_4th_tick_without_polluting_n
     primary_srv
         .send_to(&build_test_rcsa(updated_primary_obs, nonce_p5), from_p5)
         .unwrap();
-    thread::sleep(Duration::from_millis(20));
+    assert!(wait_probe_readable(&probe, Duration::from_secs(2)));
 
     alt_srv
         .set_read_timeout(Some(Duration::from_millis(60)))

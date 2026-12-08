@@ -212,18 +212,24 @@ fn repro_p1_2_pre_wave4_drain_truncates_on_3ms_slice() {
         &secret_bytes,
     );
     host.send_to(&ack, last_addr).unwrap();
-    thread::sleep(Duration::from_millis(5));
 
     // Set cursor to 0 and invoke the exact pre-Wave-4 unbounded harvest (`time_slice = None`)!
-    state.aux_rx_cursor = 0;
     let mut buf = [0u8; 256];
-    let hit = crate::p2p::punch_loop::drain_aux_sockets_rx_with_slice(
-        &mut buf,
-        &ctx,
-        &target_canons,
-        &mut state,
-        None,
-    );
+    let mut hit = None;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while hit.is_none() && Instant::now() < deadline {
+        state.aux_rx_cursor = 0;
+        hit = crate::p2p::punch_loop::drain_aux_sockets_rx_with_slice(
+            &mut buf,
+            &ctx,
+            &target_canons,
+            &mut state,
+            None,
+        );
+        if hit.is_none() {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
     assert!(
         hit.is_some(),
         "pre-Wave-4 harvest must drain all 72 sockets without truncating before socket 71 (cursor stopped at {})",

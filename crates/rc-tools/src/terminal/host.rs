@@ -1096,6 +1096,13 @@ impl TerminalHostEngine {
         self.flush_deferred_ctrl();
         out
     }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn pty_buffered_contains(&self, term_id: u32, needle: &[u8]) -> bool {
+        self.sessions
+            .get(&term_id)
+            .is_some_and(|s| s.pty.buffered_output_contains(needle))
+    }
 }
 
 impl Drop for TerminalHostEngine {

@@ -32,6 +32,7 @@ struct PolishHooksState {
     list_apps_panic_once: AtomicBool,
     list_apps_calls: AtomicUsize,
     live_icon_calls: AtomicUsize,
+    live_icon_done: AtomicUsize,
     live_icon_delay: Mutex<Duration>,
     live_icon_result: Mutex<Option<LiveWindowIcon>>,
 }
@@ -117,7 +118,9 @@ impl WindowPlatformHooks for PolishHooks {
         if !d.is_zero() {
             thread::sleep(d);
         }
-        Ok(self.0.live_icon_result.lock().unwrap().clone())
+        let res = self.0.live_icon_result.lock().unwrap().clone();
+        self.0.live_icon_done.fetch_add(1, Ordering::AcqRel);
+        Ok(res)
     }
     fn open_or_launch_app(
         &self,
@@ -726,7 +729,15 @@ fn l1_platform_ops_panic_isolation_and_stale_generation_skip() {
         })
         .unwrap(),
     );
-    // 再连续塞入 2 个 list_apps 排队，然后立刻递进代次。
+    // 等待后台线程真正进入慢 capture_live_window_icon 后，再塞入 2 个 list_apps 排队并递进代次。
+    let enter_dl = Instant::now() + Duration::from_secs(3);
+    while state.live_icon_calls.load(Ordering::Acquire) < 1 && Instant::now() < enter_dl {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        state.live_icon_calls.load(Ordering::Acquire) >= 1,
+        "后台线程必须在 3s 内进入 capture_live_window_icon"
+    );
     let calls_before = state.list_apps_calls.load(Ordering::Acquire);
     ctx.dispatch_display_ctrl_msg(
         display_ctrl::encode_display_ctrl(&DisplayControlMsg::WindowListAppsReq).unwrap(),
@@ -735,10 +746,22 @@ fn l1_platform_ops_panic_isolation_and_stale_generation_skip() {
         display_ctrl::encode_display_ctrl(&DisplayControlMsg::WindowListAppsReq).unwrap(),
     );
     ctx.window_mode.bump_platform_ops_gen();
-    // 模拟新代次立即登记 501 为 in_flight。
+    // 模拟新代次立即登记 501 为 in_flight，等待陈旧后台钩子真正完成后再轮询校验。
     ctx.window_mode.in_flight_live_icons.insert(501);
-    thread::sleep(Duration::from_millis(90));
-    ctx.poll_window_mode_tick();
+    let done_dl = Instant::now() + Duration::from_secs(3);
+    while state.live_icon_done.load(Ordering::Acquire) < 1 && Instant::now() < done_dl {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        state.live_icon_done.load(Ordering::Acquire) >= 1,
+        "陈旧后台 live_icon 钩子必须在 3s 内返回"
+    );
+    // 等待工作线程将陈旧结果压入回流通道并跳过排队中的 2 个陈旧 list_apps。
+    let drain_dl = Instant::now() + Duration::from_millis(50);
+    while Instant::now() < drain_dl {
+        ctx.poll_window_mode_tick();
+        thread::sleep(Duration::from_millis(2));
+    }
     assert!(
         ctx.window_mode.in_flight_live_icons.contains(&501),
         "L1：陈旧代次的动态图标回流绝不得清除新代次登记的 in_flight_live_icons"

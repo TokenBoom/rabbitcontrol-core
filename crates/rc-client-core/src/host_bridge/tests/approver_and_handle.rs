@@ -378,8 +378,20 @@ fn set_password_immediately_after_spawn_is_observed_by_worker() {
     host.set_password(Some("NEW-PASS-2".to_string()));
     let addr = host.listen_addr();
 
-    // 等待工作线程完成至多一轮 accept 分片（500ms）并重建 HostSession 使新密码生效。
-    thread::sleep(Duration::from_millis(650));
+    // 等待工作线程发出初始 Listening + set_password 触发的重建 Listening（取代固定 650ms sleep）。
+    let mut listening_events = 0usize;
+    let rebuild_dl = Instant::now() + Duration::from_secs(5);
+    while listening_events < 2 && Instant::now() < rebuild_dl {
+        match host.try_recv_update() {
+            Some(HostUpdate::Listening { .. }) => listening_events += 1,
+            Some(_) => {}
+            None => thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    assert!(
+        listening_events >= 2,
+        "set_password 后工作线程必须在 5s 内重建 HostSession 并发出第 2 次 Listening（实际 {listening_events}）"
+    );
 
     let client =
         crate::session_bridge::SessionHandle::spawn(crate::session_bridge::UiSessionConfig {

@@ -204,10 +204,15 @@ fn missing_first_idr_watchdog_uses_decoder_need_keyframe_and_bypasses_host_stati
         .expect("open window stream");
 
     // 1) Host 发出菜单唯一首帧（t = 10ms），Client 尚未注册该流。
-    for _ in 0..8 {
-        host.tick(Duration::from_millis(2)).unwrap();
-        std::thread::sleep(Duration::from_millis(2));
+    let mut sent = 0usize;
+    let dl1 = Instant::now() + Duration::from_secs(3);
+    while sent == 0 && Instant::now() < dl1 {
+        sent += host.tick(Duration::from_millis(2)).unwrap().datagrams_sent;
+        if sent == 0 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
+    assert!(sent > 0, "Host 必须在 3s 内发出菜单首帧");
     client
         .tick(Duration::from_millis(2), Instant::now())
         .unwrap();
@@ -285,10 +290,15 @@ fn early_udp_before_ensure_triggers_immediate_idr_while_recent_close_tail_does_n
         .expect("open window stream");
 
     // 1) Host 发出首帧，Client 尚未 ensure_window_stream -> 丢弃并记录早到时刻
-    for _ in 0..8 {
-        host.tick(Duration::from_millis(2)).unwrap();
-        std::thread::sleep(Duration::from_millis(2));
+    let mut sent1 = 0usize;
+    let dl1 = Instant::now() + Duration::from_secs(3);
+    while sent1 == 0 && Instant::now() < dl1 {
+        sent1 += host.tick(Duration::from_millis(2)).unwrap().datagrams_sent;
+        if sent1 == 0 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
+    assert!(sent1 > 0, "Host 必须在 3s 内发出早到首帧");
     client
         .tick(Duration::from_millis(2), Instant::now())
         .unwrap();
@@ -310,10 +320,15 @@ fn early_udp_before_ensure_triggers_immediate_idr_while_recent_close_tail_does_n
     assert!(client.unregister_window_stream(sid));
     clock.store(start.wrapping_add(250_000), Ordering::Relaxed);
     host.request_window_idr(sid, 0);
-    for _ in 0..4 {
-        host.tick(Duration::from_millis(2)).unwrap();
-        std::thread::sleep(Duration::from_millis(2));
+    let mut sent2 = 0usize;
+    let dl2 = Instant::now() + Duration::from_secs(3);
+    while sent2 == 0 && Instant::now() < dl2 {
+        sent2 += host.tick(Duration::from_millis(2)).unwrap().datagrams_sent;
+        if sent2 == 0 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
+    assert!(sent2 > 0, "Host 必须在 3s 内发出关流尾包");
     client
         .tick(Duration::from_millis(2), Instant::now())
         .unwrap();

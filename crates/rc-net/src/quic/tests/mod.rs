@@ -546,8 +546,14 @@ fn bounded_reliable_backpressure_delivers_over_512_messages_without_drops() {
         client
     });
 
-    // 刻意停顿让有界接收队列填满并反压对端。
-    std::thread::sleep(Duration::from_millis(60));
+    // 等待有界接收队列填满并反压对端（以 recv_bytes 替代固定墙钟 sleep）。
+    let fill_target_bytes = (RELIABLE_RECV_CAPACITY as u64) * 4096;
+    let fill_deadline = Instant::now() + Duration::from_secs(3);
+    while host.shared.recv_bytes.load(Ordering::Relaxed) < fill_target_bytes
+        && Instant::now() < fill_deadline
+    {
+        std::thread::yield_now();
+    }
 
     let mut received = Vec::with_capacity(TOTAL as usize);
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -593,7 +599,15 @@ fn bounded_reliable_backpressure_delivers_over_512_messages_without_drops() {
             }
         }
     });
-    std::thread::sleep(Duration::from_millis(40));
+    // 等待 flooder 将 reliable_rx 灌满，确保读线程进入阻塞发送状态后再验证 Drop 不死锁。
+    let before_flood_bytes = host.shared.recv_bytes.load(Ordering::Relaxed);
+    let flood_target_bytes = before_flood_bytes + (RELIABLE_RECV_CAPACITY as u64) * 1024;
+    let flood_wait_deadline = Instant::now() + Duration::from_secs(3);
+    while host.shared.recv_bytes.load(Ordering::Relaxed) < flood_target_bytes
+        && Instant::now() < flood_wait_deadline
+    {
+        std::thread::yield_now();
+    }
     let drop_start = Instant::now();
     drop(host);
     assert!(

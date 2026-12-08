@@ -117,11 +117,10 @@ impl CaptureBackend for HostClockWindowCapture {
 #[test]
 fn host_clock_anchor_transitions_pending_to_host_clock_monotonically_and_reuses_origin() {
     let base_instant = Instant::now();
-    let base_host_us: u64 = 500_000_000;
-    let host_clock: Arc<dyn Fn() -> Option<u64> + Send + Sync> = Arc::new(move || {
-        let dt = u64::try_from(base_instant.elapsed().as_micros()).unwrap_or(0);
-        Some(base_host_us.saturating_add(dt))
-    });
+    let host_clock_us = Arc::new(AtomicU64::new(500_000_000));
+    let host_clock_bg = Arc::clone(&host_clock_us);
+    let host_clock: Arc<dyn Fn() -> Option<u64> + Send + Sync> =
+        Arc::new(move || Some(host_clock_bg.load(Ordering::Acquire)));
 
     let started_at = base_instant
         .checked_sub(Duration::from_secs(6))
@@ -144,8 +143,8 @@ fn host_clock_anchor_transitions_pending_to_host_clock_monotonically_and_reuses_
         "origin 必须就地切换为 ClockOrigin::HostClock({first_origin})"
     );
 
-    // 推进一小段时间后再次解析：必须原样复用同一原点，会话钟持续前进。
-    thread::sleep(Duration::from_millis(5));
+    // 推进虚拟主机时钟 5ms 后再次解析：必须原样复用同一原点，会话钟持续前进。
+    host_clock_us.fetch_add(5_000, Ordering::AcqRel);
     let second_origin = anchor
         .resolve_or_anchor_host_clock_origin()
         .expect("subsequent resolve must reuse HostClock origin");

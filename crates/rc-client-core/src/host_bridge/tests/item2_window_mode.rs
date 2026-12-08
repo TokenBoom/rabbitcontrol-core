@@ -46,6 +46,8 @@ struct Item2HooksState {
     tracked_pids: Mutex<Vec<u32>>,
     live_icon: Mutex<Option<LiveWindowIcon>>,
     list_apps_delay: Mutex<Duration>,
+    list_apps_entered: std::sync::atomic::AtomicUsize,
+    list_apps_done: std::sync::atomic::AtomicUsize,
     injected_inputs: Mutex<Vec<(u32, InputEvent)>>,
     injected_unicode: Mutex<Vec<(u32, String)>>,
     released_inputs: Mutex<Vec<Option<u32>>>,
@@ -166,11 +168,18 @@ impl WindowPlatformHooks for Item2Hooks {
         true
     }
     fn list_apps(&self) -> Result<Vec<RemoteAppInfo>, String> {
+        self.0
+            .list_apps_entered
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let d = *self.0.list_apps_delay.lock().unwrap();
         if !d.is_zero() {
             thread::sleep(d);
         }
-        Ok(self.0.apps.lock().unwrap().clone())
+        let res = self.0.apps.lock().unwrap().clone();
+        self.0
+            .list_apps_done
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Ok(res)
     }
     fn get_app_icons(&self, _app_ids: &[String]) -> Result<Vec<RemoteAppIcon>, String> {
         let d = *self.0.list_apps_delay.lock().unwrap();
@@ -772,11 +781,26 @@ fn stab_p0_4_stab_p0_8_and_drop_p1_2_non_blocking_ops_router_wiring_and_vd_rescu
         "list_apps 必须异步卸载到 rc-win-platform-ops，不得阻塞媒体主循环"
     );
 
-    // 在结果返回前锁屏再解锁（递进 generation）-> 陈旧结果必须被丢弃。
+    // 先等待后台线程真正进入慢 list_apps，再在结果返回前锁屏（递进 generation），确保命中在途旧代次丢弃路径。
+    let enter_dl = Instant::now() + Duration::from_secs(3);
+    while state.list_apps_entered.load(Ordering::Acquire) < 1 && Instant::now() < enter_dl {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        state.list_apps_entered.load(Ordering::Acquire) >= 1,
+        "后台线程必须在 3s 内开始执行 list_apps"
+    );
     mock_plat.screen_locked.store(true, Ordering::Release);
     ctx.last_screen_state_check = Instant::now() - Duration::from_secs(1);
     ctx.poll_screen_state_and_wake();
-    thread::sleep(Duration::from_millis(110));
+    let stale_dl = Instant::now() + Duration::from_secs(3);
+    while state.list_apps_done.load(Ordering::Acquire) < 1 && Instant::now() < stale_dl {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        state.list_apps_done.load(Ordering::Acquire) >= 1,
+        "慢 list_apps 必须在 3s 内完成"
+    );
     let _ = ctx.poll_window_mode_tick();
     let stale_msgs = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
     assert!(

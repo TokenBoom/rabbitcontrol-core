@@ -591,6 +591,7 @@ fn tcp_relay_transport_connects_end_to_end_via_mock_socks5_proxy() {
     // 1) 启动本地 Mock RCR1 中继后端，完成握手并回送一条 Reliable 帧
     let backend_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock relay backend");
     let backend_addr = backend_listener.local_addr().unwrap();
+    let (backend_done_tx, backend_done_rx) = std::sync::mpsc::sync_channel::<()>(1);
     let backend_srv = thread::spawn(move || {
         let (mut s, _) = backend_listener.accept().expect("accept relay backend");
         let mut hdr = [0u8; 6];
@@ -608,7 +609,7 @@ fn tcp_relay_transport_connects_end_to_end_via_mock_socks5_proxy() {
         frame.extend_from_slice(b"hello");
         s.write_all(&frame).unwrap();
         let _ = s.flush();
-        thread::sleep(Duration::from_millis(120));
+        let _ = backend_done_rx.recv_timeout(Duration::from_secs(5));
     });
 
     // 2) 启动 Mock SOCKS5 代理（带用户名密码认证）转发至本地 RCR1 后端
@@ -649,6 +650,7 @@ fn tcp_relay_transport_connects_end_to_end_via_mock_socks5_proxy() {
         }
     }
     assert_eq!(received.as_deref(), Some(b"hello".as_slice()));
+    let _ = backend_done_tx.try_send(());
     drop(transport);
     proxy_srv.join().unwrap();
     backend_srv.join().unwrap();

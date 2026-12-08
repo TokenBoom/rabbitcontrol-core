@@ -499,8 +499,10 @@ fn three_concurrent_window_streams_loopback_with_5pct_loss_and_fec() {
         })));
 
     let base = Instant::now();
-    for step in 0..400u32 {
-        rig.clock.store(step * 5_000, Ordering::Relaxed);
+    let mut step = 0u32;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        rig.clock.store(step.wrapping_mul(5_000), Ordering::Relaxed);
         rig.host.tick(Duration::ZERO).expect("host tick");
         rig.client
             .tick(
@@ -516,6 +518,7 @@ fn three_concurrent_window_streams_loopback_with_5pct_loss_and_fec() {
             break;
         }
         drop(map);
+        step = step.wrapping_add(1);
         std::thread::sleep(Duration::from_millis(2));
     }
 
@@ -623,8 +626,13 @@ fn window_idr_ack_and_inflight_new_idr_fallback_close_loop() {
     assert!(immediate.is_none());
 
     let mut acked = false;
-    for step in 1..200u32 {
-        rig.clock.store(100_000 + step * 5_000, Ordering::Relaxed);
+    let mut step = 1u32;
+    let dl_ack = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl_ack {
+        rig.clock.store(
+            100_000u32.wrapping_add(step.wrapping_mul(5_000)),
+            Ordering::Relaxed,
+        );
         rig.host.tick(Duration::ZERO).expect("host tick");
         for (ack_sid, seq) in rig.host.drain_window_idr_acks() {
             assert_eq!(ack_sid, sid);
@@ -640,6 +648,7 @@ fn window_idr_ack_and_inflight_new_idr_fallback_close_loop() {
         if acked && received_idrs.load(Ordering::Relaxed) >= 1 {
             break;
         }
+        step = step.wrapping_add(1);
         std::thread::sleep(Duration::from_millis(2));
     }
     let stats_after_ack = rig.client.window_stream_stats(sid).unwrap();
@@ -664,20 +673,26 @@ fn window_idr_ack_and_inflight_new_idr_fallback_close_loop() {
 
     let prev_idrs = received_idrs.load(Ordering::Relaxed);
     rig.host.request_window_idr(sid, 0);
-    for step in 1..200u32 {
-        rig.clock.store(t_req + step * 5_000, Ordering::Relaxed);
+    let mut step2 = 1u32;
+    let dl_fb = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl_fb {
+        rig.clock.store(
+            t_req.wrapping_add(step2.wrapping_mul(5_000)),
+            Ordering::Relaxed,
+        );
         rig.host.tick(Duration::ZERO).expect("host tick 2");
         // 故意丢弃 drain_window_idr_acks()，模拟 WindowIdrAck 丢失。
         let _ = rig.host.drain_window_idr_acks();
         rig.client
             .tick(
                 Duration::ZERO,
-                base + Duration::from_secs(5) + Duration::from_millis(u64::from(step) * 5),
+                base + Duration::from_secs(5) + Duration::from_millis(u64::from(step2) * 5),
             )
             .expect("client tick 2");
         if received_idrs.load(Ordering::Relaxed) > prev_idrs {
             break;
         }
+        step2 = step2.wrapping_add(1);
         std::thread::sleep(Duration::from_millis(2));
     }
     let stats_fallback = rig.client.window_stream_stats(sid).unwrap();
@@ -742,8 +757,11 @@ fn window_closed_tears_down_only_closing_window_without_killing_session() {
 
     let base = Instant::now();
     let mut closed_events: Vec<ClosedWindowStream> = Vec::new();
-    for step in 0..250u32 {
-        rig.clock.store(step * 16_000, Ordering::Relaxed);
+    let mut step = 0u32;
+    let dl_close = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl_close {
+        rig.clock
+            .store(step.wrapping_mul(16_000), Ordering::Relaxed);
         rig.host
             .tick(Duration::ZERO)
             .expect("WindowClosed on one window must NEVER fail HostSession::tick");
@@ -757,6 +775,7 @@ fn window_closed_tears_down_only_closing_window_without_killing_session() {
         if !closed_events.is_empty() && alive_frames.load(Ordering::Relaxed) >= 3 {
             break;
         }
+        step = step.wrapping_add(1);
         std::thread::sleep(Duration::from_millis(2));
     }
 
@@ -965,13 +984,17 @@ fn per_stream_idr_backpressure_isolation_and_global_seq_across_desktop_resume() 
     // 先跑出几帧全屏（layer_id == 0），再暂停全屏并打开两路窗口流。
     let base = Instant::now();
     let mut desktop_seq_before = 0u64;
-    for step in 0..100u32 {
-        rig.clock.store(step * 16_000, Ordering::Relaxed);
+    let mut step = 0u32;
+    let dl_desk = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl_desk {
+        rig.clock
+            .store(step.wrapping_mul(16_000), Ordering::Relaxed);
         rig.host.tick(Duration::ZERO).expect("desktop tick");
         if let Some(last) = rig.host.last_sent_frame_seq() {
             desktop_seq_before = last;
             break;
         }
+        step = step.wrapping_add(1);
         std::thread::sleep(Duration::from_millis(2));
     }
 
@@ -1014,18 +1037,22 @@ fn per_stream_idr_backpressure_isolation_and_global_seq_across_desktop_resume() 
         *guard = (*guard).max(f.frame_seq.0);
     })));
 
-    for step in 100..260u32 {
-        rig.clock.store(step * 5_000, Ordering::Relaxed);
+    let mut step_win = 100u32;
+    let dl_win = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl_win {
+        rig.clock
+            .store(step_win.wrapping_mul(5_000), Ordering::Relaxed);
         rig.host.tick(Duration::ZERO).expect("window tick");
         rig.client
             .tick(
                 Duration::ZERO,
-                base + Duration::from_millis(u64::from(step) * 5),
+                base + Duration::from_millis(u64::from(step_win) * 5),
             )
             .expect("client tick");
         if a_frames.load(Ordering::Relaxed) >= 4 {
             break;
         }
+        step_win = step_win.wrapping_add(1);
         std::thread::sleep(Duration::from_millis(2));
     }
     assert!(
@@ -1053,8 +1080,11 @@ fn per_stream_idr_backpressure_isolation_and_global_seq_across_desktop_resume() 
     rig.host.request_idr_on_path_switch();
 
     let mut desktop_seq_after = None;
-    for step in 260..420u32 {
-        rig.clock.store(step * 5_000, Ordering::Relaxed);
+    let mut step_res = step_win.max(260);
+    let dl_res = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl_res {
+        rig.clock
+            .store(step_res.wrapping_mul(5_000), Ordering::Relaxed);
         rig.host.tick(Duration::ZERO).expect("desktop resumed tick");
         for ev in rig.client_handle.datagrams_sent() {
             let _ = ev;
@@ -1065,6 +1095,7 @@ fn per_stream_idr_backpressure_isolation_and_global_seq_across_desktop_resume() 
                 break;
             }
         }
+        step_res = step_res.wrapping_add(1);
         std::thread::sleep(Duration::from_millis(2));
     }
     assert!(

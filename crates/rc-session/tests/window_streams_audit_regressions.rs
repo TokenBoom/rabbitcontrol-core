@@ -258,8 +258,10 @@ fn ensure_window_stream_is_idempotent_and_preserves_reference_chain() {
 
     let base = Instant::now();
     // 先交付至少 2 帧（1 IDR + 1 P 帧），建立健康参考链。
-    for step in 1..100u32 {
-        clock.store(10_000 + step * 5_000, Ordering::Relaxed);
+    let mut step = 1u32;
+    let dl1 = Instant::now() + Duration::from_secs(5);
+    while delivered.load(Ordering::Relaxed) < 2 && Instant::now() < dl1 {
+        clock.store(10_000 + step.wrapping_mul(5_000), Ordering::Relaxed);
         host.tick(Duration::ZERO).unwrap();
         client
             .tick(
@@ -267,10 +269,10 @@ fn ensure_window_stream_is_idempotent_and_preserves_reference_chain() {
                 base + Duration::from_millis(u64::from(step) * 5),
             )
             .unwrap();
-        if delivered.load(Ordering::Relaxed) >= 2 {
-            break;
+        step = step.wrapping_add(1);
+        if delivered.load(Ordering::Relaxed) < 2 {
+            std::thread::sleep(Duration::from_millis(2));
         }
-        std::thread::sleep(Duration::from_millis(2));
     }
     let stats_before = client.window_stream_stats(sid).expect("stats before");
     assert!(stats_before.frames_delivered >= 2);
@@ -286,8 +288,9 @@ fn ensure_window_stream_is_idempotent_and_preserves_reference_chain() {
 
     // 后续 P 帧必须直接交付，绝不因参考链被重置而产生 DecoderNeedKeyframe IDR 请求。
     let before_count = delivered.load(Ordering::Relaxed);
-    for step in 100..220u32 {
-        clock.store(10_000 + step * 5_000, Ordering::Relaxed);
+    let dl2 = Instant::now() + Duration::from_secs(5);
+    while delivered.load(Ordering::Relaxed) < before_count + 2 && Instant::now() < dl2 {
+        clock.store(10_000 + step.wrapping_mul(5_000), Ordering::Relaxed);
         host.tick(Duration::ZERO).unwrap();
         client
             .tick(
@@ -295,10 +298,10 @@ fn ensure_window_stream_is_idempotent_and_preserves_reference_chain() {
                 base + Duration::from_millis(u64::from(step) * 5),
             )
             .unwrap();
-        if delivered.load(Ordering::Relaxed) >= before_count + 2 {
-            break;
+        step = step.wrapping_add(1);
+        if delivered.load(Ordering::Relaxed) < before_count + 2 {
+            std::thread::sleep(Duration::from_millis(2));
         }
-        std::thread::sleep(Duration::from_millis(2));
     }
     let stats_after = client.window_stream_stats(sid).expect("stats after");
     assert!(
@@ -323,8 +326,10 @@ fn window_stream_frames_do_not_pollute_desktop_last_sent_frame_seq() {
 
     // 1) 让全屏桌面先发出 2 帧，记录桌面末帧 seq 后进入静止状态。
     let mut desktop_seq = None;
-    for step in 1..120u32 {
-        clock.store(10_000 + step * 5_000, Ordering::Relaxed);
+    let mut step = 1u32;
+    let dl1 = Instant::now() + Duration::from_secs(5);
+    while desktop_seq.is_none() && Instant::now() < dl1 {
+        clock.store(10_000 + step.wrapping_mul(5_000), Ordering::Relaxed);
         host.tick(Duration::ZERO).unwrap();
         client
             .tick(
@@ -338,6 +343,7 @@ fn window_stream_frames_do_not_pollute_desktop_last_sent_frame_seq() {
                 break;
             }
         }
+        step = step.wrapping_add(1);
         std::thread::sleep(Duration::from_millis(2));
     }
     let desktop_seq = desktop_seq.expect("desktop should send 2 frames");
@@ -370,8 +376,9 @@ fn window_stream_frames_do_not_pollute_desktop_last_sent_frame_seq() {
         }
     })));
 
-    for step in 120..260u32 {
-        clock.store(10_000 + step * 5_000, Ordering::Relaxed);
+    let dl2 = Instant::now() + Duration::from_secs(5);
+    while win_delivered.load(Ordering::Relaxed) < 5 && Instant::now() < dl2 {
+        clock.store(10_000 + step.wrapping_mul(5_000), Ordering::Relaxed);
         host.tick(Duration::ZERO).unwrap();
         client
             .tick(
@@ -379,10 +386,10 @@ fn window_stream_frames_do_not_pollute_desktop_last_sent_frame_seq() {
                 base + Duration::from_millis(u64::from(step) * 5),
             )
             .unwrap();
-        if win_delivered.load(Ordering::Relaxed) >= 5 {
-            break;
+        step = step.wrapping_add(1);
+        if win_delivered.load(Ordering::Relaxed) < 5 {
+            std::thread::sleep(Duration::from_millis(2));
         }
-        std::thread::sleep(Duration::from_millis(2));
     }
     let observed_win_seq = *max_win_seq.lock().unwrap();
     assert!(

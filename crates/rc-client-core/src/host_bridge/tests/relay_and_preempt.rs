@@ -40,12 +40,19 @@ fn relay_incoming_purge_before_keeps_new_switch_tokens_from_same_peer() {
         ..RelayIncoming::default()
     };
 
-    queue.push(make_item("111222333", "old-token"));
-    thread::sleep(Duration::from_millis(10));
     let session_started_at = Instant::now();
-    thread::sleep(Duration::from_millis(10));
-    queue.push(make_item("111222333", "new-relay-switch-token"));
-    queue.push(make_item("444555666", "other-peer-token"));
+    queue.push_with_enqueued_at(
+        make_item("111222333", "old-token"),
+        session_started_at - Duration::from_millis(10),
+    );
+    queue.push_with_enqueued_at(
+        make_item("111222333", "new-relay-switch-token"),
+        session_started_at + Duration::from_millis(10),
+    );
+    queue.push_with_enqueued_at(
+        make_item("444555666", "other-peer-token"),
+        session_started_at + Duration::from_millis(10),
+    );
 
     queue.purge_for_peer_before(
         Some("111222333"),
@@ -142,13 +149,15 @@ fn relay_incoming_has_preempt_candidate_covers_same_peer_idle_and_active_third_p
     assert!(!q.has_preempt_candidate(ttl, Some("peer-a"), 0, false));
 
     // 1) 同设备重连：即使旧会话活跃（idle=0, !detached）也立即允许抢占。
-    q.push(mk("peer-a", false, vec![], false));
+    q.push_with_enqueued_at(
+        mk("peer-a", false, vec![], false),
+        Instant::now() - Duration::from_millis(5),
+    );
     assert!(q.has_preempt_candidate(ttl, Some("peer-a"), 0, false));
     // 空 active_peer_id 不得误匹配。
     assert!(!q.has_preempt_candidate(ttl, Some(""), 0, false));
 
-    // 过期条目自动忽略。
-    thread::sleep(Duration::from_millis(5));
+    // 过期条目自动忽略（已回拨 5ms 入队时刻，Duration::ZERO 必然过期，零墙钟 sleep）。
     assert!(!q.has_preempt_candidate(Duration::ZERO, Some("peer-a"), 0, false));
 
     // 2) 不同设备的普通协助连接：旧会话活跃（< 4s 且未 Detached）时拒绝抢占；>= 4s 或 Detached 时放行。
@@ -337,9 +346,11 @@ fn lan_stale_punch_coord_empty_addrs_never_preempts_and_is_purged_while_relay_al
     assert_eq!(preserved_relay.relay_token, "explicit-relay");
 
     // 4) 明确晚于宽限期的新 PunchCoord（enqueued_at > lan_grace_cutoff）不被清理，且立即抢占。
-    let past_cutoff = Instant::now();
-    thread::sleep(Duration::from_millis(5));
-    q.push(mk("peer-a", "post-grace-punch", vec![], false));
+    let past_cutoff = Instant::now() - Duration::from_millis(5);
+    q.push_with_enqueued_at(
+        mk("peer-a", "post-grace-punch", vec![], false),
+        Instant::now(),
+    );
     q.purge_stale_lan_punch_for_peer(Some("peer-a"), past_cutoff, ttl);
     assert!(q.has_preempt_candidate_filtered(ttl, Some("peer-a"), 0, false, Some(past_cutoff),));
     assert!(q.has_preempt_candidate_filtered(ttl, Some("peer-a"), 0, true, Some(past_cutoff),));
@@ -384,8 +395,11 @@ fn lan_stale_punch_coord_empty_addrs_never_preempts_and_is_purged_while_relay_al
         )
     });
 
-    // 超过 PREEMPT_CHECK_INTERVAL (100ms) 后，旧 PunchCoord 应已被清理且会话未被误抢占。
-    thread::sleep(Duration::from_millis(220));
+    // 等待后台循环完成 PREEMPT_CHECK_INTERVAL (100ms) 巡检并将旧 PunchCoord 清理出队（最长 3s 防高并发抖动）。
+    let purge_dl = Instant::now() + Duration::from_secs(3);
+    while !incoming_q.is_empty_fast() && Instant::now() < purge_dl {
+        thread::sleep(Duration::from_millis(5));
+    }
     assert!(
         !driver.is_finished(),
         "stale same-peer PunchCoord with empty peer_lan_addrs must not preempt LAN session"
@@ -941,6 +955,7 @@ fn race_incoming_hello_aborts_immediately_on_connect_cancel() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let (cancel_trigger_tx, cancel_trigger_rx) = mpsc::channel::<()>();
+    let (srv_done_tx, srv_done_rx) = mpsc::sync_channel::<()>(1);
     let srv_jh = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         stream
@@ -965,7 +980,7 @@ fn race_incoming_hello_aborts_immediately_on_connect_cancel() {
                 "target_id": "200000099"
             }),
         );
-        thread::sleep(Duration::from_millis(200));
+        let _ = srv_done_rx.recv_timeout(Duration::from_secs(5));
     });
 
     let srv_cfg = ServerConfig {
@@ -1081,6 +1096,7 @@ fn race_incoming_hello_aborts_immediately_on_connect_cancel() {
     assert!(relay_cancel.load(Ordering::Acquire));
 
     let _ = trigger_jh.join();
+    let _ = srv_done_tx.try_send(());
     sig_arc.request_stop();
     let _ = srv_jh.join();
 }
@@ -1149,6 +1165,7 @@ fn race_incoming_hello_wins_via_lan_endpoint_without_waiting_16s() {
     let stop_flag = Arc::new(AtomicBool::new(false));
     let active_udp_workers = ActiveUdpWorkerTracker::new();
 
+    let (client_done_tx, client_done_rx) = mpsc::sync_channel::<()>(1);
     let client_jh = thread::spawn(move || {
         thread::sleep(Duration::from_millis(50));
         let t0 = Instant::now();
@@ -1190,7 +1207,7 @@ fn race_incoming_hello_wins_via_lan_endpoint_without_waiting_16s() {
         client
             .connect_and_handshake()
             .expect("LAN client must handshake during race_incoming_hello");
-        thread::sleep(Duration::from_millis(50));
+        let _ = client_done_rx.recv_timeout(Duration::from_secs(5));
     });
 
     let started = Instant::now();
@@ -1240,6 +1257,7 @@ fn race_incoming_hello_wins_via_lan_endpoint_without_waiting_16s() {
     assert!(tcp_cancel.load(Ordering::Acquire));
     assert!(bg_cancel.load(Ordering::Acquire));
 
+    let _ = client_done_tx.try_send(());
     client_jh
         .join()
         .expect("LAN client thread must complete handshake cleanly");

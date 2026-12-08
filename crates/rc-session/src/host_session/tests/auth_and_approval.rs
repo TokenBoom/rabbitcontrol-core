@@ -54,9 +54,10 @@ fn host_password_handshake_succeeds_and_emits_expected_wire_order() {
         (host, granted)
     });
 
-    // 收集过程 Welcome + AuthChallenge（最多轮询若干次等 host 线程产出）。
+    // 收集过程 Welcome + AuthChallenge（有界 3s 截止防高并发调度抖动）。
     let mut received = Vec::new();
-    for _ in 0..100 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while received.len() < 2 && std::time::Instant::now() < deadline {
         for ev in tb.poll(Duration::from_millis(5)).expect("poll") {
             if let NetEvent::Reliable(m) = ev {
                 received.push(ControlMessage::decode(&m).expect("decode"));
@@ -64,10 +65,9 @@ fn host_password_handshake_succeeds_and_emits_expected_wire_order() {
                 panic!("A6：鉴权未终局前不得产生任何媒体数据报");
             }
         }
-        if received.len() >= 2 {
-            break;
+        if received.len() < 2 {
+            std::thread::sleep(Duration::from_millis(1));
         }
-        std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(received.len(), 2, "应收到过程 Welcome + AuthChallenge");
     match &received[0] {
@@ -140,16 +140,16 @@ fn host_password_wrong_proof_rejected_without_starting_pipeline() {
     });
 
     let mut received = Vec::new();
-    for _ in 0..100 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while received.len() < 2 && std::time::Instant::now() < deadline {
         for ev in tb.poll(Duration::from_millis(5)).expect("poll") {
             if let NetEvent::Reliable(m) = ev {
                 received.push(ControlMessage::decode(&m).expect("decode"));
             }
         }
-        if received.len() >= 2 {
-            break;
+        if received.len() < 2 {
+            std::thread::sleep(Duration::from_millis(1));
         }
-        std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(received.len(), 2);
 
@@ -377,7 +377,8 @@ fn host_detached_reconnect_uses_fresh_salt() {
     });
 
     let mut salt1 = None;
-    for _ in 0..100 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while salt1.is_none() && std::time::Instant::now() < deadline {
         for ev in tb.poll(Duration::from_millis(5)).expect("poll") {
             if let NetEvent::Reliable(m) = ev {
                 if let ControlMessage::AuthChallenge(ch) =
@@ -387,10 +388,9 @@ fn host_detached_reconnect_uses_fresh_salt() {
                 }
             }
         }
-        if salt1.is_some() {
-            break;
+        if salt1.is_none() {
+            std::thread::sleep(Duration::from_millis(1));
         }
-        std::thread::sleep(Duration::from_millis(1));
     }
     let salt1 = salt1.expect("first handshake must emit AuthChallenge");
     let proof1 = crate::auth::compute_proof(b"secret-pass", &salt1, 64);
@@ -628,7 +628,8 @@ fn host_reconnect_miss_preserves_pipeline_and_password_rejects_fast_resume() {
     // 用 YieldingTransport 或分步不够方便，这里用后台线程完成初次密码握手：
     let mut th_handle = t0_clone.clone();
     let responder = std::thread::spawn(move || {
-        for _ in 0..500 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
             let sent = th_handle.reliable_sent();
             if sent.len() >= 2 {
                 if let Ok(ControlMessage::AuthChallenge(ch)) = ControlMessage::decode(&sent[1]) {

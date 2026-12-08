@@ -1,6 +1,5 @@
 use super::*;
 use std::collections::VecDeque;
-#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use crate::fonts::FontCatalog;
@@ -269,7 +268,14 @@ fn host_outgoing_queue_is_capped_at_max_terminal_outgoing_frames() {
     .encode()
     .unwrap();
     host.handle_incoming(&inp);
-    std::thread::sleep(Duration::from_millis(80));
+    let pty_deadline = Instant::now() + Duration::from_secs(3);
+    while !host.pty_buffered_contains(1, b"CAP_TEST_LINE") && Instant::now() < pty_deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        host.pty_buffered_contains(1, b"CAP_TEST_LINE"),
+        "PTY must echo CAP_TEST_LINE into output buffer before poll_outgoing check"
+    );
 
     // Polling 0 returns nothing and does not grow outgoing.
     assert!(host.poll_outgoing(0).is_empty());
@@ -347,6 +353,7 @@ fn host_background_open_auto_names_and_allocates_unique_ids() {
     }
     // List while an attached PTY has live output must NOT steal its live output or Exited notification.
     client.open(80, 24);
+    let open_deadline = Instant::now() + Duration::from_secs(5);
     let attached_id = loop {
         for f in client.poll_outgoing(4) {
             host.handle_incoming(&f);
@@ -365,13 +372,26 @@ fn host_background_open_auto_names_and_allocates_unique_ids() {
         if let Some(id) = found {
             break id;
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert!(
+            Instant::now() < open_deadline,
+            "timed out waiting for attached PTY to open"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
     };
     client.send_input(attached_id, b"echo LIVE_OUTPUT_PRESERVED\n");
     for f in client.poll_outgoing(4) {
         host.handle_incoming(&f);
     }
-    std::thread::sleep(Duration::from_millis(100));
+    let echo_deadline = Instant::now() + Duration::from_secs(3);
+    while !host.pty_buffered_contains(attached_id, b"LIVE_OUTPUT_PRESERVED")
+        && Instant::now() < echo_deadline
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        host.pty_buffered_contains(attached_id, b"LIVE_OUTPUT_PRESERVED"),
+        "attached PTY must produce LIVE_OUTPUT_PRESERVED before List"
+    );
     client.list();
     for f in client.poll_outgoing(4) {
         host.handle_incoming(&f);
@@ -551,7 +571,8 @@ fn terminal_remote_font_list_and_chunked_fetch_roundtrip() {
     }
 
     let mut ready = false;
-    for _ in 0..50 {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !ready {
         for f in host.poll_outgoing(16) {
             for ev in client.handle_incoming(&f) {
                 if let TerminalEvent::FontReady {
@@ -567,10 +588,9 @@ fn terminal_remote_font_list_and_chunked_fetch_roundtrip() {
                 }
             }
         }
-        if ready {
-            break;
+        if !ready {
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert!(ready, "expected FontReady event");
     assert_eq!(client.get_cached_font(&font_id), Some(sfnt.as_slice()));
@@ -863,7 +883,8 @@ fn fetch_font_gates_single_in_flight_and_coalesces_to_latest() {
     let mut meta_seen = None;
     let mut assembled = Vec::new();
     let mut finished = false;
-    for _ in 0..100 {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !finished {
         for f in host.poll_outgoing(16) {
             match TerminalWireMsg::decode(&f).unwrap() {
                 TerminalWireMsg::FetchFontMeta {
@@ -894,7 +915,7 @@ fn fetch_font_gates_single_in_flight_and_coalesces_to_latest() {
         if finished {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert_eq!(meta_seen, Some(12));
     assert!(finished);
@@ -997,7 +1018,8 @@ fn fetch_font_same_req_id_and_detach_aliasing_protection_and_background_drain() 
     let mut received_family = None;
     let mut received_bytes = Vec::new();
     let mut done = false;
-    for _ in 0..100 {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !done {
         for f in host.poll_outgoing(16) {
             match TerminalWireMsg::decode(&f).unwrap() {
                 TerminalWireMsg::FetchFontMeta {
@@ -1022,10 +1044,9 @@ fn fetch_font_same_req_id_and_detach_aliasing_protection_and_background_drain() 
                 other => panic!("unexpected msg: {other:?}"),
             }
         }
-        if done {
-            break;
+        if !done {
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert_eq!(received_family.as_deref(), Some("AliasFontB"));
     assert_eq!(received_bytes, bytes_b);
