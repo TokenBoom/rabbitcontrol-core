@@ -57,10 +57,7 @@ pub use codec::{
     filter_cross_site_lan_addrs, parse_candidate_addrs, parse_punch_secret,
 };
 pub use punch::{punch_udp_pair, punch_udp_pair_diagnosed, PunchDiagnosedOutput, PunchFailure};
-pub use quic::{
-    attempt_p2p_quic_client, attempt_p2p_quic_client_mtls, attempt_p2p_quic_host,
-    attempt_p2p_quic_host_mtls,
-};
+pub use quic::{attempt_p2p_quic_client_mtls, attempt_p2p_quic_host_mtls};
 pub(crate) use strategy::clamp_punch_timeout;
 pub use types::{
     P2pCandidates, P2pQuicConnection, P2pRole, PunchPacket, PunchPacketV2, DEFAULT_PUNCH_TIMEOUT,

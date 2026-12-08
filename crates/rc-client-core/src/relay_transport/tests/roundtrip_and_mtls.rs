@@ -857,3 +857,44 @@ fn drop_direct_tcp_and_relay_transport_never_poisons_caller_cancel_flag() {
         "dropping TcpRelayTransport must never mutate caller cancel flag (host)"
     );
 }
+
+#[test]
+fn reject_relay_incoming_fast_skips_when_mtls_missing() {
+    use std::sync::atomic::AtomicUsize;
+
+    let trap = std::net::TcpListener::bind("127.0.0.1:0").expect("bind trap tcp");
+    trap.set_nonblocking(true).unwrap();
+    let trap_addr = trap.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&hits);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let jh = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Acquire) {
+            if trap.accept().is_ok() {
+                hits_bg.fetch_add(1, Ordering::AcqRel);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    crate::relay_transport::reject_relay_incoming_fast(
+        crate::signal_client::RelayIncoming {
+            session_id: "sess-fast-reject-no-mtls".to_string(),
+            peer_id: "200000002".to_string(),
+            relay_addr: trap_addr.to_string(),
+            relay_token: "fast-reject-no-mtls".to_string(),
+            ..crate::signal_client::RelayIncoming::default()
+        },
+        None,
+    );
+    thread::sleep(Duration::from_millis(80));
+    stop.store(true, Ordering::Release);
+    let _ = jh.join();
+
+    assert_eq!(
+        hits.load(Ordering::Acquire),
+        0,
+        "reject_relay_incoming_fast must never open plaintext TCP when mtls_cfg is None"
+    );
+}

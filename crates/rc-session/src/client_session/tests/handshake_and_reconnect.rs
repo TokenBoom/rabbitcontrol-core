@@ -641,3 +641,102 @@ fn watchdog_silent_while_reconnecting() {
         "重连期不得发出任何消息（含 IdrRequest，R8）"
     );
 }
+
+#[test]
+fn with_connect_factory_handles_initial_handshake_and_reconnect_without_pem() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let calls = Arc::new(AtomicU32::new(0));
+    let handles: Arc<Mutex<Vec<MockTransport>>> = Arc::new(Mutex::new(Vec::new()));
+    let calls_c = Arc::clone(&calls);
+    let handles_c = Arc::clone(&handles);
+    let factory = Box::new(move || -> Result<Box<dyn Transport>> {
+        let n = calls_c.fetch_add(1, Ordering::SeqCst);
+        let mut mock = MockTransport::new();
+        if n == 0 {
+            mock.deliver_reliable(&welcome_msg(7, req(), proto::AuthStatus::Ok));
+        } else {
+            mock.deliver_reliable(&welcome_with_flags(7, 1));
+        }
+        handles_c.lock().unwrap().push(mock.clone());
+        Ok(Box::new(mock))
+    });
+    let mut client = ClientSession::with_connect_factory(cfg(Vec::new()), factory, zero_clock())
+        .expect("with_connect_factory");
+    client.set_pipeline_factory(Box::new(|| {
+        rc_pipeline::ControllerPipeline::with_backends(
+            rc_pipeline::PipelineConfig::default(),
+            fake_decoder(0),
+            fake_renderer(),
+        )
+    }));
+    let negotiated = client.connect_and_handshake().expect("initial handshake");
+    assert_eq!(negotiated, req());
+    assert_eq!(client.state(), SessionState::Streaming);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // 断线后 tick_reconnect 继续经同一 connect_factory 恢复会话。
+    let mut first_handle = handles.lock().unwrap()[0].clone();
+    first_handle.deliver(NetEvent::Disconnected {
+        reason: "net drop".into(),
+    });
+    client
+        .tick(Duration::from_millis(0), Instant::now())
+        .expect("tick enters reconnecting");
+    assert_eq!(client.state(), SessionState::Reconnecting);
+
+    assert_eq!(
+        client.tick_reconnect(600_000).expect("tick_reconnect dial"),
+        ReconnectOutcome::Connecting
+    );
+    let outcome = client
+        .tick_reconnect(600_000)
+        .expect("tick_reconnect resumes");
+    assert_eq!(outcome, ReconnectOutcome::Resumed);
+    assert_eq!(client.state(), SessionState::Streaming);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn new_client_only_validates_server_cert_without_requiring_client_key() {
+    assert!(
+        ClientSession::new_client_only(
+            cfg(Vec::new()),
+            "invalid pem",
+            "rabbitcontrol",
+            zero_clock()
+        )
+        .is_err(),
+        "非法服务端证书 PEM 应在构造期拦截"
+    );
+    let session = ClientSession::new_client_only(
+        cfg(Vec::new()),
+        crate::dev_cert::DEV_CERT_PEM,
+        crate::dev_cert::DEV_SERVER_NAME,
+        zero_clock(),
+    )
+    .expect("合法服务端证书应构造成功");
+    assert_eq!(session.state(), SessionState::Init);
+}
+
+#[test]
+fn with_parts_without_connect_factory_does_not_bind_real_endpoint_on_reconnect() {
+    let (mut client, mut handle) = handshaken(Vec::new());
+    handle.deliver(NetEvent::Disconnected {
+        reason: "net drop".into(),
+    });
+    client
+        .tick(Duration::from_millis(0), Instant::now())
+        .expect("tick enters reconnecting");
+    assert_eq!(client.state(), SessionState::Reconnecting);
+
+    let outcome = client
+        .tick_reconnect(600_000)
+        .expect("tick_reconnect returns waiting after open_connection err");
+    assert!(matches!(outcome, ReconnectOutcome::Waiting { .. }));
+    assert!(
+        client.endpoint().is_none(),
+        "with_parts 未注入 connect_factory 时不得绑定真实 UDP QuicEndpoint"
+    );
+}

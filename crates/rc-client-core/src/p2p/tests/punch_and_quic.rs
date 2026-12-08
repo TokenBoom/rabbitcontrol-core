@@ -103,20 +103,28 @@ fn attempt_p2p_quic_localhost_roundtrip_datagram_reliable_and_urgent() {
 
     let cancel_h = Arc::new(AtomicBool::new(false));
     let cancel_c = Arc::clone(&cancel_h);
+    let host_mtls = crate::test_pki::host_mtls_bundle()
+        .to_quic_mtls_config()
+        .expect("host mtls");
+    let client_mtls = crate::test_pki::client_mtls_bundle()
+        .to_quic_mtls_config()
+        .expect("client mtls");
 
     let host_thread = thread::spawn(move || {
-        attempt_p2p_quic_host(
+        attempt_p2p_quic_host_mtls(
             &host_cand,
             DEFAULT_PUNCH_TIMEOUT,
             DEFAULT_QUIC_HANDSHAKE_TIMEOUT,
             &cancel_h,
+            Some(&host_mtls),
         )
     });
-    let client_conn = attempt_p2p_quic_client(
+    let client_conn = attempt_p2p_quic_client_mtls(
         &client_cand,
         DEFAULT_PUNCH_TIMEOUT,
         DEFAULT_QUIC_HANDSHAKE_TIMEOUT,
         &cancel_c,
+        Some(&client_mtls),
     )
     .expect("P2P QUIC client must connect");
     let host_conn = host_thread
@@ -212,20 +220,28 @@ fn p2p_quic_succeeds_while_connected_signal_probe_sockets_hold_same_local_ports(
 
     let cancel_h = Arc::new(AtomicBool::new(false));
     let cancel_c = Arc::clone(&cancel_h);
+    let host_mtls = crate::test_pki::host_mtls_bundle()
+        .to_quic_mtls_config()
+        .expect("host mtls");
+    let client_mtls = crate::test_pki::client_mtls_bundle()
+        .to_quic_mtls_config()
+        .expect("client mtls");
 
     let host_thread = thread::spawn(move || {
-        attempt_p2p_quic_host(
+        attempt_p2p_quic_host_mtls(
             &host_cand,
             DEFAULT_PUNCH_TIMEOUT,
             DEFAULT_QUIC_HANDSHAKE_TIMEOUT,
             &cancel_h,
+            Some(&host_mtls),
         )
     });
-    let mut client = attempt_p2p_quic_client(
+    let mut client = attempt_p2p_quic_client_mtls(
         &client_cand,
         DEFAULT_PUNCH_TIMEOUT,
         DEFAULT_QUIC_HANDSHAKE_TIMEOUT,
         &cancel_c,
+        Some(&client_mtls),
     )
     .expect("client P2P QUIC must coexist with persistent probe socket");
     let mut host = host_thread
@@ -319,15 +335,62 @@ fn punch_cancel_aborts_fast_and_unreachable_times_out_cleanly() {
         local_udp_port: None,
         ..Default::default()
     };
+    let client_mtls = crate::test_pki::client_mtls_bundle()
+        .to_quic_mtls_config()
+        .expect("client mtls");
     let t2 = Instant::now();
-    assert!(attempt_p2p_quic_client(
+    assert!(attempt_p2p_quic_client_mtls(
         &empty_cand,
         Duration::from_secs(5),
         Duration::from_secs(5),
         &no_cancel,
+        Some(&client_mtls),
     )
     .is_err());
     assert!(t2.elapsed() < Duration::from_millis(50));
+}
+
+#[test]
+fn p2p_quic_rejects_none_mtls_without_dev_cert_fallback() {
+    let cand = P2pCandidates {
+        session_id: "p2p-no-mtls".to_string(),
+        peer_public_addr: Some("127.0.0.1:45001".to_string()),
+        peer_lan_addrs: Vec::new(),
+        local_udp_port: None,
+        ..Default::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let t0 = Instant::now();
+    let host_err = attempt_p2p_quic_host_mtls(
+        &cand,
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+        &cancel,
+        None,
+    )
+    .err()
+    .expect("host without mTLS must fail closed");
+    assert!(
+        host_err.contains("mTLS"),
+        "unexpected host error: {host_err}"
+    );
+    let client_err = attempt_p2p_quic_client_mtls(
+        &cand,
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+        &cancel,
+        None,
+    )
+    .err()
+    .expect("client without mTLS must fail closed");
+    assert!(
+        client_err.contains("mTLS"),
+        "unexpected client error: {client_err}"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_millis(50),
+        "无证书拦截应在打洞前立即返回"
+    );
 }
 
 #[test]

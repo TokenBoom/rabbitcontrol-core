@@ -2,6 +2,8 @@
 //! `HostHandle::set_window_mode_allowed(bool)` 运行期切换）与 `SessionHandle`（`tools_only = true`）
 //! 在真实本地 QUIC 回环上的窗口能力协商与 `LoginWindow` 禁令。
 
+mod common;
+
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -19,6 +21,7 @@ fn login_window_host_bans_window_mode_end_to_end() {
         require_approval: false,
         clipboard_enabled: false,
         audio_enabled: false,
+        mtls_config: Some(common::host_mtls_bundle()),
         ..UiHostConfig::default()
     })
     .expect("spawn host");
@@ -37,6 +40,7 @@ fn login_window_host_bans_window_mode_end_to_end() {
         clipboard_enabled: false,
         audio_enabled: false,
         tools_only: true,
+        mtls_config: Some(common::client_mtls_bundle()),
         ..UiSessionConfig::default()
     });
 

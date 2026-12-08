@@ -152,7 +152,8 @@ fn dial_p2p_held_transport_for_role(
         }
         Err(err) => {
             drop(port_hold);
-            let fatal_mtls = (encrypt_connection && is_mtls_cert_or_config_error(&err))
+            let _ = encrypt_connection;
+            let fatal_mtls = is_mtls_cert_or_config_error(&err)
                 .then(|| format!("P2P mTLS 证书校验失败（严禁静默降级）: {err}"));
             Err((err, fatal_mtls))
         }

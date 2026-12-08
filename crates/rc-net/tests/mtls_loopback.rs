@@ -879,3 +879,66 @@ fn percentiles_us(samples: &[u64]) -> (u64, u64) {
     let p99_idx = ((sorted.len() * 99) / 100).min(sorted.len() - 1);
     (p50, sorted[p99_idx])
 }
+
+#[test]
+fn new_client_endpoint_completes_mtls_without_server_identity_and_rejects_accept() {
+    let mut ca = TestCa::new("RabbitControl Root CA");
+    let host_ident = ca.issue_standard("usr-alice", "host00001");
+    let client_ident = ca.issue_standard("usr-alice", "ctrl00002");
+
+    let host_mtls = MtlsConfig::new(host_ident, vec![ca.cert_der.clone()]);
+    let mut client_mtls = MtlsConfig::new(client_ident, vec![ca.cert_der.clone()]);
+    client_mtls.expected_peer_device_id = Some("host00001".to_string());
+
+    let host_ep = QuicEndpoint::new_mtls(
+        &NetConfig::new(Role::Host, "127.0.0.1:0".parse().unwrap()),
+        &host_mtls,
+    )
+    .expect("host mTLS endpoint");
+    let host_addr = host_ep.local_addr().expect("host addr");
+
+    let client_ep = QuicEndpoint::new_client(&NetConfig::new(
+        Role::Controller,
+        "127.0.0.1:0".parse().unwrap(),
+    ))
+    .expect("client-only endpoint");
+    assert!(
+        client_ep.accept(Duration::from_millis(20)).is_err(),
+        "client-only endpoint must reject accept()"
+    );
+
+    let accepter = thread::spawn(move || host_ep.accept(Duration::from_secs(3)));
+    let mut client_t = client_ep
+        .connect_mtls(host_addr, &client_mtls, "", Duration::from_secs(3))
+        .expect("connect_mtls over new_client");
+    let mut host_t = accepter
+        .join()
+        .expect("accepter join")
+        .expect("host accept");
+
+    assert_eq!(
+        client_t
+            .peer_mtls_identity()
+            .expect("client peer id")
+            .device_id,
+        "host00001"
+    );
+    assert_eq!(
+        host_t.peer_mtls_identity().expect("host peer id").device_id,
+        "ctrl00002"
+    );
+    client_t.send_reliable(b"ping").expect("send reliable");
+    let mut got = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && !got {
+        for ev in host_t.poll(Duration::from_millis(20)).expect("poll") {
+            if let NetEvent::Reliable(b) = ev {
+                if b == b"ping" {
+                    got = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(got, "reliable message must roundtrip over new_client mTLS");
+}

@@ -385,7 +385,12 @@ impl ClientSession {
     ) -> Result<Self> {
         // 提前校验三份 PEM，把配置错误拦在构造期（对齐 rc-pipeline 的纪律）。
         rc_net::quic::Identity::from_pem(cert_pem, key_pem)?;
-        rc_net::quic::Identity::certs_from_pem(server_cert_pem)?;
+        let server_certs = rc_net::quic::Identity::certs_from_pem(server_cert_pem)?;
+        if server_certs.is_empty() {
+            return Err(Error::InvalidConfig(
+                "server_cert_pem contains no certificates".into(),
+            ));
+        }
         Ok(Self::new_with_transport(
             cfg,
             cert_pem.into(),
@@ -397,6 +402,55 @@ impl ClientSession {
             clock,
             SessionState::Init,
         ))
+    }
+
+    /// 仅作为出站客户端的真网络构造（Init，使用 [`QuicEndpoint::new_client`]，无需本端服务端私钥）。
+    ///
+    /// `server_cert_pem` 为固定信任的对端证书，`server_name` 须与证书 SAN 匹配。
+    pub fn new_client_only(
+        cfg: ClientSessionConfig,
+        server_cert_pem: &str,
+        server_name: &str,
+        clock: SessionClock,
+    ) -> Result<Self> {
+        let certs = rc_net::quic::Identity::certs_from_pem(server_cert_pem)?;
+        if certs.is_empty() {
+            return Err(Error::InvalidConfig(
+                "server_cert_pem contains no certificates".into(),
+            ));
+        }
+        Ok(Self::new_with_transport(
+            cfg,
+            String::new(),
+            String::new(),
+            server_cert_pem.into(),
+            server_name.into(),
+            None,
+            None,
+            clock,
+            SessionState::Init,
+        ))
+    }
+
+    /// 基于自定义 `connect_factory` 的会话构造（Init，首次连接与断线重连均经工厂建立底层传输，无需内嵌 PEM）。
+    pub fn with_connect_factory(
+        cfg: ClientSessionConfig,
+        connect_factory: ConnectFactory,
+        clock: SessionClock,
+    ) -> Result<Self> {
+        let mut session = Self::new_with_transport(
+            cfg,
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            None,
+            None,
+            clock,
+            SessionState::Init,
+        );
+        session.connect_factory = Some(connect_factory);
+        Ok(session)
     }
 
     /// 测试注入（Connected，等握手）。

@@ -120,11 +120,8 @@ pub(super) fn pending_to_candidate(
     pending: PendingP2pTransport,
     require_mtls: bool,
 ) -> CandidateTransport {
-    let mtls_verified = if pending.kind == TransportPathKind::TcpP2p {
-        pending.peer_cert_fingerprint.is_some()
-    } else {
-        !require_mtls || pending.peer_cert_fingerprint.is_some()
-    };
+    let _ = require_mtls;
+    let mtls_verified = pending.peer_cert_fingerprint.is_some();
     CandidateTransport {
         transport: pending.transport,
         kind: pending.kind,
@@ -138,9 +135,6 @@ pub(super) fn validate_incoming_p2p_mtls(
     incoming: &RelayIncoming,
     updates: &BoundedHostUpdateQueue,
 ) -> Result<Option<rc_net::mtls::MtlsConfig>, ()> {
-    if !auth_snapshot.accept_mtls_lan {
-        return Ok(None);
-    }
     match &auth_snapshot.mtls_config {
         Some(bundle) => {
             let expected_user = incoming
@@ -153,19 +147,19 @@ pub(super) fn validate_incoming_p2p_mtls(
             {
                 Ok(cfg) => Ok(Some(cfg)),
                 Err(e) => {
-                    updates.push(HostUpdate::error(format!(
-                        "mTLS 配置无效 ({}): {e}",
-                        incoming.peer_id
-                    )));
+                    updates.push(HostUpdate::from_spec_code(
+                        crate::ui_error::classify_tls_code(&e),
+                        format!("peer_id={}: {e}", incoming.peer_id),
+                    ));
                     Err(())
                 }
             }
         }
         None => {
-            updates.push(HostUpdate::error(format!(
-                "已开启加密连接但缺少 mTLS 设备证书，已拒绝入站会话 ({})",
-                incoming.peer_id
-            )));
+            updates.push(HostUpdate::from_spec_code(
+                crate::ui_error::codes::PKI_CERT_MISSING,
+                format!("incoming peer_id={}", incoming.peer_id),
+            ));
             Err(())
         }
     }

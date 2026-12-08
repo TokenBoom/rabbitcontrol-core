@@ -34,10 +34,7 @@ pub(super) use super::punch_loop::{
     advance_punch_phase, all_targets_unreachable, drain_aux_sockets_rx, init_punch_loop_state,
     PunchLoopCtx,
 };
-pub(super) use super::quic::{
-    attempt_p2p_quic_client, attempt_p2p_quic_client_mtls, attempt_p2p_quic_host,
-    attempt_p2p_quic_host_mtls,
-};
+pub(super) use super::quic::{attempt_p2p_quic_client_mtls, attempt_p2p_quic_host_mtls};
 pub(super) use super::rx::{
     drain_punch_rx_with_telemetry, DrainOutcome, PunchSocketOps, MAX_RX_DRAIN_PER_TICK,
 };

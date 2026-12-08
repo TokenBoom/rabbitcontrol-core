@@ -5,17 +5,14 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use rc_session::auth::{ConnectionApprover, OwnerTicketVerifier};
+use rc_session::auth::OwnerTicketVerifier;
 use rc_session::proto::ByeReason;
-use rc_session::AutoApprover;
 
 use crate::relay_transport::SessionMtlsBundle;
 use crate::signal_client::{ActiveControllerSummary, RelayIncoming};
 
 use super::approver::UiApprover;
-use super::pipeline_factory::{
-    bind_mtls_lan_endpoint, build_host_session, collect_host_lan_addrs, HostListener,
-};
+use super::pipeline_factory::{bind_mtls_lan_endpoint, collect_host_lan_addrs, HostListener};
 use super::queues::{clear_active_controllers, BoundedHostUpdateQueue, BoundedRelayIncomingQueue};
 use super::types::{
     ActiveControllerSession, ActiveRelayInterrupt, AuthRuntimeState, HostCommand, HostUpdate,
@@ -151,22 +148,9 @@ pub struct HostHandle {
     thread: Option<JoinHandle<()>>,
 }
 
-fn bind_initial_listener(
-    cfg: &UiHostConfig,
-    shared_owner_replay: &Arc<Mutex<rc_session::OwnerReplayCache>>,
-    shared_auth_rate_limiter: &Arc<Mutex<rc_session::AuthRateLimiter>>,
-    approver: &UiApprover,
-    updates: &Arc<BoundedHostUpdateQueue>,
-) -> Result<(HostListener, SocketAddr), String> {
-    let make_approver = |require: bool, ui: &UiApprover| -> Box<dyn ConnectionApprover> {
-        if require {
-            Box::new(ui.clone())
-        } else {
-            Box::new(AutoApprover)
-        }
-    };
-
-    // 先在 spawn 内绑定首轮监听器（普通 QUIC HostSession 或 mTLS LAN QuicEndpoint），使 listen_addr() 同步立即可用。
+fn bind_initial_listener(cfg: &UiHostConfig) -> Result<(HostListener, SocketAddr), String> {
+    // 强制全路径双向 mTLS：有设备证书束时绑定 mTLS LAN QuicEndpoint；缺少证书时保持 AwaitingMtlsCert
+    // （绝不回落至开发证书/明文监听）。
     // 在系统后台服务切换会话（LoginWindow → Aqua）时，短轮询退避等待旧 Agent 释放 9901 端口，避免落入临时随机端口。
     let service_bind_retries = if cfg.listen_addr.port() == DEFAULT_HOST_PORT
         && crate::config_paths::is_service_managed()
@@ -175,65 +159,29 @@ fn bind_initial_listener(
     } else {
         0
     };
-    if cfg.accept_mtls_lan {
-        match cfg.mtls_config.as_ref() {
-            Some(bundle) => {
-                let ep = bind_with_fallbacks(
-                    cfg.listen_addr,
-                    service_bind_retries,
-                    Duration::from_millis(80),
-                    cfg.listen_addr.port() == DEFAULT_HOST_PORT,
-                    None,
-                    |addr| bind_mtls_lan_endpoint(addr, bundle),
-                )?;
-                let actual = ep
-                    .local_addr()
-                    .map_err(|e| format!("无法获取 mTLS LAN 实际监听地址: {e}"))?;
-                Ok((HostListener::MtlsLan { endpoint: ep }, actual))
-            }
-            None => {
-                let resolved_addr = if cfg.listen_addr.port() == 0 {
-                    probe_ephemeral_listen_addr(cfg.listen_addr)
-                } else {
-                    cfg.listen_addr
-                };
-                Ok((HostListener::AwaitingMtlsCert, resolved_addr))
-            }
+    match cfg.mtls_config.as_ref() {
+        Some(bundle) => {
+            let ep = bind_with_fallbacks(
+                cfg.listen_addr,
+                service_bind_retries,
+                Duration::from_millis(80),
+                cfg.listen_addr.port() == DEFAULT_HOST_PORT,
+                None,
+                |addr| bind_mtls_lan_endpoint(addr, bundle),
+            )?;
+            let actual = ep
+                .local_addr()
+                .map_err(|e| format!("无法获取 mTLS LAN 实际监听地址: {e}"))?;
+            Ok((HostListener::MtlsLan { endpoint: ep }, actual))
         }
-    } else {
-        let initial_allow_remote = cfg.allow_owner_control
-            && cfg.allow_remote_assist
-            && (!cfg.forbid_passwordless_auto_approve
-                || cfg.require_approval
-                || cfg.password.is_some());
-        let first_built = bind_with_fallbacks(
-            cfg.listen_addr,
-            service_bind_retries,
-            Duration::from_millis(80),
-            cfg.listen_addr.port() == DEFAULT_HOST_PORT,
-            None,
-            |addr| {
-                build_host_session(
-                    addr,
-                    cfg.password.clone(),
-                    cfg.approval_timeout_us,
-                    cfg.prefer_hardware,
-                    cfg.clipboard_enabled,
-                    cfg.allow_owner_control,
-                    initial_allow_remote,
-                    cfg.owner_verifier.clone(),
-                    Arc::clone(shared_owner_replay),
-                    Arc::clone(shared_auth_rate_limiter),
-                    make_approver(cfg.require_approval, approver),
-                    Arc::clone(updates),
-                )
-            },
-        )?;
-        let actual = first_built
-            .host
-            .local_addr()
-            .map_err(|e| format!("无法获取实际监听地址: {e}"))?;
-        Ok((HostListener::Plain(Box::new(first_built)), actual))
+        None => {
+            let resolved_addr = if cfg.listen_addr.port() == 0 {
+                probe_ephemeral_listen_addr(cfg.listen_addr)
+            } else {
+                cfg.listen_addr
+            };
+            Ok((HostListener::AwaitingMtlsCert, resolved_addr))
+        }
     }
 }
 
@@ -420,7 +368,7 @@ impl HostHandle {
             owner_replay_cache: Arc::clone(&shared_owner_replay),
             auth_rate_limiter: Arc::clone(&shared_auth_rate_limiter),
             mtls_config: cfg.mtls_config.clone(),
-            accept_mtls_lan: cfg.accept_mtls_lan,
+            accept_mtls_lan: true,
         }));
         let config_version = Arc::new(AtomicU64::new(0));
         let relay_incoming = Arc::new(BoundedRelayIncomingQueue::new(RELAY_INCOMING_QUEUE_CAP));
@@ -439,13 +387,7 @@ impl HostHandle {
         // 上层可按需调用 `HostHandle::set_window_mode_allowed` 运行期动态覆盖。
         let window_mode_allowed = Arc::new(AtomicBool::new(!cfg.forbid_passwordless_auto_approve));
 
-        let (first_listener, actual_addr) = bind_initial_listener(
-            &cfg,
-            &shared_owner_replay,
-            &shared_auth_rate_limiter,
-            &approver,
-            &updates,
-        )?;
+        let (first_listener, actual_addr) = bind_initial_listener(&cfg)?;
 
         let shared_signal_client: SharedSignalClient =
             Arc::new(RwLock::new(cfg.signal_client.clone()));
@@ -712,12 +654,13 @@ impl HostHandle {
         self.config_version.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// 运行时更新双向 mTLS 证书束与 LAN mTLS 监听开关（对下一次监听与入站会话生效）。
+    /// 运行时更新双向 mTLS 证书束（对下一次监听与入站会话生效；`accept_mtls_lan` 全局强制恒视为 `true`）。
     pub fn set_mtls_config(&self, mtls_config: Option<SessionMtlsBundle>, accept_mtls_lan: bool) {
+        let _ = accept_mtls_lan;
         {
             let mut st = self.auth_state.lock().unwrap_or_else(|e| e.into_inner());
             st.mtls_config = mtls_config;
-            st.accept_mtls_lan = accept_mtls_lan;
+            st.accept_mtls_lan = true;
         }
         self.config_version.fetch_add(1, Ordering::AcqRel);
     }

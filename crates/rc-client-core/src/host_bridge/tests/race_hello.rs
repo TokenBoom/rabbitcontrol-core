@@ -8,49 +8,107 @@ use std::sync::atomic::AtomicUsize;
 /// 在等待 ClientHello 期间绝不可每 5ms 用同一个令牌重复发起中继拨号。
 #[test]
 fn race_incoming_hello_dials_relay_at_most_once_after_connect_success() {
+    use crate::relay_transport::{E2eeRelayTransport, RelayE2eeMode, RelayRole};
+
+    let tls_cfg = crate::test_pki::mtls_relay_server_config();
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock relay listener");
     listener
         .set_nonblocking(true)
         .expect("set mock relay listener nonblocking");
     let relay_addr = listener.local_addr().unwrap();
 
-    let accept_count = Arc::new(AtomicUsize::new(0));
+    let host_accept_count = Arc::new(AtomicUsize::new(0));
     let server_stop = Arc::new(AtomicBool::new(false));
-    let accept_count_srv = Arc::clone(&accept_count);
+    let host_accept_count_srv = Arc::clone(&host_accept_count);
     let server_stop_srv = Arc::clone(&server_stop);
 
-    let (connected_tx, connected_rx) = mpsc::sync_channel::<()>(1);
-    let (close_tx, close_rx) = mpsc::sync_channel::<()>(1);
-
     let srv_jh = thread::spawn(move || {
-        let mut held_streams = Vec::new();
+        let mut host_s = None;
+        let mut client_s = None;
         while !server_stop_srv.load(Ordering::Acquire) {
             match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let count = accept_count_srv.fetch_add(1, Ordering::AcqRel) + 1;
+                Ok((stream, _)) => {
                     let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_nodelay(true);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    let conn = rustls::ServerConnection::new(Arc::clone(&tls_cfg)).unwrap();
+                    let mut tls = rustls::StreamOwned::new(conn, stream);
                     let mut hdr = [0u8; 6];
-                    if stream.read_exact(&mut hdr).is_ok() {
+                    if tls.read_exact(&mut hdr).is_ok() && &hdr[..4] == b"RCR1" {
+                        let role = hdr[4];
                         let token_len = hdr[5] as usize;
                         let mut token = vec![0u8; token_len];
-                        if stream.read_exact(&mut token).is_ok() {
-                            // 仅首条连接回复 REPLY_OK (0x00) 并保持静默；若发生重复拨号则回复拒绝码
-                            let reply = if count == 1 { 0x00u8 } else { 0x02u8 };
-                            let _ = stream.write_all(&[reply]);
-                            let _ = stream.flush();
-                            if count == 1 {
-                                let _ = connected_tx.try_send(());
-                                held_streams.push(stream);
+                        if tls.read_exact(&mut token).is_ok() {
+                            if role == 1 {
+                                let count =
+                                    host_accept_count_srv.fetch_add(1, Ordering::AcqRel) + 1;
+                                if count == 1 {
+                                    host_s = Some(tls);
+                                } else {
+                                    let _ = tls.write_all(&[0x02u8]);
+                                    let _ = tls.flush();
+                                }
+                            } else if client_s.is_none() {
+                                client_s = Some(tls);
+                            }
+                            if host_s.is_some() && client_s.is_some() {
+                                let mut hs = host_s.take().unwrap();
+                                let mut cs = client_s.take().unwrap();
+                                let _ = hs.write_all(&[0x00u8]);
+                                let _ = hs.flush();
+                                let _ = cs.write_all(&[0x00u8]);
+                                let _ = cs.flush();
+                                let stop_fwd = Arc::clone(&server_stop_srv);
+                                thread::spawn(move || {
+                                    let _ = hs.sock.set_nonblocking(true);
+                                    let _ = cs.sock.set_nonblocking(true);
+                                    let mut b0 = [0u8; 8192];
+                                    let mut b1 = [0u8; 8192];
+                                    while !stop_fwd.load(Ordering::Acquire) {
+                                        let mut progressed = false;
+                                        match hs.read(&mut b0) {
+                                            Ok(0) => break,
+                                            Ok(n) => {
+                                                let _ = cs.sock.set_nonblocking(false);
+                                                if cs.write_all(&b0[..n]).is_err()
+                                                    || cs.flush().is_err()
+                                                {
+                                                    break;
+                                                }
+                                                let _ = cs.sock.set_nonblocking(true);
+                                                progressed = true;
+                                            }
+                                            Err(e)
+                                                if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                                            Err(_) => break,
+                                        }
+                                        match cs.read(&mut b1) {
+                                            Ok(0) => break,
+                                            Ok(n) => {
+                                                let _ = hs.sock.set_nonblocking(false);
+                                                if hs.write_all(&b1[..n]).is_err()
+                                                    || hs.flush().is_err()
+                                                {
+                                                    break;
+                                                }
+                                                let _ = hs.sock.set_nonblocking(true);
+                                                progressed = true;
+                                            }
+                                            Err(e)
+                                                if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                                            Err(_) => break,
+                                        }
+                                        if !progressed {
+                                            thread::sleep(Duration::from_millis(2));
+                                        }
+                                    }
+                                });
                             }
                         }
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    if close_rx.try_recv().is_ok() {
-                        held_streams.clear();
-                        break;
-                    }
                     thread::sleep(Duration::from_millis(2));
                 }
                 Err(_) => break,
@@ -60,7 +118,7 @@ fn race_incoming_hello_dials_relay_at_most_once_after_connect_success() {
 
     let incoming = RelayIncoming {
         session_id: "sess-relay-once".to_string(),
-        peer_id: "100000030".to_string(),
+        peer_id: crate::test_pki::TEST_CLIENT_DID.to_string(),
         relay_addr: relay_addr.to_string(),
         relay_token: "one-time-relay-token".to_string(),
         ..RelayIncoming::default()
@@ -91,8 +149,8 @@ fn race_incoming_hello_dials_relay_at_most_once_after_connect_success() {
         owner_verifier: None,
         owner_replay_cache: Arc::new(Mutex::new(rc_session::OwnerReplayCache::new())),
         auth_rate_limiter: Arc::new(Mutex::new(rc_session::AuthRateLimiter::new())),
-        mtls_config: None,
-        accept_mtls_lan: false,
+        mtls_config: Some(crate::test_pki::host_mtls_bundle()),
+        accept_mtls_lan: true,
     });
     let config_version = AtomicU64::new(0);
     let active_relay_interrupt = Arc::new(Mutex::new(None));
@@ -105,16 +163,31 @@ fn race_incoming_hello_dials_relay_at_most_once_after_connect_success() {
     let stop_flag = Arc::new(AtomicBool::new(false));
     let active_udp_workers = ActiveUdpWorkerTracker::new();
 
-    // 等首条中继握手成功后保持约 150ms（覆盖约 20~30 拍 5ms 竞速循环）再关闭模拟对端，
+    // 对端完成 mTLS + 内层 E2EE 握手后静默保持 150ms（覆盖约 20~30 拍 5ms 竞速循环）再关闭，
     // 验证竞速循环绝不会再次拨号。
+    let client_relay_addr = relay_addr.to_string();
     let releaser_jh = thread::spawn(move || {
-        connected_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("first relay dial must succeed");
-        thread::sleep(Duration::from_millis(150));
-        let _ = close_tx.try_send(());
+        let client_bundle = crate::test_pki::client_mtls_bundle();
+        let outer = client_bundle.to_relay_mtls_config(None);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut t = E2eeRelayTransport::connect_cancellable(
+            &client_relay_addr,
+            RelayRole::Client,
+            "one-time-relay-token",
+            Duration::from_secs(5),
+            cancel,
+            Some(&outer),
+            RelayE2eeMode::ClientRequired(client_bundle),
+        )
+        .expect("silent client must complete E2EE relay handshake");
+        let hold_end = Instant::now() + Duration::from_millis(150);
+        while Instant::now() < hold_end {
+            let _ = t.poll(Duration::from_millis(10));
+        }
+        drop(t);
     });
 
+    let host_mtls_bundle = Some(crate::test_pki::host_mtls_bundle());
     let res = race_incoming_hello(
         &incoming,
         &incoming_relay,
@@ -124,7 +197,7 @@ fn race_incoming_hello_dials_relay_at_most_once_after_connect_success() {
         None,
         None,
         None,
-        &None,
+        &host_mtls_bundle,
         false,
         SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         &opts,
@@ -154,7 +227,7 @@ fn race_incoming_hello_dials_relay_at_most_once_after_connect_success() {
         "peer never sent ClientHello, race should exit with None once peer closes"
     );
     assert_eq!(
-        accept_count.load(Ordering::Acquire),
+        host_accept_count.load(Ordering::Acquire),
         1,
         "relay dial must happen strictly once after connect success"
     );
@@ -221,14 +294,6 @@ fn make_rcsw_cap_frame(kind: u8, nonce: u64) -> Vec<u8> {
     buf[5] = kind;
     buf[6..14].copy_from_slice(&nonce.to_be_bytes());
     buf
-}
-
-fn build_relay_datagram_frame(payload: &[u8]) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(5 + payload.len());
-    frame.push(1u8); // CH_DATAGRAM
-    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    frame.extend_from_slice(payload);
-    frame
 }
 
 /// 回归测试（#20-prebuf）：`try_poll_for_first_hello` 必须丢弃非 RCSW 数据报，
@@ -321,67 +386,47 @@ fn try_poll_for_first_hello_rejects_over_event_count_and_byte_limits() {
 /// 必须在单候选 Hello 空闲超时后立即淘汰并提前结束竞速（远小于 16s 全局上限）。
 #[test]
 fn race_incoming_hello_with_timeout_drops_cap_flooding_silent_relay_peer_early() {
+    use crate::relay_transport::{E2eeRelayTransport, RelayE2eeMode, RelayRole};
+
     assert_eq!(CANDIDATE_HELLO_IDLE_TIMEOUT, Duration::from_secs(5));
 
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock relay listener");
-    listener
-        .set_nonblocking(true)
-        .expect("set mock relay listener nonblocking");
-    let relay_addr = listener.local_addr().unwrap();
+    let (relay_addr, relay_stop, srv_jh) = crate::test_pki::spawn_mtls_rcr1_relay_once();
+    let client_stop = Arc::new(AtomicBool::new(false));
+    let client_stop_bg = Arc::clone(&client_stop);
+    let client_relay_addr = relay_addr.to_string();
 
-    let accept_count = Arc::new(AtomicUsize::new(0));
-    let server_stop = Arc::new(AtomicBool::new(false));
-    let accept_count_srv = Arc::clone(&accept_count);
-    let server_stop_srv = Arc::clone(&server_stop);
-
-    let srv_jh = thread::spawn(move || {
-        let mut active_stream = None;
+    let flood_jh = thread::spawn(move || {
+        let client_bundle = crate::test_pki::client_mtls_bundle();
+        let outer = client_bundle.to_relay_mtls_config(None);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let Ok(mut t) = E2eeRelayTransport::connect_cancellable(
+            &client_relay_addr,
+            RelayRole::Client,
+            "idle-timeout-relay-token",
+            Duration::from_secs(5),
+            cancel,
+            Some(&outer),
+            RelayE2eeMode::ClientRequired(client_bundle),
+        ) else {
+            return;
+        };
         let mut nonce = 1u64;
-        while !server_stop_srv.load(Ordering::Acquire) {
-            if active_stream.is_none() {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let count = accept_count_srv.fetch_add(1, Ordering::AcqRel) + 1;
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
-                        let mut hdr = [0u8; 6];
-                        if stream.read_exact(&mut hdr).is_ok() {
-                            let token_len = hdr[5] as usize;
-                            let mut token = vec![0u8; token_len];
-                            if stream.read_exact(&mut token).is_ok() {
-                                let reply = if count == 1 { 0x00u8 } else { 0x02u8 };
-                                let _ = stream.write_all(&[reply]);
-                                let _ = stream.flush();
-                                if count == 1 {
-                                    active_stream = Some(stream);
-                                }
-                            }
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(2));
-                    }
-                    Err(_) => break,
-                }
-            } else if let Some(ref mut stream) = active_stream {
-                // 持续灌入变 nonce 的 CapReq 与非 RCSW 垃圾数据报，但绝不发 ClientHello，
-                // 验证 connected_at 不会被数据报/CapReq 刷新，也不会撑爆 prebuf。
-                let cap_frame = build_relay_datagram_frame(&make_rcsw_cap_frame(0x01, nonce));
-                let junk_frame = build_relay_datagram_frame(&[0xEE; 256]);
-                nonce = nonce.wrapping_add(1);
-                if stream.write_all(&cap_frame).is_err() || stream.write_all(&junk_frame).is_err() {
-                    break;
-                }
-                let _ = stream.flush();
-                thread::sleep(Duration::from_millis(10));
+        while !client_stop_bg.load(Ordering::Acquire) {
+            // 持续灌入变 nonce 的 CapReq 与非 RCSW 垃圾数据报，但绝不发 ClientHello，
+            // 验证 connected_at 不会被数据报/CapReq 刷新，也不会撑爆 prebuf。
+            let cap = make_rcsw_cap_frame(0x01, nonce);
+            nonce = nonce.wrapping_add(1);
+            if t.send_datagram(&cap).is_err() || t.send_datagram(&[0xEE; 256]).is_err() {
+                break;
             }
+            let _ = t.poll(Duration::from_millis(2));
+            thread::sleep(Duration::from_millis(10));
         }
     });
 
     let incoming = RelayIncoming {
         session_id: "sess-hello-idle-timeout".to_string(),
-        peer_id: "100000033".to_string(),
+        peer_id: crate::test_pki::TEST_CLIENT_DID.to_string(),
         relay_addr: relay_addr.to_string(),
         relay_token: "idle-timeout-relay-token".to_string(),
         ..RelayIncoming::default()
@@ -412,8 +457,8 @@ fn race_incoming_hello_with_timeout_drops_cap_flooding_silent_relay_peer_early()
         owner_verifier: None,
         owner_replay_cache: Arc::new(Mutex::new(rc_session::OwnerReplayCache::new())),
         auth_rate_limiter: Arc::new(Mutex::new(rc_session::AuthRateLimiter::new())),
-        mtls_config: None,
-        accept_mtls_lan: false,
+        mtls_config: Some(crate::test_pki::host_mtls_bundle()),
+        accept_mtls_lan: true,
     });
     let config_version = AtomicU64::new(0);
     let active_relay_interrupt = Arc::new(Mutex::new(None));
@@ -426,6 +471,7 @@ fn race_incoming_hello_with_timeout_drops_cap_flooding_silent_relay_peer_early()
     let stop_flag = Arc::new(AtomicBool::new(false));
     let active_udp_workers = ActiveUdpWorkerTracker::new();
 
+    let host_mtls_bundle = Some(crate::test_pki::host_mtls_bundle());
     let started = Instant::now();
     let res = race_incoming_hello_with_timeout(
         &incoming,
@@ -436,7 +482,7 @@ fn race_incoming_hello_with_timeout_drops_cap_flooding_silent_relay_peer_early()
         None,
         None,
         None,
-        &None,
+        &host_mtls_bundle,
         false,
         SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         &opts,
@@ -459,7 +505,9 @@ fn race_incoming_hello_with_timeout_drops_cap_flooding_silent_relay_peer_early()
     );
     let elapsed = started.elapsed();
 
-    server_stop.store(true, Ordering::Release);
+    client_stop.store(true, Ordering::Release);
+    relay_stop.store(true, Ordering::Release);
+    let _ = flood_jh.join();
     srv_jh.join().expect("mock relay server thread");
 
     assert!(
@@ -473,10 +521,5 @@ fn race_incoming_hello_with_timeout_drops_cap_flooding_silent_relay_peer_early()
     assert!(
         elapsed < Duration::from_secs(3),
         "idle timeout must terminate race well under 3s (nowhere near 16s), took {elapsed:?}"
-    );
-    assert_eq!(
-        accept_count.load(Ordering::Acquire),
-        1,
-        "relay must be dialed strictly once"
     );
 }

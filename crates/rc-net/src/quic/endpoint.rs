@@ -64,6 +64,11 @@ impl QuicEndpoint {
         Self::bind_with_server_config(cfg, Some(server_config))
     }
 
+    /// 绑定仅用于出站连接的客户端 QUIC 端点（不加载服务端证书与私钥，不能调用 [`Self::accept`]）。
+    pub fn new_client(cfg: &NetConfig) -> Result<Self> {
+        Self::bind_with_server_config(cfg, None)
+    }
+
     fn bind_with_server_config(
         cfg: &NetConfig,
         server_config: Option<quinn::ServerConfig>,

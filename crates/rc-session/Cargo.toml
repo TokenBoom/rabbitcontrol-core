@@ -6,6 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 description = "RabbitControl 会话层：M2 控制协议线格式（T13）与会话状态机（T14）。"
 
+[features]
+default = []
+# 仅开发/本地诊断显式启用内嵌开发证书；默认关闭，生产 Release 产物绝不含开发私钥。
+dev-cert = []
+
 [dependencies]
 rc-types = { path = "../rc-types" }
 rc-net = { path = "../rc-net" }

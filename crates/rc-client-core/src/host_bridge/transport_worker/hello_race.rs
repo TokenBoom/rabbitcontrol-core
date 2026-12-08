@@ -209,7 +209,7 @@ pub(in crate::host_bridge) fn race_incoming_hello_with_timeout(
                         let mtls_peer_did = quic_transport
                             .peer_mtls_identity()
                             .map(|id| id.device_id.clone());
-                        if require_mtls && mtls_peer_did.is_none() {
+                        if mtls_peer_did.is_none() {
                             if is_debug_log_enabled() {
                                 log_p2p_event(
                                     DebugLogRole::Host,
@@ -219,26 +219,18 @@ pub(in crate::host_bridge) fn race_incoming_hello_with_timeout(
                                 );
                             }
                         } else {
-                            let (kind, peer_label) = if require_mtls {
-                                let label = match mtls_peer_did.as_deref() {
-                                    Some(did) => format!(
-                                        "设备 {} (LAN mTLS @ {})",
-                                        did,
-                                        quic_transport.remote_addr()
-                                    ),
-                                    None => format!("{} (LAN mTLS)", quic_transport.remote_addr()),
-                                };
-                                (HostTransportKind::MtlsLan, label)
-                            } else {
-                                (
-                                    HostTransportKind::Lan,
-                                    quic_transport.remote_addr().to_string(),
-                                )
+                            let label = match mtls_peer_did.as_deref() {
+                                Some(did) => format!(
+                                    "设备 {} (LAN mTLS @ {})",
+                                    did,
+                                    quic_transport.remote_addr()
+                                ),
+                                None => format!("{} (LAN mTLS)", quic_transport.remote_addr()),
                             };
                             connected_lan = Some((
                                 Box::new(quic_transport),
-                                kind,
-                                peer_label,
+                                HostTransportKind::MtlsLan,
+                                label,
                                 mtls_peer_did,
                                 Instant::now(),
                             ));
@@ -493,8 +485,9 @@ pub(in crate::host_bridge) fn race_incoming_hello_with_timeout(
                 HostTransportKind::Lan => TransportPathKind::Lan,
                 HostTransportKind::MtlsLan => TransportPathKind::MtlsLan,
             };
+            let _ = require_mtls;
             let (mut sw_transport, sw_handle) =
-                SwitchableTransport::new(raw_t, rc_net::Role::Host, sw_kind, require_mtls);
+                SwitchableTransport::new(raw_t, rc_net::Role::Host, sw_kind, true);
             sw_transport.push_prebuffered_events(prebuf);
             match build_and_handshake_transport(
                 Box::new(sw_transport),

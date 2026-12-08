@@ -148,8 +148,11 @@ pub struct UiSessionConfig {
     /// 后续可通过 [`super::SessionHandle::upgrade_to_desktop`] 原地热升级为桌面控屏。
     #[serde(default)]
     pub tools_only: bool,
-    /// 是否开启端到端双向 mTLS / E2EE 加密连接（默认 `false` 兼容旧离线无证书单测；由上层配置注入）。
-    #[serde(default)]
+    /// 是否开启端到端双向 mTLS / E2EE 加密连接（全局强制恒为 `true`，保留字段兼容旧调用方）。
+    #[serde(
+        default = "default_encrypt_connection_true",
+        deserialize_with = "deserialize_forced_true"
+    )]
     pub encrypt_connection: bool,
     /// 双向 mTLS 证书与身份校验束（`encrypt_connection == true` 时必填；存在时亦用于 `:21117` 外层 mTLS 中转）。
     #[serde(skip)]
@@ -206,7 +209,7 @@ impl Default for UiSessionConfig {
             force_relay: false,
             connection_mode: ConnectionMode::Auto,
             tools_only: false,
-            encrypt_connection: false,
+            encrypt_connection: true,
             mtls_config: None,
             owner_grant: None,
             owner_signer: None,
@@ -223,12 +226,25 @@ impl Default for UiSessionConfig {
 }
 
 impl UiSessionConfig {
-    /// 返回切换了 `encrypt_connection` 开关且保留全部其余会话参数的副本（供会话中动态重连切换 mTLS）。
+    /// 返回保留全部会话参数的副本（mTLS 1.3 已全局强制开启，`encrypt_connection` 恒为 `true`）。
     pub fn with_encrypt_connection(&self, encrypt_connection: bool) -> Self {
+        let _ = encrypt_connection;
         let mut cloned = self.clone();
-        cloned.encrypt_connection = encrypt_connection;
+        cloned.encrypt_connection = true;
         cloned
     }
+}
+
+fn default_encrypt_connection_true() -> bool {
+    true
+}
+
+fn deserialize_forced_true<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ = <bool as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(true)
 }
 
 impl fmt::Debug for UiSessionConfig {
@@ -747,13 +763,14 @@ pub enum SessionUpdate {
     },
 }
 
-/// 会话线程内部结束结果（携带是否适合上层自动重连恢复的 `recoverable` 标记及接管/忙状态）。
+/// 会话线程内部结束结果（携带是否适合上层自动重连恢复的 `recoverable` 标记、接管/忙状态与可选规范 [`UiError`]）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::session_bridge) struct SessionEnd {
     pub(in crate::session_bridge) reason: String,
     pub(in crate::session_bridge) recoverable: bool,
     pub(in crate::session_bridge) preempted: bool,
     pub(in crate::session_bridge) busy_controlled: bool,
+    pub(in crate::session_bridge) ui_error: Option<Box<UiError>>,
 }
 
 impl SessionEnd {
@@ -763,6 +780,25 @@ impl SessionEnd {
             recoverable: false,
             preempted: false,
             busy_controlled: false,
+            ui_error: None,
+        }
+    }
+
+    /// 直接按 `rabbitcontrol-spec` 规范错误码构造不可恢复 [`SessionEnd`]（零字符串二次猜测）。
+    pub(in crate::session_bridge) fn fatal_spec(code: &str, detail: impl Into<String>) -> Self {
+        let ui_err = crate::ui_error::resolve_ui_error(
+            code,
+            crate::ui_error::current_platform(),
+            &[],
+            None,
+            Some(detail.into()),
+        );
+        Self {
+            reason: ui_err.message.clone(),
+            recoverable: false,
+            preempted: false,
+            busy_controlled: false,
+            ui_error: Some(Box::new(ui_err)),
         }
     }
 
@@ -772,6 +808,7 @@ impl SessionEnd {
             recoverable: true,
             preempted: false,
             busy_controlled: false,
+            ui_error: None,
         }
     }
 
@@ -781,6 +818,7 @@ impl SessionEnd {
             recoverable: false,
             preempted: true,
             busy_controlled: false,
+            ui_error: None,
         }
     }
 
@@ -790,6 +828,7 @@ impl SessionEnd {
             recoverable: false,
             preempted: false,
             busy_controlled: true,
+            ui_error: None,
         }
     }
 }

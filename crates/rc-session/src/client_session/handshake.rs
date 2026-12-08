@@ -51,6 +51,12 @@ impl ClientSession {
         if let Some(f) = self.connect_factory.as_mut() {
             return f();
         }
+        let certs = rc_net::quic::Identity::certs_from_pem(&self.server_cert_pem)?;
+        if certs.is_empty() {
+            return Err(Error::InvalidConfig(
+                "server_cert_pem contains no certificates".into(),
+            ));
+        }
         let peer_addr = match self.cfg.peer_addr {
             SocketAddr::V4(v4) => SocketAddr::V4(v4),
             SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
@@ -59,7 +65,6 @@ impl ClientSession {
             },
         };
         if self.retained_endpoint.is_none() {
-            let identity = rc_net::quic::Identity::from_pem(&self.cert_pem, &self.key_pem)?;
             let local_addr = if peer_addr.is_ipv6() {
                 SocketAddr::from(([0u16; 8], 0))
             } else {
@@ -71,10 +76,15 @@ impl ClientSession {
                 peer_addr: Some(peer_addr),
                 mtu: self.cfg.mtu,
             };
-            self.retained_endpoint = Some(QuicEndpoint::new(&net, &identity)?);
+            let ep = if self.cert_pem.is_empty() && self.key_pem.is_empty() {
+                QuicEndpoint::new_client(&net)?
+            } else {
+                let identity = rc_net::quic::Identity::from_pem(&self.cert_pem, &self.key_pem)?;
+                QuicEndpoint::new(&net, &identity)?
+            };
+            self.retained_endpoint = Some(ep);
         }
         let endpoint = self.retained_endpoint.as_ref().expect("上面刚建/已留存");
-        let certs = rc_net::quic::Identity::certs_from_pem(&self.server_cert_pem)?;
         let transport = endpoint.connect(
             peer_addr,
             &certs,

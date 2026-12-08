@@ -8,7 +8,6 @@ use rc_input::InputEvent;
 use rc_net::{NetEvent, NetStats, Transport};
 use rc_pipeline::{ControllerPipeline, PipelineConfig};
 use rc_render::Renderer;
-use rc_session::dev_cert::{DEV_CERT_PEM, DEV_KEY_PEM};
 use rc_session::proto::{ByeReason, ControlMessage, SessionParams};
 use rc_session::{
     ClientSession, ClientSessionConfig, SessionClock, SessionState, TOOL_CHANNEL_DISPLAY_CTRL,
@@ -359,9 +358,15 @@ fn tools_only_startup_pauses_media_and_upgrade_to_desktop_resumes_with_media_res
     hcfg.pipeline.fps = 30;
     hcfg.pace_capture = true;
 
-    let mut host = rc_session::HostSession::new(hcfg, DEV_CERT_PEM, DEV_KEY_PEM, host_clock)
-        .expect("create host session");
-    let host_addr = host.local_addr().expect("host local_addr");
+    let host_mtls = crate::test_pki::host_mtls_bundle()
+        .to_quic_mtls_config()
+        .expect("host mtls");
+    let host_ep = rc_net::quic::QuicEndpoint::new_mtls(
+        &rc_net::NetConfig::new(rc_net::Role::Host, "127.0.0.1:0".parse().unwrap()),
+        &host_mtls,
+    )
+    .expect("create mTLS host endpoint");
+    let host_addr = host_ep.local_addr().expect("host local_addr");
 
     let received_ctrl: Arc<Mutex<Vec<DisplayControlMsg>>> = Arc::new(Mutex::new(Vec::new()));
     let host_stop = Arc::new(AtomicBool::new(false));
@@ -369,7 +374,37 @@ fn tools_only_startup_pauses_media_and_upgrade_to_desktop_resumes_with_media_res
     let t_stop = Arc::clone(&host_stop);
     let host_thread =
         thread::spawn(move || {
-            if host.accept_and_handshake(Duration::from_secs(5)).is_err() {
+            let Ok(transport) = host_ep.accept(Duration::from_secs(5)) else {
+                return;
+            };
+            let cap = rc_capture::FakeBackend::new(rc_capture::FakeBackendConfig {
+                display: rc_capture::DisplayInfo {
+                    id: rc_types::DisplayId(0),
+                    resolution: Resolution::new(640, 360),
+                    scale: 1.0,
+                    hdr: false,
+                },
+                fps: 30,
+                content: rc_capture::FakeContent::Static,
+                dirty_rect: None,
+            })
+            .expect("fake cap");
+            let enc = rc_encode::FakeEncoder::new(rc_encode::EncoderConfig {
+                resolution: Resolution::new(640, 360),
+                fps: 30,
+                bitrate_bps: 2_000_000,
+                ..rc_encode::EncoderConfig::default()
+            })
+            .expect("fake enc");
+            let mut host = rc_session::HostSession::with_parts(
+                hcfg,
+                Box::new(transport),
+                Box::new(cap),
+                Box::new(enc),
+                host_clock,
+            )
+            .expect("create host session");
+            if host.handshake().is_err() {
                 return;
             }
             while !t_stop.load(Ordering::Acquire) && host.state() == SessionState::Streaming {
@@ -414,6 +449,7 @@ fn tools_only_startup_pauses_media_and_upgrade_to_desktop_resumes_with_media_res
         prefer_hardware: false,
         clipboard_enabled: false,
         audio_enabled: false,
+        mtls_config: Some(crate::test_pki::client_mtls_bundle()),
         ..UiSessionConfig::default()
     });
 

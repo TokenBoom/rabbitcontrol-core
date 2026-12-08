@@ -3,6 +3,8 @@
 //! 全部 CI 用例使用临时端口 `127.0.0.1:0`（绝不触碰 19901）、假后端与
 //! [`RecordingInjector`]，免 macOS 权限且不拉起 Tauri 窗口。
 
+mod common;
+
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -13,7 +15,8 @@ use rc_client_core::session_bridge::{
     ConnectPhase, SessionCommand, SessionHandle, SessionUpdate, UiSessionConfig,
 };
 use rc_input::{InputEvent, MouseButton};
-use rc_session::dev_cert::{DEV_CERT_PEM, DEV_KEY_PEM};
+use rc_net::quic::QuicEndpoint;
+use rc_net::{NetConfig, Role};
 use rc_session::proto::SessionParams;
 use rc_session::testkit::RecordingInjector;
 use rc_session::{HostSession, HostSessionConfig, SessionClock};
@@ -58,7 +61,7 @@ struct HostRunResult {
     current_bitrate_bps: u32,
 }
 
-/// 在临时端口 `127.0.0.1:0` 上拉起进程内假后端 `HostSession`，返回监听地址、实时码率观测器与线程句柄。
+/// 在临时端口 `127.0.0.1:0` 上拉起进程内假后端 mTLS `HostSession`，返回监听地址、实时码率观测器与线程句柄。
 fn spawn_inprocess_host_with_bitrate(
     injector: RecordingInjector,
     max_duration: Duration,
@@ -69,32 +72,28 @@ fn spawn_inprocess_host_with_bitrate(
 ) {
     let origin: OriginSlot = Arc::new(Mutex::new(None));
     let clock = origin_clock(Arc::clone(&origin));
-    let mut host = HostSession::new(
-        HostSessionConfig {
-            listen_addr: "127.0.0.1:0".parse().expect("valid loopback addr"),
+    let mtls_cfg = common::host_mtls_bundle()
+        .to_quic_mtls_config()
+        .expect("host quic mtls");
+    let ep = QuicEndpoint::new_mtls(
+        &NetConfig {
+            role: Role::Host,
+            local_addr: "127.0.0.1:0".parse().expect("valid loopback addr"),
+            peer_addr: None,
             mtu: rc_session::DEFAULT_SESSION_MTU,
-            caps: test_params(),
-            pipeline: test_pipeline_cfg(),
-            handshake_timeout: Duration::from_secs(5),
-            injector: Box::new(injector),
-            pace_capture: true,
-            auth: rc_session::HostAuthConfig::default(),
-            approver: Box::new(rc_session::AutoApprover),
-            tool_permissions: rc_session::ToolPermissions::all_allowed(),
         },
-        DEV_CERT_PEM,
-        DEV_KEY_PEM,
-        clock,
+        &mtls_cfg,
     )
-    .expect("construct in-process host session");
-
-    // 显式开启像素级滚轮（默认 HostSession 为兼容 v0.2.7 客户端仅置 HostFlags 0x00..=0x03，
-    // 完整桥接由 HostHandle 经 DisplayControlMsg::Capabilities 协商；此处裸 HostSession 直连显式开启）。
-    host.set_supports_pixel_scroll(true);
-
-    let factory_origin = Arc::clone(&origin);
-    host.set_pipeline_factory_for(Box::new(move |pcfg| {
-        *factory_origin.lock().expect("origin lock") = Some(Instant::now());
+    .expect("bind mTLS host endpoint");
+    let addr = ep.local_addr().expect("host local_addr");
+    let live_bitrate = Arc::new(std::sync::atomic::AtomicU32::new(test_params().bitrate_bps));
+    let live_bitrate_bg = Arc::clone(&live_bitrate);
+    let handle = thread::spawn(move || {
+        let transport = ep
+            .accept_with_handshake_timeout(CONNECT_TIMEOUT, Duration::from_secs(5), None)
+            .expect("host mTLS accept");
+        *origin.lock().expect("origin lock") = Some(Instant::now());
+        let pcfg = test_pipeline_cfg();
         let capture = rc_capture::FakeBackend::new(rc_capture::FakeBackendConfig {
             display: rc_capture::DisplayInfo {
                 id: rc_types::DisplayId(0),
@@ -105,7 +104,8 @@ fn spawn_inprocess_host_with_bitrate(
             fps: pcfg.fps,
             content: rc_capture::FakeContent::Dynamic,
             dirty_rect: None,
-        })?;
+        })
+        .expect("fake capture");
         let encoder = rc_encode::FakeEncoder::with_tuning(
             rc_encode::EncoderConfig {
                 resolution: pcfg.resolution,
@@ -115,23 +115,29 @@ fn spawn_inprocess_host_with_bitrate(
             },
             500,
             512,
-        )?;
-        rc_pipeline::HostPipeline::with_backends_paced(
-            pcfg.clone(),
+        )
+        .expect("fake encoder");
+        let mut host = HostSession::with_parts(
+            HostSessionConfig {
+                listen_addr: addr,
+                mtu: rc_session::DEFAULT_SESSION_MTU,
+                caps: test_params(),
+                pipeline: pcfg,
+                handshake_timeout: Duration::from_secs(5),
+                injector: Box::new(injector),
+                pace_capture: true,
+                auth: rc_session::HostAuthConfig::default(),
+                approver: Box::new(rc_session::AutoApprover),
+                tool_permissions: rc_session::ToolPermissions::all_allowed(),
+            },
+            Box::new(transport),
             Box::new(capture),
             Box::new(encoder),
-            true,
+            clock,
         )
-    }));
-
-    let addr = host.local_addr().expect("host local_addr");
-    let live_bitrate = Arc::new(std::sync::atomic::AtomicU32::new(
-        host.current_bitrate_bps(),
-    ));
-    let live_bitrate_bg = Arc::clone(&live_bitrate);
-    let handle = thread::spawn(move || {
-        host.accept_and_handshake(CONNECT_TIMEOUT)
-            .expect("host accept_and_handshake");
+        .expect("construct in-process host session");
+        host.set_supports_pixel_scroll(true);
+        host.handshake().expect("host handshake");
         let started = Instant::now();
         while started.elapsed() < max_duration
             && host.state() == rc_session::SessionState::Streaming
@@ -180,6 +186,7 @@ fn ui_cfg(addr: SocketAddr, watch_only: bool) -> UiSessionConfig {
         audio_enabled: false,
         force_relay: false,
         relay_grant: None,
+        mtls_config: Some(common::client_mtls_bundle()),
         ..UiSessionConfig::default()
     }
 }
@@ -533,6 +540,7 @@ fn live_display_reconfigure_updates_resolution_fps_and_keeps_streaming() {
         auto_rotate_password: false,
         clipboard_enabled: false,
         audio_enabled: false,
+        mtls_config: Some(common::host_mtls_bundle()),
         ..UiHostConfig::default()
     })
     .expect("spawn offline host handle");
@@ -642,6 +650,7 @@ fn lock_remote_screen_live_and_on_disconnect_reaches_host() {
         auto_rotate_password: false,
         clipboard_enabled: false,
         audio_enabled: false,
+        mtls_config: Some(common::host_mtls_bundle()),
         ..UiHostConfig::default()
     })
     .expect("spawn fake host");
@@ -707,6 +716,7 @@ fn host_stop_with_session_switching_notifies_client() {
         auto_rotate_password: false,
         clipboard_enabled: false,
         audio_enabled: false,
+        mtls_config: Some(common::host_mtls_bundle()),
         ..UiHostConfig::default()
     })
     .expect("spawn fake host");

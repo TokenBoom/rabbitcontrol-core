@@ -54,5 +54,8 @@ pub fn default_allow_remote_control_for_os(os: &str) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) mod test_pki;
+
+#[cfg(test)]
 #[path = "lib_tests.rs"]
 mod tests;

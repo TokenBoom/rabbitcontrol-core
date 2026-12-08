@@ -255,7 +255,7 @@ impl SessionHandle {
 
     /// 尝试启动会话线程并可选传入平台主线程预分配的渲染表面；线程创建失败时自动清理已建工作线程并返回 `Err`。
     pub fn try_spawn_with_surface(
-        cfg: UiSessionConfig,
+        mut cfg: UiSessionConfig,
         preallocated_surface: Option<PreallocatedRenderSurface>,
     ) -> std::io::Result<Self> {
         let cmd_tx = Arc::new(BoundedQueue::new(COMMAND_CHANNEL_CAP));
@@ -282,7 +282,8 @@ impl SessionHandle {
         ));
         let scroll_state = Arc::new(ScrollDispatchState::new());
         let window_shared = Arc::new(WindowBridgeShared::new());
-        let encrypt_connection = cfg.encrypt_connection;
+        cfg.encrypt_connection = true;
+        let encrypt_connection = true;
         let base_config = cfg.clone();
 
         let t_cmd = Arc::clone(&cmd_tx);
@@ -359,7 +360,9 @@ impl SessionHandle {
                         reason: end.reason.clone(),
                     });
                 }
-                let ui_error = if end.preempted {
+                let ui_error = if let Some(err) = end.ui_error {
+                    Some(*err)
+                } else if end.preempted {
                     Some(crate::ui_error::preempted_ui_error(Some(
                         end.reason.clone(),
                     )))

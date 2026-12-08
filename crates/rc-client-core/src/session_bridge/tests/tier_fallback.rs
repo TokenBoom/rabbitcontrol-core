@@ -5,16 +5,16 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rc_input::InputEvent;
-use rc_net::quic::{Identity, QuicEndpoint};
+use rc_net::quic::QuicEndpoint;
 use rc_net::{NetConfig, NetEvent, NetStats, Role, Transport};
-use rc_session::dev_cert::{DEV_CERT_PEM, DEV_KEY_PEM};
 use rc_session::proto::{ControlMessage, SessionParams};
 use rc_session::{ClientSession, ClientSessionConfig, SessionState};
 use rc_types::Resolution;
 
 use crate::app_prefs::ConnectionMode;
-use crate::relay_transport::{RelayRole, SessionMtlsBundle, TcpRelayTransport};
+use crate::relay_transport::{E2eeRelayTransport, RelayE2eeMode, RelayRole, SessionMtlsBundle};
 use crate::signal_client::ConnectGrant;
+use crate::test_pki;
 
 use super::super::adapters::BridgeInputCapture;
 use super::super::classify::{is_mtls_cert_or_config_error, should_fallback_after_handshake_error};
@@ -213,68 +213,6 @@ fn should_fallback_after_handshake_error_enforces_all_safety_redlines() {
     }
 }
 
-fn spawn_loopback_rcr1_relay_server(expected_token: String) -> (SocketAddr, JoinHandle<()>) {
-    use std::io::{Read, Write};
-    use std::net::{Shutdown, TcpListener};
-
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock rcr1 relay");
-    let addr = listener.local_addr().expect("mock relay addr");
-    let handle = thread::spawn(move || {
-        let Ok((mut s1, _)) = listener.accept() else {
-            return;
-        };
-        let Ok((mut s2, _)) = listener.accept() else {
-            return;
-        };
-        let _ = s1.set_nodelay(true);
-        let _ = s2.set_nodelay(true);
-
-        let read_hs = |s: &mut std::net::TcpStream| -> Option<u8> {
-            let mut head = [0u8; 6];
-            s.read_exact(&mut head).ok()?;
-            if &head[0..4] != b"RCR1" {
-                return None;
-            }
-            let role = head[4];
-            let mut tok = vec![0u8; head[5] as usize];
-            s.read_exact(&mut tok).ok()?;
-            if std::str::from_utf8(&tok).ok()? != expected_token {
-                return None;
-            }
-            Some(role)
-        };
-        let Some(r1) = read_hs(&mut s1) else {
-            return;
-        };
-        let Some(r2) = read_hs(&mut s2) else {
-            return;
-        };
-        if r1 == r2 {
-            return;
-        }
-        if s1.write_all(&[0x00]).is_err() || s2.write_all(&[0x00]).is_err() {
-            return;
-        }
-        let Ok(mut s1_r) = s1.try_clone() else {
-            return;
-        };
-        let Ok(mut s2_w) = s2.try_clone() else {
-            return;
-        };
-        let t1 = thread::spawn(move || {
-            let _ = std::io::copy(&mut s1_r, &mut s2_w);
-            let _ = s2_w.shutdown(Shutdown::Write);
-        });
-        let t2 = thread::spawn(move || {
-            let _ = std::io::copy(&mut s2, &mut s1);
-            let _ = s1.shutdown(Shutdown::Write);
-        });
-        let _ = t1.join();
-        let _ = t2.join();
-    });
-    (addr, handle)
-}
-
 #[test]
 fn tier1_lan_pre_welcome_disconnect_falls_back_to_relay_and_succeeds() {
     struct NoopInjector;
@@ -285,11 +223,11 @@ fn tier1_lan_pre_welcome_disconnect_falls_back_to_relay_and_succeeds() {
         fn set_screen_size(&mut self, _width: u32, _height: u32) {}
     }
 
-    // 1) Tier 1 模拟 LAN QUIC 端点：完成 QUIC 建连并收到 Hello 后，在发 Welcome 前主动关闭连接。
-    let lan_id = Identity::from_pem(DEV_CERT_PEM, DEV_KEY_PEM).expect("dev id");
-    let lan_ep = QuicEndpoint::new(
+    // 1) Tier 1 模拟 LAN QUIC 端点（强制 mTLS）：完成 QUIC 建连并收到 Hello 后，在发 Welcome 前主动关闭连接。
+    let host_bundle = test_pki::host_mtls_bundle();
+    let lan_ep = QuicEndpoint::new_mtls(
         &NetConfig::new(Role::Host, "127.0.0.1:0".parse().unwrap()),
-        &lan_id,
+        &host_bundle.to_quic_mtls_config().expect("host quic mtls"),
     )
     .expect("lan ep");
     let lan_addr = lan_ep.local_addr().expect("lan addr");
@@ -311,20 +249,26 @@ fn tier1_lan_pre_welcome_disconnect_falls_back_to_relay_and_succeeds() {
         }
     });
 
-    // 2) Tier 3 模拟本地 RCR1 中继服务器 + 正常 HostSession。
+    // 2) Tier 3 模拟本地 mTLS RCR1 中继服务器 + 正常 E2EE HostSession。
     let token = "fallback-tok-1".to_string();
-    let (relay_addr, relay_srv) = spawn_loopback_rcr1_relay_server(token.clone());
+    let (relay_addr, relay_stop, relay_srv) = test_pki::spawn_mtls_rcr1_relay_once();
     let host_stop = Arc::new(AtomicBool::new(false));
     let t_host_stop = Arc::clone(&host_stop);
     let relay_addr_str = relay_addr.to_string();
+    let host_bundle_relay = host_bundle.clone();
     let host_thread = thread::spawn(move || {
-        let transport = TcpRelayTransport::connect(
+        let cancel = Arc::new(AtomicBool::new(false));
+        let outer = host_bundle_relay.to_relay_mtls_config(None);
+        let transport = E2eeRelayTransport::connect_cancellable(
             &relay_addr_str,
             RelayRole::Host,
             &token,
-            Duration::from_secs(5),
+            Duration::from_secs(10),
+            cancel,
+            Some(&outer),
+            RelayE2eeMode::HostRequired(host_bundle_relay),
         )
-        .expect("host connect relay");
+        .expect("host connect mTLS e2ee relay");
         let (hclock, _) = reanchorable_clock(Instant::now());
         let caps = SessionParams {
             width: 640,
@@ -387,11 +331,12 @@ fn tier1_lan_pre_welcome_disconnect_falls_back_to_relay_and_succeeds() {
         clipboard_enabled: false,
         audio_enabled: false,
         connection_mode: ConnectionMode::Auto,
+        mtls_config: Some(test_pki::client_mtls_bundle()),
         relay_grant: Some(ConnectGrant {
             session_id: "sess-lan-fallback".to_string(),
             relay_addr: relay_addr.to_string(),
             relay_token: "fallback-tok-1".to_string(),
-            target_id: "900000002".to_string(),
+            target_id: test_pki::TEST_HOST_DID.to_string(),
             ..ConnectGrant::default()
         }),
         ..UiSessionConfig::default()
@@ -416,6 +361,7 @@ fn tier1_lan_pre_welcome_disconnect_falls_back_to_relay_and_succeeds() {
     }
 
     host_stop.store(true, Ordering::Release);
+    relay_stop.store(true, Ordering::Release);
     session.trigger_disconnect();
     session.join();
     let _ = lan_thread.join();
@@ -482,14 +428,16 @@ fn tier1_lan_auth_reject_mtls_p2p_only_and_post_challenge_never_fallback_to_rela
         ended.expect("session must terminate with Ended")
     }
 
-    let dev_id = Identity::from_pem(DEV_CERT_PEM, DEV_KEY_PEM).expect("dev id");
+    let host_mtls_cfg = test_pki::host_mtls_bundle()
+        .to_quic_mtls_config()
+        .expect("host quic mtls");
 
     // 场景 A：鉴权拒绝（Welcome{Rejected}）绝不回退中继。
     {
         let (spy_addr, touched, spy_stop, spy_jh) = spawn_spy_relay();
-        let lan_ep = QuicEndpoint::new(
+        let lan_ep = QuicEndpoint::new_mtls(
             &NetConfig::new(Role::Host, "127.0.0.1:0".parse().unwrap()),
-            &dev_id,
+            &host_mtls_cfg,
         )
         .expect("lan ep");
         let lan_addr = lan_ep.local_addr().expect("lan addr");
@@ -527,11 +475,12 @@ fn tier1_lan_auth_reject_mtls_p2p_only_and_post_challenge_never_fallback_to_rela
             fps: 30,
             bitrate_bps: 2_000_000,
             connection_mode: ConnectionMode::Auto,
+            mtls_config: Some(test_pki::client_mtls_bundle()),
             relay_grant: Some(ConnectGrant {
                 session_id: "sess-auth-reject".to_string(),
                 relay_addr: spy_addr.to_string(),
                 relay_token: "unused".to_string(),
-                target_id: "900000003".to_string(),
+                target_id: test_pki::TEST_HOST_DID.to_string(),
                 ..ConnectGrant::default()
             }),
             ..UiSessionConfig::default()
@@ -550,9 +499,9 @@ fn tier1_lan_auth_reject_mtls_p2p_only_and_post_challenge_never_fallback_to_rela
     // 场景 B：已收到 Welcome{ChallengeRequired} + AuthChallenge 后对端断连/审批等待失败，绝不回退中继（防连弹审批窗）。
     {
         let (spy_addr, touched, spy_stop, spy_jh) = spawn_spy_relay();
-        let lan_ep = QuicEndpoint::new(
+        let lan_ep = QuicEndpoint::new_mtls(
             &NetConfig::new(Role::Host, "127.0.0.1:0".parse().unwrap()),
-            &dev_id,
+            &host_mtls_cfg,
         )
         .expect("lan ep");
         let lan_addr = lan_ep.local_addr().expect("lan addr");
@@ -608,11 +557,12 @@ fn tier1_lan_auth_reject_mtls_p2p_only_and_post_challenge_never_fallback_to_rela
             fps: 30,
             bitrate_bps: 2_000_000,
             connection_mode: ConnectionMode::Auto,
+            mtls_config: Some(test_pki::client_mtls_bundle()),
             relay_grant: Some(ConnectGrant {
                 session_id: "sess-post-challenge".to_string(),
                 relay_addr: spy_addr.to_string(),
                 relay_token: "unused".to_string(),
-                target_id: "900000004".to_string(),
+                target_id: test_pki::TEST_HOST_DID.to_string(),
                 ..ConnectGrant::default()
             }),
             ..UiSessionConfig::default()
@@ -704,9 +654,9 @@ fn tier1_lan_auth_reject_mtls_p2p_only_and_post_challenge_never_fallback_to_rela
     // 场景 D：P2pOnly 模式下 Tier 1 LAN 在 Welcome 前断连，绝不回退至 Tier 3 Relay。
     {
         let (spy_addr, touched, spy_stop, spy_jh) = spawn_spy_relay();
-        let lan_ep = QuicEndpoint::new(
+        let lan_ep = QuicEndpoint::new_mtls(
             &NetConfig::new(Role::Host, "127.0.0.1:0".parse().unwrap()),
-            &dev_id,
+            &host_mtls_cfg,
         )
         .expect("lan ep");
         let lan_addr = lan_ep.local_addr().expect("lan addr");
@@ -734,11 +684,12 @@ fn tier1_lan_auth_reject_mtls_p2p_only_and_post_challenge_never_fallback_to_rela
             fps: 30,
             bitrate_bps: 2_000_000,
             connection_mode: ConnectionMode::P2pOnly,
+            mtls_config: Some(test_pki::client_mtls_bundle()),
             relay_grant: Some(ConnectGrant {
                 session_id: "sess-p2p-only-pre-welcome".to_string(),
                 relay_addr: spy_addr.to_string(),
                 relay_token: "unused".to_string(),
-                target_id: "900000005".to_string(),
+                target_id: test_pki::TEST_HOST_DID.to_string(),
                 ..ConnectGrant::default()
             }),
             ..UiSessionConfig::default()
@@ -855,12 +806,12 @@ fn tier1_lan_pre_welcome_blackhole_timeout_falls_back_to_relay_and_succeeds() {
         fn set_screen_size(&mut self, _width: u32, _height: u32) {}
     }
 
-    // 1) Tier 1 LAN 完成 QUIC 建连并收到 Hello 后保持静默黑洞（既不发 Welcome 也不发 AuthChallenge），
-    //    等待 3s 超时后控制端必须自动回退至 Tier 3 TCP Relay 成功握手。
-    let lan_id = Identity::from_pem(DEV_CERT_PEM, DEV_KEY_PEM).expect("dev id");
-    let lan_ep = QuicEndpoint::new(
+    // 1) Tier 1 LAN 完成 mTLS QUIC 建连并收到 Hello 后保持静默黑洞（既不发 Welcome 也不发 AuthChallenge），
+    //    等待 3s 超时后控制端必须自动回退至 Tier 3 mTLS TCP Relay 成功握手。
+    let host_bundle = test_pki::host_mtls_bundle();
+    let lan_ep = QuicEndpoint::new_mtls(
         &NetConfig::new(Role::Host, "127.0.0.1:0".parse().unwrap()),
-        &lan_id,
+        &host_bundle.to_quic_mtls_config().expect("host quic mtls"),
     )
     .expect("lan ep");
     let lan_addr = lan_ep.local_addr().expect("lan addr");
@@ -883,18 +834,24 @@ fn tier1_lan_pre_welcome_blackhole_timeout_falls_back_to_relay_and_succeeds() {
     });
 
     let token = "fallback-timeout-tok-1".to_string();
-    let (relay_addr, relay_srv) = spawn_loopback_rcr1_relay_server(token.clone());
+    let (relay_addr, relay_stop, relay_srv) = test_pki::spawn_mtls_rcr1_relay_once();
     let host_stop = Arc::new(AtomicBool::new(false));
     let t_host_stop = Arc::clone(&host_stop);
     let relay_addr_str = relay_addr.to_string();
+    let host_bundle_relay = host_bundle.clone();
     let host_thread = thread::spawn(move || {
-        let transport = TcpRelayTransport::connect(
+        let cancel = Arc::new(AtomicBool::new(false));
+        let outer = host_bundle_relay.to_relay_mtls_config(None);
+        let transport = E2eeRelayTransport::connect_cancellable(
             &relay_addr_str,
             RelayRole::Host,
             &token,
             Duration::from_secs(15),
+            cancel,
+            Some(&outer),
+            RelayE2eeMode::HostRequired(host_bundle_relay),
         )
-        .expect("host connect relay");
+        .expect("host connect mTLS e2ee relay");
         let (hclock, _) = reanchorable_clock(Instant::now());
         let caps = SessionParams {
             width: 640,
@@ -956,11 +913,12 @@ fn tier1_lan_pre_welcome_blackhole_timeout_falls_back_to_relay_and_succeeds() {
         clipboard_enabled: false,
         audio_enabled: false,
         connection_mode: ConnectionMode::Auto,
+        mtls_config: Some(test_pki::client_mtls_bundle()),
         relay_grant: Some(ConnectGrant {
             session_id: "sess-lan-blackhole-fallback".to_string(),
             relay_addr: relay_addr.to_string(),
             relay_token: "fallback-timeout-tok-1".to_string(),
-            target_id: "900000006".to_string(),
+            target_id: test_pki::TEST_HOST_DID.to_string(),
             ..ConnectGrant::default()
         }),
         ..UiSessionConfig::default()
@@ -986,6 +944,7 @@ fn tier1_lan_pre_welcome_blackhole_timeout_falls_back_to_relay_and_succeeds() {
 
     lan_stop.store(true, Ordering::Release);
     host_stop.store(true, Ordering::Release);
+    relay_stop.store(true, Ordering::Release);
     session.trigger_disconnect();
     session.join();
     let _ = lan_thread.join();

@@ -5,8 +5,10 @@
 //!    紧接推送最新 `NetworkDiagnostics`（`active_transport == "UDP P2P"`）；
 //! 3. 纯 IP 直连（无 `ConnectGrant`）：验证无 panic 且不伪造 NAT 诊断事件。
 
+mod common;
+
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -28,49 +30,90 @@ fn reserve_ephemeral_udp_port() -> u16 {
 }
 
 fn spawn_local_rcr1_relay(expected_token: String) -> (SocketAddr, JoinHandle<()>) {
+    let cfg = common::mtls_relay_server_config();
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind local rcr1 relay");
     let addr = listener.local_addr().expect("relay local_addr");
 
     let handle = thread::spawn(move || {
-        let (mut s1, _) = listener.accept().expect("accept first peer");
-        let (mut s2, _) = listener.accept().expect("accept second peer");
-        let _ = s1.set_nodelay(true);
-        let _ = s2.set_nodelay(true);
+        let (tcp1, _) = listener.accept().expect("accept first peer");
+        let (tcp2, _) = listener.accept().expect("accept second peer");
 
-        let r1 = verify_rcr1_handshake(&mut s1, &expected_token);
-        let r2 = verify_rcr1_handshake(&mut s2, &expected_token);
+        let cfg1 = Arc::clone(&cfg);
+        let tok1 = expected_token.clone();
+        let h1 = thread::spawn(move || accept_mtls_rcr1_peer(tcp1, cfg1, &tok1));
+        let cfg2 = Arc::clone(&cfg);
+        let tok2 = expected_token;
+        let h2 = thread::spawn(move || accept_mtls_rcr1_peer(tcp2, cfg2, &tok2));
+
+        let (mut s1, r1) = h1.join().expect("peer 1 handshake thread");
+        let (mut s2, r2) = h2.join().expect("peer 2 handshake thread");
         assert_ne!(r1, r2);
 
         s1.write_all(&[REPLY_OK]).expect("reply ok 1");
+        let _ = s1.flush();
         s2.write_all(&[REPLY_OK]).expect("reply ok 2");
+        let _ = s2.flush();
 
-        let mut s1_r = s1.try_clone().expect("clone s1");
-        let mut s2_w = s2.try_clone().expect("clone s2");
-        let t1 = thread::spawn(move || {
-            let _ = io::copy(&mut s1_r, &mut s2_w);
-            let _ = s2_w.shutdown(Shutdown::Write);
-        });
-        let t2 = thread::spawn(move || {
-            let _ = io::copy(&mut s2, &mut s1);
-            let _ = s1.shutdown(Shutdown::Write);
-        });
-        let _ = t1.join();
-        let _ = t2.join();
+        let _ = s1.sock.set_nonblocking(true);
+        let _ = s2.sock.set_nonblocking(true);
+        let mut buf1 = [0u8; 16384];
+        let mut buf2 = [0u8; 16384];
+        loop {
+            let mut progressed = false;
+            match s1.read(&mut buf1) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let _ = s2.sock.set_nonblocking(false);
+                    if s2.write_all(&buf1[..n]).is_err() || s2.flush().is_err() {
+                        break;
+                    }
+                    let _ = s2.sock.set_nonblocking(true);
+                    progressed = true;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => break,
+            }
+            match s2.read(&mut buf2) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let _ = s1.sock.set_nonblocking(false);
+                    if s1.write_all(&buf2[..n]).is_err() || s1.flush().is_err() {
+                        break;
+                    }
+                    let _ = s1.sock.set_nonblocking(true);
+                    progressed = true;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => break,
+            }
+            if !progressed {
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
     });
 
     (addr, handle)
 }
 
-fn verify_rcr1_handshake(stream: &mut TcpStream, expected_token: &str) -> u8 {
+fn accept_mtls_rcr1_peer(
+    tcp: TcpStream,
+    cfg: Arc<rustls::ServerConfig>,
+    expected_token: &str,
+) -> (rustls::StreamOwned<rustls::ServerConnection, TcpStream>, u8) {
+    let _ = tcp.set_nodelay(true);
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+    let conn = rustls::ServerConnection::new(cfg).expect("rustls ServerConnection");
+    let mut tls = rustls::StreamOwned::new(conn, tcp);
     let mut head = [0u8; 6];
-    stream.read_exact(&mut head).expect("read rcr1 header");
+    tls.read_exact(&mut head).expect("read rcr1 header");
     assert_eq!(&head[0..4], b"RCR1");
     let role = head[4];
     let token_len = usize::from(head[5]);
     let mut token = vec![0u8; token_len];
-    stream.read_exact(&mut token).expect("read rcr1 token");
+    tls.read_exact(&mut token).expect("read rcr1 token");
     assert_eq!(std::str::from_utf8(&token).expect("utf8"), expected_token);
-    role
+    (tls, role)
 }
 
 fn collect_client_until(
@@ -118,6 +161,7 @@ fn signaling_relay_fallback_emits_diagnostics_before_and_after_negotiated_withou
         auto_rotate_password: false,
         clipboard_enabled: false,
         audio_enabled: false,
+        mtls_config: Some(common::host_mtls_bundle()),
         ..UiHostConfig::default()
     })
     .expect("spawn host");
@@ -149,11 +193,12 @@ fn signaling_relay_fallback_emits_diagnostics_before_and_after_negotiated_withou
         audio_enabled: false,
         force_relay: false,
         connection_mode: ConnectionMode::Auto,
+        mtls_config: Some(common::client_mtls_bundle()),
         relay_grant: Some(ConnectGrant {
             session_id: "sess-diag-relay-01".to_string(),
             relay_addr: relay_addr_str,
             relay_token: token.clone(),
-            target_id: "123456789".to_string(),
+            target_id: common::TEST_HOST_DID.to_string(),
             peer_public_addr: Some(format!("127.0.0.1:{blackhole_port}")),
             local_udp_port: Some(client_udp_port),
             self_nat_type: NatType::ApdmRandom,
@@ -322,6 +367,7 @@ fn signaling_relay_first_upgrade_to_udp_p2p_updates_network_diagnostics() {
         auto_rotate_password: false,
         clipboard_enabled: false,
         audio_enabled: false,
+        mtls_config: Some(common::host_mtls_bundle()),
         ..UiHostConfig::default()
     })
     .expect("spawn host");
@@ -354,11 +400,12 @@ fn signaling_relay_first_upgrade_to_udp_p2p_updates_network_diagnostics() {
         audio_enabled: false,
         force_relay: false,
         connection_mode: ConnectionMode::Auto,
+        mtls_config: Some(common::client_mtls_bundle()),
         relay_grant: Some(ConnectGrant {
             session_id: "sess-diag-upgrade-01".to_string(),
             relay_addr: relay_addr_str,
             relay_token: token,
-            target_id: "123456789".to_string(),
+            target_id: common::TEST_HOST_DID.to_string(),
             peer_public_addr: Some(format!("127.0.0.1:{gate_port}")),
             local_udp_port: Some(client_udp_port),
             relay_fallback_after_ms: Some(400),
@@ -489,6 +536,7 @@ fn direct_ip_session_without_grant_skips_network_diagnostics_cleanly() {
         auto_rotate_password: false,
         clipboard_enabled: false,
         audio_enabled: false,
+        mtls_config: Some(common::host_mtls_bundle()),
         ..UiHostConfig::default()
     })
     .expect("spawn direct host");
@@ -505,6 +553,7 @@ fn direct_ip_session_without_grant_skips_network_diagnostics_cleanly() {
         clipboard_enabled: false,
         audio_enabled: false,
         relay_grant: None,
+        mtls_config: Some(common::client_mtls_bundle()),
         ..UiSessionConfig::default()
     });
 

@@ -44,7 +44,102 @@ pub(super) use rc_session::auth::{
     ApprovalRequest, ApprovalVerdict, ConnectionApprover, OwnerTicketVerifier,
     DEFAULT_AUTH_ITERATIONS,
 };
-pub(super) use rc_session::dev_cert::{DEV_CERT_PEM, DEV_KEY_PEM};
+pub(super) const TEST_SERVER_NAME: &str = "rabbitcontrol";
+
+pub(super) fn test_pem_pair() -> (&'static str, &'static str) {
+    let p = crate::test_pki::shared_pki();
+    (p.relay_cert_pem.as_str(), p.relay_key_pem.as_str())
+}
+
+pub(super) fn test_ca_pem() -> &'static str {
+    crate::test_pki::shared_pki().ca_pem.as_str()
+}
+
+struct HeldClientQuicTransport {
+    inner: rc_net::quic::QuicTransport,
+    _endpoint: QuicEndpoint,
+}
+
+impl Transport for HeldClientQuicTransport {
+    fn send_datagram(&mut self, data: &[u8]) -> rc_types::Result<()> {
+        self.inner.send_datagram(data)
+    }
+    fn send_reliable(&mut self, data: &[u8]) -> rc_types::Result<()> {
+        self.inner.send_reliable(data)
+    }
+    fn send_reliable_urgent(&mut self, data: &[u8]) -> rc_types::Result<()> {
+        self.inner.send_reliable_urgent(data)
+    }
+    fn poll(&mut self, timeout: Duration) -> rc_types::Result<Vec<NetEvent>> {
+        self.inner.poll(timeout)
+    }
+    fn stats(&self) -> NetStats {
+        self.inner.stats()
+    }
+    fn set_pacing_rate(&mut self, bps: u64) {
+        self.inner.set_pacing_rate(bps);
+    }
+    fn remote_addr(&self) -> Option<SocketAddr> {
+        Some(self.inner.remote_addr())
+    }
+}
+
+pub(super) fn new_mtls_client_session(
+    ccfg: rc_session::ClientSessionConfig,
+    clock: SessionClock,
+) -> rc_session::ClientSession {
+    let peer_addr = ccfg.peer_addr;
+    let client_mtls = crate::test_pki::client_mtls_bundle()
+        .to_quic_mtls_config()
+        .expect("client mtls");
+    let factory = Box::new(move || -> rc_types::Result<Box<dyn Transport>> {
+        let ep = QuicEndpoint::new_client(&NetConfig::new(
+            Role::Controller,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        ))?;
+        let t = ep.connect_mtls(peer_addr, &client_mtls, "", Duration::from_secs(5))?;
+        Ok(Box::new(HeldClientQuicTransport {
+            inner: t,
+            _endpoint: ep,
+        }))
+    });
+    rc_session::ClientSession::with_connect_factory(ccfg, factory, clock)
+        .expect("new_mtls_client_session")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_host_session(
+    listen_addr: SocketAddr,
+    password: Option<String>,
+    approval_timeout_us: u64,
+    prefer_hardware: bool,
+    clipboard_enabled: bool,
+    allow_owner_control: bool,
+    allow_remote_assist: bool,
+    owner_verifier: Option<Arc<dyn OwnerTicketVerifier>>,
+    owner_replay_cache: Arc<Mutex<rc_session::OwnerReplayCache>>,
+    auth_rate_limiter: Arc<Mutex<rc_session::AuthRateLimiter>>,
+    approver: Box<dyn ConnectionApprover>,
+    updates: Arc<BoundedHostUpdateQueue>,
+) -> Result<BuiltUiHost, String> {
+    let (cert_pem, key_pem) = test_pem_pair();
+    super::pipeline_factory::build_host_session_with_pem(
+        listen_addr,
+        cert_pem,
+        key_pem,
+        password,
+        approval_timeout_us,
+        prefer_hardware,
+        clipboard_enabled,
+        allow_owner_control,
+        allow_remote_assist,
+        owner_verifier,
+        owner_replay_cache,
+        auth_rate_limiter,
+        approver,
+        updates,
+    )
+}
 pub(super) use rc_session::proto::{ByeReason, SessionParams};
 pub(super) use rc_session::testkit::RecordingInjector;
 pub(super) use rc_session::{
@@ -92,11 +187,11 @@ pub(super) use super::media_aux::{
     MidSessionWakeDriver, WakeGuardReleaser,
 };
 pub(super) use super::pipeline_factory::{
-    bind_mtls_lan_endpoint, build_host_session, build_transport_host_session,
-    cap_supersampled_backing, collect_host_lan_addrs, compute_hidpi_stream_target,
-    compute_hidpi_stream_target_with_panel, default_host_session_config, fake_stack_anchored,
-    format_display_addr, format_host_lan_addrs_from_ips, host_hardware_display_backing,
-    host_hardware_display_caps, host_hardware_display_native, make_host_pipeline_factory,
+    bind_mtls_lan_endpoint, build_transport_host_session, cap_supersampled_backing,
+    collect_host_lan_addrs, compute_hidpi_stream_target, compute_hidpi_stream_target_with_panel,
+    default_host_session_config, fake_stack_anchored, format_display_addr,
+    format_host_lan_addrs_from_ips, host_hardware_display_backing, host_hardware_display_caps,
+    host_hardware_display_native, make_host_pipeline_factory,
     make_host_pipeline_factory_with_real_builder, make_session_clock,
     make_session_clock_for_anchor, BuiltUiHost, CancellableHostTransport, ClockOrigin,
     HostClockAnchor, HostListener, HostPipelineFactory,
@@ -153,7 +248,4 @@ pub(super) use super::types::{
     RELAY_QUEUE_LOW_BYTES, RELAY_RAMP_INTERVAL, SWITCH_SIGNAL_PROTECT_WINDOW, TEMP_CODE_LEN,
     TOOL_PERMISSION_DENIED_THROTTLE,
 };
-pub(super) use super::worker::{
-    accept_error_backoff, run_host_worker, should_refresh_idle_display_caps, sleep_cancelable,
-    IDLE_DISPLAY_CAPS_REFRESH_INTERVAL,
-};
+pub(super) use super::worker::{accept_error_backoff, run_host_worker, sleep_cancelable};

@@ -818,13 +818,16 @@ fn host_dual_track_m1_bound_runs_single_track_without_track_b() {
     };
     let client_cancel = Arc::new(AtomicBool::new(false));
     let client_cancel_t = Arc::clone(&client_cancel);
+    let client_mtls_m1 = crate::test_pki::client_mtls_bundle()
+        .to_quic_mtls_config()
+        .expect("client mtls");
     let client_thread = thread::spawn(move || {
         attempt_p2p_quic_client_mtls(
             &client_cands,
             Duration::from_secs(3),
             DEFAULT_QUIC_HANDSHAKE_TIMEOUT,
             &client_cancel_t,
-            None,
+            Some(&client_mtls_m1),
         )
     });
 
@@ -853,12 +856,15 @@ fn host_dual_track_m1_bound_runs_single_track_without_track_b() {
     };
     let host_budget = Arc::new(SharedPunchRateBudget::new(PunchBudgetConfig::standard()));
     let host_cancel = AtomicBool::new(false);
+    let host_mtls_m1 = crate::test_pki::host_mtls_bundle()
+        .to_quic_mtls_config()
+        .expect("host mtls");
     let host_res = dial_p2p_dual_track_with_snapshot(
         DualTrackUdpDialConfig {
             role: P2pRole::Host,
             candidates: &host_cands,
-            quic_mtls: None,
-            encrypt_connection: false,
+            quic_mtls: Some(&host_mtls_m1),
+            encrypt_connection: true,
             outer_cancel: &host_cancel,
             punch_timeout: Duration::from_secs(3),
             quic_timeout: DEFAULT_QUIC_HANDSHAKE_TIMEOUT,
@@ -902,8 +908,8 @@ fn host_dual_track_m1_bound_runs_single_track_without_track_b() {
         DualTrackUdpDialConfig {
             role: P2pRole::Host,
             candidates: &host_cands,
-            quic_mtls: None,
-            encrypt_connection: false,
+            quic_mtls: Some(&host_mtls_m1),
+            encrypt_connection: true,
             outer_cancel: &host_cancel,
             punch_timeout: Duration::from_millis(200),
             quic_timeout: DEFAULT_QUIC_HANDSHAKE_TIMEOUT,
@@ -1118,13 +1124,16 @@ fn host_dual_track_fake_tun_triggers_track_b_and_respects_proxy_active() {
     };
     let client_cancel = Arc::new(AtomicBool::new(false));
     let client_cancel_t = Arc::clone(&client_cancel);
+    let client_mtls_dt = crate::test_pki::client_mtls_bundle()
+        .to_quic_mtls_config()
+        .expect("client mtls");
     let client_thread = thread::spawn(move || {
         attempt_p2p_quic_client_mtls(
             &client_cands,
             Duration::from_secs(4),
             DEFAULT_QUIC_HANDSHAKE_TIMEOUT,
             &client_cancel_t,
-            None,
+            Some(&client_mtls_dt),
         )
     });
 
@@ -1165,12 +1174,15 @@ fn host_dual_track_fake_tun_triggers_track_b_and_respects_proxy_active() {
     };
     let shared_budget = Arc::new(SharedPunchRateBudget::new(PunchBudgetConfig::standard()));
     let win_start = Instant::now();
+    let host_mtls_dt = crate::test_pki::host_mtls_bundle()
+        .to_quic_mtls_config()
+        .expect("host mtls");
     let host_win = dial_p2p_dual_track_with_snapshot(
         DualTrackUdpDialConfig {
             role: P2pRole::Host,
             candidates: &host_cands,
-            quic_mtls: None,
-            encrypt_connection: false,
+            quic_mtls: Some(&host_mtls_dt),
+            encrypt_connection: true,
             outer_cancel: &cancel,
             punch_timeout: Duration::from_secs(4),
             quic_timeout: DEFAULT_QUIC_HANDSHAKE_TIMEOUT,
@@ -1493,13 +1505,16 @@ fn host_dual_track_pre_probed_track_b_reuses_port_drops_parked_socket_without_re
     };
     let client_cancel = Arc::new(AtomicBool::new(false));
     let client_cancel_t = Arc::clone(&client_cancel);
+    let client_mtls_pp = crate::test_pki::client_mtls_bundle()
+        .to_quic_mtls_config()
+        .expect("client mtls");
     let client_thread = thread::spawn(move || {
         attempt_p2p_quic_client_mtls(
             &client_cands,
             Duration::from_secs(4),
             DEFAULT_QUIC_HANDSHAKE_TIMEOUT,
             &client_cancel_t,
-            None,
+            Some(&client_mtls_pp),
         )
     });
 
@@ -1545,12 +1560,15 @@ fn host_dual_track_pre_probed_track_b_reuses_port_drops_parked_socket_without_re
         ..P2pCandidates::default()
     };
     let cancel = AtomicBool::new(false);
+    let host_mtls_pp = crate::test_pki::host_mtls_bundle()
+        .to_quic_mtls_config()
+        .expect("host mtls");
     let host_win = dial_p2p_dual_track_with_snapshot(
         DualTrackUdpDialConfig {
             role: P2pRole::Host,
             candidates: &host_cands,
-            quic_mtls: None,
-            encrypt_connection: false,
+            quic_mtls: Some(&host_mtls_pp),
+            encrypt_connection: true,
             outer_cancel: &cancel,
             punch_timeout: Duration::from_secs(4),
             quic_timeout: DEFAULT_QUIC_HANDSHAKE_TIMEOUT,

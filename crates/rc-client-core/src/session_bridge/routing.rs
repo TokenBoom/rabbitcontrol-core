@@ -3,9 +3,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use rc_net::quic::{Identity, QuicEndpoint};
+use rc_net::quic::QuicEndpoint;
 use rc_net::{NetConfig, Role, Transport};
-use rc_session::dev_cert::{dev_server_cert_pem, DEV_CERT_PEM, DEV_KEY_PEM, DEV_SERVER_NAME};
 
 use crate::app_prefs::ConnectionMode;
 use crate::lan_discovery;
@@ -817,10 +816,11 @@ enum RaceBranchOutcome {
 /// Happy Eyeballs 并发 LAN 直连拨号（单目标零额外线程；多网卡候选以 ~50ms 错峰并发尝试，任一命中即中止其余拨号）。
 pub(in crate::session_bridge) fn dial_lan_addrs_happy_eyeballs(
     lan_addrs: &[SocketAddr],
-    mtls: Option<&rc_net::mtls::MtlsConfig>,
+    mtls: &rc_net::mtls::MtlsConfig,
     encrypt_conn: bool,
     outer_cancel: &AtomicBool,
 ) -> LanDialResult {
+    let _ = encrypt_conn;
     if lan_addrs.len() <= 1 {
         let mut reasons = Vec::new();
         for &lan_addr in lan_addrs {
@@ -830,7 +830,7 @@ pub(in crate::session_bridge) fn dial_lan_addrs_happy_eyeballs(
             match dial_lan_direct_quic(lan_addr, mtls, outer_cancel) {
                 Ok((t, fp)) => return Ok((t, fp, lan_addr)),
                 Err(err) => {
-                    if encrypt_conn && is_mtls_cert_or_config_error(&err) {
+                    if is_mtls_cert_or_config_error(&err) {
                         return Err((
                             reasons,
                             Some(format!("LAN mTLS 证书校验失败（严禁静默降级）: {err}")),
@@ -891,7 +891,7 @@ pub(in crate::session_bridge) fn dial_lan_addrs_happy_eyeballs(
                 }
                 Ok((_addr, Err(err))) => {
                     received += 1;
-                    if fatal_mtls.is_none() && encrypt_conn && is_mtls_cert_or_config_error(&err) {
+                    if fatal_mtls.is_none() && is_mtls_cert_or_config_error(&err) {
                         fatal_mtls = Some(format!("LAN mTLS 证书校验失败（严禁静默降级）: {err}"));
                     }
                     reasons.push(err);
@@ -1008,13 +1008,12 @@ where
             return Err(DirectTierRaceError::Cancelled);
         }
 
-        if encrypt_connection {
-            if let Some(Err((_, Some(mtls_err)))) = &lan_res {
-                return Err(DirectTierRaceError::FatalMtls(mtls_err.clone()));
-            }
-            if let Some(Err((_, Some(mtls_err)))) = &p2p_res {
-                return Err(DirectTierRaceError::FatalMtls(mtls_err.clone()));
-            }
+        let _ = encrypt_connection;
+        if let Some(Err((_, Some(mtls_err)))) = &lan_res {
+            return Err(DirectTierRaceError::FatalMtls(mtls_err.clone()));
+        }
+        if let Some(Err((_, Some(mtls_err)))) = &p2p_res {
+            return Err(DirectTierRaceError::FatalMtls(mtls_err.clone()));
         }
 
         // 保持先到达的胜者，避免丢弃已与 Host 建好 QUIC 的 P2P 连接造成 Host 孤儿会话。
@@ -1104,12 +1103,10 @@ pub(in crate::session_bridge) fn punch_timeout_for_mode(mode: ConnectionMode) ->
 
 pub(in crate::session_bridge) fn dial_lan_direct_quic(
     lan_addr: SocketAddr,
-    mtls: Option<&rc_net::mtls::MtlsConfig>,
+    mtls: &rc_net::mtls::MtlsConfig,
     cancel: &AtomicBool,
 ) -> Result<(Box<dyn Transport>, Option<String>), String> {
     let lan_addr = crate::nat::canonicalize_socket_addr(lan_addr);
-    let identity = Identity::from_pem(DEV_CERT_PEM, DEV_KEY_PEM)
-        .map_err(|e| format!("LAN QUIC 端点证书加载失败: {e}"))?;
     let local_addr: SocketAddr = if lan_addr.is_ipv6() {
         "[::]:0".parse().expect("[::]:0 is a valid socket addr")
     } else {
@@ -1124,46 +1121,25 @@ pub(in crate::session_bridge) fn dial_lan_direct_quic(
         mtu: rc_session::DEFAULT_SESSION_MTU,
     };
     let endpoint =
-        QuicEndpoint::new(&net, &identity).map_err(|e| format!("LAN QUIC 端点创建失败: {e}"))?;
-    if let Some(mtls_cfg) = mtls {
-        let transport = endpoint
-            .connect_mtls_cancelable(lan_addr, mtls_cfg, "", LAN_DIRECT_PROBE_TIMEOUT, cancel)
-            .map_err(|e| {
-                let msg = e.to_string();
-                if is_mtls_cert_or_config_error(&msg) {
-                    format!("LAN mTLS 证书校验失败: {msg}")
-                } else {
-                    format!("LAN 直连失败: {msg}")
-                }
-            })?;
-        let fp = transport
-            .peer_mtls_identity()
-            .map(|id| id.cert_fingerprint_sha256);
-        Ok((
-            Box::new(LanQuicTransport {
-                transport,
-                _endpoint: endpoint,
-            }),
-            fp,
-        ))
-    } else {
-        let certs = Identity::certs_from_pem(dev_server_cert_pem())
-            .map_err(|e| format!("LAN 受信任证书解析失败: {e}"))?;
-        let transport = endpoint
-            .connect_cancelable(
-                lan_addr,
-                &certs,
-                DEV_SERVER_NAME,
-                LAN_DIRECT_PROBE_TIMEOUT,
-                cancel,
-            )
-            .map_err(|e| format!("LAN QUIC 直连失败: {e}"))?;
-        Ok((
-            Box::new(LanQuicTransport {
-                transport,
-                _endpoint: endpoint,
-            }),
-            None,
-        ))
-    }
+        QuicEndpoint::new_client(&net).map_err(|e| format!("LAN QUIC 端点创建失败: {e}"))?;
+    let transport = endpoint
+        .connect_mtls_cancelable(lan_addr, mtls, "", LAN_DIRECT_PROBE_TIMEOUT, cancel)
+        .map_err(|e| {
+            let msg = e.to_string();
+            if is_mtls_cert_or_config_error(&msg) {
+                format!("LAN mTLS 证书校验失败: {msg}")
+            } else {
+                format!("LAN 直连失败: {msg}")
+            }
+        })?;
+    let fp = transport
+        .peer_mtls_identity()
+        .map(|id| id.cert_fingerprint_sha256);
+    Ok((
+        Box::new(LanQuicTransport {
+            transport,
+            _endpoint: endpoint,
+        }),
+        fp,
+    ))
 }

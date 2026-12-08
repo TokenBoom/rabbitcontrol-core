@@ -1,5 +1,7 @@
 #![deny(unsafe_code)]
 
+mod common;
+
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -768,10 +770,11 @@ fn dynamic_mtls_switch_preserves_params_and_reconnects() {
         clipboard_enabled: false,
         audio_enabled: false,
         mtls_config: Some(host_bundle),
+        // 即使旧配置传入 accept_mtls_lan = false，底层也必须强制绑定 MtlsLan，绝不降级明文/开发证书。
         accept_mtls_lan: false,
         ..UiHostConfig::default()
     })
-    .expect("spawn plain host first");
+    .expect("spawn mTLS host even when accept_mtls_lan=false");
 
     let s1 = SessionHandle::spawn(UiSessionConfig {
         connect_addr: host.listen_addr(),
@@ -782,17 +785,22 @@ fn dynamic_mtls_switch_preserves_params_and_reconnects() {
         watch_only: true,
         clipboard_enabled: false,
         audio_enabled: false,
+        // 即使旧调用方传入 encrypt_connection = false，也必须强制归一化为 true 并走 mTLS。
         encrypt_connection: false,
         mtls_config: Some(client_bundle),
         ..UiSessionConfig::default()
     });
-    assert!(!s1.encrypt_connection());
+    assert!(
+        s1.encrypt_connection(),
+        "Issue #18: encrypt_connection must always be normalized to true"
+    );
     let u1 = collect_client_until(&s1, Duration::from_secs(6), |us| {
         us.iter().any(|u| {
             matches!(
                 u,
                 SessionUpdate::Negotiated {
-                    mtls_active: false,
+                    mtls_active: true,
+                    peer_cert_fingerprint: Some(_),
                     ..
                 }
             )
@@ -801,11 +809,15 @@ fn dynamic_mtls_switch_preserves_params_and_reconnects() {
     assert!(u1.iter().any(|u| matches!(
         u,
         SessionUpdate::Negotiated {
-            mtls_active: false,
+            mtls_active: true,
+            peer_cert_fingerprint: Some(_),
             ..
         }
     )));
 
+    // 即使调用 config_with_encrypt_connection(false)，也必须维持 encrypt_connection = true 且保留全部参数。
+    let kept_cfg = s1.config_with_encrypt_connection(false);
+    assert!(kept_cfg.encrypt_connection);
     let next_cfg = s1.config_with_encrypt_connection(true);
     assert!(next_cfg.encrypt_connection);
     assert_eq!(next_cfg.width, 1280);
@@ -1047,6 +1059,7 @@ fn owner_background_terminals_persist_across_reconnect_and_isolate_guests() {
         clipboard_enabled: false,
         audio_enabled: false,
         prefer_hardware: false,
+        mtls_config: Some(common::host_mtls_bundle()),
         ..UiHostConfig::default()
     })
     .expect("spawn host with owner verifier");
@@ -1082,7 +1095,8 @@ fn owner_background_terminals_persist_across_reconnect_and_isolate_guests() {
             prefer_hardware: false,
             clipboard_enabled: false,
             audio_enabled: false,
-            encrypt_connection: false,
+            encrypt_connection: true,
+            mtls_config: Some(common::client_mtls_bundle()),
             owner_grant: Some(grant),
             owner_signer: Some(signer),
             ..UiSessionConfig::default()
@@ -1202,7 +1216,8 @@ fn owner_background_terminals_persist_across_reconnect_and_isolate_guests() {
         prefer_hardware: false,
         clipboard_enabled: false,
         audio_enabled: false,
-        encrypt_connection: false,
+        encrypt_connection: true,
+        mtls_config: Some(common::client_mtls_bundle()),
         ..UiSessionConfig::default()
     });
     let guest_neg = collect_client_until(&guest, Duration::from_secs(12), |us| {
@@ -1479,6 +1494,7 @@ fn owner_session_exempt_from_assist_file_transfer_gate_while_password_assist_is_
         clipboard_enabled: false,
         audio_enabled: false,
         prefer_hardware: false,
+        mtls_config: Some(common::host_mtls_bundle()),
         ..UiHostConfig::default()
     })
     .expect("spawn host with allow_assist_file_transfer=false");
@@ -1514,7 +1530,8 @@ fn owner_session_exempt_from_assist_file_transfer_gate_while_password_assist_is_
         prefer_hardware: false,
         clipboard_enabled: false,
         audio_enabled: false,
-        encrypt_connection: false,
+        encrypt_connection: true,
+        mtls_config: Some(common::client_mtls_bundle()),
         owner_grant: Some(grant),
         owner_signer: Some(signer),
         ..UiSessionConfig::default()
@@ -1574,7 +1591,8 @@ fn owner_session_exempt_from_assist_file_transfer_gate_while_password_assist_is_
         prefer_hardware: false,
         clipboard_enabled: false,
         audio_enabled: false,
-        encrypt_connection: false,
+        encrypt_connection: true,
+        mtls_config: Some(common::client_mtls_bundle()),
         ..UiSessionConfig::default()
     });
     let assist_updates = collect_client_until(&assist, Duration::from_secs(8), |us| {

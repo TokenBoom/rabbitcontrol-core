@@ -4,9 +4,8 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rc_net::quic::{Identity, QuicEndpoint};
+use rc_net::quic::QuicEndpoint;
 use rc_net::{NetConfig, NetEvent, NetStats, Role, Transport};
-use rc_session::dev_cert::{DEV_CERT_PEM, DEV_KEY_PEM};
 
 use crate::app_prefs::ConnectionMode;
 use crate::lan_discovery;
@@ -914,6 +913,7 @@ fn p2p_only_fails_without_relay_fallback_and_is_not_recoverable() {
         prefer_hardware: false,
         clipboard_enabled: false,
         audio_enabled: false,
+        mtls_config: Some(crate::test_pki::client_mtls_bundle()),
         relay_grant: Some(ConnectGrant {
             session_id: "sess-p2p-only-no-fallback".to_string(),
             relay_addr: spy_addr.to_string(),
@@ -1006,6 +1006,7 @@ fn p2p_only_with_active_proxy_fails_fast_with_proxy_config_conflict() {
         prefer_hardware: false,
         clipboard_enabled: false,
         audio_enabled: false,
+        mtls_config: Some(crate::test_pki::client_mtls_bundle()),
         relay_grant: Some(ConnectGrant {
             session_id: "sess-proxy-conflict".to_string(),
             relay_addr: "relay.corp.internal:21117".to_string(),
@@ -1433,15 +1434,20 @@ fn race_lan_and_p2p_cancels_loser_prefers_first_ok_and_fails_closed_on_mtls() {
 
 #[test]
 fn dial_lan_addrs_happy_eyeballs_does_not_block_on_unreachable_candidate() {
-    // 启动一个真实测试 QUIC 服务端监听在 127.0.0.1:0
-    let identity = Identity::from_pem(DEV_CERT_PEM, DEV_KEY_PEM).unwrap();
+    // 启动一个真实测试 mTLS QUIC 服务端监听在 127.0.0.1:0
+    let host_mtls = crate::test_pki::host_mtls_bundle()
+        .to_quic_mtls_config()
+        .unwrap();
+    let client_mtls = crate::test_pki::client_mtls_bundle()
+        .to_quic_mtls_config()
+        .unwrap();
     let net = NetConfig {
         role: Role::Host,
         local_addr: "127.0.0.1:0".parse().unwrap(),
         peer_addr: None,
         mtu: rc_session::DEFAULT_SESSION_MTU,
     };
-    let host_ep = QuicEndpoint::new(&net, &identity).unwrap();
+    let host_ep = QuicEndpoint::new_mtls(&net, &host_mtls).unwrap();
     let ok_addr = host_ep.local_addr().unwrap();
     let accept_jh = std::thread::spawn(move || {
         let _ = host_ep.accept(Duration::from_secs(2));
@@ -1453,7 +1459,7 @@ fn dial_lan_addrs_happy_eyeballs_does_not_block_on_unreachable_candidate() {
     let cancel = AtomicBool::new(false);
     let t0 = Instant::now();
     let (_t, _fp, won_addr) =
-        dial_lan_addrs_happy_eyeballs(&[dead_addr, ok_addr], None, false, &cancel)
+        dial_lan_addrs_happy_eyeballs(&[dead_addr, ok_addr], &client_mtls, true, &cancel)
             .expect("Happy Eyeballs must succeed via reachable second LAN addr");
     let elapsed = t0.elapsed();
     accept_jh.join().unwrap();
@@ -2535,4 +2541,128 @@ fn collect_lan_candidate_addrs_matches_ipv6_slash64_filters_unusable_and_interle
         collect_lan_candidate_addrs_with_local_ips(&scoped_cfg, &diff_site, &local_ips);
     assert_eq!(scoped_cands.first().copied(), Some(scoped_ll));
     assert_eq!(crate::nat::canonicalize_socket_addr(scoped_ll), scoped_ll);
+}
+
+#[test]
+fn session_without_mtls_config_fails_closed_for_direct_and_signaling_even_when_encrypt_false() {
+    use std::sync::atomic::AtomicUsize;
+
+    let trap_tcp = std::net::TcpListener::bind("127.0.0.1:0").expect("bind trap tcp");
+    trap_tcp.set_nonblocking(true).unwrap();
+    let trap_tcp_addr = trap_tcp.local_addr().unwrap();
+    let tcp_hits = Arc::new(AtomicUsize::new(0));
+    let tcp_hits_bg = Arc::clone(&tcp_hits);
+    let trap_stop = Arc::new(AtomicBool::new(false));
+    let trap_stop_bg = Arc::clone(&trap_stop);
+    let tcp_jh = thread::spawn(move || {
+        while !trap_stop_bg.load(Ordering::Acquire) {
+            if trap_tcp.accept().is_ok() {
+                tcp_hits_bg.fetch_add(1, Ordering::AcqRel);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    let trap_udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind trap udp");
+    trap_udp.set_nonblocking(true).unwrap();
+    let trap_udp_addr = trap_udp.local_addr().unwrap();
+    let udp_hits = Arc::new(AtomicUsize::new(0));
+    let udp_hits_bg = Arc::clone(&udp_hits);
+    let udp_stop_bg = Arc::clone(&trap_stop);
+    let udp_jh = thread::spawn(move || {
+        let mut buf = [0u8; 256];
+        while !udp_stop_bg.load(Ordering::Acquire) {
+            if trap_udp.recv_from(&mut buf).is_ok() {
+                udp_hits_bg.fetch_add(1, Ordering::AcqRel);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    // 1) 直连路径：即使显式传入 encrypt_connection = false，缺 mTLS 配置也必须 fail-closed（pki.cert_missing）且零外发包。
+    let direct = SessionHandle::spawn(UiSessionConfig {
+        connect_addr: trap_udp_addr,
+        encrypt_connection: false,
+        mtls_config: None,
+        prefer_hardware: false,
+        clipboard_enabled: false,
+        audio_enabled: false,
+        ..UiSessionConfig::default()
+    });
+    assert!(
+        direct.encrypt_connection(),
+        "encrypt_connection must be normalized to true"
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut direct_err_code = None;
+    let mut direct_recoverable = true;
+    while Instant::now() < deadline {
+        if let Some(SessionUpdate::Ended {
+            recoverable,
+            ui_error,
+            ..
+        }) = direct.try_recv_update()
+        {
+            direct_recoverable = recoverable;
+            direct_err_code = ui_error.map(|e| e.code);
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    direct.join();
+    assert!(!direct_recoverable);
+    assert_eq!(
+        direct_err_code.as_deref(),
+        Some(crate::ui_error::codes::PKI_CERT_MISSING)
+    );
+
+    // 2) 信令路径（含 LAN + P2P + Relay 候选）：缺 mTLS 配置同样必须立刻 fail-closed，零 TCP/UDP 探测。
+    let sig = SessionHandle::spawn(UiSessionConfig {
+        connect_addr: trap_udp_addr,
+        lan_direct_addr: Some(trap_udp_addr),
+        encrypt_connection: false,
+        mtls_config: None,
+        prefer_hardware: false,
+        clipboard_enabled: false,
+        audio_enabled: false,
+        relay_grant: Some(ConnectGrant {
+            session_id: "sess-no-mtls-client".to_string(),
+            relay_addr: trap_tcp_addr.to_string(),
+            relay_token: "must-not-use".to_string(),
+            target_id: "100000001".to_string(),
+            peer_public_addr: Some(trap_udp_addr.to_string()),
+            peer_lan_addrs: vec![trap_udp_addr.to_string()],
+            ..ConnectGrant::default()
+        }),
+        ..UiSessionConfig::default()
+    });
+    let deadline2 = Instant::now() + Duration::from_secs(3);
+    let mut sig_err_code = None;
+    let mut sig_recoverable = true;
+    while Instant::now() < deadline2 {
+        if let Some(SessionUpdate::Ended {
+            recoverable,
+            ui_error,
+            ..
+        }) = sig.try_recv_update()
+        {
+            sig_recoverable = recoverable;
+            sig_err_code = ui_error.map(|e| e.code);
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    sig.join();
+
+    trap_stop.store(true, Ordering::Release);
+    let _ = tcp_jh.join();
+    let _ = udp_jh.join();
+
+    assert!(!sig_recoverable);
+    assert_eq!(
+        sig_err_code.as_deref(),
+        Some(crate::ui_error::codes::PKI_CERT_MISSING)
+    );
+    assert_eq!(tcp_hits.load(Ordering::Acquire), 0);
+    assert_eq!(udp_hits.load(Ordering::Acquire), 0);
 }

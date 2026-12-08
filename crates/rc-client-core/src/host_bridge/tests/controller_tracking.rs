@@ -125,6 +125,7 @@ fn host_bridge_tracks_controller_meta_mode_changes_and_disconnect_controller() {
         require_approval: false,
         clipboard_enabled: false,
         audio_enabled: false,
+        mtls_config: Some(crate::test_pki::host_mtls_bundle()),
         ..UiHostConfig::default()
     })
     .expect("spawn HostHandle");
@@ -144,6 +145,7 @@ fn host_bridge_tracks_controller_meta_mode_changes_and_disconnect_controller() {
         self_device_id: Some("222333444".to_string()),
         self_device_name: Some("Alice MacBook".to_string()),
         self_os: Some("macos".to_string()),
+        mtls_config: Some(crate::test_pki::client_mtls_bundle()),
         ..UiSessionConfig::default()
     });
 
@@ -254,6 +256,7 @@ fn host_bridge_tracks_controller_meta_mode_changes_and_disconnect_controller() {
         self_device_id: Some("555666777".to_string()),
         self_device_name: Some("Tools Client".to_string()),
         self_os: Some("linux".to_string()),
+        mtls_config: Some(crate::test_pki::client_mtls_bundle()),
         ..UiSessionConfig::default()
     });
 
@@ -314,6 +317,7 @@ fn host_bridge_legacy_client_without_controller_meta_still_streams_with_fallback
         require_approval: false,
         clipboard_enabled: false,
         audio_enabled: false,
+        mtls_config: Some(crate::test_pki::host_mtls_bundle()),
         ..UiHostConfig::default()
     })
     .expect("spawn HostHandle");
@@ -338,15 +342,7 @@ fn host_bridge_legacy_client_without_controller_meta_still_streams_with_fallback
         prefer_hardware: false,
         ..PipelineConfig::default()
     };
-    let mut client = ClientSession::new(
-        ccfg,
-        DEV_CERT_PEM,
-        DEV_KEY_PEM,
-        rc_session::dev_cert::dev_server_cert_pem(),
-        rc_session::dev_cert::DEV_SERVER_NAME,
-        Arc::new(|| 0),
-    )
-    .expect("ClientSession::new");
+    let mut client = new_mtls_client_session(ccfg, Arc::new(|| 0));
     // 旧客户端未设置 controller_meta，握手后绝不发送 0x16 ControllerMeta。
     client.connect_and_handshake().expect("legacy handshake");
     assert_eq!(client.state(), SessionState::Streaming);
@@ -479,6 +475,7 @@ fn host_bridge_legacy_set_media_paused_refreshes_active_controllers_and_signal()
         require_approval: false,
         clipboard_enabled: false,
         audio_enabled: false,
+        mtls_config: Some(crate::test_pki::host_mtls_bundle()),
         ..UiHostConfig::default()
     })
     .expect("spawn HostHandle");
@@ -503,15 +500,7 @@ fn host_bridge_legacy_set_media_paused_refreshes_active_controllers_and_signal()
         prefer_hardware: false,
         ..PipelineConfig::default()
     };
-    let mut client = ClientSession::new(
-        ccfg,
-        DEV_CERT_PEM,
-        DEV_KEY_PEM,
-        rc_session::dev_cert::dev_server_cert_pem(),
-        rc_session::dev_cert::DEV_SERVER_NAME,
-        Arc::new(|| 0),
-    )
-    .expect("client");
+    let mut client = new_mtls_client_session(ccfg, Arc::new(|| 0));
     client
         .connect_and_handshake()
         .expect("connect_and_handshake");

@@ -257,8 +257,15 @@ fn classify_http_status_code(status: u16) -> &'static str {
     }
 }
 
+pub(crate) fn classify_tls_code(msg: &str) -> &'static str {
+    classify_tls_message(msg)
+}
+
 fn classify_tls_message(msg: &str) -> &'static str {
     let lower = msg.to_ascii_lowercase();
+    if lower.contains("pki.cert_missing") || lower.contains("cert_missing") {
+        return codes::PKI_CERT_MISSING;
+    }
     if lower.contains("fingerprint")
         || lower.contains("ca_fingerprint_mismatch")
         || lower.contains("pin mismatch")

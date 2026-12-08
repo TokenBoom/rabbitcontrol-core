@@ -21,7 +21,7 @@
 //! | [`watchdog`] | IDR 停滞看门狗与请求去抖 | T16 |
 //! | [`reconnect`] | 断线重连纯逻辑：指数退避、保持窗口、时钟饱和守卫 | T17 |
 //! | [`report`] | client 会话报告与 Gate（跨钟域换算、JSON schema） | T18 |
-//! | [`dev_cert`] | 内嵌开发证书：localhost 双进程直连的零配置身份 | T18 |
+//! | `dev_cert` | 内嵌开发证书（仅 `dev-cert` feature / 单元测试可见）：localhost 诊断身份 | T18 |
 //! | [`auth`] | 鉴权：手写 SHA-256/HMAC/PBKDF2 密码挑战状态机与连接审批抽象 | T19 |
 //! | [`clipboard`] | 剪贴板 UTF-8 纯文本双向同步引擎（回声抑制、节流合并、大小上限） | T20 |
 //!
@@ -38,6 +38,7 @@
 
 pub mod auth;
 pub mod clipboard;
+#[cfg(any(test, feature = "dev-cert"))]
 pub mod dev_cert;
 pub mod probe;
 pub mod proto;

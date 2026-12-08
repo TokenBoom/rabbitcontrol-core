@@ -191,7 +191,7 @@ pub struct UiHostConfig {
     pub owner_verifier: Option<Arc<dyn OwnerTicketVerifier>>,
     /// 双向 mTLS 证书与身份校验束（用于外层 `:21117` 中转、P2P mTLS、内层 E2EE 及可选 LAN mTLS）。
     pub mtls_config: Option<SessionMtlsBundle>,
-    /// LAN 直连监听器是否强制启用 mTLS（需配合 `mtls_config: Some(...)`）。
+    /// LAN 直连监听器是否强制启用 mTLS（全局强制恒视为 `true`，缺少 `mtls_config` 时保持 `AwaitingMtlsCert` 拒绝明文监听；保留字段兼容旧调用方）。
     pub accept_mtls_lan: bool,
     /// 禁用无密码 `AutoApprover` 兜底（仅 `LoginWindow` 无头服务开启：无固定密码且无审批窗口时强制拒绝匿名协助）。
     pub forbid_passwordless_auto_approve: bool,
@@ -224,7 +224,7 @@ impl Default for UiHostConfig {
             allow_remote_assist: true,
             owner_verifier: None,
             mtls_config: None,
-            accept_mtls_lan: false,
+            accept_mtls_lan: true,
             forbid_passwordless_auto_approve: false,
             file_transfer_dir: None,
             allow_assist_file_transfer: true,
@@ -406,6 +406,18 @@ impl HostUpdate {
             message: message.into(),
             ui_error: Some(ui_error),
         }
+    }
+
+    /// 直接按 `rabbitcontrol-spec` 规范错误码构造 [`HostUpdate::Error`]（零字符串二次猜测）。
+    pub fn from_spec_code(code: &str, detail: impl Into<String>) -> Self {
+        let ui_error = crate::ui_error::resolve_ui_error(
+            code,
+            crate::ui_error::current_platform(),
+            &[],
+            None,
+            Some(detail.into()),
+        );
+        Self::from_ui_error(ui_error.message.clone(), ui_error)
     }
 }
 

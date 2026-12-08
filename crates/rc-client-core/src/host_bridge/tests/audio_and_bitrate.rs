@@ -684,15 +684,9 @@ fn pure_tool_epoch_refresh_stays_detached_reanchors_clock_and_preserves_watchdog
         ccfg.connect_timeout = Duration::from_secs(3);
         ccfg.auth = ClientAuthConfig::default();
         let cclock: SessionClock = Arc::new(|| 0);
-        let mut client = ClientSession::new(
-            ccfg,
-            DEV_CERT_PEM,
-            DEV_KEY_PEM,
-            DEV_CERT_PEM,
-            "rabbitcontrol",
-            cclock,
-        )
-        .expect("client new");
+        let mut client =
+            ClientSession::new_client_only(ccfg, test_ca_pem(), TEST_SERVER_NAME, cclock)
+                .expect("client new");
         let welcome = client.connect_and_handshake().expect("client handshake");
         (client, welcome)
     };

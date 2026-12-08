@@ -3,6 +3,8 @@
 //! 全程使用临时端口 `127.0.0.1:0` 与假后端（`prefer_hardware: false`），
 //! 验证 `HostHandle` + `UiApprover` + `SessionHandle` 的密码鉴权与审批闭环。
 
+mod common;
+
 use std::net::SocketAddr;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -30,6 +32,7 @@ fn client_cfg(addr: SocketAddr, password: Option<&str>) -> UiSessionConfig {
         audio_enabled: false,
         force_relay: false,
         relay_grant: None,
+        mtls_config: Some(common::client_mtls_bundle()),
         ..UiSessionConfig::default()
     }
 }
@@ -45,6 +48,7 @@ fn host_cfg(password: Option<&str>, require_approval: bool) -> UiHostConfig {
         auto_rotate_password: false,
         clipboard_enabled: false,
         audio_enabled: false,
+        mtls_config: Some(common::host_mtls_bundle()),
         ..UiHostConfig::default()
     }
 }

@@ -371,6 +371,7 @@ fn set_password_immediately_after_spawn_is_observed_by_worker() {
         auto_rotate_password: false,
         clipboard_enabled: false,
         audio_enabled: false,
+        mtls_config: Some(crate::test_pki::host_mtls_bundle()),
         ..UiHostConfig::default()
     })
     .expect("spawn host");
@@ -378,20 +379,58 @@ fn set_password_immediately_after_spawn_is_observed_by_worker() {
     host.set_password(Some("NEW-PASS-2".to_string()));
     let addr = host.listen_addr();
 
-    // 等待工作线程发出初始 Listening + set_password 触发的重建 Listening（取代固定 650ms sleep）。
-    let mut listening_events = 0usize;
-    let rebuild_dl = Instant::now() + Duration::from_secs(5);
-    while listening_events < 2 && Instant::now() < rebuild_dl {
+    // 等待工作线程发出初始 Listening（MtlsLan 保持同一监听套接字，每次 accept 时即时读取最新 password_state，无需重建端口）。
+    let mut saw_listening = false;
+    let init_dl = Instant::now() + Duration::from_secs(5);
+    while !saw_listening && Instant::now() < init_dl {
         match host.try_recv_update() {
-            Some(HostUpdate::Listening { .. }) => listening_events += 1,
+            Some(HostUpdate::Listening { .. }) => saw_listening = true,
             Some(_) => {}
             None => thread::sleep(Duration::from_millis(5)),
         }
     }
     assert!(
-        listening_events >= 2,
-        "set_password 后工作线程必须在 5s 内重建 HostSession 并发出第 2 次 Listening（实际 {listening_events}）"
+        saw_listening,
+        "HostHandle 启动后必须在 5s 内发出初始 Listening"
     );
+
+    // 旧密码必须被立刻拒绝（验证 spawn → set_password 无竞态窗口）。
+    let old_client =
+        crate::session_bridge::SessionHandle::spawn(crate::session_bridge::UiSessionConfig {
+            connect_addr: addr,
+            password: Some("OLD-PASS-1".to_string()),
+            watch_only: true,
+            width: 640,
+            height: 360,
+            fps: 30,
+            bitrate_bps: 2_000_000,
+            prefer_hardware: false,
+            clipboard_enabled: false,
+            audio_enabled: false,
+            force_relay: false,
+            relay_grant: None,
+            mtls_config: Some(crate::test_pki::client_mtls_bundle()),
+            ..crate::session_bridge::UiSessionConfig::default()
+        });
+    let old_dl = Instant::now() + Duration::from_secs(6);
+    let mut old_ended = false;
+    while Instant::now() < old_dl {
+        if let Some(upd) = old_client.try_recv_update() {
+            match upd {
+                crate::session_bridge::SessionUpdate::Negotiated { .. } => {
+                    panic!("set_password 后旧密码 OLD-PASS-1 绝不能握手成功");
+                }
+                crate::session_bridge::SessionUpdate::Ended { .. } => {
+                    old_ended = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    old_client.join();
+    assert!(old_ended, "使用旧密码 OLD-PASS-1 应被拒绝并结束");
 
     let client =
         crate::session_bridge::SessionHandle::spawn(crate::session_bridge::UiSessionConfig {
@@ -407,6 +446,7 @@ fn set_password_immediately_after_spawn_is_observed_by_worker() {
             audio_enabled: false,
             force_relay: false,
             relay_grant: None,
+            mtls_config: Some(crate::test_pki::client_mtls_bundle()),
             ..crate::session_bridge::UiSessionConfig::default()
         });
     let deadline = Instant::now() + Duration::from_secs(6);
@@ -516,6 +556,7 @@ fn detached_set_allow_owner_control_false_rebuilds_listener_and_blocks_reconnect
         require_approval: false,
         allow_owner_control: true,
         allow_remote_assist: true,
+        mtls_config: Some(crate::test_pki::host_mtls_bundle()),
         ..UiHostConfig::default()
     })
     .expect("spawn host");
@@ -537,15 +578,7 @@ fn detached_set_allow_owner_control_false_rebuilds_listener_and_blocks_reconnect
         ccfg.connect_timeout = Duration::from_secs(3);
         ccfg.auth = ClientAuthConfig::default();
         let clock: SessionClock = Arc::new(|| 0);
-        let mut client = ClientSession::new(
-            ccfg,
-            DEV_CERT_PEM,
-            DEV_KEY_PEM,
-            DEV_CERT_PEM,
-            "rabbitcontrol",
-            clock,
-        )
-        .expect("client new");
+        let mut client = new_mtls_client_session(ccfg, clock);
         client.connect_and_handshake().map(|_| client)
     };
 
@@ -676,11 +709,10 @@ fn mtls_lan_survives_invalid_client_handshake_without_rebind_and_accepts_valid_c
     // 2) 非法客户端（不受信任 CA 签发的客户端证书）尝试 mTLS 握手：
     //    TLS 1.3 客户端在发出 ClientFinished 后可能先返回 Ok，随后立刻收到服务端拒收证书的
     //    TLS Alert / CONNECTION_CLOSE；无论在 connect 阶段或随后的 poll 阶段都必须被服务端拒连。
-    let dev_id = rc_net::quic::Identity::from_pem(DEV_CERT_PEM, DEV_KEY_PEM).expect("dev id");
-    let rogue_ep = QuicEndpoint::new(
-        &NetConfig::new(Role::Controller, SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
-        &dev_id,
-    )
+    let rogue_ep = QuicEndpoint::new_client(&NetConfig::new(
+        Role::Controller,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+    ))
     .expect("rogue ep");
     let rogue_mtls = rogue_bundle.to_quic_mtls_config().expect("rogue mtls cfg");
     match rogue_ep.connect_mtls(host_addr, &rogue_mtls, "", Duration::from_secs(2)) {
@@ -739,10 +771,10 @@ fn mtls_lan_survives_invalid_client_handshake_without_rebind_and_accepts_valid_c
     );
 
     // 3) 随后合法 mTLS 客户端连接到同一地址，必须正常完成 mTLS + Hello/Welcome 握手。
-    let good_ep = QuicEndpoint::new(
-        &NetConfig::new(Role::Controller, SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
-        &dev_id,
-    )
+    let good_ep = QuicEndpoint::new_client(&NetConfig::new(
+        Role::Controller,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+    ))
     .expect("good ep");
     let good_mtls = good_bundle.to_quic_mtls_config().expect("good mtls cfg");
     let good_transport = good_ep

@@ -4,10 +4,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rc_net::quic::{Identity, QuicEndpoint};
+use rc_net::quic::QuicEndpoint;
 use rc_net::{NetConfig, Role, Transport};
 use rc_pipeline::{ControllerPipeline, DiffMode, PipelineConfig};
-use rc_session::dev_cert::{dev_server_cert_pem, DEV_CERT_PEM, DEV_KEY_PEM, DEV_SERVER_NAME};
 use rc_session::proto::{
     ByeReason, ControllerMeta, SessionParams, CONTROLLER_MODE_REMOTE_CONTROL,
     CONTROLLER_MODE_TOOLS, CONTROLLER_MODE_WATCH_ONLY, MAX_CONTROLLER_META_FIELD_BYTES,
@@ -19,7 +18,6 @@ use crate::app_prefs::ConnectionMode;
 use crate::platform::PreallocatedRenderSurface;
 use crate::relay_transport::{
     E2eeRelayTransport, RelayE2eeMode, RelayRole, RelayShutdownHandle, SessionMtlsBundle,
-    TcpRelayTransport,
 };
 use crate::switchable_transport::{CandidateTransport, SwitchHandle, SwitchableTransport};
 
@@ -289,12 +287,8 @@ impl ConnectEnv<'_> {
         });
 
         let sw_kind = path_kind_from_transport_label(chosen_transport_label);
-        let (sw_transport, switch_handle) = SwitchableTransport::new(
-            raw_transport,
-            Role::Controller,
-            sw_kind,
-            self.cfg.encrypt_connection,
-        );
+        let (sw_transport, switch_handle) =
+            SwitchableTransport::new(raw_transport, Role::Controller, sw_kind, true);
         let bridge_transport = BridgeTransport {
             inner: Box::new(sw_transport),
             pending_control: Arc::clone(&self.pending_control),
@@ -410,88 +404,42 @@ pub(super) fn dial_relay_transport(
     disc_flag: &AtomicBool,
 ) -> Result<SelectedRelayPath, Result<SessionEnd, SessionEnd>> {
     const RELAY_CLIENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-    let (raw_transport, shutdown_handle, active, fp): (
-        Box<dyn Transport>,
-        RelayShutdownHandle,
-        bool,
-        Option<String>,
-    ) = if encrypt_conn {
-        let Some(bundle) = peer_b else {
-            return Err(Err(SessionEnd::fatal(
-                "已开启「加密连接 (mTLS)」，但缺少设备证书配置",
-            )));
-        };
-        let relay_mtls = bundle.to_relay_mtls_config(None);
-        let t = E2eeRelayTransport::connect_cancellable(
-            relay_addr,
-            RelayRole::Client,
-            relay_token,
-            RELAY_CLIENT_CONNECT_TIMEOUT,
-            cancel,
-            Some(&relay_mtls),
-            RelayE2eeMode::ClientRequired(bundle.clone()),
-        )
-        .map_err(|e| {
-            if disc_flag.load(Ordering::Acquire) {
-                Ok(SessionEnd::fatal("用户主动断开"))
-            } else {
-                Err(SessionEnd::fatal(classify_relay_connect_error(
-                    &e, true, true,
-                )))
-            }
-        })?;
-        let h = t.shutdown_handle();
-        let fp = t
-            .peer_mtls_identity()
-            .map(|id| id.cert_fingerprint_sha256.clone());
-        (Box::new(t), h, true, fp)
-    } else if let Some(bundle) = peer_b {
-        let relay_mtls = bundle.to_relay_mtls_config(None);
-        let t = TcpRelayTransport::connect_mtls_cancellable(
-            relay_addr,
-            RelayRole::Client,
-            relay_token,
-            RELAY_CLIENT_CONNECT_TIMEOUT,
-            cancel,
-            &relay_mtls,
-        )
-        .map_err(|e| {
-            if disc_flag.load(Ordering::Acquire) {
-                Ok(SessionEnd::fatal("用户主动断开"))
-            } else {
-                Err(SessionEnd::fatal(classify_relay_connect_error(
-                    &e, false, true,
-                )))
-            }
-        })?;
-        let h = t.shutdown_handle();
-        (Box::new(t), h, false, None)
-    } else {
-        let t = TcpRelayTransport::connect_cancellable(
-            relay_addr,
-            RelayRole::Client,
-            relay_token,
-            RELAY_CLIENT_CONNECT_TIMEOUT,
-            cancel,
-        )
-        .map_err(|e| {
-            if disc_flag.load(Ordering::Acquire) {
-                Ok(SessionEnd::fatal("用户主动断开"))
-            } else {
-                Err(SessionEnd::fatal(classify_relay_connect_error(
-                    &e, false, false,
-                )))
-            }
-        })?;
-        let h = t.shutdown_handle();
-        (Box::new(t), h, false, None)
+    let _ = encrypt_conn;
+    let Some(bundle) = peer_b else {
+        return Err(Err(SessionEnd::fatal_spec(
+            crate::ui_error::codes::PKI_CERT_MISSING,
+            "missing mtls_config for relay transport",
+        )));
     };
+    let relay_mtls = bundle.to_relay_mtls_config(None);
+    let t = E2eeRelayTransport::connect_cancellable(
+        relay_addr,
+        RelayRole::Client,
+        relay_token,
+        RELAY_CLIENT_CONNECT_TIMEOUT,
+        cancel,
+        Some(&relay_mtls),
+        RelayE2eeMode::ClientRequired(bundle.clone()),
+    )
+    .map_err(|e| {
+        if disc_flag.load(Ordering::Acquire) {
+            Ok(SessionEnd::fatal("用户主动断开"))
+        } else {
+            Err(SessionEnd::fatal(classify_relay_connect_error(
+                &e, true, true,
+            )))
+        }
+    })?;
+    let shutdown_handle = t.shutdown_handle();
+    let fp = t
+        .peer_mtls_identity()
+        .map(|id| id.cert_fingerprint_sha256.clone());
     Ok(SelectedRelayPath {
-        transport: raw_transport,
+        transport: Box::new(t),
         relay_shutdown: Some(shutdown_handle),
         transport_label: "TCP Relay",
         backend_suffix: Some("(中继)"),
-        mtls_active: active,
+        mtls_active: true,
         peer_cert_fingerprint: fp,
     })
 }
@@ -535,29 +483,100 @@ fn connect_direct_ip_session(
     env: &ConnectEnv<'_>,
 ) -> Result<EstablishedSession, Result<SessionEnd, SessionEnd>> {
     let cfg = env.cfg;
-    let direct_mtls = if cfg.encrypt_connection {
-        let bundle = cfg.mtls_config.as_ref().ok_or_else(|| {
-            Err(SessionEnd::fatal(
-                "已开启「加密连接 (mTLS)」，但缺少设备证书配置",
-            ))
-        })?;
-        Some(
-            bundle
-                .to_quic_mtls_config()
-                .map_err(|e| Err(SessionEnd::fatal(e)))?,
-        )
-    } else {
-        None
-    };
+    let bundle = cfg.mtls_config.as_ref().ok_or_else(|| {
+        Err(SessionEnd::fatal_spec(
+            crate::ui_error::codes::PKI_CERT_MISSING,
+            "missing mtls_config for direct session",
+        ))
+    })?;
+    if bundle
+        .expected_peer_device_id
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        return Err(Err(SessionEnd::fatal_spec(
+            crate::ui_error::codes::VALIDATION_INVALID_CONFIG,
+            "missing expected_peer_device_id for direct mTLS peer verification",
+        )));
+    }
+    let direct_mtls = bundle.to_quic_mtls_config().map_err(|e| {
+        Err(SessionEnd::fatal_spec(
+            crate::ui_error::classify_tls_code(&e),
+            e,
+        ))
+    })?;
     let direct_peer_fp: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
-    let server_cert = dev_server_cert_pem();
-    let mut client = ClientSession::new(
+    // ── 自定义 connect 工厂：每次建连/重连均丢弃旧端点并按目标地址族重新绑定 `[::]:0` / `0.0.0.0:0`（避免切网后旧 UDP 套接字失效） ──
+    let peer_addr = cfg.connect_addr;
+    let pending = Arc::clone(&env.pending_control);
+    let upd = Arc::clone(&env.update_tx);
+    let disc = Arc::clone(&env.disconnect_flag);
+    let started = Arc::clone(&env.streaming_started);
+    let fp_slot = Arc::clone(&direct_peer_fp);
+    let watch_only_flag = Arc::clone(&env.live_watch_only);
+    let mut first_connect = true;
+    let connect_factory = Box::new(move || {
+        if disc.load(Ordering::Acquire) {
+            return Err(rc_types::Error::Network("用户主动断开".to_string()));
+        }
+        if first_connect {
+            upd.push(SessionUpdate::Connecting {
+                phase: ConnectPhase::EndpointCreating,
+                watch_only: watch_only_flag.load(Ordering::Acquire),
+            });
+        }
+        let target_peer = crate::nat::canonicalize_socket_addr(peer_addr);
+        let local_addr = if target_peer.is_ipv6() {
+            SocketAddr::from(([0u16; 8], 0))
+        } else {
+            SocketAddr::from(([0u8; 4], 0))
+        };
+        let net = NetConfig {
+            role: Role::Controller,
+            local_addr,
+            peer_addr: Some(target_peer),
+            mtu: rc_session::DEFAULT_SESSION_MTU,
+        };
+        let endpoint = QuicEndpoint::new_client(&net)?;
+        if first_connect {
+            upd.push(SessionUpdate::Connecting {
+                phase: ConnectPhase::Connecting,
+                watch_only: watch_only_flag.load(Ordering::Acquire),
+            });
+        }
+        let transport = endpoint.connect_mtls_cancelable(
+            target_peer,
+            &direct_mtls,
+            "",
+            Duration::from_secs(10),
+            &disc,
+        )?;
+        *fp_slot.lock().unwrap_or_else(|e| e.into_inner()) = transport
+            .peer_mtls_identity()
+            .map(|id| id.cert_fingerprint_sha256);
+        if first_connect {
+            first_connect = false;
+            upd.push(SessionUpdate::Connecting {
+                phase: ConnectPhase::AwaitingWelcome,
+                watch_only: watch_only_flag.load(Ordering::Acquire),
+            });
+        }
+        Ok(Box::new(BridgeTransport {
+            inner: Box::new(LanQuicTransport {
+                transport,
+                _endpoint: endpoint,
+            }),
+            pending_control: Arc::clone(&pending),
+            disconnect_flag: Arc::clone(&disc),
+            relay_shutdown: None,
+            streaming_started: Arc::clone(&started),
+        }) as Box<dyn Transport>)
+    });
+
+    let mut client = ClientSession::with_connect_factory(
         env.make_client_cfg(cfg.connect_addr, Duration::from_secs(10)),
-        DEV_CERT_PEM,
-        DEV_KEY_PEM,
-        server_cert,
-        DEV_SERVER_NAME,
+        connect_factory,
         Arc::clone(&env.clock),
     )
     .map_err(|e| Err(SessionEnd::fatal(format!("会话构造失败: {e}"))))?;
@@ -570,87 +589,6 @@ fn connect_direct_ip_session(
         )));
         // 50ms = 20Hz，与 macOS 后台剪贴板线程对齐，远低于 B4 <200ms 预算（Issue #42）。
         client.set_clipboard_min_poll_interval_us(50_000);
-    }
-
-    // ── 自定义 connect 工厂：每次建连/重连均丢弃旧端点并按目标地址族重新绑定 `[::]:0` / `0.0.0.0:0`（避免切网后旧 UDP 套接字失效） ──
-    {
-        let peer_addr = cfg.connect_addr;
-        let pending = Arc::clone(&env.pending_control);
-        let upd = Arc::clone(&env.update_tx);
-        let disc = Arc::clone(&env.disconnect_flag);
-        let started = Arc::clone(&env.streaming_started);
-        let fp_slot = Arc::clone(&direct_peer_fp);
-        let watch_only_flag = Arc::clone(&env.live_watch_only);
-        let mut first_connect = true;
-        client.set_connect_factory(Box::new(move || {
-            if disc.load(Ordering::Acquire) {
-                return Err(rc_types::Error::Network("用户主动断开".to_string()));
-            }
-            if first_connect {
-                upd.push(SessionUpdate::Connecting {
-                    phase: ConnectPhase::EndpointCreating,
-                    watch_only: watch_only_flag.load(Ordering::Acquire),
-                });
-            }
-            let identity = Identity::from_pem(DEV_CERT_PEM, DEV_KEY_PEM)?;
-            let target_peer = crate::nat::canonicalize_socket_addr(peer_addr);
-            let local_addr = if target_peer.is_ipv6() {
-                SocketAddr::from(([0u16; 8], 0))
-            } else {
-                SocketAddr::from(([0u8; 4], 0))
-            };
-            let net = NetConfig {
-                role: Role::Controller,
-                local_addr,
-                peer_addr: Some(target_peer),
-                mtu: rc_session::DEFAULT_SESSION_MTU,
-            };
-            let endpoint = QuicEndpoint::new(&net, &identity)?;
-            if first_connect {
-                upd.push(SessionUpdate::Connecting {
-                    phase: ConnectPhase::Connecting,
-                    watch_only: watch_only_flag.load(Ordering::Acquire),
-                });
-            }
-            let transport = if let Some(ref mtls_cfg) = direct_mtls {
-                let t = endpoint.connect_mtls_cancelable(
-                    target_peer,
-                    mtls_cfg,
-                    "",
-                    Duration::from_secs(10),
-                    &disc,
-                )?;
-                *fp_slot.lock().unwrap_or_else(|e| e.into_inner()) =
-                    t.peer_mtls_identity().map(|id| id.cert_fingerprint_sha256);
-                t
-            } else {
-                let certs = Identity::certs_from_pem(dev_server_cert_pem())?;
-                endpoint.connect_cancelable(
-                    target_peer,
-                    &certs,
-                    DEV_SERVER_NAME,
-                    Duration::from_secs(10),
-                    &disc,
-                )?
-            };
-            if first_connect {
-                first_connect = false;
-                upd.push(SessionUpdate::Connecting {
-                    phase: ConnectPhase::AwaitingWelcome,
-                    watch_only: watch_only_flag.load(Ordering::Acquire),
-                });
-            }
-            Ok(Box::new(BridgeTransport {
-                inner: Box::new(LanQuicTransport {
-                    transport,
-                    _endpoint: endpoint,
-                }),
-                pending_control: Arc::clone(&pending),
-                disconnect_flag: Arc::clone(&disc),
-                relay_shutdown: None,
-                streaming_started: Arc::clone(&started),
-            }))
-        }));
     }
 
     // ── 管线工厂：prefer_hardware 时优先 VT + 离屏 MetalRenderer，失败降级假后端；tools_only 走轻量占位管线 ──
@@ -688,7 +626,7 @@ fn connect_direct_ip_session(
         negotiated,
         transport_label: "UDP LAN",
         active_backend_suffix: None,
-        mtls_active: cfg.encrypt_connection,
+        mtls_active: true,
         peer_cert_fingerprint: fp,
         switch_handle: None,
         bg_p2p_upgrade_rx: None,

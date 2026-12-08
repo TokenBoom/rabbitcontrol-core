@@ -173,8 +173,11 @@ pub struct AppPrefs {
     /// 退出远控时是否自动锁定被控端屏幕（默认 `false`）。
     #[serde(default)]
     pub lock_on_exit: bool,
-    /// 是否默认开启端到端加密（mTLS）连接（默认 `true`）。
-    #[serde(default = "default_encrypt_connection")]
+    /// 是否默认开启端到端加密（mTLS）连接（全局强制恒为 `true`；兼容旧版配置文件字段）。
+    #[serde(
+        default = "default_encrypt_connection",
+        deserialize_with = "deserialize_forced_true"
+    )]
     pub default_encrypt_connection: bool,
     /// 是否在设备列表展示局域网发现设备（默认 `false`）。
     #[serde(default)]
@@ -474,6 +477,14 @@ fn default_show_hud() -> bool {
 
 fn default_encrypt_connection() -> bool {
     DEFAULT_ENCRYPT_CONNECTION
+}
+
+fn deserialize_forced_true<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ = bool::deserialize(deserializer)?;
+    Ok(true)
 }
 
 fn default_close_to_tray() -> bool {

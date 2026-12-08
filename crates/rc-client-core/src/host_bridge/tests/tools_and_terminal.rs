@@ -567,15 +567,9 @@ fn detached_resume_revokes_file_transfer_and_clears_pending_file_state() {
     ccfg.connect_timeout = Duration::from_secs(3);
     ccfg.auth = ClientAuthConfig::default();
     let cclock: SessionClock = Arc::new(|| 0);
-    let mut client1 = ClientSession::new(
-        ccfg,
-        DEV_CERT_PEM,
-        DEV_KEY_PEM,
-        DEV_CERT_PEM,
-        "rabbitcontrol",
-        Arc::clone(&cclock),
-    )
-    .expect("client1 new");
+    let mut client1 =
+        ClientSession::new_client_only(ccfg, test_ca_pem(), TEST_SERVER_NAME, Arc::clone(&cclock))
+            .expect("client1 new");
     client1.connect_and_handshake().expect("client1 handshake");
 
     // 等待初始 ToolPermissionsState(true)。
@@ -606,15 +600,19 @@ fn detached_resume_revokes_file_transfer_and_clears_pending_file_state() {
 
     // 3) 以同一 session_id 发起 ReconnectRequest 命中 DetachOutcome::Resumed：
     //    必须立即收到 ToolPermissionsState(false)，且发送 TOOL_CHANNEL_FILE 帧必须被拦截并回传 ToolPermissionDenied。
-    let dev_id = rc_net::quic::Identity::from_pem(DEV_CERT_PEM, DEV_KEY_PEM).unwrap();
-    let ep = rc_net::quic::QuicEndpoint::new(
-        &NetConfig::new(Role::Controller, "127.0.0.1:0".parse().unwrap()),
-        &dev_id,
-    )
+    let ep = rc_net::quic::QuicEndpoint::new_client(&NetConfig::new(
+        Role::Controller,
+        "127.0.0.1:0".parse().unwrap(),
+    ))
     .expect("reconnect ep");
-    let server_certs = rc_net::quic::Identity::certs_from_pem(DEV_CERT_PEM).unwrap();
+    let server_certs = rc_net::quic::Identity::certs_from_pem(test_ca_pem()).unwrap();
     let mut t2 = ep
-        .connect(addr, &server_certs, "rabbitcontrol", Duration::from_secs(3))
+        .connect(
+            addr,
+            &server_certs,
+            TEST_SERVER_NAME,
+            Duration::from_secs(3),
+        )
         .expect("reconnect connect");
     let mut req_buf = Vec::new();
     rc_session::proto::ControlMessage::ReconnectRequest {

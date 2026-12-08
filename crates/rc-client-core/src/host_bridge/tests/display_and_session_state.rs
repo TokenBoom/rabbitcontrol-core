@@ -574,15 +574,8 @@ fn detach_outcome_replaced_resets_display_and_auto_hidpi_state() {
         ccfg.connect_timeout = Duration::from_secs(3);
         ccfg.auth = rc_session::auth::ClientAuthConfig::default();
         let cclock: SessionClock = Arc::new(|| 0);
-        ClientSession::new(
-            ccfg,
-            DEV_CERT_PEM,
-            DEV_KEY_PEM,
-            DEV_CERT_PEM,
-            "rabbitcontrol",
-            cclock,
-        )
-        .expect("client new")
+        ClientSession::new_client_only(ccfg, test_ca_pem(), TEST_SERVER_NAME, cclock)
+            .expect("client new")
     };
 
     // 1) client1 连接并切换至非 HiDPI 副屏 (display_id=2)，随后直接 drop 进入 Detached
@@ -1689,15 +1682,8 @@ fn detached_replace_clamps_caps_fps_to_main_display() {
         ccfg.connect_timeout = Duration::from_secs(3);
         ccfg.auth = rc_session::auth::ClientAuthConfig::default();
         let cclock: SessionClock = Arc::new(|| 0);
-        ClientSession::new(
-            ccfg,
-            DEV_CERT_PEM,
-            DEV_KEY_PEM,
-            DEV_CERT_PEM,
-            "rabbitcontrol",
-            cclock,
-        )
-        .expect("client new")
+        ClientSession::new_client_only(ccfg, test_ca_pem(), TEST_SERVER_NAME, cclock)
+            .expect("client new")
     };
 
     // 1) Client 1 切到 120Hz 副屏并升帧至 120fps，使 host.caps.fps 升为 120。

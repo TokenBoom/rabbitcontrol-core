@@ -334,8 +334,9 @@ impl AppPrefs {
         if let Some(v) = patch.allow_remote_assist {
             self.allow_remote_assist = v;
         }
-        if let Some(v) = patch.default_encrypt_connection {
-            self.default_encrypt_connection = v;
+        if let Some(_v) = patch.default_encrypt_connection {
+            // mTLS 1.3 全局强制开启，忽略任何关闭请求以保持安全不变量。
+            self.default_encrypt_connection = true;
         }
         if let Some(v) = patch.show_lan_devices {
             self.show_lan_devices = v;

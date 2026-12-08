@@ -20,7 +20,6 @@ use rc_net::quic::{Identity, QuicEndpoint};
 use rc_net::{NetConfig, Role, Transport};
 use rc_pipeline::{DiffMode, PipelineConfig};
 use rc_render::{FakeRenderer, FakeRendererConfig};
-use rc_session::dev_cert::{dev_server_cert_pem, DEV_CERT_PEM, DEV_KEY_PEM, DEV_SERVER_NAME};
 use rc_session::proto::SessionParams;
 use rc_session::testkit::RecordingInjector;
 use rc_session::{
@@ -608,24 +607,25 @@ fn mtls_latency_comparison_benchmark() {
         expected_peer_user_id: Some("bench-uid".to_string()),
     };
 
-    // ── Case 1: UDP LAN/P2P 非 mTLS vs QUIC mTLS ──
+    // ── Case 1: UDP LAN/P2P 单向 TLS vs 双向 QUIC mTLS ──
+    let (plain_cert_pem, plain_key_pem) = ca.issue_server_loopback();
     let host_ep_plain = QuicEndpoint::new(
         &NetConfig::new(Role::Host, "127.0.0.1:0".parse().unwrap()),
-        &Identity::from_pem(DEV_CERT_PEM, DEV_KEY_PEM).unwrap(),
+        &Identity::from_pem(&plain_cert_pem, &plain_key_pem).unwrap(),
     )
     .unwrap();
     let host_addr_plain = host_ep_plain.local_addr().unwrap();
     let h_plain_jh = thread::spawn(move || host_ep_plain.accept(Duration::from_secs(5)).unwrap());
-    let client_ep_plain = QuicEndpoint::new(
-        &NetConfig::new(Role::Controller, "127.0.0.1:0".parse().unwrap()),
-        &Identity::from_pem(DEV_CERT_PEM, DEV_KEY_PEM).unwrap(),
-    )
+    let client_ep_plain = QuicEndpoint::new_client(&NetConfig::new(
+        Role::Controller,
+        "127.0.0.1:0".parse().unwrap(),
+    ))
     .unwrap();
     let client_t_plain = client_ep_plain
         .connect(
             host_addr_plain,
-            &Identity::certs_from_pem(dev_server_cert_pem()).unwrap(),
-            DEV_SERVER_NAME,
+            &Identity::certs_from_pem(&ca.ca_pem).unwrap(),
+            "localhost",
             Duration::from_secs(5),
         )
         .unwrap();
@@ -645,10 +645,10 @@ fn mtls_latency_comparison_benchmark() {
     .unwrap();
     let host_addr_mtls = host_ep_mtls.local_addr().unwrap();
     let h_mtls_jh = thread::spawn(move || host_ep_mtls.accept(Duration::from_secs(5)).unwrap());
-    let client_ep_mtls = QuicEndpoint::new(
-        &NetConfig::new(Role::Controller, "127.0.0.1:0".parse().unwrap()),
-        &Identity::from_pem(DEV_CERT_PEM, DEV_KEY_PEM).unwrap(),
-    )
+    let client_ep_mtls = QuicEndpoint::new_client(&NetConfig::new(
+        Role::Controller,
+        "127.0.0.1:0".parse().unwrap(),
+    ))
     .unwrap();
     let client_t_mtls = client_ep_mtls
         .connect_mtls(host_addr_mtls, &client_mtls_cfg, "", Duration::from_secs(5))

@@ -63,6 +63,45 @@ jobs:
         run: |
           cargo nextest run --workspace --retries 1 --no-fail-fast
           cargo test --doc --workspace
+      - name: Check rc-session dev-cert feature (Ubuntu only)
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo check -p rc-session --features dev-cert
+      - name: Verify zero dev private key in release rlibs (Ubuntu only)
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release -p rc-session -p rc-client-core
+          python3 - <<'PY'
+          import glob, pathlib, sys
+          in_pem = False
+          pem_lines = []
+          for raw in pathlib.Path("crates/rc-session/certs/dev-key.pem").read_text(encoding="utf-8").splitlines():
+              line = raw.strip()
+              if line == "-----BEGIN PRIVATE KEY-----":
+                  in_pem = True
+                  continue
+              if line == "-----END PRIVATE KEY-----":
+                  break
+              if in_pem and line:
+                  pem_lines.append(line)
+          if not pem_lines or len(pem_lines[0]) < 32:
+              sys.exit(f"ERROR: failed to extract base64 body from dev-key.pem: {pem_lines!r}")
+          needles = [line.encode("ascii") for line in pem_lines if len(line) >= 32]
+          for crate in ("rc_session", "rc_client_core"):
+              files = sorted(set(
+                  glob.glob(f"target/release/lib{crate}.rlib")
+                  + glob.glob(f"target/release/deps/lib{crate}*.rlib")
+              ))
+              if not files:
+                  sys.exit(f"ERROR: no release rlib matched for {crate}")
+              for path in files:
+                  data = pathlib.Path(path).read_bytes()
+                  for needle in needles:
+                      if needle in data:
+                          sys.exit(f"ERROR: dev-key.pem private key bytes leaked into {path}")
+          print(f"OK: scanned release librc_session / librc_client_core rlibs against {len(needles)} dev-key.pem line(s); zero hits.")
+          PY
 
   mobile-check:
     name: Mobile Check (${{ matrix.platform }})

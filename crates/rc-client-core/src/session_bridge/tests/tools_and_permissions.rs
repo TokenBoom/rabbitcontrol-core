@@ -421,6 +421,7 @@ fn tool_permissions_state_pre_send_gate_and_remote_denied_emit_structured_ui_err
         prefer_hardware: false,
         clipboard_enabled: false,
         audio_enabled: false,
+        mtls_config: Some(crate::test_pki::host_mtls_bundle()),
         ..crate::host_bridge::UiHostConfig::default()
     })
     .expect("spawn host");
@@ -434,6 +435,7 @@ fn tool_permissions_state_pre_send_gate_and_remote_denied_emit_structured_ui_err
         width: 320,
         height: 240,
         fps: 30,
+        mtls_config: Some(crate::test_pki::client_mtls_bundle()),
         ..UiSessionConfig::default()
     });
 

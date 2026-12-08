@@ -7,7 +7,6 @@ use rc_net::quic::QuicEndpoint;
 use rc_net::{NetConfig, NetEvent, NetStats, Role, Transport};
 use rc_pipeline::{DiffMode, PipelineConfig};
 use rc_session::auth::{ConnectionApprover, OwnerTicketVerifier, DEFAULT_AUTH_ITERATIONS};
-use rc_session::dev_cert::{DEV_CERT_PEM, DEV_KEY_PEM};
 use rc_session::proto::SessionParams;
 use rc_session::testkit::RecordingInjector;
 use rc_session::{ClipboardBackend, HostAuthConfig, HostSession, HostSessionConfig, SessionClock};
@@ -165,7 +164,6 @@ pub(super) struct BuiltUiHost {
 }
 
 pub(super) enum HostListener {
-    Plain(Box<BuiltUiHost>),
     MtlsLan { endpoint: QuicEndpoint },
     AwaitingMtlsCert,
 }
@@ -815,10 +813,13 @@ impl Transport for CancellableHostTransport {
     }
 }
 
-/// 构造一轮直连 QUIC `HostSession`（优先硬件注入/采集/编码，无权限或非 macOS 自动降级假栈）。
+/// 测试专用：使用调用方提供的临时 PEM 构造自有 QUIC 端点的 `HostSession`（仅用于 `Detached`/`Bye(Refresh)` 单元测试）。
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn build_host_session(
+pub(super) fn build_host_session_with_pem(
     listen_addr: SocketAddr,
+    cert_pem: &str,
+    key_pem: &str,
     password: Option<String>,
     approval_timeout_us: u64,
     prefer_hardware: bool,
@@ -864,7 +865,7 @@ pub(super) fn build_host_session(
         updates,
     );
 
-    let mut host = HostSession::new(host_cfg, DEV_CERT_PEM, DEV_KEY_PEM, Arc::clone(&clock))
+    let mut host = HostSession::new(host_cfg, cert_pem, key_pem, Arc::clone(&clock))
         .map_err(|e| format!("host 会话构造失败: {e}"))?;
     let _ = host.set_reconnect(rc_session::ReconnectConfig {
         resume_ttl: host_resume_ttl(HostTransportKind::Lan),

@@ -171,7 +171,9 @@ fn load_and_save_prefs_atomic_roundtrip_and_sanitization() {
         assert_eq!(mode, 0o600);
     }
 
-    assert_eq!(load_from_path(&path), prefs);
+    let mut expected = prefs.clone();
+    expected.default_encrypt_connection = true;
+    assert_eq!(load_from_path(&path), expected);
 
     // 越界字段与非法壁纸文件名在读取时被清洗
     let tainted = serde_json::json!({
@@ -291,7 +293,18 @@ fn security_prefs_defaults_and_patch_validation() {
     assert!(!legacy.allow_remote_assist);
     assert!(legacy.default_encrypt_connection);
 
-    // 合法更新
+    // 旧版配置含 defaultEncryptConnection: false 也能兼容加载且强制归一化为 true
+    let legacy_false: AppPrefs = serde_json::from_value(serde_json::json!({
+        "defaultEncryptConnection": false,
+        "allowOwnerSelfControl": false
+    }))
+    .expect("legacy prefs with defaultEncryptConnection=false should deserialize");
+    assert!(
+        legacy_false.default_encrypt_connection,
+        "直接反序列化旧版 false 也必须强制归一化为 true"
+    );
+
+    // 合法更新：即使传入 default_encrypt_connection: Some(false)，仍强制保持 true
     prefs
         .apply_security_patch(SecurityPrefsPatch {
             allow_remote_assist: Some(true),
@@ -302,7 +315,10 @@ fn security_prefs_defaults_and_patch_validation() {
         })
         .expect("valid security patch");
     assert!(prefs.allow_remote_assist);
-    assert!(!prefs.default_encrypt_connection);
+    assert!(
+        prefs.default_encrypt_connection,
+        "mTLS 1.3 全局强制开启，apply_security_patch 不得允许关闭"
+    );
     assert!(prefs.show_lan_devices);
     assert_eq!(prefs.custom_host_password.as_deref(), Some("PIN99"));
 

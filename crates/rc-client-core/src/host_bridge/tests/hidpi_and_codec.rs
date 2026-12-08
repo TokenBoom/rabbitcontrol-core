@@ -210,15 +210,9 @@ fn client_media_caps_and_fps_change_adapt_hidpi_physical_resolution_within_codec
     ccfg.connect_timeout = Duration::from_secs(3);
     ccfg.auth = rc_session::auth::ClientAuthConfig::default();
     let cclock: SessionClock = Arc::new(|| 0);
-    let mut client = ClientSession::new(
-        ccfg,
-        DEV_CERT_PEM,
-        DEV_KEY_PEM,
-        DEV_CERT_PEM,
-        "rabbitcontrol",
-        Arc::clone(&cclock),
-    )
-    .expect("client new");
+    let mut client =
+        ClientSession::new_client_only(ccfg, test_ca_pem(), TEST_SERVER_NAME, Arc::clone(&cclock))
+            .expect("client new");
     let negotiated = client.connect_and_handshake().expect("client handshake");
     assert_eq!((negotiated.width, negotiated.height), (1512, 982));
 

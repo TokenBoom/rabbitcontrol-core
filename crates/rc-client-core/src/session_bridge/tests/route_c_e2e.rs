@@ -543,12 +543,19 @@ fn dual_track_shared_budget_and_asymmetric_snat_source_learning() {
     };
     let host_cancel = Arc::new(AtomicBool::new(false));
     let host_cancel_c = Arc::clone(&host_cancel);
+    let host_mtls = crate::test_pki::host_mtls_bundle()
+        .to_quic_mtls_config()
+        .expect("host mtls");
+    let client_mtls = crate::test_pki::client_mtls_bundle()
+        .to_quic_mtls_config()
+        .expect("client mtls");
     let host_thread = thread::spawn(move || {
-        p2p::attempt_p2p_quic_host(
+        p2p::attempt_p2p_quic_host_mtls(
             &host_cands,
             Duration::from_secs(4),
             Duration::from_secs(3),
             &host_cancel_c,
+            Some(&host_mtls),
         )
     });
 
@@ -596,8 +603,8 @@ fn dual_track_shared_budget_and_asymmetric_snat_source_learning() {
     let client_res = dial_p2p_dual_track_client_with_snapshot(
         &client_cands,
         &fake_tun_snap,
-        None,
-        false,
+        Some(&client_mtls),
+        true,
         &client_cancel,
         Duration::from_secs(4),
         None,

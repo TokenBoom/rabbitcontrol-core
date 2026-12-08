@@ -1033,8 +1033,8 @@ fn race_incoming_hello_aborts_immediately_on_connect_cancel() {
         owner_verifier: None,
         owner_replay_cache: Arc::new(Mutex::new(rc_session::OwnerReplayCache::new())),
         auth_rate_limiter: Arc::new(Mutex::new(rc_session::AuthRateLimiter::new())),
-        mtls_config: None,
-        accept_mtls_lan: false,
+        mtls_config: Some(crate::test_pki::host_mtls_bundle()),
+        accept_mtls_lan: true,
     });
     let config_version = AtomicU64::new(0);
     let active_relay_interrupt = Arc::new(Mutex::new(None));
@@ -1103,18 +1103,11 @@ fn race_incoming_hello_aborts_immediately_on_connect_cancel() {
 
 #[test]
 fn race_incoming_hello_wins_via_lan_endpoint_without_waiting_16s() {
-    use rc_net::quic::Identity;
-    use rc_session::dev_cert::{dev_server_cert_pem, DEV_SERVER_NAME};
-    use rc_session::{ClientAuthConfig, ClientSession, ClientSessionConfig};
+    use rc_session::{ClientAuthConfig, ClientSessionConfig};
 
-    let identity = Identity::from_pem(DEV_CERT_PEM, DEV_KEY_PEM).expect("dev identity");
-    let net = NetConfig {
-        role: Role::Host,
-        local_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-        peer_addr: None,
-        mtu: rc_session::DEFAULT_SESSION_MTU,
-    };
-    let lan_ep = QuicEndpoint::new(&net, &identity).expect("bind lan quic endpoint");
+    let host_bundle = crate::test_pki::host_mtls_bundle();
+    let lan_ep = bind_mtls_lan_endpoint(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), &host_bundle)
+        .expect("bind lan mTLS quic endpoint");
     let lan_addr = lan_ep.local_addr().expect("lan local_addr");
 
     let incoming = RelayIncoming {
@@ -1151,8 +1144,8 @@ fn race_incoming_hello_wins_via_lan_endpoint_without_waiting_16s() {
         owner_verifier: None,
         owner_replay_cache: Arc::new(Mutex::new(rc_session::OwnerReplayCache::new())),
         auth_rate_limiter: Arc::new(Mutex::new(rc_session::AuthRateLimiter::new())),
-        mtls_config: None,
-        accept_mtls_lan: false,
+        mtls_config: Some(crate::test_pki::host_mtls_bundle()),
+        accept_mtls_lan: true,
     });
     let config_version = AtomicU64::new(0);
     let active_relay_interrupt = Arc::new(Mutex::new(None));
@@ -1195,15 +1188,7 @@ fn race_incoming_hello_wins_via_lan_endpoint_without_waiting_16s() {
             input_window: Duration::from_millis(4),
             auth: ClientAuthConfig::default(),
         };
-        let mut client = ClientSession::new(
-            cfg,
-            DEV_CERT_PEM,
-            DEV_KEY_PEM,
-            dev_server_cert_pem(),
-            DEV_SERVER_NAME,
-            clock,
-        )
-        .expect("build client session");
+        let mut client = new_mtls_client_session(cfg, clock);
         client
             .connect_and_handshake()
             .expect("LAN client must handshake during race_incoming_hello");
@@ -1243,7 +1228,7 @@ fn race_incoming_hello_wins_via_lan_endpoint_without_waiting_16s() {
     let elapsed = started.elapsed();
 
     let (est, sw) = res.expect("LAN endpoint must win during race_incoming_hello");
-    assert_eq!(est.transport_kind, HostTransportKind::Lan);
+    assert_eq!(est.transport_kind, HostTransportKind::MtlsLan);
     assert!(
         sw.is_none(),
         "LAN winner must not attach bg P2P switch handle"
@@ -1541,4 +1526,148 @@ fn cancellable_host_transport_handshake_poll_interrupts_within_150ms() {
         .poll(Duration::from_millis(15))
         .expect("streaming passthrough poll");
     assert!(passthrough.is_empty());
+}
+
+#[test]
+fn host_without_mtls_config_refuses_direct_listener_even_when_accept_mtls_lan_false() {
+    let mut host = HostHandle::spawn(UiHostConfig {
+        listen_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        prefer_hardware: false,
+        require_approval: false,
+        clipboard_enabled: false,
+        audio_enabled: false,
+        mtls_config: None,
+        accept_mtls_lan: false,
+        ..UiHostConfig::default()
+    })
+    .expect("spawn host without mTLS cert");
+
+    // 1) 等待初始 Listening 上报后，实际拨号 listen_addr 必须失败（AwaitingMtlsCert 未绑定任何 QUIC 监听套接字）。
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut saw_listening = false;
+    while Instant::now() < deadline {
+        if let Some(HostUpdate::Listening { .. }) = host.try_recv_update() {
+            saw_listening = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(saw_listening, "host must emit initial Listening update");
+
+    // 2) 即使调用 set_mtls_config(None, false)，也绝不降级绑定明文/开发证书直连监听。
+    host.set_mtls_config(None, false);
+    thread::sleep(Duration::from_millis(60));
+    let addr = host.listen_addr();
+    let client_mtls = crate::test_pki::client_mtls_bundle()
+        .to_quic_mtls_config()
+        .expect("client mtls");
+    let ep = QuicEndpoint::new_client(&NetConfig::new(
+        Role::Controller,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+    ))
+    .expect("client ep");
+    let conn_res = ep.connect_mtls(addr, &client_mtls, "", Duration::from_millis(250));
+    assert!(
+        conn_res.is_err(),
+        "Host without mTLS config must not accept any direct QUIC connection even if accept_mtls_lan=false"
+    );
+    host.stop();
+}
+
+#[test]
+fn host_without_mtls_config_rejects_incoming_relay_and_p2p_session() {
+    use std::sync::atomic::AtomicUsize;
+
+    let trap_tcp = std::net::TcpListener::bind("127.0.0.1:0").expect("bind trap tcp");
+    trap_tcp.set_nonblocking(true).unwrap();
+    let trap_addr = trap_tcp.local_addr().unwrap();
+    let tcp_hits = Arc::new(AtomicUsize::new(0));
+    let tcp_hits_bg = Arc::clone(&tcp_hits);
+    let trap_stop = Arc::new(AtomicBool::new(false));
+    let trap_stop_bg = Arc::clone(&trap_stop);
+    let trap_jh = thread::spawn(move || {
+        while !trap_stop_bg.load(Ordering::Acquire) {
+            if trap_tcp.accept().is_ok() {
+                tcp_hits_bg.fetch_add(1, Ordering::AcqRel);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    let trap_udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind trap udp");
+    trap_udp.set_nonblocking(true).unwrap();
+    let trap_udp_port = trap_udp.local_addr().unwrap().port();
+    let udp_hits = Arc::new(AtomicUsize::new(0));
+    let udp_hits_bg = Arc::clone(&udp_hits);
+    let udp_stop_bg = Arc::clone(&trap_stop);
+    let udp_jh = thread::spawn(move || {
+        let mut buf = [0u8; 256];
+        while !udp_stop_bg.load(Ordering::Acquire) {
+            if trap_udp.recv_from(&mut buf).is_ok() {
+                udp_hits_bg.fetch_add(1, Ordering::AcqRel);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    let mut host = HostHandle::spawn(UiHostConfig {
+        listen_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        prefer_hardware: false,
+        require_approval: false,
+        clipboard_enabled: false,
+        audio_enabled: false,
+        mtls_config: None,
+        accept_mtls_lan: false,
+        ..UiHostConfig::default()
+    })
+    .expect("spawn host without mTLS");
+
+    host.offer_relay_incoming(RelayIncoming {
+        session_id: "sess-no-mtls-host".to_string(),
+        peer_id: "200000002".to_string(),
+        relay_addr: trap_addr.to_string(),
+        relay_token: "must-not-dial".to_string(),
+        peer_public_addr: Some(format!("127.0.0.1:{trap_udp_port}")),
+        peer_public_addrs: vec![format!("127.0.0.1:{trap_udp_port}")],
+        ..RelayIncoming::default()
+    });
+
+    let mut saw_pki_missing = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        while let Some(u) = host.try_recv_update() {
+            if let HostUpdate::Error { ui_error, .. } = u {
+                if ui_error.as_ref().map(|e| e.code.as_str())
+                    == Some(crate::ui_error::codes::PKI_CERT_MISSING)
+                {
+                    saw_pki_missing = true;
+                }
+            }
+        }
+        if saw_pki_missing {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    thread::sleep(Duration::from_millis(100));
+
+    host.stop();
+    trap_stop.store(true, Ordering::Release);
+    let _ = trap_jh.join();
+    let _ = udp_jh.join();
+
+    assert!(
+        saw_pki_missing,
+        "Host without mTLS config must emit HostUpdate::Error with spec code pki.cert_missing"
+    );
+    assert_eq!(
+        tcp_hits.load(Ordering::Acquire),
+        0,
+        "Host without mTLS must NEVER dial plaintext TCP relay"
+    );
+    assert_eq!(
+        udp_hits.load(Ordering::Acquire),
+        0,
+        "Host without mTLS must NEVER send P2P UDP punch packets"
+    );
 }

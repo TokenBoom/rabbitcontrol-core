@@ -16,7 +16,6 @@ use crate::net_iface::{discover_interfaces, InterfaceKind, InterfaceSnapshot, Lo
 use crate::p2p::{self, P2pCandidates, P2pRole, PunchBudgetConfig, SharedPunchRateBudget};
 use crate::relay_transport::{
     E2eeRelayTransport, RelayE2eeMode, RelayRole, RelayShutdownHandle, SessionMtlsBundle,
-    TcpRelayTransport,
 };
 use crate::signal_client::{RelayIncoming, SignalClientHandle};
 use crate::switchable_transport::{
@@ -278,72 +277,49 @@ pub(super) fn dial_relay_for_incoming_with_cancels(
     if incoming.relay_addr.is_empty() {
         return None;
     }
-    let (transport, shutdown_handle, peer_fp): (
-        Box<dyn Transport>,
-        RelayShutdownHandle,
-        Option<String>,
-    ) = if let Some(bundle) = mtls_bundle {
-        let expected_user = incoming
-            .is_owner_connection
-            .then(|| bundle.local_user_id.clone());
-        let peer_bundle = bundle
-            .clone()
-            .with_expected_peer(Some(incoming.peer_id.clone()), expected_user);
-        let relay_mtls = peer_bundle.to_relay_mtls_config(None);
-        let e2ee_mode = if require_e2ee {
-            RelayE2eeMode::HostRequired(peer_bundle)
-        } else {
-            RelayE2eeMode::HostAuto(peer_bundle)
-        };
-        let t = match E2eeRelayTransport::connect_cancellable(
-            &incoming.relay_addr,
-            RelayRole::Host,
-            &incoming.relay_token,
-            RELAY_CONNECT_TIMEOUT,
-            Arc::clone(session_cancel),
-            Some(&relay_mtls),
-            e2ee_mode,
-        ) {
-            Ok(t) => t,
-            Err(e) => {
-                if !stop_flag.load(Ordering::Acquire) && !session_cancel.load(Ordering::Acquire) {
-                    let friendly =
-                        crate::bridge_shared::classify_relay_connect_error(&e, require_e2ee, true);
-                    updates.push(HostUpdate::error(format!(
-                        "{friendly} ({})",
-                        incoming.peer_id
-                    )));
-                }
-                return None;
-            }
-        };
-        let h = t.shutdown_handle();
-        let fp = t
-            .peer_mtls_identity()
-            .map(|id| id.cert_fingerprint_sha256.clone());
-        (Box::new(t), h, fp)
-    } else {
-        let t = match TcpRelayTransport::connect_cancellable(
-            &incoming.relay_addr,
-            RelayRole::Host,
-            &incoming.relay_token,
-            RELAY_CONNECT_TIMEOUT,
-            Arc::clone(session_cancel),
-        ) {
-            Ok(t) => t,
-            Err(e) => {
-                if !stop_flag.load(Ordering::Acquire) && !session_cancel.load(Ordering::Acquire) {
-                    updates.push(HostUpdate::error(format!(
-                        "中继通道连接失败 ({}): {e}",
-                        incoming.peer_id
-                    )));
-                }
-                return None;
-            }
-        };
-        let h = t.shutdown_handle();
-        (Box::new(t), h, None)
+    let _ = require_e2ee;
+    let Some(bundle) = mtls_bundle else {
+        if !stop_flag.load(Ordering::Acquire) && !session_cancel.load(Ordering::Acquire) {
+            updates.push(HostUpdate::from_spec_code(
+                crate::ui_error::codes::PKI_CERT_MISSING,
+                format!("relay incoming peer_id={}", incoming.peer_id),
+            ));
+        }
+        return None;
     };
+    let expected_user = incoming
+        .is_owner_connection
+        .then(|| bundle.local_user_id.clone());
+    let peer_bundle = bundle
+        .clone()
+        .with_expected_peer(Some(incoming.peer_id.clone()), expected_user);
+    let relay_mtls = peer_bundle.to_relay_mtls_config(None);
+    let t = match E2eeRelayTransport::connect_cancellable(
+        &incoming.relay_addr,
+        RelayRole::Host,
+        &incoming.relay_token,
+        RELAY_CONNECT_TIMEOUT,
+        Arc::clone(session_cancel),
+        Some(&relay_mtls),
+        RelayE2eeMode::HostRequired(peer_bundle),
+    ) {
+        Ok(t) => t,
+        Err(e) => {
+            if !stop_flag.load(Ordering::Acquire) && !session_cancel.load(Ordering::Acquire) {
+                let friendly = crate::bridge_shared::classify_relay_connect_error(&e, true, true);
+                updates.push(HostUpdate::error(format!(
+                    "{friendly} ({})",
+                    incoming.peer_id
+                )));
+            }
+            return None;
+        }
+    };
+    let shutdown_handle = t.shutdown_handle();
+    let peer_fp = t
+        .peer_mtls_identity()
+        .map(|id| id.cert_fingerprint_sha256.clone());
+    let transport: Box<dyn Transport> = Box::new(t);
 
     // 在短锁内校验全部取消/断连/停机标志后再注册中断句柄，消除建连完成与 stop()/disconnect_client()/
     // 会话切换之间的竞态（H3），并防止旧会话迟到建连覆盖新会话槽位；锁外立即关闭已取消的中继连接。
@@ -375,9 +351,7 @@ pub(super) fn rebuild_host_p2p_mtls(
     peer_id: &str,
     is_owner_connection: bool,
 ) -> Option<rc_net::mtls::MtlsConfig> {
-    if !require_mtls {
-        return None;
-    }
+    let _ = require_mtls;
     let bundle = mtls_bundle?;
     let expected_user = is_owner_connection.then(|| bundle.local_user_id.clone());
     bundle
@@ -423,7 +397,7 @@ pub(super) fn spawn_host_switch_relay_candidate(
                 let _ = handle.accept_switch_candidate(CandidateTransport {
                     transport,
                     kind: TransportPathKind::Relay,
-                    mtls_verified: !require_mtls || fp.is_some(),
+                    mtls_verified: fp.is_some(),
                     peer_cert_fingerprint: fp,
                 });
             }
@@ -981,7 +955,7 @@ pub(super) fn spawn_host_reprobe_p2p_candidate(
                         let _ = handle.accept_switch_candidate(CandidateTransport {
                             transport,
                             kind: TransportPathKind::P2p,
-                            mtls_verified: !require_mtls || fp.is_some(),
+                            mtls_verified: fp.is_some(),
                             peer_cert_fingerprint: fp,
                         });
                         return;

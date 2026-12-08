@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rc_net::mtls::MtlsConfig;
-use rc_net::quic::{Identity, QuicEndpoint, QuicTransport};
+use rc_net::quic::{QuicEndpoint, QuicTransport};
 use rc_net::{NetConfig, Role, Transport};
 
 use crate::debug_log::{is_debug_log_enabled, log_p2p_event, P2pFailCause};
@@ -64,19 +64,9 @@ fn emit_quic_done_log(
     );
 }
 
-/// 作为被控端（Host）尝试 UDP 打洞并在打通的 socket 上完成 QUIC 服务端握手。
+/// 作为被控端（Host）尝试 UDP 打洞并在打通的 socket 上完成强制双向 mTLS QUIC 服务端握手。
 ///
-/// 任意阶段失败或被 `cancel` 打断均返回可读错误字符串，供上层回退 TCP 中继。
-pub fn attempt_p2p_quic_host(
-    candidates: &P2pCandidates,
-    punch_timeout: Duration,
-    quic_timeout: Duration,
-    cancel: &AtomicBool,
-) -> Result<P2pQuicConnection, String> {
-    attempt_p2p_quic_host_mtls(candidates, punch_timeout, quic_timeout, cancel, None)
-}
-
-/// 作为被控端（Host）尝试 UDP 打洞并在打通的 socket 上完成 QUIC 服务端握手（支持可选双向 mTLS）。
+/// `mtls` 为 `None` 时在打洞前即 fail-closed 返回错误，严禁回落至开发证书。
 pub fn attempt_p2p_quic_host_mtls(
     candidates: &P2pCandidates,
     punch_timeout: Duration,
@@ -84,7 +74,11 @@ pub fn attempt_p2p_quic_host_mtls(
     cancel: &AtomicBool,
     mtls: Option<&MtlsConfig>,
 ) -> Result<P2pQuicConnection, String> {
-    let mtls_enabled = mtls.is_some();
+    let Some(mtls_cfg) = mtls else {
+        return Err(
+            "pki.cert_missing: P2P QUIC Host 缺少 mTLS 设备证书配置，禁止使用开发证书".to_string(),
+        );
+    };
     let PunchedSocket {
         socket,
         peer_addr: punched_peer,
@@ -97,7 +91,7 @@ pub fn attempt_p2p_quic_host_mtls(
             P2pRole::Host,
             candidates,
             P2pFailCause::CancelledByUser,
-            mtls_enabled,
+            true,
             quic_start.elapsed(),
             Some(punched_peer),
             0,
@@ -112,7 +106,7 @@ pub fn attempt_p2p_quic_host_mtls(
     // RFC 9000 保证不分片的最小 UDP 载荷上限（1200B）：兼顾 IPv6/PPPoE/WireGuard 零分片，
     // 且媒体 UDP 包 <= min_mtu(1200) 彻底免疫 quinn MtuDiscovery 黑洞误触发导致的 drop_oversized() 丢包。
     host_net_cfg.mtu = rc_net::quic::DEFAULT_MTU;
-    let endpoint = if let Some(mtls_cfg) = mtls {
+    let endpoint =
         QuicEndpoint::from_socket_mtls(socket, host_net_cfg, Some(mtls_cfg)).map_err(|e| {
             let msg = format!("创建 P2P QUIC Host mTLS 端点失败：{e}");
             let cause = classify_quic_error(&msg, cancel.load(Ordering::Acquire), true);
@@ -126,24 +120,18 @@ pub fn attempt_p2p_quic_host_mtls(
                 0,
             );
             msg
-        })?
-    } else {
-        let identity = rc_session::dev_cert::dev_identity()
-            .map_err(|e| format!("加载 P2P Host 开发证书失败：{e}"))?;
-        QuicEndpoint::from_socket(socket, host_net_cfg, Some(identity))
-            .map_err(|e| format!("创建 P2P QUIC Host 端点失败：{e}"))?
-    };
+        })?;
 
     let transport = endpoint
         .accept_from_cancelable(Some(punched_peer), quic_timeout, cancel)
         .map_err(|e| {
             let msg = format!("P2P QUIC Host 握手失败：{e}");
-            let cause = classify_quic_error(&msg, cancel.load(Ordering::Acquire), mtls_enabled);
+            let cause = classify_quic_error(&msg, cancel.load(Ordering::Acquire), true);
             emit_quic_done_log(
                 P2pRole::Host,
                 candidates,
                 cause,
-                mtls_enabled,
+                true,
                 quic_start.elapsed(),
                 Some(punched_peer),
                 0,
@@ -156,7 +144,7 @@ pub fn attempt_p2p_quic_host_mtls(
         P2pRole::Host,
         candidates,
         P2pFailCause::Ok,
-        mtls_enabled,
+        true,
         quic_start.elapsed(),
         Some(conn.peer_addr),
         conn.rtt_us,
@@ -164,19 +152,9 @@ pub fn attempt_p2p_quic_host_mtls(
     Ok(conn)
 }
 
-/// 作为控制端（Client）尝试 UDP 打洞并在打通的 socket 上发起 QUIC 客户端握手。
+/// 作为控制端（Client）尝试 UDP 打洞并在打通的 socket 上发起强制双向 mTLS QUIC 客户端握手。
 ///
-/// 任意阶段失败或被 `cancel` 打断均返回可读错误字符串，供上层回退 TCP 中继。
-pub fn attempt_p2p_quic_client(
-    candidates: &P2pCandidates,
-    punch_timeout: Duration,
-    quic_timeout: Duration,
-    cancel: &AtomicBool,
-) -> Result<P2pQuicConnection, String> {
-    attempt_p2p_quic_client_mtls(candidates, punch_timeout, quic_timeout, cancel, None)
-}
-
-/// 作为控制端（Client）尝试 UDP 打洞并在打通的 socket 上发起 QUIC 客户端握手（支持可选双向 mTLS）。
+/// `mtls` 为 `None` 时在打洞前即 fail-closed 返回错误，严禁回落至开发证书。
 pub fn attempt_p2p_quic_client_mtls(
     candidates: &P2pCandidates,
     punch_timeout: Duration,
@@ -184,7 +162,12 @@ pub fn attempt_p2p_quic_client_mtls(
     cancel: &AtomicBool,
     mtls: Option<&MtlsConfig>,
 ) -> Result<P2pQuicConnection, String> {
-    let mtls_enabled = mtls.is_some();
+    let Some(mtls_cfg) = mtls else {
+        return Err(
+            "pki.cert_missing: P2P QUIC Client 缺少 mTLS 设备证书配置，禁止使用开发证书"
+                .to_string(),
+        );
+    };
     let PunchedSocket {
         socket,
         peer_addr,
@@ -197,7 +180,7 @@ pub fn attempt_p2p_quic_client_mtls(
             P2pRole::Client,
             candidates,
             P2pFailCause::CancelledByUser,
-            mtls_enabled,
+            true,
             quic_start.elapsed(),
             Some(peer_addr),
             0,
@@ -210,9 +193,24 @@ pub fn attempt_p2p_quic_client_mtls(
         .map_err(|e| format!("获取 P2P Client 本地地址失败：{e}"))?;
     let mut ctrl_net_cfg = NetConfig::new(Role::Controller, local_addr);
     ctrl_net_cfg.mtu = rc_net::quic::DEFAULT_MTU;
-    if let Some(mtls_cfg) = mtls {
-        let endpoint = QuicEndpoint::from_socket_mtls(socket, ctrl_net_cfg, None).map_err(|e| {
-            let msg = format!("创建 P2P QUIC Client mTLS 端点失败：{e}");
+    let endpoint = QuicEndpoint::from_socket_mtls(socket, ctrl_net_cfg, None).map_err(|e| {
+        let msg = format!("创建 P2P QUIC Client mTLS 端点失败：{e}");
+        let cause = classify_quic_error(&msg, cancel.load(Ordering::Acquire), true);
+        emit_quic_done_log(
+            P2pRole::Client,
+            candidates,
+            cause,
+            true,
+            quic_start.elapsed(),
+            Some(peer_addr),
+            0,
+        );
+        msg
+    })?;
+    let transport = endpoint
+        .connect_mtls_cancelable(peer_addr, mtls_cfg, "", quic_timeout, cancel)
+        .map_err(|e| {
+            let msg = format!("P2P QUIC Client 握手失败：{e}");
             let cause = classify_quic_error(&msg, cancel.load(Ordering::Acquire), true);
             emit_quic_done_log(
                 P2pRole::Client,
@@ -225,72 +223,17 @@ pub fn attempt_p2p_quic_client_mtls(
             );
             msg
         })?;
-        let transport = endpoint
-            .connect_mtls_cancelable(peer_addr, mtls_cfg, "", quic_timeout, cancel)
-            .map_err(|e| {
-                let msg = format!("P2P QUIC Client 握手失败：{e}");
-                let cause = classify_quic_error(&msg, cancel.load(Ordering::Acquire), true);
-                emit_quic_done_log(
-                    P2pRole::Client,
-                    candidates,
-                    cause,
-                    true,
-                    quic_start.elapsed(),
-                    Some(peer_addr),
-                    0,
-                );
-                msg
-            })?;
-        let conn = finalize_p2p_connection(endpoint, transport, punch_elapsed, port_lease);
-        emit_quic_done_log(
-            P2pRole::Client,
-            candidates,
-            P2pFailCause::Ok,
-            true,
-            quic_start.elapsed(),
-            Some(conn.peer_addr),
-            conn.rtt_us,
-        );
-        Ok(conn)
-    } else {
-        let endpoint = QuicEndpoint::from_socket(socket, ctrl_net_cfg, None)
-            .map_err(|e| format!("创建 P2P QUIC Client 端点失败：{e}"))?;
-        let certs = Identity::certs_from_pem(rc_session::dev_cert::dev_server_cert_pem())
-            .map_err(|e| format!("解析 P2P 受信任证书失败：{e}"))?;
-        let transport = endpoint
-            .connect_cancelable(
-                peer_addr,
-                &certs,
-                rc_session::dev_cert::DEV_SERVER_NAME,
-                quic_timeout,
-                cancel,
-            )
-            .map_err(|e| {
-                let msg = format!("P2P QUIC Client 握手失败：{e}");
-                let cause = classify_quic_error(&msg, cancel.load(Ordering::Acquire), false);
-                emit_quic_done_log(
-                    P2pRole::Client,
-                    candidates,
-                    cause,
-                    false,
-                    quic_start.elapsed(),
-                    Some(peer_addr),
-                    0,
-                );
-                msg
-            })?;
-        let conn = finalize_p2p_connection(endpoint, transport, punch_elapsed, port_lease);
-        emit_quic_done_log(
-            P2pRole::Client,
-            candidates,
-            P2pFailCause::Ok,
-            false,
-            quic_start.elapsed(),
-            Some(conn.peer_addr),
-            conn.rtt_us,
-        );
-        Ok(conn)
-    }
+    let conn = finalize_p2p_connection(endpoint, transport, punch_elapsed, port_lease);
+    emit_quic_done_log(
+        P2pRole::Client,
+        candidates,
+        P2pFailCause::Ok,
+        true,
+        quic_start.elapsed(),
+        Some(conn.peer_addr),
+        conn.rtt_us,
+    );
+    Ok(conn)
 }
 
 fn finalize_p2p_connection(

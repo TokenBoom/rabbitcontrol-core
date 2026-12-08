@@ -107,6 +107,7 @@ fn host_bridge_force_disconnect_and_busy_lan_rejection_e2e() {
         require_approval: false,
         clipboard_enabled: false,
         audio_enabled: false,
+        mtls_config: Some(crate::test_pki::host_mtls_bundle()),
         ..UiHostConfig::default()
     })
     .expect("spawn HostHandle");
@@ -126,6 +127,7 @@ fn host_bridge_force_disconnect_and_busy_lan_rejection_e2e() {
         self_device_id: Some("111222333".to_string()),
         self_device_name: Some("Controller One".to_string()),
         self_os: Some("macos".to_string()),
+        mtls_config: Some(crate::test_pki::client_mtls_bundle()),
         ..UiSessionConfig::default()
     });
 
@@ -170,15 +172,7 @@ fn host_bridge_force_disconnect_and_busy_lan_rejection_e2e() {
         prefer_hardware: false,
         ..PipelineConfig::default()
     };
-    let mut client2 = ClientSession::new(
-        ccfg2,
-        DEV_CERT_PEM,
-        DEV_KEY_PEM,
-        rc_session::dev_cert::dev_server_cert_pem(),
-        rc_session::dev_cert::DEV_SERVER_NAME,
-        Arc::new(|| 0),
-    )
-    .expect("client2");
+    let mut client2 = new_mtls_client_session(ccfg2, Arc::new(|| 0));
     let err2 = client2
         .connect_and_handshake()
         .expect_err("extra LAN client must be rejected when host busy");
@@ -270,6 +264,7 @@ fn host_bridge_owner_takeover_preempts_active_controller_under_1500ms() {
         require_approval: false,
         clipboard_enabled: false,
         audio_enabled: false,
+        mtls_config: Some(crate::test_pki::host_mtls_bundle()),
         ..UiHostConfig::default()
     })
     .expect("spawn HostHandle");
@@ -287,6 +282,7 @@ fn host_bridge_owner_takeover_preempts_active_controller_under_1500ms() {
         self_device_id: Some("111222333".to_string()),
         self_device_name: Some("Old Controller".to_string()),
         self_os: Some("macos".to_string()),
+        mtls_config: Some(crate::test_pki::client_mtls_bundle()),
         ..UiSessionConfig::default()
     });
 
@@ -361,6 +357,7 @@ fn host_bridge_reconnecting_lan_client_receives_busy_controlled_when_replaced() 
         require_approval: false,
         clipboard_enabled: false,
         audio_enabled: false,
+        mtls_config: Some(crate::test_pki::host_mtls_bundle()),
         ..UiHostConfig::default()
     })
     .expect("spawn HostHandle");
@@ -379,6 +376,7 @@ fn host_bridge_reconnecting_lan_client_receives_busy_controlled_when_replaced() 
         self_device_id: Some("222333444".to_string()),
         self_device_name: Some("Active Controller".to_string()),
         self_os: Some("macos".to_string()),
+        mtls_config: Some(crate::test_pki::client_mtls_bundle()),
         ..UiSessionConfig::default()
     });
     let deadline = Instant::now() + Duration::from_secs(6);
@@ -435,23 +433,27 @@ fn host_bridge_reconnecting_lan_client_receives_busy_controlled_when_replaced() 
     )
     .expect("old_client");
     old_client.handshake().expect("initial handshake");
+    let client_mtls_for_reconnect = crate::test_pki::client_mtls_bundle()
+        .to_quic_mtls_config()
+        .expect("client mtls");
     old_client.set_connect_factory(Box::new(move || {
-        let identity = Identity::from_pem(DEV_CERT_PEM, DEV_KEY_PEM)?;
         let net = NetConfig {
             role: Role::Controller,
             local_addr: "0.0.0.0:0".parse().unwrap(),
             peer_addr: Some(host_addr),
             mtu: rc_session::DEFAULT_SESSION_MTU,
         };
-        let ep = QuicEndpoint::new(&net, &identity)?;
-        let certs = Identity::certs_from_pem(rc_session::dev_cert::dev_server_cert_pem())?;
-        let t = ep.connect(
+        let ep = QuicEndpoint::new_client(&net)?;
+        let t = ep.connect_mtls(
             host_addr,
-            &certs,
-            rc_session::dev_cert::DEV_SERVER_NAME,
+            &client_mtls_for_reconnect,
+            "",
             Duration::from_secs(5),
         )?;
-        Ok(Box::new(t))
+        Ok(Box::new(HeldClientQuicTransport {
+            inner: t,
+            _endpoint: ep,
+        }))
     }));
     old_client.set_pipeline_factory(Box::new(|| {
         rc_pipeline::ControllerPipeline::with_backends(
@@ -575,11 +577,10 @@ fn busy_lan_reject_sends_bye_refresh_for_same_active_peer_and_worker_is_nonblock
         "spawning/activating BusyLanRejectWorker must never block caller"
     );
 
-    let dev_id = rc_net::quic::Identity::from_pem(DEV_CERT_PEM, DEV_KEY_PEM).expect("dev id");
-    let client_ep = QuicEndpoint::new(
-        &NetConfig::new(Role::Controller, SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
-        &dev_id,
-    )
+    let client_ep = QuicEndpoint::new_client(&NetConfig::new(
+        Role::Controller,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+    ))
     .expect("client ep");
     let same_mtls = same_bundle.to_quic_mtls_config().expect("same mtls");
     let mut client_t = client_ep

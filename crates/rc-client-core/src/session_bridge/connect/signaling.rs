@@ -108,27 +108,26 @@ fn connect_signaling_session_inner(
     }
 
     let peer_bundle = prepare_peer_mtls_bundle(cfg, grant);
-    let quic_mtls = if cfg.encrypt_connection {
-        let bundle = peer_bundle.as_ref().ok_or_else(|| {
-            Err(SessionEnd::fatal(
-                "已开启「加密连接 (mTLS)」，但缺少设备证书配置",
-            ))
-        })?;
-        Some(
-            bundle
-                .to_quic_mtls_config()
-                .map_err(|e| Err(SessionEnd::fatal(e)))?,
-        )
-    } else {
-        None
-    };
+    let bundle = peer_bundle.as_ref().ok_or_else(|| {
+        Err(SessionEnd::fatal_spec(
+            crate::ui_error::codes::PKI_CERT_MISSING,
+            "missing mtls_config for signaling session",
+        ))
+    })?;
+    let quic_mtls = bundle.to_quic_mtls_config().map_err(|e| {
+        Err(SessionEnd::fatal_spec(
+            crate::ui_error::classify_tls_code(&e),
+            e,
+        ))
+    })?;
 
     let mut ready: Option<ReadySignalingSession> = None;
     let mut direct_fail_reasons: Vec<String> = Vec::new();
     let proxy_active_for_relay = resolve_proxy_active_for_relay(&grant.relay_addr).map_err(Err)?;
     if proxy_active_for_relay && effective_mode == ConnectionMode::P2pOnly {
-        return Err(Err(SessionEnd::fatal(
-            "proxy_config_conflict: 当前已启用出站网络代理，与「仅 P2P 直连」模式冲突，请关闭代理或切换为自动/中继模式",
+        return Err(Err(SessionEnd::fatal_spec(
+            crate::ui_error::codes::PROXY_CONFIG_CONFLICT,
+            "proxy_config_conflict: outbound proxy active while connection_mode=P2pOnly",
         )));
     }
     let grant_obtained_at = Instant::now();
@@ -223,7 +222,7 @@ fn connect_signaling_session_inner(
                 env,
                 grant,
                 peer_bundle.as_ref(),
-                quic_mtls.as_ref(),
+                &quic_mtls,
                 &lan_addrs,
                 &p2p_candidates,
                 has_lan,
@@ -282,7 +281,7 @@ fn connect_signaling_session_inner(
                 &grant.relay_addr,
                 &grant.relay_token,
                 peer_bundle.as_ref(),
-                cfg.encrypt_connection,
+                true,
                 Arc::clone(&dial_cancel),
                 &env.disconnect_flag,
             )
@@ -382,7 +381,7 @@ fn connect_direct_tier_blocking(
     env: &ConnectEnv<'_>,
     grant: &ConnectGrant,
     peer_bundle: Option<&SessionMtlsBundle>,
-    quic_mtls: Option<&rc_net::mtls::MtlsConfig>,
+    quic_mtls: &rc_net::mtls::MtlsConfig,
     lan_addrs: &[SocketAddr],
     p2p_candidates: &P2pCandidates,
     has_lan: bool,
@@ -400,19 +399,16 @@ fn connect_direct_tier_blocking(
 
     let direct_t0 = Instant::now();
     let direct_winner: Option<DirectTierWinner> = if !udp_blocked && has_lan && has_udp_p2p {
-        let encrypt_conn = cfg.encrypt_connection;
         let disc_ref = &env.disconnect_flag;
         match race_lan_and_p2p_with(
-            encrypt_conn,
+            true,
             disc_ref,
-            |lan_cancel| {
-                dial_lan_addrs_happy_eyeballs(lan_addrs, quic_mtls, encrypt_conn, lan_cancel)
-            },
+            |lan_cancel| dial_lan_addrs_happy_eyeballs(lan_addrs, quic_mtls, true, lan_cancel),
             |p2p_cancel| {
                 dial_p2p_dual_track_client(
                     p2p_candidates,
-                    quic_mtls,
-                    encrypt_conn,
+                    Some(quic_mtls),
+                    true,
                     p2p_cancel,
                     p2p_punch_timeout,
                     signal_client,
@@ -429,7 +425,10 @@ fn connect_direct_tier_blocking(
                 Some(winner)
             }
             Err(DirectTierRaceError::FatalMtls(msg)) => {
-                return Err(Err(SessionEnd::fatal(msg)));
+                return Err(Err(SessionEnd::fatal_spec(
+                    crate::ui_error::classify_tls_code(&msg),
+                    msg,
+                )));
             }
             Err(DirectTierRaceError::Cancelled) => {
                 return Err(Ok(SessionEnd::fatal("用户主动断开")));
@@ -449,12 +448,7 @@ fn connect_direct_tier_blocking(
         if udp_blocked {
             diag.record_stage("udp_p2p", "skipped", 0, Some("udp_blocked".to_string()));
         }
-        match dial_lan_addrs_happy_eyeballs(
-            lan_addrs,
-            quic_mtls,
-            cfg.encrypt_connection,
-            &env.disconnect_flag,
-        ) {
+        match dial_lan_addrs_happy_eyeballs(lan_addrs, quic_mtls, true, &env.disconnect_flag) {
             Ok((t, fp, lan_addr)) => {
                 diag.record_stage("lan", "ok", elapsed_ms_since(direct_t0), None);
                 Some(DirectTierWinner::Lan {
@@ -465,7 +459,10 @@ fn connect_direct_tier_blocking(
                 })
             }
             Err((_reasons, Some(fatal_msg))) => {
-                return Err(Err(SessionEnd::fatal(fatal_msg)));
+                return Err(Err(SessionEnd::fatal_spec(
+                    crate::ui_error::classify_tls_code(&fatal_msg),
+                    fatal_msg,
+                )));
             }
             Err((reasons, None)) => {
                 if env.disconnect_flag.load(Ordering::Acquire) {
@@ -484,8 +481,8 @@ fn connect_direct_tier_blocking(
     } else if !udp_blocked && has_udp_p2p {
         match dial_p2p_dual_track_client(
             p2p_candidates,
-            quic_mtls,
-            cfg.encrypt_connection,
+            Some(quic_mtls),
+            true,
             &env.disconnect_flag,
             p2p_punch_timeout,
             signal_client,
@@ -500,7 +497,10 @@ fn connect_direct_tier_blocking(
             }
             Err((err, Some(fatal_mtls))) => {
                 let _ = err;
-                return Err(Err(SessionEnd::fatal(fatal_mtls)));
+                return Err(Err(SessionEnd::fatal_spec(
+                    crate::ui_error::classify_tls_code(&fatal_mtls),
+                    fatal_mtls,
+                )));
             }
             Err((err, None)) => {
                 diag.record_stage(
@@ -539,7 +539,7 @@ fn connect_direct_tier_blocking(
                         relay_shutdown: None,
                         transport_label: "UDP LAN",
                         backend_suffix: None,
-                        mtls_active: cfg.encrypt_connection,
+                        mtls_active: true,
                         peer_cert_fingerprint,
                     },
                     lan_addr,
@@ -555,7 +555,7 @@ fn connect_direct_tier_blocking(
                     relay_shutdown: None,
                     transport_label: "UDP P2P",
                     backend_suffix: Some("(P2P 直连)"),
-                    mtls_active: cfg.encrypt_connection,
+                    mtls_active: true,
                     peer_cert_fingerprint,
                 },
                 cfg.connect_addr,
@@ -588,8 +588,8 @@ fn connect_direct_tier_blocking(
                     let retry_t0 = Instant::now();
                     match dial_p2p_dual_track_client(
                         p2p_candidates,
-                        quic_mtls,
-                        cfg.encrypt_connection,
+                        Some(quic_mtls),
+                        true,
                         &env.disconnect_flag,
                         p2p_punch_timeout,
                         signal_client,
@@ -601,7 +601,7 @@ fn connect_direct_tier_blocking(
                                 relay_shutdown: None,
                                 transport_label: "UDP P2P",
                                 backend_suffix: Some("(P2P 直连)"),
-                                mtls_active: cfg.encrypt_connection,
+                                mtls_active: true,
                                 peer_cert_fingerprint,
                             };
                             match env.attempt_tier_handshake(
@@ -636,7 +636,10 @@ fn connect_direct_tier_blocking(
                             }
                         }
                         Err((_, Some(fatal_mtls))) => {
-                            return Err(Err(SessionEnd::fatal(fatal_mtls)));
+                            return Err(Err(SessionEnd::fatal_spec(
+                                crate::ui_error::classify_tls_code(&fatal_mtls),
+                                fatal_mtls,
+                            )));
                         }
                         Err((err, None)) => {
                             diag.record_stage(
@@ -716,7 +719,10 @@ fn connect_direct_tier_blocking(
                 }
             }
             Err((_, Some(fatal_mtls))) => {
-                return Err(Err(SessionEnd::fatal(fatal_mtls)));
+                return Err(Err(SessionEnd::fatal_spec(
+                    crate::ui_error::classify_tls_code(&fatal_mtls),
+                    fatal_mtls,
+                )));
             }
             Err((err, None)) => {
                 diag.record_stage(

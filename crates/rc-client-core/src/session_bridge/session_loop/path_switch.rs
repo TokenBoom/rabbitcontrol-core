@@ -14,7 +14,7 @@ use crate::hud::HudSnapshot;
 use crate::nat::NatType;
 use crate::net_iface::{discover_interfaces, InterfaceKind, InterfaceSnapshot, LocalInterface};
 use crate::p2p::{P2pCandidates, P2pRole, PunchBudgetConfig, SharedPunchRateBudget};
-use crate::relay_transport::{E2eeRelayTransport, RelayE2eeMode, RelayRole, TcpRelayTransport};
+use crate::relay_transport::{E2eeRelayTransport, RelayE2eeMode, RelayRole};
 use crate::signal_client::ConnectGrant;
 use crate::switchable_transport::{
     CandidateTransport, HysteresisConfig, HysteresisDecision, SwitchControlMsg, SwitchHandle,
@@ -623,11 +623,8 @@ impl SessionLoopState<'_> {
                     return;
                 };
 
-                let res = if encrypt_c {
-                    let Some(bundle) = peer_b else {
-                        let _ = dtx.send(Err("缺少 mTLS 证书".into()));
-                        return;
-                    };
+                let _ = encrypt_c;
+                let res = if let Some(bundle) = peer_b {
                     let relay_mtls = bundle.to_relay_mtls_config(None);
                     E2eeRelayTransport::connect_cancellable(
                         &relay_addr,
@@ -645,43 +642,13 @@ impl SessionLoopState<'_> {
                         CandidateTransport {
                             transport: Box::new(t),
                             kind: TransportPathKind::Relay,
-                            mtls_verified: true,
+                            mtls_verified: fp.is_some(),
                             peer_cert_fingerprint: fp,
                         }
                     })
                     .map_err(|e| format!("{e}"))
-                } else if let Some(bundle) = peer_b {
-                    let relay_mtls = bundle.to_relay_mtls_config(None);
-                    TcpRelayTransport::connect_mtls_cancellable(
-                        &relay_addr,
-                        RelayRole::Client,
-                        &relay_token,
-                        Duration::from_secs(10),
-                        disc_c,
-                        &relay_mtls,
-                    )
-                    .map(|t| CandidateTransport {
-                        transport: Box::new(t),
-                        kind: TransportPathKind::Relay,
-                        mtls_verified: false,
-                        peer_cert_fingerprint: None,
-                    })
-                    .map_err(|e| format!("{e}"))
                 } else {
-                    TcpRelayTransport::connect_cancellable(
-                        &relay_addr,
-                        RelayRole::Client,
-                        &relay_token,
-                        Duration::from_secs(10),
-                        disc_c,
-                    )
-                    .map(|t| CandidateTransport {
-                        transport: Box::new(t),
-                        kind: TransportPathKind::Relay,
-                        mtls_verified: false,
-                        peer_cert_fingerprint: None,
-                    })
-                    .map_err(|e| format!("{e}"))
+                    Err("缺少 mTLS 证书".into())
                 };
                 let _ = dtx.send(res);
             });
@@ -721,16 +688,16 @@ impl SessionLoopState<'_> {
             self.cfg.target_device_id.clone().unwrap_or_default()
         };
         let sc_opt = self.cfg.signal_client.clone();
-        let encrypt_c = self.cfg.encrypt_connection;
+        let encrypt_c = true;
         let proxy_active = self.proxy_active_runtime;
         let peer_bundle = prepare_peer_mtls_bundle(&self.cfg, grant);
-        let q_mtls = if encrypt_c {
-            peer_bundle
-                .as_ref()
-                .and_then(|b| b.to_quic_mtls_config().ok())
-        } else {
-            None
-        };
+        let q_mtls = peer_bundle
+            .as_ref()
+            .and_then(|b| b.to_quic_mtls_config().ok());
+        if q_mtls.is_none() {
+            let _ = rtx.send(Err("缺少有效的 mTLS 证书配置，取消运行期 P2P 复探".into()));
+            return;
+        }
         let disc_c = Arc::clone(&self.disconnect_flag);
         let _ = thread::Builder::new()
             .name("rc-runtime-p2p-reprobe".to_string())
@@ -1074,7 +1041,7 @@ impl SessionLoopState<'_> {
                             let _ = rtx.send(Ok(CandidateTransport {
                                 transport,
                                 kind: TransportPathKind::P2p,
-                                mtls_verified: !encrypt_c || fp.is_some(),
+                                mtls_verified: fp.is_some(),
                                 peer_cert_fingerprint: fp,
                             }));
                             return;

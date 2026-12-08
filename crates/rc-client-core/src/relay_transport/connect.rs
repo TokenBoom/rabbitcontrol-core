@@ -737,6 +737,9 @@ pub fn reject_relay_incoming_fast(
     incoming: crate::signal_client::RelayIncoming,
     mtls_cfg: Option<RelayMtlsConfig>,
 ) {
+    let Some(cfg) = mtls_cfg else {
+        return;
+    };
     let mut current = INFLIGHT_RELAY_REJECTS.load(Ordering::Acquire);
     loop {
         if current >= MAX_INFLIGHT_RELAY_REJECTS {
@@ -765,23 +768,14 @@ pub fn reject_relay_incoming_fast(
         .spawn(move || {
             let _guard = RejectCounterGuard;
             let cancel = Arc::new(AtomicBool::new(false));
-            let transport = match mtls_cfg.as_ref() {
-                Some(cfg) => TcpRelayTransport::connect_mtls_cancellable(
-                    &incoming.relay_addr,
-                    RelayRole::Host,
-                    &incoming.relay_token,
-                    RELAY_REJECT_TIMEOUT,
-                    cancel,
-                    cfg,
-                ),
-                None => TcpRelayTransport::connect_cancellable(
-                    &incoming.relay_addr,
-                    RelayRole::Host,
-                    &incoming.relay_token,
-                    RELAY_REJECT_TIMEOUT,
-                    cancel,
-                ),
-            };
+            let transport = TcpRelayTransport::connect_mtls_cancellable(
+                &incoming.relay_addr,
+                RelayRole::Host,
+                &incoming.relay_token,
+                RELAY_REJECT_TIMEOUT,
+                cancel,
+                &cfg,
+            );
             drop(transport);
         });
     if spawned.is_err() {

@@ -11,7 +11,7 @@
 //!   优先淘汰非关键的 `MouseMove` / `Sync`；
 //! - U3：会话协议零改动，S3 手动调码率仅发送既有 `SetBitrate { reason: Manual }`；
 //! - U5：HUD 数字全部由会话线程调用 [`crate::hud::HudSnapshot::derive`] 差分聚合后推送；
-//! - U8：使用 `rc_session::dev_cert` 零配置直连，`ConnectPhase` 起点在 Endpoint 创建之前；
+//! - U8：全路径强制双向 mTLS 1.3 设备证书鉴权，`ConnectPhase` 起点在 Endpoint 创建之前；
 //! - U9：`watch_only == true` 时双层拦截输入（`send_input` + `BridgeInputCapture`）；
 //! - U10：`join` 与 `Drop` 均自动发 `Disconnect` 并回收会话线程，不留僵尸线程。
 

@@ -358,8 +358,9 @@ fn dial_tcp_and_signal_stop_interrupt_promptly_without_waiting_on_writer_lock() 
 fn tls13_signal_reconnect_fetches_rotated_token_and_handles_assist_status_owner_grant_and_kick() {
     use std::sync::atomic::AtomicUsize;
 
-    let server_cert_pem = rc_session::dev_cert::dev_server_cert_pem();
-    let server_key_pem = rc_session::dev_cert::DEV_KEY_PEM;
+    let pki = crate::test_pki::shared_pki();
+    let server_cert_pem = pki.relay_cert_pem.as_str();
+    let server_key_pem = pki.relay_key_pem.as_str();
     let certs: Vec<_> = rustls_pemfile::certs(&mut server_cert_pem.as_bytes())
         .collect::<std::result::Result<_, _>>()
         .unwrap();
@@ -566,7 +567,7 @@ fn tls13_signal_reconnect_fetches_rotated_token_and_handles_assist_status_owner_
         signal_port: signal_addr.port(),
         relay_port: 21117,
         use_https: true,
-        ca_cert_pem: Some(server_cert_pem.to_string()),
+        ca_cert_pem: Some(crate::test_pki::shared_pki().ca_pem.clone()),
         ..ServerConfig::default()
     };
     let opts = SignalClientOptions {

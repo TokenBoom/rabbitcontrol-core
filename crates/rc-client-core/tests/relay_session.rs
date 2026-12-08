@@ -1,7 +1,9 @@
 //! 中继远控会话端到端集成测试（离线本地 RCR1 回环 + 真实 `172.16.1.2` 9 位设备码真服验证）。
 
+mod common;
+
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -24,55 +26,96 @@ const DEFAULT_LIVE_CONTROLLER_KEY: &str =
 const DEFAULT_LIVE_HOST_KEY: &str =
     "b1c2d3e4f5061728394a5b6c7d8e9f01b1c2d3e4f5061728394a5b6c7d8e9f02";
 
-/// 本地模拟 `RCR1` TCP 中继服务器：验证双方握手令牌与互补角色，回复 `0x00` 后双向透明转发。
+/// 本地模拟强制 mTLS `RCR1` TCP 中继服务器：验证双方 TLS 1.3 mTLS 握手、令牌与互补角色，回复 `0x00` 后双向透明转发。
 fn spawn_local_rcr1_relay(expected_token: String) -> (SocketAddr, JoinHandle<()>) {
+    let cfg = common::mtls_relay_server_config();
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind local rcr1 relay");
     let addr = listener.local_addr().expect("relay local_addr");
 
     let handle = thread::spawn(move || {
-        let (mut s1, _) = listener.accept().expect("accept first peer");
-        let (mut s2, _) = listener.accept().expect("accept second peer");
-        let _ = s1.set_nodelay(true);
-        let _ = s2.set_nodelay(true);
+        let (tcp1, _) = listener.accept().expect("accept first peer");
+        let (tcp2, _) = listener.accept().expect("accept second peer");
 
-        let r1 = verify_rcr1_handshake(&mut s1, &expected_token);
-        let r2 = verify_rcr1_handshake(&mut s2, &expected_token);
+        let cfg1 = std::sync::Arc::clone(&cfg);
+        let tok1 = expected_token.clone();
+        let h1 = thread::spawn(move || accept_mtls_rcr1_peer(tcp1, cfg1, &tok1));
+        let cfg2 = std::sync::Arc::clone(&cfg);
+        let tok2 = expected_token;
+        let h2 = thread::spawn(move || accept_mtls_rcr1_peer(tcp2, cfg2, &tok2));
+
+        let (mut s1, r1) = h1.join().expect("peer 1 handshake thread");
+        let (mut s2, r2) = h2.join().expect("peer 2 handshake thread");
         assert_ne!(r1, r2, "host 和 client 必须使用互补角色（1 vs 2）");
         assert!(matches!(r1, 1 | 2) && matches!(r2, 1 | 2));
 
         s1.write_all(&[REPLY_OK]).expect("reply ok to peer 1");
+        let _ = s1.flush();
         s2.write_all(&[REPLY_OK]).expect("reply ok to peer 2");
+        let _ = s2.flush();
 
-        let mut s1_r = s1.try_clone().expect("clone s1");
-        let mut s2_w = s2.try_clone().expect("clone s2");
-        let t1 = thread::spawn(move || {
-            let _ = io::copy(&mut s1_r, &mut s2_w);
-            let _ = s2_w.shutdown(Shutdown::Write);
-        });
-        let t2 = thread::spawn(move || {
-            let _ = io::copy(&mut s2, &mut s1);
-            let _ = s1.shutdown(Shutdown::Write);
-        });
-        let _ = t1.join();
-        let _ = t2.join();
+        let _ = s1.sock.set_nonblocking(true);
+        let _ = s2.sock.set_nonblocking(true);
+        let mut buf1 = [0u8; 16384];
+        let mut buf2 = [0u8; 16384];
+        loop {
+            let mut progressed = false;
+            match s1.read(&mut buf1) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let _ = s2.sock.set_nonblocking(false);
+                    if s2.write_all(&buf1[..n]).is_err() || s2.flush().is_err() {
+                        break;
+                    }
+                    let _ = s2.sock.set_nonblocking(true);
+                    progressed = true;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => break,
+            }
+            match s2.read(&mut buf2) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let _ = s1.sock.set_nonblocking(false);
+                    if s1.write_all(&buf2[..n]).is_err() || s1.flush().is_err() {
+                        break;
+                    }
+                    let _ = s1.sock.set_nonblocking(true);
+                    progressed = true;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => break,
+            }
+            if !progressed {
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
     });
 
     (addr, handle)
 }
 
-fn verify_rcr1_handshake(stream: &mut TcpStream, expected_token: &str) -> u8 {
+fn accept_mtls_rcr1_peer(
+    tcp: TcpStream,
+    cfg: std::sync::Arc<rustls::ServerConfig>,
+    expected_token: &str,
+) -> (rustls::StreamOwned<rustls::ServerConnection, TcpStream>, u8) {
+    let _ = tcp.set_nodelay(true);
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+    let conn = rustls::ServerConnection::new(cfg).expect("rustls ServerConnection");
+    let mut tls = rustls::StreamOwned::new(conn, tcp);
     let mut head = [0u8; 6];
-    stream.read_exact(&mut head).expect("read rcr1 header");
+    tls.read_exact(&mut head).expect("read rcr1 header");
     assert_eq!(&head[0..4], b"RCR1");
     let role = head[4];
     let token_len = usize::from(head[5]);
     let mut token = vec![0u8; token_len];
-    stream.read_exact(&mut token).expect("read rcr1 token");
+    tls.read_exact(&mut token).expect("read rcr1 token");
     assert_eq!(
         std::str::from_utf8(&token).expect("utf8 token"),
         expected_token
     );
-    role
+    (tls, role)
 }
 
 fn collect_host_until(
@@ -135,6 +178,7 @@ fn inproc_relay_host_and_client_stream_with_password_and_approval() {
         auto_rotate_password: false,
         clipboard_enabled: false,
         audio_enabled: false,
+        mtls_config: Some(common::host_mtls_bundle()),
         ..UiHostConfig::default()
     })
     .expect("spawn host");
@@ -164,11 +208,12 @@ fn inproc_relay_host_and_client_stream_with_password_and_approval() {
         clipboard_enabled: false,
         audio_enabled: false,
         force_relay: false,
+        mtls_config: Some(common::client_mtls_bundle()),
         relay_grant: Some(ConnectGrant {
             session_id: "sess-inproc-01".to_string(),
             relay_addr: relay_addr_str,
             relay_token: token,
-            target_id: "123456789".to_string(),
+            target_id: common::TEST_HOST_DID.to_string(),
             peer_public_addr: None,
             peer_lan_addrs: Vec::new(),
             local_udp_port: None,
@@ -288,11 +333,12 @@ fn make_relay_session_cfg(
         clipboard_enabled: false,
         audio_enabled: false,
         force_relay: false,
+        mtls_config: Some(common::client_mtls_bundle()),
         relay_grant: Some(ConnectGrant {
             session_id: format!("sess-{token}"),
             relay_addr,
             relay_token: token,
-            target_id: "123456789".to_string(),
+            target_id: common::TEST_HOST_DID.to_string(),
             peer_public_addr: None,
             peer_lan_addrs: Vec::new(),
             local_udp_port: None,
@@ -318,6 +364,7 @@ fn inproc_relay_rejects_wrong_password_without_approval_prompt() {
         auto_rotate_password: false,
         clipboard_enabled: false,
         audio_enabled: false,
+        mtls_config: Some(common::host_mtls_bundle()),
         ..UiHostConfig::default()
     })
     .expect("spawn host");
@@ -387,6 +434,7 @@ fn inproc_relay_rejects_when_user_denies_approval() {
         auto_rotate_password: false,
         clipboard_enabled: false,
         audio_enabled: false,
+        mtls_config: Some(common::host_mtls_bundle()),
         ..UiHostConfig::default()
     })
     .expect("spawn host");
@@ -459,6 +507,7 @@ fn inproc_relay_host_disconnect_client_ends_session_and_reports_tcp_relay_hud() 
         auto_rotate_password: false,
         clipboard_enabled: false,
         audio_enabled: false,
+        mtls_config: Some(common::host_mtls_bundle()),
         ..UiHostConfig::default()
     })
     .expect("spawn host");
@@ -552,6 +601,7 @@ fn host_stop_aborts_stalled_relay_dial_promptly() {
         auto_rotate_password: false,
         clipboard_enabled: false,
         audio_enabled: false,
+        mtls_config: Some(common::host_mtls_bundle()),
         ..UiHostConfig::default()
     })
     .expect("spawn host");
@@ -602,6 +652,7 @@ fn session_early_disconnect_aborts_relay_handshake_promptly() {
         auto_rotate_password: false,
         clipboard_enabled: false,
         audio_enabled: false,
+        mtls_config: Some(common::host_mtls_bundle()),
         ..UiHostConfig::default()
     })
     .expect("spawn host");
@@ -679,6 +730,7 @@ fn inproc_relay_auto_rotates_temp_password_between_back_to_back_sessions() {
         auto_rotate_password: true,
         clipboard_enabled: false,
         audio_enabled: false,
+        mtls_config: Some(common::host_mtls_bundle()),
         ..UiHostConfig::default()
     })
     .expect("spawn host");
@@ -1074,6 +1126,7 @@ fn inproc_p2p_udp_hole_punch_connects_directly_without_relay() {
         auto_rotate_password: false,
         clipboard_enabled: false,
         audio_enabled: false,
+        mtls_config: Some(common::host_mtls_bundle()),
         ..UiHostConfig::default()
     })
     .expect("spawn host");
@@ -1102,11 +1155,12 @@ fn inproc_p2p_udp_hole_punch_connects_directly_without_relay() {
         clipboard_enabled: false,
         audio_enabled: false,
         force_relay: false,
+        mtls_config: Some(common::client_mtls_bundle()),
         relay_grant: Some(ConnectGrant {
             session_id: "sess-p2p-direct-01".to_string(),
             relay_addr: "127.0.0.1:1".to_string(),
             relay_token: "unused-relay-token".to_string(),
-            target_id: "123456789".to_string(),
+            target_id: common::TEST_HOST_DID.to_string(),
             peer_public_addr: Some(format!("127.0.0.1:{host_udp_port}")),
             peer_lan_addrs: Vec::new(),
             local_udp_port: Some(client_udp_port),
@@ -1178,6 +1232,7 @@ fn inproc_p2p_unreachable_falls_back_seamlessly_to_tcp_relay() {
         auto_rotate_password: false,
         clipboard_enabled: false,
         audio_enabled: false,
+        mtls_config: Some(common::host_mtls_bundle()),
         ..UiHostConfig::default()
     })
     .expect("spawn host");
@@ -1207,11 +1262,12 @@ fn inproc_p2p_unreachable_falls_back_seamlessly_to_tcp_relay() {
         clipboard_enabled: false,
         audio_enabled: false,
         force_relay: false,
+        mtls_config: Some(common::client_mtls_bundle()),
         relay_grant: Some(ConnectGrant {
             session_id: "sess-p2p-fallback".to_string(),
             relay_addr: relay_addr_str,
             relay_token: token,
-            target_id: "123456789".to_string(),
+            target_id: common::TEST_HOST_DID.to_string(),
             peer_public_addr: Some(format!("127.0.0.1:{dead_port_b}")),
             peer_lan_addrs: Vec::new(),
             local_udp_port: None,
@@ -1335,6 +1391,7 @@ fn inproc_tools_file_terminal_and_portmap_work_end_to_end_over_session() {
         clipboard_enabled: false,
         audio_enabled: false,
         owner_verifier: Some(owner_verifier),
+        mtls_config: Some(common::host_mtls_bundle()),
         ..UiHostConfig::default()
     })
     .expect("spawn host");
@@ -1354,6 +1411,7 @@ fn inproc_tools_file_terminal_and_portmap_work_end_to_end_over_session() {
         force_relay: false,
         owner_grant: Some(owner_grant),
         owner_signer: Some(owner_signer),
+        mtls_config: Some(common::client_mtls_bundle()),
         ..UiSessionConfig::default()
     });
 
@@ -1616,6 +1674,7 @@ fn inproc_p2p_split_brain_handshake_drop_falls_back_to_tcp_relay() {
         auto_rotate_password: false,
         clipboard_enabled: false,
         audio_enabled: false,
+        mtls_config: Some(common::host_mtls_bundle()),
         ..UiHostConfig::default()
     })
     .expect("spawn host");
@@ -1631,7 +1690,7 @@ fn inproc_p2p_split_brain_handshake_drop_falls_back_to_tcp_relay() {
         ..RelayIncoming::default()
     });
 
-    // 模拟分裂脑：对端与 Host 完成 P2P QUIC 传输建连后立即断开（未发送 Hello，模拟 Client P2P 刚好超时切中继）。
+    // 模拟分裂脑：对端与 Host 完成 P2P mTLS QUIC 传输建连后立即断开（未发送 Hello，模拟 Client P2P 刚好超时切中继）。
     let p2p_candidates = rc_client_core::p2p::P2pCandidates {
         session_id: "sess-split-brain-01".to_string(),
         peer_public_addr: Some(format!("127.0.0.1:{host_udp_port}")),
@@ -1640,11 +1699,15 @@ fn inproc_p2p_split_brain_handshake_drop_falls_back_to_tcp_relay() {
         ..Default::default()
     };
     let cancel = Arc::new(AtomicBool::new(false));
-    let p2p_conn = rc_client_core::p2p::attempt_p2p_quic_client(
+    let client_mtls = common::client_mtls_bundle()
+        .to_quic_mtls_config()
+        .expect("client quic mtls");
+    let p2p_conn = rc_client_core::p2p::attempt_p2p_quic_client_mtls(
         &p2p_candidates,
         rc_client_core::p2p::DEFAULT_PUNCH_TIMEOUT,
         rc_client_core::p2p::DEFAULT_QUIC_HANDSHAKE_TIMEOUT,
         &cancel,
+        Some(&client_mtls),
     )
     .expect("split-brain test must first establish P2P QUIC with host");
     drop(p2p_conn);
@@ -1713,6 +1776,7 @@ fn inproc_tools_validation_rejects_bad_terminal_args_and_duplicate_portmap_port(
         clipboard_enabled: false,
         audio_enabled: false,
         owner_verifier: Some(owner_verifier),
+        mtls_config: Some(common::host_mtls_bundle()),
         ..UiHostConfig::default()
     })
     .expect("spawn host");
@@ -1732,6 +1796,7 @@ fn inproc_tools_validation_rejects_bad_terminal_args_and_duplicate_portmap_port(
         force_relay: false,
         owner_grant: Some(owner_grant),
         owner_signer: Some(owner_signer),
+        mtls_config: Some(common::client_mtls_bundle()),
         ..UiSessionConfig::default()
     });
 
@@ -1816,6 +1881,7 @@ fn host_stop_with_session_switching_over_tcp_relay_notifies_client() {
         auto_rotate_password: false,
         clipboard_enabled: false,
         audio_enabled: false,
+        mtls_config: Some(common::host_mtls_bundle()),
         ..UiHostConfig::default()
     })
     .expect("spawn relay host");
@@ -1843,11 +1909,12 @@ fn host_stop_with_session_switching_over_tcp_relay_notifies_client() {
         clipboard_enabled: false,
         audio_enabled: false,
         force_relay: true,
+        mtls_config: Some(common::client_mtls_bundle()),
         relay_grant: Some(ConnectGrant {
             session_id: "sess-relay-switch-01".to_string(),
             relay_addr: relay_addr_str,
             relay_token: token,
-            target_id: "604928235".to_string(),
+            target_id: common::TEST_HOST_DID.to_string(),
             peer_public_addr: None,
             peer_lan_addrs: Vec::new(),
             local_udp_port: None,
@@ -1945,6 +2012,7 @@ fn relay_first_400ms_and_delayed_bg_p2p_upgrades_losslessly_with_status_update()
         auto_rotate_password: false,
         clipboard_enabled: false,
         audio_enabled: false,
+        mtls_config: Some(common::host_mtls_bundle()),
         ..UiHostConfig::default()
     })
     .expect("spawn host");
@@ -1975,11 +2043,12 @@ fn relay_first_400ms_and_delayed_bg_p2p_upgrades_losslessly_with_status_update()
         audio_enabled: false,
         force_relay: false,
         connection_mode: ConnectionMode::Auto,
+        mtls_config: Some(common::client_mtls_bundle()),
         relay_grant: Some(ConnectGrant {
             session_id: "sess-relay-first-upgrade".to_string(),
             relay_addr: relay_addr_str,
             relay_token: token,
-            target_id: "123456789".to_string(),
+            target_id: common::TEST_HOST_DID.to_string(),
             peer_public_addr: Some(format!("127.0.0.1:{gate_port}")),
             local_udp_port: Some(client_udp_port),
             relay_fallback_after_ms: Some(400),
@@ -2076,6 +2145,7 @@ fn p2p_only_never_dials_relay_and_tcp_relay_never_upgrades_to_p2p() {
         prefer_hardware: false,
         clipboard_enabled: false,
         audio_enabled: false,
+        mtls_config: Some(common::client_mtls_bundle()),
         relay_grant: Some(ConnectGrant {
             session_id: "p2p-only-no-relay".to_string(),
             relay_addr: trap_addr.to_string(),
@@ -2134,6 +2204,7 @@ fn p2p_only_never_dials_relay_and_tcp_relay_never_upgrades_to_p2p() {
         prefer_hardware: false,
         clipboard_enabled: false,
         audio_enabled: false,
+        mtls_config: Some(common::host_mtls_bundle()),
         ..UiHostConfig::default()
     })
     .unwrap();
@@ -2157,11 +2228,12 @@ fn p2p_only_never_dials_relay_and_tcp_relay_never_upgrades_to_p2p() {
         clipboard_enabled: false,
         audio_enabled: false,
         connection_mode: ConnectionMode::TcpRelay,
+        mtls_config: Some(common::client_mtls_bundle()),
         relay_grant: Some(ConnectGrant {
             session_id: "sess-tcp-relay-only".to_string(),
             relay_addr: relay_addr.to_string(),
             relay_token: token,
-            target_id: "123456789".to_string(),
+            target_id: common::TEST_HOST_DID.to_string(),
             peer_public_addr: Some(format!("127.0.0.1:{udp_trap_port}")),
             ..ConnectGrant::default()
         }),
@@ -2206,22 +2278,28 @@ fn p2p_winner_cancels_host_relay_dial_preserving_initial_token() {
     let cancelled_before_ack = Arc::new(AtomicBool::new(false));
     let saw_dial_bg = Arc::clone(&saw_dial);
     let cancel_bg = Arc::clone(&cancelled_before_ack);
+    let relay_tls_cfg = common::mtls_relay_server_config();
     let relay_jh = thread::spawn(move || {
         listener.set_nonblocking(true).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            if let Ok((mut stream, _)) = listener.accept() {
+            if let Ok((stream, _)) = listener.accept() {
+                let _ = stream.set_nonblocking(false);
                 stream
-                    .set_read_timeout(Some(Duration::from_millis(800)))
+                    .set_read_timeout(Some(Duration::from_millis(2000)))
                     .unwrap();
+                let conn = rustls::ServerConnection::new(Arc::clone(&relay_tls_cfg)).unwrap();
+                let mut tls = rustls::StreamOwned::new(conn, stream);
                 let mut hdr = [0u8; 29];
-                let _ = stream.read_exact(&mut hdr);
+                if tls.read_exact(&mut hdr).is_err() {
+                    return;
+                }
                 saw_dial_bg.store(true, Ordering::Release);
-                stream.set_nonblocking(true).unwrap();
+                tls.sock.set_nonblocking(true).unwrap();
                 let wait_end = Instant::now() + Duration::from_secs(3);
                 let mut tmp = [0u8; 1];
                 while Instant::now() < wait_end {
-                    match stream.read(&mut tmp) {
+                    match tls.read(&mut tmp) {
                         Ok(0) => {
                             cancel_bg.store(true, Ordering::Release);
                             return;
@@ -2257,6 +2335,7 @@ fn p2p_winner_cancels_host_relay_dial_preserving_initial_token() {
         prefer_hardware: false,
         clipboard_enabled: false,
         audio_enabled: false,
+        mtls_config: Some(common::host_mtls_bundle()),
         ..UiHostConfig::default()
     })
     .expect("spawn host");
@@ -2301,11 +2380,12 @@ fn p2p_winner_cancels_host_relay_dial_preserving_initial_token() {
         audio_enabled: false,
         force_relay: false,
         connection_mode: ConnectionMode::Auto,
+        mtls_config: Some(common::client_mtls_bundle()),
         relay_grant: Some(ConnectGrant {
             session_id: "sess-p2p-cancels-host-relay".to_string(),
             relay_addr: relay_addr.to_string(),
             relay_token: token,
-            target_id: "123456789".to_string(),
+            target_id: common::TEST_HOST_DID.to_string(),
             peer_public_addr: Some(format!("127.0.0.1:{host_udp_port}")),
             peer_public_addrs: vec![format!("127.0.0.1:{host_udp_port}")],
             local_udp_port: Some(client_udp_port),

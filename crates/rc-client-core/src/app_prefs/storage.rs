@@ -351,6 +351,7 @@ fn sanitize_prefs(prefs: &mut AppPrefs) {
         }
     }
     prefs.shortcut_exceptions = clean_exc;
+    prefs.default_encrypt_connection = true;
 }
 
 /// 从指定路径读取应用偏好设置；文件不存在或内容损坏时回退默认值，并对越界字段自动修正。

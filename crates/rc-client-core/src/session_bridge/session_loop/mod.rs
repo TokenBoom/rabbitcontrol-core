@@ -255,10 +255,11 @@ pub(in crate::session_bridge) fn run_session_thread(
         return Ok(SessionEnd::fatal("用户主动断开"));
     }
 
-    // 严禁静默降级：开启加密连接但缺少 mTLS 证书束时立即拒绝建连。
-    if args.cfg.encrypt_connection && args.cfg.mtls_config.is_none() {
-        return Err(SessionEnd::fatal(
-            "已开启「加密连接 (mTLS)」，但缺少设备证书配置，已拒绝降级连接",
+    // 严禁静默降级：缺少 mTLS 设备证书束时立即按 spec pki.cert_missing 拒绝建连。
+    if args.cfg.mtls_config.is_none() {
+        return Err(SessionEnd::fatal_spec(
+            crate::ui_error::codes::PKI_CERT_MISSING,
+            "missing mtls_config on session startup",
         ));
     }
 

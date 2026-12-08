@@ -5,7 +5,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rc_input::{InputEvent, MouseButton};
-use rc_net::quic::{Identity, QuicEndpoint};
+use rc_net::quic::QuicEndpoint;
 use rc_net::{NetEvent, NetStats, Transport};
 use rc_session::proto::{ByeReason, ControlMessage, SessionParams};
 use rc_session::{
@@ -589,7 +589,6 @@ fn classify_preempted_and_busy_controlled_disable_auto_reconnect() {
 #[test]
 fn session_handle_lan_busy_controlled_and_preempted_emit_structured_disconnected() {
     use rc_net::{NetConfig, NetEvent, Role};
-    use rc_session::dev_cert::{DEV_CERT_PEM, DEV_KEY_PEM};
     use rc_session::proto::{AuthStatus, ByeReason, ControlMessage, HostFlags, Welcome};
 
     fn drain_until_disconnected(t: &mut dyn rc_net::Transport, max_wait: Duration) {
@@ -613,13 +612,15 @@ fn session_handle_lan_busy_controlled_and_preempted_emit_structured_disconnected
         }
     }
 
-    let dev_id = Identity::from_pem(DEV_CERT_PEM, DEV_KEY_PEM).expect("dev id");
+    let host_mtls = crate::test_pki::host_mtls_bundle()
+        .to_quic_mtls_config()
+        .expect("host mtls");
 
     // 1) 直连 LAN 握手返回 Welcome{Rejected, HostFlags::BUSY_CONTROLLED} -> 透出 busy_controlled=true 且禁自动重连
     {
-        let ep = QuicEndpoint::new(
+        let ep = QuicEndpoint::new_mtls(
             &NetConfig::new(Role::Host, "127.0.0.1:0".parse().unwrap()),
-            &dev_id,
+            &host_mtls,
         )
         .expect("busy lan ep");
         let addr = ep.local_addr().expect("busy lan addr");
@@ -653,6 +654,7 @@ fn session_handle_lan_busy_controlled_and_preempted_emit_structured_disconnected
             connect_addr: addr,
             width: 320,
             height: 240,
+            mtls_config: Some(crate::test_pki::client_mtls_bundle()),
             fps: 30,
             bitrate_bps: 1_000_000,
             prefer_hardware: false,
@@ -718,9 +720,9 @@ fn session_handle_lan_busy_controlled_and_preempted_emit_structured_disconnected
 
     // 2) 流式阶段收到被控端 ByeReason::Preempted -> 透出 preempted=true 且禁自动重连
     {
-        let ep = QuicEndpoint::new(
+        let ep = QuicEndpoint::new_mtls(
             &NetConfig::new(Role::Host, "127.0.0.1:0".parse().unwrap()),
-            &dev_id,
+            &host_mtls,
         )
         .expect("preempt ep");
         let addr = ep.local_addr().expect("preempt addr");
@@ -780,6 +782,7 @@ fn session_handle_lan_busy_controlled_and_preempted_emit_structured_disconnected
             connect_addr: addr,
             width: 320,
             height: 240,
+            mtls_config: Some(crate::test_pki::client_mtls_bundle()),
             fps: 30,
             bitrate_bps: 1_000_000,
             prefer_hardware: false,
