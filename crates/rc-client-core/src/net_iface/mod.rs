@@ -21,6 +21,10 @@ use std::process::Command;
 
 use crate::nat::{is_global_unicast_ipv6, NatType};
 
+mod cache;
+#[cfg(test)]
+pub(crate) use cache::global_cache_generation_for_test;
+pub(crate) use cache::{discover_interfaces_cached, invalidate_interface_cache};
 mod dns_bypass;
 pub use dns_bypass::{
     clear_dns_bypass_cache, encode_dns_a_query, parse_dns_a_response,

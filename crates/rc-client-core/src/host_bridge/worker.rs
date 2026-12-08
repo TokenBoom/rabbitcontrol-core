@@ -31,6 +31,25 @@ use super::types::{
     HOST_QUIC_HANDSHAKE_TIMEOUT, RELAY_INCOMING_TTL,
 };
 
+/// LAN 空闲监听期间刷新本机显示器分辨率与最高刷新率能力的节流间隔（3s ≈ 0.33Hz，取代 150ms ≈ 6.6Hz 高频查询）。
+///
+/// 握手完成后 `make_host_pipeline_factory` 会立即实时读取最新显示器规格，此处节流不引入任何功能退化。
+pub(super) const IDLE_DISPLAY_CAPS_REFRESH_INTERVAL: Duration = Duration::from_secs(3);
+
+/// 判定 LAN 空闲监听循环在 `now` 时刻是否应当刷新显示器能力快照。
+///
+/// 首次进入循环或会话结束重回空闲（`last_refresh.is_none()`）以及每满 `interval` 时返回 `true`。
+pub(super) fn should_refresh_idle_display_caps(
+    last_refresh: Option<Instant>,
+    now: Instant,
+    interval: Duration,
+) -> bool {
+    match last_refresh {
+        None => true,
+        Some(prev) => now.saturating_duration_since(prev) >= interval,
+    }
+}
+
 /// 可随时被 `stop_flag` 打断的有界短退避，防止恶意/故障客户端高频触发 accept 错误导致 tight-loop 烧 CPU。
 pub(super) fn sleep_cancelable(duration: Duration, stop_flag: &AtomicBool) {
     let deadline = Instant::now() + duration;
@@ -234,6 +253,7 @@ impl HostWorkerCtx {
 
         // 1) 分片 accept + 握手循环（同时轮询信令下发的入站中继/P2P 会话）。
         let mut consecutive_accept_errors: u32 = 0;
+        let mut last_display_caps_refresh: Option<Instant> = None;
         let accepted = loop {
             if self.stop_flag.load(Ordering::Acquire) {
                 break false;
@@ -283,12 +303,22 @@ impl HostWorkerCtx {
                 self.pending_listening_notify = true;
                 break false;
             }
-            // 每轮 accept 分片前重锚 Pending 墙钟并刷新当前显示器分辨率与物理最高刷新率能力，避免外接屏/分辨率切换后使用陈旧 caps。
+            // 每轮 accept 分片前重锚 Pending 墙钟；显示器能力按 3s 节流刷新（~0.33Hz，取代 150ms ~6.6Hz 轮询）。
+            // `accept_and_handshake_with_timeout_cancelable` 合二为一期间初始 caps 最多有 3s 窗口，
+            // 握手后 `make_host_pipeline_factory` 会立即读取实时显示器规格（零功能退化）。
             if self.opts.prefer_hardware && consecutive_accept_errors == 0 {
-                if let Some(live_res) = host_hardware_display_caps(true) {
-                    host.update_caps_resolution(live_res.width, live_res.height);
+                let now = Instant::now();
+                if should_refresh_idle_display_caps(
+                    last_display_caps_refresh,
+                    now,
+                    IDLE_DISPLAY_CAPS_REFRESH_INTERVAL,
+                ) {
+                    last_display_caps_refresh = Some(now);
+                    if let Some(live_res) = host_hardware_display_caps(true) {
+                        host.update_caps_resolution(live_res.width, live_res.height);
+                    }
+                    host.update_caps_fps(host_hardware_display_max_fps(true, None).unwrap_or(380));
                 }
-                host.update_caps_fps(host_hardware_display_max_fps(true, None).unwrap_or(380));
             }
             clock_anchor.reset_pending();
 

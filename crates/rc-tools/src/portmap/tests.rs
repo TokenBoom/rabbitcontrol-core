@@ -508,7 +508,7 @@ fn listener_loop_backs_off_on_transient_errors_and_recovers_on_ok() {
             let cur = step;
             step += 1;
             match cur {
-                // 0..2: WouldBlock（固定 5ms，不递增退避）
+                // 0..2: 连续 WouldBlock 按温和阶梯退避 5ms -> 10ms（不影响暂时性错误退避状态）
                 0 | 1 => Err(Error::from(ErrorKind::WouldBlock)),
                 // 2..4: Interrupted（立即 continue，不递增退避，不睡眠）
                 2 | 3 => Err(Error::from(ErrorKind::Interrupted)),
@@ -544,12 +544,90 @@ fn listener_loop_backs_off_on_transient_errors_and_recovers_on_ok() {
         recorded_sleeps,
         vec![
             LISTENER_POLL_INTERVAL,
-            LISTENER_POLL_INTERVAL,
+            Duration::from_millis(10),
             Duration::from_millis(20),
             Duration::from_millis(40),
             Duration::from_millis(20),
         ],
-        "recorded sleep sequence must prove fixed WouldBlock poll, zero-sleep Interrupted, exponential backoff, and Ok reset"
+        "recorded sleep sequence must prove stepped WouldBlock poll, zero-sleep Interrupted, exponential backoff, and Ok reset"
+    );
+}
+
+#[test]
+fn accept_poll_interval_steps_5_10_25_50_and_caps_at_50ms() {
+    assert_eq!(LISTENER_POLL_INTERVAL, Duration::from_millis(5));
+    assert_eq!(LISTENER_POLL_MAX_INTERVAL, Duration::from_millis(50));
+
+    let s1 = next_accept_poll_interval(LISTENER_POLL_INTERVAL);
+    assert_eq!(s1, Duration::from_millis(10));
+    let s2 = next_accept_poll_interval(s1);
+    assert_eq!(s2, Duration::from_millis(25));
+    let s3 = next_accept_poll_interval(s2);
+    assert_eq!(s3, Duration::from_millis(50));
+    let s4 = next_accept_poll_interval(s3);
+    assert_eq!(s4, Duration::from_millis(50));
+}
+
+#[test]
+fn listener_loop_would_block_backs_off_gently_and_resets_to_5ms_on_accept() {
+    use std::io::{Error, ErrorKind};
+
+    let (tx, rx) = mpsc::sync_channel::<ClientListenerEvent>(8);
+    let listener_errors = Arc::new(Mutex::new(Vec::<(u64, String)>::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = srv.local_addr().unwrap().port();
+    let _cli = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let (accepted_stream, _) = srv.accept().unwrap();
+    let mut ok_stream = Some(accepted_stream);
+
+    let mut step = 0usize;
+    let mut recorded_sleeps: Vec<Duration> = Vec::new();
+    let stop_for_cb = Arc::clone(&stop);
+
+    run_listener_loop_with_sleeper(
+        || {
+            let cur = step;
+            step += 1;
+            match cur {
+                // 连续 5 次 WouldBlock: 5ms -> 10ms -> 25ms -> 50ms -> 50ms
+                0..=4 => Err(Error::from(ErrorKind::WouldBlock)),
+                // 接入新连接后立刻重置回 5ms
+                5 => Ok(ok_stream.take().unwrap()),
+                // 再次连续 3 次 WouldBlock: 5ms -> 10ms -> 25ms
+                6..=8 => Err(Error::from(ErrorKind::WouldBlock)),
+                _ => {
+                    stop_for_cb.store(true, Ordering::Release);
+                    Err(Error::from(ErrorKind::Interrupted))
+                }
+            }
+        },
+        &tx,
+        &listener_errors,
+        99,
+        &stop,
+        (Duration::from_millis(50), Duration::from_millis(500)),
+        |_stop, dur| recorded_sleeps.push(dur),
+    );
+
+    assert!(listener_errors.lock().unwrap().is_empty());
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        ClientListenerEvent::Accepted { rule_id: 99, .. }
+    ));
+    assert_eq!(
+        recorded_sleeps,
+        vec![
+            Duration::from_millis(5),
+            Duration::from_millis(10),
+            Duration::from_millis(25),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            Duration::from_millis(5),
+            Duration::from_millis(10),
+            Duration::from_millis(25),
+        ]
     );
 }
 

@@ -796,3 +796,57 @@ fn set_stream_forces_pipeline_rebuild_when_display_mode_changes_with_same_stream
     stop_flag.store(true, Ordering::Release);
     driver.join().expect("join driver");
 }
+
+#[test]
+fn idle_display_caps_refresh_throttles_to_three_seconds_and_resets_after_session() {
+    assert_eq!(IDLE_DISPLAY_CAPS_REFRESH_INTERVAL, Duration::from_secs(3));
+
+    let t0 = Instant::now();
+    // 1) 首次进入空闲循环（None）立即刷新。
+    assert!(should_refresh_idle_display_caps(
+        None,
+        t0,
+        IDLE_DISPLAY_CAPS_REFRESH_INTERVAL
+    ));
+
+    // 2) 间隔未满 3s 时全部节流跳过，满 3s 边界立即放行。
+    assert!(!should_refresh_idle_display_caps(
+        Some(t0),
+        t0,
+        IDLE_DISPLAY_CAPS_REFRESH_INTERVAL
+    ));
+    assert!(!should_refresh_idle_display_caps(
+        Some(t0),
+        t0 + HOST_ACCEPT_SLICE,
+        IDLE_DISPLAY_CAPS_REFRESH_INTERVAL
+    ));
+    assert!(!should_refresh_idle_display_caps(
+        Some(t0),
+        t0 + Duration::from_millis(2_999),
+        IDLE_DISPLAY_CAPS_REFRESH_INTERVAL
+    ));
+    assert!(should_refresh_idle_display_caps(
+        Some(t0),
+        t0 + Duration::from_secs(3),
+        IDLE_DISPLAY_CAPS_REFRESH_INTERVAL
+    ));
+
+    // 3) 模拟 9 秒内 61 次 150ms accept 分片：仅在 t=0s/3s/6s/9s 刷新 4 次（~0.33Hz）。
+    let mut last_refresh: Option<Instant> = None;
+    let mut refresh_count = 0usize;
+    for tick in 0..=60u32 {
+        let now = t0 + HOST_ACCEPT_SLICE * tick;
+        if should_refresh_idle_display_caps(last_refresh, now, IDLE_DISPLAY_CAPS_REFRESH_INTERVAL) {
+            last_refresh = Some(now);
+            refresh_count += 1;
+        }
+    }
+    assert_eq!(refresh_count, 4);
+
+    // 4) 会话结束后重回空闲（last_refresh 重置为 None）立刻刷新，不受旧节流窗口阻塞。
+    assert!(should_refresh_idle_display_caps(
+        None,
+        t0 + Duration::from_millis(9_050),
+        IDLE_DISPLAY_CAPS_REFRESH_INTERVAL
+    ));
+}

@@ -153,4 +153,7 @@ pub(super) use super::types::{
     RELAY_QUEUE_LOW_BYTES, RELAY_RAMP_INTERVAL, SWITCH_SIGNAL_PROTECT_WINDOW, TEMP_CODE_LEN,
     TOOL_PERMISSION_DENIED_THROTTLE,
 };
-pub(super) use super::worker::{accept_error_backoff, run_host_worker, sleep_cancelable};
+pub(super) use super::worker::{
+    accept_error_backoff, run_host_worker, should_refresh_idle_display_caps, sleep_cancelable,
+    IDLE_DISPLAY_CAPS_REFRESH_INTERVAL,
+};

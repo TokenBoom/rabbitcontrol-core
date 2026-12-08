@@ -713,3 +713,19 @@ fn platform_mdns_concurrent_clear_and_refresh_keeps_latest_generation_active() {
         Some("10.0.0.2:9901".parse().unwrap())
     );
 }
+
+#[test]
+fn clear_and_refresh_invalidates_shared_net_iface_cache() {
+    let handle = LanDiscoveryHandle::spawn_with_config(
+        0xCAFE_BABE_0001,
+        "CacheInvalidationHost".to_string(),
+        LanDiscoveryConfig::passive_only(),
+    );
+    let gen_before = crate::net_iface::global_cache_generation_for_test();
+    handle.clear_and_refresh();
+    let gen_after = crate::net_iface::global_cache_generation_for_test();
+    assert!(
+        gen_after > gen_before,
+        "clear_and_refresh must invalidate shared net_iface cache (before={gen_before}, after={gen_after})"
+    );
+}

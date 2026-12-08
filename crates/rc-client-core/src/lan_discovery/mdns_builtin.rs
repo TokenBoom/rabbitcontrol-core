@@ -785,9 +785,9 @@ impl Drop for BuiltinMdnsHandle {
 }
 
 /// 单次网卡快照同时派生 `(LocalInterfaceIps, v4_multicast_ifaces, v6_multicast_ifaces)`，
-/// 避免每 5s 周期内重复派生 OS 子进程并保证三份视图一致。
+/// 并与 `multicast.rs` 共享 2s 短 TTL 网卡缓存，避免双线程每 5s 周期内重复派生 OS 子进程并保证三份视图一致。
 fn sample_local_network_state() -> (LocalInterfaceIps, Vec<Ipv4Addr>, Vec<u32>) {
-    let snap = crate::net_iface::discover_interfaces();
+    let snap = crate::net_iface::discover_interfaces_cached(super::LAN_IFACE_CACHE_TTL);
     let v4_ifaces = active_multicast_ipv4s_from_snapshot(&snap);
     let v6_ifaces = active_multicast_v6_ifaces_from_snapshot(&snap);
     let mut ips = detect_local_interface_ips_from_snapshot(&snap, &[]);

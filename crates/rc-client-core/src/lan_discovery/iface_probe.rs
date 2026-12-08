@@ -5,6 +5,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
 #[cfg(target_os = "macos")]
 use std::process::Command;
+use std::time::Duration;
 
 /// 默认路由探测目标（RFC 5737 TEST-NET-1 与公共路由），用于兜底探测本机出向局域网 IPv4。
 const DEFAULT_ROUTE_PROBE_TARGETS: [SocketAddrV4; 2] = [
@@ -273,9 +274,10 @@ pub(crate) fn active_multicast_ipv4s_from_snapshot(
     out
 }
 
-/// 枚举本机适合执行多播收发的活跃物理局域网 IPv4 列表（过滤代理 Fake-IP TUN 与容器/虚拟机桥接）。
-pub(crate) fn active_multicast_ipv4s() -> Vec<Ipv4Addr> {
-    let snap = crate::net_iface::discover_interfaces();
+/// 枚举本机适合执行多播收发的活跃物理局域网 IPv4 列表（过滤代理 Fake-IP TUN 与容器/虚拟机桥接，
+/// 经 `lan_discovery` 内部短 TTL 缓存与内置 mDNS 线程共享网卡快照）。
+pub(crate) fn active_multicast_ipv4s(max_age: Duration) -> Vec<Ipv4Addr> {
+    let snap = crate::net_iface::discover_interfaces_cached(max_age);
     active_multicast_ipv4s_from_snapshot(&snap)
 }
 

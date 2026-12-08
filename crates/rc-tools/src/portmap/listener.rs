@@ -11,6 +11,19 @@ use super::wire::PortMapRuleSnapshot;
 
 pub(super) const ACCEPT_BACKOFF_INITIAL: Duration = Duration::from_millis(50);
 pub(super) const ACCEPT_BACKOFF_MAX: Duration = Duration::from_millis(500);
+pub(super) const LISTENER_POLL_MAX_INTERVAL: Duration = Duration::from_millis(50);
+
+/// 非阻塞 `accept()` 连续收到 `WouldBlock` 时的温和阶梯退避：`5ms → 10ms → 25ms → 50ms`。
+pub(super) const fn next_accept_poll_interval(current: Duration) -> Duration {
+    let ms = current.as_millis();
+    if ms < 10 {
+        Duration::from_millis(10)
+    } else if ms < 25 {
+        Duration::from_millis(25)
+    } else {
+        LISTENER_POLL_MAX_INTERVAL
+    }
+}
 
 pub(super) enum ClientListenerEvent {
     Accepted { rule_id: u64, stream: TcpStream },
@@ -171,7 +184,7 @@ pub(super) fn sleep_cancellable(stop: &AtomicBool, duration: Duration) {
             break;
         }
         let remaining = deadline.saturating_duration_since(now);
-        thread::sleep(remaining.min(LISTENER_POLL_INTERVAL));
+        thread::sleep(remaining.min(LISTENER_POLL_MAX_INTERVAL));
     }
 }
 
@@ -223,17 +236,20 @@ pub(super) fn run_listener_loop_with_sleeper<F, S>(
 {
     let (initial_backoff, max_backoff) = backoff_range;
     let mut current_backoff = initial_backoff;
+    let mut current_poll_interval = LISTENER_POLL_INTERVAL;
     while !stop.load(Ordering::Acquire) {
         match accept_fn() {
             Ok(stream) => {
                 current_backoff = initial_backoff;
+                current_poll_interval = LISTENER_POLL_INTERVAL;
                 let _ = stream.set_nodelay(true);
                 if !send_cancellable(tx, ClientListenerEvent::Accepted { rule_id, stream }, stop) {
                     break;
                 }
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                sleep_fn(stop, LISTENER_POLL_INTERVAL);
+                sleep_fn(stop, current_poll_interval);
+                current_poll_interval = next_accept_poll_interval(current_poll_interval);
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => {
                 continue;

@@ -31,8 +31,9 @@ pub use wire::{
 use host::{HostConn, HostWorkerEvent};
 #[cfg(test)]
 use listener::{
-    is_transient_accept_error, run_listener_loop_with_backoff, run_listener_loop_with_sleeper,
-    ClientConn, ClientConnEvent, ClientConnState, ClientListenerEvent,
+    is_transient_accept_error, next_accept_poll_interval, run_listener_loop_with_backoff,
+    run_listener_loop_with_sleeper, ClientConn, ClientConnEvent, ClientConnState,
+    ClientListenerEvent, LISTENER_POLL_MAX_INTERVAL,
 };
 #[cfg(test)]
 use tunnel::{send_cancellable, SendWindow, WorkerCountGuard, LISTENER_POLL_INTERVAL};

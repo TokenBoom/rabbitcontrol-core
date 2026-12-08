@@ -19,7 +19,7 @@ use super::beacon::{
     DEFAULT_PEER_TTL_MS, MULTICAST_ADDR, MULTICAST_PORT,
 };
 use super::iface_probe::{active_multicast_ipv4s, detect_local_lan_ipv4};
-use super::DiscoveryShared;
+use super::{DiscoveryShared, LAN_IFACE_CACHE_TTL};
 
 /// 默认信标广播周期。
 const BROADCAST_INTERVAL: Duration = Duration::from_millis(1_500);
@@ -77,7 +77,7 @@ impl DiscoverySocket {
     /// 绑定多播套接字：通过 `socket2` 开启 `SO_REUSEADDR`（Unix 下同时开启 `SO_REUSEPORT`）
     /// 后绑定 `0.0.0.0:19999` 收发双向；绑定失败时降级为临时端口只发送（U-M3 / U-M4）。
     pub(super) fn bind() -> Option<Self> {
-        let active_ifaces = active_multicast_ipv4s();
+        let active_ifaces = active_multicast_ipv4s(LAN_IFACE_CACHE_TTL);
         let lan_iface = active_ifaces
             .first()
             .copied()
@@ -132,7 +132,7 @@ impl DiscoverySocket {
 
     /// 按需或强制（切网/唤醒触发）重新探测出向网卡并重加多播组。
     fn refresh_multicast_iface_inner(&mut self, force: bool) {
-        let current_ifaces = active_multicast_ipv4s();
+        let current_ifaces = active_multicast_ipv4s(LAN_IFACE_CACHE_TTL);
         let current_lan = current_ifaces
             .first()
             .copied()

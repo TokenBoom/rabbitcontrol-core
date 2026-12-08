@@ -853,3 +853,235 @@ fn ula_ipv6_splits_cleanly_from_gua_without_leaking_into_wan_local_interface() {
         ]
     );
 }
+
+fn synthetic_snapshot(tag: &str, ip: Ipv4Addr) -> InterfaceSnapshot {
+    build_interface_snapshot(
+        vec![NetworkInterface {
+            name: tag.to_string(),
+            index: Some(1),
+            kind: InterfaceKind::Physical,
+            ipv4s: vec![ip],
+            global_ipv6s: Vec::new(),
+            ula_ipv6s: Vec::new(),
+        }],
+        Some(IpAddr::V4(ip)),
+    )
+}
+
+#[test]
+fn interface_cache_reuses_snapshot_within_ttl_and_refreshes_after_expiry() {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    let cache = cache::InterfaceCache::new();
+    let t0 = Instant::now();
+    let now = Cell::new(t0);
+    let calls = AtomicUsize::new(0);
+    let ttl = Duration::from_secs(2);
+
+    let first = cache.get_or_refresh_with(
+        ttl,
+        || now.get(),
+        || {
+            let n = calls.fetch_add(1, Ordering::AcqRel) + 1;
+            synthetic_snapshot("en0", Ipv4Addr::new(192, 168, 1, n as u8))
+        },
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+    assert_eq!(
+        first.interfaces[0].ipv4s,
+        vec![Ipv4Addr::new(192, 168, 1, 1)]
+    );
+
+    // TTL 内多次读取共享同一快照，不触发重新枚举。
+    now.set(t0 + Duration::from_millis(1_000));
+    let hit_mid = cache.get_or_refresh_with(
+        ttl,
+        || now.get(),
+        || {
+            calls.fetch_add(1, Ordering::AcqRel);
+            synthetic_snapshot("en0", Ipv4Addr::new(192, 168, 1, 99))
+        },
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+    assert_eq!(hit_mid, first);
+
+    now.set(t0 + Duration::from_millis(1_999));
+    let hit_edge = cache.get_or_refresh_with(
+        ttl,
+        || now.get(),
+        || {
+            calls.fetch_add(1, Ordering::AcqRel);
+            synthetic_snapshot("en0", Ipv4Addr::new(192, 168, 1, 99))
+        },
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+    assert_eq!(hit_edge, first);
+
+    // 到达 TTL 边界后重新枚举并刷新缓存。
+    now.set(t0 + Duration::from_secs(2));
+    let refreshed = cache.get_or_refresh_with(
+        ttl,
+        || now.get(),
+        || {
+            let n = calls.fetch_add(1, Ordering::AcqRel) + 1;
+            synthetic_snapshot("en0", Ipv4Addr::new(192, 168, 1, n as u8))
+        },
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 2);
+    assert_eq!(
+        refreshed.interfaces[0].ipv4s,
+        vec![Ipv4Addr::new(192, 168, 1, 2)]
+    );
+
+    // max_age == 0 直接透传不命中缓存。
+    now.set(t0 + Duration::from_millis(2_100));
+    let uncached = cache.get_or_refresh_with(
+        Duration::ZERO,
+        || now.get(),
+        || {
+            let n = calls.fetch_add(1, Ordering::AcqRel) + 1;
+            synthetic_snapshot("en0", Ipv4Addr::new(192, 168, 1, n as u8))
+        },
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 3);
+    assert_eq!(
+        uncached.interfaces[0].ipv4s,
+        vec![Ipv4Addr::new(192, 168, 1, 3)]
+    );
+}
+
+#[test]
+fn interface_cache_invalidate_forces_immediate_refresh() {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    let cache = cache::InterfaceCache::new();
+    let t0 = Instant::now();
+    let now = Cell::new(t0);
+    let calls = AtomicUsize::new(0);
+    let ttl = Duration::from_secs(2);
+
+    let s1 = cache.get_or_refresh_with(
+        ttl,
+        || now.get(),
+        || {
+            let n = calls.fetch_add(1, Ordering::AcqRel) + 1;
+            synthetic_snapshot("en0", Ipv4Addr::new(10, 0, 0, n as u8))
+        },
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+
+    now.set(t0 + Duration::from_millis(100));
+    cache.invalidate();
+
+    let s2 = cache.get_or_refresh_with(
+        ttl,
+        || now.get(),
+        || {
+            let n = calls.fetch_add(1, Ordering::AcqRel) + 1;
+            synthetic_snapshot("en0", Ipv4Addr::new(10, 0, 0, n as u8))
+        },
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 2);
+    assert_ne!(s1, s2);
+    assert_eq!(s2.interfaces[0].ipv4s, vec![Ipv4Addr::new(10, 0, 0, 2)]);
+}
+
+#[test]
+fn interface_cache_concurrent_invalidate_prevents_stale_backfill() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let cache = Arc::new(cache::InterfaceCache::new());
+    let t0 = Instant::now();
+    let ttl = Duration::from_secs(2);
+
+    // 场景 A：枚举期间触发 invalidate，旧枚举完成后绝不回填脏缓存。
+    let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+    let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+    let cache_w1 = Arc::clone(&cache);
+    let worker1 = thread::spawn(move || {
+        cache_w1.get_or_refresh_with(
+            ttl,
+            || t0,
+            || {
+                let _ = entered_tx.send(());
+                release_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("release worker1");
+                synthetic_snapshot("stale", Ipv4Addr::new(192, 168, 99, 1))
+            },
+        )
+    });
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker1 entered discover");
+    // 枚举期间锁已释放，主线程 invalidate 不得阻塞。
+    let gen_before = cache.generation();
+    cache.invalidate();
+    assert_eq!(cache.generation(), gen_before + 1);
+    let _ = release_tx.send(());
+
+    let w1_snap = worker1.join().expect("join worker1");
+    assert_eq!(w1_snap.interfaces[0].name, "stale");
+
+    // 随后读取必须触发新枚举，不能命中 stale。
+    let calls = AtomicUsize::new(0);
+    let after_invalidate = cache.get_or_refresh_with(
+        ttl,
+        || t0,
+        || {
+            calls.fetch_add(1, Ordering::AcqRel);
+            synthetic_snapshot("fresh-a", Ipv4Addr::new(192, 168, 10, 1))
+        },
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+    assert_eq!(after_invalidate.interfaces[0].name, "fresh-a");
+
+    // 场景 B：枚举期间 invalidate 且已有新代次写入 fresh-b，旧枚举完成后绝不覆盖 fresh-b。
+    cache.invalidate();
+    let (entered2_tx, entered2_rx) = mpsc::sync_channel::<()>(1);
+    let (release2_tx, release2_rx) = mpsc::sync_channel::<()>(1);
+    let cache_w2 = Arc::clone(&cache);
+    let worker2 = thread::spawn(move || {
+        cache_w2.get_or_refresh_with(
+            ttl,
+            || t0,
+            || {
+                let _ = entered2_tx.send(());
+                release2_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("release worker2");
+                synthetic_snapshot("stale-b", Ipv4Addr::new(192, 168, 99, 2))
+            },
+        )
+    });
+
+    entered2_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker2 entered discover");
+    cache.invalidate();
+    let fresh_b = cache.get_or_refresh_with(
+        ttl,
+        || t0,
+        || synthetic_snapshot("fresh-b", Ipv4Addr::new(192, 168, 10, 2)),
+    );
+    assert_eq!(fresh_b.interfaces[0].name, "fresh-b");
+
+    let _ = release2_tx.send(());
+    let _ = worker2.join().expect("join worker2");
+
+    // 缓存仍必须保留 fresh-b，且零重复枚举。
+    let cached_after_w2 = cache.get_or_refresh_with(
+        ttl,
+        || t0,
+        || panic!("cache must still hold fresh-b and not re-discover"),
+    );
+    assert_eq!(cached_after_w2, fresh_b);
+}

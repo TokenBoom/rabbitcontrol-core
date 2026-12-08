@@ -20,7 +20,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 mod beacon;
 mod iface_probe;
@@ -32,6 +32,9 @@ mod peer_table;
 
 /// 当前信标协议版本（同时由 `scripts/build-release-manifest.py` 直接读取）。
 pub const BEACON_VERSION: u8 = 1;
+
+/// 局域网后台发现双线程（内置 mDNS 与 `RCBC` 组播 5s 周期复检）共享网卡快照缓存的短 TTL。
+pub(super) const LAN_IFACE_CACHE_TTL: Duration = Duration::from_secs(2);
 
 pub use beacon::{
     decode_beacon, encode_beacon, encode_beacon_query, is_beacon_query, Beacon, BEACON_HEADER_LEN,
@@ -416,6 +419,7 @@ impl LanDiscoveryHandle {
             .mdns_sync_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        crate::net_iface::invalidate_interface_cache();
         let next_gen = self.shared.refresh_gen.fetch_add(1, Ordering::AcqRel) + 1;
         {
             self.shared
