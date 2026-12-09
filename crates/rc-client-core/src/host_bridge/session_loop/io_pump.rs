@@ -317,6 +317,7 @@ impl SessionLoopCtx<'_> {
                     id,
                     ok: false,
                     error: Some(HOST_FILE_IN_OVERFLOW_REASON.to_string()),
+                    final_name: None,
                 }
             } else {
                 FileWireMsg::CancelTransfer { id }

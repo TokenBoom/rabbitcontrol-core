@@ -3,8 +3,79 @@ use std::time::Duration;
 
 use super::*;
 
-#[path = "tests_mdns.rs"]
-mod tests_mdns;
+#[path = "mdns_tests.rs"]
+mod mdns_tests;
+
+fn parse_macos_ifconfig_output(stdout: &str) -> LocalInterfaceIps {
+    let ifaces = crate::net_iface::parse_macos_ifconfig_verbose(stdout);
+    let snap = crate::net_iface::build_interface_snapshot(ifaces, None);
+    let (ipv4s, global_ipv6s) = crate::net_iface::rank_candidate_ips(&snap, &[], &[]);
+    let ula_ipv6s = crate::net_iface::rank_candidate_ula_ipv6s(&snap, &[]);
+    LocalInterfaceIps {
+        ipv4s,
+        global_ipv6s,
+        ula_ipv6s,
+    }
+}
+
+fn parse_linux_ip_addr_show(stdout: &str) -> LocalInterfaceIps {
+    let ifaces = crate::net_iface::parse_linux_ip_addr_show(stdout, None);
+    let snap = crate::net_iface::build_interface_snapshot(ifaces, None);
+    let (ipv4s, global_ipv6s) = crate::net_iface::rank_candidate_ips(&snap, &[], &[]);
+    let ula_ipv6s = crate::net_iface::rank_candidate_ula_ipv6s(&snap, &[]);
+    LocalInterfaceIps {
+        ipv4s,
+        global_ipv6s,
+        ula_ipv6s,
+    }
+}
+
+fn parse_proc_if_inet6(content: &str) -> Vec<Ipv6Addr> {
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 6 {
+            continue;
+        }
+        let hex = cols[0].trim();
+        let ifname = cols[5].trim();
+        if hex.len() != 32 || ifname == "lo" {
+            continue;
+        }
+        let flags = u8::from_str_radix(cols[4], 16).unwrap_or(0);
+        if (flags & 0x20) != 0 {
+            continue;
+        }
+        let mut raw = [0u8; 16];
+        let mut ok = true;
+        for (i, byte_slot) in raw.iter_mut().enumerate() {
+            let start = i * 2;
+            match u8::from_str_radix(&hex[start..start + 2], 16) {
+                Ok(b) => *byte_slot = b,
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            super::iface_probe::push_unique_global_v6(&mut out, Ipv6Addr::from(raw));
+        }
+    }
+    out
+}
+
+fn parse_windows_ipconfig_output(stdout: &str) -> LocalInterfaceIps {
+    let ifaces = crate::net_iface::parse_windows_ipconfig(stdout);
+    let snap = crate::net_iface::build_interface_snapshot(ifaces, None);
+    let (ipv4s, global_ipv6s) = crate::net_iface::rank_candidate_ips(&snap, &[], &[]);
+    let ula_ipv6s = crate::net_iface::rank_candidate_ula_ipv6s(&snap, &[]);
+    LocalInterfaceIps {
+        ipv4s,
+        global_ipv6s,
+        ula_ipv6s,
+    }
+}
 
 #[test]
 fn beacon_roundtrip_and_truncation() {

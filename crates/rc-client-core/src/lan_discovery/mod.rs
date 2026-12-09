@@ -64,11 +64,6 @@ use mdns_builtin::BuiltinMdnsHandle;
 use multicast::run_discovery_loop;
 
 #[cfg(test)]
-use iface_probe::{
-    parse_linux_ip_addr_show, parse_macos_ifconfig_output, parse_proc_if_inet6,
-    parse_windows_ipconfig_output,
-};
-#[cfg(test)]
 use multicast::DiscoverySocket;
 
 /// 局域网发现句柄运行配置。

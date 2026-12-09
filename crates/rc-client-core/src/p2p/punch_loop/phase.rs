@@ -121,7 +121,7 @@ fn rotate_birthday_aux_in_place(
         ctx.candidates.outbound_interface.as_ref(),
         ctx.role,
         &ctx.candidates.session_id,
-        ctx.candidates.punch_secret.as_deref(),
+        ctx.punch_secret,
         ctx.deadline,
         ctx.cancel,
     );

@@ -14,6 +14,42 @@ use rc_net::{NetEvent, Transport};
 use super::transport::TcpRelayTransport;
 use super::types::REPLY_OK;
 
+impl super::queues::EnqueueOutcome {
+    pub(super) const fn is_accepted(self) -> bool {
+        matches!(self, Self::Accepted)
+    }
+}
+
+impl super::queues::TxQueue {
+    pub(super) fn pop_next(&self) -> Option<Vec<u8>> {
+        use std::sync::atomic::Ordering;
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(frame) = guard.urgent.pop_front() {
+                return Some(frame);
+            }
+            if let Some(frame) = guard.reliable.pop_front() {
+                self.queued_reliable_len
+                    .store(guard.reliable.len(), Ordering::Relaxed);
+                return Some(frame);
+            }
+            if let Some(item) = guard.datagram.pop_front() {
+                guard.sub_datagram_accounting(item.layer_id, item.frame.len(), item.is_idr);
+                self.sync_atomic_bytes(&guard);
+                return Some(item.frame);
+            }
+            if guard.flush_needed {
+                guard.flush_needed = false;
+                continue;
+            }
+            if guard.closed {
+                return None;
+            }
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
 /// 本地模拟 `RCR1` 中继服务器：验证双方握手令牌与角色，回复 `0x00` 后双向透明转发。
 pub(super) fn spawn_mock_relay_pair_server(expected_token: String) -> (SocketAddr, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

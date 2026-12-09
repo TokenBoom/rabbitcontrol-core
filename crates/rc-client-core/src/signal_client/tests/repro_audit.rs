@@ -87,7 +87,8 @@ fn repro_p1_9_track_b_udp_probe_cross_family_uses_matching_family_addr() {
         enabled: true,
         server_host: "127.0.0.1".to_string(),
         signal_port: hold_port,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: test_tls_ca_pem(),
         ..ServerConfig::default()
     };
     let handle = SignalClientHandle::spawn(cfg, "repro-p1-9".to_string(), Vec::new());

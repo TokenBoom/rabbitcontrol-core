@@ -240,11 +240,7 @@ impl SessionLoopCtx<'_> {
         } else if norm_mode == "off" {
             let was_active = self.hw_cleanup.privacy_active;
             if was_active {
-                #[cfg(test)]
-                let cleared_by_test = self.test_platform.is_some();
-                #[cfg(not(test))]
-                let cleared_by_test = false;
-                if !cleared_by_test {
+                if !self.has_test_platform() {
                     crate::platform::clear_privacy_curtain();
                 }
                 self.hw_cleanup.privacy_active = false;
@@ -282,26 +278,17 @@ impl SessionLoopCtx<'_> {
             } else {
                 norm_preset
             };
+            #[allow(unused_mut)]
+            let mut curtain_ov = None;
             #[cfg(test)]
-            let curtain_res = if let Some(ref tp) = self.test_platform {
-                if tp.privacy_curtain_ok {
-                    Ok(())
-                } else {
-                    Err("mock privacy curtain failed".to_string())
-                }
-            } else {
+            super::super::tests::hooks::fill_privacy_curtain(self, &mut curtain_ov);
+            let curtain_res = curtain_ov.unwrap_or_else(|| {
                 crate::platform::set_privacy_curtain(
                     norm_mode,
                     eff_preset,
                     decoded_custom.as_deref(),
                 )
-            };
-            #[cfg(not(test))]
-            let curtain_res = crate::platform::set_privacy_curtain(
-                norm_mode,
-                eff_preset,
-                decoded_custom.as_deref(),
-            );
+            });
             match curtain_res {
                 Ok(()) => {
                     self.hw_cleanup.privacy_active = true;
@@ -335,11 +322,7 @@ impl SessionLoopCtx<'_> {
                     if reconfig_ok {
                         (norm_mode, eff_preset, true)
                     } else {
-                        #[cfg(test)]
-                        let cleared_by_test = self.test_platform.is_some();
-                        #[cfg(not(test))]
-                        let cleared_by_test = false;
-                        if !cleared_by_test {
+                        if !self.has_test_platform() {
                             crate::platform::clear_privacy_curtain();
                         }
                         self.hw_cleanup.privacy_active = false;
@@ -349,11 +332,7 @@ impl SessionLoopCtx<'_> {
                 Err(err) => {
                     eprintln!("[rc-ui-host] 设置防窥隐私幕布失败: {err}");
                     if self.hw_cleanup.privacy_active {
-                        #[cfg(test)]
-                        let cleared_by_test = self.test_platform.is_some();
-                        #[cfg(not(test))]
-                        let cleared_by_test = false;
-                        if !cleared_by_test {
+                        if !self.has_test_platform() {
                             crate::platform::clear_privacy_curtain();
                         }
                         self.hw_cleanup.privacy_active = false;
@@ -399,14 +378,11 @@ impl SessionLoopCtx<'_> {
         let (eff_muted, supported) = if !self.prefer_hardware {
             (false, false)
         } else {
+            #[allow(unused_mut)]
+            let mut mute_ov = None;
             #[cfg(test)]
-            let mute_res = if let Some(ref tp) = self.test_platform {
-                tp.set_host_muted(muted)
-            } else {
-                crate::platform::set_host_system_muted(muted)
-            };
-            #[cfg(not(test))]
-            let mute_res = crate::platform::set_host_system_muted(muted);
+            super::super::tests::hooks::fill_host_muted(self, muted, &mut mute_ov);
+            let mute_res = mute_ov.unwrap_or_else(|| crate::platform::set_host_system_muted(muted));
             match mute_res {
                 Ok(actual) => {
                     self.hw_cleanup.host_audio_modified = true;
@@ -653,13 +629,12 @@ impl SessionLoopCtx<'_> {
             let next_max_fps = self.query_display_max_fps(next_active);
             let disp_res = Resolution::new(target.width, target.height).to_even();
             let (next_max, next_auto_hidpi, next_display_hidpi) = if target.is_main {
+                #[allow(unused_mut)]
+                let mut bounds_ov = None;
                 #[cfg(test)]
-                let (main_max, next_auto) = match self.media_override {
-                    Some(ref ov) => (
-                        super::super::media_aux::clamp_display_max_res(disp_res, ov.max_res),
-                        ov.auto_hidpi,
-                    ),
-                    None => (
+                super::super::tests::hooks::fill_switch_main_bounds(self, disp_res, &mut bounds_ov);
+                let (main_max, next_auto) = bounds_ov.unwrap_or_else(|| {
+                    (
                         compute_host_display_bounds(
                             self.host,
                             self.prefer_hardware,
@@ -667,18 +642,8 @@ impl SessionLoopCtx<'_> {
                         )
                         .1,
                         self.prefer_hardware && self.hardware_video_active,
-                    ),
-                };
-                #[cfg(not(test))]
-                let (main_max, next_auto) = (
-                    compute_host_display_bounds(
-                        self.host,
-                        self.prefer_hardware,
-                        self.hardware_video_active,
                     )
-                    .1,
-                    self.prefer_hardware && self.hardware_video_active,
-                );
+                });
                 let is_hi = next_auto
                     && main_max.width > disp_res.width
                     && main_max.height > disp_res.height;
@@ -790,24 +755,18 @@ impl SessionLoopCtx<'_> {
         } else {
             1080
         };
+        #[allow(unused_mut)]
+        let mut ov = None;
         #[cfg(test)]
-        let create_res = if let Some(ref tp) = self.test_platform {
-            tp.create_virtual_display(req_w, req_h, hidpi)
-        } else {
-            crate::platform::create_virtual_display(req_w, req_h, hidpi)
-        };
-        #[cfg(not(test))]
-        let create_res = crate::platform::create_virtual_display(req_w, req_h, hidpi);
+        super::super::tests::hooks::fill_create_virtual_display(self, req_w, req_h, hidpi, &mut ov);
+        let create_res =
+            ov.unwrap_or_else(|| crate::platform::create_virtual_display(req_w, req_h, hidpi));
 
         match create_res {
             Ok(vinfo) => {
                 self.hw_cleanup.virtual_display_count =
                     self.hw_cleanup.virtual_display_count.saturating_add(1);
-                #[cfg(test)]
-                let skip_wait = self.test_platform.is_some();
-                #[cfg(not(test))]
-                let skip_wait = false;
-                if !skip_wait {
+                if !self.has_test_platform() {
                     // 等待 WindowServer 将新虚拟屏注册到 CG/SCK 列表。
                     thread::sleep(Duration::from_millis(260));
                 }
@@ -917,14 +876,7 @@ impl SessionLoopCtx<'_> {
                 }
             }
         }
-        #[cfg(test)]
-        let removed = if let Some(ref tp) = self.test_platform {
-            tp.destroy_virtual_display(display_id)
-        } else {
-            crate::platform::destroy_virtual_display(display_id)
-        };
-        #[cfg(not(test))]
-        let removed = crate::platform::destroy_virtual_display(display_id);
+        let removed = self.destroy_session_virtual_display(display_id);
         if was_window_vd {
             self.window_mode.window_virtual_display_id = None;
             self.window_mode.vd_rescue_not_before = None;
@@ -947,33 +899,20 @@ impl SessionLoopCtx<'_> {
         }
         if removed && was_active {
             let next_max_fps = self.query_display_max_fps(None);
+            #[allow(unused_mut)]
+            let mut rm_ov = None;
             #[cfg(test)]
-            let ((main_native, main_max), next_auto_hidpi) = match self.media_override {
-                Some(ref ov) => (
-                    (
-                        ov.native_res,
-                        super::super::media_aux::clamp_display_max_res(ov.native_res, ov.max_res),
-                    ),
-                    ov.auto_hidpi,
-                ),
-                None => (
+            super::super::tests::hooks::fill_remove_vd_main_bounds(self, &mut rm_ov);
+            let ((main_native, main_max), next_auto_hidpi) = rm_ov.unwrap_or_else(|| {
+                (
                     compute_host_display_bounds(
                         self.host,
                         self.prefer_hardware,
                         self.hardware_video_active,
                     ),
                     self.prefer_hardware && self.hardware_video_active,
-                ),
-            };
-            #[cfg(not(test))]
-            let ((main_native, main_max), next_auto_hidpi) = (
-                compute_host_display_bounds(
-                    self.host,
-                    self.prefer_hardware,
-                    self.hardware_video_active,
-                ),
-                self.prefer_hardware && self.hardware_video_active,
-            );
+                )
+            });
             let next_display_hidpi = next_auto_hidpi
                 && main_max.width > main_native.width
                 && main_max.height > main_native.height;

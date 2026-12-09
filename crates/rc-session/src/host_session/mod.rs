@@ -150,7 +150,7 @@ pub struct HostSession {
     sent_unresolved: u64,
     // ── T18：观测计数（host 侧摘要 / 报告的数据源）──
     /// 含关键事件的已注入批数（InputAck `key_batch_seq` 的同一口径，
-    /// 判定用 [`crate::testkit::batch_is_key`]）。
+    /// 判定用 [`rc_input::batch_is_key`]）。
     key_batches_total: u64,
     /// 收到的 IdrRequest 条数（client 侧请求强度的观测点）。
     idr_requests_received_total: u64,
@@ -328,6 +328,7 @@ impl Drop for HostSession {
     fn drop(&mut self) {
         // A8：会话被销毁时撤销任何在途审批（无在途请求时为幂等 no-op）。
         self.cfg.approver.cancel();
+        zeroize::Zeroize::zeroize(&mut self.cfg.auth);
     }
 }
 

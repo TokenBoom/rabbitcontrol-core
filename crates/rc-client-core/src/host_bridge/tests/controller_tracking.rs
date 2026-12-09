@@ -388,9 +388,10 @@ fn host_bridge_legacy_set_media_paused_refreshes_active_controllers_and_signal()
     let (stop_sig_tx, stop_sig_rx) = mpsc::channel::<()>();
 
     let srv_jh = thread::spawn(move || {
-        let (mut conn, _) = listener.accept().expect("accept signal");
-        conn.set_read_timeout(Some(Duration::from_millis(50)))
+        let (tcp, _) = listener.accept().expect("accept signal");
+        tcp.set_read_timeout(Some(Duration::from_secs(3)))
             .expect("set read timeout");
+        let mut conn = crate::test_pki::wrap_server_tls(tcp);
         let reg = read_mock_signal_frame(&mut conn);
         assert_eq!(reg["type"], "register");
         write_mock_signal_frame(
@@ -403,6 +404,9 @@ fn host_bridge_legacy_set_media_paused_refreshes_active_controllers_and_signal()
                 "relay_addr": "127.0.0.1:21117",
             }),
         );
+        conn.sock
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("set short read timeout");
 
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
@@ -453,7 +457,8 @@ fn host_bridge_legacy_set_media_paused_refreshes_active_controllers_and_signal()
         signal_port: signal_addr.port(),
         relay_port: 21117,
         api_port: 21118,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: Some(crate::test_pki::shared_pki().ca_pem.clone()),
         ..ServerConfig::default()
     };
     let sig_arc = Arc::new(crate::signal_client::SignalClientHandle::spawn(
@@ -575,9 +580,10 @@ fn idle_force_disconnect_reconciles_empty_control_state_once_and_ignores_empty()
     let (stop_sig_tx, stop_sig_rx) = mpsc::channel::<()>();
 
     let srv_jh = thread::spawn(move || {
-        let (mut conn, _) = listener.accept().expect("accept signal");
-        conn.set_read_timeout(Some(Duration::from_millis(30)))
+        let (tcp, _) = listener.accept().expect("accept signal");
+        tcp.set_read_timeout(Some(Duration::from_secs(3)))
             .expect("set read timeout");
+        let mut conn = crate::test_pki::wrap_server_tls(tcp);
         let reg = read_mock_signal_frame(&mut conn);
         assert_eq!(reg["type"], "register");
         write_mock_signal_frame(
@@ -590,6 +596,9 @@ fn idle_force_disconnect_reconciles_empty_control_state_once_and_ignores_empty()
                 "relay_addr": "127.0.0.1:21117",
             }),
         );
+        conn.sock
+            .set_read_timeout(Some(Duration::from_millis(30)))
+            .expect("set short read timeout");
 
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
@@ -643,7 +652,8 @@ fn idle_force_disconnect_reconciles_empty_control_state_once_and_ignores_empty()
         signal_port: signal_addr.port(),
         relay_port: 21117,
         api_port: 21118,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: Some(crate::test_pki::shared_pki().ca_pem.clone()),
         ..ServerConfig::default()
     };
     let sig_arc = Arc::new(crate::signal_client::SignalClientHandle::spawn(
@@ -740,9 +750,10 @@ fn host_handle_idle_loop_reconciles_signal_on_force_disconnect() {
     let (stop_sig_tx, stop_sig_rx) = mpsc::channel::<()>();
 
     let srv_jh = thread::spawn(move || {
-        let (mut conn, _) = listener.accept().expect("accept signal");
-        conn.set_read_timeout(Some(Duration::from_millis(30)))
+        let (tcp, _) = listener.accept().expect("accept signal");
+        tcp.set_read_timeout(Some(Duration::from_secs(3)))
             .expect("set read timeout");
+        let mut conn = crate::test_pki::wrap_server_tls(tcp);
         let reg = read_mock_signal_frame(&mut conn);
         assert_eq!(reg["type"], "register");
         write_mock_signal_frame(
@@ -755,6 +766,9 @@ fn host_handle_idle_loop_reconciles_signal_on_force_disconnect() {
                 "relay_addr": "127.0.0.1:21117",
             }),
         );
+        conn.sock
+            .set_read_timeout(Some(Duration::from_millis(30)))
+            .expect("set short read timeout");
 
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
@@ -808,7 +822,8 @@ fn host_handle_idle_loop_reconciles_signal_on_force_disconnect() {
         signal_port: signal_addr.port(),
         relay_port: 21117,
         api_port: 21118,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: Some(crate::test_pki::shared_pki().ca_pem.clone()),
         ..ServerConfig::default()
     };
     let sig_arc = Arc::new(crate::signal_client::SignalClientHandle::spawn(

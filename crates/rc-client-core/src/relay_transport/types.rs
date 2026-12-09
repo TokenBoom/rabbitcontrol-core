@@ -92,6 +92,12 @@ impl fmt::Debug for RelayMtlsConfig {
     }
 }
 
+impl zeroize::Zeroize for RelayMtlsConfig {
+    fn zeroize(&mut self) {
+        self.client_key_pem.zeroize();
+    }
+}
+
 /// 会话层双向 mTLS 证书包与对端身份校验期望（供 LAN / P2P / E2EE 中继复用）。
 #[derive(Clone, PartialEq, Eq)]
 pub struct SessionMtlsBundle {
@@ -119,6 +125,12 @@ impl fmt::Debug for SessionMtlsBundle {
             .field("expected_peer_device_id", &self.expected_peer_device_id)
             .field("expected_peer_user_id", &self.expected_peer_user_id)
             .finish()
+    }
+}
+
+impl zeroize::Zeroize for SessionMtlsBundle {
+    fn zeroize(&mut self) {
+        self.key_pem.zeroize();
     }
 }
 

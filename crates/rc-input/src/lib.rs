@@ -423,6 +423,30 @@ pub trait InputInjector: Send {
     }
 }
 
+/// 批内是否含关键事件：按下/抬起（`MouseButton` / `Key`）、滚轮（`MouseWheel` / `MouseWheelPixel`）
+/// ——即 [`InputEvent::MouseMove`] 与 [`InputEvent::Sync`] 之外的全部。
+///
+/// **共享口径函数**：控制端发送侧与受控端回执侧（`InputAck` `key_batch_seq`）均复用本函数，
+/// 与 [`channel::encode_events_sharded`] 使用同一判定逻辑。
+#[inline]
+pub fn batch_is_key(events: &[InputEvent]) -> bool {
+    events.iter().any(channel::input_event_is_key)
+}
+
+/// 空操作输入注入器：合法实现 [`InputInjector`]，忽略所有输入事件与尺寸设置且永不出错。
+///
+/// 适用于无原生输入注入实现或降级为非硬件后端时的生产兜底，以及无需记录事件的单测场景。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopInjector;
+
+impl InputInjector for NoopInjector {
+    fn inject(&mut self, _events: &[InputEvent]) -> Result<()> {
+        Ok(())
+    }
+
+    fn set_screen_size(&mut self, _w: u32, _h: u32) {}
+}
+
 /// 输入捕获器（控制端）：从本机输入子系统取事件并转成归一化事件。
 pub trait InputCapture: Send {
     /// 取一批就绪事件；最多阻塞 `timeout`，无事件返回空表。

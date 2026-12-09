@@ -285,6 +285,20 @@ pub(super) fn run_host_install_and_report(
         },
         request_id,
     )));
+    if let Err(err) = super::verify::run_registered_update_package_verifier(
+        pkg_path,
+        expected_sha256,
+        target_version,
+    ) {
+        let _ = fs::remove_file(pkg_path);
+        let _ = tx.send(HostWorkerEvent::Outbound(fail_status_msg(
+            request_id,
+            target_version,
+            format!("更新包签名校验失败：{err}"),
+            err,
+        )));
+        return;
+    }
     let res = crate::platform::install_verified_update(pkg_path, expected_sha256, true, true);
     let _ = fs::remove_file(pkg_path);
     match res {

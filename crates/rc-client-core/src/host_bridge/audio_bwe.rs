@@ -26,7 +26,9 @@ fn spawn_audio_capture_init() -> mpsc::Receiver<Box<dyn AudioCapture>> {
     spawn_audio_capture_init_with(rc_audio::create_system_audio_capture)
 }
 
-fn spawn_audio_capture_init_with<F>(creator: F) -> mpsc::Receiver<Box<dyn AudioCapture>>
+pub(in crate::host_bridge) fn spawn_audio_capture_init_with<F>(
+    creator: F,
+) -> mpsc::Receiver<Box<dyn AudioCapture>>
 where
     F: FnOnce() -> Result<Box<dyn AudioCapture>, String> + Send + 'static,
 {
@@ -47,11 +49,6 @@ where
 pub(super) type AudioCaptureCreator =
     Arc<dyn Fn() -> Result<Box<dyn AudioCapture>, String> + Send + Sync>;
 
-/// 单应用音频采集工厂类型（用于单测注入 Process Tap / SCK 替身）。
-#[cfg(test)]
-pub(super) type AppAudioCaptureCreator =
-    Arc<dyn Fn(&AppAudioFilter) -> Result<Box<dyn AudioCapture>, String> + Send + Sync>;
-
 /// 被控端音频采集来源模式：系统混音（默认全屏）、单应用定向采集或关闭。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum HostAudioSourceMode {
@@ -68,16 +65,16 @@ pub(super) enum HostAudioSourceMode {
 /// - 异步初始化失败（如锁屏期无音频流）按有界退避重试；
 /// - 纯工具态且无活跃窗口流（`!has_active_media`）或 `HostAudioSourceMode::Disabled` 时主动停流且禁止拉起自愈。
 pub(super) struct HostAudioManager {
-    enabled: bool,
-    source_mode: HostAudioSourceMode,
+    pub(in crate::host_bridge) enabled: bool,
+    pub(in crate::host_bridge) source_mode: HostAudioSourceMode,
     pub(super) capture: Option<Box<dyn AudioCapture>>,
-    started_at: Option<Instant>,
-    init_rx: Option<mpsc::Receiver<Box<dyn AudioCapture>>>,
+    pub(in crate::host_bridge) started_at: Option<Instant>,
+    pub(in crate::host_bridge) init_rx: Option<mpsc::Receiver<Box<dyn AudioCapture>>>,
     pub(super) retry_at: Option<Instant>,
     pub(super) retry_backoff: Duration,
-    creator: Option<AudioCaptureCreator>,
+    pub(in crate::host_bridge) creator: Option<AudioCaptureCreator>,
     #[cfg(test)]
-    app_creator: Option<AppAudioCaptureCreator>,
+    pub(in crate::host_bridge) app_creator: Option<super::tests::AppAudioCaptureCreator>,
 }
 
 impl HostAudioManager {
@@ -98,35 +95,6 @@ impl HostAudioManager {
             mgr.start_init();
         }
         mgr
-    }
-
-    #[cfg(test)]
-    pub(super) fn with_creator(
-        enabled: bool,
-        initial_capture: Option<Box<dyn AudioCapture>>,
-        creator: AudioCaptureCreator,
-    ) -> Self {
-        let started_at = initial_capture.as_ref().map(|_| Instant::now());
-        let mut mgr = Self {
-            enabled,
-            source_mode: HostAudioSourceMode::SystemMix,
-            capture: initial_capture,
-            started_at,
-            init_rx: None,
-            retry_at: None,
-            retry_backoff: AUDIO_RECOVERY_INITIAL_BACKOFF,
-            creator: Some(creator),
-            app_creator: None,
-        };
-        if enabled && mgr.capture.is_none() {
-            mgr.start_init();
-        }
-        mgr
-    }
-
-    #[cfg(test)]
-    pub(super) fn set_app_creator(&mut self, app_creator: AppAudioCaptureCreator) {
-        self.app_creator = Some(app_creator);
     }
 
     /// 切换音频采集源（系统混音 / 单应用过滤 / 禁用）；仅当源配置实质变更时重建采集器。
@@ -172,13 +140,7 @@ impl HostAudioManager {
         self.capture.is_some()
     }
 
-    /// 返回当前采集源模式只读引用（单测断言用）。
-    #[cfg(test)]
-    pub(super) fn source_mode(&self) -> &HostAudioSourceMode {
-        &self.source_mode
-    }
-
-    fn start_init(&mut self) {
+    pub(in crate::host_bridge) fn start_init(&mut self) {
         if !self.enabled || matches!(self.source_mode, HostAudioSourceMode::Disabled) {
             return;
         }
@@ -193,18 +155,18 @@ impl HostAudioManager {
             },
             HostAudioSourceMode::AppFilter(filter) => {
                 let filter_cloned = filter.clone();
+                #[allow(unused_mut)]
+                let mut custom_rx = None;
                 #[cfg(test)]
-                if let Some(app_factory) = &self.app_creator {
-                    let f = Arc::clone(app_factory);
-                    spawn_audio_capture_init_with(move || f(&filter_cloned))
-                } else {
+                super::tests::try_spawn_test_app_audio(
+                    &self.app_creator,
+                    &filter_cloned,
+                    &mut custom_rx,
+                );
+                custom_rx.unwrap_or_else(|| {
                     spawn_audio_capture_init_with(move || {
                         rc_audio::create_app_audio_capture(&filter_cloned)
                     })
-                }
-                #[cfg(not(test))]
-                spawn_audio_capture_init_with(move || {
-                    rc_audio::create_app_audio_capture(&filter_cloned)
                 })
             }
         };

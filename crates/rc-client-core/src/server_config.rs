@@ -36,7 +36,7 @@ pub const DEFAULT_API_PORT: u16 = 21118;
 const DEVICE_KEY_BYTES: usize = 32;
 
 /// 持久化于本地磁盘的信令/中继服务器配置。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerConfig {
     /// 是否启用信令与中继服务器。
     #[serde(default)]
@@ -53,8 +53,11 @@ pub struct ServerConfig {
     /// HTTP/HTTPS API 端口（默认 `21118`）。
     #[serde(default = "default_api_port")]
     pub api_port: u16,
-    /// 是否默认通过 HTTPS 访问 API 端口（默认 `true`）。
-    #[serde(default = "default_use_https")]
+    /// 是否默认通过 HTTPS 访问 API 端口（全局强制恒为 `true`，反序列化旧配置中的 `false` 亦强制归一为 `true`）。
+    #[serde(
+        default = "default_use_https",
+        deserialize_with = "deserialize_forced_true"
+    )]
     pub use_https: bool,
     /// 锚定的服务器 Root CA SHA-256 指纹（64 位小写十六进制）。
     #[serde(default)]
@@ -89,6 +92,41 @@ fn default_use_https() -> bool {
     true
 }
 
+fn deserialize_forced_true<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ = <bool as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(true)
+}
+
+impl std::fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("enabled", &self.enabled)
+            .field("server_host", &self.server_host)
+            .field("signal_port", &self.signal_port)
+            .field("relay_port", &self.relay_port)
+            .field("api_port", &self.api_port)
+            .field("use_https", &self.use_https)
+            .field("ca_fingerprint_sha256", &self.ca_fingerprint_sha256)
+            .field(
+                "ca_cert_pem_len",
+                &self.ca_cert_pem.as_ref().map(String::len),
+            )
+            .field("server_auth_pubkey_hex", &self.server_auth_pubkey_hex)
+            .field("device_key", &"[REDACTED]")
+            .field("cached_device_id", &self.cached_device_id)
+            .finish()
+    }
+}
+
+impl zeroize::Zeroize for ServerConfig {
+    fn zeroize(&mut self) {
+        self.device_key.zeroize();
+    }
+}
+
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
@@ -108,20 +146,19 @@ impl Default for ServerConfig {
 }
 
 impl ServerConfig {
-    /// 判断服务器配置是否已启用且所有关键端点字段均非空有效。
+    /// 判断服务器配置是否已启用且所有关键端点字段均非空有效（全局强制 HTTPS + Root CA 锚定，#45 #10）。
     pub fn is_configured(&self) -> bool {
         self.enabled
+            && self.use_https
             && !self.server_host.trim().is_empty()
             && self.signal_port > 0
             && self.relay_port > 0
             && self.api_port > 0
-            && (!self.use_https
-                || self
-                    .ca_cert_pem
-                    .as_deref()
-                    .map(str::trim)
-                    .map(|s| !s.is_empty())
-                    .unwrap_or(false))
+            && self
+                .ca_cert_pem
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
     }
 
     /// 返回配置中的信令端点字符串（如 `"172.16.1.2:21116"` 或 `"[::1]:21116"`）；
@@ -154,13 +191,10 @@ impl ServerConfig {
         Some(format_host_port(host, self.api_port))
     }
 
-    /// 返回配置中的 API 基础 URL（如 `"https://172.16.1.2:21118"`）；
+    /// 返回配置中的 API 基础 URL（恒为 `"https://<host>:<port>"`）；
     /// 当 `server_host` 为空或 `api_port == 0` 时返回 `None`。
     pub fn api_base_url(&self) -> Option<String> {
-        self.api_addr().map(|addr| {
-            let scheme = if self.use_https { "https" } else { "http" };
-            format!("{scheme}://{addr}")
-        })
+        self.api_addr().map(|addr| format!("https://{addr}"))
     }
 
     /// 构造一份与当前配置对应的禁用态快照。
@@ -445,12 +479,13 @@ pub fn default_config_path() -> PathBuf {
 
 /// 从指定路径读取服务器配置；文件不存在或内容损坏时回退默认配置（自动生成新 `device_key`）。
 pub fn load_from_path(path: &Path) -> ServerConfig {
-    let Ok(bytes) = fs::read(path) else {
+    let Ok(bytes) = fs::read(path).map(zeroize::Zeroizing::new) else {
         return ServerConfig::default();
     };
     let Ok(mut cfg) = serde_json::from_slice::<ServerConfig>(&bytes) else {
         return ServerConfig::default();
     };
+    cfg.use_https = true;
 
     let trimmed_key = cfg.device_key.trim();
     let key_invalid = trimmed_key.is_empty()
@@ -495,7 +530,12 @@ pub fn load_from_path(path: &Path) -> ServerConfig {
 ///
 /// 会自动创建缺失的父目录；在 Unix 平台上将文件权限收紧为 `0600`（保护 `device_key`）。
 pub fn save_to_path(path: &Path, cfg: &ServerConfig) -> Result<(), String> {
-    let json = serde_json::to_vec_pretty(cfg).map_err(|e| format!("序列化服务器配置失败：{e}"))?;
+    let mut normalized = zeroize::Zeroizing::new(cfg.clone());
+    normalized.use_https = true;
+    let json = zeroize::Zeroizing::new(
+        serde_json::to_vec_pretty(&*normalized)
+            .map_err(|e| format!("序列化服务器配置失败：{e}"))?,
+    );
     crate::config_paths::write_private_file_with_newline(path, &json, true)
 }
 

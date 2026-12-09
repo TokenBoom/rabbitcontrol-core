@@ -4,11 +4,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-#[cfg(test)]
-use rand::rngs::OsRng;
-#[cfg(test)]
-use rand::RngCore;
-
 use crate::nat::{canonicalize_socket_addr, NatProfile, NatType};
 use crate::net_iface::{is_proxy_fake_tun_ipv4, LocalInterface};
 
@@ -252,19 +247,6 @@ pub(super) struct PersistentUdpProbe {
 }
 
 impl PersistentUdpProbe {
-    #[cfg(test)]
-    pub(super) fn bind(target: SocketAddr) -> Option<Self> {
-        Self::bind_with_options(
-            target,
-            "000000000".to_string(),
-            None,
-            None,
-            None,
-            None,
-            Vec::new(),
-        )
-    }
-
     pub(super) fn bind_with_options(
         target: SocketAddr,
         device_id: String,
@@ -371,24 +353,6 @@ impl PersistentUdpProbe {
             || self.alt_target.is_some_and(|a| canon_from == a)
             || self.alt_ip_target.is_some_and(|a| canon_from == a)
             || self.dual_stack_target.is_some_and(|a| canon_from == a)
-    }
-
-    #[cfg(test)]
-    pub(super) fn send_probe(&self, device_id: &str) {
-        let mut nonce = [0u8; 8];
-        OsRng.fill_bytes(&mut nonce);
-        let Some(pkt) = build_probe_bytes_for_mode(device_id, nonce, self.token) else {
-            return;
-        };
-        let guard = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.pause_count > 0 || guard.closed {
-            return;
-        }
-        let socket_is_ipv6 = guard.socket_is_ipv6;
-        if let Some(ref sock) = guard.sock {
-            let dest = normalize_probe_addr_for_socket(self.slot.target, socket_is_ipv6);
-            let _ = sock.send_to(&pkt, dest);
-        }
     }
 
     /// 幂等显式关闭本探针：立刻标记 `closed`、释放底层 UDP 套接字并从全局活跃槽位表摘除，

@@ -606,21 +606,23 @@ pub(crate) fn invoke_outbound_interface_binder(
     iface: &crate::net_iface::LocalInterface,
     is_ipv6: bool,
 ) -> Option<std::io::Result<()>> {
+    #[allow(unused_mut)]
+    let mut ov = None;
     #[cfg(test)]
-    if let Some(res) = tests::try_invoke_test_outbound_interface_binder(sock, iface, is_ipv6) {
-        return Some(res);
-    }
-    OUTBOUND_INTERFACE_BINDER
-        .get()
-        .map(|binder| binder(sock, iface, is_ipv6))
+    tests::fill_outbound_binder(&mut ov, sock, iface, is_ipv6);
+    ov.or_else(|| {
+        OUTBOUND_INTERFACE_BINDER
+            .get()
+            .map(|b| b(sock, iface, is_ipv6))
+    })
 }
 
 pub(crate) fn invoke_interface_discoverer() -> Option<Vec<crate::net_iface::RawNetworkInterface>> {
+    #[allow(unused_mut)]
+    let mut ov = None;
     #[cfg(test)]
-    if let Some(raw) = tests::try_invoke_test_interface_discoverer() {
-        return Some(raw);
-    }
-    INTERFACE_DISCOVERER.get().map(|discoverer| discoverer())
+    tests::fill_interface_discoverer(&mut ov);
+    ov.or_else(|| INTERFACE_DISCOVERER.get().map(|d| d()))
 }
 
 /// 提升当前线程 QoS（未注册钩子时无操作）。
@@ -965,14 +967,16 @@ pub fn primary_mac_address() -> Option<String> {
 
 /// 查询宿主设备静态硬件与系统版本元数据（未注册平台钩子时返回默认空结构体，并自动清洗越界/控制字符）。
 pub fn device_hardware_info() -> DeviceHardwareInfo {
+    #[allow(unused_mut)]
+    let mut ov: Option<DeviceHardwareInfo> = None;
     #[cfg(test)]
-    if let Some(ov) = tests::get_test_device_hardware_info() {
-        return ov.sanitized();
-    }
-    PLATFORM_HOOKS
-        .get()
-        .map(|h| h.device_hardware_info().sanitized())
-        .unwrap_or_default()
+    tests::fill_device_hardware_info(&mut ov);
+    ov.map(|v| v.sanitized()).unwrap_or_else(|| {
+        PLATFORM_HOOKS
+            .get()
+            .map(|h| h.device_hardware_info().sanitized())
+            .unwrap_or_default()
+    })
 }
 
 /// 读取当前宿主桌面系统光标可见性与形状快照（未注册钩子或平台未实现时返回 `None`）。
@@ -985,14 +989,16 @@ pub fn poll_host_cursor_shape() -> Option<HostCursorSnapshot> {
 /// 返回指定显示器（`None` 表示当前活动/主显示器）的真实物理最高刷新率（Hz）。
 /// 未注册钩子、平台未实现或返回 `Some(0)` 时统一返回 `None`，由上层回退默认上限。
 pub fn display_max_refresh_hz(display_id: Option<u32>) -> Option<u32> {
+    #[allow(unused_mut)]
+    let mut ov = None;
     #[cfg(test)]
-    if let Some(hz) = tests::try_get_test_display_max_refresh_hz(display_id) {
-        return hz.filter(|&v| v > 0);
-    }
-    PLATFORM_HOOKS
-        .get()
-        .and_then(|h| h.display_max_refresh_hz(display_id))
-        .filter(|&v| v > 0)
+    tests::fill_display_max_refresh_hz(&mut ov, display_id);
+    ov.unwrap_or_else(|| {
+        PLATFORM_HOOKS
+            .get()
+            .and_then(|h| h.display_max_refresh_hz(display_id))
+    })
+    .filter(|&v| v > 0)
 }
 
 #[cfg(test)]
@@ -1001,8 +1007,4 @@ mod tests;
 
 #[cfg(test)]
 #[allow(unused_imports)]
-pub(crate) use tests::{
-    lock_test_device_hardware_info, set_global_test_outbound_interface_binder,
-    set_test_display_max_refresh_hz, set_test_display_max_refresh_hz_fn,
-    set_test_interface_discoverer, set_test_outbound_interface_binder,
-};
+pub(crate) use tests::*;

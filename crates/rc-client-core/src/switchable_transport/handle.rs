@@ -89,7 +89,7 @@ pub struct SwitchPathEvent {
 }
 
 /// 经 [`super::SwitchableTransport`] 加密隧道传递的运行期控制消息（供 `Relay <-> P2P` 协调候选与 Token）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SwitchControlMsg {
     /// 控制端通知被控端使用初始 `relay_token` 拨号中继以准备 `P2P -> Relay` 无损降级。
@@ -140,6 +140,58 @@ pub enum SwitchControlMsg {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tcp_addrs: Vec<String>,
     },
+}
+
+impl std::fmt::Debug for SwitchControlMsg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UseInitialRelay => f.write_str("UseInitialRelay"),
+            Self::RelayAllocReady { session_id } => f
+                .debug_struct("RelayAllocReady")
+                .field("session_id", session_id)
+                .finish(),
+            Self::P2pReprobeOffer {
+                probe_id,
+                local_udp_port,
+                addrs,
+                nat_type,
+                nat_port_delta,
+                nat_port_range,
+                tcp_addrs,
+                prefer_tcp,
+                ..
+            } => f
+                .debug_struct("P2pReprobeOffer")
+                .field("probe_id", probe_id)
+                .field("local_udp_port", local_udp_port)
+                .field("addrs", addrs)
+                .field("nat_type", nat_type)
+                .field("nat_port_delta", nat_port_delta)
+                .field("nat_port_range", nat_port_range)
+                .field("punch_secret", &"[REDACTED]")
+                .field("tcp_addrs", tcp_addrs)
+                .field("prefer_tcp", prefer_tcp)
+                .finish(),
+            Self::P2pReprobeAnswer {
+                probe_id,
+                local_udp_port,
+                addrs,
+                nat_type,
+                nat_port_delta,
+                nat_port_range,
+                tcp_addrs,
+            } => f
+                .debug_struct("P2pReprobeAnswer")
+                .field("probe_id", probe_id)
+                .field("local_udp_port", local_udp_port)
+                .field("addrs", addrs)
+                .field("nat_type", nat_type)
+                .field("nat_port_delta", nat_port_delta)
+                .field("nat_port_range", nat_port_range)
+                .field("tcp_addrs", tcp_addrs)
+                .finish(),
+        }
+    }
 }
 
 /// 提交给 [`super::SwitchableTransport`] 的候选新传输封装。

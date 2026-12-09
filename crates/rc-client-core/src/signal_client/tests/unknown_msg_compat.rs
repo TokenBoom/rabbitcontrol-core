@@ -106,7 +106,7 @@ fn mock_signal_server_unknown_frames_during_register_and_connected_keep_session_
     let stop_srv_flag = Arc::clone(&stop_srv);
 
     let server_thread = thread::spawn(move || {
-        let mut conn = {
+        let tcp = {
             let deadline = Instant::now() + Duration::from_secs(3);
             loop {
                 match listener.accept() {
@@ -125,9 +125,10 @@ fn mock_signal_server_unknown_frames_during_register_and_connected_keep_session_
                 }
             }
         };
-        conn.set_nonblocking(false).unwrap();
-        let _ = conn.set_nodelay(true);
-        conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        tcp.set_nonblocking(false).unwrap();
+        let _ = tcp.set_nodelay(true);
+        tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut conn = accept_test_tls(tcp);
 
         let reg = read_test_frame(&mut conn);
         assert_eq!(reg["type"], "register");
@@ -200,7 +201,8 @@ fn mock_signal_server_unknown_frames_during_register_and_connected_keep_session_
         server_host: "127.0.0.1".to_string(),
         signal_port: signal_addr.port(),
         relay_port: 21117,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: test_tls_ca_pem(),
         device_key: crate::server_config::generate_device_key(),
         cached_device_id: None,
         ..ServerConfig::default()
@@ -270,8 +272,9 @@ fn handshake_aborts_when_consecutive_unknown_frames_exceed_limit() {
     let signal_addr = listener.local_addr().unwrap();
 
     let server_thread = thread::spawn(move || {
-        let (mut conn, _) = listener.accept().unwrap();
-        let _ = conn.set_nodelay(true);
+        let (tcp, _) = listener.accept().unwrap();
+        let _ = tcp.set_nodelay(true);
+        let mut conn = accept_test_tls(tcp);
         let reg = read_test_frame(&mut conn);
         assert_eq!(reg["type"], "register");
 
@@ -287,7 +290,7 @@ fn handshake_aborts_when_consecutive_unknown_frames_exceed_limit() {
         }
 
         // 客户端应立刻中止握手关闭连接，无需等到 10s HANDSHAKE_TIMEOUT
-        let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = conn.sock.set_read_timeout(Some(Duration::from_secs(2)));
         let mut buf = [0u8; 16];
         let _ = conn.read(&mut buf);
     });
@@ -297,7 +300,8 @@ fn handshake_aborts_when_consecutive_unknown_frames_exceed_limit() {
         server_host: "127.0.0.1".to_string(),
         signal_port: signal_addr.port(),
         relay_port: 21117,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: test_tls_ca_pem(),
         device_key: crate::server_config::generate_device_key(),
         cached_device_id: None,
         ..ServerConfig::default()
@@ -343,4 +347,125 @@ fn handshake_aborts_when_consecutive_unknown_frames_exceed_limit() {
 
     client.stop();
     server_thread.join().unwrap();
+}
+
+#[test]
+fn signal_wire_messages_redact_secrets_in_debug() {
+    let canary = "SIGNAL_WIRE_SECRET_CANARY_987654";
+
+    let out = OutgoingSignalMsg::Register {
+        device_id: Some("604928235".to_string()),
+        device_key: format!("dk-{canary}"),
+        hostname: "h".to_string(),
+        os: "macos".to_string(),
+        app_version: "0.2.75".to_string(),
+        arch: "arm64".to_string(),
+        cpu_model: String::new(),
+        mac_address: String::new(),
+        total_memory_mb: 0,
+        os_version: String::new(),
+        gpu_model: String::new(),
+        device_group: String::new(),
+        lan_addrs: Vec::new(),
+        access_token: Some(format!("jwt-{canary}")),
+        device_pubkey: None,
+        allow_remote_assist: None,
+        allow_remote_control: None,
+        mac_addr: None,
+        wol_enabled: None,
+        nat_type: None,
+        nat_port_delta: None,
+        nat_port_range: None,
+        nat_filtering: None,
+        rcp2_v2: true,
+        tcp_punch: true,
+    };
+    let out_dbg = format!("{out:?}");
+    assert!(
+        !out_dbg.contains(canary),
+        "OutgoingSignalMsg leaked: {out_dbg}"
+    );
+    assert!(out_dbg.contains("[REDACTED]"));
+
+    let inc_reg = IncomingSignalMsg::Registered {
+        device_id: "604928235".to_string(),
+        formatted_id: None,
+        udp_probe_addr: None,
+        udp_probe_alt_addr: None,
+        udp_probe_alt_ip_addr: None,
+        udp_probe_token: Some(format!("utok-{canary}")),
+        relay_addr: None,
+    };
+    let inc_reg_dbg = format!("{inc_reg:?}");
+    assert!(
+        !inc_reg_dbg.contains(canary),
+        "IncomingSignalMsg::Registered leaked: {inc_reg_dbg}"
+    );
+
+    let inc_punch = IncomingSignalMsg::PunchCoord {
+        session_id: "s1".to_string(),
+        role: "client".to_string(),
+        peer_id: "111222333".to_string(),
+        peer_name: None,
+        peer_hostname: None,
+        peer_os: None,
+        peer_public_udp_addr: None,
+        peer_public_udp_addrs: Vec::new(),
+        self_public_udp_addr: None,
+        self_public_udp_addrs: Vec::new(),
+        peer_nat_type: None,
+        peer_nat_port_delta: None,
+        self_nat_port_range: None,
+        peer_nat_port_range: None,
+        peer_nat_filtering: None,
+        peer_lan_addrs: Vec::new(),
+        punch_secret: Some(format!("psec-{canary}")),
+        start_after_ms: None,
+        relay_fallback_after_ms: None,
+        relay_token: format!("rtok-{canary}"),
+        relay_addr: "127.0.0.1:21117".to_string(),
+        owner_grant: None,
+        is_owner_connection: false,
+        takeover: false,
+    };
+    let inc_punch_dbg = format!("{inc_punch:?}");
+    assert!(
+        !inc_punch_dbg.contains(canary),
+        "IncomingSignalMsg::PunchCoord leaked: {inc_punch_dbg}"
+    );
+
+    let inc_relay = IncomingSignalMsg::RelayReady {
+        session_id: "s1".to_string(),
+        role: "client".to_string(),
+        peer_id: "111222333".to_string(),
+        peer_name: None,
+        peer_hostname: None,
+        peer_os: None,
+        relay_token: format!("rtok-{canary}"),
+        relay_addr: "127.0.0.1:21117".to_string(),
+        owner_grant: None,
+        is_owner_connection: false,
+        takeover: false,
+    };
+    let inc_relay_dbg = format!("{inc_relay:?}");
+    assert!(
+        !inc_relay_dbg.contains(canary),
+        "IncomingSignalMsg::RelayReady leaked: {inc_relay_dbg}"
+    );
+
+    let inc_tcp = IncomingSignalMsg::TcpPunchCoord {
+        session_id: "s1".to_string(),
+        role: "client".to_string(),
+        peer_id: "111222333".to_string(),
+        peer_public_tcp_addrs: Vec::new(),
+        peer_lan_tcp_addrs: Vec::new(),
+        punch_secret: format!("tsec-{canary}"),
+        start_after_ms: None,
+        nonce: None,
+    };
+    let inc_tcp_dbg = format!("{inc_tcp:?}");
+    assert!(
+        !inc_tcp_dbg.contains(canary),
+        "IncomingSignalMsg::TcpPunchCoord leaked: {inc_tcp_dbg}"
+    );
 }

@@ -8,7 +8,7 @@
 //! [5]      kind:         u8 (1 = HELLO, 2 = READY, 3 = SELECT)
 //! [6]      role:         u8 (1 = Host, 2 = Client，与 P2pRole 一致)
 //! [7]      flags:        u8 (SELECT: 0x01 = WINNER, 0x00 = LOSER; HELLO/READY 固定 0x00)
-//! [8..16]  session_hash: [u8; 8] = crate::p2p::derive_session_hash(session_id)[0..8]
+//! [8..16]  session_hash: [u8; 8] = derive_rcpt_session_hash(session_id)（与 <= v0.2.74 100% 互通）
 //! [16..24] sender_nonce: [u8; 8]
 //! [24..32] echo_nonce:   [u8; 8] (HELLO 固定 [0; 8]; READY/SELECT 回显对端 sender_nonce)
 //! [32..48] mac_tag:      [u8; 16] = HMAC-SHA256(punch_secret, buf[0..32])[0..16]
@@ -19,7 +19,7 @@ use std::hint::black_box;
 
 use ring::hmac;
 
-use crate::p2p::{derive_session_hash, P2pRole};
+use crate::p2p::P2pRole;
 
 /// `RCPT` 预握手帧魔数（`b"RCPT"`）。
 pub const RCPT_MAGIC: &[u8; 4] = b"RCPT";
@@ -77,7 +77,7 @@ pub struct RcptPacket {
     pub role: P2pRole,
     /// 标志位（`Select` 时仅允许 `0x00` 或 [`RCPT_FLAG_WINNER`]；其余类型固定为 `0x00`）。
     pub flags: u8,
-    /// 8 字节会话哈希（`derive_session_hash(session_id)[..8]`）。
+    /// 8 字节会话哈希（[`derive_rcpt_session_hash`]，整帧受 HMAC-SHA256 保护）。
     pub session_hash: [u8; 8],
     /// 发送方 8 字节随机防重放 nonce。
     pub sender_nonce: [u8; 8],
@@ -152,12 +152,26 @@ const fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
-/// 由 `session_id` 派生 `RCPT` 8 字节会话哈希：取 [`crate::p2p::derive_session_hash`] 前 8 字节。
+fn fnv1a_64_mixed(domain: &[u8], data: &[u8]) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    let mut hash = FNV_OFFSET;
+    for &b in domain.iter().chain(data.iter()) {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash ^= hash >> 30;
+    hash = hash.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    hash ^= hash >> 27;
+    hash = hash.wrapping_mul(0x94d0_49bb_1331_11eb);
+    hash ^ (hash >> 31)
+}
+
+/// 由 `session_id` 派生 `RCPT` 8 字节会话分流标签（位于整帧 HMAC-SHA256 保护范围内，
+/// 内联保留原有域分离 FNV-1a + SplitMix64 派生以确保与 `<= v0.2.74` 100% 线协议互通）。
 pub fn derive_rcpt_session_hash(session_id: &str) -> [u8; 8] {
-    let full = derive_session_hash(session_id);
-    let mut out = [0u8; 8];
-    out.copy_from_slice(&full[..8]);
-    out
+    fnv1a_64_mixed(b"rc-p2p-session-v1-lo:", session_id.as_bytes()).to_be_bytes()
 }
 
 /// 构造并签名 48 字节 `RCPT` 预握手帧。

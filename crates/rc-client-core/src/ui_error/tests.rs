@@ -642,3 +642,41 @@ fn would_block_error_maps_to_network_timeout_ui_error() {
         .as_deref()
         .is_some_and(|d| d.contains("reliable send queue full")));
 }
+
+#[test]
+fn ui_error_sanitizes_ansi_osc_bidi_and_truncates_untrusted_text() {
+    // 1) 剥离 ANSI CSI、OSC(BEL/ST)、BiDi 控制符、将换行转为空格并按 256 字符截断
+    let raw_detail = format!(
+        "\x1b[31mRED\x1b[0m\x1b]0;title\x07\x1b]8;;https://evil\x1b\\link\x1b]8;;\x1b\\\u{202E}spoof\r\nline2\t{}",
+        "汉".repeat(300)
+    );
+    let err = resolve_ui_error(
+        codes::COMMON_UNKNOWN,
+        ErrorPlatform::Generic,
+        &[],
+        None,
+        Some(raw_detail),
+    );
+    let detail = err.detail.as_deref().expect("detail should survive");
+    assert!(!detail.contains('\x1b'));
+    assert!(!detail.contains('\x07'));
+    assert!(!detail.contains('\u{202E}'));
+    assert!(!detail.contains('\r') && !detail.contains('\n') && !detail.contains('\t'));
+    assert!(detail.contains("REDlinkspoof  line2"));
+    assert!(detail.chars().count() <= 256);
+
+    // 2) 纯 ANSI/BiDi/控制符参数必须先脱敏再判空，触发占位符整块清理（绝不渲染空「」）
+    let err_empty_param = resolve_ui_error(
+        codes::TOOL_FORBIDDEN,
+        ErrorPlatform::Generic,
+        &[("tool_name", "\x1b[31m\u{202E}\r\n\t\x00\x1b[0m")],
+        None,
+        Some("\x1b[31m\u{202E}\r\n\x1b[0m".to_string()),
+    );
+    assert!(
+        !err_empty_param.message.contains("「」"),
+        "empty sanitized param must not render empty brackets: {}",
+        err_empty_param.message
+    );
+    assert!(err_empty_param.detail.is_none());
+}

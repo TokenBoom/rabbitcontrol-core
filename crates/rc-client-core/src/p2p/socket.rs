@@ -21,8 +21,6 @@ use super::budget::{
 };
 use super::codec::{map_targets_for_socket, PunchAuthMode};
 use super::strategy::PunchStrategy;
-#[cfg(test)]
-use super::types::MAX_AUX_SOCKETS_HARD_CAP;
 use super::types::{
     LocalUdpPortLease, P2pCandidates, P2pRole, MAX_START_AFTER_MS, PHASE1_DURATION, PHASE2A_END,
     POLL_STEP,
@@ -210,7 +208,7 @@ pub(super) fn spawn_aux_punch_sockets_capped(
     outbound_interface: Option<&LocalInterface>,
     role: P2pRole,
     session_id: &str,
-    punch_secret: Option<&str>,
+    punch_secret: [u8; 16],
     deadline: Instant,
     cancel: &AtomicBool,
 ) -> Vec<AuxPunchSocket> {
@@ -225,7 +223,7 @@ pub(super) fn spawn_aux_punch_sockets_capped(
                 socket,
                 confirmed_peer: None,
                 peer_sender_nonce: None,
-                auth: PunchAuthMode::new(role, session_id, punch_secret),
+                auth: PunchAuthMode::from_secret(role, session_id, punch_secret),
                 sent_probes: 0,
             }),
             // 遇到 EMFILE / ENFILE / 系统端口或出向绑定上限立即停止扩张并保留已绑定 socket 安全探测，绝不 panic。
@@ -233,32 +231,6 @@ pub(super) fn spawn_aux_punch_sockets_capped(
         }
     }
     aux
-}
-
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn spawn_aux_punch_sockets_inner(
-    count: usize,
-    socket_is_ipv6: bool,
-    has_ipv4: bool,
-    outbound_interface: Option<&LocalInterface>,
-    role: P2pRole,
-    session_id: &str,
-    punch_secret: Option<&str>,
-    cancel: &AtomicBool,
-) -> Vec<AuxPunchSocket> {
-    spawn_aux_punch_sockets_capped(
-        count,
-        MAX_AUX_SOCKETS_HARD_CAP,
-        socket_is_ipv6,
-        has_ipv4,
-        outbound_interface,
-        role,
-        session_id,
-        punch_secret,
-        Instant::now() + Duration::from_secs(5),
-        cancel,
-    )
 }
 
 pub(super) fn wait_start_after_delay(

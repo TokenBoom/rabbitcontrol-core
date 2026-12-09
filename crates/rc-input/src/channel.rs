@@ -76,7 +76,7 @@ pub struct EncodedInputShard {
     pub target_window_after: Option<u32>,
 }
 
-/// 判定单条 [`InputEvent`] 是否为关键事件（与 `rc-session::testkit::batch_is_key` 口径严格一致）。
+/// 判定单条 [`InputEvent`] 是否为关键事件（[`crate::batch_is_key`] 的底层实现）。
 #[inline]
 pub(crate) fn input_event_is_key(ev: &InputEvent) -> bool {
     !matches!(ev, InputEvent::MouseMove { .. } | InputEvent::Sync)

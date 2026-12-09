@@ -21,16 +21,16 @@ impl SessionLoopCtx<'_> {
         display_id: Option<u32>,
     ) -> Option<Resolution> {
         let query_id = display_id.or(self.session_main_display_id);
+        #[allow(unused_mut)]
+        let mut ov = None;
         #[cfg(test)]
-        {
-            if let Some(ref tp) = self.test_platform {
-                return tp.native_panel_resolution(query_id);
-            }
-            if self.media_override.is_some() {
-                return None;
-            }
-        }
-        host_hardware_display_native(self.prefer_hardware && self.hardware_video_active, query_id)
+        super::super::tests::hooks::fill_display_native_resolution(self, query_id, &mut ov);
+        ov.unwrap_or_else(|| {
+            host_hardware_display_native(
+                self.prefer_hardware && self.hardware_video_active,
+                query_id,
+            )
+        })
     }
 
     pub(in crate::host_bridge) fn refresh_main_display_panel_snapshot(&mut self) {
@@ -113,59 +113,64 @@ impl SessionLoopCtx<'_> {
         if let Some(hz) = host_hardware_display_max_fps(self.prefer_hardware, display_id) {
             return hz;
         }
+        #[allow(unused_mut)]
+        let mut ov = None;
         #[cfg(test)]
-        if self.test_platform.is_some() {
-            if let Some(hz) = crate::platform::display_max_refresh_hz(display_id) {
-                return hz.clamp(1, 380);
+        super::super::tests::hooks::fill_display_max_fps(self, display_id, &mut ov);
+        ov.unwrap_or_else(|| {
+            if self.prefer_hardware {
+                380
+            } else {
+                self.host.caps().fps.max(1)
             }
-        }
-        if self.prefer_hardware {
-            380
-        } else {
-            self.host.caps().fps.max(1)
-        }
+        })
     }
 
     pub(in crate::host_bridge) fn encode_displays_state(
         &self,
         active_id: Option<u32>,
     ) -> Option<Vec<u8>> {
+        #[allow(unused_mut)]
+        let mut ov = None;
         #[cfg(test)]
-        if let Some(ref tp) = self.test_platform {
-            return super::super::media_aux::encode_host_displays_state_from_list(
-                active_id,
-                tp.list_displays(),
-            );
-        }
-        encode_host_displays_state(active_id)
+        super::super::tests::hooks::fill_encode_displays_state(self, active_id, &mut ov);
+        ov.unwrap_or_else(|| encode_host_displays_state(active_id))
     }
 
     pub(in crate::host_bridge) fn list_session_displays(
         &self,
     ) -> Vec<crate::platform::PlatformDisplayInfo> {
+        #[allow(unused_mut)]
+        let mut ov = None;
         #[cfg(test)]
-        if let Some(ref tp) = self.test_platform {
-            return tp.list_displays();
-        }
-        crate::platform::list_displays()
+        super::super::tests::hooks::fill_list_session_displays(self, &mut ov);
+        ov.unwrap_or_else(crate::platform::list_displays)
     }
 
     pub(in crate::host_bridge) fn current_main_backing(&self) -> Option<Resolution> {
+        #[allow(unused_mut)]
+        let mut ov = None;
         #[cfg(test)]
-        if let Some(ref tp) = self.test_platform {
-            return tp.backing_resolution();
-        }
-        host_hardware_display_backing(true)
+        super::super::tests::hooks::fill_current_main_backing(self, &mut ov);
+        ov.unwrap_or_else(|| host_hardware_display_backing(true))
     }
 
     pub(in crate::host_bridge) fn poll_session_cursor_shape(
         &self,
     ) -> Option<crate::platform::HostCursorSnapshot> {
+        #[allow(unused_mut)]
+        let mut ov = None;
         #[cfg(test)]
-        if let Some(ref tp) = self.test_platform {
-            return tp.poll_cursor_shape();
-        }
-        crate::platform::poll_host_cursor_shape()
+        super::super::tests::hooks::fill_poll_cursor_shape(self, &mut ov);
+        ov.unwrap_or_else(crate::platform::poll_host_cursor_shape)
+    }
+
+    pub(in crate::host_bridge) fn has_test_platform(&self) -> bool {
+        #[allow(unused_mut)]
+        let mut active = false;
+        #[cfg(test)]
+        super::super::tests::hooks::fill_has_test_platform(self, &mut active);
+        active
     }
 
     pub(in crate::host_bridge) fn current_capture_backend(&self) -> Option<String> {

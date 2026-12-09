@@ -6,6 +6,28 @@ pub const MAX_FILE_WIRE_FRAME_BYTES: usize = 192 * 1024;
 /// 单个上传/下载数据块的默认大小（64 KiB）。
 pub const FILE_CHUNK_SIZE: usize = 64 * 1024;
 
+/// 目标文件名已存在时的结构化冲突错误前缀（供上层 UI 稳定识别并弹出覆盖/重命名确认）。
+pub const FILE_CONFLICT_ERROR_PREFIX: &str = "file.already_exists";
+
+/// 目标文件名已存在时的冲突处理策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictPolicy {
+    /// 默认拒绝覆盖，返回带 [`FILE_CONFLICT_ERROR_PREFIX`] 前缀的错误。
+    #[default]
+    Fail,
+    /// 允许显式覆盖既有同名目标文件。
+    Overwrite,
+    /// 冲突时自动追加编号后缀（如 `name (1).ext`）避免覆盖。
+    AutoRename,
+}
+
+impl ConflictPolicy {
+    fn is_fail(&self) -> bool {
+        matches!(self, Self::Fail)
+    }
+}
+
 const FRAME_KIND_CONTROL: u8 = 1;
 const FRAME_KIND_UPLOAD_CHUNK: u8 = 2;
 pub(super) const FRAME_KIND_DOWNLOAD_CHUNK: u8 = 3;
@@ -199,6 +221,8 @@ pub enum FileWireMsg {
         file_name: String,
         /// 文件总大小（字节）。
         total_bytes: u64,
+        /// 目标文件名已存在时的冲突策略（旧端缺省时按 [`ConflictPolicy::Fail`] 处理）。
+        conflict_policy: ConflictPolicy,
     },
     /// 主机对上传请求的确认响应。
     UploadAck {
@@ -231,6 +255,8 @@ pub enum FileWireMsg {
         ok: bool,
         /// 错误信息。
         error: Option<String>,
+        /// 落盘后的最终文件名（尤其在 [`ConflictPolicy::AutoRename`] 生效时回传给控制端）。
+        final_name: Option<String>,
     },
     /// 客户端请求开始下载远端文件。
     DownloadStart {
@@ -316,6 +342,8 @@ enum ControlPayload {
         remote_dir: String,
         file_name: String,
         total_bytes: u64,
+        #[serde(default, skip_serializing_if = "ConflictPolicy::is_fail")]
+        conflict_policy: ConflictPolicy,
     },
     UploadAck {
         id: u64,
@@ -329,6 +357,8 @@ enum ControlPayload {
         id: u64,
         ok: bool,
         error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        final_name: Option<String>,
     },
     DownloadStart {
         id: u64,
@@ -507,11 +537,13 @@ impl FileWireMsg {
                         remote_dir,
                         file_name,
                         total_bytes,
+                        conflict_policy,
                     } => ControlPayload::UploadStart {
                         id: *id,
                         remote_dir: remote_dir.clone(),
                         file_name: file_name.clone(),
                         total_bytes: *total_bytes,
+                        conflict_policy: *conflict_policy,
                     },
                     FileWireMsg::UploadAck { id, ok, error } => ControlPayload::UploadAck {
                         id: *id,
@@ -519,10 +551,16 @@ impl FileWireMsg {
                         error: error.clone(),
                     },
                     FileWireMsg::UploadFinish { id } => ControlPayload::UploadFinish { id: *id },
-                    FileWireMsg::UploadDone { id, ok, error } => ControlPayload::UploadDone {
+                    FileWireMsg::UploadDone {
+                        id,
+                        ok,
+                        error,
+                        final_name,
+                    } => ControlPayload::UploadDone {
                         id: *id,
                         ok: *ok,
                         error: error.clone(),
+                        final_name: final_name.clone(),
                     },
                     FileWireMsg::DownloadStart { id, remote_path } => {
                         ControlPayload::DownloadStart {
@@ -628,19 +666,29 @@ impl FileWireMsg {
                         remote_dir,
                         file_name,
                         total_bytes,
+                        conflict_policy,
                     } => FileWireMsg::UploadStart {
                         id,
                         remote_dir,
                         file_name,
                         total_bytes,
+                        conflict_policy,
                     },
                     ControlPayload::UploadAck { id, ok, error } => {
                         FileWireMsg::UploadAck { id, ok, error }
                     }
                     ControlPayload::UploadFinish { id } => FileWireMsg::UploadFinish { id },
-                    ControlPayload::UploadDone { id, ok, error } => {
-                        FileWireMsg::UploadDone { id, ok, error }
-                    }
+                    ControlPayload::UploadDone {
+                        id,
+                        ok,
+                        error,
+                        final_name,
+                    } => FileWireMsg::UploadDone {
+                        id,
+                        ok,
+                        error,
+                        final_name,
+                    },
                     ControlPayload::DownloadStart { id, remote_path } => {
                         FileWireMsg::DownloadStart { id, remote_path }
                     }

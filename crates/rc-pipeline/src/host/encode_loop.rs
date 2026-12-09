@@ -64,29 +64,7 @@ impl CapMailbox {
         }
     }
 
-    /// 向交接邮箱投递一帧；返回 `false` 表示停机退出。
-    #[cfg(test)]
-    pub(super) fn push_frame(
-        &self,
-        frame: Box<CapturedFrame>,
-        dirty_rects: Vec<rc_types::Rect>,
-        overwrite_stale: bool,
-        stop_flag: &AtomicBool,
-        cap_space: &(Mutex<u64>, Condvar),
-        cap_wake: &(Mutex<u64>, Condvar),
-    ) -> bool {
-        self.push_frame_ext(
-            frame,
-            dirty_rects,
-            overwrite_stale,
-            stop_flag,
-            cap_space,
-            cap_wake,
-            None,
-        )
-    }
-
-    /// 同 [`Self::push_frame`]，支持附加连接级共享唤醒信号。
+    /// 向交接邮箱投递一帧（支持附加连接级共享唤醒信号）；返回 `false` 表示停机退出。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn push_frame_ext(
         &self,
@@ -172,18 +150,7 @@ impl CapMailbox {
         }
     }
 
-    /// 无阻塞投递控制消息；收到 `Invalidated` 时顺带丢弃此前尚未消费的过期帧。
-    #[cfg(test)]
-    pub(super) fn push_ctrl(
-        &self,
-        msg: CapMsg,
-        stop_flag: &AtomicBool,
-        cap_wake: &(Mutex<u64>, Condvar),
-    ) -> bool {
-        self.push_ctrl_ext(msg, stop_flag, cap_wake, None)
-    }
-
-    /// 同 [`Self::push_ctrl`]，支持附加连接级共享唤醒信号。
+    /// 无阻塞投递控制消息（支持附加连接级共享唤醒信号）；收到 `Invalidated` 时顺带丢弃此前尚未消费的过期帧。
     pub(super) fn push_ctrl_ext(
         &self,
         msg: CapMsg,
@@ -430,30 +397,6 @@ fn submit_pipelined_req(
             external_wake,
         ),
     }
-}
-
-#[cfg(test)]
-pub(super) fn run_pipelined_encode_loop(
-    encoder: &mut dyn rc_encode::Encoder,
-    req_rx: &Receiver<Mutex<Option<EncodeReq>>>,
-    done_tx: &SyncSender<EncodeDone>,
-    enc_cmd_rx: &Receiver<EncCmd>,
-    enc_flag: &AtomicBool,
-    enc_wake: &(Mutex<u64>, Condvar),
-    max_in_flight: usize,
-) {
-    run_pipelined_encode_loop_with_idr(
-        encoder,
-        req_rx,
-        done_tx,
-        enc_cmd_rx,
-        None,
-        None,
-        enc_flag,
-        enc_wake,
-        None,
-        max_in_flight,
-    );
 }
 
 #[allow(clippy::too_many_arguments)]

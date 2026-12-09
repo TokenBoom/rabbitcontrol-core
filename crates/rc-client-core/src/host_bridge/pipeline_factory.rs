@@ -8,7 +8,6 @@ use rc_net::{NetConfig, NetEvent, NetStats, Role, Transport};
 use rc_pipeline::{DiffMode, PipelineConfig};
 use rc_session::auth::{ConnectionApprover, OwnerTicketVerifier, DEFAULT_AUTH_ITERATIONS};
 use rc_session::proto::SessionParams;
-use rc_session::testkit::RecordingInjector;
 use rc_session::{
     ClipboardBackend, HostAuthConfig, HostSession, HostSessionConfig, SessionClock, SessionClock64,
 };
@@ -38,7 +37,7 @@ pub(super) fn make_session_clock(origin: Arc<Mutex<ClockOrigin>>) -> SessionCloc
     make_session_clock_with(origin, rc_pipeline::host_clock_us)
 }
 
-fn make_session_clock_with(
+pub(in crate::host_bridge) fn make_session_clock_with(
     origin: Arc<Mutex<ClockOrigin>>,
     read_host_clock_us: impl Fn() -> Option<u64> + Send + Sync + 'static,
 ) -> SessionClock {
@@ -53,7 +52,9 @@ fn make_session_clock_with(
     })
 }
 
-fn make_probe_clock64(origin: Arc<Mutex<ClockOrigin>>) -> SessionClock64 {
+pub(in crate::host_bridge) fn make_probe_clock64(
+    origin: Arc<Mutex<ClockOrigin>>,
+) -> SessionClock64 {
     Arc::new(move || {
         let guard = origin.lock().unwrap_or_else(|e| e.into_inner());
         match *guard {
@@ -67,18 +68,8 @@ fn make_probe_clock64(origin: Arc<Mutex<ClockOrigin>>) -> SessionClock64 {
     })
 }
 
-fn make_monotonic_clock64(origin: Instant) -> SessionClock64 {
+pub(in crate::host_bridge) fn make_monotonic_clock64(origin: Instant) -> SessionClock64 {
     Arc::new(move || origin.elapsed().as_micros().min(u128::from(u64::MAX)) as u64)
-}
-
-#[cfg(test)]
-pub(super) fn make_session_clock_for_anchor(anchor: &HostClockAnchor) -> SessionClock {
-    let origin = Arc::clone(&anchor.origin);
-    let test_clock = anchor.test_host_clock.clone();
-    make_session_clock_with(origin, move || match test_clock.as_ref() {
-        Some(f) => f(),
-        None => rc_pipeline::host_clock_us(),
-    })
 }
 
 #[derive(Clone)]
@@ -100,29 +91,17 @@ impl HostClockAnchor {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn new_pending_with_test_clock(
-        started_at: Instant,
-        host_clock: Option<Arc<dyn Fn() -> Option<u64> + Send + Sync>>,
-    ) -> Self {
-        Self {
-            origin: Arc::new(Mutex::new(ClockOrigin::Pending(started_at))),
-            reanchor_next_build: Arc::new(AtomicBool::new(false)),
-            test_host_clock: host_clock,
-        }
-    }
-
     pub(super) fn reset_pending(&self) {
         *self.origin.lock().unwrap_or_else(|e| e.into_inner()) =
             ClockOrigin::Pending(Instant::now());
     }
 
     fn read_host_clock_us(&self) -> Option<u64> {
+        #[allow(unused_mut)]
+        let mut ov = None;
         #[cfg(test)]
-        if let Some(ref f) = self.test_host_clock {
-            return f();
-        }
-        rc_pipeline::host_clock_us()
+        super::tests::hooks::fill_host_clock(&self.test_host_clock, &mut ov);
+        ov.unwrap_or_else(rc_pipeline::host_clock_us)
     }
 
     /// 解析或惰性锚定与硬件采集 PTS 同域的主机时钟原点（微秒）。
@@ -301,29 +280,6 @@ pub(super) fn cap_supersampled_backing(
 /// - 纯 H.264 首连保护：仅当协商编码器为 H.264 且 `fps >= 90` 处于 HiDPI 自动模式时，
 ///   起始使用 `1×` 逻辑分辨率，避免仅支持 H.264 的旧端在高刷首连时编码卡死；
 /// - 非 HiDPI 或退化输入保持 `logical.to_even()`。
-#[cfg(test)]
-pub(super) fn compute_hidpi_stream_target(
-    logical: Resolution,
-    backing: Option<Resolution>,
-    fps: u32,
-    codec: rc_encode::Codec,
-) -> Resolution {
-    compute_hidpi_stream_target_with_panel(logical, backing, None, fps, codec, None)
-}
-
-/// 带双端协商硬尺寸上限（`max_width × max_height`）钳制的 HiDPI 流分辨率选择（无面板原生封顶，仅供测试兼容）。
-#[cfg(test)]
-pub(super) fn compute_hidpi_stream_target_with_dims(
-    logical: Resolution,
-    backing: Option<Resolution>,
-    fps: u32,
-    codec: rc_encode::Codec,
-    negotiated_max_dims: Option<(u32, u32)>,
-) -> Resolution {
-    compute_hidpi_stream_target_with_panel(logical, backing, None, fps, codec, negotiated_max_dims)
-}
-
-/// 带面板原生像素软封顶与双端协商硬尺寸上限（`max_width × max_height`）钳制的 HiDPI 流分辨率选择。
 pub(super) fn compute_hidpi_stream_target_with_panel(
     logical: Resolution,
     backing: Option<Resolution>,
@@ -660,7 +616,9 @@ where
 
 /// 按平台与硬件偏好构造剪贴板后端：仅 `prefer_hardware == true` 时挂接本机真实剪贴板，
 /// 离线假后端测试绝不触碰开发者真实系统剪贴板。
-fn create_clipboard_backend(prefer_hardware: bool) -> Option<Box<dyn ClipboardBackend>> {
+pub(in crate::host_bridge) fn create_clipboard_backend(
+    prefer_hardware: bool,
+) -> Option<Box<dyn ClipboardBackend>> {
     if !prefer_hardware {
         return None;
     }
@@ -832,89 +790,6 @@ impl Transport for CancellableHostTransport {
     }
 }
 
-/// 测试专用：使用调用方提供的临时 PEM 构造自有 QUIC 端点的 `HostSession`（仅用于 `Detached`/`Bye(Refresh)` 单元测试）。
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build_host_session_with_pem(
-    listen_addr: SocketAddr,
-    cert_pem: &str,
-    key_pem: &str,
-    password: Option<String>,
-    approval_timeout_us: u64,
-    prefer_hardware: bool,
-    clipboard_enabled: bool,
-    allow_owner_control: bool,
-    allow_remote_assist: bool,
-    owner_verifier: Option<Arc<dyn OwnerTicketVerifier>>,
-    owner_replay_cache: Arc<Mutex<rc_session::OwnerReplayCache>>,
-    auth_rate_limiter: Arc<Mutex<rc_session::AuthRateLimiter>>,
-    approver: Box<dyn ConnectionApprover>,
-    updates: Arc<BoundedHostUpdateQueue>,
-) -> Result<BuiltUiHost, String> {
-    let (host_cfg, preserve_aspect) = default_host_session_config(
-        listen_addr,
-        password,
-        approval_timeout_us,
-        prefer_hardware,
-        allow_owner_control,
-        allow_remote_assist,
-        owner_verifier,
-        owner_replay_cache,
-        auth_rate_limiter,
-        None,
-        approver,
-    );
-
-    let clock_anchor = HostClockAnchor::new_pending();
-    let clock = make_session_clock(Arc::clone(&clock_anchor.origin));
-    let clock64 = make_monotonic_clock64(Instant::now());
-    let probe_clock64 = make_probe_clock64(Arc::clone(&clock_anchor.origin));
-    let backend_label: Arc<Mutex<String>> = Arc::new(Mutex::new(if prefer_hardware {
-        "auto".to_string()
-    } else {
-        "fake".to_string()
-    }));
-    let hardware_video_active = Arc::new(AtomicBool::new(false));
-    let wake_guard: SharedWakeGuard = Arc::new(Mutex::new(None));
-
-    let factory = make_host_pipeline_factory(
-        prefer_hardware,
-        clock_anchor.clone(),
-        Arc::clone(&backend_label),
-        Arc::clone(&hardware_video_active),
-        Arc::clone(&wake_guard),
-        updates,
-    );
-
-    let mut host = HostSession::new(host_cfg, cert_pem, key_pem, Arc::clone(&clock))
-        .map_err(|e| format!("host 会话构造失败: {e}"))?;
-    host.set_clock64(clock64);
-    host.set_probe_clock64(probe_clock64);
-    let _ = host.set_reconnect(rc_session::ReconnectConfig {
-        resume_ttl: host_resume_ttl(HostTransportKind::Lan),
-        ..rc_session::ReconnectConfig::default()
-    });
-    host.set_preserve_caps_aspect(preserve_aspect);
-    host.set_defer_initial_pipeline_start(prefer_hardware && rc_pipeline::has_platform_provider());
-    host.set_pipeline_factory_for(factory);
-    if clipboard_enabled {
-        if let Some(cb) = create_clipboard_backend(prefer_hardware) {
-            host.enable_clipboard(cb);
-            // 50ms = 20Hz，与 macOS 后台剪贴板线程对齐，远低于 B4 <200ms 预算（Issue #42）。
-            host.set_clipboard_min_poll_interval_us(50_000);
-        }
-    }
-
-    Ok(BuiltUiHost {
-        host,
-        clock,
-        clock_anchor,
-        backend_label,
-        hardware_video_active,
-        wake_guard,
-    })
-}
-
 /// 构造一轮基于已建立传输层（LAN mTLS、P2P QUIC 或 TCP `RCR1` 中继）的 `HostSession`。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_transport_host_session(
@@ -1033,7 +908,7 @@ fn build_injector(prefer_hardware: bool) -> Box<dyn rc_input::InputInjector> {
             return injector;
         }
     }
-    Box::new(RecordingInjector::new())
+    Box::new(rc_input::NoopInjector)
 }
 
 fn real_host_stack(
@@ -1145,8 +1020,6 @@ impl rc_capture::CaptureBackend for WallCapture {
 }
 
 pub use crate::bridge_shared::collect_host_lan_addrs;
-#[cfg(test)]
-pub(super) use crate::bridge_shared::format_host_lan_addrs_from_ips;
 
 /// 将 Host 监听地址格式化为对外展示地址：
 /// 未指定地址（`0.0.0.0` / `[::]`）按「可用局域网 IPv4 → 可用全球单播 IPv6 → 回环地址」回退；

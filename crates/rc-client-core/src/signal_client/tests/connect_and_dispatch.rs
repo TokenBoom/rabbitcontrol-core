@@ -15,8 +15,9 @@ fn mock_signal_server_register_connect_request_and_incoming_flow() {
     let udp_for_server = udp_addr.to_string();
 
     let server_thread = thread::spawn(move || {
-        let (mut conn, _) = listener.accept().unwrap();
-        let _ = conn.set_nodelay(true);
+        let (tcp, _) = listener.accept().unwrap();
+        let _ = tcp.set_nodelay(true);
+        let mut conn = accept_test_tls(tcp);
 
         let reg = read_test_frame(&mut conn);
         assert_eq!(reg["type"], "register");
@@ -114,7 +115,8 @@ fn mock_signal_server_register_connect_request_and_incoming_flow() {
         server_host: "127.0.0.1".to_string(),
         signal_port: signal_addr.port(),
         relay_port: 21117,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: test_tls_ca_pem(),
         device_key: crate::server_config::generate_device_key(),
         cached_device_id: None,
         ..ServerConfig::default()
@@ -221,7 +223,8 @@ fn relay_ready_and_status_callback_monotonic_revision() {
     let signal_addr = listener.local_addr().unwrap();
 
     let server = thread::spawn(move || {
-        let (mut conn, _) = listener.accept().unwrap();
+        let (tcp, _) = listener.accept().unwrap();
+        let mut conn = accept_test_tls(tcp);
         let _ = read_test_frame(&mut conn);
         write_test_frame(
             &mut conn,
@@ -266,7 +269,8 @@ fn relay_ready_and_status_callback_monotonic_revision() {
         server_host: "127.0.0.1".to_string(),
         signal_port: signal_addr.port(),
         relay_port: 21117,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: test_tls_ca_pem(),
         device_key: crate::server_config::generate_device_key(),
         cached_device_id: None,
         ..ServerConfig::default()
@@ -339,7 +343,6 @@ fn dispatch_coord_and_peer_offline_enforce_strict_role_and_session_matching() {
         server_host: String::new(),
         signal_port: 0,
         server_addr: String::new(),
-        use_tls: false,
         tls_ca_cert_pem: None,
         connected_signal_peer_addr: Mutex::new(None),
         connected_signal_peer_v4: Mutex::new(None),
@@ -615,8 +618,9 @@ fn request_relay_sends_relay_alloc_and_receives_relay_ready_without_lan_candidat
     let addr = listener.local_addr().unwrap();
 
     let server_thread = thread::spawn(move || {
-        let (mut s, _) = listener.accept().unwrap();
-        let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+        let (tcp, _) = listener.accept().unwrap();
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(3)));
+        let mut s = accept_test_tls(tcp);
         let reg = read_test_frame(&mut s);
         assert_eq!(reg["type"], "register");
         write_test_frame(
@@ -657,7 +661,7 @@ fn request_relay_sends_relay_alloc_and_receives_relay_ready_without_lan_candidat
             }),
         );
 
-        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = s.sock.set_read_timeout(Some(Duration::from_secs(2)));
         let mut sink = [0u8; 64];
         while matches!(s.read(&mut sink), Ok(n) if n > 0) {}
     });
@@ -667,7 +671,8 @@ fn request_relay_sends_relay_alloc_and_receives_relay_ready_without_lan_candidat
         server_host: "127.0.0.1".to_string(),
         signal_port: addr.port(),
         relay_port: 21117,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: test_tls_ca_pem(),
         device_key: crate::server_config::generate_device_key(),
         ..ServerConfig::default()
     };
@@ -750,15 +755,18 @@ fn control_state_takeover_and_force_disconnect_roundtrip_and_handle_e2e() {
 
     let (done_tx, done_rx) = mpsc::channel::<()>();
     let server_thread = thread::spawn(move || {
-        let read_non_hb = |s: &mut TcpStream| -> serde_json::Value {
-            loop {
-                let v = read_test_frame(s);
-                if v["type"] != "heartbeat" {
-                    return v;
+        let read_non_hb =
+            |s: &mut rustls::StreamOwned<rustls::ServerConnection, TcpStream>|
+             -> serde_json::Value {
+                loop {
+                    let v = read_test_frame(s);
+                    if v["type"] != "heartbeat" {
+                        return v;
+                    }
                 }
-            }
-        };
-        let (mut conn, _) = listener.accept().unwrap();
+            };
+        let (tcp, _) = listener.accept().unwrap();
+        let mut conn = accept_test_tls(tcp);
         let reg = read_non_hb(&mut conn);
         assert_eq!(reg["type"], "register");
         write_test_frame(
@@ -859,7 +867,8 @@ fn control_state_takeover_and_force_disconnect_roundtrip_and_handle_e2e() {
         signal_port: signal_addr.port(),
         relay_port: 21117,
         api_port: 21118,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: test_tls_ca_pem(),
         ..ServerConfig::default()
     };
     let mut client = SignalClientHandle::spawn(cfg, "ctrl-key".to_string(), Vec::new());
@@ -1208,15 +1217,18 @@ fn tcp_punch_offer_wait_coord_pop_request_ttl_and_cancel_e2e() {
     let (done_tx, done_rx) = mpsc::channel::<()>();
 
     let server_thread = thread::spawn(move || {
-        let read_non_hb = |s: &mut TcpStream| -> serde_json::Value {
-            loop {
-                let v = read_test_frame(s);
-                if v["type"] != "heartbeat" {
-                    return v;
+        let read_non_hb =
+            |s: &mut rustls::StreamOwned<rustls::ServerConnection, TcpStream>|
+             -> serde_json::Value {
+                loop {
+                    let v = read_test_frame(s);
+                    if v["type"] != "heartbeat" {
+                        return v;
+                    }
                 }
-            }
-        };
-        let (mut conn, _) = listener.accept().unwrap();
+            };
+        let (tcp, _) = listener.accept().unwrap();
+        let mut conn = accept_test_tls(tcp);
         let reg = read_non_hb(&mut conn);
         assert_eq!(reg["type"], "register");
         assert_eq!(reg["tcp_punch"], true);
@@ -1290,7 +1302,8 @@ fn tcp_punch_offer_wait_coord_pop_request_ttl_and_cancel_e2e() {
         server_host: "127.0.0.1".to_string(),
         signal_port: signal_addr.port(),
         relay_port: 21117,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: test_tls_ca_pem(),
         ..ServerConfig::default()
     };
     let mut client = SignalClientHandle::spawn(cfg, "tcp-e2e".to_string(), Vec::new());
@@ -1397,15 +1410,12 @@ fn network_generation_increments_on_nat_ip_change_and_reconnect() {
     let (done_tx, done_rx) = mpsc::channel::<()>();
     let server_thread = thread::spawn(move || {
         for _conn_idx in 0..2 {
-            let Ok((mut conn, _)) = listener.accept() else {
+            let Ok((tcp, _)) = listener.accept() else {
                 break;
             };
-            let _ = conn.set_read_timeout(Some(Duration::from_millis(50)));
-            let reg = loop {
-                if let Some(v) = try_read_test_frame(&mut conn) {
-                    break v;
-                }
-            };
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut conn = accept_test_tls(tcp);
+            let reg = read_test_frame(&mut conn);
             assert_eq!(reg["type"], "register");
             assert_eq!(reg["tcp_punch"], true);
             write_test_frame(
@@ -1418,6 +1428,7 @@ fn network_generation_increments_on_nat_ip_change_and_reconnect() {
                     "relay_addr": "127.0.0.1:21117",
                 }),
             );
+            let _ = conn.sock.set_read_timeout(Some(Duration::from_millis(50)));
             // 持续消耗心跳直到客户端重连断开或测试结束
             while done_rx.try_recv().is_err() {
                 let mut len_buf = [0u8; 4];
@@ -1456,7 +1467,8 @@ fn network_generation_increments_on_nat_ip_change_and_reconnect() {
         server_host: "127.0.0.1".to_string(),
         signal_port: signal_addr.port(),
         relay_port: 21117,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: test_tls_ca_pem(),
         ..ServerConfig::default()
     };
     let mut client = SignalClientHandle::spawn(cfg, "net-gen-test".to_string(), Vec::new());
@@ -1539,7 +1551,8 @@ fn handle_probe_tcp_external_addr_lan_addrs_for_port_and_track_b_udp_fail_closed
     let (done_tx, done_rx) = mpsc::channel::<()>();
     let server_thread = thread::spawn(move || {
         // 连接 1：主信令长连接
-        let (mut main_conn, _) = listener.accept().unwrap();
+        let (main_tcp, _) = listener.accept().unwrap();
+        let mut main_conn = accept_test_tls(main_tcp);
         let reg = read_test_frame(&mut main_conn);
         assert_eq!(reg["type"], "register");
         assert_eq!(reg["tcp_punch"], true);
@@ -1556,7 +1569,8 @@ fn handle_probe_tcp_external_addr_lan_addrs_for_port_and_track_b_udp_fail_closed
         );
 
         // 连接 2：按需 TcpProbe 短连接
-        let (mut probe_conn, _probe_peer) = listener.accept().unwrap();
+        let (probe_tcp, _probe_peer) = listener.accept().unwrap();
+        let mut probe_conn = accept_test_tls(probe_tcp);
         let probe_req = read_test_frame(&mut probe_conn);
         assert_eq!(probe_req["type"], "tcp_probe");
         assert_eq!(probe_req["device_id"], "604928235");
@@ -1580,7 +1594,8 @@ fn handle_probe_tcp_external_addr_lan_addrs_for_port_and_track_b_udp_fail_closed
         server_host: "127.0.0.1".to_string(),
         signal_port: signal_addr.port(),
         relay_port: 21117,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: test_tls_ca_pem(),
         ..ServerConfig::default()
     };
     let mut client = SignalClientHandle::spawn(
@@ -1687,7 +1702,8 @@ fn tcp_punch_offer_purges_stale_coord_and_tcp_punch_cap_error_preserves_pending_
     let signal_addr = listener.local_addr().unwrap();
     let (done_tx, done_rx) = mpsc::channel::<()>();
     let server_thread = thread::spawn(move || {
-        let (mut conn, _) = listener.accept().unwrap();
+        let (tcp, _) = listener.accept().unwrap();
+        let mut conn = accept_test_tls(tcp);
         let _ = read_test_frame(&mut conn);
         write_test_frame(
             &mut conn,
@@ -1713,7 +1729,8 @@ fn tcp_punch_offer_purges_stale_coord_and_tcp_punch_cap_error_preserves_pending_
         server_host: "127.0.0.1".to_string(),
         signal_port: signal_addr.port(),
         relay_port: 21117,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: test_tls_ca_pem(),
         ..ServerConfig::default()
     };
     let mut client = SignalClientHandle::spawn(cfg, "stale-coord-test".to_string(), vec![]);
@@ -2191,10 +2208,9 @@ fn connect_request_connection_mode_and_connect_cancel_wire_and_dispatch() {
     let port = listener.local_addr().unwrap().port();
     let (server_done_tx, server_done_rx) = mpsc::sync_channel::<()>(1);
     let server_jh = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+        let (tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut stream = accept_test_tls(tcp);
         let reg = read_test_frame(&mut stream);
         assert_eq!(reg["type"], "register");
         write_test_frame(
@@ -2206,7 +2222,11 @@ fn connect_request_connection_mode_and_connect_cancel_wire_and_dispatch() {
             }),
         );
 
-        let read_next_non_hb = |s: &mut TcpStream| -> serde_json::Value {
+        let read_next_non_hb = |s: &mut rustls::StreamOwned<
+            rustls::ServerConnection,
+            TcpStream,
+        >|
+         -> serde_json::Value {
             loop {
                 let frame = read_test_frame(s);
                 if frame["type"] == "heartbeat" {
@@ -2255,7 +2275,8 @@ fn connect_request_connection_mode_and_connect_cancel_wire_and_dispatch() {
         server_host: "127.0.0.1".to_string(),
         signal_port: port,
         relay_port: 21117,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: test_tls_ca_pem(),
         ..ServerConfig::default()
     };
     let mut handle = SignalClientHandle::spawn(srv_cfg, "test-host".to_string(), vec![]);

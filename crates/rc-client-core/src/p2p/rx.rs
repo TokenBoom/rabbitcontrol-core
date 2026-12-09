@@ -1,6 +1,5 @@
-//! UDP 打洞入站报文排空（`peek_from` 保留 QUIC `Initial`）与 `RCP2` v1/v2 报文分发校验。
+//! UDP 打洞入站报文排空（`peek_from` 保留 QUIC `Initial`）与 `RCP2 v2` HMAC 报文分发校验。
 
-use std::collections::HashSet;
 use std::io::{self, ErrorKind};
 use std::net::{SocketAddr, UdpSocket};
 use std::time::Instant;
@@ -9,12 +8,11 @@ use crate::nat::canonicalize_socket_addr;
 
 use super::budget::{PunchBudgetConfig, PunchTelemetry, SharedPunchRateBudget};
 use super::codec::{
-    decode_and_verify_punch_packet_v2_detailed, decode_punch_packet, encode_punch_packet_v2,
-    normalize_addr_for_socket, AckRateLimiter, DecodeV2Error, PunchAuthMode,
+    decode_and_verify_punch_packet_v2_detailed, encode_punch_packet_v2, normalize_addr_for_socket,
+    DecodeV2Error, PunchAuthMode,
 };
 use super::types::{
-    P2pRole, PunchPacket, IMMEDIATE_ACK_BURST, MAX_CONSECUTIVE_TRANSIENT_ERRORS, PUNCH_MAGIC,
-    PUNCH_PACKET_LEN, PUNCH_V2_FLAG_ACK, PUNCH_V2_PACKET_LEN, PUNCH_VERSION, PUNCH_VERSION_V2,
+    P2pRole, IMMEDIATE_ACK_BURST, MAX_CONSECUTIVE_TRANSIENT_ERRORS, PUNCH_MAGIC, PUNCH_V2_FLAG_ACK,
 };
 
 /// 单次 RX 排空循环最多处理的 UDP 数据报数量（防止 UDP 洪泛饿死 `cancel` 与 `deadline` 检查）。
@@ -93,56 +91,6 @@ fn send_ack_burst_with_budget(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_decoded_punch_packet(
-    pkt: PunchPacket,
-    from_addr: SocketAddr,
-    session_hash: [u8; 16],
-    expected_role: P2pRole,
-    ack_pkt: &[u8],
-    rate_limiter: &mut AckRateLimiter,
-    confirmed_peer: &mut Option<SocketAddr>,
-    valid_rx_count: &mut u32,
-    budget: Option<(&SharedPunchRateBudget, &PunchBudgetConfig)>,
-    mut telemetry: Option<&mut PunchTelemetry>,
-    ops: &mut dyn PunchSocketOps,
-) -> Option<SocketAddr> {
-    if let Some(t) = telemetry.as_deref_mut() {
-        t.record_rx_from(from_addr);
-    }
-    if pkt.session_hash != session_hash {
-        if let Some(t) = telemetry.as_deref_mut() {
-            t.rx_bad_sess = t.rx_bad_sess.saturating_add(1);
-        }
-        return None;
-    }
-    if pkt.role != expected_role {
-        if let Some(t) = telemetry.as_deref_mut() {
-            t.rx_bad_role = t.rx_bad_role.saturating_add(1);
-        }
-        return None;
-    }
-    *valid_rx_count = valid_rx_count.saturating_add(1);
-    if let Some(t) = telemetry.as_deref_mut() {
-        if pkt.ack {
-            t.rx_ack = t.rx_ack.saturating_add(1);
-        } else {
-            t.rx_req = t.rx_req.saturating_add(1);
-        }
-    }
-    let was_unconfirmed = confirmed_peer.is_none();
-    *confirmed_peer = Some(from_addr);
-    if pkt.ack {
-        send_ack_burst_with_budget(ops, ack_pkt, from_addr, budget, telemetry);
-        return Some(from_addr);
-    }
-    let rate_ok = rate_limiter.allow_reply(from_addr, Instant::now());
-    if was_unconfirmed || rate_ok {
-        send_ack_burst_with_budget(ops, ack_pkt, from_addr, budget, telemetry);
-    }
-    None
-}
-
-#[allow(clippy::too_many_arguments)]
 fn send_v2_ack_burst(
     ops: &mut dyn PunchSocketOps,
     from_addr: SocketAddr,
@@ -173,8 +121,6 @@ fn classify_punch_datagram(
     already_consumed: bool,
     auth: &mut PunchAuthMode,
     expected_role: P2pRole,
-    role: P2pRole,
-    target_canons: &HashSet<SocketAddr>,
     confirmed_peer: &mut Option<SocketAddr>,
     peer_sender_nonce: &mut Option<[u8; 8]>,
     valid_rx_count: &mut u32,
@@ -187,153 +133,114 @@ fn classify_punch_datagram(
             // 任意 RCP2 前缀报文先从内核接收队列消费掉：合法包按规则处理，非法/伪造包静默丢弃且零回包。
             let _ = ops.recv_from(recv_buf);
         }
-        return match auth {
-            PunchAuthMode::V1 {
-                session_hash,
-                ack_pkt,
-                rate_limiter,
-                ..
-            } => {
-                let Some(pkt) = decode_punch_packet(&recv_buf[..n]) else {
-                    if n == PUNCH_V2_PACKET_LEN && recv_buf[4] == PUNCH_VERSION_V2 {
-                        if let Some(t) = telemetry.as_deref_mut() {
-                            t.rx_bad_hmac = t.rx_bad_hmac.saturating_add(1);
-                            t.record_rx_from(from_addr);
-                        }
-                    }
-                    return None;
-                };
-                handle_decoded_punch_packet(
-                    pkt,
-                    from_addr,
-                    *session_hash,
-                    expected_role,
-                    ack_pkt,
-                    rate_limiter,
-                    confirmed_peer,
-                    valid_rx_count,
-                    budget,
-                    telemetry,
-                    ops,
-                )
-            }
-            PunchAuthMode::V2 {
-                role: self_role,
-                secret,
-                session_hash,
-                local_sender_nonce,
-                rate_limiter,
-                ..
-            } => {
-                let pkt = match decode_and_verify_punch_packet_v2_detailed(&recv_buf[..n], secret) {
-                    Ok(pkt) => pkt,
-                    Err(DecodeV2Error::BadHmac) => {
-                        if let Some(t) = telemetry.as_deref_mut() {
-                            t.rx_bad_hmac = t.rx_bad_hmac.saturating_add(1);
-                            t.record_rx_from(from_addr);
-                        }
-                        return None;
-                    }
-                    Err(DecodeV2Error::BadRole) => {
-                        if let Some(t) = telemetry.as_deref_mut() {
-                            t.rx_bad_role = t.rx_bad_role.saturating_add(1);
-                            t.record_rx_from(from_addr);
-                        }
-                        return None;
-                    }
-                    Err(DecodeV2Error::Malformed) => {
-                        if n == PUNCH_PACKET_LEN && recv_buf[4] == PUNCH_VERSION {
-                            if let Some(t) = telemetry.as_deref_mut() {
-                                t.rx_bad_hmac = t.rx_bad_hmac.saturating_add(1);
-                                t.record_rx_from(from_addr);
-                            }
-                        }
-                        return None;
-                    }
-                };
+        let pkt = match decode_and_verify_punch_packet_v2_detailed(&recv_buf[..n], &auth.secret) {
+            Ok(pkt) => pkt,
+            Err(DecodeV2Error::BadHmac) => {
                 if let Some(t) = telemetry.as_deref_mut() {
+                    t.rx_bad_hmac = t.rx_bad_hmac.saturating_add(1);
                     t.record_rx_from(from_addr);
                 }
-                if pkt.session_hash != *session_hash {
-                    if let Some(t) = telemetry.as_deref_mut() {
-                        t.rx_bad_sess = t.rx_bad_sess.saturating_add(1);
-                    }
-                    return None;
+                return None;
+            }
+            Err(DecodeV2Error::BadRole) => {
+                if let Some(t) = telemetry.as_deref_mut() {
+                    t.rx_bad_role = t.rx_bad_role.saturating_add(1);
+                    t.record_rx_from(from_addr);
                 }
-                if pkt.role != expected_role {
+                return None;
+            }
+            Err(DecodeV2Error::Malformed) => {
+                // 显式保留旧版 RCP2 v1（29 字节、version=1）报文遥测计数，便于诊断旧端不兼容。
+                if n == 29 && recv_buf[4] == 1 {
                     if let Some(t) = telemetry.as_deref_mut() {
-                        t.rx_bad_role = t.rx_bad_role.saturating_add(1);
+                        t.rx_bad_hmac = t.rx_bad_hmac.saturating_add(1);
+                        t.record_rx_from(from_addr);
                     }
-                    return None;
                 }
-                let is_ack = (pkt.flags & PUNCH_V2_FLAG_ACK) != 0;
-                if is_ack {
-                    if pkt.echo_nonce != *local_sender_nonce {
-                        if let Some(t) = telemetry.as_deref_mut() {
-                            t.rx_bad_nonce = t.rx_bad_nonce.saturating_add(1);
-                        }
-                        return None;
-                    }
-                    *valid_rx_count = valid_rx_count.saturating_add(1);
-                    if let Some(t) = telemetry.as_deref_mut() {
-                        t.rx_ack = t.rx_ack.saturating_add(1);
-                    }
-                    *confirmed_peer = Some(from_addr);
-                    *peer_sender_nonce = Some(pkt.sender_nonce);
-                    // 收到合法 Ack 准备移交 QUIC 前无条件连发 IMMEDIATE_ACK_BURST 帧，避免受 20ms 限频器拦截导致单边停在打洞循环。
-                    send_v2_ack_burst(
-                        ops,
-                        from_addr,
-                        *self_role,
-                        *session_hash,
-                        *local_sender_nonce,
-                        pkt.sender_nonce,
-                        secret,
-                        budget,
-                        telemetry,
-                    );
-                    Some(from_addr)
-                } else {
-                    if pkt.echo_nonce != [0u8; 8] {
-                        if let Some(t) = telemetry.as_deref_mut() {
-                            t.rx_bad_nonce = t.rx_bad_nonce.saturating_add(1);
-                        }
-                        return None;
-                    }
-                    *valid_rx_count = valid_rx_count.saturating_add(1);
-                    if let Some(t) = telemetry.as_deref_mut() {
-                        t.rx_req = t.rx_req.saturating_add(1);
-                    }
-                    let was_unconfirmed = confirmed_peer.is_none();
-                    // 始终成对更新 (confirmed_peer, peer_sender_nonce)，避免辅 socket 销毁后切换主 socket 发生地址/nonce 错配死锁；
-                    // 严禁按 is_new_endpoint 绕过 20ms 限频器，防止对端交替辅 socket 乒乓放大回包。
-                    *confirmed_peer = Some(from_addr);
-                    *peer_sender_nonce = Some(pkt.sender_nonce);
-                    let rate_ok = rate_limiter.allow_reply(from_addr, Instant::now());
-                    if was_unconfirmed || rate_ok {
-                        send_v2_ack_burst(
-                            ops,
-                            from_addr,
-                            *self_role,
-                            *session_hash,
-                            *local_sender_nonce,
-                            pkt.sender_nonce,
-                            secret,
-                            budget,
-                            telemetry,
-                        );
-                    }
-                    None
-                }
+                return None;
             }
         };
+        if let Some(t) = telemetry.as_deref_mut() {
+            t.record_rx_from(from_addr);
+        }
+        if pkt.session_hash != auth.session_hash {
+            if let Some(t) = telemetry.as_deref_mut() {
+                t.rx_bad_sess = t.rx_bad_sess.saturating_add(1);
+            }
+            return None;
+        }
+        if pkt.role != expected_role {
+            if let Some(t) = telemetry.as_deref_mut() {
+                t.rx_bad_role = t.rx_bad_role.saturating_add(1);
+            }
+            return None;
+        }
+        let is_ack = (pkt.flags & PUNCH_V2_FLAG_ACK) != 0;
+        if is_ack {
+            if pkt.echo_nonce != auth.local_sender_nonce {
+                if let Some(t) = telemetry.as_deref_mut() {
+                    t.rx_bad_nonce = t.rx_bad_nonce.saturating_add(1);
+                }
+                return None;
+            }
+            *valid_rx_count = valid_rx_count.saturating_add(1);
+            if let Some(t) = telemetry.as_deref_mut() {
+                t.rx_ack = t.rx_ack.saturating_add(1);
+            }
+            *confirmed_peer = Some(from_addr);
+            *peer_sender_nonce = Some(pkt.sender_nonce);
+            // 收到合法 Ack 准备移交 QUIC 前无条件连发 IMMEDIATE_ACK_BURST 帧，避免受 20ms 限频器拦截导致单边停在打洞循环。
+            send_v2_ack_burst(
+                ops,
+                from_addr,
+                auth.role,
+                auth.session_hash,
+                auth.local_sender_nonce,
+                pkt.sender_nonce,
+                &auth.secret,
+                budget,
+                telemetry,
+            );
+            return Some(from_addr);
+        } else {
+            if pkt.echo_nonce != [0u8; 8] {
+                if let Some(t) = telemetry.as_deref_mut() {
+                    t.rx_bad_nonce = t.rx_bad_nonce.saturating_add(1);
+                }
+                return None;
+            }
+            *valid_rx_count = valid_rx_count.saturating_add(1);
+            if let Some(t) = telemetry.as_deref_mut() {
+                t.rx_req = t.rx_req.saturating_add(1);
+            }
+            let was_unconfirmed = confirmed_peer.is_none();
+            // 始终成对更新 (confirmed_peer, peer_sender_nonce)，避免辅 socket 销毁后切换主 socket 发生地址/nonce 错配死锁；
+            // 严禁按 is_new_endpoint 绕过 20ms 限频器，防止对端交替辅 socket 乒乓放大回包。
+            *confirmed_peer = Some(from_addr);
+            *peer_sender_nonce = Some(pkt.sender_nonce);
+            let rate_ok = auth.rate_limiter.allow_reply(from_addr, Instant::now());
+            if was_unconfirmed || rate_ok {
+                send_v2_ack_burst(
+                    ops,
+                    from_addr,
+                    auth.role,
+                    auth.session_hash,
+                    auth.local_sender_nonce,
+                    pkt.sender_nonce,
+                    &auth.secret,
+                    budget,
+                    telemetry,
+                );
+            }
+            return None;
+        }
     }
 
     let from_canon = canonicalize_socket_addr(from_addr);
     let from_confirmed = confirmed_peer.is_some_and(|p| canonicalize_socket_addr(p) == from_canon);
-    let from_target = target_canons.contains(&from_canon);
-    if from_confirmed || (from_target && (role == P2pRole::Host || confirmed_peer.is_some())) {
-        // 对端已切入 QUIC 并发出 Initial 等非 RCP2 报文：未消费时保留在内核接收缓冲中移交给 QuicEndpoint::from_socket。
+    if from_confirmed {
+        // 仅对已通过 RCP2 v2 HMAC 认证的 confirmed_peer 移交非 RCP2（QUIC Initial）报文，
+        // 严禁未认证候选源地址提前将 Host 推出打洞循环。
         if let Some(t) = telemetry {
             t.record_rx_from(from_addr);
         }
@@ -341,7 +248,7 @@ fn classify_punch_datagram(
     }
 
     if !already_consumed {
-        // 未知来源的杂散非 RCP2 报文：消费丢弃，防止 peek_from 空转。
+        // 未知或未认证来源的杂散非 RCP2 报文：消费丢弃，防止 peek_from 空转。
         let _ = ops.recv_from(recv_buf);
     }
     None
@@ -353,8 +260,6 @@ pub(super) fn drain_punch_rx_with_telemetry(
     socket_is_ipv6: bool,
     auth: &mut PunchAuthMode,
     expected_role: P2pRole,
-    role: P2pRole,
-    target_canons: &HashSet<SocketAddr>,
     confirmed_peer: &mut Option<SocketAddr>,
     peer_sender_nonce: &mut Option<[u8; 8]>,
     valid_rx_count: &mut u32,
@@ -380,8 +285,6 @@ pub(super) fn drain_punch_rx_with_telemetry(
                     false,
                     auth,
                     expected_role,
-                    role,
-                    target_canons,
                     confirmed_peer,
                     peer_sender_nonce,
                     valid_rx_count,
@@ -429,8 +332,6 @@ pub(super) fn drain_punch_rx_with_telemetry(
                                 true,
                                 auth,
                                 expected_role,
-                                role,
-                                target_canons,
                                 confirmed_peer,
                                 peer_sender_nonce,
                                 valid_rx_count,

@@ -14,14 +14,11 @@ use crate::nat::{NatType, PortRangeHint};
 /// UDP 打洞包魔数（`RCP2`）。
 pub const PUNCH_MAGIC: &[u8; 4] = b"RCP2";
 
-/// `RCP2 v1` 兼容打洞协议版本（29 字节无 MAC）。
-pub const PUNCH_VERSION: u8 = 1;
+/// UDP 打洞协议版本（固定为 `RCP2 v2` 48 字节 HMAC-SHA256 认证格式，移除无密钥 `v1` 回退）。
+pub const PUNCH_VERSION: u8 = 2;
 
 /// `RCP2 v2` HMAC 认证打洞协议版本（48 字节）。
 pub const PUNCH_VERSION_V2: u8 = 2;
-
-/// `RCP2 v1` 打洞包定长字节数（4 + 1 + 1 + 1 + 16 + 6 = 29）。
-pub const PUNCH_PACKET_LEN: usize = 29;
 
 /// `RCP2 v2` 认证打洞包定长字节数（4 + 1 + 1 + 1 + 1 + 8 + 8 + 8 + 16 = 48）。
 pub const PUNCH_V2_PACKET_LEN: usize = 48;
@@ -164,7 +161,7 @@ impl P2pRole {
 }
 
 /// P2P 建连所需的对端候选地址与本地端口提示。
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct P2pCandidates {
     /// 信令协调下发的会话标识（用于派生会话哈希）。
     pub session_id: String,
@@ -190,7 +187,7 @@ pub struct P2pCandidates {
     pub peer_nat_port_delta: Option<i16>,
     /// 对端 NAT 外网端口区间提示（如有）。
     pub peer_nat_port_range: Option<PortRangeHint>,
-    /// 服务端下发的会话共享 `RCP2 v2` HMAC 密钥（32 位十六进制字符串，缺失或非法时回退 `v1`）。
+    /// 服务端下发的会话共享 `RCP2 v2` HMAC 密钥（必须为 32 位十六进制字符串；缺失或非法时直接拒绝打洞，严禁无鉴权回退）。
     pub punch_secret: Option<String>,
     /// 服务端协调的快侧打洞起跑延迟（毫秒）。
     pub start_after_ms: Option<u16>,
@@ -210,19 +207,43 @@ pub struct P2pCandidates {
     pub peer_device_id: Option<String>,
 }
 
-/// 解码后的 `RCP2 v1` 29 字节 UDP 打洞包。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PunchPacket {
-    /// 协议版本号（固定为 [`PUNCH_VERSION`] = `1`）。
-    pub version: u8,
-    /// 发送方角色。
-    pub role: P2pRole,
-    /// 是否为确认包（`false` = Probe，`true` = Ack）。
-    pub ack: bool,
-    /// 会话 ID 派生的 16 字节哈希。
-    pub session_hash: [u8; 16],
-    /// 6 字节随机 nonce。
-    pub nonce: [u8; 6],
+impl std::fmt::Debug for P2pCandidates {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("P2pCandidates")
+            .field("session_id", &self.session_id)
+            .field("self_public_addrs", &self.self_public_addrs)
+            .field("peer_public_addr", &self.peer_public_addr)
+            .field("peer_public_addrs", &self.peer_public_addrs)
+            .field("peer_lan_addrs", &self.peer_lan_addrs)
+            .field("local_udp_port", &self.local_udp_port)
+            .field("self_nat_type", &self.self_nat_type)
+            .field("self_nat_port_delta", &self.self_nat_port_delta)
+            .field("self_nat_port_range", &self.self_nat_port_range)
+            .field("peer_nat_type", &self.peer_nat_type)
+            .field("peer_nat_port_delta", &self.peer_nat_port_delta)
+            .field("peer_nat_port_range", &self.peer_nat_port_range)
+            .field(
+                "punch_secret",
+                &self.punch_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("start_after_ms", &self.start_after_ms)
+            .field("relay_fallback_after_ms", &self.relay_fallback_after_ms)
+            .field("outbound_interface", &self.outbound_interface)
+            .field("has_budget", &self.budget.is_some())
+            .field("max_aux_override", &self.max_aux_override)
+            .field("track_label", &self.track_label)
+            .field("peer_device_id", &self.peer_device_id)
+            .finish()
+    }
+}
+
+impl zeroize::Zeroize for P2pCandidates {
+    fn zeroize(&mut self) {
+        if let Some(s) = &mut self.punch_secret {
+            s.zeroize();
+        }
+        self.punch_secret = None;
+    }
 }
 
 /// 解码且通过 HMAC-SHA256 校验后的 `RCP2 v2` 48 字节认证打洞包。

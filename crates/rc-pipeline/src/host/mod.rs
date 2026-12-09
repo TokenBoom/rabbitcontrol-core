@@ -37,7 +37,7 @@ use diag::{
     ThreadExitSignal,
 };
 #[cfg(test)]
-use encode_loop::run_pipelined_encode_loop;
+use encode_loop::run_pipelined_encode_loop_with_idr;
 use encode_loop::{
     signal_wake, spawn_capture_thread, spawn_encode_thread, CapCmd, CapMailbox, CapMsg, EncCmd,
     EncodeDone, EncodeReq,

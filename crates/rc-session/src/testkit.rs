@@ -288,18 +288,8 @@ pub fn pair() -> (MockTransport, MockTransport) {
 // T18 追加：脚本输入源 / 记录型注入器 / 关键批共享口径
 // ─────────────────────────────────────────────────────────────────
 
-/// 批内是否含关键事件：按下/抬起（MouseButton/Key）、滚轮（MouseWheel）
-/// ——即 MouseMove 与 Sync 之外的全部。
-///
-/// **共享口径函数**：InputAck「关键批」的判定（client 发送侧统计与
-/// host 回执侧计数）必须与 testkit/真实 InputBridge 用同一个实现，
-/// 不得各写一套（设计师风险 6 / 坑 6）。host 与 client 会话均从这里
-/// 调用，两侧天然同源。
-pub fn batch_is_key(events: &[InputEvent]) -> bool {
-    events
-        .iter()
-        .any(|ev| !matches!(ev, InputEvent::MouseMove { .. } | InputEvent::Sync))
-}
+/// 批内是否含关键事件的共享口径函数（权威实现已迁至 [`rc_input::batch_is_key`]，此处保留重导出以兼容下游）。
+pub use rc_input::batch_is_key;
 
 /// 记录型注入器（host `--inject-mode record`）的内态：克隆共享。
 #[derive(Default)]

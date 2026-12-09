@@ -372,6 +372,7 @@ fn signaling_relay_first_upgrade_to_udp_p2p_updates_network_diagnostics() {
     })
     .expect("spawn host");
 
+    let upgrade_secret = "abcdef0123456789abcdef0123456789".to_string();
     host.offer_relay_incoming(RelayIncoming {
         session_id: "sess-diag-upgrade-01".to_string(),
         relay_addr: relay_addr_str.clone(),
@@ -384,6 +385,7 @@ fn signaling_relay_first_upgrade_to_udp_p2p_updates_network_diagnostics() {
         self_nat_port_delta: Some(0),
         peer_nat_type: NatType::ConeVerified,
         peer_nat_port_delta: Some(0),
+        punch_secret: Some(upgrade_secret.clone()),
         ..RelayIncoming::default()
     });
 
@@ -413,6 +415,7 @@ fn signaling_relay_first_upgrade_to_udp_p2p_updates_network_diagnostics() {
             self_nat_port_delta: Some(0),
             peer_nat_type: NatType::ConeVerified,
             peer_nat_port_delta: Some(0),
+            punch_secret: Some(upgrade_secret),
             ..ConnectGrant::default()
         }),
         ..UiSessionConfig::default()

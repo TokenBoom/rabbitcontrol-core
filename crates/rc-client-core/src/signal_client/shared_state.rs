@@ -76,7 +76,6 @@ pub(super) struct SharedState {
     pub(super) signal_port: u16,
     #[allow(dead_code)]
     pub(super) server_addr: String,
-    pub(super) use_tls: bool,
     pub(super) tls_ca_cert_pem: Option<String>,
     pub(super) connected_signal_peer_addr: Mutex<Option<SocketAddr>>,
     pub(super) connected_signal_peer_v4: Mutex<Option<SocketAddr>>,
@@ -159,6 +158,45 @@ pub(super) struct SharedState {
     pub(super) unknown_msg_count: AtomicU64,
     #[cfg(test)]
     pub(super) wol_relay_test_sink: WolRelayTestSink,
+}
+
+impl Drop for SharedState {
+    fn drop(&mut self) {
+        for item in self
+            .incoming
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter_mut()
+        {
+            zeroize::Zeroize::zeroize(item);
+        }
+        for (_, entry) in self
+            .pending_tcp_punch_coords
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values_mut()
+        {
+            if let Ok(coord) = entry {
+                zeroize::Zeroize::zeroize(coord);
+            }
+        }
+        if let Some(tok) = self
+            .udp_probe_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            zeroize::Zeroize::zeroize(tok);
+        }
+        if let Some(proxy) = self
+            .proxy_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            zeroize::Zeroize::zeroize(proxy);
+        }
+    }
 }
 
 fn snapshots_same_payload(a: &ServerStatusSnapshot, b: &ServerStatusSnapshot) -> bool {
@@ -264,7 +302,6 @@ impl SharedState {
             server_host: cfg.server_host.clone(),
             signal_port: cfg.signal_port,
             server_addr,
-            use_tls: cfg.use_https,
             tls_ca_cert_pem: cfg.ca_cert_pem.clone(),
             connected_signal_peer_addr: Mutex::new(None),
             connected_signal_peer_v4: Mutex::new(None),
@@ -909,11 +946,6 @@ impl SharedState {
         } else {
             SleepWake::TimedOut
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn unknown_msg_count(&self) -> u64 {
-        self.unknown_msg_count.load(Ordering::Relaxed)
     }
 
     pub(super) fn signal_stop(&self) {

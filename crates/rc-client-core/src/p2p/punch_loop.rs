@@ -1,12 +1,11 @@
 //! UDP 打洞分阶段状态机、多波次辅助套接字扩张、发包节拍与辅助收包泵。
 
-use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::nat::{canonicalize_socket_addr, is_global_unicast_ipv6, is_routable_public_ip};
+use crate::nat::{is_global_unicast_ipv6, is_routable_public_ip};
 
 use super::budget::{PunchBudgetConfig, PunchTelemetry, SharedPunchRateBudget};
 use super::socket::{spawn_aux_punch_sockets_capped, AuxPunchSocket, UnreachableTracker};
@@ -116,7 +115,7 @@ fn reserve_and_spawn_aux(
         ctx.candidates.outbound_interface.as_ref(),
         ctx.role,
         &ctx.candidates.session_id,
-        ctx.candidates.punch_secret.as_deref(),
+        ctx.punch_secret,
         ctx.deadline,
         ctx.cancel,
     );
@@ -148,6 +147,7 @@ pub(super) struct PunchLoopCtx<'a> {
     pub(super) role: P2pRole,
     pub(super) expected_role: P2pRole,
     pub(super) candidates: &'a P2pCandidates,
+    pub(super) punch_secret: [u8; 16],
     pub(super) targets: &'a [SocketAddr],
     pub(super) socket_is_ipv6: bool,
     pub(super) has_ipv4: bool,
@@ -241,7 +241,6 @@ impl Drop for PunchLoopState {
 pub(super) fn init_punch_loop_state(
     ctx: &PunchLoopCtx<'_>,
     remaining_after_start: Duration,
-    target_canons: &mut HashSet<SocketAddr>,
     mut telemetry: PunchTelemetry,
 ) -> PunchLoopState {
     let mut aux_sockets: Vec<AuxPunchSocket> = Vec::new();
@@ -273,9 +272,6 @@ pub(super) fn init_punch_loop_state(
                 initial_aux_spawned = !spawned.is_empty();
                 aux_sockets = spawned;
             }
-            for &t in aux_targets {
-                target_canons.insert(canonicalize_socket_addr(t));
-            }
             aux_targets_override = Some(aux_targets.clone());
             scan_targets = s.clone();
         }
@@ -289,9 +285,6 @@ pub(super) fn init_punch_loop_state(
                 aux_spawn_failed |= failed;
                 initial_aux_spawned = !spawned.is_empty();
                 aux_sockets = spawned;
-            }
-            for &t in aux_targets {
-                target_canons.insert(canonicalize_socket_addr(t));
             }
             aux_targets_override = Some(aux_targets.clone());
         }

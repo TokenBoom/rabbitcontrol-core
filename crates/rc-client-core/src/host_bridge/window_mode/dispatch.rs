@@ -497,14 +497,17 @@ impl SessionLoopCtx<'_> {
             window_layer: item.z_order,
             on_content_inset: Some(on_content_inset),
         };
+        #[allow(unused_mut)]
+        let mut cap_ov = None;
         #[cfg(test)]
-        let capture_res = if let Some(ref factory) = self.window_mode.capture_factory {
-            factory(item.window_id, &cap_cfg)
-        } else {
-            rc_pipeline::create_window_capture(item.window_id, &cap_cfg)
-        };
-        #[cfg(not(test))]
-        let capture_res = rc_pipeline::create_window_capture(item.window_id, &cap_cfg);
+        super::super::tests::hooks::fill_window_capture(
+            &self.window_mode.capture_factory,
+            item.window_id,
+            &cap_cfg,
+            &mut cap_ov,
+        );
+        let capture_res =
+            cap_ov.unwrap_or_else(|| rc_pipeline::create_window_capture(item.window_id, &cap_cfg));
 
         let capture = match capture_res {
             Ok(cap) => cap,
@@ -986,14 +989,12 @@ impl SessionLoopCtx<'_> {
         if self.hw_cleanup.virtual_display_count >= MAX_VIRTUAL_DISPLAYS_PER_SESSION {
             return Err("virtual display limit reached for this session".into());
         }
+        #[allow(unused_mut)]
+        let mut vd_ov = None;
         #[cfg(test)]
-        let created = if let Some(ref tp) = self.test_platform {
-            tp.create_virtual_display(1920, 1080, true)
-        } else {
-            crate::platform::create_virtual_display(1920, 1080, true)
-        };
-        #[cfg(not(test))]
-        let created = crate::platform::create_virtual_display(1920, 1080, true);
+        super::super::tests::hooks::fill_create_virtual_display(self, 1920, 1080, true, &mut vd_ov);
+        let created =
+            vd_ov.unwrap_or_else(|| crate::platform::create_virtual_display(1920, 1080, true));
 
         match created {
             Ok(info) => {
@@ -1011,23 +1012,20 @@ impl SessionLoopCtx<'_> {
         }
     }
 
-    pub(super) fn destroy_session_virtual_display(&self, display_id: u32) -> bool {
+    pub(in crate::host_bridge) fn destroy_session_virtual_display(&self, display_id: u32) -> bool {
+        #[allow(unused_mut)]
+        let mut ov = None;
         #[cfg(test)]
-        if let Some(ref tp) = self.test_platform {
-            return tp.destroy_virtual_display(display_id);
-        }
-        crate::platform::destroy_virtual_display(display_id)
+        super::super::tests::hooks::fill_destroy_virtual_display(self, display_id, &mut ov);
+        ov.unwrap_or_else(|| crate::platform::destroy_virtual_display(display_id))
     }
 
     pub(in crate::host_bridge) fn skip_test_hw_sleep(&self) -> bool {
+        #[allow(unused_mut)]
+        let mut skip = false;
         #[cfg(test)]
-        {
-            self.test_platform.is_some() || self.window_mode.capture_factory.is_some()
-        }
-        #[cfg(not(test))]
-        {
-            false
-        }
+        super::super::tests::hooks::fill_skip_hw_sleep(self, &mut skip);
+        skip
     }
 
     fn merge_app_windows_into_cached_topology(

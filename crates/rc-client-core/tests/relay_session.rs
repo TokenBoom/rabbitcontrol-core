@@ -911,7 +911,8 @@ fn live_172_16_1_2_nine_digit_code_full_session() {
         server_host: server_host.clone(),
         signal_port: DEFAULT_SIGNAL_PORT,
         relay_port: DEFAULT_RELAY_PORT,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: std::env::var("RC_LIVE_CA_CERT_PEM").ok(),
         device_key,
         cached_device_id: None,
         ..ServerConfig::default()
@@ -1132,6 +1133,7 @@ fn inproc_p2p_udp_hole_punch_connects_directly_without_relay() {
     .expect("spawn host");
 
     // 故意填入不可达的 TCP 中继地址（127.0.0.1:1），证明本次建连 100% 经由 UDP P2P 打洞直连。
+    let punch_secret = "0123456789abcdef0123456789abcdef".to_string();
     host.offer_relay_incoming(RelayIncoming {
         session_id: "sess-p2p-direct-01".to_string(),
         relay_addr: "127.0.0.1:1".to_string(),
@@ -1140,6 +1142,7 @@ fn inproc_p2p_udp_hole_punch_connects_directly_without_relay() {
         peer_public_addr: Some(format!("127.0.0.1:{client_udp_port}")),
         peer_lan_addrs: Vec::new(),
         local_udp_port: Some(host_udp_port),
+        punch_secret: Some(punch_secret.clone()),
         ..RelayIncoming::default()
     });
 
@@ -1164,6 +1167,7 @@ fn inproc_p2p_udp_hole_punch_connects_directly_without_relay() {
             peer_public_addr: Some(format!("127.0.0.1:{host_udp_port}")),
             peer_lan_addrs: Vec::new(),
             local_udp_port: Some(client_udp_port),
+            punch_secret: Some(punch_secret),
             ..ConnectGrant::default()
         }),
         ..UiSessionConfig::default()
@@ -1679,6 +1683,7 @@ fn inproc_p2p_split_brain_handshake_drop_falls_back_to_tcp_relay() {
     })
     .expect("spawn host");
 
+    let split_secret = "11223344556677889900aabbccddeeff".to_string();
     host.offer_relay_incoming(RelayIncoming {
         session_id: "sess-split-brain-01".to_string(),
         relay_addr: relay_addr_str.clone(),
@@ -1687,6 +1692,7 @@ fn inproc_p2p_split_brain_handshake_drop_falls_back_to_tcp_relay() {
         peer_public_addr: Some(format!("127.0.0.1:{client_udp_port}")),
         peer_lan_addrs: Vec::new(),
         local_udp_port: Some(host_udp_port),
+        punch_secret: Some(split_secret.clone()),
         ..RelayIncoming::default()
     });
 
@@ -1696,6 +1702,7 @@ fn inproc_p2p_split_brain_handshake_drop_falls_back_to_tcp_relay() {
         peer_public_addr: Some(format!("127.0.0.1:{host_udp_port}")),
         peer_lan_addrs: Vec::new(),
         local_udp_port: Some(client_udp_port),
+        punch_secret: Some(split_secret),
         ..Default::default()
     };
     let cancel = Arc::new(AtomicBool::new(false));
@@ -2017,6 +2024,7 @@ fn relay_first_400ms_and_delayed_bg_p2p_upgrades_losslessly_with_status_update()
     })
     .expect("spawn host");
 
+    let upgrade_secret = "fedcba9876543210fedcba9876543210".to_string();
     host.offer_relay_incoming(RelayIncoming {
         session_id: "sess-relay-first-upgrade".to_string(),
         relay_addr: relay_addr_str.clone(),
@@ -2027,6 +2035,7 @@ fn relay_first_400ms_and_delayed_bg_p2p_upgrades_losslessly_with_status_update()
         relay_fallback_after_ms: Some(400),
         self_nat_type: rc_client_core::nat::NatType::ConeVerified,
         peer_nat_type: rc_client_core::nat::NatType::ConeVerified,
+        punch_secret: Some(upgrade_secret.clone()),
         ..RelayIncoming::default()
     });
 
@@ -2054,6 +2063,7 @@ fn relay_first_400ms_and_delayed_bg_p2p_upgrades_losslessly_with_status_update()
             relay_fallback_after_ms: Some(400),
             self_nat_type: rc_client_core::nat::NatType::ConeVerified,
             peer_nat_type: rc_client_core::nat::NatType::ConeVerified,
+            punch_secret: Some(upgrade_secret),
             ..ConnectGrant::default()
         }),
         ..UiSessionConfig::default()

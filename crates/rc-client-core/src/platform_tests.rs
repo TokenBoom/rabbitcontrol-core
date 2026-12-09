@@ -40,6 +40,29 @@ pub(super) fn try_get_test_display_max_refresh_hz(display_id: Option<u32>) -> Op
         .map(|provider| provider(display_id))
 }
 
+pub(super) fn fill_outbound_binder(
+    out: &mut Option<std::io::Result<()>>,
+    sock: &socket2::Socket,
+    iface: &crate::net_iface::LocalInterface,
+    is_ipv6: bool,
+) {
+    *out = try_invoke_test_outbound_interface_binder(sock, iface, is_ipv6);
+}
+
+pub(super) fn fill_interface_discoverer(
+    out: &mut Option<Vec<crate::net_iface::RawNetworkInterface>>,
+) {
+    *out = try_invoke_test_interface_discoverer();
+}
+
+pub(super) fn fill_device_hardware_info(out: &mut Option<DeviceHardwareInfo>) {
+    *out = get_test_device_hardware_info();
+}
+
+pub(super) fn fill_display_max_refresh_hz(out: &mut Option<Option<u32>>, display_id: Option<u32>) {
+    *out = try_get_test_display_max_refresh_hz(display_id);
+}
+
 pub(crate) struct TestOutboundBinderGuard;
 
 impl Drop for TestOutboundBinderGuard {

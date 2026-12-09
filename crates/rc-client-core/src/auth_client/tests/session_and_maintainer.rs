@@ -11,7 +11,7 @@ use super::super::{
     load_auth_session, save_auth_session, AuthClientError, AuthSessionManager, AuthTokenResponse,
     StoredAuthSession,
 };
-use super::{make_test_pki, spawn_mock_server, temp_test_dir};
+use super::{make_test_pki, make_tls_server_config, spawn_mock_server, temp_test_dir};
 
 #[test]
 fn auth_session_lifecycle_concurrent_refresh_replay_and_restart_recovery() {
@@ -22,7 +22,8 @@ fn auth_session_lifecycle_concurrent_refresh_replay_and_restart_recovery() {
 
     let uid = "550e8400-e29b-41d4-a716-446655440000".to_string();
     let did = "604928235".to_string();
-    let (ca_pem, ca_fp, _, _, dev_cert_pem) = make_test_pki(&uid, &did);
+    let (ca_pem, ca_fp, srv_der, srv_pk8, dev_cert_pem) = make_test_pki(&uid, &did);
+    let tls_cfg = make_tls_server_config(srv_der, srv_pk8);
 
     let refresh_calls = Arc::new(AtomicUsize::new(0));
     let cert_issue_calls = Arc::new(AtomicUsize::new(0));
@@ -36,7 +37,7 @@ fn auth_session_lifecycle_concurrent_refresh_replay_and_restart_recovery() {
     let ca_pem_srv = ca_pem.clone();
     let dev_cert_pem_srv = dev_cert_pem.clone();
 
-    let server = spawn_mock_server(None, move |method, path, headers, body| {
+    let server = spawn_mock_server(Some(tls_cfg), move |method, path, headers, body| {
         let auth_hdr = headers.get("authorization").cloned().unwrap_or_default();
         match (method, path) {
             ("POST", "/api/v1/auth/register") => (
@@ -190,7 +191,7 @@ fn auth_session_lifecycle_concurrent_refresh_replay_and_restart_recovery() {
         enabled: true,
         server_host: "127.0.0.1".to_string(),
         api_port: server.port,
-        use_https: false,
+        use_https: true,
         ca_fingerprint_sha256: Some(ca_fp),
         ca_cert_pem: Some(ca_pem),
         cached_device_id: Some(did.clone()),
@@ -282,7 +283,8 @@ fn background_maintainer_rotates_expiring_token_and_stops_cleanly() {
 
     let uid = "550e8400-e29b-41d4-a716-446655440000".to_string();
     let did = "604928235".to_string();
-    let (ca_pem, ca_fp, _, _, dev_cert_pem) = make_test_pki(&uid, &did);
+    let (ca_pem, ca_fp, srv_der, srv_pk8, dev_cert_pem) = make_test_pki(&uid, &did);
+    let tls_cfg = make_tls_server_config(srv_der, srv_pk8);
 
     let refresh_count = Arc::new(AtomicUsize::new(0));
     let refresh_count_srv = Arc::clone(&refresh_count);
@@ -291,63 +293,65 @@ fn background_maintainer_rotates_expiring_token_and_stops_cleanly() {
     let ca_pem_srv = ca_pem.clone();
     let dev_cert_pem_srv = dev_cert_pem.clone();
 
-    let server = spawn_mock_server(None, move |method, path, _, _| match (method, path) {
-        ("POST", "/api/v1/auth/login") => (
-            200,
-            false,
-            serde_json::to_vec(&serde_json::json!({
-                "access_token": "acc-init",
-                "refresh_token": "ref-init",
-                "expires_in_sec": 900,
-                "user": {
-                    "id": uid_srv,
-                    "email": "bg@example.com",
-                    "display_name": "BG",
-                    "role": "user",
-                    "status": "active",
-                    "must_change_password": false,
-                    "token_version": 1
-                }
-            }))
-            .unwrap(),
-        ),
-        ("POST", "/api/v1/auth/refresh") => {
-            let n = refresh_count_srv.fetch_add(1, Ordering::SeqCst) + 1;
-            (
+    let server = spawn_mock_server(Some(tls_cfg), move |method, path, _, _| {
+        match (method, path) {
+            ("POST", "/api/v1/auth/login") => (
                 200,
                 false,
                 serde_json::to_vec(&serde_json::json!({
-                    "access_token": format!("acc-bg-{n}"),
-                    "refresh_token": format!("ref-bg-{n}"),
-                    "expires_in_sec": 900
+                    "access_token": "acc-init",
+                    "refresh_token": "ref-init",
+                    "expires_in_sec": 900,
+                    "user": {
+                        "id": uid_srv,
+                        "email": "bg@example.com",
+                        "display_name": "BG",
+                        "role": "user",
+                        "status": "active",
+                        "must_change_password": false,
+                        "token_version": 1
+                    }
                 }))
                 .unwrap(),
-            )
+            ),
+            ("POST", "/api/v1/auth/refresh") => {
+                let n = refresh_count_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                (
+                    200,
+                    false,
+                    serde_json::to_vec(&serde_json::json!({
+                        "access_token": format!("acc-bg-{n}"),
+                        "refresh_token": format!("ref-bg-{n}"),
+                        "expires_in_sec": 900
+                    }))
+                    .unwrap(),
+                )
+            }
+            ("POST", "/api/v1/certs/issue") => (
+                200,
+                false,
+                serde_json::to_vec(&serde_json::json!({
+                    "serial_hex": "01".repeat(16),
+                    "user_id": uid_srv,
+                    "device_id": did_srv,
+                    "fingerprint_sha256": "dd".repeat(32),
+                    "cert_pem": dev_cert_pem_srv,
+                    "ca_cert_pem": ca_pem_srv,
+                    "issued_at": "2026-11-23T00:00:00Z",
+                    "expires_at": "2026-11-30T00:00:00Z",
+                    "expires_at_unix_sec": 1_800_000_000u64 + 7 * 86_400
+                }))
+                .unwrap(),
+            ),
+            _ => (404, false, b"{}".to_vec()),
         }
-        ("POST", "/api/v1/certs/issue") => (
-            200,
-            false,
-            serde_json::to_vec(&serde_json::json!({
-                "serial_hex": "01".repeat(16),
-                "user_id": uid_srv,
-                "device_id": did_srv,
-                "fingerprint_sha256": "dd".repeat(32),
-                "cert_pem": dev_cert_pem_srv,
-                "ca_cert_pem": ca_pem_srv,
-                "issued_at": "2026-11-23T00:00:00Z",
-                "expires_at": "2026-11-30T00:00:00Z",
-                "expires_at_unix_sec": 1_800_000_000u64 + 7 * 86_400
-            }))
-            .unwrap(),
-        ),
-        _ => (404, false, b"{}".to_vec()),
     });
 
     let cfg = ServerConfig {
         enabled: true,
         server_host: "127.0.0.1".to_string(),
         api_port: server.port,
-        use_https: false,
+        use_https: true,
         ca_fingerprint_sha256: Some(ca_fp),
         ca_cert_pem: Some(ca_pem),
         cached_device_id: Some(did.clone()),
@@ -480,7 +484,8 @@ fn restore_on_startup_expired_token_does_not_unlock_when_refresh_fails() {
         enabled: true,
         server_host: "127.0.0.1".to_string(),
         api_port: server.port,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: Some(crate::test_pki::shared_pki().ca_pem.clone()),
         ..ServerConfig::default()
     };
     let expired = StoredAuthSession {
@@ -530,7 +535,8 @@ fn ensure_valid_access_token_adopts_newer_disk_session_without_replaying_refresh
         enabled: true,
         server_host: "127.0.0.1".to_string(),
         api_port: server.port,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: Some(crate::test_pki::shared_pki().ca_pem.clone()),
         ..ServerConfig::default()
     };
     let old = StoredAuthSession {
@@ -603,7 +609,8 @@ fn refresh_after_unauthorized_refreshes_via_http_even_when_disk_token_not_expire
         enabled: true,
         server_host: "127.0.0.1".to_string(),
         api_port: server.port,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: Some(crate::test_pki::shared_pki().ca_pem.clone()),
         ..ServerConfig::default()
     };
     let valid = StoredAuthSession {
@@ -654,7 +661,8 @@ fn perform_refresh_aborts_without_resurrecting_when_auth_file_wiped_or_switched(
         enabled: true,
         server_host: "127.0.0.1".to_string(),
         api_port: server.port,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: Some(crate::test_pki::shared_pki().ca_pem.clone()),
         ..ServerConfig::default()
     };
     let u1 = StoredAuthSession {
@@ -723,7 +731,8 @@ fn sync_external_wipe_from_disk_detects_missing_file_once() {
         enabled: true,
         server_host: "127.0.0.1".to_string(),
         api_port: 21118,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: Some(crate::test_pki::shared_pki().ca_pem.clone()),
         ..ServerConfig::default()
     };
     let sess = StoredAuthSession {
@@ -766,7 +775,8 @@ fn sync_external_login_from_disk_adopts_unexpired_session_once() {
         enabled: true,
         server_host: "127.0.0.1".to_string(),
         api_port: 21118,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: Some(crate::test_pki::shared_pki().ca_pem.clone()),
         ..ServerConfig::default()
     };
     let mgr = Arc::new(
@@ -827,7 +837,8 @@ fn maintainer_recovers_expired_access_token_after_initial_offline_startup() {
         enabled: true,
         server_host: "127.0.0.1".to_string(),
         api_port: server.port,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: Some(crate::test_pki::shared_pki().ca_pem.clone()),
         ..ServerConfig::default()
     };
     let expired = StoredAuthSession {
@@ -905,7 +916,8 @@ fn held_auth_file_lock_fails_closed_without_refresh_http_write_or_wipe() {
         enabled: true,
         server_host: "127.0.0.1".to_string(),
         api_port: server.port,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: Some(crate::test_pki::shared_pki().ca_pem.clone()),
         ..ServerConfig::default()
     };
     let stored = StoredAuthSession {
@@ -1009,6 +1021,196 @@ fn held_auth_file_lock_fails_closed_without_refresh_http_write_or_wipe() {
     let refreshed = mgr.ensure_valid_access_token().unwrap();
     assert_eq!(refreshed, "acc-new");
     assert_eq!(refresh_hits.load(Ordering::SeqCst), 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn clock_rollback_sentinel_fails_closed_on_reads_and_refuses_credential_persistence() {
+    let dir = temp_test_dir("clock-rollback-fail-closed");
+    let auth_path = dir.join("auth.json");
+    let cert_mgr = Arc::new(CertManager::load_or_init(dir.join("certs")).unwrap());
+    let cfg = ServerConfig {
+        enabled: true,
+        server_host: "127.0.0.1".to_string(),
+        api_port: 21118,
+        use_https: true,
+        ca_cert_pem: Some(crate::test_pki::shared_pki().ca_pem.clone()),
+        ..ServerConfig::default()
+    };
+
+    // 模拟系统时钟回拨至 1970 之前（now_sec == u64::MAX）
+    let mgr = AuthSessionManager::new(cfg.clone(), auth_path.clone(), Arc::clone(&cert_mgr))
+        .with_clock(Arc::new(|| u64::MAX));
+
+    let resp: AuthTokenResponse = serde_json::from_value(serde_json::json!({
+        "access_token": "acc-rollback",
+        "refresh_token": "ref-rollback",
+        "expires_in_sec": 900,
+        "user": {
+            "id": "u1",
+            "email": "u1@example.com",
+            "display_name": "U1",
+            "role": "user",
+            "must_change_password": false
+        }
+    }))
+    .unwrap();
+
+    // 写盘持久化必须直接拒绝，绝不把 u64::MAX 写入磁盘 auth.json
+    let err = mgr
+        .persist_token_response(&cfg, resp, None, None)
+        .expect_err("clock rollback sentinel must refuse persisting credentials");
+    assert!(matches!(err, AuthClientError::Protocol(_)), "{err:?}");
+    assert!(!auth_path.exists());
+    assert!(mgr.current_session().is_none());
+
+    // 证书过期时间戳 0 与 u64::MAX 在 resolve_cert_expiry_unix_sec 均必须拒绝
+    let pki = crate::test_pki::shared_pki();
+    let issued_zero = crate::auth_client::IssuedDeviceCertResponse {
+        serial_hex: "01".to_string(),
+        user_id: "u1".to_string(),
+        device_id: "604928235".to_string(),
+        fingerprint_sha256: String::new(),
+        cert_pem: pki.host_cert_pem.clone(),
+        ca_cert_pem: pki.ca_pem.clone(),
+        issued_at: String::new(),
+        expires_at: String::new(),
+        expires_at_unix_sec: Some(0),
+    };
+    assert!(
+        super::super::tls_wire::resolve_cert_expiry_unix_sec(&issued_zero, 1_700_000_000).is_err()
+    );
+
+    let issued_fallback = crate::auth_client::IssuedDeviceCertResponse {
+        expires_at_unix_sec: None,
+        ..issued_zero
+    };
+    assert!(
+        super::super::tls_wire::resolve_cert_expiry_unix_sec(&issued_fallback, u64::MAX).is_err()
+    );
+    assert!(
+        super::super::tls_wire::resolve_cert_expiry_unix_sec(&issued_fallback, u64::MAX - 10)
+            .is_err()
+    );
+
+    // 磁盘若残留 access_expires_at_unix_sec == u64::MAX 的凭据，load_auth_session 必须 fail-closed 返回 None
+    let poisoned_auth = StoredAuthSession {
+        user_id: "u1".to_string(),
+        email: "u1@example.com".to_string(),
+        display_name: "U1".to_string(),
+        role: "user".to_string(),
+        must_change_password: false,
+        access_token: "acc-poison".to_string(),
+        refresh_token: "ref-poison".to_string(),
+        access_expires_at_unix_sec: u64::MAX,
+        server_host: "127.0.0.1".to_string(),
+        api_port: 21118,
+    };
+    save_auth_session(&auth_path, &poisoned_auth).unwrap();
+    assert!(
+        load_auth_session(&auth_path).is_none(),
+        "load_auth_session must reject sentinel u64::MAX expiry"
+    );
+    let _ = fs::remove_file(&auth_path);
+
+    // 正常时钟写盘但服务端返回异常 expires_in_sec == u64::MAX 同样必须拒绝持久化
+    let normal_mgr = AuthSessionManager::new(cfg.clone(), auth_path.clone(), Arc::clone(&cert_mgr))
+        .with_clock(Arc::new(|| 1_700_000_000));
+    let overflow_resp: AuthTokenResponse = serde_json::from_value(serde_json::json!({
+        "access_token": "acc-ovf",
+        "refresh_token": "ref-ovf",
+        "expires_in_sec": u64::MAX,
+        "user": {
+            "id": "u1",
+            "email": "u1@example.com",
+            "display_name": "U1",
+            "role": "user",
+            "must_change_password": false
+        }
+    }))
+    .unwrap();
+    assert!(matches!(
+        normal_mgr.persist_token_response(&cfg, overflow_resp, None, None),
+        Err(AuthClientError::Protocol(_))
+    ));
+
+    // 时钟回拨期间刷新绝不发 HTTP 请求（避免消耗服务端一次性 RT 触发 family 吊销）
+    let refresh_hits = Arc::new(AtomicUsize::new(0));
+    let refresh_hits_srv = Arc::clone(&refresh_hits);
+    let srv = spawn_mock_server(None, move |_, _, _, _| {
+        refresh_hits_srv.fetch_add(1, Ordering::SeqCst);
+        (200, false, b"{}".to_vec())
+    });
+    let mut srv_cfg = cfg.clone();
+    srv_cfg.api_port = srv.port;
+    let valid_disk = StoredAuthSession {
+        access_expires_at_unix_sec: 1_700_000_900,
+        api_port: srv.port,
+        ..poisoned_auth
+    };
+    save_auth_session(&auth_path, &valid_disk).unwrap();
+    let rollback_mgr = AuthSessionManager::new(srv_cfg, auth_path.clone(), Arc::clone(&cert_mgr))
+        .with_clock(Arc::new(|| u64::MAX));
+    assert!(matches!(
+        rollback_mgr.restore_on_startup(),
+        Err(AuthClientError::Protocol(_))
+    ));
+    assert_eq!(
+        refresh_hits.load(Ordering::SeqCst),
+        0,
+        "clock rollback must refuse HTTP refresh before consuming one-time refresh token"
+    );
+
+    // CertManager save_device_cert / load_device_cert / needs_renewal 对 0 与 u64::MAX 均 fail-closed
+    // 先写入合法未过期元数据做正对照，确保后续 0 / u64::MAX 断言确实命中哨兵守卫而非文件缺失。
+    fs::write(
+        cert_mgr.certs_dir().join("device_cert.pem"),
+        &pki.host_cert_pem,
+    )
+    .unwrap();
+    let valid_meta = crate::cert_manager::DeviceCertMetadata {
+        serial_hex: "01".to_string(),
+        user_id: crate::test_pki::TEST_USER_ID.to_string(),
+        device_id: crate::test_pki::TEST_HOST_DID.to_string(),
+        expires_at_unix_sec: 1_800_000_000,
+        fingerprint_sha256: String::new(),
+        issued_at_unix_sec: 1_700_000_000,
+    };
+    fs::write(
+        cert_mgr.certs_dir().join("device_cert_meta.json"),
+        serde_json::to_vec(&valid_meta).unwrap(),
+    )
+    .unwrap();
+    assert!(cert_mgr.load_device_cert().is_some());
+    assert!(!cert_mgr.needs_renewal_for(
+        1_700_000_000,
+        crate::test_pki::TEST_USER_ID,
+        crate::test_pki::TEST_HOST_DID
+    ));
+
+    for bad_exp in [0u64, u64::MAX] {
+        let meta = crate::cert_manager::DeviceCertMetadata {
+            expires_at_unix_sec: bad_exp,
+            ..valid_meta.clone()
+        };
+        assert!(cert_mgr
+            .save_device_cert(&pki.host_cert_pem, &meta)
+            .is_err());
+        // 即使磁盘残留坏元数据，load_device_cert / needs_renewal / needs_renewal_for 仍须 fail-closed
+        fs::write(
+            cert_mgr.certs_dir().join("device_cert_meta.json"),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+        assert!(cert_mgr.load_device_cert().is_none());
+        assert!(cert_mgr.needs_renewal(1_700_000_000));
+        assert!(cert_mgr.needs_renewal_for(
+            1_700_000_000,
+            crate::test_pki::TEST_USER_ID,
+            crate::test_pki::TEST_HOST_DID
+        ));
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

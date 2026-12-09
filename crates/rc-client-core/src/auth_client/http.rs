@@ -26,12 +26,11 @@ pub const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// TCP 读写超时（10 秒）。
 pub const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// 同步轻量 HTTP/HTTPS API 客户端。
+/// 同步轻量 HTTPS（TLS 1.3）API 客户端（全局强制加密，禁止明文 HTTP）。
 #[derive(Debug, Clone)]
 pub struct AuthHttpClient {
     server_host: String,
     api_port: u16,
-    use_https: bool,
     ca_cert_pem: Option<String>,
     connect_timeout: Duration,
     io_timeout: Duration,
@@ -39,8 +38,13 @@ pub struct AuthHttpClient {
 }
 
 impl AuthHttpClient {
-    /// 由 [`ServerConfig`] 构造客户端。
+    /// 由 [`ServerConfig`] 构造客户端（`cfg.use_https == false` 时直接 fail-closed 拒绝）。
     pub fn from_server_config(cfg: &ServerConfig) -> Result<Self, AuthClientError> {
+        if !cfg.use_https {
+            return Err(AuthClientError::Tls(
+                "已强制要求 HTTPS，禁止明文 HTTP 连接".to_string(),
+            ));
+        }
         let host = cfg.server_host.trim().to_string();
         if host.is_empty() {
             return Err(AuthClientError::Config("服务器地址不能为空".to_string()));
@@ -51,7 +55,6 @@ impl AuthHttpClient {
         Ok(Self {
             server_host: host,
             api_port: cfg.api_port,
-            use_https: cfg.use_https,
             ca_cert_pem: cfg
                 .ca_cert_pem
                 .as_ref()
@@ -63,13 +66,18 @@ impl AuthHttpClient {
         })
     }
 
-    /// 显式指定连接参数构造客户端。
+    /// 显式指定连接参数构造客户端（`use_https == false` 时直接 fail-closed 拒绝）。
     pub fn new(
         server_host: impl Into<String>,
         api_port: u16,
         use_https: bool,
         ca_cert_pem: Option<String>,
     ) -> Result<Self, AuthClientError> {
+        if !use_https {
+            return Err(AuthClientError::Tls(
+                "已强制要求 HTTPS，禁止明文 HTTP 连接".to_string(),
+            ));
+        }
         let host = server_host.into().trim().to_string();
         if host.is_empty() {
             return Err(AuthClientError::Config("服务器地址不能为空".to_string()));
@@ -80,7 +88,6 @@ impl AuthHttpClient {
         Ok(Self {
             server_host: host,
             api_port,
-            use_https,
             ca_cert_pem: ca_cert_pem
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
@@ -122,42 +129,9 @@ impl AuthHttpClient {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
 
-        let (ca_bundle, leaf_fp, verified_client) = if self.use_https {
-            if let Some(ref anchored_pem) = self.ca_cert_pem {
-                let ca: Option<CaBundleResponse> = match self.get_json("/api/v1/pki/ca", None) {
-                    Ok(bundle) => {
-                        verify_ca_bundle_integrity(&bundle, expected_fp.as_deref())?;
-                        Some(bundle)
-                    }
-                    Err(AuthClientError::Api { status: 404, .. }) => None,
-                    Err(err) => return Err(err),
-                };
-                let mut client = Self::new(
-                    self.server_host.clone(),
-                    self.api_port,
-                    true,
-                    Some(anchored_pem.clone()),
-                )?;
-                client.set_proxy(self.proxy.clone());
-                (ca, None, client)
-            } else {
-                let (resp, captured) =
-                    self.execute_tofu_probe("GET", "/api/v1/pki/ca", None, None)?;
-                let bundle: CaBundleResponse = parse_json_response(resp)?;
-                verify_ca_bundle_integrity(&bundle, expected_fp.as_deref())?;
-                verify_captured_tls_against_ca(&self.server_host, &captured, &bundle.ca_cert_pem)?;
-                let leaf_fp = sha256_hex(&captured.end_entity_der);
-                let mut client = Self::new(
-                    self.server_host.clone(),
-                    self.api_port,
-                    true,
-                    Some(bundle.ca_cert_pem.clone()),
-                )?;
-                client.set_proxy(self.proxy.clone());
-                (Some(bundle), Some(leaf_fp), client)
-            }
-        } else {
-            let ca = match self.get_json::<CaBundleResponse>("/api/v1/pki/ca", None) {
+        let (ca_bundle, leaf_fp, verified_client) = if let Some(ref anchored_pem) = self.ca_cert_pem
+        {
+            let ca: Option<CaBundleResponse> = match self.get_json("/api/v1/pki/ca", None) {
                 Ok(bundle) => {
                     verify_ca_bundle_integrity(&bundle, expected_fp.as_deref())?;
                     Some(bundle)
@@ -165,7 +139,28 @@ impl AuthHttpClient {
                 Err(AuthClientError::Api { status: 404, .. }) => None,
                 Err(err) => return Err(err),
             };
-            (ca, None, self.clone())
+            let mut client = Self::new(
+                self.server_host.clone(),
+                self.api_port,
+                true,
+                Some(anchored_pem.clone()),
+            )?;
+            client.set_proxy(self.proxy.clone());
+            (ca, None, client)
+        } else {
+            let (resp, captured) = self.execute_tofu_probe("GET", "/api/v1/pki/ca", None, None)?;
+            let bundle: CaBundleResponse = parse_json_response(resp)?;
+            verify_ca_bundle_integrity(&bundle, expected_fp.as_deref())?;
+            verify_captured_tls_against_ca(&self.server_host, &captured, &bundle.ca_cert_pem)?;
+            let leaf_fp = sha256_hex(&captured.end_entity_der);
+            let mut client = Self::new(
+                self.server_host.clone(),
+                self.api_port,
+                true,
+                Some(bundle.ca_cert_pem.clone()),
+            )?;
+            client.set_proxy(self.proxy.clone());
+            (Some(bundle), Some(leaf_fp), client)
         };
 
         let health: HealthStatusResponse = verified_client.get_json("/api/v1/health", None)?;
@@ -186,7 +181,7 @@ impl AuthHttpClient {
 
     /// 拉取服务端 Root CA 与 Ed25519 鉴权公钥（`GET /api/v1/pki/ca`）。
     pub fn fetch_ca_bundle(&self) -> Result<CaBundleResponse, AuthClientError> {
-        if self.use_https && self.ca_cert_pem.is_none() {
+        if self.ca_cert_pem.is_none() {
             let (resp, captured) = self.execute_tofu_probe("GET", "/api/v1/pki/ca", None, None)?;
             let bundle: CaBundleResponse = parse_json_response(resp)?;
             verify_ca_bundle_integrity(&bundle, None)?;
@@ -247,15 +242,16 @@ impl AuthHttpClient {
         &self,
         req: &DeviceRegisterRequest,
     ) -> Result<DeviceRegisterResponse, AuthClientError> {
-        let mut payload = req.clone();
+        let mut payload = zeroize::Zeroizing::new(req.clone());
+        let p = &mut *payload;
         fill_hardware_fields_from_platform(
-            &mut payload.cpu_model,
-            &mut payload.mac_address,
-            &mut payload.total_memory_mb,
-            &mut payload.os_version,
-            &mut payload.gpu_model,
+            &mut p.cpu_model,
+            &mut p.mac_address,
+            &mut p.total_memory_mb,
+            &mut p.os_version,
+            &mut p.gpu_model,
         );
-        self.post_json("/api/v1/devices/register", None, &payload)
+        self.post_json("/api/v1/devices/register", None, &*payload)
     }
 
     /// 原子轮换 Refresh Token（`POST /api/v1/auth/refresh`）。
@@ -487,8 +483,10 @@ impl AuthHttpClient {
         bearer_token: Option<&str>,
         req: &Req,
     ) -> Result<Resp, AuthClientError> {
-        let body = serde_json::to_vec(req)
-            .map_err(|e| AuthClientError::Protocol(format!("序列化请求体失败：{e}")))?;
+        let body = zeroize::Zeroizing::new(
+            serde_json::to_vec(req)
+                .map_err(|e| AuthClientError::Protocol(format!("序列化请求体失败：{e}")))?,
+        );
         let resp = self.execute("POST", path, bearer_token, Some(&body))?;
         parse_json_response(resp)
     }
@@ -499,8 +497,10 @@ impl AuthHttpClient {
         bearer_token: Option<&str>,
         req: &Req,
     ) -> Result<Resp, AuthClientError> {
-        let body = serde_json::to_vec(req)
-            .map_err(|e| AuthClientError::Protocol(format!("序列化请求体失败：{e}")))?;
+        let body = zeroize::Zeroizing::new(
+            serde_json::to_vec(req)
+                .map_err(|e| AuthClientError::Protocol(format!("序列化请求体失败：{e}")))?,
+        );
         let resp = self.execute("PATCH", path, bearer_token, Some(&body))?;
         parse_json_response(resp)
     }
@@ -512,7 +512,13 @@ impl AuthHttpClient {
         bearer_token: Option<&str>,
         body: Option<&[u8]>,
     ) -> Result<RawHttpResponse, AuthClientError> {
-        let proxy = self.effective_proxy();
+        let ca_pem = self.ca_cert_pem.as_deref().ok_or_else(|| {
+            AuthClientError::Tls("HTTPS 已强制开启但尚未锚定 Root CA，请先探测服务器".to_string())
+        })?;
+        let tls_cfg = build_anchored_tls_config(ca_pem)?;
+        let server_name = parse_server_name(&self.server_host)?;
+
+        let proxy = zeroize::Zeroizing::new(self.effective_proxy());
         let stream = connect_tcp_with_timeout(
             &self.server_host,
             self.api_port,
@@ -521,22 +527,18 @@ impl AuthHttpClient {
             &proxy,
         )?;
         let host_header = format_http_host_header(&self.server_host, self.api_port);
-        let req_bytes = build_http_request(method, path, &host_header, bearer_token, body);
+        let req_bytes = zeroize::Zeroizing::new(build_http_request(
+            method,
+            path,
+            &host_header,
+            bearer_token,
+            body,
+        ));
 
-        if self.use_https {
-            let ca_pem = self.ca_cert_pem.as_deref().ok_or_else(|| {
-                AuthClientError::Tls("HTTPS 已开启但尚未锚定 Root CA，请先探测服务器".to_string())
-            })?;
-            let tls_cfg = build_anchored_tls_config(ca_pem)?;
-            let server_name = parse_server_name(&self.server_host)?;
-            let conn = ClientConnection::new(Arc::new(tls_cfg), server_name)
-                .map_err(|e| AuthClientError::Tls(format!("初始化 TLS 会话失败：{e}")))?;
-            let mut tls_stream = rustls::StreamOwned::new(conn, stream);
-            write_and_read_http(&mut tls_stream, &req_bytes, true)
-        } else {
-            let mut tcp_stream = stream;
-            write_and_read_http(&mut tcp_stream, &req_bytes, false)
-        }
+        let conn = ClientConnection::new(Arc::new(tls_cfg), server_name)
+            .map_err(|e| AuthClientError::Tls(format!("初始化 TLS 会话失败：{e}")))?;
+        let mut tls_stream = rustls::StreamOwned::new(conn, stream);
+        write_and_read_http(&mut tls_stream, &req_bytes)
     }
 
     fn execute_tofu_probe(
@@ -546,7 +548,7 @@ impl AuthHttpClient {
         bearer_token: Option<&str>,
         body: Option<&[u8]>,
     ) -> Result<(RawHttpResponse, CapturedTlsChain), AuthClientError> {
-        let proxy = self.effective_proxy();
+        let proxy = zeroize::Zeroizing::new(self.effective_proxy());
         let stream = connect_tcp_with_timeout(
             &self.server_host,
             self.api_port,
@@ -555,7 +557,13 @@ impl AuthHttpClient {
             &proxy,
         )?;
         let host_header = format_http_host_header(&self.server_host, self.api_port);
-        let req_bytes = build_http_request(method, path, &host_header, bearer_token, body);
+        let req_bytes = zeroize::Zeroizing::new(build_http_request(
+            method,
+            path,
+            &host_header,
+            bearer_token,
+            body,
+        ));
 
         let captured = Arc::new(Mutex::new(None));
         let verifier = Arc::new(TofuProbeCertVerifier {
@@ -575,7 +583,7 @@ impl AuthHttpClient {
         let conn = ClientConnection::new(Arc::new(tls_cfg), server_name)
             .map_err(|e| AuthClientError::Tls(format!("初始化 TOFU TLS 会话失败：{e}")))?;
         let mut tls_stream = rustls::StreamOwned::new(conn, stream);
-        let resp = write_and_read_http(&mut tls_stream, &req_bytes, true)?;
+        let resp = write_and_read_http(&mut tls_stream, &req_bytes)?;
 
         let chain = captured
             .lock()

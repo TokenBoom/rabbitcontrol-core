@@ -94,8 +94,8 @@ impl SignalClientHandle {
 
     /// 按需向信令服务器发起短连接 `TcpProbe`，观测本端外网 TCP 地址与可复用的本地端口。
     ///
-    /// 复用当前信令地址、TLS 配置（开启 `use_https` 时严格使用锚定 Root CA 构建 TLS 1.3，
-    /// 缺失 CA 时 fail-closed 不降级明文）、已注册 `device_id` 与服务端下发的 `udp_probe_token`。
+    /// 复用当前信令地址、TLS 1.3 配置（强制使用锚定 Root CA，缺失 CA 时 fail-closed 不降级明文）、
+    /// 已注册 `device_id` 与服务端下发的 `udp_probe_token`。
     pub fn probe_tcp_external_addr(
         &self,
         outbound_iface: Option<&crate::net_iface::LocalInterface>,
@@ -148,6 +148,23 @@ impl SignalClientHandle {
             })?;
         let token_hex = encode_probe_token_hex(token_bytes);
 
+        // 先校验 TLS 1.3 锚定 CA 与主机名，确保缺失/无效 CA 时 0ms fail-closed 且不触发任何外网 DNS/TCP 流量。
+        let ca_pem = self
+            .shared
+            .tls_ca_cert_pem
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| crate::tcp_p2p::TcpProbeError {
+                cause: P2pFailCause::TcpProbeFailed,
+                message: "已强制要求 TLS/HTTPS，缺少服务器 Root CA 证书，拒绝明文 TcpProbe"
+                    .to_string(),
+            })?;
+        let tls_cfg = Some(crate::tcp_p2p::build_tcp_probe_tls_config(ca_pem)?);
+        let server_name = Some(crate::tcp_p2p::parse_tcp_probe_server_name(
+            &self.shared.server_host,
+        )?);
+
         let resolve_budget = deadline.saturating_duration_since(Instant::now());
         let signal_addrs = self.resolve_signal_tcp_addrs_for_probe_with_timeout(
             outbound_iface,
@@ -177,21 +194,6 @@ impl SignalClientHandle {
                 message: "TcpProbe 超时".to_string(),
             });
         }
-
-        let (tls_cfg, server_name) = if self.shared.use_tls {
-            let ca_pem = self.shared.tls_ca_cert_pem.as_deref().ok_or_else(|| {
-                crate::tcp_p2p::TcpProbeError {
-                    cause: P2pFailCause::TcpProbeFailed,
-                    message: "已开启 TLS/HTTPS 但缺少服务器 Root CA 证书，拒绝明文 TcpProbe"
-                        .to_string(),
-                }
-            })?;
-            let cfg = crate::tcp_p2p::build_tcp_probe_tls_config(ca_pem)?;
-            let sname = crate::tcp_p2p::parse_tcp_probe_server_name(&self.shared.server_host)?;
-            (Some(cfg), Some(sname))
-        } else {
-            (None, None)
-        };
 
         // 当解析到双栈两个候选目标且总预算充裕时，为主探测预留退路（至多占 65% 且至少给异族兜底留 250ms），
         // 避免主族黑洞静默丢包耗尽全部预算导致异族兜底被饿死。

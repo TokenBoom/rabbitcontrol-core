@@ -11,7 +11,7 @@ fn symmetric_random_both_sides_public_ipv4_only_probes_phase1_bounded() {
     let peer_addr2 = peer_sock2.local_addr().unwrap();
 
     let session_id = "sym-rand-phase1-public-v4";
-    let expected_hash = derive_session_hash(session_id);
+    let expected_hash = derive_session_hash_v2(session_id);
     let cand_phase1 = P2pCandidates {
         session_id: session_id.to_string(),
         peer_public_addr: Some(peer_addr1.to_string()),
@@ -22,6 +22,7 @@ fn symmetric_random_both_sides_public_ipv4_only_probes_phase1_bounded() {
         self_nat_port_delta: None,
         peer_nat_type: NatType::ApdmRandom,
         peer_nat_port_delta: None,
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         ..Default::default()
     };
 
@@ -39,8 +40,11 @@ fn symmetric_random_both_sides_public_ipv4_only_probes_phase1_bounded() {
         let mut buf = [0u8; 256];
         let mut count = 0usize;
         while let Ok((n, _)) = sock.recv_from(&mut buf) {
-            if let Some(pkt) = decode_punch_packet(&buf[..n]) {
-                if pkt.role == P2pRole::Client && !pkt.ack && pkt.session_hash == expected_hash {
+            if let Some(pkt) = decode_and_verify_punch_packet_v2(&buf[..n], &TEST_PUNCH_SECRET) {
+                if pkt.role == P2pRole::Client
+                    && (pkt.flags & PUNCH_V2_FLAG_ACK) == 0
+                    && pkt.session_hash == expected_hash
+                {
                     count += 1;
                 }
             }
@@ -80,6 +84,7 @@ fn symmetric_random_both_sides_public_ipv4_only_probes_phase1_bounded() {
         local_udp_port: Some(host_port),
         self_nat_type: NatType::ApdmRandom,
         peer_nat_type: NatType::ApdmRandom,
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         ..Default::default()
     };
     let client_cand = P2pCandidates {
@@ -89,6 +94,7 @@ fn symmetric_random_both_sides_public_ipv4_only_probes_phase1_bounded() {
         local_udp_port: Some(client_port),
         self_nat_type: NatType::ApdmRandom,
         peer_nat_type: NatType::ApdmRandom,
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         ..Default::default()
     };
     let cancel_h = Arc::new(AtomicBool::new(false));
@@ -112,7 +118,7 @@ fn symmetric_random_both_sides_ipv4_only_succeeds_in_phase1_when_peer_replies_ac
     let peer_sock = UdpSocket::bind("127.0.0.1:0").expect("bind simulated loose-filter peer");
     let peer_addr = peer_sock.local_addr().unwrap();
     let session_id = "sym-rand-phase1-loose-filter-ok";
-    let session_hash = derive_session_hash(session_id);
+    let session_hash = derive_session_hash_v2(session_id);
 
     let peer_thread = thread::spawn(move || {
         peer_sock
@@ -122,18 +128,20 @@ fn symmetric_random_both_sides_ipv4_only_succeeds_in_phase1_when_peer_replies_ac
         let (n, from_addr) = peer_sock
             .recv_from(&mut buf)
             .expect("peer must receive Phase 1 RCP2 probe");
-        let pkt = decode_punch_packet(&buf[..n]).expect("valid RCP2 probe");
+        let pkt = decode_and_verify_punch_packet_v2(&buf[..n], &TEST_PUNCH_SECRET)
+            .expect("valid RCP2 v2 probe");
         assert_eq!(pkt.role, P2pRole::Client);
-        assert!(!pkt.ack);
+        assert_eq!(pkt.flags & PUNCH_V2_FLAG_ACK, 0);
         assert_eq!(pkt.session_hash, session_hash);
 
-        let ack = encode_punch_packet(&PunchPacket {
-            version: PUNCH_VERSION,
-            role: P2pRole::Host,
-            ack: true,
+        let ack = encode_punch_packet_v2(
+            P2pRole::Host,
+            true,
             session_hash,
-            nonce: [7, 6, 5, 4, 3, 2],
-        });
+            [7, 6, 5, 4, 3, 2, 1, 0],
+            pkt.sender_nonce,
+            &TEST_PUNCH_SECRET,
+        );
         peer_sock
             .send_to(&ack, from_addr)
             .expect("send RCP2 Ack back");
@@ -146,6 +154,7 @@ fn symmetric_random_both_sides_ipv4_only_succeeds_in_phase1_when_peer_replies_ac
         peer_lan_addrs: Vec::new(),
         self_nat_type: NatType::ApdmRandom,
         peer_nat_type: NatType::ApdmRandom,
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         ..Default::default()
     };
     let cancel = AtomicBool::new(false);
@@ -172,7 +181,7 @@ fn punch_udp_pair_cone_to_sequential_symmetric_delta_plus_3_succeeds() {
     let host_port = reserve_ephemeral_udp_port();
 
     let session_id = "cone-vs-seq-sym-plus-3";
-    let session_hash = derive_session_hash(session_id);
+    let session_hash = derive_session_hash_v2(session_id);
 
     let peer_thread = thread::spawn(move || {
         sym_real_sock
@@ -183,17 +192,19 @@ fn punch_udp_pair_cone_to_sequential_symmetric_delta_plus_3_succeeds() {
         let (n, from_addr) = sym_real_sock
             .recv_from(&mut buf)
             .expect("must receive Phase 2 predicted probe on base+3");
-        let pkt = decode_punch_packet(&buf[..n]).expect("valid host probe");
+        let pkt = decode_and_verify_punch_packet_v2(&buf[..n], &TEST_PUNCH_SECRET)
+            .expect("valid host v2 probe");
         assert_eq!(pkt.role, P2pRole::Host);
-        assert!(!pkt.ack);
+        assert_eq!(pkt.flags & PUNCH_V2_FLAG_ACK, 0);
 
-        let client_ack = encode_punch_packet(&PunchPacket {
-            version: PUNCH_VERSION,
-            role: P2pRole::Client,
-            ack: true,
+        let client_ack = encode_punch_packet_v2(
+            P2pRole::Client,
+            true,
             session_hash,
-            nonce: [5u8; 6],
-        });
+            [5u8; 8],
+            pkt.sender_nonce,
+            &TEST_PUNCH_SECRET,
+        );
         sym_real_sock.send_to(&client_ack, from_addr).unwrap();
     });
 
@@ -204,6 +215,7 @@ fn punch_udp_pair_cone_to_sequential_symmetric_delta_plus_3_succeeds() {
         self_nat_type: NatType::ConeVerified,
         peer_nat_type: NatType::ApdmSeq,
         peer_nat_port_delta: Some(3),
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         ..Default::default()
     };
     let cancel = AtomicBool::new(false);
@@ -233,7 +245,7 @@ fn punch_udp_pair_cone_to_random_symmetric_birthday_succeeds_without_fd_leak() {
     assert_ne!(host_port, client_primary_port);
 
     let session_id = "cone-vs-rand-sym-birthday";
-    let session_hash = derive_session_hash(session_id);
+    let session_hash = derive_session_hash_v2(session_id);
     let fake_quic_initial = b"\xc0\x00\x00\x00\x01birthday-aux-quic-initial".to_vec();
     let expected_quic = fake_quic_initial.clone();
 
@@ -247,7 +259,7 @@ fn punch_udp_pair_cone_to_random_symmetric_birthday_succeeds_without_fd_leak() {
         // 模拟对端主端口被对称 NAT 映射改变而无法直通，强制选出一个辅助生日 socket 完成握手
         for _ in 0..128 {
             let (n, from) = host_sock.recv_from(&mut buf).expect("recv client probe");
-            let Some(pkt) = decode_punch_packet(&buf[..n]) else {
+            let Some(pkt) = decode_and_verify_punch_packet_v2(&buf[..n], &TEST_PUNCH_SECRET) else {
                 continue;
             };
             if pkt.session_hash != session_hash || pkt.role != P2pRole::Client {
@@ -261,13 +273,15 @@ fn punch_udp_pair_cone_to_random_symmetric_birthday_succeeds_without_fd_leak() {
         }
         let aux_addr = chosen_aux_addr.expect("must receive probe from an aux birthday socket");
 
-        let host_probe = encode_punch_packet(&PunchPacket {
-            version: PUNCH_VERSION,
-            role: P2pRole::Host,
-            ack: false,
+        let host_nonce = [4u8; 8];
+        let host_probe = encode_punch_packet_v2(
+            P2pRole::Host,
+            false,
             session_hash,
-            nonce: [4u8; 6],
-        });
+            host_nonce,
+            [0u8; 8],
+            &TEST_PUNCH_SECRET,
+        );
         host_sock.send_to(&host_probe, aux_addr).unwrap();
 
         // 等待辅助 socket 回复 RCP2 Ack，再发合成 QUIC Initial（Ack 已覆盖或由 peek_from 保留）
@@ -275,8 +289,13 @@ fn punch_udp_pair_cone_to_random_symmetric_birthday_succeeds_without_fd_leak() {
         for _ in 0..64 {
             let (n, from) = host_sock.recv_from(&mut buf).expect("recv aux ack");
             if from == aux_addr {
-                if let Some(pkt) = decode_punch_packet(&buf[..n]) {
-                    if pkt.ack && pkt.role == P2pRole::Client && pkt.session_hash == session_hash {
+                if let Some(pkt) = decode_and_verify_punch_packet_v2(&buf[..n], &TEST_PUNCH_SECRET)
+                {
+                    if (pkt.flags & PUNCH_V2_FLAG_ACK) != 0
+                        && pkt.role == P2pRole::Client
+                        && pkt.session_hash == session_hash
+                        && pkt.echo_nonce == host_nonce
+                    {
                         got_ack = true;
                         break;
                     }
@@ -294,6 +313,7 @@ fn punch_udp_pair_cone_to_random_symmetric_birthday_succeeds_without_fd_leak() {
         local_udp_port: Some(client_primary_port),
         self_nat_type: NatType::ApdmRandom,
         peer_nat_type: NatType::ConeUnverified,
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         ..Default::default()
     };
     let cancel = AtomicBool::new(false);
@@ -375,6 +395,7 @@ fn udp_blocked_fast_fails_unless_ipv6_or_lan_present() {
         session_id: "udp-blocked-with-lan".to_string(),
         peer_lan_addrs: vec![format!("127.0.0.1:{client_port}")],
         local_udp_port: Some(host_port),
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         self_nat_type: NatType::UdpBlocked,
         peer_nat_type: NatType::ConeVerified,
         ..Default::default()
@@ -383,6 +404,7 @@ fn udp_blocked_fast_fails_unless_ipv6_or_lan_present() {
         session_id: "udp-blocked-with-lan".to_string(),
         peer_lan_addrs: vec![format!("127.0.0.1:{host_port}")],
         local_udp_port: Some(client_port),
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         self_nat_type: NatType::ConeVerified,
         peer_nat_type: NatType::UdpBlocked,
         ..Default::default()
@@ -410,6 +432,7 @@ fn single_side_udp_blocked_still_probes_known_peer_public_addr() {
         session_id: "single-udp-blocked".to_string(),
         peer_public_addr: Some(format!("127.0.0.1:{client_port}")),
         local_udp_port: Some(host_port),
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         self_nat_type: NatType::ConeVerified,
         peer_nat_type: NatType::UdpBlocked,
         ..Default::default()
@@ -418,6 +441,7 @@ fn single_side_udp_blocked_still_probes_known_peer_public_addr() {
         session_id: "single-udp-blocked".to_string(),
         peer_public_addr: Some(format!("127.0.0.1:{host_port}")),
         local_udp_port: Some(client_port),
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         self_nat_type: NatType::UdpBlocked,
         peer_nat_type: NatType::ConeVerified,
         ..Default::default()
@@ -547,7 +571,7 @@ fn two_wave_birthday_aux_drops_wave1_before_wave2_and_caps_at_96() {
         true,
         P2pRole::Client,
         "cap-check",
-        None,
+        TEST_PUNCH_SECRET,
         &cancel,
     );
     assert_eq!(capped.len(), MAX_AUX_SOCKETS_HARD_CAP);
@@ -652,35 +676,42 @@ fn cone_unverified_phase2a_narrow_neighborhood_hits_after_350ms() {
         local_udp_port: Some(client_primary),
         self_nat_type: NatType::ConeUnverified,
         peer_nat_type: NatType::ConeUnverified,
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         ..Default::default()
     };
 
-    let session_hash = derive_session_hash("cone-unverified-p2a");
+    let session_hash = derive_session_hash_v2("cone-unverified-p2a");
     let host_jh = thread::spawn(move || {
         let mut buf = [0u8; 256];
         let deadline = Instant::now() + Duration::from_secs(2);
+        let host_nonce = [0x17u8; 8];
         while Instant::now() < deadline {
             match host_sock.recv_from(&mut buf) {
-                Ok((len, src)) if decode_punch_packet(&buf[..len]).is_some() => {
-                    let ack = encode_punch_packet(&PunchPacket {
-                        version: PUNCH_VERSION,
-                        role: P2pRole::Host,
-                        ack: true,
-                        session_hash,
-                        nonce: [0x17u8; 6],
-                    });
-                    let _ = host_sock.send_to(&ack, src);
-                    let probe = encode_punch_packet(&PunchPacket {
-                        version: PUNCH_VERSION,
-                        role: P2pRole::Host,
-                        ack: false,
-                        session_hash,
-                        nonce: [0x17u8; 6],
-                    });
-                    let _ = host_sock.send_to(&probe, src);
-                    return src.port();
+                Ok((len, src)) => {
+                    if let Some(pkt) =
+                        decode_and_verify_punch_packet_v2(&buf[..len], &TEST_PUNCH_SECRET)
+                    {
+                        let ack = encode_punch_packet_v2(
+                            P2pRole::Host,
+                            true,
+                            session_hash,
+                            host_nonce,
+                            pkt.sender_nonce,
+                            &TEST_PUNCH_SECRET,
+                        );
+                        let _ = host_sock.send_to(&ack, src);
+                        let probe = encode_punch_packet_v2(
+                            P2pRole::Host,
+                            false,
+                            session_hash,
+                            host_nonce,
+                            [0u8; 8],
+                            &TEST_PUNCH_SECRET,
+                        );
+                        let _ = host_sock.send_to(&probe, src);
+                        return src.port();
+                    }
                 }
-                Ok(_) => {}
                 Err(err) if err.kind() == ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(5));
                 }
@@ -721,6 +752,7 @@ fn happy_eyeballs_v2_global_v6_head_start_does_not_block_ipv4_fallback() {
         peer_public_addr: Some(format!("127.0.0.1:{host_v4_port}")),
         peer_lan_addrs: vec![format!("[2001:db8::99]:{host_v4_port}")],
         local_udp_port: Some(client_port),
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         ..Default::default()
     };
     let parsed = parse_candidate_addrs(&client_cand);
@@ -732,32 +764,38 @@ fn happy_eyeballs_v2_global_v6_head_start_does_not_block_ipv4_fallback() {
         "global unicast IPv6 must sort before IPv4 even when peer_public_addrs is empty"
     );
 
-    let session_hash = derive_session_hash("happy-eyeballs-v2");
+    let session_hash = derive_session_hash_v2("happy-eyeballs-v2");
     let host_jh = thread::spawn(move || {
         let mut buf = [0u8; 256];
         let deadline = Instant::now() + Duration::from_secs(2);
+        let host_nonce = [0x22u8; 8];
         while Instant::now() < deadline {
             match host_v4.recv_from(&mut buf) {
-                Ok((len, src)) if decode_punch_packet(&buf[..len]).is_some() => {
-                    let ack = encode_punch_packet(&PunchPacket {
-                        version: PUNCH_VERSION,
-                        role: P2pRole::Host,
-                        ack: true,
-                        session_hash,
-                        nonce: [0x22u8; 6],
-                    });
-                    let _ = host_v4.send_to(&ack, src);
-                    let probe = encode_punch_packet(&PunchPacket {
-                        version: PUNCH_VERSION,
-                        role: P2pRole::Host,
-                        ack: false,
-                        session_hash,
-                        nonce: [0x22u8; 6],
-                    });
-                    let _ = host_v4.send_to(&probe, src);
-                    return;
+                Ok((len, src)) => {
+                    if let Some(pkt) =
+                        decode_and_verify_punch_packet_v2(&buf[..len], &TEST_PUNCH_SECRET)
+                    {
+                        let ack = encode_punch_packet_v2(
+                            P2pRole::Host,
+                            true,
+                            session_hash,
+                            host_nonce,
+                            pkt.sender_nonce,
+                            &TEST_PUNCH_SECRET,
+                        );
+                        let _ = host_v4.send_to(&ack, src);
+                        let probe = encode_punch_packet_v2(
+                            P2pRole::Host,
+                            false,
+                            session_hash,
+                            host_nonce,
+                            [0u8; 8],
+                            &TEST_PUNCH_SECRET,
+                        );
+                        let _ = host_v4.send_to(&probe, src);
+                        return;
+                    }
                 }
-                Ok(_) => {}
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(5));
                 }

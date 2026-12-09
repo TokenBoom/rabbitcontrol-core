@@ -1,6 +1,8 @@
 use rc_session::proto::ByeReason;
 
 pub use crate::bridge_shared::classify_relay_connect_error;
+#[cfg(test)]
+pub(crate) use crate::bridge_shared::is_local_mtls_config_error;
 pub(crate) use crate::bridge_shared::is_mtls_cert_or_config_error;
 
 use super::types::{SessionEnd, SESSION_SWITCHING_REASON};

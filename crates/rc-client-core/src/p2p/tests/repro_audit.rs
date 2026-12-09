@@ -21,6 +21,8 @@ fn make_ctx<'a>(
         role,
         expected_role,
         candidates,
+        punch_secret: parse_punch_secret(candidates.punch_secret.as_deref())
+            .unwrap_or(TEST_PUNCH_SECRET),
         targets,
         socket_is_ipv6: false,
         has_ipv4: true,
@@ -76,13 +78,8 @@ fn repro_p1_1_aux_reserved_leaks_on_round2_clear_and_track_exit() {
             cfg,
             &cancel,
         );
-        let mut target_canons = HashSet::from([target]);
-        let mut state = init_punch_loop_state(
-            &ctx,
-            Duration::from_secs(6),
-            &mut target_canons,
-            PunchTelemetry::default(),
-        );
+        let mut state =
+            init_punch_loop_state(&ctx, Duration::from_secs(6), PunchTelemetry::default());
         // Round 1 at t=1.3s: Host spawns aux sockets.
         advance_punch_phase(&ctx, &mut state, punch_start + Duration::from_millis(1300));
         assert!(
@@ -111,6 +108,7 @@ fn repro_p1_1_aux_reserved_leaks_on_round2_clear_and_track_exit() {
         let candidates = P2pCandidates {
             session_id: "repro-p1-1-exit".to_string(),
             peer_public_addr: Some(bh_addr.to_string()),
+            punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
             self_nat_type: NatType::ApdmRandom,
             peer_nat_type: NatType::ConeVerified,
             budget: Some(Arc::clone(&budget)),
@@ -171,13 +169,7 @@ fn repro_p1_2_pre_wave4_drain_truncates_on_3ms_slice() {
         cfg,
         &cancel,
     );
-    let mut target_canons = HashSet::from([host_addr]);
-    let mut state = init_punch_loop_state(
-        &ctx,
-        Duration::from_secs(8),
-        &mut target_canons,
-        PunchTelemetry::default(),
-    );
+    let mut state = init_punch_loop_state(&ctx, Duration::from_secs(8), PunchTelemetry::default());
     // Advance through Wave 3 so 72 aux sockets exist.
     advance_punch_phase(&ctx, &mut state, punch_start + Duration::from_millis(4600));
     assert_eq!(state.aux_sockets.len(), 72);
@@ -195,14 +187,8 @@ fn repro_p1_2_pre_wave4_drain_truncates_on_3ms_slice() {
     }
     let last_port = state.aux_sockets[71].socket.local_addr().unwrap().port();
     let last_addr = SocketAddr::from(([127, 0, 0, 1], last_port));
-    let (session_hash, client_nonce) = match &state.aux_sockets[71].auth {
-        PunchAuthMode::V2 {
-            session_hash,
-            local_sender_nonce,
-            ..
-        } => (*session_hash, *local_sender_nonce),
-        _ => panic!("expected v2 auth"),
-    };
+    let session_hash = state.aux_sockets[71].auth.session_hash;
+    let client_nonce = state.aux_sockets[71].auth.local_sender_nonce;
     let ack = encode_punch_packet_v2(
         P2pRole::Host,
         true,
@@ -220,11 +206,7 @@ fn repro_p1_2_pre_wave4_drain_truncates_on_3ms_slice() {
     while hit.is_none() && Instant::now() < deadline {
         state.aux_rx_cursor = 0;
         hit = crate::p2p::punch_loop::drain_aux_sockets_rx_with_slice(
-            &mut buf,
-            &ctx,
-            &target_canons,
-            &mut state,
-            None,
+            &mut buf, &ctx, &mut state, None,
         );
         if hit.is_none() {
             thread::sleep(Duration::from_millis(1));
@@ -276,13 +258,8 @@ fn repro_p1_3_cone_scan_phase1_only_bypasses_guard_at_wave2_and_short_remaining(
             cfg,
             &cancel,
         );
-        let mut target_canons = HashSet::from([target]);
-        let mut state = init_punch_loop_state(
-            &ctx,
-            Duration::from_secs(4),
-            &mut target_canons,
-            PunchTelemetry::default(),
-        );
+        let mut state =
+            init_punch_loop_state(&ctx, Duration::from_secs(4), PunchTelemetry::default());
         advance_punch_phase(&ctx, &mut state, punch_start + Duration::from_millis(2600));
         assert!(
             state.scan_targets.is_empty(),
@@ -307,13 +284,8 @@ fn repro_p1_3_cone_scan_phase1_only_bypasses_guard_at_wave2_and_short_remaining(
             cfg,
             &cancel,
         );
-        let mut target_canons = HashSet::from([target]);
-        let state = init_punch_loop_state(
-            &ctx,
-            Duration::from_millis(120),
-            &mut target_canons,
-            PunchTelemetry::default(),
-        );
+        let state =
+            init_punch_loop_state(&ctx, Duration::from_millis(120), PunchTelemetry::default());
         assert!(
             state.scan_targets.is_empty(),
             "phase1_only cooldown must not load wave1 scan_targets on short remaining, got {}",
@@ -363,18 +335,12 @@ fn repro_p1_4_happy_eyeballs_v4_release_delayed_under_active_phase2_expansion() 
         &cancel,
     );
     ctx.socket_is_ipv6 = true;
-    let mut target_canons = HashSet::from([v6_target, v4_target]);
-    let mut state = init_punch_loop_state(
-        &ctx,
-        Duration::from_secs(4),
-        &mut target_canons,
-        PunchTelemetry::default(),
-    );
+    let mut state = init_punch_loop_state(&ctx, Duration::from_secs(4), PunchTelemetry::default());
     assert!(state.he_v4_release_at.is_some());
 
     let main_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     main_sock.set_nonblocking(true).unwrap();
-    let auth = PunchAuthMode::new(P2pRole::Host, &candidates.session_id, None);
+    let auth = PunchAuthMode::from_secret(P2pRole::Host, &candidates.session_id, TEST_PUNCH_SECRET);
     ctx.socket_is_ipv6 = false;
 
     // Simulate 2 successful IPv6-only HE ticks during the 50ms window (send_tick_count == 2),
@@ -434,13 +400,7 @@ fn repro_p1_5_birthday_aux_small_budget_inflates_target_total_and_trips_budget_c
         cfg,
         &cancel,
     );
-    let mut target_canons = HashSet::from([target]);
-    let mut state = init_punch_loop_state(
-        &ctx,
-        Duration::from_secs(8),
-        &mut target_canons,
-        PunchTelemetry::default(),
-    );
+    let mut state = init_punch_loop_state(&ctx, Duration::from_secs(8), PunchTelemetry::default());
 
     // Wave 1 (0.4s) + Wave 2 (2.6s): proportional Wave 2 target for max_aux=16 should be 5/16, NOT 15/16!
     advance_punch_phase(&ctx, &mut state, punch_start + Duration::from_millis(400));
@@ -496,13 +456,8 @@ fn repro_p1_8_legacy_and_progressive_fail_to_recover_aux_after_track_b_exits() {
             cfg,
             &cancel,
         );
-        let mut target_canons = HashSet::from([target]);
-        let mut state = init_punch_loop_state(
-            &ctx,
-            Duration::from_secs(4),
-            &mut target_canons,
-            PunchTelemetry::default(),
-        );
+        let mut state =
+            init_punch_loop_state(&ctx, Duration::from_secs(4), PunchTelemetry::default());
         advance_punch_phase(&ctx, &mut state, punch_start + Duration::from_millis(400));
         assert_eq!(state.aux_sockets.len(), 2);
 
@@ -548,13 +503,8 @@ fn repro_p1_8_legacy_and_progressive_fail_to_recover_aux_after_track_b_exits() {
             cfg,
             &cancel,
         );
-        let mut target_canons = HashSet::from([target]);
-        let mut state = init_punch_loop_state(
-            &ctx,
-            Duration::from_secs(6),
-            &mut target_canons,
-            PunchTelemetry::default(),
-        );
+        let mut state =
+            init_punch_loop_state(&ctx, Duration::from_secs(6), PunchTelemetry::default());
         advance_punch_phase(&ctx, &mut state, punch_start + Duration::from_millis(1300));
         assert_eq!(state.aux_sockets.len(), 6);
 
@@ -601,13 +551,7 @@ fn repro_p2_1_short_birthday_aux_locks_p2b_expanded_before_wave2() {
         cfg,
         &cancel,
     );
-    let mut target_canons = HashSet::from([target]);
-    let mut state = init_punch_loop_state(
-        &ctx,
-        Duration::from_secs(3),
-        &mut target_canons,
-        PunchTelemetry::default(),
-    );
+    let mut state = init_punch_loop_state(&ctx, Duration::from_secs(3), PunchTelemetry::default());
     advance_punch_phase(&ctx, &mut state, punch_start + Duration::from_millis(400));
     advance_punch_phase(&ctx, &mut state, punch_start + Duration::from_millis(1300));
     assert!(
@@ -650,16 +594,11 @@ fn repro_p2_2_wave2_fresh_burst_probes_old_sockets_before_new_round2() {
         cfg,
         &cancel,
     );
-    let mut target_canons = HashSet::from([target]);
-    let mut state = init_punch_loop_state(
-        &ctx,
-        Duration::from_secs(8),
-        &mut target_canons,
-        PunchTelemetry::default(),
-    );
+    let mut state = init_punch_loop_state(&ctx, Duration::from_secs(8), PunchTelemetry::default());
     let main_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     main_sock.set_nonblocking(true).unwrap();
-    let auth = PunchAuthMode::new(P2pRole::Client, &candidates.session_id, None);
+    let auth =
+        PunchAuthMode::from_secret(P2pRole::Client, &candidates.session_id, TEST_PUNCH_SECRET);
 
     // Wave 1 (16 sockets): drive 4 ticks so all 16 reach sent_probes >= 2.
     let mut now = punch_start + Duration::from_millis(400);
@@ -726,16 +665,10 @@ fn repro_p2_3_cone_scan_wave2_handoff_respects_wave1_wrap() {
         cfg,
         &cancel,
     );
-    let mut target_canons = HashSet::from([target]);
-    let mut state = init_punch_loop_state(
-        &ctx,
-        Duration::from_secs(4),
-        &mut target_canons,
-        PunchTelemetry::default(),
-    );
+    let mut state = init_punch_loop_state(&ctx, Duration::from_secs(4), PunchTelemetry::default());
     let main_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     main_sock.set_nonblocking(true).unwrap();
-    let auth = PunchAuthMode::new(P2pRole::Host, &candidates.session_id, None);
+    let auth = PunchAuthMode::from_secret(P2pRole::Host, &candidates.session_id, TEST_PUNCH_SECRET);
 
     // Load Wave 1 (4 targets) and run 2 ticks so Wave 1 wraps around completely!
     let t1 = punch_start + Duration::from_millis(200);
@@ -792,16 +725,12 @@ fn repro_p1_8a_and_p2_6_fake_tun_phase1_only_throttled_and_overlay_vpn_fair_shar
             cfg,
             &cancel,
         );
-        let mut target_canons = HashSet::from([target]);
-        let mut state = init_punch_loop_state(
-            &ctx,
-            Duration::from_secs(2),
-            &mut target_canons,
-            PunchTelemetry::default(),
-        );
+        let mut state =
+            init_punch_loop_state(&ctx, Duration::from_secs(2), PunchTelemetry::default());
         let main_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         main_sock.set_nonblocking(true).unwrap();
-        let auth = PunchAuthMode::new(P2pRole::Client, &candidates.session_id, None);
+        let auth =
+            PunchAuthMode::from_secret(P2pRole::Client, &candidates.session_id, TEST_PUNCH_SECRET);
         let mut now = punch_start;
         for _ in 0..4 {
             send_probe_tick(&main_sock, &auth, &ctx, &mut state, now);
@@ -844,13 +773,8 @@ fn repro_p1_8a_and_p2_6_fake_tun_phase1_only_throttled_and_overlay_vpn_fair_shar
             cfg,
             &cancel,
         );
-        let mut target_canons = HashSet::from([target]);
-        let mut state = init_punch_loop_state(
-            &ctx,
-            Duration::from_millis(2400),
-            &mut target_canons,
-            PunchTelemetry::default(),
-        );
+        let mut state =
+            init_punch_loop_state(&ctx, Duration::from_millis(2400), PunchTelemetry::default());
         advance_punch_phase(&ctx, &mut state, punch_start + Duration::from_millis(400));
         assert_eq!(
             state.aux_sockets.len(),

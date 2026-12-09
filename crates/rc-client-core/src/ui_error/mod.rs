@@ -110,6 +110,83 @@ pub fn tool_forbidden_ui_error(
     )
 }
 
+const MAX_UI_ERROR_PARAM_CHARS: usize = 128;
+const MAX_UI_ERROR_DETAIL_CHARS: usize = 256;
+
+fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{061C}'
+    )
+}
+
+/// 剥离不可信对端文本中的 ANSI CSI/OSC 转义序列、Unicode BiDi 双向控制符与其余控制字符，
+/// 将 `\r`/`\n`/`\t` 归一化为空格并按 Unicode 字符边界截断至 `max_chars`（#45 #9）。
+pub(crate) fn sanitize_untrusted_text(raw: &str, max_chars: usize) -> String {
+    if raw.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
+    let mut chars = raw.chars().peekable();
+    let mut kept_chars: usize = 0;
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    // ANSI CSI: ESC [ <0x30..=0x3f>* <0x20..=0x2f>* <0x40..=0x7e>
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('\u{0040}'..='\u{007E}').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    // ANSI OSC: ESC ] ... (BEL \x07 | ST ESC \)
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if is_bidi_control(ch) {
+            continue;
+        }
+        let normalized = if matches!(ch, '\r' | '\n' | '\t') {
+            ' '
+        } else if ch.is_control() {
+            continue;
+        } else {
+            ch
+        };
+        if kept_chars == 0 && normalized.is_whitespace() {
+            continue;
+        }
+        out.push(normalized);
+        kept_chars += 1;
+        if kept_chars >= max_chars {
+            break;
+        }
+    }
+    out.trim_end().to_string()
+}
+
 fn fallback_for_missing_param(key: &str) -> Option<&'static str> {
     match key {
         "max_count" => Some("若干"),
@@ -147,11 +224,12 @@ fn render_template_no_exposed_placeholders(template: &str, params: &[(&str, &str
             continue;
         }
         let mut remaining = &after_open[close_idx + 1..];
-        if let Some((_, value)) = params
-            .iter()
-            .find(|(k, v)| *k == key && !v.trim().is_empty())
-        {
-            out.push_str(value);
+        let sanitized_param = params.iter().filter(|(k, _)| *k == key).find_map(|(_, v)| {
+            let clean = sanitize_untrusted_text(v, MAX_UI_ERROR_PARAM_CHARS);
+            (!clean.is_empty()).then_some(clean)
+        });
+        if let Some(value) = sanitized_param {
+            out.push_str(&value);
         } else if let Some(fallback) = fallback_for_missing_param(key) {
             out.push_str(fallback);
         } else if out.ends_with('「') && remaining.starts_with('」') {
@@ -190,11 +268,11 @@ fn render_template_no_exposed_placeholders(template: &str, params: &[(&str, &str
 
 fn normalize_detail(detail: Option<String>) -> Option<String> {
     detail.and_then(|raw| {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        let clean = sanitize_untrusted_text(&raw, MAX_UI_ERROR_DETAIL_CHARS);
+        if clean.is_empty() {
             None
         } else {
-            Some(trimmed.to_string())
+            Some(clean)
         }
     })
 }

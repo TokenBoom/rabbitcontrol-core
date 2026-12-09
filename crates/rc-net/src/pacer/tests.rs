@@ -1,5 +1,22 @@
 use super::*;
 
+impl Pacer {
+    fn poll_coalesced_into(
+        &mut self,
+        now: Instant,
+        coalesce_horizon: Duration,
+        out: &mut Vec<QueuedPacket>,
+    ) {
+        self.poll_coalesced_into_capped(now, coalesce_horizon, None, out);
+    }
+
+    fn poll_coalesced(&mut self, now: Instant, coalesce_horizon: Duration) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        self.poll_coalesced_into(now, coalesce_horizon, &mut out);
+        out.into_iter().map(|p| p.data).collect()
+    }
+}
+
 /// 1250 字节 @ 10 Mbps 恰好 1ms，取整不引入误差，断言可以做成精确值。
 const PKT: usize = 1250;
 const RATE_10M: u64 = 10_000_000;

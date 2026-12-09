@@ -512,6 +512,7 @@ fn client_file_in_frame_limit_overflow_sends_cancel_immediately_and_keeps_sessio
                     remote_dir: tmp.path().to_str().unwrap().to_string(),
                     file_name: "host-up.bin".to_string(),
                     total_bytes: 1024,
+                    conflict_policy: rc_tools::ConflictPolicy::Fail,
                 }
                 .encode()
                 .unwrap(),
@@ -619,6 +620,7 @@ fn client_file_worker_out_full_retains_all_upload_chunks_without_loss() {
         .send_cmd(|reply| FileWorkerCmd::StartUpload {
             local_path: src.to_str().unwrap().to_string(),
             remote_dir: "/remote".to_string(),
+            conflict_policy: rc_tools::ConflictPolicy::Fail,
             reply,
         })
         .expect("start upload");

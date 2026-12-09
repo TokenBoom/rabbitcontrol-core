@@ -29,7 +29,8 @@ fn kicked_terminal_reasons_stop_reconnecting_and_backoff_policy_is_strict() {
     listener.set_nonblocking(false).unwrap();
 
     let server = thread::spawn(move || {
-        let (mut conn, _) = listener.accept().unwrap();
+        let (tcp, _) = listener.accept().unwrap();
+        let mut conn = accept_test_tls(tcp);
         accept_count_srv.fetch_add(1, Ordering::SeqCst);
         let _ = read_test_frame(&mut conn);
         write_test_frame(
@@ -47,6 +48,8 @@ fn kicked_terminal_reasons_stop_reconnecting_and_backoff_policy_is_strict() {
                 "reason": "replaced_by_new_connection",
             }),
         );
+        conn.conn.send_close_notify();
+        let _ = conn.flush();
         // 若客户端错误地自动重连，这里会接到第 2 次连接
         listener.set_nonblocking(true).unwrap();
         let deadline = Instant::now() + Duration::from_millis(350);
@@ -64,7 +67,8 @@ fn kicked_terminal_reasons_stop_reconnecting_and_backoff_policy_is_strict() {
         server_host: "127.0.0.1".to_string(),
         signal_port: signal_addr.port(),
         relay_port: 21117,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: test_tls_ca_pem(),
         device_key: crate::server_config::generate_device_key(),
         cached_device_id: None,
         ..ServerConfig::default()
@@ -125,7 +129,8 @@ fn dead_connection_without_server_activity_triggers_reconnect() {
 
     let server = thread::spawn(move || {
         for round in 0..2 {
-            let (mut conn, _) = listener.accept().unwrap();
+            let (tcp, _) = listener.accept().unwrap();
+            let mut conn = accept_test_tls(tcp);
             let _ = read_test_frame(&mut conn);
             write_test_frame(
                 &mut conn,
@@ -139,7 +144,7 @@ fn dead_connection_without_server_activity_triggers_reconnect() {
             // 第 1 轮故意不回 HeartbeatAck（模拟半开死链），等待客户端超时重连
             if round == 0 {
                 let mut sink = [0u8; 64];
-                let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = conn.sock.set_read_timeout(Some(Duration::from_secs(2)));
                 while matches!(conn.read(&mut sink), Ok(n) if n > 0) {}
             } else {
                 let mut sink = [0u8; 16];
@@ -153,7 +158,8 @@ fn dead_connection_without_server_activity_triggers_reconnect() {
         server_host: "127.0.0.1".to_string(),
         signal_port: signal_addr.port(),
         relay_port: 21117,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: test_tls_ca_pem(),
         device_key: crate::server_config::generate_device_key(),
         cached_device_id: None,
         ..ServerConfig::default()
@@ -249,6 +255,27 @@ fn dial_tcp_and_signal_stop_interrupt_promptly_without_waiting_on_writer_lock() 
     });
     let stream = TcpStream::connect(addr).unwrap();
     let shutdown_clone = stream.try_clone().unwrap();
+    let dummy_tls_cfg = Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth(),
+    );
+    let dummy_tls_conn = rustls::ClientConnection::new(
+        dummy_tls_cfg,
+        rustls::pki_types::ServerName::try_from("localhost".to_string()).unwrap(),
+    )
+    .unwrap();
+    let dummy_writer = SignalWriter::Tls {
+        stream: Arc::new(Mutex::new(Some(Box::new(rustls::StreamOwned::new(
+            dummy_tls_conn,
+            stream,
+        ))))),
+        writer_waiting: Arc::new(AtomicUsize::new(0)),
+    };
 
     let cfg = ServerConfig::default();
     let shared = Arc::new(SharedState {
@@ -276,7 +303,6 @@ fn dial_tcp_and_signal_stop_interrupt_promptly_without_waiting_on_writer_lock() 
         server_host: String::new(),
         signal_port: 0,
         server_addr: String::new(),
-        use_tls: false,
         tls_ca_cert_pem: None,
         connected_signal_peer_addr: Mutex::new(None),
         connected_signal_peer_v4: Mutex::new(None),
@@ -286,7 +312,7 @@ fn dial_tcp_and_signal_stop_interrupt_promptly_without_waiting_on_writer_lock() 
         udp_probe_addr_v4: Mutex::new(None),
         udp_probe_addr_v6: Mutex::new(None),
         udp_probe_token: Mutex::new(None),
-        active_writer: Mutex::new(Some(SignalWriter::Plain(stream))),
+        active_writer: Mutex::new(Some(dummy_writer)),
         shutdown_stream: Mutex::new(Some(shutdown_clone)),
         stop_flag: AtomicBool::new(false),
         stop_lock: Mutex::new(false),
@@ -669,9 +695,20 @@ fn tls13_signal_reconnect_fetches_rotated_token_and_handles_assist_status_owner_
 #[test]
 fn refuses_plaintext_signal_when_use_https_enabled_without_ca_cert() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicBool::new(false));
+    let accepted_bg = Arc::clone(&accepted);
+    let stop_srv = Arc::new(AtomicBool::new(false));
+    let stop_srv_bg = Arc::clone(&stop_srv);
     let accept_jh = thread::spawn(move || {
-        let _ = listener.accept();
+        while !stop_srv_bg.load(Ordering::Acquire) {
+            if listener.accept().is_ok() {
+                accepted_bg.store(true, Ordering::Release);
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
     });
 
     let cfg = ServerConfig {
@@ -685,14 +722,29 @@ fn refuses_plaintext_signal_when_use_https_enabled_without_ca_cert() {
         ..ServerConfig::default()
     };
 
-    let mut client = SignalClientHandle::spawn(cfg, "tls-guard-test".into(), vec![]);
+    let token_calls = Arc::new(AtomicUsize::new(0));
+    let token_calls_cb = Arc::clone(&token_calls);
+    let opts = SignalClientOptions {
+        token_provider: Some(Arc::new(move || {
+            token_calls_cb.fetch_add(1, Ordering::SeqCst);
+            Ok("should-never-be-fetched".to_string())
+        })),
+        ..SignalClientOptions::default()
+    };
+    let mut client =
+        SignalClientHandle::spawn_with_options(cfg, "tls-guard-test".into(), vec![], opts, |_| {});
     let deadline = Instant::now() + Duration::from_secs(2);
     let snap = loop {
         let st = client.status();
-        if st.state == ServerConnectionState::Error {
+        if st.state == ServerConnectionState::Error
+            && client.shared.worker_terminated.load(Ordering::Acquire)
+        {
             break st;
         }
-        assert!(Instant::now() < deadline, "expected TLS-no-CA error state");
+        assert!(
+            Instant::now() < deadline,
+            "expected terminal TLS-no-CA error state"
+        );
         thread::sleep(Duration::from_millis(10));
     };
     assert!(
@@ -702,8 +754,108 @@ fn refuses_plaintext_signal_when_use_https_enabled_without_ca_cert() {
         "unexpected error_message: {:?}",
         snap.error_message
     );
+    assert_eq!(
+        token_calls.load(Ordering::SeqCst),
+        0,
+        "missing Root CA must fail closed BEFORE calling token_provider"
+    );
+
+    // 同一缺失 CA 的句柄调用 probe_tcp_external_addr 也必须在拨号 TCP 前 0ms fail-closed
+    *client.shared.device_id.lock().unwrap() = Some("604928235".to_string());
+    *client.shared.udp_probe_token.lock().unwrap() = Some([0x11u8; 16]);
+    let cancel = AtomicBool::new(false);
+    let probe_err = client
+        .probe_tcp_external_addr(None, Duration::from_secs(1), &cancel)
+        .expect_err("probe_tcp_external_addr without CA must fail closed");
+    assert_eq!(
+        probe_err.cause,
+        crate::debug_log::P2pFailCause::TcpProbeFailed
+    );
+    assert!(probe_err.message.contains("Root CA"));
+
     client.stop();
+    stop_srv.store(true, Ordering::Release);
     let _ = accept_jh.join();
+    assert!(
+        !accepted.load(Ordering::Acquire),
+        "missing Root CA must fail closed BEFORE dialing TCP"
+    );
+}
+
+#[test]
+fn refuses_plaintext_signal_when_use_https_is_false() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicBool::new(false));
+    let accepted_bg = Arc::clone(&accepted);
+    let stop_srv = Arc::new(AtomicBool::new(false));
+    let stop_srv_bg = Arc::clone(&stop_srv);
+    let accept_jh = thread::spawn(move || {
+        while !stop_srv_bg.load(Ordering::Acquire) {
+            if listener.accept().is_ok() {
+                accepted_bg.store(true, Ordering::Release);
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    });
+
+    let cfg = ServerConfig {
+        enabled: true,
+        server_host: "127.0.0.1".to_string(),
+        signal_port: addr.port(),
+        relay_port: 21117,
+        use_https: false,
+        ca_cert_pem: test_tls_ca_pem(),
+        device_key: crate::server_config::generate_device_key(),
+        ..ServerConfig::default()
+    };
+
+    let token_calls = Arc::new(AtomicUsize::new(0));
+    let token_calls_cb = Arc::clone(&token_calls);
+    let opts = SignalClientOptions {
+        token_provider: Some(Arc::new(move || {
+            token_calls_cb.fetch_add(1, Ordering::SeqCst);
+            Ok("should-never-be-fetched".to_string())
+        })),
+        ..SignalClientOptions::default()
+    };
+    let mut client =
+        SignalClientHandle::spawn_with_options(cfg, "tls-forced-test".into(), vec![], opts, |_| {});
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let snap = loop {
+        let st = client.status();
+        if st.state == ServerConnectionState::Error
+            && client.shared.worker_terminated.load(Ordering::Acquire)
+        {
+            break st;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected terminal forced-TLS error state when use_https=false"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        snap.error_message
+            .as_deref()
+            .is_some_and(|m| m.contains("禁止明文") || m.contains("TLS/HTTPS")),
+        "unexpected error_message: {:?}",
+        snap.error_message
+    );
+    assert_eq!(
+        token_calls.load(Ordering::SeqCst),
+        0,
+        "use_https=false must fail closed BEFORE calling token_provider"
+    );
+    client.stop();
+    stop_srv.store(true, Ordering::Release);
+    let _ = accept_jh.join();
+    assert!(
+        !accepted.load(Ordering::Acquire),
+        "use_https=false must fail closed BEFORE dialing TCP"
+    );
 }
 
 #[test]
@@ -713,7 +865,8 @@ fn signal_client_forces_token_refresh_on_token_expired_register_error() {
 
     let server_thread = thread::spawn(move || {
         // Round 1: reject expired token with token_expired error
-        let (mut s1, _) = listener.accept().unwrap();
+        let (tcp1, _) = listener.accept().unwrap();
+        let mut s1 = accept_test_tls(tcp1);
         let reg1 = read_test_frame(&mut s1);
         assert_eq!(reg1["type"], "register");
         assert_eq!(reg1["access_token"], "stale-tok");
@@ -725,10 +878,13 @@ fn signal_client_forces_token_refresh_on_token_expired_register_error() {
                 "message": "access token expired"
             }),
         );
+        s1.conn.send_close_notify();
+        let _ = s1.flush();
         drop(s1);
 
         // Round 2: accept forced-refreshed token
-        let (mut s2, _) = listener.accept().unwrap();
+        let (tcp2, _) = listener.accept().unwrap();
+        let mut s2 = accept_test_tls(tcp2);
         let reg2 = read_test_frame(&mut s2);
         assert_eq!(reg2["type"], "register");
         assert_eq!(reg2["access_token"], "fresh-tok");
@@ -742,7 +898,7 @@ fn signal_client_forces_token_refresh_on_token_expired_register_error() {
                 "relay_addr": ""
             }),
         );
-        let _ = s2.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = s2.sock.set_read_timeout(Some(Duration::from_secs(2)));
         let mut buf = [0u8; 64];
         while matches!(s2.read(&mut buf), Ok(n) if n > 0) {}
     });
@@ -755,7 +911,8 @@ fn signal_client_forces_token_refresh_on_token_expired_register_error() {
         server_host: "127.0.0.1".to_string(),
         signal_port: addr.port(),
         relay_port: 21117,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: test_tls_ca_pem(),
         device_key: crate::server_config::generate_device_key(),
         ..ServerConfig::default()
     };
@@ -803,7 +960,8 @@ fn signal_client_preserves_expired_token_and_skips_dial_when_refresh_fails() {
 
     let server_thread = thread::spawn(move || {
         // Round 1: reject stale-tok with token_expired
-        let (mut s1, _) = listener.accept().unwrap();
+        let (tcp1, _) = listener.accept().unwrap();
+        let mut s1 = accept_test_tls(tcp1);
         accept_count_srv.fetch_add(1, Ordering::SeqCst);
         let reg1 = read_test_frame(&mut s1);
         assert_eq!(reg1["type"], "register");
@@ -816,11 +974,14 @@ fn signal_client_preserves_expired_token_and_skips_dial_when_refresh_fails() {
                 "message": "access token expired"
             }),
         );
+        s1.conn.send_close_notify();
+        let _ = s1.flush();
         drop(s1);
 
         // Round 2 (refresh failed) must NOT dial TCP; the very next accepted socket
         // must already carry the refreshed token from Round 3.
-        let (mut s2, _) = listener.accept().unwrap();
+        let (tcp2, _) = listener.accept().unwrap();
+        let mut s2 = accept_test_tls(tcp2);
         accept_count_srv.fetch_add(1, Ordering::SeqCst);
         let reg2 = read_test_frame(&mut s2);
         assert_eq!(reg2["type"], "register");
@@ -835,7 +996,7 @@ fn signal_client_preserves_expired_token_and_skips_dial_when_refresh_fails() {
                 "relay_addr": ""
             }),
         );
-        let _ = s2.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = s2.sock.set_read_timeout(Some(Duration::from_secs(2)));
         let mut buf = [0u8; 64];
         while matches!(s2.read(&mut buf), Ok(n) if n > 0) {}
     });
@@ -850,7 +1011,8 @@ fn signal_client_preserves_expired_token_and_skips_dial_when_refresh_fails() {
         server_host: "127.0.0.1".to_string(),
         signal_port: addr.port(),
         relay_port: 21117,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: test_tls_ca_pem(),
         device_key: crate::server_config::generate_device_key(),
         ..ServerConfig::default()
     };

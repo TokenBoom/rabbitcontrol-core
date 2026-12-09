@@ -1,6 +1,5 @@
 //! UDP 双向打洞主入口、租约/预算协调与诊断结果封装。
 
-use std::collections::HashSet;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -8,12 +7,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::debug_log::P2pFailCause;
-use crate::nat::{canonicalize_socket_addr, NatType};
+use crate::nat::NatType;
 
 use super::budget::{PeerPunchCooldown, PunchBudgetConfig, PunchTelemetry, SharedPunchRateBudget};
 use super::codec::{
     has_fast_direct_for_double_random, has_global_v6_or_explicit_lan, parse_candidate_addrs,
-    PunchAuthMode,
+    parse_punch_secret, PunchAuthMode,
 };
 use super::punch_loop::{
     advance_punch_phase, all_targets_unreachable, drain_aux_sockets_rx,
@@ -165,6 +164,24 @@ pub(super) fn punch_udp_pair_with_lease_diagnosed(
             cause,
         }));
     }
+
+    // 强制校验 32-hex `punch_secret`（早于冷却表/套接字绑定/start_after_ms 等待，0ms 失败、零端口占用、零冷却污染）。
+    let Some(punch_secret) = parse_punch_secret(candidates.punch_secret.as_deref()) else {
+        let cause = P2pFailCause::AuthOrSessionMismatch;
+        emit_udp_done_log(
+            role,
+            candidates,
+            cause,
+            start.elapsed(),
+            &pre_telemetry,
+            None,
+        );
+        return Err(Box::new(PunchFailure {
+            message: "缺少或非法的 P2P punch_secret（已禁用无密钥 RCP2 v1 回退）".to_string(),
+            telemetry: pre_telemetry,
+            cause,
+        }));
+    };
     let both_symmetric_random = candidates.self_nat_type.is_symmetric_random()
         && candidates.peer_nat_type.is_symmetric_random();
     let has_fast_direct = if both_symmetric_random {
@@ -262,17 +279,8 @@ pub(super) fn punch_udp_pair_with_lease_diagnosed(
 
     let has_ipv4 = all_targets.iter().any(SocketAddr::is_ipv4);
     let strategy = select_punch_strategy(role, candidates, &targets, socket_is_ipv6);
-    let mut target_canons: HashSet<SocketAddr> = targets
-        .iter()
-        .copied()
-        .map(canonicalize_socket_addr)
-        .collect();
     let expected_role = role.opposite();
-    let mut auth = PunchAuthMode::new(
-        role,
-        &candidates.session_id,
-        candidates.punch_secret.as_deref(),
-    );
+    let mut auth = PunchAuthMode::from_secret(role, &candidates.session_id, punch_secret);
 
     emit_udp_start_log(
         role,
@@ -291,6 +299,7 @@ pub(super) fn punch_udp_pair_with_lease_diagnosed(
         role,
         expected_role,
         candidates,
+        punch_secret,
         targets: &targets,
         socket_is_ipv6,
         has_ipv4,
@@ -306,12 +315,7 @@ pub(super) fn punch_udp_pair_with_lease_diagnosed(
     };
 
     // 根据策略与反风暴预算初始化状态
-    let mut state = init_punch_loop_state(
-        &ctx,
-        remaining_after_start,
-        &mut target_canons,
-        pre_telemetry,
-    );
+    let mut state = init_punch_loop_state(&ctx, remaining_after_start, pre_telemetry);
     let mut recv_buf = [0u8; 2048];
 
     loop {
@@ -345,13 +349,9 @@ pub(super) fn punch_udp_pair_with_lease_diagnosed(
             && state.confirmed_peer.is_none()
             && !state.aux_sockets.iter().any(|a| a.confirmed_peer.is_some())
         {
-            if let Some((win_idx, peer_addr)) = drain_aux_sockets_rx_with_slice(
-                &mut recv_buf,
-                &ctx,
-                &target_canons,
-                &mut state,
-                None,
-            ) {
+            if let Some((win_idx, peer_addr)) =
+                drain_aux_sockets_rx_with_slice(&mut recv_buf, &ctx, &mut state, None)
+            {
                 let winner = state.take_winning_aux_socket(win_idx);
                 drop(socket);
                 drop(port_lease);
@@ -390,8 +390,6 @@ pub(super) fn punch_udp_pair_with_lease_diagnosed(
             socket_is_ipv6,
             &mut auth,
             expected_role,
-            role,
-            &target_canons,
             &mut state.confirmed_peer,
             &mut state.peer_sender_nonce,
             &mut state.valid_rx_count,
@@ -443,9 +441,7 @@ pub(super) fn punch_udp_pair_with_lease_diagnosed(
             ));
         }
 
-        if let Some((win_idx, peer_addr)) =
-            drain_aux_sockets_rx(&mut recv_buf, &ctx, &target_canons, &mut state)
-        {
+        if let Some((win_idx, peer_addr)) = drain_aux_sockets_rx(&mut recv_buf, &ctx, &mut state) {
             let winner = state.take_winning_aux_socket(win_idx);
             drop(socket);
             drop(port_lease);

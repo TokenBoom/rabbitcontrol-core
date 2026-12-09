@@ -36,6 +36,33 @@ pub(super) fn establish_connection_transport(
     default_signal_addr: &str,
     conn_reconnect_epoch: u64,
 ) -> Result<EstablishedTransport, ConnectionOutcome> {
+    // 先校验静态 TLS 强制配置（cfg 在 worker 生命周期内不可变），再调用 token_provider/refresher
+    // 或拨号 TCP，避免明文/缺 CA 配置消耗单次 Refresh Token 或在 backoff 循环中反复抖动。
+    if !cfg.use_https {
+        return Err(ConnectionOutcome::TerminalError(
+            "已强制要求 TLS/HTTPS 安全传输，禁止明文信令连接".to_string(),
+        ));
+    }
+    let Some(ca_pem) = cfg
+        .ca_cert_pem
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(ConnectionOutcome::TerminalError(
+            "已开启 TLS/HTTPS 安全传输，但缺少服务器 Root CA 证书，拒绝降级明文信令连接"
+                .to_string(),
+        ));
+    };
+    let tls_cfg = match build_signal_tls_config(ca_pem) {
+        Ok(c) => c,
+        Err(err) => return Err(ConnectionOutcome::TerminalError(err)),
+    };
+    let server_name = match parse_signal_server_name(&cfg.server_host) {
+        Ok(s) => s,
+        Err(err) => return Err(ConnectionOutcome::TerminalError(err)),
+    };
+
     // 在拨号建连前完成 Access Token 获取/强制刷新，避免 HTTP 刷新往返挤占服务端
     // handshake_timeout（10s），并在刷新瞬态失败时保留 expired_token 供下轮重试。
     let access_token = match (&shared.token_refresher, expired_token.take()) {
@@ -138,78 +165,47 @@ pub(super) fn establish_connection_transport(
     }
 
     let handshake_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-    if cfg.use_https && cfg.ca_cert_pem.is_none() {
-        let _ = stream.shutdown(Shutdown::Both);
-        return Err(ConnectionOutcome::ConnectFailed(
-            "已开启 TLS/HTTPS 安全传输，但缺少服务器 Root CA 证书，拒绝降级明文信令连接"
-                .to_string(),
-        ));
-    }
-    let use_tls = cfg.use_https && cfg.ca_cert_pem.is_some();
-    let (reader, writer_template) = if use_tls {
-        let ca_pem = cfg.ca_cert_pem.as_deref().expect("checked is_some");
-        let tls_cfg = match build_signal_tls_config(ca_pem) {
-            Ok(c) => c,
-            Err(err) => return Err(ConnectionOutcome::ConnectFailed(err)),
-        };
-        let server_name = match parse_signal_server_name(&cfg.server_host) {
-            Ok(s) => s,
-            Err(err) => return Err(ConnectionOutcome::ConnectFailed(err)),
-        };
-        let mut conn = match ClientConnection::new(Arc::new(tls_cfg), server_name) {
-            Ok(c) => c,
-            Err(err) => {
-                return Err(ConnectionOutcome::ConnectFailed(format!(
-                    "初始化信令 TLS 会话失败：{err}"
-                )));
-            }
-        };
-        let mut tcp_for_tls = stream;
-        if let Err(err) = complete_tls_handshake(
-            &mut conn,
-            &mut tcp_for_tls,
-            handshake_deadline,
-            &shared.stop_flag,
-            (&shared.reconnect_epoch, conn_reconnect_epoch),
-        ) {
-            let _ = tcp_for_tls.shutdown(Shutdown::Both);
-            return Err(match err {
-                TlsHandshakeErr::Stopped => ConnectionOutcome::Stopped,
-                TlsHandshakeErr::Reconnecting => {
-                    ConnectionOutcome::ConnectFailed(shared.format_reconnect_reason())
-                }
-                TlsHandshakeErr::Failed(msg) => ConnectionOutcome::ConnectFailed(msg),
-            });
+    let mut conn = match ClientConnection::new(Arc::new(tls_cfg), server_name) {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = stream.shutdown(Shutdown::Both);
+            return Err(ConnectionOutcome::ConnectFailed(format!(
+                "初始化信令 TLS 会话失败：{err}"
+            )));
         }
-        let shared_tls = Arc::new(Mutex::new(Some(Box::new(StreamOwned::new(
-            conn,
-            tcp_for_tls,
-        )))));
-        let writer_waiting = Arc::new(AtomicUsize::new(0));
-        (
-            SignalReader::Tls {
-                stream: Arc::clone(&shared_tls),
-                writer_waiting: Arc::clone(&writer_waiting),
-            },
-            SignalWriter::Tls {
-                stream: shared_tls,
-                writer_waiting,
-            },
-        )
-    } else {
-        let writer_clone = match stream.try_clone() {
-            Ok(s) => s,
-            Err(err) => {
-                return Err(ConnectionOutcome::ConnectFailed(format!(
-                    "克隆信令套接字失败：{err}"
-                )));
-            }
-        };
-        (
-            SignalReader::Plain(stream),
-            SignalWriter::Plain(writer_clone),
-        )
     };
+    let mut tcp_for_tls = stream;
+    if let Err(err) = complete_tls_handshake(
+        &mut conn,
+        &mut tcp_for_tls,
+        handshake_deadline,
+        &shared.stop_flag,
+        (&shared.reconnect_epoch, conn_reconnect_epoch),
+    ) {
+        let _ = tcp_for_tls.shutdown(Shutdown::Both);
+        return Err(match err {
+            TlsHandshakeErr::Stopped => ConnectionOutcome::Stopped,
+            TlsHandshakeErr::Reconnecting => {
+                ConnectionOutcome::ConnectFailed(shared.format_reconnect_reason())
+            }
+            TlsHandshakeErr::Failed(msg) => ConnectionOutcome::ConnectFailed(msg),
+        });
+    }
+    let shared_tls = Arc::new(Mutex::new(Some(Box::new(StreamOwned::new(
+        conn,
+        tcp_for_tls,
+    )))));
+    let writer_waiting = Arc::new(AtomicUsize::new(0));
+    let (reader, writer_template) = (
+        SignalReader::Tls {
+            stream: Arc::clone(&shared_tls),
+            writer_waiting: Arc::clone(&writer_waiting),
+        },
+        SignalWriter::Tls {
+            stream: shared_tls,
+            writer_waiting,
+        },
+    );
 
     Ok(EstablishedTransport {
         reader,
@@ -240,7 +236,6 @@ impl Drop for WriterWaitingGuard<'_> {
 }
 
 pub(super) enum SignalWriter {
-    Plain(TcpStream),
     Tls {
         stream: SharedTlsStream,
         writer_waiting: Arc<AtomicUsize>,
@@ -250,7 +245,6 @@ pub(super) enum SignalWriter {
 impl SignalWriter {
     pub(super) fn write_msg(&mut self, msg: &OutgoingSignalMsg) -> Result<(), String> {
         match self {
-            Self::Plain(stream) => write_signal_frame(stream, msg),
             Self::Tls {
                 stream: shared_tls,
                 writer_waiting,
@@ -273,9 +267,6 @@ impl SignalWriter {
 
     pub(super) fn shutdown_and_close(self) {
         match self {
-            Self::Plain(s) => {
-                let _ = s.shutdown(Shutdown::Both);
-            }
             Self::Tls {
                 stream: shared_tls, ..
             } => {
@@ -289,7 +280,6 @@ impl SignalWriter {
 }
 
 pub(super) enum SignalReader {
-    Plain(TcpStream),
     Tls {
         stream: SharedTlsStream,
         writer_waiting: Arc<AtomicUsize>,
@@ -299,7 +289,6 @@ pub(super) enum SignalReader {
 impl SignalReader {
     pub(super) fn read_frame(&mut self, stop_flag: &AtomicBool) -> FrameRead {
         match self {
-            Self::Plain(stream) => read_signal_frame_from_io(stream, stop_flag),
             Self::Tls {
                 stream: shared_tls,
                 writer_waiting,
@@ -589,19 +578,6 @@ fn encode_outgoing_signal_frame(msg: &OutgoingSignalMsg) -> Result<Vec<u8>, Stri
     Ok(frame)
 }
 
-pub(super) fn write_signal_frame_plain(
-    stream: &mut TcpStream,
-    msg: &OutgoingSignalMsg,
-) -> Result<(), String> {
-    let frame = encode_outgoing_signal_frame(msg)?;
-    write_all_retry(stream, &frame).map_err(|e| format!("写入信令帧失败：{e}"))?;
-    stream.flush().map_err(|e| format!("刷新信令缓冲失败：{e}"))
-}
-
-fn write_signal_frame(stream: &mut TcpStream, msg: &OutgoingSignalMsg) -> Result<(), String> {
-    write_signal_frame_plain(stream, msg)
-}
-
 pub(super) fn write_signal_frame_tls(
     tls: &mut StreamOwned<ClientConnection, TcpStream>,
     msg: &OutgoingSignalMsg,
@@ -756,23 +732,6 @@ pub(super) fn format_unknown_signal_log_fields(payload: &[u8]) -> String {
         }
         None => format!("type=<missing> payload_len={}", payload.len()),
     }
-}
-
-fn write_all_retry(stream: &mut TcpStream, mut buf: &[u8]) -> io::Result<()> {
-    while !buf.is_empty() {
-        match stream.write(buf) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    ErrorKind::WriteZero,
-                    "write zero on signal tcp stream",
-                ));
-            }
-            Ok(n) => buf = &buf[n..],
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
 }
 
 pub(super) fn random_hex(num_bytes: usize) -> String {

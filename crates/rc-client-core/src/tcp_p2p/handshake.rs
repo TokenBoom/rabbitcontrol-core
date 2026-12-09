@@ -54,6 +54,12 @@ pub(super) struct ArbitrationShared {
     pub(super) winner: Mutex<Option<WinnerSlot>>,
 }
 
+impl Drop for ArbitrationShared {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.secret);
+    }
+}
+
 impl ArbitrationShared {
     pub(super) fn is_stopped(&self, external_cancel: &AtomicBool) -> bool {
         self.local_stop.load(Ordering::Acquire) || external_cancel.load(Ordering::Acquire)

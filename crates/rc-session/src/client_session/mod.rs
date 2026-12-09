@@ -176,7 +176,7 @@ pub struct ClientSession {
     datagrams_pushed_total: usize,
     // ── T18：观测（报告 SessionObservations 的数据源）──
     /// 已发出的关键批序号（下一批的号；与 host 的 InputAck 计数同口径，
-    /// 判定用 [`crate::testkit::batch_is_key`]）。
+    /// 判定用 [`rc_input::batch_is_key`]）。
     key_batch_seq_next: u64,
     /// 在途关键批的发送时刻表 `(seq, client 会话钟 µs)`（等 host 回执
     /// 换算单向延迟；容量上限 `PENDING_ACK_CAP`）。
@@ -322,6 +322,13 @@ pub struct ClientSession {
     pending_fast_probe_since_us: Option<u64>,
     pending_clipboard_tx: Option<String>,
     pending_set_bitrate_probe: Option<u32>,
+}
+
+impl Drop for ClientSession {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.key_pem);
+        zeroize::Zeroize::zeroize(&mut self.cfg.auth);
+    }
 }
 
 /// 握手期鉴权子态（私有状态机，不改动公开的 [`SessionState`]）。

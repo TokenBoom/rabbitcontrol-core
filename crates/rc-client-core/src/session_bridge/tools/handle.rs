@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rc_session::{ToolPermissions, TOOL_CHANNEL_FILE, TOOL_CHANNEL_PORTMAP, TOOL_CHANNEL_TERMINAL};
-use rc_tools::{validate_terminal_name, PortMapRuleSnapshot, TransferItem};
+use rc_tools::{validate_terminal_name, ConflictPolicy, PortMapRuleSnapshot, TransferItem};
 
 use super::super::queues::BoundedUpdateQueue;
 use super::super::types::{SessionUpdate, MAX_TERMINAL_DIM, MAX_TERMINAL_INPUT_BYTES};
@@ -148,11 +148,21 @@ impl ToolClientHandle {
             .map_err(String::from)
     }
 
-    /// 结构化错误版：发起本地文件上传到远端目录。
+    /// 结构化错误版：发起本地文件上传到远端目录（默认冲突策略 [`ConflictPolicy::Fail`]）。
     pub fn file_upload_typed(
         &self,
         local_path: &str,
         remote_dir: &str,
+    ) -> Result<u64, ToolClientError> {
+        self.file_upload_with_policy_typed(local_path, remote_dir, ConflictPolicy::Fail)
+    }
+
+    /// 结构化错误版：按指定 [`ConflictPolicy`] 发起本地文件上传到远端目录。
+    pub fn file_upload_with_policy_typed(
+        &self,
+        local_path: &str,
+        remote_dir: &str,
+        conflict_policy: ConflictPolicy,
     ) -> Result<u64, ToolClientError> {
         self.ensure_running_typed()?;
         self.ensure_tool_allowed_typed(TOOL_CHANNEL_FILE)?;
@@ -161,6 +171,7 @@ impl ToolClientHandle {
         self.file.send_cmd(|reply| FileWorkerCmd::StartUpload {
             local_path,
             remote_dir,
+            conflict_policy,
             reply,
         })
     }
@@ -171,11 +182,32 @@ impl ToolClientHandle {
             .map_err(String::from)
     }
 
-    /// 结构化错误版：发起远端文件下载到本地目录。
+    /// 按指定 [`ConflictPolicy`] 发起本地文件上传到远端目录，返回传输任务 ID。
+    pub fn file_upload_with_policy(
+        &self,
+        local_path: &str,
+        remote_dir: &str,
+        conflict_policy: ConflictPolicy,
+    ) -> Result<u64, String> {
+        self.file_upload_with_policy_typed(local_path, remote_dir, conflict_policy)
+            .map_err(String::from)
+    }
+
+    /// 结构化错误版：发起远端文件下载到本地目录（默认冲突策略 [`ConflictPolicy::Fail`]）。
     pub fn file_download_typed(
         &self,
         remote_path: &str,
         local_dir: &str,
+    ) -> Result<u64, ToolClientError> {
+        self.file_download_with_policy_typed(remote_path, local_dir, ConflictPolicy::Fail)
+    }
+
+    /// 结构化错误版：按指定 [`ConflictPolicy`] 发起远端文件下载到本地目录。
+    pub fn file_download_with_policy_typed(
+        &self,
+        remote_path: &str,
+        local_dir: &str,
+        conflict_policy: ConflictPolicy,
     ) -> Result<u64, ToolClientError> {
         self.ensure_running_typed()?;
         self.ensure_tool_allowed_typed(TOOL_CHANNEL_FILE)?;
@@ -184,6 +216,7 @@ impl ToolClientHandle {
         self.file.send_cmd(|reply| FileWorkerCmd::StartDownload {
             remote_path,
             local_dir,
+            conflict_policy,
             reply,
         })
     }
@@ -191,6 +224,17 @@ impl ToolClientHandle {
     /// 发起远端文件下载到本地目录，返回传输任务 ID（磁盘 I/O 在专用文件工作线程执行，不触碰 `tools_hub` 锁）。
     pub fn file_download(&self, remote_path: &str, local_dir: &str) -> Result<u64, String> {
         self.file_download_typed(remote_path, local_dir)
+            .map_err(String::from)
+    }
+
+    /// 按指定 [`ConflictPolicy`] 发起远端文件下载到本地目录，返回传输任务 ID。
+    pub fn file_download_with_policy(
+        &self,
+        remote_path: &str,
+        local_dir: &str,
+        conflict_policy: ConflictPolicy,
+    ) -> Result<u64, String> {
+        self.file_download_with_policy_typed(remote_path, local_dir, conflict_policy)
             .map_err(String::from)
     }
 

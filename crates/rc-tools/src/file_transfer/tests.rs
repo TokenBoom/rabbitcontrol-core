@@ -103,6 +103,7 @@ fn host_outgoing_is_capped_and_rejects_cross_map_duplicate_id() {
         remote_dir: tmp.path().to_str().unwrap().to_string(),
         file_name: "up.bin".to_string(),
         total_bytes: 5,
+        conflict_policy: ConflictPolicy::Fail,
     }
     .encode()
     .unwrap();
@@ -220,10 +221,13 @@ fn upload_local_read_error_emits_drainable_local_event() {
         id,
         ClientActiveUpload {
             file: dir_handle,
+            remote_dir: "/remote".to_string(),
             offset: 0,
             total_bytes: 128,
             acked: true,
             finish_sent: false,
+            last_progress_emit_at: None,
+            last_progress_emit_bytes: 0,
         },
     );
 
@@ -378,6 +382,7 @@ fn host_upload_uses_default_receive_dir_when_remote_dir_empty_and_honors_explici
                     remote_dir: remote_dir.to_string(),
                     file_name: name.to_string(),
                     total_bytes: data.len() as u64,
+                    conflict_policy: ConflictPolicy::Fail,
                 }
                 .encode()
                 .unwrap(),
@@ -410,6 +415,7 @@ fn host_upload_uses_default_receive_dir_when_remote_dir_empty_and_honors_explici
                         id: done_id,
                         ok,
                         error,
+                        ..
                     } if done_id == id => {
                         assert!(ok, "UploadDone failed: {error:?}");
                         saw_done = true;
@@ -468,6 +474,7 @@ fn host_upload_uses_default_receive_dir_when_remote_dir_empty_and_honors_explici
             remote_dir: String::new(),
             file_name: "bad.txt".to_string(),
             total_bytes: 3,
+            conflict_policy: ConflictPolicy::Fail,
         }
         .encode()
         .unwrap();
@@ -696,6 +703,7 @@ fn host_and_client_cancel_flag_aborts_before_atomic_rename_and_cleans_rcpart() {
         remote_dir: dir.to_str().unwrap().to_string(),
         file_name: "host_target.bin".to_string(),
         total_bytes: 12,
+        conflict_policy: ConflictPolicy::Overwrite,
     }
     .encode()
     .unwrap();
@@ -731,6 +739,7 @@ fn host_and_client_cancel_flag_aborts_before_atomic_rename_and_cleans_rcpart() {
             id: 1,
             ok: false,
             error: Some(_),
+            ..
         }
     )));
     // 原目标文件完好无损，且 .rcpart 已被清理。
@@ -751,7 +760,11 @@ fn host_and_client_cancel_flag_aborts_before_atomic_rename_and_cleans_rcpart() {
     let client_cancel = Arc::new(AtomicBool::new(false));
     let mut client = FileClientEngine::new().with_cancel_flag(Arc::clone(&client_cancel));
     let dl_id = client
-        .start_download("/remote/client_target.bin", dir.to_str().unwrap())
+        .start_download_with_policy(
+            "/remote/client_target.bin",
+            dir.to_str().unwrap(),
+            ConflictPolicy::Overwrite,
+        )
         .unwrap();
     let dl_meta = FileWireMsg::DownloadMeta {
         id: dl_id,
@@ -836,6 +849,7 @@ fn file_wire_extract_transfer_info_covers_all_variants_and_rejects_malformed() {
                 remote_dir: "/tmp".into(),
                 file_name: "f.bin".into(),
                 total_bytes: 128,
+                conflict_policy: ConflictPolicy::Fail,
             },
             Some((11, Some(TransferDirection::Upload))),
             Some((11, TransferDirection::Upload)),
@@ -868,6 +882,7 @@ fn file_wire_extract_transfer_info_covers_all_variants_and_rejects_malformed() {
                 id: 15,
                 ok: false,
                 error: Some("err".into()),
+                final_name: None,
             },
             Some((15, Some(TransferDirection::Upload))),
             None,
@@ -944,6 +959,7 @@ fn file_wire_extract_transfer_info_covers_all_variants_and_rejects_malformed() {
                 id: 43,
                 ok: false,
                 error: Some("overflow".into()),
+                final_name: None,
             }
             .encode()
             .unwrap()
@@ -956,6 +972,7 @@ fn file_wire_extract_transfer_info_covers_all_variants_and_rejects_malformed() {
                 id: 44,
                 ok: true,
                 error: None,
+                final_name: None,
             }
             .encode()
             .unwrap()
@@ -993,6 +1010,7 @@ fn file_host_engine_active_ids_track_uploads_and_downloads_accurately() {
             remote_dir: tmp.path().to_str().unwrap().to_string(),
             file_name: "up.bin".to_string(),
             total_bytes: 16,
+            conflict_policy: ConflictPolicy::Fail,
         }
         .encode()
         .unwrap(),
@@ -1017,4 +1035,403 @@ fn file_host_engine_active_ids_track_uploads_and_downloads_accurately() {
         let _ = host.poll_outgoing(4);
     }
     assert!(host.active_download_ids().is_empty());
+}
+
+#[test]
+fn conflict_policy_wire_backwards_compat_and_auto_rename_name_max() {
+    // 1. 旧端 JSON 省略 conflict_policy / final_name 时向后兼容解码为 Fail / None。
+    let legacy_start_json =
+        br#"{"k":"upload_start","id":1,"remote_dir":"/tmp","file_name":"a.txt","total_bytes":5}"#;
+    let mut legacy_start = vec![1u8];
+    legacy_start.extend_from_slice(&(legacy_start_json.len() as u32).to_le_bytes());
+    legacy_start.extend_from_slice(legacy_start_json);
+    assert_eq!(
+        FileWireMsg::decode(&legacy_start).unwrap(),
+        FileWireMsg::UploadStart {
+            id: 1,
+            remote_dir: "/tmp".to_string(),
+            file_name: "a.txt".to_string(),
+            total_bytes: 5,
+            conflict_policy: ConflictPolicy::Fail,
+        }
+    );
+
+    let legacy_done_json = br#"{"k":"upload_done","id":1,"ok":true,"error":null}"#;
+    let mut legacy_done = vec![1u8];
+    legacy_done.extend_from_slice(&(legacy_done_json.len() as u32).to_le_bytes());
+    legacy_done.extend_from_slice(legacy_done_json);
+    assert_eq!(
+        FileWireMsg::decode(&legacy_done).unwrap(),
+        FileWireMsg::UploadDone {
+            id: 1,
+            ok: true,
+            error: None,
+            final_name: None,
+        }
+    );
+
+    // 2. AutoRename 候选名规则与 POSIX NAME_MAX (255 字节) + UTF-8 字符边界。
+    assert_eq!(build_auto_rename_candidate(".env", 1), ".env (1)");
+    assert_eq!(
+        build_auto_rename_candidate(".env.local", 2),
+        ".env (2).local"
+    );
+    assert_eq!(
+        build_auto_rename_candidate("archive.tar.gz", 1),
+        "archive.tar (1).gz"
+    );
+    assert_eq!(build_auto_rename_candidate("readme", 3), "readme (3)");
+    assert_eq!(build_auto_rename_candidate("file.", 1), "file. (1)");
+
+    let long_ascii = format!("{}.txt", "a".repeat(251));
+    assert_eq!(long_ascii.len(), 255);
+    let renamed_ascii = build_auto_rename_candidate(&long_ascii, 99);
+    assert!(renamed_ascii.len() <= 255);
+    assert!(renamed_ascii.ends_with(" (99).txt"));
+    assert!(validate_single_name(&renamed_ascii).is_ok());
+
+    let long_utf8 = format!("{}.log", "中".repeat(83));
+    assert_eq!(long_utf8.len(), 83 * 3 + 4);
+    let renamed_utf8 = build_auto_rename_candidate(&long_utf8, 123);
+    assert!(renamed_utf8.len() <= 255);
+    assert!(renamed_utf8.ends_with(" (123).log"));
+    assert!(validate_single_name(&renamed_utf8).is_ok());
+}
+
+#[test]
+fn upload_and_download_conflict_policies_fail_overwrite_autorename_and_toctou() {
+    let local = TempDirGuard::new("conflict_local");
+    let remote = TempDirGuard::new("conflict_remote");
+
+    let src_file = local.path().join("report.txt");
+    fs::write(&src_file, b"new-upload-body").unwrap();
+    let existing_remote = remote.path().join("report.txt");
+    fs::write(&existing_remote, b"original-remote").unwrap();
+
+    let mut client = FileClientEngine::new();
+    let mut host = FileHostEngine::new();
+
+    // 1) 上传默认 Fail 前检：Host 在 UploadStart 阶段直接拒绝，不建 .rcpart，不覆盖原文件。
+    let fail_id = client
+        .start_upload(src_file.to_str().unwrap(), remote.path().to_str().unwrap())
+        .unwrap();
+    for f in client.poll_outgoing(4) {
+        host.handle_incoming(&f);
+    }
+    assert_eq!(host.active_upload_count(), 0);
+    let acks = host.poll_outgoing(4);
+    assert_eq!(acks.len(), 1);
+    let mut saw_conflict = false;
+    for ev in client.handle_incoming(&acks[0]) {
+        if let FileEvent::TransferUpdated(item) = ev {
+            if item.id == fail_id {
+                assert_eq!(item.status, TransferStatus::Failed);
+                assert!(item
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with(FILE_CONFLICT_ERROR_PREFIX)));
+                saw_conflict = true;
+            }
+        }
+    }
+    assert!(saw_conflict);
+    assert_eq!(fs::read(&existing_remote).unwrap(), b"original-remote");
+
+    // 2) 上传 Fail 完成期 TOCTOU：启动时目标不存在，落盘前并发创建同名文件 -> 拒绝覆盖且清理 .rcpart。
+    let race_src = local.path().join("race.txt");
+    fs::write(&race_src, b"race-upload").unwrap();
+    let race_id = client
+        .start_upload(race_src.to_str().unwrap(), remote.path().to_str().unwrap())
+        .unwrap();
+    let start_f = client.poll_outgoing(1);
+    host.handle_incoming(&start_f[0]);
+    let ack_f = host.poll_outgoing(1);
+    let _ = client.handle_incoming(&ack_f[0]);
+    // 传输进行中：远端并发冒出同名文件。
+    let race_target = remote.path().join("race.txt");
+    fs::write(&race_target, b"concurrent-winner").unwrap();
+    for f in client.poll_outgoing(8) {
+        host.handle_incoming(&f);
+    }
+    let done_f = host.poll_outgoing(8);
+    assert!(done_f.iter().any(|f| matches!(
+        FileWireMsg::decode(f).unwrap(),
+        FileWireMsg::UploadDone {
+            id,
+            ok: false,
+            error: Some(ref err),
+            final_name: None,
+        } if id == race_id && err.starts_with(FILE_CONFLICT_ERROR_PREFIX)
+    )));
+    assert_eq!(fs::read(&race_target).unwrap(), b"concurrent-winner");
+    assert_eq!(
+        fs::read_dir(remote.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".rcpart"))
+            .count(),
+        0
+    );
+
+    // 3) 上传 AutoRename：自动落盘为 report (1).txt，并更新 Client TransferItem.name / to_path。
+    let rename_id = client
+        .start_upload_with_policy(
+            src_file.to_str().unwrap(),
+            remote.path().to_str().unwrap(),
+            ConflictPolicy::AutoRename,
+        )
+        .unwrap();
+    for _ in 0..8 {
+        for f in client.poll_outgoing(8) {
+            host.handle_incoming(&f);
+        }
+        for f in host.poll_outgoing(8) {
+            let _ = client.handle_incoming(&f);
+        }
+    }
+    assert_eq!(fs::read(&existing_remote).unwrap(), b"original-remote");
+    assert_eq!(
+        fs::read(remote.path().join("report (1).txt")).unwrap(),
+        b"new-upload-body"
+    );
+    let renamed_item = client
+        .transfers()
+        .into_iter()
+        .find(|t| t.id == rename_id)
+        .unwrap();
+    assert_eq!(renamed_item.status, TransferStatus::Done);
+    assert_eq!(renamed_item.name, "report (1).txt");
+    assert!(renamed_item.to_path.ends_with("/report (1).txt"));
+
+    // 4) 恶意 UploadDone.final_name 包含路径穿越时被客户端忽略。
+    let evil_src = local.path().join("safe.txt");
+    fs::write(&evil_src, b"ok").unwrap();
+    let evil_id = client
+        .start_upload_with_policy(
+            evil_src.to_str().unwrap(),
+            "/remote/dir",
+            ConflictPolicy::AutoRename,
+        )
+        .unwrap();
+    let _ = client.poll_outgoing(4);
+    let evil_done = FileWireMsg::UploadDone {
+        id: evil_id,
+        ok: true,
+        error: None,
+        final_name: Some("../escape.txt".to_string()),
+    }
+    .encode()
+    .unwrap();
+    let _ = client.handle_incoming(&evil_done);
+    let safe_item = client
+        .transfers()
+        .into_iter()
+        .find(|t| t.id == evil_id)
+        .unwrap();
+    assert_eq!(safe_item.name, "safe.txt");
+    assert_eq!(safe_item.to_path, "/remote/dir/safe.txt");
+
+    // 5) 上传 Overwrite：显式覆盖已有文件。
+    let ov_id = client
+        .start_upload_with_policy(
+            src_file.to_str().unwrap(),
+            remote.path().to_str().unwrap(),
+            ConflictPolicy::Overwrite,
+        )
+        .unwrap();
+    for _ in 0..8 {
+        for f in client.poll_outgoing(8) {
+            host.handle_incoming(&f);
+        }
+        for f in host.poll_outgoing(8) {
+            let _ = client.handle_incoming(&f);
+        }
+    }
+    assert_eq!(fs::read(&existing_remote).unwrap(), b"new-upload-body");
+    assert_eq!(
+        client
+            .transfers()
+            .into_iter()
+            .find(|t| t.id == ov_id)
+            .unwrap()
+            .status,
+        TransferStatus::Done
+    );
+
+    // 6) 下载默认 Fail 前检：直接返回 Err，不发 DownloadStart/CancelTransfer，不插 TransferItem。
+    let dl_err = client
+        .start_download(
+            existing_remote.to_str().unwrap(),
+            local.path().to_str().unwrap(),
+        )
+        .unwrap_err();
+    assert!(dl_err.starts_with(FILE_CONFLICT_ERROR_PREFIX));
+    assert!(client.poll_outgoing(4).is_empty());
+
+    // 7) 下载 Fail 的 DownloadMeta 期 TOCTOU：发 CancelTransfer，标 Failed，不建 .rcpart。
+    let meta_race_remote = remote.path().join("meta_race.txt");
+    fs::write(&meta_race_remote, b"remote-meta-race").unwrap();
+    let dl_meta_race_id = client
+        .start_download(
+            meta_race_remote.to_str().unwrap(),
+            local.path().to_str().unwrap(),
+        )
+        .unwrap();
+    let _ = client.poll_outgoing(4);
+    fs::write(local.path().join("meta_race.txt"), b"local-winner").unwrap();
+    let meta_frame = FileWireMsg::DownloadMeta {
+        id: dl_meta_race_id,
+        file_name: "meta_race.txt".to_string(),
+        total_bytes: 16,
+        ok: true,
+        error: None,
+    }
+    .encode()
+    .unwrap();
+    let meta_evs = client.handle_incoming(&meta_frame);
+    assert!(meta_evs.iter().any(|ev| matches!(
+        ev,
+        FileEvent::TransferUpdated(it)
+            if it.id == dl_meta_race_id
+                && it.status == TransferStatus::Failed
+                && it.error.as_deref().is_some_and(|e| e.starts_with(FILE_CONFLICT_ERROR_PREFIX))
+    )));
+    let cancel_out = client.poll_outgoing(4);
+    assert_eq!(cancel_out.len(), 1);
+    assert_eq!(
+        FileWireMsg::decode(&cancel_out[0]).unwrap(),
+        FileWireMsg::CancelTransfer {
+            id: dl_meta_race_id
+        }
+    );
+    assert_eq!(
+        fs::read(local.path().join("meta_race.txt")).unwrap(),
+        b"local-winner"
+    );
+
+    // 8) 下载 AutoRename：自动落盘为 report (1).txt 并更新 TransferItem。
+    let dl_rename_id = client
+        .start_download_with_policy(
+            existing_remote.to_str().unwrap(),
+            local.path().to_str().unwrap(),
+            ConflictPolicy::AutoRename,
+        )
+        .unwrap();
+    for _ in 0..8 {
+        for f in client.poll_outgoing(8) {
+            host.handle_incoming(&f);
+        }
+        for f in host.poll_outgoing(8) {
+            let _ = client.handle_incoming(&f);
+        }
+    }
+    assert_eq!(
+        fs::read(local.path().join("report (1).txt")).unwrap(),
+        b"new-upload-body"
+    );
+    let dl_item = client
+        .transfers()
+        .into_iter()
+        .find(|t| t.id == dl_rename_id)
+        .unwrap();
+    assert_eq!(dl_item.status, TransferStatus::Done);
+    assert_eq!(dl_item.name, "report (1).txt");
+    assert!(dl_item.to_path.ends_with("report (1).txt"));
+}
+
+#[test]
+fn upload_and_download_progress_events_are_symmetric_and_time_throttled() {
+    let local = TempDirGuard::new("progress_local");
+    let remote = TempDirGuard::new("progress_remote");
+
+    // 10 个 64 KiB 分块（640 KiB），在 < 100ms 内连续推送时单路只应产出 1 次中间进度 + 1 次终态 Done。
+    let body = vec![0x7Au8; FILE_CHUNK_SIZE * 10];
+    let up_src = local.path().join("burst_up.bin");
+    fs::write(&up_src, &body).unwrap();
+
+    let mut client = FileClientEngine::new();
+    let mut host = FileHostEngine::new();
+
+    let up_id = client
+        .start_upload(up_src.to_str().unwrap(), remote.path().to_str().unwrap())
+        .unwrap();
+    let start_f = client.poll_outgoing(1);
+    host.handle_incoming(&start_f[0]);
+    let ack_f = host.poll_outgoing(1);
+    let _ = client.handle_incoming(&ack_f[0]);
+
+    // 先发送 5 块（瞬时完成）-> local_events 严格只产出 1 条中间进度事件。
+    let first_batch = client.poll_outgoing(5);
+    assert_eq!(first_batch.len(), 5);
+    for f in &first_batch {
+        host.handle_incoming(f);
+    }
+    let first_evs = client.drain_local_events();
+    assert_eq!(
+        first_evs.len(),
+        1,
+        "burst of 5 upload chunks within 100ms must coalesce to 1 progress event"
+    );
+    assert!(matches!(
+        &first_evs[0],
+        FileEvent::TransferUpdated(item)
+            if item.id == up_id && item.status == TransferStatus::Active && item.done_bytes > 0
+    ));
+
+    // 等待超过 100ms 节流窗口后再发剩余 5 块 + UploadFinish -> 再产出 1 条中间进度事件。
+    std::thread::sleep(std::time::Duration::from_millis(110));
+    let second_batch = client.poll_outgoing(10);
+    for f in &second_batch {
+        host.handle_incoming(f);
+    }
+    let second_evs = client.drain_local_events();
+    assert_eq!(
+        second_evs.len(),
+        1,
+        "post-window burst of 5 upload chunks must emit 1 throttled progress event"
+    );
+    // 终态 UploadDone 立即无节流发出。
+    let done_frames = host.poll_outgoing(4);
+    let mut done_evs = Vec::new();
+    for f in &done_frames {
+        done_evs.extend(client.handle_incoming(f));
+    }
+    assert!(done_evs.iter().any(|ev| matches!(
+        ev,
+        FileEvent::TransferUpdated(item)
+            if item.id == up_id && item.status == TransferStatus::Done && item.done_bytes == body.len() as u64
+    )));
+
+    // 下载端对称验证：连续接收 10 块（< 100ms）仅产出 1 条中间进度事件，终态 DownloadFinish 必达。
+    let dl_src = remote.path().join("burst_dl.bin");
+    fs::write(&dl_src, &body).unwrap();
+    let dl_id = client
+        .start_download(dl_src.to_str().unwrap(), local.path().to_str().unwrap())
+        .unwrap();
+    for f in client.poll_outgoing(4) {
+        host.handle_incoming(&f);
+    }
+    let mut active_progress_count = 0usize;
+    let mut saw_done = false;
+    for _ in 0..8 {
+        for f in host.poll_outgoing(8) {
+            for ev in client.handle_incoming(&f) {
+                if let FileEvent::TransferUpdated(item) = ev {
+                    if item.id == dl_id {
+                        if item.status == TransferStatus::Active && item.done_bytes > 0 {
+                            active_progress_count += 1;
+                        } else if item.status == TransferStatus::Done {
+                            saw_done = true;
+                            assert_eq!(item.done_bytes, body.len() as u64);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        (1..=2).contains(&active_progress_count),
+        "10-chunk rapid download must be throttled (got {active_progress_count} active progress events)"
+    );
+    assert!(saw_done, "download Done event must always be emitted");
 }

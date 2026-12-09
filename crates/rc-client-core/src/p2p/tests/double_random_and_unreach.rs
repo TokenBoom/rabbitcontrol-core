@@ -20,6 +20,7 @@ fn make_loop_ctx<'a>(
         role,
         expected_role: role.opposite(),
         candidates,
+        punch_secret: TEST_PUNCH_SECRET,
         targets,
         socket_is_ipv6,
         has_ipv4: targets.iter().any(SocketAddr::is_ipv4),
@@ -171,13 +172,7 @@ fn double_apdm_random_with_cross_site_private_lan_keeps_public_v4_and_clamps_gra
         cfg,
         &cancel,
     );
-    let mut canons: HashSet<SocketAddr> = all_targets.iter().copied().collect();
-    let mut state = init_punch_loop_state(
-        &ctx,
-        clamped_cross_site,
-        &mut canons,
-        PunchTelemetry::default(),
-    );
+    let mut state = init_punch_loop_state(&ctx, clamped_cross_site, PunchTelemetry::default());
     assert!(state.scan_targets.is_empty());
     assert!(state.aux_sockets.is_empty());
 
@@ -268,6 +263,7 @@ fn double_apdm_random_live_short_window_avoids_594_pkt_scan_and_clamps_timeout()
         peer_lan_addrs: vec![format!("127.0.0.1:{silent_port}")],
         self_nat_type: NatType::ApdmRandom,
         peer_nat_type: NatType::ApdmRandom,
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         start_after_ms: Some(500), // must be skipped under double-random so full ~700ms is active
         ..Default::default()
     };
@@ -314,7 +310,7 @@ fn double_apdm_random_external_180_pkt_budget_caps_proactive_and_reactive_acks_a
     let peer_sock = UdpSocket::bind("127.0.0.1:0").expect("bind probe-only peer");
     let peer_addr = peer_sock.local_addr().unwrap();
     let session_id = "double-random-external-180-cap";
-    let session_hash = derive_session_hash(session_id);
+    let session_hash = derive_session_hash_v2(session_id);
     let peer_stop = Arc::new(AtomicBool::new(false));
     let peer_stop_c = Arc::clone(&peer_stop);
 
@@ -324,13 +320,14 @@ fn double_apdm_random_external_180_pkt_budget_caps_proactive_and_reactive_acks_a
             .unwrap();
         let mut buf = [0u8; 256];
         let mut client_addr: Option<SocketAddr> = None;
-        let host_probe = encode_punch_packet(&PunchPacket {
-            version: PUNCH_VERSION,
-            role: P2pRole::Host,
-            ack: false,
+        let host_probe = encode_punch_packet_v2(
+            P2pRole::Host,
+            false,
             session_hash,
-            nonce: [1, 2, 3, 4, 5, 6],
-        });
+            [1, 2, 3, 4, 5, 6, 7, 8],
+            [0u8; 8],
+            &TEST_PUNCH_SECRET,
+        );
         while !peer_stop_c.load(Ordering::Acquire) {
             if let Ok((_, from)) = peer_sock.recv_from(&mut buf) {
                 client_addr = Some(from);
@@ -355,6 +352,7 @@ fn double_apdm_random_external_180_pkt_budget_caps_proactive_and_reactive_acks_a
         peer_lan_addrs: Vec::new(),
         self_nat_type: NatType::ApdmRandom,
         peer_nat_type: NatType::ApdmRandom,
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         budget: Some(Arc::clone(&external_budget)),
         ..Default::default()
     };
@@ -424,13 +422,8 @@ fn all_targets_unreachable_early_exit_triggers_only_when_no_live_probes_remain()
         cfg,
         &cancel,
     );
-    let mut canons: HashSet<SocketAddr> = targets.iter().copied().collect();
-    let mut state = init_punch_loop_state(
-        &ctx,
-        Duration::from_millis(700),
-        &mut canons,
-        PunchTelemetry::default(),
-    );
+    let mut state =
+        init_punch_loop_state(&ctx, Duration::from_millis(700), PunchTelemetry::default());
 
     // 1. Neither target pruned -> must not exit early.
     assert!(!all_targets_unreachable(&ctx, &state));
@@ -468,7 +461,11 @@ fn all_targets_unreachable_early_exit_triggers_only_when_no_live_probes_remain()
         socket: dummy_aux,
         confirmed_peer: None,
         peer_sender_nonce: None,
-        auth: PunchAuthMode::new(P2pRole::Client, "all-unreach-early-exit", None),
+        auth: PunchAuthMode::from_secret(
+            P2pRole::Client,
+            "all-unreach-early-exit",
+            TEST_PUNCH_SECRET,
+        ),
         sent_probes: 0,
     });
     assert!(!all_targets_unreachable(&ctx, &state));
@@ -496,13 +493,8 @@ fn all_targets_unreachable_early_exit_triggers_only_when_no_live_probes_remain()
         cfg,
         &cancel,
     );
-    let mut cone_canons = HashSet::from([base]);
-    let mut cone_state = init_punch_loop_state(
-        &cone_ctx,
-        Duration::from_secs(4),
-        &mut cone_canons,
-        PunchTelemetry::default(),
-    );
+    let mut cone_state =
+        init_punch_loop_state(&cone_ctx, Duration::from_secs(4), PunchTelemetry::default());
     // Single-port AddrNotAvailable (per_ip=false) leaves wave1_targets alive -> must NOT early-exit!
     cone_state.unreach.record(base, true, false);
     assert!(!all_targets_unreachable(&cone_ctx, &cone_state));
@@ -701,13 +693,8 @@ fn all_targets_unreachable_handles_non_empty_l3_pruned_scan_targets() {
         cfg,
         &cancel,
     );
-    let mut canons = HashSet::from([base]);
-    let mut state_ms = init_punch_loop_state(
-        &ctx_ms,
-        Duration::from_secs(4),
-        &mut canons,
-        PunchTelemetry::default(),
-    );
+    let mut state_ms =
+        init_punch_loop_state(&ctx_ms, Duration::from_secs(4), PunchTelemetry::default());
     assert_eq!(state_ms.scan_targets.len(), 2);
 
     // Single-port AddrNotAvailable on base leaves scan_targets alive -> must NOT early-exit.
@@ -741,13 +728,8 @@ fn all_targets_unreachable_handles_non_empty_l3_pruned_scan_targets() {
         cfg,
         &cancel,
     );
-    let mut cone_canons = HashSet::from([base]);
-    let mut state_cone = init_punch_loop_state(
-        &ctx_cone,
-        Duration::from_secs(4),
-        &mut cone_canons,
-        PunchTelemetry::default(),
-    );
+    let mut state_cone =
+        init_punch_loop_state(&ctx_cone, Duration::from_secs(4), PunchTelemetry::default());
     advance_punch_phase(
         &ctx_cone,
         &mut state_cone,
@@ -774,11 +756,8 @@ fn format_punch_all_unreachable_error_includes_prefix_diagnostics_and_target_tru
         ..Default::default()
     };
     let strategy = PunchStrategy::DirectOnly;
-    let auth = PunchAuthMode::new(
-        P2pRole::Client,
-        &candidates.session_id,
-        candidates.punch_secret.as_deref(),
-    );
+    let auth =
+        PunchAuthMode::from_secret(P2pRole::Client, &candidates.session_id, TEST_PUNCH_SECRET);
 
     let empty_err = format_punch_all_unreachable_error(
         Duration::from_millis(12),

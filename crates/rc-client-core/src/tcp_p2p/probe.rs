@@ -1,4 +1,4 @@
-//! 私有 `:21116/tcp` `TcpProbe` 外网地址探测（支持 TLS 1.3 与测试用明文 TCP）。
+//! 私有 `:21116/tcp` `TcpProbe` 外网地址探测（强制 TLS 1.3，禁止明文降级）。
 //!
 //! 帧格式与 `rabbitcontrol-server` `:21116/tcp` 信令协议 100% 对齐：
 //! `[u32 BE len (1..=65536)][UTF-8 JSON]`：
@@ -169,8 +169,8 @@ pub fn parse_tcp_probe_server_name(host: &str) -> Result<ServerName<'static>, Tc
 ///   再读取 OS 分配的 `local_tcp_port`，以便后续 TCP P2P 同时打开与 `TcpListener` 复用同一源端口；
 /// - 当 `outbound_iface` 为 `Some(iface)` 时，强制调用 [`apply_outbound_interface`]；绑定失败即
 ///   fail-closed 返回 [`P2pFailCause::TunHijackSuspected`]，绝不静默回落入代理 TUN；
-/// - `tls_config` 为 `Some(cfg)` 时执行 TLS 1.3 握手（`server_name` 为 `None` 时自动使用目标 IP）；
-///   为 `None` 时走明文 TCP（供单元测试或非 TLS 本地联调使用）；
+/// - `tls_config` 必须为 `Some(cfg)` 并执行 TLS 1.3 握手（`server_name` 为 `None` 时自动使用目标 IP）；
+///   传入 `None` 时在创建套接字前直接 fail-closed 返回错误，严禁明文降级；
 /// - 拨号、TLS 握手与帧读写均以不超过 `50ms` 的切片轮询 `cancel`。
 #[allow(clippy::too_many_arguments)]
 pub fn probe_tcp_external_addr(
@@ -236,6 +236,12 @@ pub(crate) fn probe_tcp_external_addr_with_stop_and_port(
             "TcpProbe probe_token 必须为 32 位十六进制字符串",
         ));
     }
+    let Some(tls_cfg) = tls_config else {
+        return Err(TcpProbeError::new(
+            P2pFailCause::TcpProbeFailed,
+            "已强制要求 TLS 1.3，拒绝明文 TcpProbe",
+        ));
+    };
 
     let start = Instant::now();
     let deadline = start + timeout;
@@ -310,25 +316,20 @@ pub(crate) fn probe_tcp_external_addr_with_stop_and_port(
     let mut stream = connect_socket_cancellable(socket, signal_addr, deadline, cancel, stop_flag)?;
     let _ = stream.set_nodelay(true);
 
-    let mut tls_conn = if let Some(cfg) = tls_config {
-        let sname = server_name.unwrap_or_else(|| ServerName::from(signal_addr.ip()));
-        let mut conn = ClientConnection::new(cfg, sname).map_err(|e| {
-            let _ = stream.shutdown(Shutdown::Both);
-            TcpProbeError::new(
-                P2pFailCause::TcpProbeFailed,
-                format!("初始化 TcpProbe TLS 会话失败：{e}"),
-            )
-        })?;
-        if let Err(err) =
-            complete_probe_tls_handshake(&mut conn, &mut stream, deadline, cancel, stop_flag)
-        {
-            let _ = stream.shutdown(Shutdown::Both);
-            return Err(err);
-        }
-        Some(conn)
-    } else {
-        None
-    };
+    let sname = server_name.unwrap_or_else(|| ServerName::from(signal_addr.ip()));
+    let mut tls_conn = ClientConnection::new(tls_cfg, sname).map_err(|e| {
+        let _ = stream.shutdown(Shutdown::Both);
+        TcpProbeError::new(
+            P2pFailCause::TcpProbeFailed,
+            format!("初始化 TcpProbe TLS 会话失败：{e}"),
+        )
+    })?;
+    if let Err(err) =
+        complete_probe_tls_handshake(&mut tls_conn, &mut stream, deadline, cancel, stop_flag)
+    {
+        let _ = stream.shutdown(Shutdown::Both);
+        return Err(err);
+    }
 
     let nonce = random_hex_nonce();
     let req = TcpProbeRequest {
@@ -342,14 +343,13 @@ pub(crate) fn probe_tcp_external_addr_with_stop_and_port(
     let io_result = (|| -> Result<TcpProbeResponse, TcpProbeError> {
         write_probe_bytes(
             &mut stream,
-            tls_conn.as_mut(),
+            &mut tls_conn,
             &req_frame,
             deadline,
             cancel,
             stop_flag,
         )?;
-        let resp_bytes =
-            read_probe_frame(&mut stream, tls_conn.as_mut(), deadline, cancel, stop_flag)?;
+        let resp_bytes = read_probe_frame(&mut stream, &mut tls_conn, deadline, cancel, stop_flag)?;
         serde_json::from_slice::<TcpProbeResponse>(&resp_bytes).map_err(|e| {
             TcpProbeError::new(
                 P2pFailCause::TcpProbeFailed,
@@ -360,15 +360,13 @@ pub(crate) fn probe_tcp_external_addr_with_stop_and_port(
 
     // 无论成功或失败均优雅关闭短连接套接字，避免半开残留；若已取消则跳过 TLS close_notify 避免额外阻塞。
     if !probe_cancelled(cancel, stop_flag) {
-        if let Some(ref mut conn) = tls_conn {
-            conn.send_close_notify();
-            let _ = stream.set_write_timeout(Some(PROBE_POLL_SLICE));
-            while conn.wants_write() {
-                match conn.write_tls(&mut stream) {
-                    Ok(0) => break,
-                    Ok(_) => {}
-                    Err(_) => break,
-                }
+        tls_conn.send_close_notify();
+        let _ = stream.set_write_timeout(Some(PROBE_POLL_SLICE));
+        while tls_conn.wants_write() {
+            match tls_conn.write_tls(&mut stream) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(_) => break,
             }
         }
     }
@@ -642,96 +640,62 @@ fn encode_signal_json_frame<T: Serialize>(msg: &T) -> Result<Vec<u8>, TcpProbeEr
 
 fn write_probe_bytes(
     stream: &mut TcpStream,
-    tls: Option<&mut ClientConnection>,
+    conn: &mut ClientConnection,
     data: &[u8],
     deadline: Instant,
     cancel: &AtomicBool,
     stop_flag: Option<&AtomicBool>,
 ) -> Result<(), TcpProbeError> {
-    match tls {
-        None => {
-            let mut pos = 0usize;
-            while pos < data.len() {
-                let rem = remaining_or_err(deadline, cancel, stop_flag)?;
-                let _ = stream.set_write_timeout(Some(rem.min(PROBE_POLL_SLICE)));
-                match stream.write(&data[pos..]) {
-                    Ok(0) => {
-                        return Err(TcpProbeError::new(
-                            P2pFailCause::TcpProbeFailed,
-                            "写入 TcpProbe 请求返回 0 字节",
-                        ));
-                    }
-                    Ok(n) => pos += n,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                        continue;
-                    }
-                    Err(e) => {
-                        return Err(TcpProbeError::new(
-                            P2pFailCause::TcpProbeFailed,
-                            format!("写入 TcpProbe 请求失败：{e}"),
-                        ));
-                    }
-                }
+    let mut pos = 0usize;
+    while pos < data.len() || conn.wants_write() {
+        let rem = remaining_or_err(deadline, cancel, stop_flag)?;
+        let _ = stream.set_write_timeout(Some(rem.min(PROBE_POLL_SLICE)));
+        if pos < data.len() {
+            let n = conn.writer().write(&data[pos..]).map_err(|e| {
+                TcpProbeError::new(
+                    P2pFailCause::TcpProbeFailed,
+                    format!("加密 TcpProbe 请求失败：{e}"),
+                )
+            })?;
+            if n == 0 {
+                return Err(TcpProbeError::new(
+                    P2pFailCause::TcpProbeFailed,
+                    "加密 TcpProbe 请求返回 0 字节",
+                ));
             }
-            let _ = stream.flush();
-            Ok(())
+            pos += n;
         }
-        Some(conn) => {
-            let mut pos = 0usize;
-            while pos < data.len() || conn.wants_write() {
-                let rem = remaining_or_err(deadline, cancel, stop_flag)?;
-                let _ = stream.set_write_timeout(Some(rem.min(PROBE_POLL_SLICE)));
-                if pos < data.len() {
-                    let n = conn.writer().write(&data[pos..]).map_err(|e| {
-                        TcpProbeError::new(
-                            P2pFailCause::TcpProbeFailed,
-                            format!("加密 TcpProbe 请求失败：{e}"),
-                        )
-                    })?;
-                    if n == 0 {
-                        return Err(TcpProbeError::new(
-                            P2pFailCause::TcpProbeFailed,
-                            "加密 TcpProbe 请求返回 0 字节",
-                        ));
-                    }
-                    pos += n;
+        while conn.wants_write() {
+            let rem = remaining_or_err(deadline, cancel, stop_flag)?;
+            let _ = stream.set_write_timeout(Some(rem.min(PROBE_POLL_SLICE)));
+            match conn.write_tls(stream) {
+                Ok(0) => {
+                    return Err(TcpProbeError::new(
+                        P2pFailCause::TcpProbeFailed,
+                        "写入 TcpProbe TLS 数据返回 0 字节",
+                    ));
                 }
-                while conn.wants_write() {
-                    let rem = remaining_or_err(deadline, cancel, stop_flag)?;
-                    let _ = stream.set_write_timeout(Some(rem.min(PROBE_POLL_SLICE)));
-                    match conn.write_tls(stream) {
-                        Ok(0) => {
-                            return Err(TcpProbeError::new(
-                                P2pFailCause::TcpProbeFailed,
-                                "写入 TcpProbe TLS 数据返回 0 字节",
-                            ));
-                        }
-                        Ok(_) => {}
-                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                        Err(e)
-                            if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
-                        {
-                            continue;
-                        }
-                        Err(e) => {
-                            return Err(TcpProbeError::new(
-                                P2pFailCause::TcpProbeFailed,
-                                format!("写入 TcpProbe TLS 帧失败：{e}"),
-                            ));
-                        }
-                    }
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    continue;
+                }
+                Err(e) => {
+                    return Err(TcpProbeError::new(
+                        P2pFailCause::TcpProbeFailed,
+                        format!("写入 TcpProbe TLS 帧失败：{e}"),
+                    ));
                 }
             }
-            let _ = stream.flush();
-            Ok(())
         }
     }
+    let _ = stream.flush();
+    Ok(())
 }
 
 fn read_probe_exact(
     stream: &mut TcpStream,
-    mut tls: Option<&mut ClientConnection>,
+    conn: &mut ClientConnection,
     buf: &mut [u8],
     deadline: Instant,
     cancel: &AtomicBool,
@@ -743,86 +707,63 @@ fn read_probe_exact(
         let rem = remaining_or_err(deadline, cancel, stop_flag)?;
         let slice = rem.min(PROBE_POLL_SLICE);
 
-        if let Some(conn) = tls.as_deref_mut() {
-            match conn.reader().read(&mut buf[filled..]) {
-                Ok(0) => {
-                    return Err(TcpProbeError::new(
-                        P2pFailCause::TcpProbeFailed,
-                        "TcpProbe TLS 连接在应答完成前关闭",
-                    ));
-                }
-                Ok(n) => {
-                    filled += n;
-                    continue;
-                }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-                Err(e) => {
-                    return Err(TcpProbeError::new(
-                        P2pFailCause::TcpProbeFailed,
-                        format!("读取 TcpProbe TLS 明文失败：{e}"),
-                    ));
-                }
+        match conn.reader().read(&mut buf[filled..]) {
+            Ok(0) => {
+                return Err(TcpProbeError::new(
+                    P2pFailCause::TcpProbeFailed,
+                    "TcpProbe TLS 连接在应答完成前关闭",
+                ));
             }
+            Ok(n) => {
+                filled += n;
+                continue;
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+            Err(e) => {
+                return Err(TcpProbeError::new(
+                    P2pFailCause::TcpProbeFailed,
+                    format!("读取 TcpProbe TLS 明文失败：{e}"),
+                ));
+            }
+        }
 
-            let _ = stream.set_read_timeout(Some(slice));
-            match stream.read(&mut net_tmp) {
-                Ok(0) => {
-                    return Err(TcpProbeError::new(
-                        P2pFailCause::TcpProbeFailed,
-                        "TcpProbe 服务器在返回完整应答前断开连接",
-                    ));
-                }
-                Ok(n) => {
-                    let mut raw = &net_tmp[..n];
-                    while !raw.is_empty() {
-                        let consumed = conn.read_tls(&mut raw).map_err(|e| {
-                            TcpProbeError::new(
-                                P2pFailCause::TcpProbeFailed,
-                                format!("读取 TcpProbe TLS 密文失败：{e}"),
-                            )
-                        })?;
-                        conn.process_new_packets().map_err(|e| {
-                            TcpProbeError::new(
-                                P2pFailCause::TcpProbeFailed,
-                                format!("解码 TcpProbe TLS 记录失败：{e}"),
-                            )
-                        })?;
-                        if consumed == 0 {
-                            break;
-                        }
+        let _ = stream.set_read_timeout(Some(slice));
+        match stream.read(&mut net_tmp) {
+            Ok(0) => {
+                return Err(TcpProbeError::new(
+                    P2pFailCause::TcpProbeFailed,
+                    "TcpProbe 服务器在返回完整应答前断开连接",
+                ));
+            }
+            Ok(n) => {
+                let mut raw = &net_tmp[..n];
+                while !raw.is_empty() {
+                    let consumed = conn.read_tls(&mut raw).map_err(|e| {
+                        TcpProbeError::new(
+                            P2pFailCause::TcpProbeFailed,
+                            format!("读取 TcpProbe TLS 密文失败：{e}"),
+                        )
+                    })?;
+                    conn.process_new_packets().map_err(|e| {
+                        TcpProbeError::new(
+                            P2pFailCause::TcpProbeFailed,
+                            format!("解码 TcpProbe TLS 记录失败：{e}"),
+                        )
+                    })?;
+                    if consumed == 0 {
+                        break;
                     }
                 }
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    continue;
-                }
-                Err(e) => {
-                    return Err(TcpProbeError::new(
-                        P2pFailCause::TcpProbeFailed,
-                        format!("读取 TcpProbe 套接字失败：{e}"),
-                    ));
-                }
             }
-        } else {
-            let _ = stream.set_read_timeout(Some(slice));
-            match stream.read(&mut buf[filled..]) {
-                Ok(0) => {
-                    return Err(TcpProbeError::new(
-                        P2pFailCause::TcpProbeFailed,
-                        "TcpProbe 服务器在返回完整应答前断开连接",
-                    ));
-                }
-                Ok(n) => filled += n,
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    continue;
-                }
-                Err(e) => {
-                    return Err(TcpProbeError::new(
-                        P2pFailCause::TcpProbeFailed,
-                        format!("读取 TcpProbe 应答失败：{e}"),
-                    ));
-                }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                continue;
+            }
+            Err(e) => {
+                return Err(TcpProbeError::new(
+                    P2pFailCause::TcpProbeFailed,
+                    format!("读取 TcpProbe 套接字失败：{e}"),
+                ));
             }
         }
     }
@@ -831,20 +772,13 @@ fn read_probe_exact(
 
 fn read_probe_frame(
     stream: &mut TcpStream,
-    mut tls: Option<&mut ClientConnection>,
+    conn: &mut ClientConnection,
     deadline: Instant,
     cancel: &AtomicBool,
     stop_flag: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, TcpProbeError> {
     let mut len_buf = [0u8; 4];
-    read_probe_exact(
-        stream,
-        tls.as_deref_mut(),
-        &mut len_buf,
-        deadline,
-        cancel,
-        stop_flag,
-    )?;
+    read_probe_exact(stream, conn, &mut len_buf, deadline, cancel, stop_flag)?;
     let len = u32::from_be_bytes(len_buf) as usize;
     if len == 0 || len > MAX_SIGNAL_FRAME_LEN {
         return Err(TcpProbeError::new(
@@ -853,7 +787,7 @@ fn read_probe_frame(
         ));
     }
     let mut payload = vec![0u8; len];
-    read_probe_exact(stream, tls, &mut payload, deadline, cancel, stop_flag)?;
+    read_probe_exact(stream, conn, &mut payload, deadline, cancel, stop_flag)?;
     Ok(payload)
 }
 

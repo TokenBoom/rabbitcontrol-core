@@ -379,7 +379,8 @@ fn host_file_in_frame_limit_overflow_isolates_abort_0ms_without_closing_session(
         FileWireMsg::UploadDone {
             id: 10,
             ok: false,
-            error: Some(_)
+            error: Some(_),
+            ..
         }
     )));
     assert!(emitted_file_msgs.iter().any(|m| matches!(
@@ -387,7 +388,8 @@ fn host_file_in_frame_limit_overflow_isolates_abort_0ms_without_closing_session(
         FileWireMsg::UploadDone {
             id: 30,
             ok: false,
-            error: Some(_)
+            error: Some(_),
+            ..
         }
     )));
     assert!(emitted_file_msgs
@@ -414,6 +416,7 @@ fn host_file_in_frame_limit_overflow_isolates_abort_0ms_without_closing_session(
             id: up_id,
             ok: *ok,
             error: error.clone(),
+            final_name: None,
         }
         .encode()
         .unwrap(),
@@ -543,7 +546,8 @@ fn host_file_in_byte_limit_overflow_triggers_before_frame_limit() {
         Ok(FileWireMsg::UploadDone {
             id: 77,
             ok: false,
-            error: Some(_)
+            error: Some(_),
+            ..
         })
     )));
 
@@ -568,6 +572,7 @@ fn host_file_worker_tracks_active_transfers_and_drains_out_full_without_loss() {
                 remote_dir: tmp.path().to_str().unwrap().to_string(),
                 file_name: "up.bin".to_string(),
                 total_bytes: 32,
+                conflict_policy: rc_tools::ConflictPolicy::Fail,
             }
             .encode()
             .unwrap(),
@@ -798,7 +803,8 @@ fn host_malicious_flood_caps_abort_frames_stops_single_tick_and_respects_respawn
         Ok(FileWireMsg::UploadDone {
             id: 10,
             ok: false,
-            error: Some(_)
+            error: Some(_),
+            ..
         })
     )));
     assert!(ctx.pending_file_tx.iter().any(|f| matches!(
@@ -846,7 +852,8 @@ fn host_malicious_flood_caps_abort_frames_stops_single_tick_and_respects_respawn
             Ok(FileWireMsg::UploadDone {
                 id: 10,
                 ok: false,
-                error: Some(_)
+                error: Some(_),
+                ..
             })
         )),
         "unflushed UploadDone(10) from previous tick must survive subsequent overflow"

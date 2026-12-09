@@ -542,7 +542,8 @@ fn auth_http_client_connects_end_to_end_via_mock_http_connect_proxy() {
     let backend_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock auth backend");
     let backend_addr = backend_listener.local_addr().unwrap();
     let backend_srv = thread::spawn(move || {
-        let (mut s, _) = backend_listener.accept().expect("accept backend");
+        let (tcp, _) = backend_listener.accept().expect("accept backend");
+        let mut s = crate::test_pki::wrap_server_tls(tcp);
         let mut buf = [0u8; 2048];
         let _ = s.read(&mut buf);
         let body = r#"{"status":"ok","version":"0.2.2","allow_registration":true}"#;
@@ -569,11 +570,15 @@ fn auth_http_client_connects_end_to_end_via_mock_http_connect_proxy() {
         password: None,
     };
 
-    // 3) 使用无公网 DNS 的虚构主机名，验证 AuthHttpClient 完整穿透代理拿到健康状态
-    let client =
-        crate::auth_client::AuthHttpClient::new("auth-backend.corp.internal", 21118, false, None)
-            .unwrap()
-            .with_proxy(proxy_cfg);
+    // 3) 使用无公网 DNS 的虚构主机名，验证 AuthHttpClient 经 HTTPS 完整穿透代理拿到健康状态
+    let client = crate::auth_client::AuthHttpClient::new(
+        "auth-backend.corp.internal",
+        21118,
+        true,
+        Some(crate::test_pki::shared_pki().ca_pem.clone()),
+    )
+    .unwrap()
+    .with_proxy(proxy_cfg);
     let auth_cfg = client
         .fetch_auth_config()
         .expect("fetch_auth_config via proxy");
@@ -903,5 +908,65 @@ fn happy_eyeballs_handles_empty_cancelled_and_expired_deadline() {
         other => panic!(
             "deadline expiry while secondary candidate is pending must return TimedOut (never masked by primary ConnectionRefused), got {other:?}"
         ),
+    }
+}
+
+#[test]
+fn is_loopback_target_catches_all_obfuscated_and_ipv6_forms_without_false_positives() {
+    // 全部应识别为回环/未指定本地目标
+    for target in [
+        "127.0.0.1",
+        "127.1",
+        "127.0.1",
+        "2130706433",
+        "0x7f000001",
+        "0x7f.1",
+        "0177.0.0.1",
+        "0",
+        "0.0.0.0",
+        "0x0",
+        "localhost",
+        "LOCALHOST.",
+        "api.localhost",
+        "::1",
+        "[::1]",
+        "[::1].",
+        "[::1%lo0]",
+        "[::1%lo0].",
+        "[::1%25lo0]",
+        "::",
+        "[::]",
+        "::ffff:127.0.0.1",
+        "[::ffff:127.0.0.1].",
+        "[::ffff:7f00:1]",
+        "::ffff:0.0.0.0",
+        "::127.0.0.1",
+    ] {
+        assert!(
+            is_loopback_target(target),
+            "expected loopback/unspecified bypass for {target:?}"
+        );
+    }
+
+    // 非回环与畸形输入不得误判
+    for non_loopback in [
+        "example.com",
+        "127.example.com",
+        "localhost.example.com",
+        "8.8.8.8",
+        "1.1.1.1",
+        "::2",
+        "[::2]",
+        "2001:db8::1",
+        "[[::1]]",
+        "localhost..",
+        "+127.0.0.1",
+        "-127.0.0.1",
+        "0178.0.0.1", // invalid octal digit 8
+    ] {
+        assert!(
+            !is_loopback_target(non_loopback),
+            "must NOT misclassify {non_loopback:?} as loopback"
+        );
     }
 }

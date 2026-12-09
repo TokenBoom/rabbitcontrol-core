@@ -285,10 +285,10 @@ impl Drop for SwitchableTransport {
 }
 
 #[cfg(test)]
+mod backpressure_tests;
+#[cfg(test)]
+mod legacy_tests;
+#[cfg(test)]
+mod prebuf_tests;
+#[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod tests_backpressure;
-#[cfg(test)]
-mod tests_legacy;
-#[cfg(test)]
-mod tests_prebuf;

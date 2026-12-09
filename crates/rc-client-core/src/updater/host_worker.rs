@@ -10,7 +10,8 @@ use crate::display_ctrl::DisplayControlMsg;
 
 use super::host_relay::{run_host_install_and_report, run_host_relay_receiver_thread};
 use super::manifest::{
-    apply_mirror_prefix, constant_time_eq_hex, is_safe_asset_name, is_valid_sha256_hex, SemVer,
+    apply_mirror_prefix, constant_time_eq_hex, is_newer_version, is_safe_asset_name,
+    is_valid_sha256_hex, SemVer,
 };
 use super::queue::{
     classify_update_tx_msg, CancelAttempt, HostUpdateGlobalLock, UpdateTxClass, WorkerAliveGuard,
@@ -63,7 +64,7 @@ pub struct HostUpdateWorker {
     pub(super) saw_terminal_or_install: bool,
     pub(super) events_rx: Option<mpsc::Receiver<HostWorkerEvent>>,
     pub(super) awaiting_relay: Option<AwaitingRelayMeta>,
-    awaiting_relay_timeout: Duration,
+    pub(super) awaiting_relay_timeout: Duration,
     pub(super) relay_cmd_tx: Option<mpsc::SyncSender<RelayRxCmd>>,
     pub(super) relay_target_version: String,
     #[cfg(test)]
@@ -101,6 +102,19 @@ impl HostUpdateWorker {
         }
     }
 
+    /// 防降级门禁：目标版本必须严格高于当前运行版本（#45 #3）。
+    pub(super) fn check_anti_downgrade(
+        target_version: &str,
+        current_version: &str,
+    ) -> Result<(), String> {
+        if !is_newer_version(target_version, current_version) {
+            return Err(format!(
+                "拒绝降级或同版本更新（目标 v{target_version} 不高于当前运行版本 v{current_version}）"
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn is_task_running(&self) -> bool {
         self.busy || self.global_lock.is_worker_alive() || self.relay_cmd_tx.is_some()
     }
@@ -108,11 +122,6 @@ impl HostUpdateWorker {
     /// 当前会话是否处于控制端中转接收或等待中转阶段。
     pub fn has_active_or_pending_relay(&self) -> bool {
         self.relay_cmd_tx.is_some() || self.awaiting_relay.is_some()
-    }
-
-    #[cfg(test)]
-    pub(super) fn set_awaiting_relay_timeout(&mut self, timeout: Duration) {
-        self.awaiting_relay_timeout = timeout;
     }
 
     fn clear_abandoned_awaiting_relay_fields(&mut self, meta: &AwaitingRelayMeta) {
@@ -590,6 +599,17 @@ impl HostUpdateWorker {
             ));
             return;
         }
+        let current_ver = crate::platform::current_app_version();
+        if let Err(reason) = Self::check_anti_downgrade(&target_version, &current_ver) {
+            alive_guard.release();
+            self.push_pending_out(fail_status_msg(
+                request_id,
+                &target_version,
+                reason.clone(),
+                reason,
+            ));
+            return;
+        }
         let effective_url = match apply_mirror_prefix(&mirror_url, &download_url) {
             Ok(u) => u,
             Err(err) => {
@@ -803,9 +823,7 @@ impl HostUpdateWorker {
 
         let path = make_temp_update_path("host-relay", &asset_name);
         #[cfg(test)]
-        {
-            self.last_relay_path = Some(path.clone());
-        }
+        let _ = self.last_relay_path.replace(path.clone());
 
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<RelayRxCmd>(16);
         let (ev_tx, ev_rx) = mpsc::channel::<HostWorkerEvent>();

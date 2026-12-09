@@ -114,6 +114,15 @@ impl fmt::Debug for ProxyConfig {
     }
 }
 
+impl zeroize::Zeroize for ProxyConfig {
+    fn zeroize(&mut self) {
+        if let Some(p) = &mut self.password {
+            p.zeroize();
+        }
+        self.password = None;
+    }
+}
+
 impl ProxyConfig {
     /// 校验当前代理配置是否合法（仅在 `Manual` 模式下严格校验协议、主机、端口与凭据）。
     pub fn validate(&self) -> Result<(), ProxyError> {
@@ -149,6 +158,15 @@ impl fmt::Debug for ResolvedProxy {
             .field("username", &self.username)
             .field("password", &redacted_password)
             .finish()
+    }
+}
+
+impl zeroize::Zeroize for ResolvedProxy {
+    fn zeroize(&mut self) {
+        if let Some(p) = &mut self.password {
+            p.zeroize();
+        }
+        self.password = None;
     }
 }
 

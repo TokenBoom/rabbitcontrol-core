@@ -503,13 +503,13 @@ fn reap_file_host_thread_async(handle: JoinHandle<()>) {
     let _ = file_host_reaper_tx().try_send(handle);
 }
 
-struct WorkerExitSignal {
+pub(in crate::host_bridge) struct WorkerExitSignal {
     exited: Mutex<bool>,
     cvar: Condvar,
 }
 
 impl WorkerExitSignal {
-    fn new() -> Self {
+    pub(in crate::host_bridge) fn new() -> Self {
         Self {
             exited: Mutex::new(false),
             cvar: Condvar::new(),
@@ -580,12 +580,12 @@ impl Drop for WorkerExitGuard {
 /// 会话结束或权限热关闭析构时立即置位 `cancel`、丢弃 `in_rx` 缓冲帧并有界回收线程，确保 `FileHostEngine::drop`
 /// 及时清理未完成 `.rcpart` 且绝不继续写盘或 `fs::rename` 落盘。
 pub(super) struct FileHostWorker {
-    in_tx: Option<mpsc::SyncSender<Vec<u8>>>,
-    out_rx: Option<mpsc::Receiver<Vec<u8>>>,
+    pub(in crate::host_bridge) in_tx: Option<mpsc::SyncSender<Vec<u8>>>,
+    pub(in crate::host_bridge) out_rx: Option<mpsc::Receiver<Vec<u8>>>,
     pub(super) active_transfers: Arc<Mutex<HashMap<u64, bool>>>,
     pub(super) cancel: Arc<AtomicBool>,
-    exited: Arc<WorkerExitSignal>,
-    thread: Option<JoinHandle<()>>,
+    pub(in crate::host_bridge) exited: Arc<WorkerExitSignal>,
+    pub(in crate::host_bridge) thread: Option<JoinHandle<()>>,
 }
 
 impl FileHostWorker {
@@ -812,25 +812,6 @@ impl FileHostWorker {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
-    }
-
-    #[cfg(test)]
-    pub(super) fn from_parked_for_test(
-        in_tx: mpsc::SyncSender<Vec<u8>>,
-        out_rx: mpsc::Receiver<Vec<u8>>,
-        active_transfers: Arc<Mutex<HashMap<u64, bool>>>,
-        cancel: Arc<AtomicBool>,
-        thread: JoinHandle<()>,
-    ) -> Self {
-        let exited = Arc::new(WorkerExitSignal::new());
-        Self {
-            in_tx: Some(in_tx),
-            out_rx: Some(out_rx),
-            active_transfers,
-            cancel,
-            exited,
-            thread: Some(thread),
-        }
     }
 
     pub(super) fn try_send_incoming(

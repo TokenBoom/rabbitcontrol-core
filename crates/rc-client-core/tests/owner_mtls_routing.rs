@@ -506,7 +506,8 @@ fn encrypt_connection_refuses_downgrade_on_missing_or_bad_cert() {
     s1.join();
     host.stop();
 
-    // 2) LAN mTLS 主机证书 SAN device_id 与预期不符时严禁降级到 P2P/Relay
+    // 2) #22: LAN mTLS 主机证书 SAN device_id 与预期不符时必须严格拒绝该 LAN 候选（绝不降级明文或建立会话），
+    //    但不得因局域网伪造主机直接 DoS 阻断向权威 Relay 的回退；同时纯直连无回退路径必须直接报证书错误中止。
     let mut ca = TestCa::new("NoDowngradeCA");
     let (h_cert, h_key) = ca.issue_device("u1", "200000002");
     let (c_cert, c_key) = ca.issue_device("u1", "100000001");
@@ -538,6 +539,36 @@ fn encrypt_connection_refuses_downgrade_on_missing_or_bad_cert() {
     })
     .expect("spawn mTLS host");
 
+    // 2a) 纯直连（无 relay_grant）下远端 SAN 不符：严禁降级，直接报 mTLS/证书错误结束
+    let s2_direct = SessionHandle::spawn(UiSessionConfig {
+        connect_addr: m_host.listen_addr(),
+        width: 64,
+        height: 64,
+        clipboard_enabled: false,
+        audio_enabled: false,
+        encrypt_connection: true,
+        mtls_config: Some(bad_client_bundle.clone()),
+        ..UiSessionConfig::default()
+    });
+    let u2_direct = collect_client_until(&s2_direct, Duration::from_secs(4), |us| {
+        us.iter().any(|u| matches!(u, SessionUpdate::Ended { .. }))
+    });
+    assert!(
+        !u2_direct
+            .iter()
+            .any(|u| matches!(u, SessionUpdate::Negotiated { .. })),
+        "direct SAN mismatch must never negotiate, got: {u2_direct:?}"
+    );
+    assert!(
+        u2_direct.iter().any(
+            |u| matches!(u, SessionUpdate::Ended { reason, .. } if reason.contains("mTLS") || reason.contains("证书") || reason.contains("certificate"))
+        ),
+        "direct cert validation error must abort with cert reason, got: {u2_direct:?}"
+    );
+    s2_direct.join();
+
+    // 2b) 存在 relay_grant 时：LAN 候选远端 SAN 不符被严格拒绝（记入 direct_fail_reasons，绝不协商），
+    //     且继续尝试回退至权威 Relay（不被伪造 LAN 节点 DoS 阻断，#22）
     let s2 = SessionHandle::spawn(UiSessionConfig {
         connect_addr: m_host.listen_addr(),
         width: 64,
@@ -560,9 +591,21 @@ fn encrypt_connection_refuses_downgrade_on_missing_or_bad_cert() {
         us.iter().any(|u| matches!(u, SessionUpdate::Ended { .. }))
     });
     assert!(
-        u2.iter()
-            .any(|u| matches!(u, SessionUpdate::Ended { reason, .. } if reason.contains("mTLS") || reason.contains("证书"))),
-        "cert validation error must abort without fallback, got: {u2:?}"
+        !u2.iter()
+            .any(|u| matches!(u, SessionUpdate::Negotiated { .. })),
+        "spoofed LAN SAN mismatch must never negotiate, got: {u2:?}"
+    );
+    let saw_lan_cert_reject_and_relay_attempt = u2.iter().any(|u| {
+        matches!(
+            u,
+            SessionUpdate::NetworkDiagnostics(d)
+                if d.direct_fail_reasons.iter().any(|r| r.contains("mTLS") || r.contains("证书"))
+                    && d.stages.iter().any(|st| st.stage == "relay")
+        )
+    });
+    assert!(
+        saw_lan_cert_reject_and_relay_attempt,
+        "LAN SAN mismatch must reject LAN peer while allowing fallback to authoritative relay (#22), got: {u2:?}"
     );
     s2.join();
     m_host.stop();

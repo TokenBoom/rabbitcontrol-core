@@ -280,6 +280,10 @@ pub fn decode_qoi(
         return Err(StillRefineError::InvalidEndMarker);
     }
     let body = &data[QOI_HEADER_LEN..body_end];
+    // QOI 单字节最大游程编码为 62 像素（QOI_OP_RUN: 1..=62），在分配像素缓冲前拦截微载荷内存放大 DoS（#45 #4）。
+    if total_pixels > body.len().saturating_mul(62) {
+        return Err(StillRefineError::Truncated);
+    }
 
     let mut pixels = vec![0u8; out_len];
     let mut index = [Rgba::ZERO; 64];

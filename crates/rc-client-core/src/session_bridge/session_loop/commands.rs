@@ -461,6 +461,26 @@ impl SessionLoopState<'_> {
                     relay_fallback_allowed,
                     request_id,
                 } => {
+                    if let Some(host_ver) = self.known_host_version.as_deref() {
+                        if !crate::updater::is_newer_version(target_version, host_ver) {
+                            let reason = format!(
+                                "拒绝降级或同版本更新（目标 v{target_version} 不高于被控端当前版本 v{host_ver}）"
+                            );
+                            self.update_tx.push(SessionUpdate::RemoteUpdateStatus(
+                                crate::updater::UpdateProgress {
+                                    stage: crate::updater::UpdateStage::Failed,
+                                    progress_pct: 0,
+                                    downloaded_bytes: 0,
+                                    total_bytes: 0,
+                                    target_version: target_version.clone(),
+                                    message: reason.clone(),
+                                    need_controller_relay: false,
+                                    error: Some(reason),
+                                },
+                            ));
+                            continue;
+                        }
+                    }
                     self.active_update_request_id = self.active_update_request_id.wrapping_add(1);
                     if self.active_update_request_id == 0 {
                         self.active_update_request_id = 1;

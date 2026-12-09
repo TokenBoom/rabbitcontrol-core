@@ -5,7 +5,7 @@ mod display_ctrl_media;
 mod display_helpers;
 mod io_pump;
 pub(super) mod stall_guard;
-mod sys_probe;
+pub(in crate::host_bridge) mod sys_probe;
 mod watchdog;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -40,8 +40,6 @@ use super::queues::{
     unix_now_ms, BoundedHostUpdateQueue, BoundedRelayIncomingQueue, BusyLanRejectWorker,
     HostDisplayCtrlOutbox, PersistentOwnerTerminals,
 };
-#[cfg(test)]
-use super::tests::mock::{TestHostMediaOverride, TestHostPlatformMock};
 use super::tools_worker::{
     compute_effective_tool_permissions, encode_terminal_lock_state, encode_tool_permissions_state,
     FileHostWorker, TerminalLockGate, TerminalVerifyDriver,
@@ -175,7 +173,7 @@ pub(super) struct SessionLoopCtx<'a> {
     pub(super) last_cursor_scale_pct: Option<u16>,
     pub(super) sent_cursor_shape_ids: HashSet<u64>,
     pub(super) sent_cursor_shape_order: VecDeque<u64>,
-    sys_probe: Option<sys_probe::HostSystemProbeWorker>,
+    pub(in crate::host_bridge) sys_probe: Option<sys_probe::HostSystemProbeWorker>,
 
     pub(super) detached_reason: Option<String>,
     pub(super) drive_err: Option<String>,
@@ -258,9 +256,7 @@ pub(super) struct SessionLoopCtx<'a> {
     pub(super) window_mode: HostWindowModeState,
 
     #[cfg(test)]
-    pub(super) media_override: Option<TestHostMediaOverride>,
-    #[cfg(test)]
-    pub(super) test_platform: Option<TestHostPlatformMock>,
+    pub(in crate::host_bridge) test_state: super::tests::hooks::SessionLoopTestState,
 }
 
 impl<'a> SessionLoopCtx<'a> {
@@ -271,11 +267,11 @@ impl<'a> SessionLoopCtx<'a> {
     }
 
     pub(in crate::host_bridge) fn query_screen_locked(&self) -> bool {
+        #[allow(unused_mut)]
+        let mut ov = None;
         #[cfg(test)]
-        if let Some(ref tp) = self.test_platform {
-            return tp.is_screen_locked();
-        }
-        crate::platform::is_screen_locked()
+        super::tests::hooks::fill_screen_locked(&self.test_state, &mut ov);
+        ov.unwrap_or_else(crate::platform::is_screen_locked)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -309,21 +305,9 @@ impl<'a> SessionLoopCtx<'a> {
         controller_tracking: Option<HostControllerTracking>,
         watchdog_updates: Option<Arc<BoundedHostUpdateQueue>>,
         backend_label: Option<&'a Mutex<String>>,
-        #[cfg(test)] media_override: Option<TestHostMediaOverride>,
+        #[cfg(test)] media_override: Option<super::tests::mock::TestHostMediaOverride>,
     ) -> Self {
-        #[cfg(test)]
-        let test_platform = media_override.as_ref().and_then(|ov| ov.platform.clone());
-        #[cfg(test)]
-        let hw_display_ops_active = (prefer_hardware && hardware_video_active)
-            || test_platform
-                .as_ref()
-                .is_some_and(|p| p.enable_hardware_display_ops);
-        #[cfg(not(test))]
         let hw_display_ops_active = prefer_hardware && hardware_video_active;
-        #[cfg(test)]
-        let hw_cleanup =
-            HostHardwareCleanupGuard::with_test_platform(prefer_hardware, test_platform.clone());
-        #[cfg(not(test))]
         let hw_cleanup = HostHardwareCleanupGuard::new(prefer_hardware);
 
         // 文件 I/O 与端口映射严格绑定单次控制端会话（断线清理 .rcpart 与监听套接字）；
@@ -340,43 +324,12 @@ impl<'a> SessionLoopCtx<'a> {
         let portmap_host = PortMapHostEngine::new();
         let update_worker = crate::updater::HostUpdateWorker::new();
 
-        #[cfg(test)]
-        let (session_native_res, session_max_res) = match media_override {
-            Some(ref ov) => (
-                ov.native_res,
-                super::media_aux::clamp_display_max_res(ov.native_res, ov.max_res),
-            ),
-            None => compute_host_display_bounds(host, prefer_hardware, hardware_video_active),
-        };
-        #[cfg(not(test))]
         let (session_native_res, session_max_res) =
             compute_host_display_bounds(host, prefer_hardware, hardware_video_active);
-
-        #[cfg(test)]
-        let session_display_hidpi = match media_override {
-            Some(ref ov) => {
-                ov.max_res.width > ov.native_res.width && ov.max_res.height > ov.native_res.height
-            }
-            None => {
-                prefer_hardware
-                    && hardware_video_active
-                    && session_max_res.width > session_native_res.width
-                    && session_max_res.height > session_native_res.height
-            }
-        };
-        #[cfg(not(test))]
         let session_display_hidpi = prefer_hardware
             && hardware_video_active
             && session_max_res.width > session_native_res.width
             && session_max_res.height > session_native_res.height;
-
-        #[cfg(test)]
-        let display_mode_session = HostDisplayModeSession::capture_with_test_platform(
-            prefer_hardware,
-            hardware_video_active,
-            test_platform.clone(),
-        );
-        #[cfg(not(test))]
         let display_mode_session =
             HostDisplayModeSession::capture(prefer_hardware, hardware_video_active);
 
@@ -390,33 +343,11 @@ impl<'a> SessionLoopCtx<'a> {
         };
 
         let hardware_media_active = prefer_hardware && hardware_video_active;
-        #[cfg(test)]
-        let auto_hidpi_active = media_override
-            .as_ref()
-            .map_or(prefer_hardware && hardware_video_active, |ov| ov.auto_hidpi);
-        #[cfg(not(test))]
         let auto_hidpi_active = prefer_hardware && hardware_video_active;
-
-        #[cfg(test)]
-        let host_encode_caps = media_override
-            .as_ref()
-            .map(|ov| ov.encode_caps.clone())
-            .unwrap_or_else(|| {
-                codec_selector::cached_or_platform_encode_caps(hardware_media_active)
-            });
-        #[cfg(not(test))]
         let host_encode_caps =
             codec_selector::cached_or_platform_encode_caps(hardware_media_active);
 
         let codec_negotiator = HostCodecNegotiator::new(host_encode_caps.clone());
-        #[cfg(test)]
-        let host_refinement_supported =
-            codec_selector::cached_or_platform_refinement_caps(hardware_media_active).supported
-                || media_override
-                    .as_ref()
-                    .and_then(|ov| ov.platform.as_ref())
-                    .is_some_and(|p| p.refinement_supported);
-        #[cfg(not(test))]
         let host_refinement_supported =
             codec_selector::cached_or_platform_refinement_caps(hardware_media_active).supported;
         let init_stream_dims = host
@@ -431,11 +362,6 @@ impl<'a> SessionLoopCtx<'a> {
         );
         let still_last_dropped_total = host.transport_tx_dropped_datagrams();
         let still_last_encoded_frame_count = host.encoded_frame_count();
-
-        #[cfg(test)]
-        let base_hevc_supported = (hardware_media_active && rc_pipeline::platform_supports_hevc())
-            || media_override.as_ref().is_some_and(|ov| ov.hevc_available);
-        #[cfg(not(test))]
         let base_hevc_supported = hardware_media_active && rc_pipeline::platform_supports_hevc();
 
         let last_controller_meta_gen = host.controller_meta_gen();
@@ -465,27 +391,11 @@ impl<'a> SessionLoopCtx<'a> {
             })
         });
 
-        #[cfg(test)]
-        let initial_screen_locked = test_platform
-            .as_ref()
-            .map_or_else(crate::platform::is_screen_locked, |tp| {
-                tp.is_screen_locked()
-            });
-        #[cfg(not(test))]
-        let initial_screen_locked = crate::platform::is_screen_locked();
+        #[allow(unused_mut)]
+        let mut init_locked = crate::platform::is_screen_locked();
         let initial_login_window = prefer_hardware && crate::platform::is_login_window_session();
-        let sys_probe = {
-            #[cfg(test)]
-            let use_bg = test_platform.is_none();
-            #[cfg(not(test))]
-            let use_bg = true;
-            if use_bg {
-                sys_probe::HostSystemProbeWorker::spawn(initial_screen_locked, initial_login_window)
-            } else {
-                None
-            }
-        };
-        let terminal_lock_gate = TerminalLockGate::new(initial_screen_locked);
+        let sys_probe = sys_probe::HostSystemProbeWorker::spawn(init_locked, initial_login_window);
+        let terminal_lock_gate = TerminalLockGate::new(init_locked);
         let current_tool_perms = compute_effective_tool_permissions(
             host.authenticated_owner().is_some(),
             allow_assist_file_transfer.load(Ordering::Acquire),
@@ -511,31 +421,13 @@ impl<'a> SessionLoopCtx<'a> {
             .controller_meta()
             .is_some_and(|m| m.mode == rc_session::CONTROLLER_MODE_WATCH_ONLY);
         let initial_window_mode_allowed = window_mode_allowed.load(Ordering::Acquire);
-        #[cfg(test)]
-        let mut window_mode = {
-            let test_hooks = test_platform
-                .as_ref()
-                .and_then(|tp| tp.window_hooks.clone())
-                .or_else(crate::window_platform::window_platform_hooks);
-            let test_cap_factory = test_platform
-                .as_ref()
-                .and_then(|tp| tp.window_capture_factory.clone());
-            HostWindowModeState::with_hooks(
-                initial_window_mode_allowed,
-                current_tool_perms.allow_file_transfer,
-                initial_watch_only,
-                test_hooks,
-                test_cap_factory,
-            )
-        };
-        #[cfg(not(test))]
         let mut window_mode = HostWindowModeState::new(
             initial_window_mode_allowed,
             current_tool_perms.allow_file_transfer,
             initial_watch_only,
         );
         window_mode.apply_initial_screen_locked(
-            initial_screen_locked,
+            init_locked,
             current_tool_perms.allow_file_transfer,
             initial_watch_only,
         );
@@ -659,12 +551,12 @@ impl<'a> SessionLoopCtx<'a> {
             deferred_set_stream: None,
             window_mode,
             #[cfg(test)]
-            media_override,
-            #[cfg(test)]
-            test_platform,
+            test_state: Default::default(),
         };
+        #[cfg(test)]
+        super::tests::hooks::apply_overrides(&mut ctx, media_override, &mut init_locked);
         ctx.refresh_main_display_panel_snapshot();
-        ctx.init_streaming_outbox(initial_screen_locked);
+        ctx.init_streaming_outbox(init_locked);
         ctx
     }
 
@@ -1093,7 +985,7 @@ pub(super) fn drive_ui_host_session_core(
     watchdog_updates: Option<Arc<BoundedHostUpdateQueue>>,
     busy_lan_endpoint: Option<&QuicEndpoint>,
     backend_label: Option<&Mutex<String>>,
-    #[cfg(test)] media_override: Option<TestHostMediaOverride>,
+    #[cfg(test)] media_override: Option<super::tests::mock::TestHostMediaOverride>,
 ) -> DriveSessionOutcome {
     // 启用 8s 应用层客户端失活看门狗（控制端在静屏与纯工具模式下每 1s 发送 ProbePing 心跳）。
     host.set_client_idle_timeout_us(HostSession::CLIENT_IDLE_TIMEOUT_US);

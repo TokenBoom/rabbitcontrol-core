@@ -833,13 +833,16 @@ pub(in crate::session_bridge) fn dial_lan_addrs_happy_eyeballs(
             match dial_lan_direct_quic(lan_addr, mtls, outer_cancel) {
                 Ok((t, fp)) => return Ok((t, fp, lan_addr)),
                 Err(err) => {
-                    if is_mtls_cert_or_config_error(&err) {
+                    if err.is_local_mtls_config {
                         return Err((
                             reasons,
-                            Some(format!("LAN mTLS 证书校验失败（严禁静默降级）: {err}")),
+                            Some(format!(
+                                "本端 mTLS 证书配置错误（严禁静默降级）: {}",
+                                err.message
+                            )),
                         ));
                     }
-                    reasons.push(err);
+                    reasons.push(err.message);
                 }
             }
         }
@@ -850,7 +853,7 @@ pub(in crate::session_bridge) fn dial_lan_addrs_happy_eyeballs(
     let local_cancel = AtomicBool::new(false);
     let (tx, rx) = mpsc::channel::<(
         SocketAddr,
-        Result<(Box<dyn Transport>, Option<String>), String>,
+        Result<(Box<dyn Transport>, Option<String>), LanDirectDialError>,
     )>();
 
     std::thread::scope(|scope| {
@@ -899,10 +902,18 @@ pub(in crate::session_bridge) fn dial_lan_addrs_happy_eyeballs(
                 }
                 Ok((_addr, Err(err))) => {
                     received += 1;
-                    if fatal_mtls.is_none() && is_mtls_cert_or_config_error(&err) {
-                        fatal_mtls = Some(format!("LAN mTLS 证书校验失败（严禁静默降级）: {err}"));
+                    if err.is_local_mtls_config {
+                        local_cancel.store(true, Ordering::Release);
+                        if fatal_mtls.is_none() {
+                            fatal_mtls = Some(format!(
+                                "本端 mTLS 证书配置错误（严禁静默降级）: {}",
+                                err.message
+                            ));
+                        }
+                        reasons.push(err.message);
+                        break;
                     }
-                    reasons.push(err);
+                    reasons.push(err.message);
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1123,11 +1134,18 @@ pub(in crate::session_bridge) fn punch_timeout_for_mode(mode: ConnectionMode) ->
     }
 }
 
+pub(in crate::session_bridge) struct LanDirectDialError {
+    pub(in crate::session_bridge) message: String,
+    /// 仅当底层 `connect_mtls_cancelable` 在任何网络 I/O 之前因本端 mTLS 配置错误返回
+    /// `rc_types::Error::InvalidConfig` 时为 `true`；绝不可能被远端 QUIC `CONNECTION_CLOSE` 文本伪造。
+    pub(in crate::session_bridge) is_local_mtls_config: bool,
+}
+
 pub(in crate::session_bridge) fn dial_lan_direct_quic(
     lan_addr: SocketAddr,
     mtls: &rc_net::mtls::MtlsConfig,
     cancel: &AtomicBool,
-) -> Result<(Box<dyn Transport>, Option<String>), String> {
+) -> Result<(Box<dyn Transport>, Option<String>), LanDirectDialError> {
     let lan_addr = crate::nat::canonicalize_socket_addr(lan_addr);
     let local_addr: SocketAddr = if lan_addr.is_ipv6() {
         "[::]:0".parse().expect("[::]:0 is a valid socket addr")
@@ -1142,16 +1160,23 @@ pub(in crate::session_bridge) fn dial_lan_direct_quic(
         peer_addr: Some(lan_addr),
         mtu: rc_session::DEFAULT_SESSION_MTU,
     };
-    let endpoint =
-        QuicEndpoint::new_client(&net).map_err(|e| format!("LAN QUIC 端点创建失败: {e}"))?;
+    let endpoint = QuicEndpoint::new_client(&net).map_err(|e| LanDirectDialError {
+        message: format!("LAN QUIC 端点创建失败: {e}"),
+        is_local_mtls_config: false,
+    })?;
     let transport = endpoint
         .connect_mtls_cancelable(lan_addr, mtls, "", LAN_DIRECT_PROBE_TIMEOUT, cancel)
         .map_err(|e| {
+            let is_local_mtls_config = matches!(e, rc_types::Error::InvalidConfig(_));
             let msg = e.to_string();
-            if is_mtls_cert_or_config_error(&msg) {
+            let message = if is_local_mtls_config || is_mtls_cert_or_config_error(&msg) {
                 format!("LAN mTLS 证书校验失败: {msg}")
             } else {
                 format!("LAN 直连失败: {msg}")
+            };
+            LanDirectDialError {
+                message,
+                is_local_mtls_config,
             }
         })?;
     let fp = transport

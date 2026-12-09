@@ -269,30 +269,18 @@ pub(super) struct RawHttpResponse {
 pub(super) fn write_and_read_http<S: Read + Write>(
     stream: &mut S,
     req_bytes: &[u8],
-    is_tls: bool,
 ) -> Result<RawHttpResponse, AuthClientError> {
-    stream.write_all(req_bytes).map_err(|e| {
-        if is_tls {
-            AuthClientError::Tls(format!("发送 HTTPS 请求失败：{e}"))
-        } else {
-            AuthClientError::Network(format!("发送 HTTP 请求失败：{e}"))
-        }
-    })?;
-    stream.flush().map_err(|e| {
-        if is_tls {
-            AuthClientError::Tls(format!("刷新 HTTPS 请求缓冲失败：{e}"))
-        } else {
-            AuthClientError::Network(format!("刷新 HTTP 请求缓冲失败：{e}"))
-        }
-    })?;
+    stream
+        .write_all(req_bytes)
+        .map_err(|e| AuthClientError::Tls(format!("发送 HTTPS 请求失败：{e}")))?;
+    stream
+        .flush()
+        .map_err(|e| AuthClientError::Tls(format!("刷新 HTTPS 请求缓冲失败：{e}")))?;
 
-    read_http_response(stream, is_tls)
+    read_http_response(stream)
 }
 
-fn read_http_response<R: Read>(
-    reader: &mut R,
-    is_tls: bool,
-) -> Result<RawHttpResponse, AuthClientError> {
+fn read_http_response<R: Read>(reader: &mut R) -> Result<RawHttpResponse, AuthClientError> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
 
@@ -303,13 +291,9 @@ fn read_http_response<R: Read>(
         if buf.len() >= MAX_HTTP_HEADER_BYTES {
             return Err(AuthClientError::Protocol("HTTP 响应头过大".to_string()));
         }
-        let n = reader.read(&mut tmp).map_err(|e| {
-            if is_tls {
-                AuthClientError::Tls(format!("读取 HTTPS 响应头失败：{e}"))
-            } else {
-                AuthClientError::Network(format!("读取 HTTP 响应头失败：{e}"))
-            }
-        })?;
+        let n = reader
+            .read(&mut tmp)
+            .map_err(|e| AuthClientError::Tls(format!("读取 HTTPS 响应头失败：{e}")))?;
         if n == 0 {
             return Err(AuthClientError::Protocol(
                 "服务端在响应头结束前关闭连接".to_string(),
@@ -350,16 +334,12 @@ fn read_http_response<R: Read>(
 
     let mut body_buf = buf[header_end + 4..].to_vec();
     let body = if is_chunked {
-        decode_chunked_body(reader, &mut body_buf, is_tls)?
+        decode_chunked_body(reader, &mut body_buf)?
     } else if let Some(len) = content_length {
         while body_buf.len() < len {
-            let n = reader.read(&mut tmp).map_err(|e| {
-                if is_tls {
-                    AuthClientError::Tls(format!("读取 HTTPS 响应体失败：{e}"))
-                } else {
-                    AuthClientError::Network(format!("读取 HTTP 响应体失败：{e}"))
-                }
-            })?;
+            let n = reader
+                .read(&mut tmp)
+                .map_err(|e| AuthClientError::Tls(format!("读取 HTTPS 响应体失败：{e}")))?;
             if n == 0 {
                 return Err(AuthClientError::Protocol(
                     "HTTP 响应体在 Content-Length 读满前截断".to_string(),
@@ -378,9 +358,11 @@ fn read_http_response<R: Read>(
                 Ok(0) => break,
                 Ok(n) => body_buf.extend_from_slice(&tmp[..n]),
                 // 某些服务端在发送完响应体后会直接关闭 TCP，未发送 TLS close_notify。
-                Err(err) if is_tls && err.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
                 Err(err) => {
-                    return Err(AuthClientError::Network(format!("读取响应体失败：{err}")));
+                    return Err(AuthClientError::Tls(format!(
+                        "读取 HTTPS 响应体失败：{err}"
+                    )));
                 }
             }
         }
@@ -393,7 +375,6 @@ fn read_http_response<R: Read>(
 fn decode_chunked_body<R: Read>(
     reader: &mut R,
     buf: &mut Vec<u8>,
-    is_tls: bool,
 ) -> Result<Vec<u8>, AuthClientError> {
     let mut out = Vec::new();
     let mut tmp = [0u8; 4096];
@@ -407,13 +388,9 @@ fn decode_chunked_body<R: Read>(
             if buf.len() - cursor > 1024 {
                 return Err(AuthClientError::Protocol("chunked 长度行过长".to_string()));
             }
-            let n = reader.read(&mut tmp).map_err(|e| {
-                if is_tls {
-                    AuthClientError::Tls(format!("读取 chunked 长度失败：{e}"))
-                } else {
-                    AuthClientError::Network(format!("读取 chunked 长度失败：{e}"))
-                }
-            })?;
+            let n = reader
+                .read(&mut tmp)
+                .map_err(|e| AuthClientError::Tls(format!("读取 chunked 长度失败：{e}")))?;
             if n == 0 {
                 return Err(AuthClientError::Protocol(
                     "chunked 流在结束块前意外中断".to_string(),
@@ -440,13 +417,9 @@ fn decode_chunked_body<R: Read>(
 
         let need_end = cursor + chunk_size + 2;
         while buf.len() < need_end {
-            let n = reader.read(&mut tmp).map_err(|e| {
-                if is_tls {
-                    AuthClientError::Tls(format!("读取 chunked 数据失败：{e}"))
-                } else {
-                    AuthClientError::Network(format!("读取 chunked 数据失败：{e}"))
-                }
-            })?;
+            let n = reader
+                .read(&mut tmp)
+                .map_err(|e| AuthClientError::Tls(format!("读取 chunked 数据失败：{e}")))?;
             if n == 0 {
                 return Err(AuthClientError::Protocol(
                     "chunked 数据块被截断".to_string(),
@@ -547,13 +520,26 @@ pub(super) fn resolve_cert_expiry_unix_sec(
         ));
     }
     if let Some(ts) = issued.expires_at_unix_sec {
+        if ts == 0 || ts == u64::MAX {
+            return Err(AuthClientError::Protocol(
+                "服务端返回的设备证书过期时间无效".to_string(),
+            ));
+        }
         return Ok(ts);
     }
     if let Some(ts) = parse_rfc3339_unix_sec(&issued.expires_at) {
+        if ts == 0 || ts == u64::MAX {
+            return Err(AuthClientError::Protocol(
+                "服务端返回的设备证书过期时间无效".to_string(),
+            ));
+        }
         return Ok(ts);
     }
-    // 服务端未提供可解析过期时间时，按 7 天契约兜底。
-    Ok(fallback_now.saturating_add(7 * 86_400))
+    // 服务端未提供可解析过期时间时，按 7 天契约兜底（严禁溢出或落盘哨兵 u64::MAX）。
+    fallback_now
+        .checked_add(7 * 86_400)
+        .filter(|&ts| ts > 0 && ts != u64::MAX)
+        .ok_or_else(|| AuthClientError::Protocol("系统时钟异常，拒绝持久化凭据".to_string()))
 }
 
 /// 纯 Rust RFC3339 时间戳转 Unix 秒（支持 `Z` 与 `±HH:MM` 偏移及小数秒）。

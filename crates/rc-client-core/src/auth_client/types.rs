@@ -275,7 +275,7 @@ pub(super) fn fill_hardware_fields_from_platform(
 }
 
 /// 注册请求参数。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegisterRequest {
     /// 登录邮箱。
     pub email: String,
@@ -304,8 +304,37 @@ pub struct RegisterRequest {
     pub device_pubkey: Option<String>,
 }
 
+impl fmt::Debug for RegisterRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegisterRequest")
+            .field("email", &self.email)
+            .field("password", &"[REDACTED]")
+            .field("display_name", &self.display_name)
+            .field(
+                "device_key",
+                &self.device_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("hostname", &self.hostname)
+            .field("os", &self.os)
+            .field("app_version", &self.app_version)
+            .field("arch", &self.arch)
+            .field("device_pubkey", &self.device_pubkey)
+            .finish()
+    }
+}
+
+impl zeroize::Zeroize for RegisterRequest {
+    fn zeroize(&mut self) {
+        self.password.zeroize();
+        if let Some(k) = &mut self.device_key {
+            k.zeroize();
+        }
+        self.device_key = None;
+    }
+}
+
 /// 登录请求参数。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoginRequest {
     /// 登录邮箱。
     pub email: String,
@@ -331,8 +360,36 @@ pub struct LoginRequest {
     pub device_pubkey: Option<String>,
 }
 
+impl fmt::Debug for LoginRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoginRequest")
+            .field("email", &self.email)
+            .field("password", &"[REDACTED]")
+            .field(
+                "device_key",
+                &self.device_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("hostname", &self.hostname)
+            .field("os", &self.os)
+            .field("app_version", &self.app_version)
+            .field("arch", &self.arch)
+            .field("device_pubkey", &self.device_pubkey)
+            .finish()
+    }
+}
+
+impl zeroize::Zeroize for LoginRequest {
+    fn zeroize(&mut self) {
+        self.password.zeroize();
+        if let Some(k) = &mut self.device_key {
+            k.zeroize();
+        }
+        self.device_key = None;
+    }
+}
+
 /// 绑定设备请求参数。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BindDeviceRequest {
     /// 设备稳定密钥（64 位 hex）。
     pub device_key: String,
@@ -359,8 +416,29 @@ pub struct BindDeviceRequest {
     pub allow_remote_assist: Option<bool>,
 }
 
+impl fmt::Debug for BindDeviceRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BindDeviceRequest")
+            .field("device_key", &"[REDACTED]")
+            .field("hostname", &self.hostname)
+            .field("os", &self.os)
+            .field("app_version", &self.app_version)
+            .field("arch", &self.arch)
+            .field("alias", &self.alias)
+            .field("device_pubkey", &self.device_pubkey)
+            .field("allow_remote_assist", &self.allow_remote_assist)
+            .finish()
+    }
+}
+
+impl zeroize::Zeroize for BindDeviceRequest {
+    fn zeroize(&mut self) {
+        self.device_key.zeroize();
+    }
+}
+
 /// 公共设备注册请求参数（`POST /api/v1/devices/register`）。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceRegisterRequest {
     /// 设备稳定密钥（64 位 hex）。
     pub device_key: String,
@@ -396,8 +474,32 @@ pub struct DeviceRegisterRequest {
     pub device_group: Option<String>,
 }
 
+impl fmt::Debug for DeviceRegisterRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceRegisterRequest")
+            .field("device_key", &"[REDACTED]")
+            .field("hostname", &self.hostname)
+            .field("os", &self.os)
+            .field("app_version", &self.app_version)
+            .field("arch", &self.arch)
+            .field("cpu_model", &self.cpu_model)
+            .field("mac_address", &self.mac_address)
+            .field("total_memory_mb", &self.total_memory_mb)
+            .field("os_version", &self.os_version)
+            .field("gpu_model", &self.gpu_model)
+            .field("device_group", &self.device_group)
+            .finish()
+    }
+}
+
+impl zeroize::Zeroize for DeviceRegisterRequest {
+    fn zeroize(&mut self) {
+        self.device_key.zeroize();
+    }
+}
+
 /// 服务端 `/api/v1/devices/register` 响应。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceRegisterResponse {
     /// 9 位纯数字设备码。
     pub device_id: String,
@@ -470,6 +572,33 @@ pub struct DeviceRegisterResponse {
     /// 中继地址。
     #[serde(default)]
     pub relay_addr: String,
+}
+
+impl fmt::Debug for DeviceRegisterResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceRegisterResponse")
+            .field("device_id", &self.device_id)
+            .field("formatted_id", &self.formatted_id)
+            .field("device_key", &"[REDACTED]")
+            .field("hostname", &self.hostname)
+            .field("os", &self.os)
+            .field("app_version", &self.app_version)
+            .field("arch", &self.arch)
+            .field("device_group", &self.device_group)
+            .field("signal_tcp_addr", &self.signal_tcp_addr)
+            .field("udp_probe_addr", &self.udp_probe_addr)
+            .field("udp_probe_alt_addr", &self.udp_probe_alt_addr)
+            .field("udp_probe_alt_ip_addr", &self.udp_probe_alt_ip_addr)
+            .field("tcp_relay_addr", &self.tcp_relay_addr)
+            .field("relay_addr", &self.relay_addr)
+            .finish()
+    }
+}
+
+impl zeroize::Zeroize for DeviceRegisterResponse {
+    fn zeroize(&mut self) {
+        self.device_key.zeroize();
+    }
 }
 
 /// 更新已绑定设备属性的请求参数（`PATCH /api/v1/me/devices/{id}`）。
@@ -637,7 +766,7 @@ impl<'de> Deserialize<'de> for MyDeviceInfo {
 }
 
 /// 登录 / 注册 / 刷新 / 改密返回的令牌与用户负载。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthTokenResponse {
     /// Ed25519 JWT Access Token。
     pub access_token: String,
@@ -652,6 +781,25 @@ pub struct AuthTokenResponse {
     /// 登录/注册同时绑定设备时返回的设备信息。
     #[serde(default)]
     pub device: Option<MyDeviceInfo>,
+}
+
+impl fmt::Debug for AuthTokenResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthTokenResponse")
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &"[REDACTED]")
+            .field("expires_in_sec", &self.expires_in_sec)
+            .field("user", &self.user)
+            .field("device", &self.device)
+            .finish()
+    }
+}
+
+impl zeroize::Zeroize for AuthTokenResponse {
+    fn zeroize(&mut self) {
+        self.access_token.zeroize();
+        self.refresh_token.zeroize();
+    }
 }
 
 fn default_expires_in_sec() -> u64 {
@@ -687,7 +835,7 @@ pub struct IssuedDeviceCertResponse {
 }
 
 /// 本地持久化于 `~/.config/rabbitcontrol/auth.json` 的登录凭据。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredAuthSession {
     /// 用户 UUID。
     pub user_id: String,
@@ -714,14 +862,43 @@ pub struct StoredAuthSession {
     pub api_port: u16,
 }
 
+impl fmt::Debug for StoredAuthSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredAuthSession")
+            .field("user_id", &self.user_id)
+            .field("email", &self.email)
+            .field("display_name", &self.display_name)
+            .field("role", &self.role)
+            .field("must_change_password", &self.must_change_password)
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &"[REDACTED]")
+            .field(
+                "access_expires_at_unix_sec",
+                &self.access_expires_at_unix_sec,
+            )
+            .field("server_host", &self.server_host)
+            .field("api_port", &self.api_port)
+            .finish()
+    }
+}
+
+impl zeroize::Zeroize for StoredAuthSession {
+    fn zeroize(&mut self) {
+        self.access_token.zeroize();
+        self.refresh_token.zeroize();
+    }
+}
+
 /// 从指定路径读取本地认证会话；文件不存在或解析失败返回 `None`。
 pub fn load_auth_session(path: &Path) -> Option<StoredAuthSession> {
-    let bytes = fs::read(path).ok()?;
+    let bytes = zeroize::Zeroizing::new(fs::read(path).ok()?);
     let mut session: StoredAuthSession = serde_json::from_slice(&bytes).ok()?;
     if session.access_token.trim().is_empty()
         || session.refresh_token.trim().is_empty()
         || session.user_id.trim().is_empty()
+        || session.access_expires_at_unix_sec == u64::MAX
     {
+        zeroize::Zeroize::zeroize(&mut session);
         return None;
     }
     session.user_id = session.user_id.trim().to_ascii_lowercase();
@@ -731,8 +908,9 @@ pub fn load_auth_session(path: &Path) -> Option<StoredAuthSession> {
 
 /// 将本地认证会话以 `0600` 权限原子写入磁盘。
 pub fn save_auth_session(path: &Path, session: &StoredAuthSession) -> Result<(), String> {
-    let json =
-        serde_json::to_vec_pretty(session).map_err(|e| format!("序列化认证凭据失败：{e}"))?;
+    let json = zeroize::Zeroizing::new(
+        serde_json::to_vec_pretty(session).map_err(|e| format!("序列化认证凭据失败：{e}"))?,
+    );
     atomic_write_bytes(path, &json, true)
 }
 

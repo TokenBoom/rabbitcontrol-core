@@ -550,6 +550,7 @@ fn tool_permissions_state_pre_send_gate_and_remote_denied_emit_structured_ui_err
         .send_cmd(|reply| FileWorkerCmd::StartUpload {
             local_path: sample_file.to_string_lossy().to_string(),
             remote_dir: tmp_dir.to_string_lossy().to_string(),
+            conflict_policy: rc_tools::ConflictPolicy::Fail,
             reply,
         })
         .expect("start_upload on worker");

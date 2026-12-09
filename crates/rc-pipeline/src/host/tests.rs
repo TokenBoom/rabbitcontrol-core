@@ -5,6 +5,60 @@ use rc_types::{Resolution, Timestamp};
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicUsize;
 
+impl CapMailbox {
+    fn push_frame(
+        &self,
+        frame: Box<CapturedFrame>,
+        dirty_rects: Vec<rc_types::Rect>,
+        overwrite_stale: bool,
+        stop_flag: &AtomicBool,
+        cap_space: &(Mutex<u64>, Condvar),
+        cap_wake: &(Mutex<u64>, Condvar),
+    ) -> bool {
+        self.push_frame_ext(
+            frame,
+            dirty_rects,
+            overwrite_stale,
+            stop_flag,
+            cap_space,
+            cap_wake,
+            None,
+        )
+    }
+
+    fn push_ctrl(
+        &self,
+        msg: CapMsg,
+        stop_flag: &AtomicBool,
+        cap_wake: &(Mutex<u64>, Condvar),
+    ) -> bool {
+        self.push_ctrl_ext(msg, stop_flag, cap_wake, None)
+    }
+}
+
+fn run_pipelined_encode_loop(
+    encoder: &mut dyn rc_encode::Encoder,
+    req_rx: &std::sync::mpsc::Receiver<Mutex<Option<EncodeReq>>>,
+    done_tx: &std::sync::mpsc::SyncSender<EncodeDone>,
+    enc_cmd_rx: &std::sync::mpsc::Receiver<EncCmd>,
+    enc_flag: &AtomicBool,
+    enc_wake: &(Mutex<u64>, Condvar),
+    max_in_flight: usize,
+) {
+    run_pipelined_encode_loop_with_idr(
+        encoder,
+        req_rx,
+        done_tx,
+        enc_cmd_rx,
+        None,
+        None,
+        enc_flag,
+        enc_wake,
+        None,
+        max_in_flight,
+    );
+}
+
 /// 支持 2-deep 流水线编码的可编程假编码器：记录最大在途深度，支持按 token 触发过载丢帧。
 struct MockPipelinedEncoder {
     cfg: EncoderConfig,

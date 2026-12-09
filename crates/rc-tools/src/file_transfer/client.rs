@@ -4,12 +4,15 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use super::fs_ops::{
-    expand_tilde, open_regular_file_safe, part_file_path, read_retry_eintr, validate_single_name,
+    commit_part_file, conflict_exists_error, expand_tilde, open_regular_file_safe, part_file_path,
+    read_retry_eintr, validate_single_name,
 };
 use super::wire::{
-    FileEvent, FileWireMsg, TransferDirection, TransferItem, TransferStatus, FILE_CHUNK_SIZE,
+    ConflictPolicy, FileEvent, FileWireMsg, TransferDirection, TransferItem, TransferStatus,
+    FILE_CHUNK_SIZE,
 };
 
 /// 控制端允许的最大并发上传或并发下载任务数。
@@ -18,22 +21,57 @@ pub const MAX_CONCURRENT_CLIENT_TRANSFERS: usize = 16;
 /// 控制端保留的已结束传输历史上限（超出时按最旧 ID 淘汰）。
 pub const MAX_FINISHED_HISTORY: usize = 200;
 
+/// 单路传输进度事件最小推送间隔（纯时间门控硬封顶，确保单路进度更新 `<= 10 Hz`）。
+const PROGRESS_EMIT_MIN_INTERVAL: Duration = Duration::from_millis(100);
+
+fn format_remote_path(remote_dir: &str, file_name: &str) -> String {
+    if remote_dir.is_empty() {
+        file_name.to_string()
+    } else {
+        let trimmed = remote_dir.trim_end_matches(['/', '\\']);
+        format!("{trimmed}/{file_name}")
+    }
+}
+
+fn should_emit_progress(
+    done_bytes: u64,
+    last_emit_at: &mut Option<Instant>,
+    last_emit_bytes: &mut u64,
+    now: Instant,
+) -> bool {
+    if done_bytes > *last_emit_bytes
+        && last_emit_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= PROGRESS_EMIT_MIN_INTERVAL)
+    {
+        *last_emit_at = Some(now);
+        *last_emit_bytes = done_bytes;
+        true
+    } else {
+        false
+    }
+}
+
 pub(super) struct ClientActiveUpload {
     pub(super) file: File,
+    pub(super) remote_dir: String,
     pub(super) offset: u64,
     pub(super) total_bytes: u64,
     pub(super) acked: bool,
     pub(super) finish_sent: bool,
+    pub(super) last_progress_emit_at: Option<Instant>,
+    pub(super) last_progress_emit_bytes: u64,
 }
 
 struct ClientActiveDownload {
     local_dir: PathBuf,
     expected_file_name: String,
+    conflict_policy: ConflictPolicy,
     file: Option<File>,
     part_path: Option<PathBuf>,
-    final_path: Option<PathBuf>,
     total_bytes: u64,
     received_bytes: u64,
+    last_progress_emit_at: Option<Instant>,
+    last_progress_emit_bytes: u64,
 }
 
 /// 控制端（Client）文件传输引擎。
@@ -133,8 +171,18 @@ impl FileClientEngine {
         }
     }
 
-    /// 启动一次本地文件上传，返回分配的传输任务 ID。
+    /// 启动一次本地文件上传（默认冲突策略 [`ConflictPolicy::Fail`]），返回分配的传输任务 ID。
     pub fn start_upload(&mut self, local_path: &str, remote_dir: &str) -> Result<u64, String> {
+        self.start_upload_with_policy(local_path, remote_dir, ConflictPolicy::Fail)
+    }
+
+    /// 按指定 [`ConflictPolicy`] 启动一次本地文件上传，返回分配的传输任务 ID。
+    pub fn start_upload_with_policy(
+        &mut self,
+        local_path: &str,
+        remote_dir: &str,
+        conflict_policy: ConflictPolicy,
+    ) -> Result<u64, String> {
         if self.uploads.len() >= MAX_CONCURRENT_CLIENT_TRANSFERS {
             return Err(format!(
                 "too many concurrent uploads (max {MAX_CONCURRENT_CLIENT_TRANSFERS})"
@@ -154,13 +202,7 @@ impl FileClientEngine {
         let (file, meta) = open_regular_file_safe(&canonical)?;
         let total_bytes = meta.len();
         let id = self.alloc_id();
-
-        let to_path = if remote_dir.is_empty() {
-            valid_name.clone()
-        } else {
-            let trimmed = remote_dir.trim_end_matches(['/', '\\']);
-            format!("{trimmed}/{valid_name}")
-        };
+        let to_path = format_remote_path(remote_dir, &valid_name);
 
         self.transfers.insert(
             id,
@@ -180,10 +222,13 @@ impl FileClientEngine {
             id,
             ClientActiveUpload {
                 file,
+                remote_dir: remote_dir.to_string(),
                 offset: 0,
                 total_bytes,
                 acked: false,
                 finish_sent: false,
+                last_progress_emit_at: None,
+                last_progress_emit_bytes: 0,
             },
         );
         self.enqueue(&FileWireMsg::UploadStart {
@@ -191,12 +236,23 @@ impl FileClientEngine {
             remote_dir: remote_dir.to_string(),
             file_name: valid_name,
             total_bytes,
+            conflict_policy,
         });
         Ok(id)
     }
 
-    /// 启动一次远端文件下载到本地目录，返回分配的传输任务 ID。
+    /// 启动一次远端文件下载到本地目录（默认冲突策略 [`ConflictPolicy::Fail`]），返回分配的传输任务 ID。
     pub fn start_download(&mut self, remote_path: &str, local_dir: &str) -> Result<u64, String> {
+        self.start_download_with_policy(remote_path, local_dir, ConflictPolicy::Fail)
+    }
+
+    /// 按指定 [`ConflictPolicy`] 启动一次远端文件下载到本地目录，返回分配的传输任务 ID。
+    pub fn start_download_with_policy(
+        &mut self,
+        remote_path: &str,
+        local_dir: &str,
+        conflict_policy: ConflictPolicy,
+    ) -> Result<u64, String> {
         if self.downloads.len() >= MAX_CONCURRENT_CLIENT_TRANSFERS {
             return Err(format!(
                 "too many concurrent downloads (max {MAX_CONCURRENT_CLIENT_TRANSFERS})"
@@ -217,8 +273,12 @@ impl FileClientEngine {
             return Err(format!("'{}' is not a directory", canonical_dir.display()));
         }
 
-        let id = self.alloc_id();
         let to_path = canonical_dir.join(&expected_file_name);
+        if conflict_policy == ConflictPolicy::Fail && fs::symlink_metadata(&to_path).is_ok() {
+            return Err(conflict_exists_error(&expected_file_name));
+        }
+
+        let id = self.alloc_id();
 
         self.transfers.insert(
             id,
@@ -239,11 +299,13 @@ impl FileClientEngine {
             ClientActiveDownload {
                 local_dir: canonical_dir,
                 expected_file_name,
+                conflict_policy,
                 file: None,
                 part_path: None,
-                final_path: None,
                 total_bytes: 0,
                 received_bytes: 0,
+                last_progress_emit_at: None,
+                last_progress_emit_bytes: 0,
             },
         );
         self.enqueue(&FileWireMsg::DownloadStart {
@@ -399,26 +461,39 @@ impl FileClientEngine {
                     }
                 }
             }
-            FileWireMsg::UploadDone { id, ok, error } => {
+            FileWireMsg::UploadDone {
+                id,
+                ok,
+                error,
+                final_name,
+            } => {
                 let is_active_upload = matches!(
                     self.transfers.get(&id),
                     Some(item)
                         if item.direction == TransferDirection::Upload
                             && item.status == TransferStatus::Active
                 );
-                if is_active_upload && self.uploads.remove(&id).is_some() {
-                    if let Some(item) = self.transfers.get_mut(&id) {
-                        if ok {
-                            item.status = TransferStatus::Done;
-                            item.done_bytes = item.total_bytes;
-                            item.error = None;
-                        } else {
-                            item.status = TransferStatus::Failed;
-                            item.error = error.or_else(|| Some("upload failed".to_string()));
+                if is_active_upload {
+                    if let Some(up) = self.uploads.remove(&id) {
+                        if let Some(item) = self.transfers.get_mut(&id) {
+                            if ok {
+                                if let Some(name) = final_name {
+                                    if validate_single_name(&name).is_ok() {
+                                        item.to_path = format_remote_path(&up.remote_dir, &name);
+                                        item.name = name;
+                                    }
+                                }
+                                item.status = TransferStatus::Done;
+                                item.done_bytes = item.total_bytes;
+                                item.error = None;
+                            } else {
+                                item.status = TransferStatus::Failed;
+                                item.error = error.or_else(|| Some("upload failed".to_string()));
+                            }
+                            events.push(FileEvent::TransferUpdated(item.clone()));
                         }
-                        events.push(FileEvent::TransferUpdated(item.clone()));
+                        self.prune_finished_history();
                     }
-                    self.prune_finished_history();
                 }
             }
             FileWireMsg::DownloadMeta {
@@ -529,8 +604,21 @@ impl FileClientEngine {
         }
 
         let local_dir = self.downloads[&id].local_dir.clone();
-        let part_path = part_file_path(&local_dir, id);
+        let conflict_policy = self.downloads[&id].conflict_policy;
         let final_path = local_dir.join(&expected_name);
+        if conflict_policy == ConflictPolicy::Fail && fs::symlink_metadata(&final_path).is_ok() {
+            self.downloads.remove(&id);
+            self.enqueue(&FileWireMsg::CancelTransfer { id });
+            if let Some(item) = self.transfers.get_mut(&id) {
+                item.status = TransferStatus::Failed;
+                item.error = Some(conflict_exists_error(&expected_name));
+                events.push(FileEvent::TransferUpdated(item.clone()));
+            }
+            self.prune_finished_history();
+            return;
+        }
+
+        let part_path = part_file_path(&local_dir, id);
 
         let file = match OpenOptions::new()
             .create_new(true)
@@ -554,7 +642,6 @@ impl FileClientEngine {
         if let Some(dl) = self.downloads.get_mut(&id) {
             dl.file = Some(file);
             dl.part_path = Some(part_path);
-            dl.final_path = Some(final_path.clone());
             dl.total_bytes = total_bytes;
         }
         if let Some(item) = self.transfers.get_mut(&id) {
@@ -621,7 +708,20 @@ impl FileClientEngine {
 
         if let Some(item) = self.transfers.get_mut(&id) {
             item.done_bytes = new_done;
-            events.push(FileEvent::TransferUpdated(item.clone()));
+        }
+        let now = Instant::now();
+        let should_emit = self.downloads.get_mut(&id).is_some_and(|dl| {
+            should_emit_progress(
+                new_done,
+                &mut dl.last_progress_emit_at,
+                &mut dl.last_progress_emit_bytes,
+                now,
+            )
+        });
+        if should_emit {
+            if let Some(item) = self.transfers.get(&id) {
+                events.push(FileEvent::TransferUpdated(item.clone()));
+            }
         }
     }
 
@@ -630,7 +730,7 @@ impl FileClientEngine {
             return;
         };
 
-        let finish_res: Result<(), String> = (|| {
+        let finish_res: Result<(String, PathBuf), String> = (|| {
             if dl.received_bytes != dl.total_bytes {
                 return Err(format!(
                     "incomplete download: received {} of {} bytes",
@@ -656,12 +756,12 @@ impl FileClientEngine {
                 .part_path
                 .as_ref()
                 .ok_or_else(|| "temp path missing".to_string())?;
-            let final_path = dl
-                .final_path
-                .as_ref()
-                .ok_or_else(|| "final path missing".to_string())?;
-            fs::rename(part, final_path).map_err(|e| format!("atomic rename failed: {e}"))?;
-            Ok(())
+            commit_part_file(
+                part,
+                &dl.local_dir,
+                &dl.expected_file_name,
+                dl.conflict_policy,
+            )
         })();
 
         if finish_res.is_err() {
@@ -672,7 +772,9 @@ impl FileClientEngine {
 
         if let Some(item) = self.transfers.get_mut(&id) {
             match finish_res {
-                Ok(()) => {
+                Ok((resolved_name, resolved_path)) => {
+                    item.name = resolved_name;
+                    item.to_path = resolved_path.to_string_lossy().into_owned();
                     item.status = TransferStatus::Done;
                     item.done_bytes = item.total_bytes;
                     item.error = None;
@@ -760,6 +862,21 @@ impl FileClientEngine {
         if let Some(msg) = chunk_msg {
             if let Some(item) = self.transfers.get_mut(&id) {
                 item.done_bytes = new_done;
+            }
+            let now = Instant::now();
+            let should_emit = self.uploads.get_mut(&id).is_some_and(|up| {
+                should_emit_progress(
+                    new_done,
+                    &mut up.last_progress_emit_at,
+                    &mut up.last_progress_emit_bytes,
+                    now,
+                )
+            });
+            if should_emit {
+                if let Some(item) = self.transfers.get(&id) {
+                    self.local_events
+                        .push(FileEvent::TransferUpdated(item.clone()));
+                }
             }
             if let Ok(frame) = msg.encode() {
                 out.push(frame);

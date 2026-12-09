@@ -428,6 +428,12 @@ impl SessionLoopState<'_> {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = self.still_receiver.metrics();
             }
+            DisplayControlMsg::HostVersionInfo { version, .. } => {
+                let trimmed = version.trim();
+                if !trimmed.is_empty() {
+                    self.known_host_version = Some(trimmed.to_string());
+                }
+            }
             DisplayControlMsg::UpdateChunkAck { next_offset } => {
                 self.update_relay.on_chunk_ack(*next_offset);
             }

@@ -89,17 +89,37 @@ impl StillRefineReceiver {
     }
 
     fn rebuild_seq_grid(&mut self, width: u32, height: u32) {
-        self.width = width;
-        self.height = height;
-        if width == 0 || height == 0 {
+        const MAX_GRID_DIM: u32 = 16_384;
+        const MAX_GRID_TILES: usize = 65_536;
+        if width == 0
+            || height == 0
+            || width > MAX_GRID_DIM
+            || height > MAX_GRID_DIM
+            || self.tile_size == 0
+            || self.tile_size > 256
+        {
+            self.width = 0;
+            self.height = 0;
             self.cols = 0;
             self.rows = 0;
             self.tile_last_dynamic_seq.clear();
             return;
         }
-        self.cols = width.div_ceil(self.tile_size);
-        self.rows = height.div_ceil(self.tile_size);
-        let total = (self.cols as usize).saturating_mul(self.rows as usize);
+        let cols = width.div_ceil(self.tile_size);
+        let rows = height.div_ceil(self.tile_size);
+        let total = (cols as usize).saturating_mul(rows as usize);
+        if total == 0 || total > MAX_GRID_TILES {
+            self.width = 0;
+            self.height = 0;
+            self.cols = 0;
+            self.rows = 0;
+            self.tile_last_dynamic_seq.clear();
+            return;
+        }
+        self.width = width;
+        self.height = height;
+        self.cols = cols;
+        self.rows = rows;
         self.tile_last_dynamic_seq = vec![0; total];
     }
 
@@ -195,10 +215,19 @@ impl StillRefineReceiver {
         if stream_epoch != self.current_epoch {
             return Err(StillPatchRejectReason::EpochMismatch);
         }
-        if rect.is_empty() || self.width == 0 || self.height == 0 {
+        if rect.is_empty()
+            || self.width == 0
+            || self.height == 0
+            || self.tile_size == 0
+            || self.tile_size > 256
+        {
             return Err(StillPatchRejectReason::OutOfBounds);
         }
-        if rect.right() > self.width || rect.bottom() > self.height {
+        if rect.width > self.tile_size
+            || rect.height > self.tile_size
+            || rect.right() > self.width
+            || rect.bottom() > self.height
+        {
             return Err(StillPatchRejectReason::OutOfBounds);
         }
         let min_col = (rect.x / self.tile_size).min(self.cols.saturating_sub(1));

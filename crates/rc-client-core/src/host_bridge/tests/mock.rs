@@ -27,7 +27,7 @@ pub(in crate::host_bridge) struct TestHostPlatformMock {
     pub(in crate::host_bridge) window_hooks:
         Option<Arc<dyn crate::window_platform::WindowPlatformHooks>>,
     pub(in crate::host_bridge) window_capture_factory:
-        Option<crate::host_bridge::window_mode::TestWindowCaptureFactory>,
+        Option<crate::host_bridge::tests::hooks::TestWindowCaptureFactory>,
 }
 
 impl TestHostPlatformMock {
@@ -1076,8 +1076,7 @@ pub(super) fn make_test_relay_incoming(
     }
 }
 
-pub(super) fn read_mock_signal_frame(stream: &mut std::net::TcpStream) -> serde_json::Value {
-    use std::io::Read;
+pub(super) fn read_mock_signal_frame<R: std::io::Read>(stream: &mut R) -> serde_json::Value {
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf).expect("read frame len");
     let len = u32::from_be_bytes(len_buf) as usize;
@@ -1086,8 +1085,7 @@ pub(super) fn read_mock_signal_frame(stream: &mut std::net::TcpStream) -> serde_
     serde_json::from_slice(&body).expect("parse signal json")
 }
 
-pub(super) fn write_mock_signal_frame(stream: &mut std::net::TcpStream, val: &serde_json::Value) {
-    use std::io::Write;
+pub(super) fn write_mock_signal_frame<W: std::io::Write>(stream: &mut W, val: &serde_json::Value) {
     let body = serde_json::to_vec(val).unwrap();
     let mut frame = Vec::with_capacity(4 + body.len());
     frame.extend_from_slice(&(body.len() as u32).to_be_bytes());

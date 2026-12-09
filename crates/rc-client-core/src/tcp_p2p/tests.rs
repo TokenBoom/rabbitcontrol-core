@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use crate::debug_log::P2pFailCause;
 use crate::net_iface::LocalInterface;
-use crate::p2p::{derive_session_hash, P2pRole};
+use crate::p2p::P2pRole;
 use crate::relay_transport::tests::mtls_test_certs::TestCa;
 use crate::relay_transport::SessionMtlsBundle;
 
@@ -92,10 +92,10 @@ fn rcpt_codec_roundtrip_and_strict_rejections() {
     let secret = decode_punch_secret_strict(TEST_SECRET_HEX).expect("valid 32-hex secret");
     let wrong_secret = decode_punch_secret_strict(OTHER_SECRET_HEX).expect("valid other secret");
 
-    // session_hash 必须与 p2p::derive_session_hash 前 8 字节严格一致
-    let full_hash = derive_session_hash("sess-rcpt-001");
+    // session_hash 必须与 <= v0.2.74 域分离 FNV-1a + SplitMix64 已知答案向量严格一致（零线协议破坏）
     let hash8 = derive_rcpt_session_hash("sess-rcpt-001");
-    assert_eq!(hash8, full_hash[..8]);
+    assert_eq!(hash8, [0x7c, 0x9e, 0xb2, 0x01, 0x69, 0x09, 0x61, 0x3c]);
+    assert_ne!(derive_rcpt_session_hash("sess-rcpt-002"), hash8);
 
     let s_nonce = [1, 2, 3, 4, 5, 6, 7, 8];
     let e_nonce = [9, 10, 11, 12, 13, 14, 15, 16];
@@ -269,30 +269,30 @@ fn target_planner_enforces_priority_and_max_cap() {
 
 #[test]
 fn probe_tcp_external_addr_plain_and_tls_and_error_cases() {
-    // 1. Plain TCP 成功 + nonce 校验
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let srv_addr = listener.local_addr().unwrap();
-    let srv_handle = thread::spawn(move || {
-        let (mut s, peer) = listener.accept().unwrap();
-        let req = read_framed_json(&mut s);
-        assert_eq!(req["type"], "tcp_probe");
-        assert_eq!(req["device_id"], "123456789");
-        assert_eq!(req["probe_token"], TEST_PROBE_TOKEN);
-        let nonce = req["nonce"].as_str().unwrap().to_string();
-        assert!(!nonce.is_empty());
-        write_framed_json(
-            &mut s,
-            &json!({
-                "type": "tcp_probe_ack",
-                "observed_tcp_addr": peer.to_string(),
-                "nonce": nonce,
-            }),
-        );
-    });
-
     let cancel = AtomicBool::new(false);
-    let outcome = probe_tcp_external_addr(
-        srv_addr,
+    let pki = crate::test_pki::shared_pki();
+    let shared_client_tls = build_tcp_probe_tls_config(&pki.ca_pem).expect("build shared tls cfg");
+    let shared_sname = parse_tcp_probe_server_name("127.0.0.1").expect("parse server name");
+
+    // 1. 缺失 tls_config 必须 0ms fail-closed 拒绝明文 TcpProbe（#45 #10），且绝不拨号 TCP
+    let no_dial_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    no_dial_listener.set_nonblocking(true).unwrap();
+    let no_dial_addr = no_dial_listener.local_addr().unwrap();
+    let no_dial_accepted = Arc::new(AtomicBool::new(false));
+    let no_dial_accepted_bg = Arc::clone(&no_dial_accepted);
+    let no_dial_stop = Arc::new(AtomicBool::new(false));
+    let no_dial_stop_bg = Arc::clone(&no_dial_stop);
+    let no_dial_jh = thread::spawn(move || {
+        while !no_dial_stop_bg.load(Ordering::Acquire) {
+            if no_dial_listener.accept().is_ok() {
+                no_dial_accepted_bg.store(true, Ordering::Release);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let plain_err = probe_tcp_external_addr(
+        no_dial_addr,
         "123456789",
         TEST_PROBE_TOKEN,
         None,
@@ -301,13 +301,17 @@ fn probe_tcp_external_addr_plain_and_tls_and_error_cases() {
         Duration::from_secs(2),
         &cancel,
     )
-    .expect("plain tcp_probe must succeed");
-    assert_ne!(outcome.local_tcp_port, 0);
-    assert_eq!(outcome.observed_tcp_addr.port(), outcome.local_tcp_port);
-    assert!(outcome.observed_tcp_addr.ip().is_loopback());
-    srv_handle.join().unwrap();
+    .expect_err("plaintext TcpProbe without tls_config must fail closed");
+    no_dial_stop.store(true, Ordering::Release);
+    let _ = no_dial_jh.join();
+    assert_eq!(plain_err.cause, P2pFailCause::TcpProbeFailed);
+    assert!(plain_err.message.contains("TLS"));
+    assert!(
+        !no_dial_accepted.load(Ordering::Acquire),
+        "missing tls_config must fail closed BEFORE dialing TCP"
+    );
 
-    // 2. TLS 1.3 成功
+    // 2. TLS 1.3 成功 + nonce 校验
     let mut ca = TestCa::new("TcpProbeTestCA");
     let (srv_cert, srv_key) = ca.issue_server_for_loopback();
     let tls_srv_cfg = build_mock_tls_server_config(&srv_cert, &srv_key);
@@ -319,7 +323,10 @@ fn probe_tcp_external_addr_plain_and_tls_and_error_cases() {
         let mut tls_stream = StreamOwned::new(conn, tcp);
         let req = read_framed_json(&mut tls_stream);
         assert_eq!(req["type"], "tcp_probe");
+        assert_eq!(req["device_id"], "123456789");
+        assert_eq!(req["probe_token"], TEST_PROBE_TOKEN);
         let nonce = req["nonce"].as_str().unwrap().to_string();
+        assert!(!nonce.is_empty());
         write_framed_json(
             &mut tls_stream,
             &json!({
@@ -343,17 +350,20 @@ fn probe_tcp_external_addr_plain_and_tls_and_error_cases() {
         &cancel,
     )
     .expect("tls tcp_probe must succeed");
+    assert_ne!(tls_outcome.local_tcp_port, 0);
     assert_eq!(
         tls_outcome.observed_tcp_addr.port(),
         tls_outcome.local_tcp_port
     );
+    assert!(tls_outcome.observed_tcp_addr.ip().is_loopback());
     tls_srv_handle.join().unwrap();
 
-    // 3. nonce 不匹配拒绝
+    // 3. nonce 不匹配拒绝（经 TLS 1.3）
     let bad_nonce_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let bad_nonce_addr = bad_nonce_listener.local_addr().unwrap();
     let bad_nonce_srv = thread::spawn(move || {
-        let (mut s, peer) = bad_nonce_listener.accept().unwrap();
+        let (tcp, peer) = bad_nonce_listener.accept().unwrap();
+        let mut s = crate::test_pki::wrap_server_tls(tcp);
         let _ = read_framed_json(&mut s);
         write_framed_json(
             &mut s,
@@ -369,8 +379,8 @@ fn probe_tcp_external_addr_plain_and_tls_and_error_cases() {
         "123456789",
         TEST_PROBE_TOKEN,
         None,
-        None,
-        None,
+        Some(Arc::clone(&shared_client_tls)),
+        Some(shared_sname.clone()),
         Duration::from_secs(2),
         &cancel,
     )
@@ -378,11 +388,12 @@ fn probe_tcp_external_addr_plain_and_tls_and_error_cases() {
     assert_eq!(err.cause, P2pFailCause::TcpProbeFailed);
     bad_nonce_srv.join().unwrap();
 
-    // 4. 服务端返回 error 帧拒绝
+    // 4. 服务端返回 error 帧拒绝（经 TLS 1.3）
     let err_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let err_addr = err_listener.local_addr().unwrap();
     let err_srv = thread::spawn(move || {
-        let (mut s, _) = err_listener.accept().unwrap();
+        let (tcp, _) = err_listener.accept().unwrap();
+        let mut s = crate::test_pki::wrap_server_tls(tcp);
         let _ = read_framed_json(&mut s);
         write_framed_json(
             &mut s,
@@ -398,8 +409,8 @@ fn probe_tcp_external_addr_plain_and_tls_and_error_cases() {
         "123456789",
         TEST_PROBE_TOKEN,
         None,
-        None,
-        None,
+        Some(Arc::clone(&shared_client_tls)),
+        Some(shared_sname.clone()),
         Duration::from_secs(2),
         &cancel,
     )
@@ -416,12 +427,12 @@ fn probe_tcp_external_addr_plain_and_tls_and_error_cases() {
         ipv6: None,
     };
     let iface_err = probe_tcp_external_addr(
-        srv_addr,
+        tls_srv_addr,
         "123456789",
         TEST_PROBE_TOKEN,
         Some(&bad_iface),
-        None,
-        None,
+        Some(shared_client_tls),
+        Some(shared_sname),
         Duration::from_secs(2),
         &cancel,
     )
@@ -1135,7 +1146,8 @@ fn probe_tcp_external_addr_supports_scheme_a_same_port_dual_stack() {
 
     let serve_one = |listener: TcpListener| {
         thread::spawn(move || {
-            let (mut s, peer) = listener.accept().unwrap();
+            let (tcp, peer) = listener.accept().unwrap();
+            let mut s = crate::test_pki::wrap_server_tls(tcp);
             let req = read_framed_json(&mut s);
             let nonce = req["nonce"].as_str().unwrap().to_string();
             write_framed_json(
@@ -1151,13 +1163,14 @@ fn probe_tcp_external_addr_supports_scheme_a_same_port_dual_stack() {
     let h4 = serve_one(v4_listener);
     let h6 = serve_one(v6_listener);
 
+    let client_tls = build_tcp_probe_tls_config(&crate::test_pki::shared_pki().ca_pem).unwrap();
     let cancel = AtomicBool::new(false);
     let mut primary = super::probe_tcp_external_addr_with_stop_and_port(
         v4_srv,
         "123456789",
         TEST_PROBE_TOKEN,
         None,
-        None,
+        Some(Arc::clone(&client_tls)),
         None,
         Duration::from_secs(2),
         &cancel,
@@ -1170,7 +1183,7 @@ fn probe_tcp_external_addr_supports_scheme_a_same_port_dual_stack() {
         "123456789",
         TEST_PROBE_TOKEN,
         None,
-        None,
+        Some(client_tls),
         None,
         Duration::from_secs(2),
         &cancel,

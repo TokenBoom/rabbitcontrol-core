@@ -182,7 +182,7 @@ impl HostSession {
                                 report.busy = true;
                                 if !watch_only {
                                     report.events_injected += events.len();
-                                    if crate::testkit::batch_is_key(&events) {
+                                    if rc_input::batch_is_key(&events) {
                                         self.key_batches_total += 1;
                                         let ack = ControlMessage::InputAck {
                                             key_batch_seq: self.key_batches_total,
@@ -272,11 +272,11 @@ impl HostSession {
                     if !is_watch_only {
                         if self.stream_b_target_window == 0 {
                             injected += 1;
-                            has_key |= crate::testkit::batch_is_key(&[inner]);
+                            has_key |= rc_input::batch_is_key(&[inner]);
                             desktop_batch.push(inner);
                         } else {
                             injected += 1;
-                            has_key |= crate::testkit::batch_is_key(&[inner]);
+                            has_key |= rc_input::batch_is_key(&[inner]);
                             if let Some(handler) = self.window_input_handler.as_mut() {
                                 handler.on_window_input(self.stream_b_target_window, inner);
                             }

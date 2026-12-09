@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -383,16 +382,9 @@ pub(in crate::p2p) fn all_targets_unreachable(
 pub(in crate::p2p) fn drain_aux_sockets_rx(
     recv_buf: &mut [u8],
     ctx: &PunchLoopCtx<'_>,
-    target_canons: &HashSet<SocketAddr>,
     state: &mut PunchLoopState,
 ) -> Option<(usize, SocketAddr)> {
-    drain_aux_sockets_rx_with_slice(
-        recv_buf,
-        ctx,
-        target_canons,
-        state,
-        Some(MAX_AUX_RX_DRAIN_SLICE),
-    )
+    drain_aux_sockets_rx_with_slice(recv_buf, ctx, state, Some(MAX_AUX_RX_DRAIN_SLICE))
 }
 
 /// 辅助套接字 RX 排空：`time_slice = Some(3ms)` 用于常规拍防洪泛拖慢主口；
@@ -400,7 +392,6 @@ pub(in crate::p2p) fn drain_aux_sockets_rx(
 pub(in crate::p2p) fn drain_aux_sockets_rx_with_slice(
     recv_buf: &mut [u8],
     ctx: &PunchLoopCtx<'_>,
-    target_canons: &HashSet<SocketAddr>,
     state: &mut PunchLoopState,
     time_slice: Option<Duration>,
 ) -> Option<(usize, SocketAddr)> {
@@ -428,8 +419,6 @@ pub(in crate::p2p) fn drain_aux_sockets_rx_with_slice(
                 ctx.socket_is_ipv6,
                 &mut aux.auth,
                 ctx.expected_role,
-                ctx.role,
-                target_canons,
                 &mut aux.confirmed_peer,
                 &mut aux.peer_sender_nonce,
                 &mut state.valid_rx_count,

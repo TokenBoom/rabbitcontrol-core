@@ -112,6 +112,7 @@ fn blackhole_punch_respects_light_reprobe_and_dual_track_standard_caps() {
     let light_cand = P2pCandidates {
         session_id: "blackhole-light-reprobe".to_string(),
         peer_public_addr: Some(format!("127.0.0.1:{light_port}")),
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         self_nat_type: NatType::ApdmRandom,
         peer_nat_type: NatType::ConeVerified,
         budget: Some(Arc::clone(&light_budget)),
@@ -150,6 +151,7 @@ fn blackhole_punch_respects_light_reprobe_and_dual_track_standard_caps() {
     let cand_a = P2pCandidates {
         session_id: "dual-track-blackhole".to_string(),
         peer_public_addr: Some(format!("127.0.0.1:{port_a}")),
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         self_nat_type: NatType::ApdmRandom,
         peer_nat_type: NatType::ConeVerified,
         budget: Some(Arc::clone(&shared_std)),
@@ -159,6 +161,7 @@ fn blackhole_punch_respects_light_reprobe_and_dual_track_standard_caps() {
     let cand_b = P2pCandidates {
         session_id: "dual-track-blackhole".to_string(),
         peer_public_addr: Some(format!("127.0.0.1:{port_b}")),
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         self_nat_type: NatType::ApdmRandom,
         peer_nat_type: NatType::ConeVerified,
         budget: Some(Arc::clone(&shared_std)),
@@ -214,6 +217,7 @@ fn rapid_retry_with_same_peer_device_id_downgrades_to_phase1_only() {
     let cand1 = P2pCandidates {
         session_id: "cooldown-retry-1".to_string(),
         peer_public_addr: Some(format!("127.0.0.1:{bh_port}")),
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         self_nat_type: NatType::ApdmRandom,
         peer_nat_type: NatType::ConeVerified,
         peer_device_id: Some(peer_id.to_string()),
@@ -225,6 +229,7 @@ fn rapid_retry_with_same_peer_device_id_downgrades_to_phase1_only() {
     let cand2 = P2pCandidates {
         session_id: "cooldown-retry-2".to_string(),
         peer_public_addr: Some(format!("127.0.0.1:{bh_port}")),
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         self_nat_type: NatType::ApdmRandom,
         peer_nat_type: NatType::ConeVerified,
         peer_device_id: Some(peer_id.to_string()),
@@ -288,6 +293,7 @@ fn telemetry_automatically_derives_fail_causes_live_and_unit() {
         session_id: "cause-port-lease".to_string(),
         peer_public_addr: Some(format!("127.0.0.1:{bh_port}")),
         local_udp_port: Some(occupied_port),
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         ..Default::default()
     };
     let err_lease = punch_udp_pair_diagnosed(
@@ -303,25 +309,26 @@ fn telemetry_automatically_derives_fail_causes_live_and_unit() {
     assert!(!err_lease.telemetry.lease_held);
     drop(_held_lease);
 
-    // 3. 真套接字端到端验证 OneWayRxOnly（对端仅发 Probe 不发 Ack）
+    // 3. 真套接字端到端验证 OneWayRxOnly（对端仅发 RCP2 v2 Probe 不发 Ack）
     let peer_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     peer_sock.set_nonblocking(true).unwrap();
     let peer_port = peer_sock.local_addr().unwrap().port();
     let client_port = reserve_ephemeral_udp_port();
     let sid_oneway = "cause-oneway-rx";
-    let hash_oneway = derive_session_hash(sid_oneway);
+    let hash_oneway = derive_session_hash_v2(sid_oneway);
     let peer_jh = thread::spawn(move || {
         let mut buf = [0u8; 256];
         let deadline = Instant::now() + Duration::from_millis(500);
         while Instant::now() < deadline {
             if let Ok((_, src)) = peer_sock.recv_from(&mut buf) {
-                let probe = encode_punch_packet(&PunchPacket {
-                    version: PUNCH_VERSION,
-                    role: P2pRole::Host,
-                    ack: false,
-                    session_hash: hash_oneway,
-                    nonce: [7u8; 6],
-                });
+                let probe = encode_punch_packet_v2(
+                    P2pRole::Host,
+                    false,
+                    hash_oneway,
+                    [7u8; 8],
+                    [0u8; 8],
+                    &TEST_PUNCH_SECRET,
+                );
                 let _ = peer_sock.send_to(&probe, src);
                 break;
             }
@@ -332,6 +339,7 @@ fn telemetry_automatically_derives_fail_causes_live_and_unit() {
         session_id: sid_oneway.to_string(),
         peer_public_addr: Some(format!("127.0.0.1:{peer_port}")),
         local_udp_port: Some(client_port),
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         ..Default::default()
     };
     let err_oneway = punch_udp_pair_diagnosed(
@@ -403,6 +411,7 @@ fn telemetry_automatically_derives_fail_causes_live_and_unit() {
     let track_b_cand = P2pCandidates {
         session_id: "cause-tun-hijack".to_string(),
         peer_public_addr: Some(format!("127.0.0.1:{bh_port}")),
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         outbound_interface: Some(LocalInterface {
             name: "en0".to_string(),
             index: Some(17),
@@ -424,52 +433,24 @@ fn telemetry_automatically_derives_fail_causes_live_and_unit() {
     assert_eq!(err_b.telemetry.tx_pkts, 0);
     assert_eq!(err_b.telemetry.os_err_perm, 1);
 
-    // 6. V1 模式下收到 V2 认证包也应对称归因 AuthOrSessionMismatch（Issue #5）
+    // 6. 缺失 punch_secret 必须 0ms fail-closed 为 AuthOrSessionMismatch（#27 已彻底删除 UDP P2P v1）
     drop(_binder_guard);
-    let peer_v2 = UdpSocket::bind("127.0.0.1:0").unwrap();
-    peer_v2.set_nonblocking(true).unwrap();
-    let peer_v2_port = peer_v2.local_addr().unwrap().port();
-    let client_v1_port = reserve_ephemeral_udp_port();
-    let sid_v1_vs_v2 = "cause-v1-recv-v2";
-    let v2_secret = parse_punch_secret(Some("0123456789abcdef0123456789abcdef")).unwrap();
-    let v2_hash = derive_session_hash_v2(sid_v1_vs_v2);
-    let v2_jh = thread::spawn(move || {
-        let mut buf = [0u8; 256];
-        let deadline = Instant::now() + Duration::from_millis(500);
-        while Instant::now() < deadline {
-            if let Ok((_, src)) = peer_v2.recv_from(&mut buf) {
-                let v2_pkt = encode_punch_packet_v2(
-                    P2pRole::Host,
-                    false,
-                    v2_hash,
-                    [0x33u8; 8],
-                    [0u8; 8],
-                    &v2_secret,
-                );
-                let _ = peer_v2.send_to(&v2_pkt, src);
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-    });
-    let v1_cand = P2pCandidates {
-        session_id: sid_v1_vs_v2.to_string(),
-        peer_public_addr: Some(format!("127.0.0.1:{peer_v2_port}")),
-        local_udp_port: Some(client_v1_port),
+    let missing_secret_cand = P2pCandidates {
+        session_id: "cause-missing-secret".to_string(),
+        peer_public_addr: Some(format!("127.0.0.1:{bh_port}")),
         punch_secret: None,
         ..Default::default()
     };
-    let err_v1_v2 = punch_udp_pair_diagnosed(
+    let err_missing = punch_udp_pair_diagnosed(
         P2pRole::Client,
-        &v1_cand,
+        &missing_secret_cand,
         Duration::from_millis(220),
         &cancel,
     )
-    .expect_err("V1 receiving V2 must time out with AuthOrSessionMismatch");
-    v2_jh.join().unwrap();
-    assert_eq!(err_v1_v2.cause, P2pFailCause::AuthOrSessionMismatch);
-    assert!(err_v1_v2.telemetry.rx_bad_hmac >= 1);
-    assert!(!err_v1_v2.telemetry.rx_from_sample.is_empty());
+    .expect_err("missing punch_secret must fail closed immediately");
+    assert_eq!(err_missing.cause, P2pFailCause::AuthOrSessionMismatch);
+    assert_eq!(err_missing.telemetry.tx_pkts, 0);
+    assert_eq!(err_missing.telemetry.actual_port, 0);
 }
 
 #[test]
@@ -583,7 +564,7 @@ fn two_wave_birthday_aux_light_and_network_change_reprobe_retain_wave2_aux() {
         let host_port = host_sock.local_addr().unwrap().port();
         let client_port = reserve_ephemeral_udp_port();
         let sid = format!("wave2-{label}");
-        let session_hash = derive_session_hash(&sid);
+        let session_hash = derive_session_hash_v2(&sid);
         let budget = Arc::new(SharedPunchRateBudget::new(cfg));
 
         // 模拟 Wave 1（0..850ms）完全丢弃，仅在 Wave 2（850ms+）应答非主端口的辅助 socket
@@ -598,18 +579,21 @@ fn two_wave_birthday_aux_light_and_network_change_reprobe_retain_wave2_aux() {
             while Instant::now() < deadline {
                 match host_sock.recv_from(&mut buf) {
                     Ok((n, src)) if src.port() != client_port => {
-                        if decode_punch_packet(&buf[..n]).is_some_and(|p| {
-                            p.session_hash == session_hash && p.role == P2pRole::Client
-                        }) {
-                            let ack = encode_punch_packet(&PunchPacket {
-                                version: PUNCH_VERSION,
-                                role: P2pRole::Host,
-                                ack: true,
-                                session_hash,
-                                nonce: [0x55u8; 6],
-                            });
-                            let _ = host_sock.send_to(&ack, src);
-                            return src.port();
+                        if let Some(p) =
+                            decode_and_verify_punch_packet_v2(&buf[..n], &TEST_PUNCH_SECRET)
+                        {
+                            if p.session_hash == session_hash && p.role == P2pRole::Client {
+                                let ack = encode_punch_packet_v2(
+                                    P2pRole::Host,
+                                    true,
+                                    session_hash,
+                                    [0x55u8; 8],
+                                    p.sender_nonce,
+                                    &TEST_PUNCH_SECRET,
+                                );
+                                let _ = host_sock.send_to(&ack, src);
+                                return src.port();
+                            }
                         }
                     }
                     Ok(_) => {}
@@ -626,6 +610,7 @@ fn two_wave_birthday_aux_light_and_network_change_reprobe_retain_wave2_aux() {
             session_id: sid,
             peer_public_addr: Some(format!("127.0.0.1:{host_port}")),
             local_udp_port: Some(client_port),
+            punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
             self_nat_type: NatType::ApdmRandom,
             peer_nat_type: NatType::ConeVerified,
             budget: Some(Arc::clone(&budget)),
@@ -699,6 +684,7 @@ fn reactive_ack_enforces_per_second_ceiling_and_wave2_reserves_before_clearing()
         role: P2pRole::Client,
         expected_role: P2pRole::Host,
         candidates: &candidates,
+        punch_secret: TEST_PUNCH_SECRET,
         targets: &targets,
         socket_is_ipv6: false,
         has_ipv4: true,
@@ -712,13 +698,7 @@ fn reactive_ack_enforces_per_second_ceiling_and_wave2_reserves_before_clearing()
         budget_cfg: shared_cfg,
         cancel: &cancel,
     };
-    let mut target_canons = HashSet::from([target]);
-    let mut state = init_punch_loop_state(
-        &ctx,
-        Duration::from_secs(3),
-        &mut target_canons,
-        PunchTelemetry::default(),
-    );
+    let mut state = init_punch_loop_state(&ctx, Duration::from_secs(3), PunchTelemetry::default());
     // 进入 Phase 2a：创建 Wave 1 辅助套接字（占 4 个）
     advance_punch_phase(&ctx, &mut state, punch_start + Duration::from_millis(400));
     let wave1_len = state.aux_sockets.len();
@@ -863,6 +843,7 @@ fn birthday_asymmetric_budget_refund_and_wave2_extend_keep_wave1_alive() {
         role: P2pRole::Client,
         expected_role: P2pRole::Host,
         candidates: &candidates,
+        punch_secret: TEST_PUNCH_SECRET,
         targets: &targets,
         socket_is_ipv6: false,
         has_ipv4: true,
@@ -876,13 +857,7 @@ fn birthday_asymmetric_budget_refund_and_wave2_extend_keep_wave1_alive() {
         budget_cfg: shared_cfg,
         cancel: &cancel,
     };
-    let mut target_canons = HashSet::from([lan_target, pub_target]);
-    let mut state = init_punch_loop_state(
-        &ctx,
-        Duration::from_secs(3),
-        &mut target_canons,
-        PunchTelemetry::default(),
-    );
+    let mut state = init_punch_loop_state(&ctx, Duration::from_secs(3), PunchTelemetry::default());
     assert_eq!(
         state.aux_targets_override.as_deref(),
         Some(&[pub_target][..]),
@@ -955,6 +930,7 @@ fn aux_loop_2d_cursor_makes_progress_under_1_token_per_tick_multi_dest() {
         role: P2pRole::Client,
         expected_role: P2pRole::Host,
         candidates: &candidates,
+        punch_secret: TEST_PUNCH_SECRET,
         targets: &targets,
         socket_is_ipv6: false,
         has_ipv4: true,
@@ -968,16 +944,11 @@ fn aux_loop_2d_cursor_makes_progress_under_1_token_per_tick_multi_dest() {
         budget_cfg: cfg,
         cancel: &cancel,
     };
-    let mut target_canons = HashSet::from([dest_a, dest_b]);
-    let mut state = init_punch_loop_state(
-        &ctx,
-        Duration::from_secs(4),
-        &mut target_canons,
-        PunchTelemetry::default(),
-    );
+    let mut state = init_punch_loop_state(&ctx, Duration::from_secs(4), PunchTelemetry::default());
     let main_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     main_sock.set_nonblocking(true).unwrap();
-    let auth = PunchAuthMode::new(P2pRole::Client, &candidates.session_id, None);
+    let auth =
+        PunchAuthMode::from_secret(P2pRole::Client, &candidates.session_id, TEST_PUNCH_SECRET);
 
     // 进入 Phase 2a 创建 4 个辅助口，再模拟 20 个低速节拍（每拍仅 ~1 令牌 < 2 目标）
     let mut now = punch_start + Duration::from_millis(400);
@@ -1041,6 +1012,7 @@ fn two_wave_cone_scan_gates_phase1_and_continues_wave1_tail_at_wave2() {
         role: P2pRole::Host,
         expected_role: P2pRole::Client,
         candidates: &candidates,
+        punch_secret: TEST_PUNCH_SECRET,
         targets: &targets,
         socket_is_ipv6: false,
         has_ipv4: true,
@@ -1054,13 +1026,7 @@ fn two_wave_cone_scan_gates_phase1_and_continues_wave1_tail_at_wave2() {
         budget_cfg: cfg,
         cancel: &cancel,
     };
-    let mut target_canons = HashSet::from([base]);
-    let mut state = init_punch_loop_state(
-        &ctx,
-        Duration::from_secs(8),
-        &mut target_canons,
-        PunchTelemetry::default(),
-    );
+    let mut state = init_punch_loop_state(&ctx, Duration::from_secs(8), PunchTelemetry::default());
     // t = 0 初始阶段（< CONE_SCAN_PREOPEN_DELAY）不空烧扫描端口
     assert!(state.scan_targets.is_empty());
 
@@ -1109,6 +1075,7 @@ fn fake_tun_throttled_track_a_yields_packet_budget_and_recovers_on_track_b_exit(
         role: P2pRole::Client,
         expected_role: P2pRole::Host,
         candidates: &cand_a,
+        punch_secret: TEST_PUNCH_SECRET,
         targets: &targets,
         socket_is_ipv6: false,
         has_ipv4: true,
@@ -1127,26 +1094,16 @@ fn fake_tun_throttled_track_a_yields_packet_budget_and_recovers_on_track_b_exit(
         budget: Arc::clone(&shared_budget),
         ..ctx_a
     };
-    let mut canons_a = HashSet::from([dest]);
-    let mut canons_b = HashSet::from([dest]);
-    let mut state_a = init_punch_loop_state(
-        &ctx_a,
-        Duration::from_secs(8),
-        &mut canons_a,
-        PunchTelemetry::default(),
-    );
-    let mut state_b = init_punch_loop_state(
-        &ctx_b,
-        Duration::from_secs(8),
-        &mut canons_b,
-        PunchTelemetry::default(),
-    );
+    let mut state_a =
+        init_punch_loop_state(&ctx_a, Duration::from_secs(8), PunchTelemetry::default());
+    let mut state_b =
+        init_punch_loop_state(&ctx_b, Duration::from_secs(8), PunchTelemetry::default());
     let sock_a = UdpSocket::bind("127.0.0.1:0").unwrap();
     let sock_b = UdpSocket::bind("127.0.0.1:0").unwrap();
     sock_a.set_nonblocking(true).unwrap();
     sock_b.set_nonblocking(true).unwrap();
-    let auth_a = PunchAuthMode::new(P2pRole::Client, &cand_a.session_id, None);
-    let auth_b = PunchAuthMode::new(P2pRole::Client, &cand_b.session_id, None);
+    let auth_a = PunchAuthMode::from_secret(P2pRole::Client, &cand_a.session_id, TEST_PUNCH_SECRET);
+    let auth_b = PunchAuthMode::from_secret(P2pRole::Client, &cand_b.session_id, TEST_PUNCH_SECRET);
 
     // Track B 存活时，12 个探测拍内 Track A 仅发 3 拍（1/4 节拍），Track B 发满全部 12 拍
     let mut now = punch_start + Duration::from_millis(1_300);
@@ -1206,6 +1163,7 @@ fn two_wave_birthday_aux_long_window_staggered_waves_and_zero_toctou_wave4_rotat
         role: P2pRole::Client,
         expected_role: P2pRole::Host,
         candidates: &candidates,
+        punch_secret: TEST_PUNCH_SECRET,
         targets: &targets,
         socket_is_ipv6: false,
         has_ipv4: true,
@@ -1219,13 +1177,7 @@ fn two_wave_birthday_aux_long_window_staggered_waves_and_zero_toctou_wave4_rotat
         budget_cfg: cfg,
         cancel: &cancel,
     };
-    let mut target_canons = HashSet::from([target]);
-    let mut state = init_punch_loop_state(
-        &ctx,
-        P2P_ONLY_PUNCH_TIMEOUT,
-        &mut target_canons,
-        PunchTelemetry::default(),
-    );
+    let mut state = init_punch_loop_state(&ctx, P2P_ONLY_PUNCH_TIMEOUT, PunchTelemetry::default());
 
     assert_eq!(
         state.wave2_at.unwrap().duration_since(punch_start),
@@ -1341,6 +1293,7 @@ fn two_wave_birthday_aux_pre_wave4_keepalive_preserves_packet_budget_for_wave4()
         role: P2pRole::Client,
         expected_role: P2pRole::Host,
         candidates: &candidates,
+        punch_secret: TEST_PUNCH_SECRET,
         targets: &targets,
         socket_is_ipv6: false,
         has_ipv4: true,
@@ -1354,16 +1307,11 @@ fn two_wave_birthday_aux_pre_wave4_keepalive_preserves_packet_budget_for_wave4()
         budget_cfg: cfg,
         cancel: &cancel,
     };
-    let mut target_canons = HashSet::from([dest]);
-    let mut state = init_punch_loop_state(
-        &ctx,
-        P2P_ONLY_PUNCH_TIMEOUT,
-        &mut target_canons,
-        PunchTelemetry::default(),
-    );
+    let mut state = init_punch_loop_state(&ctx, P2P_ONLY_PUNCH_TIMEOUT, PunchTelemetry::default());
     let main_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     main_sock.set_nonblocking(true).unwrap();
-    let auth = PunchAuthMode::new(P2pRole::Client, &candidates.session_id, None);
+    let auth =
+        PunchAuthMode::from_secret(P2pRole::Client, &candidates.session_id, TEST_PUNCH_SECRET);
 
     // 模拟 0..6.45s（Wave 4 之前）：温和保活必须为 Wave 4 留足 > 1,000 包预算
     let mut now = punch_start;
@@ -1418,6 +1366,7 @@ fn two_wave_birthday_aux_pre_wave4_keepalive_preserves_packet_budget_for_wave4()
         role: P2pRole::Client,
         expected_role: P2pRole::Host,
         candidates: &cand_multi,
+        punch_secret: TEST_PUNCH_SECRET,
         targets: &multi_targets,
         socket_is_ipv6: false,
         has_ipv4: true,
@@ -1431,11 +1380,9 @@ fn two_wave_birthday_aux_pre_wave4_keepalive_preserves_packet_budget_for_wave4()
         budget_cfg: cfg,
         cancel: &cancel,
     };
-    let mut canons_multi: HashSet<SocketAddr> = multi_targets.iter().copied().collect();
     let mut state_multi = init_punch_loop_state(
         &ctx_multi,
         P2P_ONLY_PUNCH_TIMEOUT,
-        &mut canons_multi,
         PunchTelemetry::default(),
     );
     let mut t_m = start_multi;
@@ -1523,6 +1470,7 @@ fn two_wave_cone_scan_preopens_at_150ms_and_throttles_base_keepalive() {
         role: P2pRole::Host,
         expected_role: P2pRole::Client,
         candidates: &candidates,
+        punch_secret: TEST_PUNCH_SECRET,
         targets: &base_addrs,
         socket_is_ipv6: false,
         has_ipv4: true,
@@ -1536,16 +1484,10 @@ fn two_wave_cone_scan_preopens_at_150ms_and_throttles_base_keepalive() {
         budget_cfg: cfg,
         cancel: &cancel,
     };
-    let mut target_canons: HashSet<SocketAddr> = base_addrs.iter().copied().collect();
-    let mut state = init_punch_loop_state(
-        &ctx,
-        P2P_ONLY_PUNCH_TIMEOUT,
-        &mut target_canons,
-        PunchTelemetry::default(),
-    );
+    let mut state = init_punch_loop_state(&ctx, P2P_ONLY_PUNCH_TIMEOUT, PunchTelemetry::default());
     let main_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     main_sock.set_nonblocking(true).unwrap();
-    let auth = PunchAuthMode::new(P2pRole::Host, &candidates.session_id, None);
+    let auth = PunchAuthMode::from_secret(P2pRole::Host, &candidates.session_id, TEST_PUNCH_SECRET);
     let mut buf = [0u8; 256];
 
     // t = 0..149ms：尚未预开洞（留 5 拍给 4 个基线目标；故意消费掉接近 20 包 Phase 1 预算）
@@ -1644,6 +1586,7 @@ fn simulated_nf_conntrack_inbound_poisoning_nat_recovers_via_wave4_fresh_rotatio
         role: P2pRole::Client,
         expected_role: P2pRole::Host,
         candidates: &candidates,
+        punch_secret: TEST_PUNCH_SECRET,
         targets: &targets,
         socket_is_ipv6: false,
         has_ipv4: true,
@@ -1657,17 +1600,12 @@ fn simulated_nf_conntrack_inbound_poisoning_nat_recovers_via_wave4_fresh_rotatio
         budget_cfg: cfg,
         cancel: &cancel,
     };
-    let mut target_canons = HashSet::from([host_addr]);
-    let mut state = init_punch_loop_state(
-        &ctx,
-        P2P_ONLY_PUNCH_TIMEOUT,
-        &mut target_canons,
-        PunchTelemetry::default(),
-    );
+    let mut state = init_punch_loop_state(&ctx, P2P_ONLY_PUNCH_TIMEOUT, PunchTelemetry::default());
     let client_main = UdpSocket::bind("127.0.0.1:0").unwrap();
     client_main.set_nonblocking(true).unwrap();
-    let client_auth = PunchAuthMode::new(P2pRole::Client, session_id, Some(secret));
-    let host_auth = PunchAuthMode::new(P2pRole::Host, session_id, Some(secret));
+    let secret_bytes = parse_punch_secret(Some(secret)).unwrap();
+    let client_auth = PunchAuthMode::from_secret(P2pRole::Client, session_id, secret_bytes);
+    let host_auth = PunchAuthMode::from_secret(P2pRole::Host, session_id, secret_bytes);
     let mut host_valid_rx = 0u32;
 
     // 模拟 Host 端 nf_conntrack 投毒表：在 t < 6.40s（Host 尚未扫到洞口前）见过的任何源端口全部永久投毒。
@@ -1691,31 +1629,23 @@ fn simulated_nf_conntrack_inbound_poisoning_nat_recovers_via_wave4_fresh_rotatio
                 continue;
             }
             // 未投毒的新端口（来自 Wave 4）穿过已开好的 Host 洞口，Host 校验后立即回发 RCP2 v2 Ack！
-            if let PunchAuthMode::V2 {
-                secret: sec,
-                session_hash,
-                local_sender_nonce,
-                ..
-            } = &host_auth
-            {
-                if let Some(pkt) = decode_and_verify_punch_packet_v2(&buf[..n], sec) {
-                    if pkt.role == P2pRole::Client && pkt.session_hash == *session_hash {
-                        host_valid_rx += 1;
-                        let ack = encode_punch_packet_v2(
-                            P2pRole::Host,
-                            true,
-                            *session_hash,
-                            *local_sender_nonce,
-                            pkt.sender_nonce,
-                            sec,
-                        );
-                        let _ = host_sock.send_to(&ack, from);
-                    }
+            if let Some(pkt) = decode_and_verify_punch_packet_v2(&buf[..n], &host_auth.secret) {
+                if pkt.role == P2pRole::Client && pkt.session_hash == host_auth.session_hash {
+                    host_valid_rx += 1;
+                    let ack = encode_punch_packet_v2(
+                        P2pRole::Host,
+                        true,
+                        host_auth.session_hash,
+                        host_auth.local_sender_nonce,
+                        pkt.sender_nonce,
+                        &host_auth.secret,
+                    );
+                    let _ = host_sock.send_to(&ack, from);
                 }
             }
         }
 
-        if let Some(hit) = drain_aux_sockets_rx(&mut buf, &ctx, &target_canons, &mut state) {
+        if let Some(hit) = drain_aux_sockets_rx(&mut buf, &ctx, &mut state) {
             won = Some(hit);
             break;
         }
@@ -1767,6 +1697,7 @@ fn cone_scan_phase1_only_cooldown_does_not_load_preopen_scan_targets() {
         role: P2pRole::Host,
         expected_role: P2pRole::Client,
         candidates: &candidates,
+        punch_secret: TEST_PUNCH_SECRET,
         targets: &targets,
         socket_is_ipv6: false,
         has_ipv4: true,
@@ -1780,13 +1711,7 @@ fn cone_scan_phase1_only_cooldown_does_not_load_preopen_scan_targets() {
         budget_cfg: cfg,
         cancel: &cancel,
     };
-    let mut target_canons = HashSet::from([target]);
-    let mut state = init_punch_loop_state(
-        &ctx,
-        Duration::from_secs(4),
-        &mut target_canons,
-        PunchTelemetry::default(),
-    );
+    let mut state = init_punch_loop_state(&ctx, Duration::from_secs(4), PunchTelemetry::default());
 
     advance_punch_phase(&ctx, &mut state, punch_start + Duration::from_millis(200));
     assert!(

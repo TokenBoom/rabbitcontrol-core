@@ -347,3 +347,62 @@ fn legacy_server_json_deserializes_with_new_defaults_and_helpers() {
     assert_eq!(blank_host.api_addr(), None);
     assert_eq!(blank_host.api_base_url(), None);
 }
+
+#[test]
+fn forced_https_rejects_plaintext_in_config_and_auth_client() {
+    // 1) JSON 中显式写入 use_https: false 反序列化后强制归一为 true
+    let raw = serde_json::json!({
+        "enabled": true,
+        "server_host": "172.16.1.2",
+        "signal_port": 21116,
+        "relay_port": 21117,
+        "api_port": 21118,
+        "use_https": false,
+        "ca_cert_pem": "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n"
+    });
+    let deserialized: ServerConfig = serde_json::from_value(raw).unwrap();
+    assert!(deserialized.use_https);
+    assert_eq!(
+        deserialized.api_base_url().as_deref(),
+        Some("https://172.16.1.2:21118")
+    );
+
+    // 2) 内存中构造 use_https: false 时，is_configured() 为 false，api_base_url() 仍为 https://，
+    //    AuthHttpClient::new / from_server_config 直接 fail-closed 返回 Tls 错误
+    let mem_plain = ServerConfig {
+        enabled: true,
+        server_host: "172.16.1.2".to_string(),
+        use_https: false,
+        ca_cert_pem: Some(
+            "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n".to_string(),
+        ),
+        ..ServerConfig::default()
+    };
+    assert!(!mem_plain.is_configured());
+    assert_eq!(
+        mem_plain.api_base_url().as_deref(),
+        Some("https://172.16.1.2:21118")
+    );
+    assert!(matches!(
+        crate::auth_client::AuthHttpClient::from_server_config(&mem_plain),
+        Err(crate::auth_client::AuthClientError::Tls(_))
+    ));
+    assert!(matches!(
+        crate::auth_client::AuthHttpClient::new("172.16.1.2", 21118, false, None),
+        Err(crate::auth_client::AuthClientError::Tls(_))
+    ));
+
+    // 3) 持久化落盘时也会把内存中 use_https: false 强制归一为 true
+    let dir = std::env::temp_dir().join(format!(
+        "rc-server-cfg-forced-https-{}",
+        generate_device_key().get(..8).unwrap_or("0")
+    ));
+    let path = dir.join("server_config.json");
+    save_to_path(&path, &mem_plain).unwrap();
+    let on_disk_raw = std::fs::read_to_string(&path).unwrap();
+    let on_disk_val: serde_json::Value = serde_json::from_str(&on_disk_raw).unwrap();
+    assert_eq!(on_disk_val["use_https"], serde_json::json!(true));
+    let reloaded = load_from_path(&path);
+    assert!(reloaded.use_https);
+    let _ = std::fs::remove_dir_all(&dir);
+}

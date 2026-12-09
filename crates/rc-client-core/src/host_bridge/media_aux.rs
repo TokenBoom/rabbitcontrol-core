@@ -14,8 +14,6 @@ use super::pipeline_factory::{
     compute_hidpi_stream_target_with_panel, host_hardware_display_backing,
     host_hardware_display_caps,
 };
-#[cfg(test)]
-use super::tests::mock::TestHostPlatformMock;
 use super::types::{AtomicFlagReset, SharedWakeGuard};
 
 /// 在 `SharedWakeGuard` 中替换新守卫，并在锁外析构旧守卫（避免持有互斥锁时调用平台释放 FFI）。
@@ -474,7 +472,7 @@ pub(super) fn handle_codec_fallback_hidpi(
 pub(super) struct HostDisplayModeSession {
     guard: Option<Box<dyn crate::platform::DisplayModeSessionGuard>>,
     #[cfg(test)]
-    test_platform: Option<TestHostPlatformMock>,
+    pub(in crate::host_bridge) test_platform: Option<super::tests::mock::TestHostPlatformMock>,
 }
 
 impl HostDisplayModeSession {
@@ -491,37 +489,24 @@ impl HostDisplayModeSession {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn capture_with_test_platform(
-        prefer_hardware: bool,
-        hardware_video_active: bool,
-        test_platform: Option<TestHostPlatformMock>,
-    ) -> Self {
-        let mut this = Self::capture(prefer_hardware, hardware_video_active);
-        this.test_platform = test_platform;
-        this
-    }
-
     pub(super) fn original_resolution(&self) -> Option<Resolution> {
         self.guard.as_ref().map(|g| g.original_resolution())
     }
 
     pub(super) fn switch_to(&mut self, target_w: u32, target_h: u32) -> Result<Resolution, String> {
+        #[allow(unused_mut)]
+        let mut ov = None;
         #[cfg(test)]
-        if let Some(ref tp) = self.test_platform {
-            return tp.switch_mode(target_w, target_h);
-        }
-        match self.guard.as_mut() {
+        super::tests::hooks::fill_mode_switch(&self.test_platform, target_w, target_h, &mut ov);
+        ov.unwrap_or_else(|| match self.guard.as_mut() {
             Some(g) => g.switch_to(target_w, target_h),
             None => Err("显示器模式守卫未激活".to_string()),
-        }
+        })
     }
 
     pub(super) fn restore(&mut self) {
         #[cfg(test)]
-        if let Some(ref tp) = self.test_platform {
-            tp.restore_mode();
-        }
+        super::tests::hooks::notify_mode_restore(&self.test_platform);
         if let Some(g) = self.guard.as_mut() {
             g.restore();
         }
@@ -556,13 +541,13 @@ pub(super) fn is_valid_privacy_image_bytes(bytes: &[u8]) -> bool {
 ///
 /// 无论会话正常结束、断线、报错还是 panic，[`Drop`] 均会确定性清理全部本会话创建的硬件状态。
 pub(super) struct HostHardwareCleanupGuard {
-    prefer_hardware: bool,
+    pub(in crate::host_bridge) prefer_hardware: bool,
     pub(super) privacy_active: bool,
     pub(super) host_audio_modified: bool,
     pub(super) restore_audio_on_exit: bool,
     pub(super) virtual_display_count: usize,
     #[cfg(test)]
-    test_platform: Option<TestHostPlatformMock>,
+    pub(in crate::host_bridge) test_platform: Option<super::tests::mock::TestHostPlatformMock>,
 }
 
 impl HostHardwareCleanupGuard {
@@ -578,16 +563,6 @@ impl HostHardwareCleanupGuard {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn with_test_platform(
-        prefer_hardware: bool,
-        test_platform: Option<TestHostPlatformMock>,
-    ) -> Self {
-        let mut this = Self::new(prefer_hardware || test_platform.is_some());
-        this.test_platform = test_platform;
-        this
-    }
-
     pub(super) fn cleanup_now(&mut self) {
         if !self.prefer_hardware {
             self.privacy_active = false;
@@ -596,15 +571,11 @@ impl HostHardwareCleanupGuard {
             self.virtual_display_count = 0;
             return;
         }
+        #[allow(unused_mut)]
+        let mut handled = false;
         #[cfg(test)]
-        if let Some(ref tp) = self.test_platform {
-            self.privacy_active = false;
-            self.host_audio_modified = false;
-            self.restore_audio_on_exit = true;
-            if self.virtual_display_count > 0 {
-                tp.destroy_all_virtual_displays();
-                self.virtual_display_count = 0;
-            }
+        super::tests::hooks::try_cleanup_test_platform(self, &mut handled);
+        if handled {
             return;
         }
         if self.privacy_active {

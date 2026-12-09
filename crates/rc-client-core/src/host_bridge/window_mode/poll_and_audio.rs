@@ -136,15 +136,10 @@ impl SessionLoopCtx<'_> {
 
     fn restore_host_mute_for_window_audio(&mut self) {
         if self.prefer_hardware {
+            #[allow(unused_mut)]
+            let mut handled_by_mock = false;
             #[cfg(test)]
-            let handled_by_mock = if let Some(ref tp) = self.test_platform {
-                tp.restore_host_audio();
-                true
-            } else {
-                false
-            };
-            #[cfg(not(test))]
-            let handled_by_mock = false;
+            super::super::tests::hooks::try_restore_host_audio_mock(self, &mut handled_by_mock);
             if !handled_by_mock {
                 crate::platform::restore_host_system_audio();
             }

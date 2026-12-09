@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use rand::rngs::OsRng;
 use rand::RngCore;
+use zeroize::Zeroize;
 
 use crate::proto::{
     AuthChallenge, AuthMethod, AuthResponse, AuthStatus, Hello, AUTH_SALT_LEN, MAX_AUTH_ITERATIONS,
@@ -75,10 +76,20 @@ pub struct HostAuthenticator {
     replay_cache: Arc<Mutex<OwnerReplayCache>>,
 }
 
+impl Drop for HostAuthenticator {
+    fn drop(&mut self) {
+        self.cfg.zeroize();
+    }
+}
+
 impl HostAuthenticator {
-    /// 按配置构造 host 侧鉴权状态机。
+    /// 按配置构造 host 侧鉴权状态机（若 `cfg.replay_cache` 为 `Some` 则复用该共享防重放表）。
     pub fn new(cfg: HostAuthConfig) -> Self {
-        Self::with_replay_cache(cfg, Arc::new(Mutex::new(OwnerReplayCache::default())))
+        let replay_cache = cfg
+            .replay_cache
+            .clone()
+            .unwrap_or_else(|| Arc::new(Mutex::new(OwnerReplayCache::default())));
+        Self::with_replay_cache(cfg, replay_cache)
     }
 
     /// 以共享的防重放缓存构造（供 `HostSession` 跨候选/重连持久化已消费 `ticket_id`）。
@@ -143,11 +154,11 @@ impl HostAuthenticator {
                     return self.reject(format!("owner ticket verification failed: {e}"));
                 }
             };
-            let is_fresh = {
-                let mut cache = self.replay_cache.lock().unwrap_or_else(|e| e.into_inner());
-                cache.insert_if_new(&ticket.ticket_id)
+            let already_replayed = {
+                let cache = self.replay_cache.lock().unwrap_or_else(|e| e.into_inner());
+                cache.contains(&ticket.ticket_id)
             };
-            if !is_fresh {
+            if already_replayed {
                 return self.reject(format!(
                     "owner ticket replay rejected (ticket_id={})",
                     ticket.ticket_id
@@ -344,6 +355,17 @@ impl HostAuthenticator {
                 };
                 match verifier.verify_challenge_signature(&ticket, session_id, &salt, signature) {
                     Ok(()) => {
+                        let is_fresh = {
+                            let mut cache =
+                                self.replay_cache.lock().unwrap_or_else(|e| e.into_inner());
+                            cache.insert_if_new(&ticket.ticket_id)
+                        };
+                        if !is_fresh {
+                            return self.reject(format!(
+                                "owner ticket replay rejected (ticket_id={})",
+                                ticket.ticket_id
+                            ));
+                        }
                         self.authenticated_owner = Some(ticket);
                         self.state = HostState::Concluded;
                         HostAuthAction::Conclude(AuthStatus::Ok)

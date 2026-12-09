@@ -299,6 +299,7 @@ fn host_rejects_upload_path_traversal_and_drop_cleans_rcpart() {
             remote_dir: remote.path().to_str().unwrap().to_string(),
             file_name: "../pwned.txt".to_string(),
             total_bytes: 10,
+            conflict_policy: rc_tools::ConflictPolicy::Fail,
         }
         .encode()
         .unwrap();
@@ -320,6 +321,7 @@ fn host_rejects_upload_path_traversal_and_drop_cleans_rcpart() {
             remote_dir: remote.path().to_str().unwrap().to_string(),
             file_name: "unfinished.bin".to_string(),
             total_bytes: 1024,
+            conflict_policy: rc_tools::ConflictPolicy::Fail,
         }
         .encode()
         .unwrap();
@@ -564,6 +566,7 @@ fn upload_done_for_download_id_is_ignored() {
         id: dl_id,
         ok: true,
         error: None,
+        final_name: None,
     }
     .encode()
     .unwrap();

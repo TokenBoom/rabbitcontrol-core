@@ -222,7 +222,10 @@ impl TestCa {
             &[
                 der_tlv(0x82, b"localhost"),
                 der_tlv(0x82, b"rabbitcontrol"),
+                der_tlv(0x82, b"auth-backend.corp.internal"),
+                der_tlv(0x82, b"signal-backend.corp.internal"),
                 der_tlv(0x87, &[127, 0, 0, 1]),
+                der_tlv(0x87, &std::net::Ipv6Addr::LOCALHOST.octets()),
             ],
         )
     }
@@ -279,6 +282,34 @@ pub fn client_mtls_bundle() -> SessionMtlsBundle {
         expected_peer_device_id: Some(TEST_HOST_DID.to_string()),
         expected_peer_user_id: None,
     }
+}
+
+pub fn server_tls_config() -> Arc<rustls::ServerConfig> {
+    static CFG: OnceLock<Arc<rustls::ServerConfig>> = OnceLock::new();
+    Arc::clone(CFG.get_or_init(|| {
+        let p = shared_pki();
+        let certs = Identity::certs_from_pem(&p.relay_cert_pem).unwrap();
+        let key = rustls_pemfile::private_key(&mut p.relay_key_pem.as_bytes())
+            .unwrap()
+            .unwrap();
+        Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap(),
+        )
+    }))
+}
+
+pub fn wrap_server_tls(
+    tcp: std::net::TcpStream,
+) -> rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream> {
+    let conn = rustls::ServerConnection::new(server_tls_config()).unwrap();
+    rustls::StreamOwned::new(conn, tcp)
 }
 
 pub fn mtls_relay_server_config() -> Arc<rustls::ServerConfig> {

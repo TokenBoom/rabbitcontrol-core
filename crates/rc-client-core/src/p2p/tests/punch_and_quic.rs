@@ -8,20 +8,22 @@ fn punch_udp_pair_localhost_succeeds_fast_and_rejects_wrong_session_or_role() {
 
     // 注入一条错误会话哈希干扰源与同侧角色干扰源，验证打洞仅认匹配的异侧对端
     let noise_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let wrong_hash_pkt = encode_punch_packet(&PunchPacket {
-        version: PUNCH_VERSION,
-        role: P2pRole::Client,
-        ack: true,
-        session_hash: derive_session_hash("wrong-session"),
-        nonce: [9; 6],
-    });
-    let same_role_pkt = encode_punch_packet(&PunchPacket {
-        version: PUNCH_VERSION,
-        role: P2pRole::Host,
-        ack: true,
-        session_hash: derive_session_hash("punch-localhost-ok"),
-        nonce: [8; 6],
-    });
+    let wrong_hash_pkt = encode_punch_packet_v2(
+        P2pRole::Client,
+        true,
+        derive_session_hash_v2("wrong-session"),
+        [9; 8],
+        [0; 8],
+        &TEST_PUNCH_SECRET,
+    );
+    let same_role_pkt = encode_punch_packet_v2(
+        P2pRole::Host,
+        true,
+        derive_session_hash_v2("punch-localhost-ok"),
+        [8; 8],
+        [0; 8],
+        &TEST_PUNCH_SECRET,
+    );
     let _ = noise_sock.send_to(
         &wrong_hash_pkt,
         SocketAddr::from(([127, 0, 0, 1], host_port)),
@@ -36,6 +38,7 @@ fn punch_udp_pair_localhost_succeeds_fast_and_rejects_wrong_session_or_role() {
         peer_public_addr: Some(format!("127.0.0.1:{client_port}")),
         peer_lan_addrs: Vec::new(),
         local_udp_port: Some(host_port),
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         ..Default::default()
     };
     let client_cand = P2pCandidates {
@@ -43,6 +46,7 @@ fn punch_udp_pair_localhost_succeeds_fast_and_rejects_wrong_session_or_role() {
         peer_public_addr: Some(format!("127.0.0.1:{host_port}")),
         peer_lan_addrs: Vec::new(),
         local_udp_port: Some(client_port),
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         ..Default::default()
     };
 
@@ -91,6 +95,7 @@ fn attempt_p2p_quic_localhost_roundtrip_datagram_reliable_and_urgent() {
         peer_public_addr: Some(format!("127.0.0.1:{client_port}")),
         peer_lan_addrs: Vec::new(),
         local_udp_port: Some(host_port),
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         ..Default::default()
     };
     let client_cand = P2pCandidates {
@@ -98,6 +103,7 @@ fn attempt_p2p_quic_localhost_roundtrip_datagram_reliable_and_urgent() {
         peer_public_addr: Some(format!("127.0.0.1:{host_port}")),
         peer_lan_addrs: Vec::new(),
         local_udp_port: Some(client_port),
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         ..Default::default()
     };
 
@@ -208,6 +214,7 @@ fn p2p_quic_succeeds_while_connected_signal_probe_sockets_hold_same_local_ports(
         peer_public_addr: Some(format!("127.0.0.1:{client_port}")),
         peer_lan_addrs: Vec::new(),
         local_udp_port: Some(host_port),
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         ..Default::default()
     };
     let client_cand = P2pCandidates {
@@ -215,6 +222,7 @@ fn p2p_quic_succeeds_while_connected_signal_probe_sockets_hold_same_local_ports(
         peer_public_addr: Some(format!("127.0.0.1:{host_port}")),
         peer_lan_addrs: Vec::new(),
         local_udp_port: Some(client_port),
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         ..Default::default()
     };
 
@@ -283,6 +291,7 @@ fn punch_cancel_aborts_fast_and_unreachable_times_out_cleanly() {
         peer_public_addr: Some(format!("127.0.0.1:{dead_port}")),
         peer_lan_addrs: Vec::new(),
         local_udp_port: None,
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         ..Default::default()
     };
     let t0 = Instant::now();
@@ -307,6 +316,7 @@ fn punch_cancel_aborts_fast_and_unreachable_times_out_cleanly() {
         peer_public_addr: Some(format!("127.0.0.1:{dead_port}")),
         peer_lan_addrs: Vec::new(),
         local_udp_port: None,
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         ..Default::default()
     };
     let t1 = Instant::now();
@@ -476,6 +486,7 @@ fn mixed_ipv4_and_ipv6_candidates_retain_ipv6_public_addr_and_punch_dual_stack()
         peer_public_addr: Some(format!("[::1]:{client_v6_port}")),
         peer_lan_addrs: Vec::new(),
         local_udp_port: Some(host_v6_port),
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         ..Default::default()
     };
     let client_mixed_cand = P2pCandidates {
@@ -483,6 +494,7 @@ fn mixed_ipv4_and_ipv6_candidates_retain_ipv6_public_addr_and_punch_dual_stack()
         peer_public_addr: Some(format!("[::1]:{host_v6_port}")),
         peer_lan_addrs: vec![format!("127.0.0.1:{dead_v4_port}")],
         local_udp_port: Some(client_v6_port),
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         ..Default::default()
     };
 
@@ -522,6 +534,7 @@ fn mixed_ipv4_and_ipv6_candidates_retain_ipv6_public_addr_and_punch_dual_stack()
         peer_public_addr: Some(format!("127.0.0.1:{client_dual_port}")),
         peer_lan_addrs: Vec::new(),
         local_udp_port: Some(host_v4_port),
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         ..Default::default()
     };
     let client_dual_cand = P2pCandidates {
@@ -529,6 +542,7 @@ fn mixed_ipv4_and_ipv6_candidates_retain_ipv6_public_addr_and_punch_dual_stack()
         peer_public_addr: Some(format!("[::1]:{dead_v6_port}")),
         peer_lan_addrs: vec![format!("127.0.0.1:{host_v4_port}")],
         local_udp_port: Some(client_dual_port),
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         ..Default::default()
     };
     let cancel_h2 = Arc::new(AtomicBool::new(false));
@@ -596,6 +610,7 @@ fn p2p_quic_mtls_handshake_verifies_identity_and_rejects_mismatch() {
         peer_public_addr: Some(format!("127.0.0.1:{client_port}")),
         peer_lan_addrs: Vec::new(),
         local_udp_port: Some(host_port),
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         ..Default::default()
     };
     let client_cand = P2pCandidates {
@@ -603,6 +618,7 @@ fn p2p_quic_mtls_handshake_verifies_identity_and_rejects_mismatch() {
         peer_public_addr: Some(format!("127.0.0.1:{host_port}")),
         peer_lan_addrs: Vec::new(),
         local_udp_port: Some(client_port),
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         ..Default::default()
     };
     let cancel = Arc::new(AtomicBool::new(false));
@@ -658,6 +674,7 @@ fn p2p_quic_mtls_handshake_verifies_identity_and_rejects_mismatch() {
         peer_public_addr: Some(format!("127.0.0.1:{client_port2}")),
         peer_lan_addrs: Vec::new(),
         local_udp_port: Some(host_port2),
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         ..Default::default()
     };
     let client_cand2 = P2pCandidates {
@@ -665,6 +682,7 @@ fn p2p_quic_mtls_handshake_verifies_identity_and_rejects_mismatch() {
         peer_public_addr: Some(format!("127.0.0.1:{host_port2}")),
         peer_lan_addrs: Vec::new(),
         local_udp_port: Some(client_port2),
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         ..Default::default()
     };
     let mut wrong_client_mtls = client_mtls;

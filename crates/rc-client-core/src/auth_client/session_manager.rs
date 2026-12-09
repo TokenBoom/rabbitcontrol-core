@@ -17,7 +17,7 @@ fn default_unix_time_sec() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .unwrap_or(u64::MAX)
 }
 
 /// 认证状态文件跨进程互斥锁等待上限（须大于单次 HTTP 连接 5s + 读写 10s = 15s，防止慢刷拖垮登录/重载）。
@@ -37,20 +37,36 @@ pub struct AuthSessionManager {
 
 impl fmt::Debug for AuthSessionManager {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let logged_in = self
-            .session
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some();
-        let path = self
-            .auth_path
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let logged_in = match self.session.try_lock() {
+            Ok(g) => Some(g.is_some()),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner().is_some()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        let path = match self.auth_path.try_lock() {
+            Ok(g) => g.display().to_string(),
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().display().to_string(),
+            Err(std::sync::TryLockError::WouldBlock) => "<locked>".to_string(),
+        };
         f.debug_struct("AuthSessionManager")
             .field("auth_path", &path)
             .field("logged_in", &logged_in)
             .finish()
+    }
+}
+
+impl Drop for AuthSessionManager {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(
+            &mut *self.server_config.lock().unwrap_or_else(|e| e.into_inner()),
+        );
+        if let Some(sess) = self
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            zeroize::Zeroize::zeroize(sess);
+        }
     }
 }
 
@@ -91,7 +107,11 @@ impl AuthSessionManager {
 
     /// 更新当前使用的服务器配置（如首次探测保存 CA 后更新配置）。
     pub fn update_server_config(&self, cfg: ServerConfig) {
-        *self.server_config.lock().unwrap_or_else(|e| e.into_inner()) = cfg;
+        let mut old = std::mem::replace(
+            &mut *self.server_config.lock().unwrap_or_else(|e| e.into_inner()),
+            cfg,
+        );
+        zeroize::Zeroize::zeroize(&mut old);
     }
 
     /// 返回当前内存中的服务器配置快照。
@@ -133,15 +153,19 @@ impl AuthSessionManager {
     }
 
     /// 仅当当前内存中仍处于同账号已登录态时同步 `rc-daemon` 刷新的会话（无锁竞争复活已登出态）。
-    pub fn apply_external_session_if_logged_in(&self, next: StoredAuthSession) -> bool {
+    pub fn apply_external_session_if_logged_in(&self, mut next: StoredAuthSession) -> bool {
         let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
         let Some(prev) = guard.as_ref() else {
+            zeroize::Zeroize::zeroize(&mut next);
             return false;
         };
         if !prev.user_id.eq_ignore_ascii_case(next.user_id.trim()) {
+            zeroize::Zeroize::zeroize(&mut next);
             return false;
         }
-        *guard = Some(next);
+        if let Some(mut old) = guard.replace(next) {
+            zeroize::Zeroize::zeroize(&mut old);
+        }
         true
     }
 
@@ -155,12 +179,19 @@ impl AuthSessionManager {
         if user_changed {
             self.session_epoch.fetch_add(1, Ordering::AcqRel);
         }
-        *guard = Some(next);
+        if let Some(mut old) = guard.replace(next) {
+            zeroize::Zeroize::zeroize(&mut old);
+        }
     }
 
     /// 检查磁盘 `auth.json` 是否已被后台守护进程（或外部注销）清空，若是则原子清理内存会话并返回 `true`。
     pub fn sync_external_wipe_from_disk(&self) -> bool {
-        if self.current_session().is_none() {
+        if self
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+        {
             return false;
         }
         let auth_path = self.auth_path();
@@ -169,11 +200,13 @@ impl AuthSessionManager {
         else {
             return false;
         };
-        if load_auth_session(&auth_path).is_some() {
+        if let Some(mut disk) = load_auth_session(&auth_path) {
+            zeroize::Zeroize::zeroize(&mut disk);
             return false;
         }
         let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.take().is_some() {
+        if let Some(mut old) = guard.take() {
+            zeroize::Zeroize::zeroize(&mut old);
             self.session_epoch.fetch_add(1, Ordering::AcqRel);
             true
         } else {
@@ -184,7 +217,12 @@ impl AuthSessionManager {
     /// 检查磁盘 `auth.json` 是否已由 `rc-daemon` 在离线启动恢复后重新写入未过期会话；
     /// 若当前内存仍为空且磁盘已有有效会话，则零网络同步到内存并返回 `true`。
     pub fn sync_external_login_from_disk(&self) -> bool {
-        if self.current_session().is_some() {
+        if self
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
             return false;
         }
         let auth_path = self.auth_path();
@@ -193,10 +231,11 @@ impl AuthSessionManager {
         else {
             return false;
         };
-        let Some(disk) = load_auth_session(&auth_path) else {
+        let Some(mut disk) = load_auth_session(&auth_path) else {
             return false;
         };
         if disk.access_expires_at_unix_sec <= self.now_sec() {
+            zeroize::Zeroize::zeroize(&mut disk);
             return false;
         }
         let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
@@ -205,6 +244,7 @@ impl AuthSessionManager {
             self.session_epoch.fetch_add(1, Ordering::AcqRel);
             true
         } else {
+            zeroize::Zeroize::zeroize(&mut disk);
             false
         }
     }
@@ -213,25 +253,47 @@ impl AuthSessionManager {
         (self.clock_fn)()
     }
 
+    /// 获取已校验的 Unix 秒时钟；系统时钟回拨至 1970 前（哨兵 `u64::MAX`）时 fail-closed 拒绝写盘持久化（#45 #5）。
+    pub(super) fn checked_unix_time_sec(&self) -> Result<u64, AuthClientError> {
+        let now = self.now_sec();
+        if now == u64::MAX {
+            return Err(AuthClientError::Protocol(
+                "系统时钟异常，拒绝持久化凭据".to_string(),
+            ));
+        }
+        Ok(now)
+    }
+
     pub(super) fn build_http_client(
         &self,
     ) -> Result<(AuthHttpClient, ServerConfig), AuthClientError> {
-        let cfg = self.server_config();
-        let client = AuthHttpClient::from_server_config(&cfg)?;
-        Ok((client, cfg))
+        let mut cfg = self.server_config();
+        match AuthHttpClient::from_server_config(&cfg) {
+            Ok(client) => Ok((client, cfg)),
+            Err(err) => {
+                zeroize::Zeroize::zeroize(&mut cfg);
+                Err(err)
+            }
+        }
     }
 
     pub(super) fn persist_token_response_to_path(
         &self,
         auth_path: &Path,
         cfg: &ServerConfig,
-        resp: AuthTokenResponse,
+        mut resp: AuthTokenResponse,
         fallback_user: Option<&StoredAuthSession>,
         expected_epoch: Option<u64>,
     ) -> Result<StoredAuthSession, AuthClientError> {
-        let now = self.now_sec();
+        let now = match self.checked_unix_time_sec() {
+            Ok(ts) => ts,
+            Err(err) => {
+                zeroize::Zeroize::zeroize(&mut resp);
+                return Err(err);
+            }
+        };
         let expires_in = resp.expires_in_sec.max(1);
-        let (user_id, email, display_name, role, must_change_password) = match resp.user {
+        let (user_id, email, display_name, role, must_change_password) = match resp.user.take() {
             Some(u) => (
                 u.id.trim().to_ascii_lowercase(),
                 u.email.trim().to_ascii_lowercase(),
@@ -240,9 +302,12 @@ impl AuthSessionManager {
                 u.must_change_password,
             ),
             None => {
-                let prev = fallback_user.ok_or_else(|| {
-                    AuthClientError::Protocol("服务端令牌响应缺少 user 字段".to_string())
-                })?;
+                let Some(prev) = fallback_user else {
+                    zeroize::Zeroize::zeroize(&mut resp);
+                    return Err(AuthClientError::Protocol(
+                        "服务端令牌响应缺少 user 字段".to_string(),
+                    ));
+                };
                 (
                     prev.user_id.clone(),
                     prev.email.clone(),
@@ -253,21 +318,31 @@ impl AuthSessionManager {
             }
         };
 
-        let next = StoredAuthSession {
+        let Some(access_expires_at_unix_sec) = now
+            .checked_add(expires_in)
+            .filter(|&ts| ts > 0 && ts != u64::MAX)
+        else {
+            zeroize::Zeroize::zeroize(&mut resp);
+            return Err(AuthClientError::Protocol(
+                "访问令牌过期时间戳异常，拒绝持久化凭据".to_string(),
+            ));
+        };
+        let mut next = StoredAuthSession {
             user_id,
             email,
             display_name,
             role,
             must_change_password,
-            access_token: resp.access_token,
-            refresh_token: resp.refresh_token,
-            access_expires_at_unix_sec: now.saturating_add(expires_in),
+            access_token: std::mem::take(&mut resp.access_token),
+            refresh_token: std::mem::take(&mut resp.refresh_token),
+            access_expires_at_unix_sec,
             server_host: cfg.server_host.trim().to_string(),
             api_port: cfg.api_port,
         };
         let mut sess_guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(epoch) = expected_epoch {
             if self.session_epoch.load(Ordering::Acquire) != epoch {
+                zeroize::Zeroize::zeroize(&mut next);
                 return Err(AuthClientError::ReloginRequired(
                     "会话已注销或切换服务器，取消令牌写回".to_string(),
                 ));
@@ -275,15 +350,20 @@ impl AuthSessionManager {
         } else {
             self.session_epoch.fetch_add(1, Ordering::AcqRel);
         }
-        save_auth_session(auth_path, &next).map_err(AuthClientError::Protocol)?;
-        *sess_guard = Some(next.clone());
+        if let Err(err) = save_auth_session(auth_path, &next) {
+            zeroize::Zeroize::zeroize(&mut next);
+            return Err(AuthClientError::Protocol(err));
+        }
+        if let Some(mut old) = sess_guard.replace(next.clone()) {
+            zeroize::Zeroize::zeroize(&mut old);
+        }
         Ok(next)
     }
 
     pub(super) fn persist_token_response(
         &self,
         cfg: &ServerConfig,
-        resp: AuthTokenResponse,
+        mut resp: AuthTokenResponse,
         fallback_user: Option<&StoredAuthSession>,
         expected_epoch: Option<u64>,
     ) -> Result<StoredAuthSession, AuthClientError> {
@@ -291,6 +371,7 @@ impl AuthSessionManager {
         let Some(_file_lock) =
             crate::config_paths::acquire_file_lock(&auth_path, self.auth_file_lock_timeout())
         else {
+            zeroize::Zeroize::zeroize(&mut resp);
             return Err(AuthClientError::Network(
                 "获取本地认证锁超时，已取消写入登录凭据".to_string(),
             ));
@@ -305,7 +386,9 @@ impl AuthSessionManager {
         let _file_lock = crate::config_paths::acquire_file_lock(&auth_path, Duration::from_secs(5));
         let mut sess_guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
         self.session_epoch.fetch_add(1, Ordering::AcqRel);
-        *sess_guard = None;
+        if let Some(mut old) = sess_guard.take() {
+            zeroize::Zeroize::zeroize(&mut old);
+        }
         let _ = delete_auth_session(&auth_path);
         let _ = self.cert_manager().clear_device_cert();
     }
@@ -322,7 +405,9 @@ impl AuthSessionManager {
             return false;
         }
         self.session_epoch.fetch_add(1, Ordering::AcqRel);
-        *sess_guard = None;
+        if let Some(mut old) = sess_guard.take() {
+            zeroize::Zeroize::zeroize(&mut old);
+        }
         let _ = delete_auth_session(auth_path);
         let _ = cert_mgr.clear_device_cert();
         true
@@ -371,8 +456,9 @@ impl AuthSessionManager {
         os: Option<&str>,
     ) -> Result<StoredAuthSession, AuthClientError> {
         let (client, cfg) = self.build_http_client()?;
+        let cfg = zeroize::Zeroizing::new(cfg);
         let pubkey_hex = self.cert_manager().device_pubkey_hex();
-        let req = LoginRequest {
+        let req = zeroize::Zeroizing::new(LoginRequest {
             email: email.trim().to_ascii_lowercase(),
             password: password.to_string(),
             device_key: Some(cfg.device_key.clone()),
@@ -381,7 +467,7 @@ impl AuthSessionManager {
             app_version: Some(crate::platform::current_app_version()),
             arch: Some(crate::platform::current_app_arch().to_string()),
             device_pubkey: Some(pubkey_hex),
-        };
+        });
         let resp = client.login(&req)?;
         let device_id = resp
             .device
@@ -406,8 +492,9 @@ impl AuthSessionManager {
         os: Option<&str>,
     ) -> Result<StoredAuthSession, AuthClientError> {
         let (client, cfg) = self.build_http_client()?;
+        let cfg = zeroize::Zeroizing::new(cfg);
         let pubkey_hex = self.cert_manager().device_pubkey_hex();
-        let req = RegisterRequest {
+        let req = zeroize::Zeroizing::new(RegisterRequest {
             email: email.trim().to_ascii_lowercase(),
             password: password.to_string(),
             display_name: display_name.map(|s| s.trim().to_string()),
@@ -417,7 +504,7 @@ impl AuthSessionManager {
             app_version: Some(crate::platform::current_app_version()),
             arch: Some(crate::platform::current_app_arch().to_string()),
             device_pubkey: Some(pubkey_hex),
-        };
+        });
         let resp = client.register(&req)?;
         let device_id = resp
             .device
@@ -441,13 +528,15 @@ impl AuthSessionManager {
         let (epoch, prev) = self
             .current_epoch_and_session()
             .ok_or_else(|| AuthClientError::ReloginRequired("当前未登录".to_string()))?;
-        let token = self.ensure_valid_access_token()?;
+        let prev = zeroize::Zeroizing::new(prev);
+        let token = zeroize::Zeroizing::new(self.ensure_valid_access_token()?);
         if self.session_epoch.load(Ordering::Acquire) != epoch {
             return Err(AuthClientError::ReloginRequired(
                 "会话已注销或切换账号，请重新登录后再修改密码".to_string(),
             ));
         }
         let (client, cfg) = self.build_http_client()?;
+        let cfg = zeroize::Zeroizing::new(cfg);
         let resp = client.change_password(&token, current_password, new_password)?;
         self.persist_token_response(&cfg, resp, Some(&prev), Some(epoch))
     }
@@ -458,6 +547,12 @@ impl AuthSessionManager {
             let _refresh_guard = self.refresh_lock.lock().unwrap_or_else(|e| e.into_inner());
             self.take_logout_context_and_wipe()
         };
-        Self::notify_remote_logout(&cfg, prev.as_ref(), device_id)
+        let cfg = zeroize::Zeroizing::new(cfg);
+        let mut prev = prev;
+        let res = Self::notify_remote_logout(&cfg, prev.as_ref(), device_id);
+        if let Some(p) = prev.as_mut() {
+            zeroize::Zeroize::zeroize(p);
+        }
+        res
     }
 }

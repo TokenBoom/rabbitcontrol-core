@@ -331,41 +331,17 @@ impl SessionLoopCtx<'_> {
         self.pending_display_tx.clear();
         self.pending_update_tx.clear();
 
+        (self.session_native_res, self.session_max_res) = compute_host_display_bounds(
+            self.host,
+            self.prefer_hardware,
+            self.hardware_video_active,
+        );
+        self.auto_hidpi_active = self.prefer_hardware && self.hardware_video_active;
+        self.session_display_hidpi = self.auto_hidpi_active
+            && self.session_max_res.width > self.session_native_res.width
+            && self.session_max_res.height > self.session_native_res.height;
         #[cfg(test)]
-        match self.media_override {
-            Some(ref ov) => {
-                self.session_native_res = ov.native_res;
-                self.session_max_res =
-                    super::super::media_aux::clamp_display_max_res(ov.native_res, ov.max_res);
-                self.auto_hidpi_active = ov.auto_hidpi;
-                self.session_display_hidpi = self.session_max_res.width
-                    > self.session_native_res.width
-                    && self.session_max_res.height > self.session_native_res.height;
-            }
-            None => {
-                (self.session_native_res, self.session_max_res) = compute_host_display_bounds(
-                    self.host,
-                    self.prefer_hardware,
-                    self.hardware_video_active,
-                );
-                self.auto_hidpi_active = self.prefer_hardware && self.hardware_video_active;
-                self.session_display_hidpi = self.auto_hidpi_active
-                    && self.session_max_res.width > self.session_native_res.width
-                    && self.session_max_res.height > self.session_native_res.height;
-            }
-        }
-        #[cfg(not(test))]
-        {
-            (self.session_native_res, self.session_max_res) = compute_host_display_bounds(
-                self.host,
-                self.prefer_hardware,
-                self.hardware_video_active,
-            );
-            self.auto_hidpi_active = self.prefer_hardware && self.hardware_video_active;
-            self.session_display_hidpi = self.auto_hidpi_active
-                && self.session_max_res.width > self.session_native_res.width
-                && self.session_max_res.height > self.session_native_res.height;
-        }
+        super::super::tests::hooks::apply_detached_media_override(self);
         self.refresh_main_display_panel_snapshot();
         self.initial_pipeline_deadline = self
             .host

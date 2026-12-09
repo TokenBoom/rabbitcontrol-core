@@ -143,7 +143,7 @@ pub struct ConnectCancelEvent {
 }
 
 /// 服务端推送的入站中继会话请求（本端作为被控端 `host` 接收）。
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct RelayIncoming {
     /// 服务端分配或透传的会话标识。
     pub session_id: String,
@@ -205,8 +205,64 @@ pub struct RelayIncoming {
     pub is_relay_alloc: bool,
 }
 
+impl std::fmt::Debug for RelayIncoming {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayIncoming")
+            .field("session_id", &self.session_id)
+            .field("relay_addr", &self.relay_addr)
+            .field("relay_token", &"[REDACTED]")
+            .field("peer_id", &self.peer_id)
+            .field("peer_name", &self.peer_name)
+            .field("peer_hostname", &self.peer_hostname)
+            .field("peer_os", &self.peer_os)
+            .field("peer_public_addr", &self.peer_public_addr)
+            .field("peer_public_addrs", &self.peer_public_addrs)
+            .field("self_public_addr", &self.self_public_addr)
+            .field("self_public_addrs", &self.self_public_addrs)
+            .field("self_nat_type", &self.self_nat_type)
+            .field("self_nat_port_delta", &self.self_nat_port_delta)
+            .field("self_nat_port_range", &self.self_nat_port_range)
+            .field("self_nat_filtering", &self.self_nat_filtering)
+            .field("peer_nat_type", &self.peer_nat_type)
+            .field("peer_nat_port_delta", &self.peer_nat_port_delta)
+            .field("peer_nat_port_range", &self.peer_nat_port_range)
+            .field("peer_nat_filtering", &self.peer_nat_filtering)
+            .field(
+                "punch_secret",
+                &self.punch_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("start_after_ms", &self.start_after_ms)
+            .field("relay_fallback_after_ms", &self.relay_fallback_after_ms)
+            .field("peer_lan_addrs", &self.peer_lan_addrs)
+            .field("local_udp_port", &self.local_udp_port)
+            .field(
+                "local_udp_outbound_interface",
+                &self.local_udp_outbound_interface,
+            )
+            .field("owner_grant", &self.owner_grant)
+            .field("is_owner_connection", &self.is_owner_connection)
+            .field("takeover", &self.takeover)
+            .field("is_relay_alloc", &self.is_relay_alloc)
+            .finish()
+    }
+}
+
+impl zeroize::Zeroize for RelayIncoming {
+    fn zeroize(&mut self) {
+        self.relay_token.zeroize();
+        if let Some(s) = &mut self.punch_secret {
+            s.zeroize();
+        }
+        self.punch_secret = None;
+        if let Some(g) = &mut self.owner_grant {
+            g.zeroize();
+        }
+        self.owner_grant = None;
+    }
+}
+
 /// 出站连接请求获批后返回的中继/打洞凭据（本端作为控制端 `client` 接收）。
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ConnectGrant {
     /// 会话标识。
     pub session_id: String,
@@ -273,6 +329,57 @@ pub struct ConnectGrant {
     pub is_owner_connection: bool,
 }
 
+impl std::fmt::Debug for ConnectGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectGrant")
+            .field("session_id", &self.session_id)
+            .field("relay_addr", &self.relay_addr)
+            .field("relay_token", &"[REDACTED]")
+            .field("target_id", &self.target_id)
+            .field("peer_public_addr", &self.peer_public_addr)
+            .field("peer_public_addrs", &self.peer_public_addrs)
+            .field("self_public_addr", &self.self_public_addr)
+            .field("self_public_addrs", &self.self_public_addrs)
+            .field("self_nat_type", &self.self_nat_type)
+            .field("self_nat_port_delta", &self.self_nat_port_delta)
+            .field("self_nat_port_range", &self.self_nat_port_range)
+            .field("self_nat_filtering", &self.self_nat_filtering)
+            .field("peer_nat_type", &self.peer_nat_type)
+            .field("peer_nat_port_delta", &self.peer_nat_port_delta)
+            .field("peer_nat_port_range", &self.peer_nat_port_range)
+            .field("peer_nat_filtering", &self.peer_nat_filtering)
+            .field(
+                "punch_secret",
+                &self.punch_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("start_after_ms", &self.start_after_ms)
+            .field("relay_fallback_after_ms", &self.relay_fallback_after_ms)
+            .field("peer_lan_addrs", &self.peer_lan_addrs)
+            .field("local_udp_port", &self.local_udp_port)
+            .field(
+                "local_udp_outbound_interface",
+                &self.local_udp_outbound_interface,
+            )
+            .field("owner_grant", &self.owner_grant)
+            .field("is_owner_connection", &self.is_owner_connection)
+            .finish()
+    }
+}
+
+impl zeroize::Zeroize for ConnectGrant {
+    fn zeroize(&mut self) {
+        self.relay_token.zeroize();
+        if let Some(s) = &mut self.punch_secret {
+            s.zeroize();
+        }
+        self.punch_secret = None;
+        if let Some(g) = &mut self.owner_grant {
+            g.zeroize();
+        }
+        self.owner_grant = None;
+    }
+}
+
 /// 服务端推送的入站 TCP P2P 打洞请求（对端已发起 `tcp_punch_offer`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TcpPunchRequestIncoming {
@@ -291,7 +398,7 @@ pub struct TcpPunchRequestIncoming {
 }
 
 /// 服务端下发的双端匹配成功的 TCP P2P 打洞协调消息（含共享 HMAC 密钥与起跑延时）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TcpPunchCoordIncoming {
     /// 关联的会话标识。
     pub session_id: String,
@@ -311,6 +418,28 @@ pub struct TcpPunchCoordIncoming {
     pub nonce: Option<String>,
     /// 本端收到该协调消息的本地单调时间戳（用于 TTL 过期清理）。
     pub received_at: Instant,
+}
+
+impl std::fmt::Debug for TcpPunchCoordIncoming {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TcpPunchCoordIncoming")
+            .field("session_id", &self.session_id)
+            .field("role", &self.role)
+            .field("peer_id", &self.peer_id)
+            .field("peer_public_tcp_addrs", &self.peer_public_tcp_addrs)
+            .field("peer_lan_tcp_addrs", &self.peer_lan_tcp_addrs)
+            .field("punch_secret", &"[REDACTED]")
+            .field("start_after_ms", &self.start_after_ms)
+            .field("nonce", &self.nonce)
+            .field("received_at", &self.received_at)
+            .finish()
+    }
+}
+
+impl zeroize::Zeroize for TcpPunchCoordIncoming {
+    fn zeroize(&mut self) {
+        self.punch_secret.zeroize();
+    }
 }
 
 /// 同账号其他设备的上下线与远程协助状态变更通知（由信令服务端广播）。
@@ -504,7 +633,7 @@ fn is_trimmed_empty_str(s: &str) -> bool {
 }
 
 /// 客户端 -> 服务端信令帧（`type` 标签 `snake_case`）。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub(super) enum OutgoingSignalMsg {
@@ -643,8 +772,140 @@ pub(super) enum OutgoingSignalMsg {
     },
 }
 
+impl std::fmt::Debug for OutgoingSignalMsg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Register {
+                device_id,
+                hostname,
+                os,
+                app_version,
+                arch,
+                device_group,
+                lan_addrs,
+                access_token,
+                device_pubkey,
+                allow_remote_assist,
+                allow_remote_control,
+                wol_enabled,
+                nat_type,
+                rcp2_v2,
+                tcp_punch,
+                ..
+            } => f
+                .debug_struct("Register")
+                .field("device_id", device_id)
+                .field("device_key", &"[REDACTED]")
+                .field("hostname", hostname)
+                .field("os", os)
+                .field("app_version", app_version)
+                .field("arch", arch)
+                .field("device_group", device_group)
+                .field("lan_addrs", lan_addrs)
+                .field("access_token", &access_token.as_ref().map(|_| "[REDACTED]"))
+                .field("device_pubkey", device_pubkey)
+                .field("allow_remote_assist", allow_remote_assist)
+                .field("allow_remote_control", allow_remote_control)
+                .field("wol_enabled", wol_enabled)
+                .field("nat_type", nat_type)
+                .field("rcp2_v2", rcp2_v2)
+                .field("tcp_punch", tcp_punch)
+                .finish(),
+            Self::Heartbeat {
+                lan_addrs,
+                nat_type,
+                rtt_ms,
+                ..
+            } => f
+                .debug_struct("Heartbeat")
+                .field("lan_addrs", lan_addrs)
+                .field("nat_type", nat_type)
+                .field("rtt_ms", rtt_ms)
+                .finish(),
+            Self::UpdateAssistState {
+                allow_remote_assist,
+                allow_remote_control,
+                wol_enabled,
+                ..
+            } => f
+                .debug_struct("UpdateAssistState")
+                .field("allow_remote_assist", allow_remote_assist)
+                .field("allow_remote_control", allow_remote_control)
+                .field("wol_enabled", wol_enabled)
+                .finish(),
+            Self::ControlStateReport { active_controllers } => f
+                .debug_struct("ControlStateReport")
+                .field("active_controllers", active_controllers)
+                .finish(),
+            Self::ForceDisconnectRequest {
+                target_id,
+                controller_device_id,
+                session_id,
+            } => f
+                .debug_struct("ForceDisconnectRequest")
+                .field("target_id", target_id)
+                .field("controller_device_id", controller_device_id)
+                .field("session_id", session_id)
+                .finish(),
+            Self::ConnectRequest {
+                target_id,
+                session_id,
+                takeover,
+                connection_mode,
+                ..
+            } => f
+                .debug_struct("ConnectRequest")
+                .field("target_id", target_id)
+                .field("session_id", session_id)
+                .field("takeover", takeover)
+                .field("connection_mode", connection_mode)
+                .finish(),
+            Self::ConnectCancel {
+                session_id,
+                target_id,
+            } => f
+                .debug_struct("ConnectCancel")
+                .field("session_id", session_id)
+                .field("target_id", target_id)
+                .finish(),
+            Self::RelayAlloc {
+                target_id,
+                session_id,
+                takeover,
+            } => f
+                .debug_struct("RelayAlloc")
+                .field("target_id", target_id)
+                .field("session_id", session_id)
+                .field("takeover", takeover)
+                .finish(),
+            Self::WolRequest {
+                request_id,
+                target_device_id,
+            } => f
+                .debug_struct("WolRequest")
+                .field("request_id", request_id)
+                .field("target_device_id", target_device_id)
+                .finish(),
+            Self::TcpPunchOffer {
+                target_id,
+                session_id,
+                public_tcp_addrs,
+                lan_tcp_addrs,
+                nonce,
+            } => f
+                .debug_struct("TcpPunchOffer")
+                .field("target_id", target_id)
+                .field("session_id", session_id)
+                .field("public_tcp_addrs", public_tcp_addrs)
+                .field("lan_tcp_addrs", lan_tcp_addrs)
+                .field("nonce", nonce)
+                .finish(),
+        }
+    }
+}
+
 /// 服务端 -> 客户端信令帧（`type` 标签 `snake_case`）。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub(super) enum IncomingSignalMsg {
@@ -867,6 +1128,200 @@ pub(super) enum IncomingSignalMsg {
     /// 前向兼容兜底：服务端下发尚未被本版本客户端识别的新 `type` 信令帧时忽略并保持连接。
     #[serde(other)]
     Unknown,
+}
+
+impl std::fmt::Debug for IncomingSignalMsg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Registered {
+                device_id,
+                formatted_id,
+                udp_probe_addr,
+                udp_probe_alt_addr,
+                udp_probe_alt_ip_addr,
+                udp_probe_token,
+                relay_addr,
+            } => f
+                .debug_struct("Registered")
+                .field("device_id", device_id)
+                .field("formatted_id", formatted_id)
+                .field("udp_probe_addr", udp_probe_addr)
+                .field("udp_probe_alt_addr", udp_probe_alt_addr)
+                .field("udp_probe_alt_ip_addr", udp_probe_alt_ip_addr)
+                .field(
+                    "udp_probe_token",
+                    &udp_probe_token.as_ref().map(|_| "[REDACTED]"),
+                )
+                .field("relay_addr", relay_addr)
+                .finish(),
+            Self::HeartbeatAck {} => f.write_str("HeartbeatAck"),
+            Self::DeviceStatusChanged {
+                device_id,
+                online,
+                hostname,
+                alias,
+                os,
+                ..
+            } => f
+                .debug_struct("DeviceStatusChanged")
+                .field("device_id", device_id)
+                .field("online", online)
+                .field("hostname", hostname)
+                .field("alias", alias)
+                .field("os", os)
+                .finish(),
+            Self::DeviceControlStateChanged {
+                device_id,
+                active_controllers,
+            } => f
+                .debug_struct("DeviceControlStateChanged")
+                .field("device_id", device_id)
+                .field("active_controllers", active_controllers)
+                .finish(),
+            Self::ForceDisconnect {
+                requester_device_id,
+                controller_device_id,
+                session_id,
+            } => f
+                .debug_struct("ForceDisconnect")
+                .field("requester_device_id", requester_device_id)
+                .field("controller_device_id", controller_device_id)
+                .field("session_id", session_id)
+                .finish(),
+            Self::PunchCoord {
+                session_id,
+                role,
+                peer_id,
+                punch_secret,
+                relay_addr,
+                owner_grant,
+                is_owner_connection,
+                takeover,
+                ..
+            } => f
+                .debug_struct("PunchCoord")
+                .field("session_id", session_id)
+                .field("role", role)
+                .field("peer_id", peer_id)
+                .field("punch_secret", &punch_secret.as_ref().map(|_| "[REDACTED]"))
+                .field("relay_token", &"[REDACTED]")
+                .field("relay_addr", relay_addr)
+                .field("owner_grant", owner_grant)
+                .field("is_owner_connection", is_owner_connection)
+                .field("takeover", takeover)
+                .finish(),
+            Self::ConnectCancel {
+                session_id,
+                target_id,
+            } => f
+                .debug_struct("ConnectCancel")
+                .field("session_id", session_id)
+                .field("target_id", target_id)
+                .finish(),
+            Self::RelayReady {
+                session_id,
+                role,
+                peer_id,
+                relay_addr,
+                owner_grant,
+                is_owner_connection,
+                takeover,
+                ..
+            } => f
+                .debug_struct("RelayReady")
+                .field("session_id", session_id)
+                .field("role", role)
+                .field("peer_id", peer_id)
+                .field("relay_token", &"[REDACTED]")
+                .field("relay_addr", relay_addr)
+                .field("owner_grant", owner_grant)
+                .field("is_owner_connection", is_owner_connection)
+                .field("takeover", takeover)
+                .finish(),
+            Self::TcpPunchRequest {
+                session_id,
+                peer_id,
+                peer_public_tcp_addrs,
+                peer_lan_tcp_addrs,
+                nonce,
+            } => f
+                .debug_struct("TcpPunchRequest")
+                .field("session_id", session_id)
+                .field("peer_id", peer_id)
+                .field("peer_public_tcp_addrs", peer_public_tcp_addrs)
+                .field("peer_lan_tcp_addrs", peer_lan_tcp_addrs)
+                .field("nonce", nonce)
+                .finish(),
+            Self::TcpPunchCoord {
+                session_id,
+                role,
+                peer_id,
+                peer_public_tcp_addrs,
+                peer_lan_tcp_addrs,
+                start_after_ms,
+                nonce,
+                ..
+            } => f
+                .debug_struct("TcpPunchCoord")
+                .field("session_id", session_id)
+                .field("role", role)
+                .field("peer_id", peer_id)
+                .field("peer_public_tcp_addrs", peer_public_tcp_addrs)
+                .field("peer_lan_tcp_addrs", peer_lan_tcp_addrs)
+                .field("punch_secret", &"[REDACTED]")
+                .field("start_after_ms", start_after_ms)
+                .field("nonce", nonce)
+                .finish(),
+            Self::PeerOffline {
+                target_id,
+                session_id,
+            } => f
+                .debug_struct("PeerOffline")
+                .field("target_id", target_id)
+                .field("session_id", session_id)
+                .finish(),
+            Self::Kicked { reason } => f.debug_struct("Kicked").field("reason", reason).finish(),
+            Self::WolAck {
+                request_id,
+                target_device_id,
+                ok,
+                method,
+                code,
+                message,
+            } => f
+                .debug_struct("WolAck")
+                .field("request_id", request_id)
+                .field("target_device_id", target_device_id)
+                .field("ok", ok)
+                .field("method", method)
+                .field("code", code)
+                .field("message", message)
+                .finish(),
+            Self::WolRelay {
+                request_id,
+                target_device_id,
+                mac_addr,
+                target_lan_addrs,
+            } => f
+                .debug_struct("WolRelay")
+                .field("request_id", request_id)
+                .field("target_device_id", target_device_id)
+                .field("mac_addr", mac_addr)
+                .field("target_lan_addrs", target_lan_addrs)
+                .finish(),
+            Self::Error {
+                code,
+                message,
+                session_id,
+            } => f
+                .debug_struct("Error")
+                .field("code", code)
+                .field("message", message)
+                .field("session_id", session_id)
+                .finish(),
+            Self::Unknown => f.write_str("Unknown"),
+        }
+    }
 }
 
 #[derive(Default)]

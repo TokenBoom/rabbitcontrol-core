@@ -11,6 +11,7 @@ mod host_relay;
 mod host_worker;
 mod manifest;
 mod queue;
+mod verify;
 
 use std::path::{Path, PathBuf};
 
@@ -30,6 +31,10 @@ pub use manifest::{
     ReleaseInfo, SemVer,
 };
 pub use queue::PendingUpdateTxQueue;
+pub use verify::{
+    register_update_package_verifier, verify_file_sha256_and_ecdsa_p256, UpdatePackageVerifier,
+    UPDATE_PACKAGE_SIGNATURE_DOMAIN,
+};
 
 /// 默认 macOS Release GitHub 仓库（`owner/repo`）。
 pub const DEFAULT_GITHUB_REPO: &str = "TokenBoom/rabbitcontrol-macos";

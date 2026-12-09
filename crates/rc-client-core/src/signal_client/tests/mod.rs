@@ -84,7 +84,58 @@ pub(super) use super::worker::{
     PHYSICAL_BYPASS_PROBE_TOTAL_BUDGET,
 };
 
-pub(super) fn read_test_frame(stream: &mut TcpStream) -> serde_json::Value {
+pub(super) fn test_tls_ca_pem() -> Option<String> {
+    Some(crate::test_pki::shared_pki().ca_pem.clone())
+}
+
+impl SharedState {
+    pub(super) fn unknown_msg_count(&self) -> u64 {
+        self.unknown_msg_count.load(Ordering::Relaxed)
+    }
+}
+
+impl PersistentUdpProbe {
+    pub(super) fn bind(target: SocketAddr) -> Option<Self> {
+        Self::bind_with_options(
+            target,
+            "000000000".to_string(),
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+        )
+    }
+
+    pub(super) fn send_probe(&self, device_id: &str) {
+        use rand::rngs::OsRng;
+        use rand::RngCore;
+        let mut nonce = [0u8; 8];
+        OsRng.fill_bytes(&mut nonce);
+        let Some(pkt) = super::udp_probe::build_probe_bytes_for_mode(device_id, nonce, self.token)
+        else {
+            return;
+        };
+        let guard = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.pause_count > 0 || guard.closed {
+            return;
+        }
+        let socket_is_ipv6 = guard.socket_is_ipv6;
+        if let Some(ref sock) = guard.sock {
+            let dest =
+                super::udp_probe::normalize_probe_addr_for_socket(self.slot.target, socket_is_ipv6);
+            let _ = sock.send_to(&pkt, dest);
+        }
+    }
+}
+
+pub(super) fn accept_test_tls(
+    stream: TcpStream,
+) -> rustls::StreamOwned<rustls::ServerConnection, TcpStream> {
+    crate::test_pki::wrap_server_tls(stream)
+}
+
+pub(super) fn read_test_frame<R: Read>(stream: &mut R) -> serde_json::Value {
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf).unwrap();
     let len = u32::from_be_bytes(len_buf) as usize;
@@ -93,7 +144,7 @@ pub(super) fn read_test_frame(stream: &mut TcpStream) -> serde_json::Value {
     serde_json::from_slice(&body).unwrap()
 }
 
-pub(super) fn try_read_test_frame(stream: &mut TcpStream) -> Option<serde_json::Value> {
+pub(super) fn try_read_test_frame<R: Read>(stream: &mut R) -> Option<serde_json::Value> {
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf).ok()?;
     let len = u32::from_be_bytes(len_buf) as usize;
@@ -102,7 +153,7 @@ pub(super) fn try_read_test_frame(stream: &mut TcpStream) -> Option<serde_json::
     serde_json::from_slice(&body).ok()
 }
 
-pub(super) fn write_test_frame(stream: &mut TcpStream, val: &serde_json::Value) {
+pub(super) fn write_test_frame<W: Write>(stream: &mut W, val: &serde_json::Value) {
     let body = serde_json::to_vec(val).unwrap();
     let mut frame = Vec::with_capacity(4 + body.len());
     frame.extend_from_slice(&(body.len() as u32).to_be_bytes());

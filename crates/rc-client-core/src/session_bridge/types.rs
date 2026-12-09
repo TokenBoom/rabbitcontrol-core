@@ -66,9 +66,6 @@ pub(in crate::session_bridge) const MAX_FILE_OVERFLOW_ABORT_FRAMES: usize = 64;
 pub(in crate::session_bridge) const MAX_TERMINAL_DIM: u16 = 512;
 /// 单次远程终端输入字节上限（64 KiB，M10）。
 pub(in crate::session_bridge) const MAX_TERMINAL_INPUT_BYTES: usize = 64 * 1024;
-/// 上传进度推送最小间隔（平滑刷新 W2 进度条，不刷屏）。
-pub(in crate::session_bridge) const UPLOAD_PROGRESS_EMIT_INTERVAL: Duration =
-    Duration::from_millis(100);
 /// W4 端口映射统计快照比对间隔。
 pub(in crate::session_bridge) const PORTMAP_SNAPSHOT_INTERVAL: Duration =
     Duration::from_millis(200);
@@ -232,6 +229,27 @@ impl UiSessionConfig {
         let mut cloned = self.clone();
         cloned.encrypt_connection = true;
         cloned
+    }
+}
+
+impl zeroize::Zeroize for UiSessionConfig {
+    fn zeroize(&mut self) {
+        if let Some(p) = &mut self.password {
+            p.zeroize();
+        }
+        self.password = None;
+        if let Some(g) = &mut self.relay_grant {
+            g.zeroize();
+        }
+        self.relay_grant = None;
+        if let Some(m) = &mut self.mtls_config {
+            m.zeroize();
+        }
+        self.mtls_config = None;
+        if let Some(g) = &mut self.owner_grant {
+            g.zeroize();
+        }
+        self.owner_grant = None;
     }
 }
 

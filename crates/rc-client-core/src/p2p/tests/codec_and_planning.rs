@@ -1,49 +1,56 @@
 use super::*;
 
 #[test]
-fn punch_packet_encode_decode_and_reject_invalid() {
-    let hash = derive_session_hash("sess-p2p-001");
-    let pkt = PunchPacket {
-        version: PUNCH_VERSION,
-        role: P2pRole::Host,
-        ack: true,
-        session_hash: hash,
-        nonce: [1, 2, 3, 4, 5, 6],
-    };
-    let wire = encode_punch_packet(&pkt);
-    assert_eq!(wire.len(), PUNCH_PACKET_LEN);
+fn punch_packet_v2_encode_decode_and_reject_invalid() {
+    assert_eq!(PUNCH_VERSION, 2);
+    assert_eq!(PUNCH_VERSION_V2, 2);
+    let hash = derive_session_hash_v2("sess-p2p-001");
+    let sender_nonce = [1, 2, 3, 4, 5, 6, 7, 8];
+    let echo_nonce = [9, 10, 11, 12, 13, 14, 15, 16];
+    let wire = encode_punch_packet_v2(
+        P2pRole::Host,
+        true,
+        hash,
+        sender_nonce,
+        echo_nonce,
+        &TEST_PUNCH_SECRET,
+    );
+    assert_eq!(wire.len(), PUNCH_V2_PACKET_LEN);
     assert_eq!(&wire[0..4], PUNCH_MAGIC);
-    assert_eq!(decode_punch_packet(&wire), Some(pkt));
+    let decoded = decode_and_verify_punch_packet_v2(&wire, &TEST_PUNCH_SECRET).unwrap();
+    assert_eq!(decoded.version, PUNCH_VERSION_V2);
+    assert_eq!(decoded.role, P2pRole::Host);
+    assert_eq!(decoded.flags, PUNCH_V2_FLAG_ACK);
+    assert_eq!(decoded.session_hash, hash);
+    assert_eq!(decoded.sender_nonce, sender_nonce);
+    assert_eq!(decoded.echo_nonce, echo_nonce);
 
     // 截断或超长拒绝
-    assert!(decode_punch_packet(&wire[..PUNCH_PACKET_LEN - 1]).is_none());
+    assert!(decode_and_verify_punch_packet_v2(
+        &wire[..PUNCH_V2_PACKET_LEN - 1],
+        &TEST_PUNCH_SECRET
+    )
+    .is_none());
     let mut oversized = wire.to_vec();
     oversized.push(0);
-    assert!(decode_punch_packet(&oversized).is_none());
+    assert!(decode_and_verify_punch_packet_v2(&oversized, &TEST_PUNCH_SECRET).is_none());
 
-    // 错误魔数拒绝
+    // 错误魔数/版本/MAC/保留位/标志位拒绝
     let mut bad_magic = wire;
     bad_magic[0] = b'X';
-    assert!(decode_punch_packet(&bad_magic).is_none());
+    assert!(decode_and_verify_punch_packet_v2(&bad_magic, &TEST_PUNCH_SECRET).is_none());
 
-    // 错误版本拒绝
     let mut bad_ver = wire;
-    bad_ver[4] = 2;
-    assert!(decode_punch_packet(&bad_ver).is_none());
+    bad_ver[4] = 1;
+    assert!(decode_and_verify_punch_packet_v2(&bad_ver, &TEST_PUNCH_SECRET).is_none());
 
-    // 非法角色字节拒绝
-    let mut bad_role = wire;
-    bad_role[5] = 9;
-    assert!(decode_punch_packet(&bad_role).is_none());
-
-    // 非法 ack 字节拒绝
-    let mut bad_ack = wire;
-    bad_ack[6] = 2;
-    assert!(decode_punch_packet(&bad_ack).is_none());
+    let mut bad_mac = wire;
+    bad_mac[47] ^= 0xFF;
+    assert!(decode_and_verify_punch_packet_v2(&bad_mac, &TEST_PUNCH_SECRET).is_none());
 
     // session_hash 确定性且区分不同 session_id
-    assert_eq!(derive_session_hash("sess-p2p-001"), hash);
-    assert_ne!(derive_session_hash("sess-p2p-002"), hash);
+    assert_eq!(derive_session_hash_v2("sess-p2p-001"), hash);
+    assert_ne!(derive_session_hash_v2("sess-p2p-002"), hash);
 }
 
 #[test]

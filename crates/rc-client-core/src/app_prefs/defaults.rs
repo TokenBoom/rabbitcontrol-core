@@ -140,7 +140,7 @@ pub struct SavedPortMapRule {
 }
 
 /// 持久化于本地磁盘的应用偏好设置。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppPrefs {
     /// 是否开启「允许其他设备远控本机」（默认 `false`）。
@@ -285,6 +285,95 @@ pub struct AppPrefs {
         deserialize_with = "deserialize_device_window_display_schemes"
     )]
     pub device_window_display_schemes: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for AppPrefs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppPrefs")
+            .field("allow_remote_assist", &self.allow_remote_assist)
+            .field(
+                "allow_assist_file_transfer",
+                &self.allow_assist_file_transfer,
+            )
+            .field(
+                "custom_host_password",
+                &self.custom_host_password.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("bitrate_preset", &self.bitrate_preset)
+            .field("bitrate_bps", &self.bitrate_bps)
+            .field("fps", &self.fps)
+            .field("resolution_width", &self.resolution_width)
+            .field("resolution_height", &self.resolution_height)
+            .field("show_hud", &self.show_hud)
+            .field("lock_on_exit", &self.lock_on_exit)
+            .field(
+                "default_encrypt_connection",
+                &self.default_encrypt_connection,
+            )
+            .field("show_lan_devices", &self.show_lan_devices)
+            .field("close_to_tray", &self.close_to_tray)
+            .field("terminal_font_source", &self.terminal_font_source)
+            .field("terminal_font_family", &self.terminal_font_family)
+            .field("terminal_font_id", &self.terminal_font_id)
+            .field("terminal_font_size", &self.terminal_font_size)
+            .field("device_snapshots_len", &self.device_snapshots.len())
+            .field("saved_portmaps_len", &self.saved_portmaps.len())
+            .field("client_lock_enabled", &self.client_lock_enabled)
+            .field(
+                "client_lock_salt_hex",
+                &self.client_lock_salt_hex.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "client_lock_hash_hex",
+                &self.client_lock_hash_hex.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("privacy_mode", &self.privacy_mode)
+            .field("privacy_preset", &self.privacy_preset)
+            .field("privacy_custom_image", &self.privacy_custom_image)
+            .field("host_mute_on_connect", &self.host_mute_on_connect)
+            .field(
+                "host_restore_audio_on_exit",
+                &self.host_restore_audio_on_exit,
+            )
+            .field("send_system_shortcuts", &self.send_system_shortcuts)
+            .field("shortcut_exceptions", &self.shortcut_exceptions)
+            .field("mouse_mode", &self.mouse_mode)
+            .field("update_mirror_url", &self.update_mirror_url)
+            .field("file_transfer_dir", &self.file_transfer_dir)
+            .field("connection_mode", &self.connection_mode)
+            .field("upnp_enabled", &self.upnp_enabled)
+            .field("still_refinement_enabled", &self.still_refinement_enabled)
+            .field("codec_selection_pref", &self.codec_selection_pref)
+            .field("proxy", &self.proxy)
+            .field("allow_wol", &self.allow_wol)
+            .field("autostart", &self.autostart)
+            .field("keep_awake_mode", &self.keep_awake_mode)
+            .field("debug_log_enabled", &self.debug_log_enabled)
+            .field("window_display_scheme", &self.window_display_scheme)
+            .field(
+                "device_window_display_schemes",
+                &self.device_window_display_schemes,
+            )
+            .finish()
+    }
+}
+
+impl zeroize::Zeroize for AppPrefs {
+    fn zeroize(&mut self) {
+        if let Some(p) = &mut self.custom_host_password {
+            p.zeroize();
+        }
+        self.custom_host_password = None;
+        if let Some(s) = &mut self.client_lock_salt_hex {
+            s.zeroize();
+        }
+        self.client_lock_salt_hex = None;
+        if let Some(h) = &mut self.client_lock_hash_hex {
+            h.zeroize();
+        }
+        self.client_lock_hash_hex = None;
+        self.proxy.zeroize();
+    }
 }
 
 fn default_upnp_enabled() -> bool {

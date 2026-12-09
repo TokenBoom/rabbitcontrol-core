@@ -233,6 +233,19 @@ impl Default for UiHostConfig {
     }
 }
 
+impl zeroize::Zeroize for UiHostConfig {
+    fn zeroize(&mut self) {
+        if let Some(p) = &mut self.password {
+            p.zeroize();
+        }
+        self.password = None;
+        if let Some(m) = &mut self.mtls_config {
+            m.zeroize();
+        }
+        self.mtls_config = None;
+    }
+}
+
 impl fmt::Debug for UiHostConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UiHostConfig")
@@ -331,7 +344,7 @@ pub enum HostCommand {
 }
 
 /// 被控端工作线程 → UI 的状态更新（经 Tauri event 转发到前端）。
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HostUpdate {
     /// 已开始监听，等待控制端连接。
@@ -389,6 +402,60 @@ pub enum HostUpdate {
     },
 }
 
+impl fmt::Debug for HostUpdate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Listening {
+                listen_addr,
+                display_addr,
+                backend,
+            } => f
+                .debug_struct("Listening")
+                .field("listen_addr", listen_addr)
+                .field("display_addr", display_addr)
+                .field("backend", backend)
+                .finish(),
+            Self::ApprovalRequested(prompt) => {
+                f.debug_tuple("ApprovalRequested").field(prompt).finish()
+            }
+            Self::ApprovalCancelled { generation } => f
+                .debug_struct("ApprovalCancelled")
+                .field("generation", generation)
+                .finish(),
+            Self::ClientConnected { remote_addr } => f
+                .debug_struct("ClientConnected")
+                .field("remote_addr", remote_addr)
+                .finish(),
+            Self::OwnerConnected {
+                caller_device_id,
+                remote_addr,
+            } => f
+                .debug_struct("OwnerConnected")
+                .field("caller_device_id", caller_device_id)
+                .field("remote_addr", remote_addr)
+                .finish(),
+            Self::ClientDisconnected { reason } => f
+                .debug_struct("ClientDisconnected")
+                .field("reason", reason)
+                .finish(),
+            Self::ActiveControllersChanged { controllers } => f
+                .debug_struct("ActiveControllersChanged")
+                .field("controllers", controllers)
+                .finish(),
+            Self::PasswordRotated { .. } => f
+                .debug_struct("PasswordRotated")
+                .field("password", &"[REDACTED]")
+                .finish(),
+            Self::Stopped => f.write_str("Stopped"),
+            Self::Error { message, ui_error } => f
+                .debug_struct("Error")
+                .field("message", message)
+                .field("ui_error", ui_error)
+                .finish(),
+        }
+    }
+}
+
 impl HostUpdate {
     /// 构造带自动归因 [`crate::ui_error::UiError`] 的 [`HostUpdate::Error`]。
     pub fn error(message: impl Into<String>) -> Self {
@@ -435,6 +502,14 @@ pub(super) struct PasswordState {
     pub(super) version: u64,
 }
 
+impl Drop for PasswordState {
+    fn drop(&mut self) {
+        if let Some(p) = &mut self.password {
+            zeroize::Zeroize::zeroize(p);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct AuthRuntimeState {
     pub(super) allow_owner_control: bool,
@@ -446,6 +521,14 @@ pub(super) struct AuthRuntimeState {
     pub(super) accept_mtls_lan: bool,
     /// 与外部 `config_version` 严格同锁递增的内部快照版本号（#46 #12）。
     pub(super) version: u64,
+}
+
+impl Drop for AuthRuntimeState {
+    fn drop(&mut self) {
+        if let Some(m) = &mut self.mtls_config {
+            zeroize::Zeroize::zeroize(m);
+        }
+    }
 }
 
 /// 当传输层已完成双向 mTLS 验签（`cert_fingerprint.is_some()`）且存在非空对端设备 ID 时，

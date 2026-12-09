@@ -81,7 +81,7 @@ pub struct DeviceCertMetadata {
 }
 
 /// 服务端签发的自控免密一次性票据载荷（匹配 `server/backend/src/auth.rs::OwnerGrantTicket`）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnerGrantPayload {
     /// 16 字节随机票据 ID（32 位小写十六进制）。
     pub ticket_id: String,
@@ -101,14 +101,62 @@ pub struct OwnerGrantPayload {
     pub signature_hex: String,
 }
 
+impl std::fmt::Debug for OwnerGrantPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnerGrantPayload")
+            .field("ticket_id", &"[REDACTED]")
+            .field("user_id", &self.user_id)
+            .field("caller_device_id", &self.caller_device_id)
+            .field("caller_pubkey_hex", &self.caller_pubkey_hex)
+            .field("target_device_id", &self.target_device_id)
+            .field("session_id", &self.session_id)
+            .field("expires_at_unix_sec", &self.expires_at_unix_sec)
+            .field("signature_hex", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl zeroize::Zeroize for OwnerGrantPayload {
+    fn zeroize(&mut self) {
+        self.ticket_id.zeroize();
+        self.signature_hex.zeroize();
+    }
+}
+
 /// 本地设备身份密钥、CSR 与 mTLS 设备证书管理器。
-#[derive(Debug)]
 pub struct CertManager {
     dir: PathBuf,
     ed25519_pk8: Mutex<Vec<u8>>,
     device_pubkey_bytes: Mutex<[u8; 32]>,
     device_pubkey_hex: Mutex<String>,
     expected_binding: Mutex<Option<(String, String)>>,
+}
+
+impl std::fmt::Debug for CertManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let pub_hex = match self.device_pubkey_hex.try_lock() {
+            Ok(g) => g.clone(),
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().clone(),
+            Err(std::sync::TryLockError::WouldBlock) => "<locked>".to_string(),
+        };
+        let binding = match self.expected_binding.try_lock() {
+            Ok(g) => format!("{:?}", *g),
+            Err(std::sync::TryLockError::Poisoned(e)) => format!("{:?}", *e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => "<locked>".to_string(),
+        };
+        f.debug_struct("CertManager")
+            .field("dir", &self.dir)
+            .field("ed25519_pk8", &"[REDACTED]")
+            .field("device_pubkey_hex", &pub_hex)
+            .field("expected_binding", &binding)
+            .finish()
+    }
+}
+
+impl Drop for CertManager {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut *self.ed25519_pk8.lock().unwrap_or_else(|e| e.into_inner()));
+    }
 }
 
 impl CertManager {
@@ -120,7 +168,9 @@ impl CertManager {
         let (ed_pk8, pub_bytes, pub_hex) = load_or_create_ed25519(&ed_path)?;
 
         let tls_path = dir.join(TLS_KEY_FILENAME);
-        let _ = load_or_create_tls_key_pem(&tls_path)?;
+        let (mut tls_pem, mut tls_der) = load_or_create_tls_key_pem(&tls_path)?;
+        zeroize::Zeroize::zeroize(&mut tls_pem);
+        zeroize::Zeroize::zeroize(&mut tls_der);
 
         Ok(Self {
             dir,
@@ -159,11 +209,12 @@ impl CertManager {
 
     /// 读取本机设备 Ed25519 密钥对（用于创建 [`RcOwnerTicketSigner`]）。
     pub fn ed25519_keypair(&self) -> Result<Ed25519KeyPair, String> {
-        let pk8 = self
-            .ed25519_pk8
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let pk8 = zeroize::Zeroizing::new(
+            self.ed25519_pk8
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        );
         Ed25519KeyPair::from_pkcs8(&pk8)
             .map_err(|e| format!("解析本地 Ed25519 PKCS#8 密钥失败：{e}"))
     }
@@ -171,7 +222,8 @@ impl CertManager {
     /// 读取或按需重建本地 ECDSA P-256 TLS 私钥（PKCS#8 PEM，私钥永不出设备）。
     pub fn tls_key_pem(&self) -> Result<String, String> {
         let tls_path = self.dir.join(TLS_KEY_FILENAME);
-        let (pem, _) = load_or_create_tls_key_pem(&tls_path)?;
+        let (pem, mut pkcs8_der) = load_or_create_tls_key_pem(&tls_path)?;
+        zeroize::Zeroize::zeroize(&mut pkcs8_der);
         Ok(pem)
     }
 
@@ -181,7 +233,9 @@ impl CertManager {
     /// `OID_KEY_TYPE_EC_PUBLIC_KEY` + `OID_EC_P256` + 65 字节未压缩公钥点 + `ecdsa-with-SHA256` 自签名。
     pub fn generate_csr_pem(&self, common_name: Option<&str>) -> Result<String, String> {
         let tls_path = self.dir.join(TLS_KEY_FILENAME);
-        let (_, pkcs8_der) = load_or_create_tls_key_pem(&tls_path)?;
+        let (mut pem, pkcs8_der) = load_or_create_tls_key_pem(&tls_path)?;
+        zeroize::Zeroize::zeroize(&mut pem);
+        let pkcs8_der = zeroize::Zeroizing::new(pkcs8_der);
         let rng = SystemRandom::new();
         let key_pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &pkcs8_der, &rng)
             .map_err(|e| format!("加载 ECDSA P-256 私钥失败：{e}"))?;
@@ -263,7 +317,11 @@ impl CertManager {
             ));
         }
 
-        let key_pem = self.tls_key_pem()?;
+        if meta.expires_at_unix_sec == 0 || meta.expires_at_unix_sec == u64::MAX {
+            return Err("设备证书过期时间无效（不能为 0 或异常哨兵值）".to_string());
+        }
+
+        let key_pem = zeroize::Zeroizing::new(self.tls_key_pem()?);
         let _ = Identity::from_pem(cert_pem, &key_pem)
             .map_err(|e| format!("设备证书与本地 TLS 私钥无法配对：{e}"))?;
 
@@ -299,6 +357,9 @@ impl CertManager {
         let cert_pem = fs::read_to_string(&cert_path).ok()?;
         let meta_bytes = fs::read(&meta_path).ok()?;
         let meta: DeviceCertMetadata = serde_json::from_slice(&meta_bytes).ok()?;
+        if meta.expires_at_unix_sec == 0 || meta.expires_at_unix_sec == u64::MAX {
+            return None;
+        }
         let certs = Identity::certs_from_pem(&cert_pem).ok()?;
         let leaf = certs.first()?;
         let (cert_uid, cert_did) = parse_rc_san_uri(leaf.as_ref())?;
@@ -327,7 +388,11 @@ impl CertManager {
                 let Some((_, meta)) = self.load_device_cert() else {
                     return true;
                 };
-                if meta.user_id.trim().is_empty() || meta.device_id.trim().is_empty() {
+                if meta.user_id.trim().is_empty()
+                    || meta.device_id.trim().is_empty()
+                    || meta.expires_at_unix_sec == 0
+                    || meta.expires_at_unix_sec == u64::MAX
+                {
                     return true;
                 }
                 meta.expires_at_unix_sec <= now_unix_sec.saturating_add(CERT_RENEWAL_WINDOW_SECS)
@@ -353,6 +418,9 @@ impl CertManager {
             return true;
         };
         if meta.user_id.trim().to_ascii_lowercase() != norm_uid || meta.device_id != norm_did {
+            return true;
+        }
+        if meta.expires_at_unix_sec == 0 || meta.expires_at_unix_sec == u64::MAX {
             return true;
         }
         meta.expires_at_unix_sec <= now_unix_sec.saturating_add(CERT_RENEWAL_WINDOW_SECS)
@@ -384,7 +452,7 @@ impl CertManager {
         let cert_path = self.dir.join(DEVICE_CERT_FILENAME);
         let cert_pem = fs::read_to_string(&cert_path)
             .map_err(|e| format!("读取本地设备证书 {} 失败：{e}", cert_path.display()))?;
-        let key_pem = self.tls_key_pem()?;
+        let key_pem = zeroize::Zeroizing::new(self.tls_key_pem()?);
 
         let identity = Identity::from_pem(&cert_pem, &key_pem)
             .map_err(|e| format!("构造 mTLS 本端身份失败：{e}"))?;
@@ -505,21 +573,28 @@ impl std::fmt::Debug for RcOwnerTicketSigner {
     }
 }
 
+impl Drop for RcOwnerTicketSigner {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.ticket_bytes);
+    }
+}
+
 impl RcOwnerTicketSigner {
     /// 使用 `OwnerGrantPayload` 与本地设备 Ed25519 PKCS#8 DER 私钥构造签名器。
     pub fn new(grant: OwnerGrantPayload, ed25519_pk8_der: Vec<u8>) -> Result<Self, String> {
+        let ed25519_pk8_der = zeroize::Zeroizing::new(ed25519_pk8_der);
         let target_did = parse_device_id_input(&grant.target_device_id)
             .ok_or_else(|| format!("target_device_id 无效：{:?}", grant.target_device_id))?;
         let ed25519 = Ed25519KeyPair::from_pkcs8(&ed25519_pk8_der)
             .map_err(|e| format!("加载 Ed25519 PKCS#8 私钥失败：{e}"))?;
-        let mut normalized = grant;
+        let mut normalized = zeroize::Zeroizing::new(grant);
         normalized.target_device_id = target_did.clone();
         if let Some(caller) = parse_device_id_input(&normalized.caller_device_id) {
             normalized.caller_device_id = caller;
         }
         normalized.user_id = normalized.user_id.trim().to_ascii_lowercase();
         normalized.caller_pubkey_hex = normalized.caller_pubkey_hex.trim().to_ascii_lowercase();
-        let ticket_bytes = serde_json::to_vec(&normalized)
+        let ticket_bytes = serde_json::to_vec(&*normalized)
             .map_err(|e| format!("序列化 OwnerGrantPayload 失败：{e}"))?;
         Ok(Self {
             ticket_bytes,

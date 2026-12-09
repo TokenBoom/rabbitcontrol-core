@@ -8,7 +8,7 @@ use crate::signal_client::SignalClientHandle;
 use super::mock::*;
 use super::*;
 
-fn write_sig_frame(stream: &mut std::net::TcpStream, msg: &serde_json::Value) -> bool {
+fn write_sig_frame<W: Write>(stream: &mut W, msg: &serde_json::Value) -> bool {
     let Ok(body) = serde_json::to_vec(msg) else {
         return false;
     };
@@ -42,18 +42,25 @@ fn host_tcp_p2p_responder_aborts_promptly_on_takeover_and_force_disconnect_witho
     let push_req_c = Arc::clone(&push_req_flag);
     let push_coord_c = Arc::clone(&push_coord_flag);
 
-    let srv_thread = thread::spawn(move || {
-        let mut conns = Vec::new();
-        while !stop_c.load(Ordering::Acquire) {
-            match listener.accept() {
-                Ok((mut stream, peer_addr)) => {
-                    let _ = stream.set_nodelay(true);
-                    let _ = stream.set_read_timeout(Some(Duration::from_millis(20)));
-                    let stop_i = Arc::clone(&stop_c);
-                    let offer_i = Arc::clone(&saw_offer_c);
-                    let req_i = Arc::clone(&push_req_c);
-                    let coord_i = Arc::clone(&push_coord_c);
-                    conns.push(thread::spawn(move || {
+    let srv_thread =
+        thread::spawn(move || {
+            let mut conns = Vec::new();
+            while !stop_c.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((tcp, peer_addr)) => {
+                        let _ = tcp.set_nonblocking(false);
+                        let _ = tcp.set_nodelay(true);
+                        let _ = tcp.set_read_timeout(Some(Duration::from_secs(3)));
+                        let stop_i = Arc::clone(&stop_c);
+                        let offer_i = Arc::clone(&saw_offer_c);
+                        let req_i = Arc::clone(&push_req_c);
+                        let coord_i = Arc::clone(&push_coord_c);
+                        conns.push(thread::spawn(move || {
+                        let mut stream = crate::test_pki::wrap_server_tls(tcp);
+                        if stream.conn.complete_io(&mut stream.sock).is_err() {
+                            return;
+                        }
+                        let _ = stream.sock.set_read_timeout(Some(Duration::from_millis(20)));
                         let mut is_registered = false;
                         while !stop_i.load(Ordering::Acquire) {
                             if is_registered && req_i.swap(false, Ordering::AcqRel) {
@@ -143,24 +150,25 @@ fn host_tcp_p2p_responder_aborts_promptly_on_takeover_and_force_disconnect_witho
                             }
                         }
                     }));
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
                 }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(_) => break,
             }
-        }
-        for jh in conns {
-            let _ = jh.join();
-        }
-    });
+            for jh in conns {
+                let _ = jh.join();
+            }
+        });
 
     let cfg = ServerConfig {
         enabled: true,
         server_host: "127.0.0.1".to_string(),
         signal_port: sig_addr.port(),
         relay_port: 21117,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: Some(crate::test_pki::shared_pki().ca_pem.clone()),
         device_key: crate::server_config::generate_device_key(),
         cached_device_id: Some("200000002".to_string()),
         ..ServerConfig::default()
@@ -975,6 +983,7 @@ fn host_dual_track_fake_tun_triggers_track_b_and_respects_proxy_active() {
         outbound_interface: None,
         self_nat_type: NatType::ConeVerified,
         peer_nat_type: NatType::ConeVerified,
+        punch_secret: Some("0123456789abcdef0123456789abcdef".to_string()),
         ..P2pCandidates::default()
     };
     let cancel = AtomicBool::new(false);
@@ -1065,6 +1074,7 @@ fn host_dual_track_fake_tun_triggers_track_b_and_respects_proxy_active() {
         peer_public_addrs: vec!["203.0.113.10:50000".to_string()],
         self_nat_type: NatType::ApdmRandom,
         peer_nat_type: NatType::ApdmRandom,
+        punch_secret: Some("0123456789abcdef0123456789abcdef".to_string()),
         ..P2pCandidates::default()
     };
     let t_fast = Instant::now();
@@ -1361,10 +1371,17 @@ fn host_dual_track_pre_probed_track_b_reuses_port_drops_parked_socket_without_re
     let srv_stop = Arc::new(AtomicBool::new(false));
     let srv_stop_c = Arc::clone(&srv_stop);
     let srv_thread = thread::spawn(move || {
-        let Ok((mut stream, _)) = sig_listener.accept() else {
+        let Ok((tcp, _)) = sig_listener.accept() else {
             return;
         };
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(20)));
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(3)));
+        let mut stream = crate::test_pki::wrap_server_tls(tcp);
+        if stream.conn.complete_io(&mut stream.sock).is_err() {
+            return;
+        }
+        let _ = stream
+            .sock
+            .set_read_timeout(Some(Duration::from_millis(20)));
         while !srv_stop_c.load(Ordering::Acquire) {
             let mut len_buf = [0u8; 4];
             match stream.read_exact(&mut len_buf) {
@@ -1411,7 +1428,8 @@ fn host_dual_track_pre_probed_track_b_reuses_port_drops_parked_socket_without_re
         server_host: "127.0.0.1".to_string(),
         signal_port: sig_addr.port(),
         relay_port: 21117,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: Some(crate::test_pki::shared_pki().ca_pem.clone()),
         device_key: crate::server_config::generate_device_key(),
         cached_device_id: Some("200000099".to_string()),
         ..ServerConfig::default()

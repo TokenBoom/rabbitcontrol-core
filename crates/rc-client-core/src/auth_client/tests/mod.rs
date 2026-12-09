@@ -241,6 +241,27 @@ pub(super) fn make_test_pki(
     (ca_pem, ca_fp, srv_der, srv_pk8.as_ref().to_vec(), dev_pem)
 }
 
+pub(super) fn make_tls_server_config(
+    srv_der: Vec<u8>,
+    srv_pk8: Vec<u8>,
+) -> Arc<rustls::ServerConfig> {
+    Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![rustls::pki_types::CertificateDer::from(srv_der)],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+                srv_pk8,
+            )),
+        )
+        .unwrap(),
+    )
+}
+
 pub(super) struct MockHttpServer {
     pub(super) port: u16,
     stop: Arc<AtomicBool>,
@@ -284,19 +305,16 @@ where
             if stop_clone.load(Ordering::SeqCst) {
                 break;
             }
-            let tls_cfg = tls_cfg.clone();
+            let tls_cfg = tls_cfg
+                .clone()
+                .unwrap_or_else(crate::test_pki::server_tls_config);
             let handler = Arc::clone(&handler);
             thread::spawn(move || {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-                if let Some(cfg) = tls_cfg {
-                    let conn = rustls::ServerConnection::new(cfg).unwrap();
-                    let mut tls_stream = rustls::StreamOwned::new(conn, stream);
-                    serve_single_http_conn(&mut tls_stream, &*handler);
-                } else {
-                    let mut tcp = stream;
-                    serve_single_http_conn(&mut tcp, &*handler);
-                }
+                let conn = rustls::ServerConnection::new(tls_cfg).unwrap();
+                let mut tls_stream = rustls::StreamOwned::new(conn, stream);
+                serve_single_http_conn(&mut tls_stream, &*handler);
             });
         }
     });

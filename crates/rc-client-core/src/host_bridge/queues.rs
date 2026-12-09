@@ -105,12 +105,7 @@ impl BoundedRelayIncomingQueue {
         self.push_at(item, Instant::now());
     }
 
-    #[cfg(test)]
-    pub(super) fn push_with_enqueued_at(&self, item: RelayIncoming, enqueued_at: Instant) {
-        self.push_at(item, enqueued_at);
-    }
-
-    fn push_at(&self, item: RelayIncoming, enqueued_at: Instant) {
+    pub(super) fn push_at(&self, item: RelayIncoming, enqueued_at: Instant) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner
             .cancelled_sessions
@@ -417,43 +412,6 @@ impl BoundedRelayIncomingQueue {
                     && ((item.takeover && item.is_owner_connection)
                         || (!peer_did.is_empty() && item.peer_id == peer_did))
             })
-    }
-
-    /// 只读检查入站队列中是否存在可立即抢占当前旧会话的新连接候选：
-    /// 1. 同账号显式接管（`item.takeover && item.is_owner_connection`）：无视活跃阈值立即抢占，并回传 `PreemptDecision::TakeoverOwner`；
-    /// 2. 同设备重连（`active_peer_id` 非空且与 `item.peer_id` 相同）；
-    /// 3. 同账号自控失活抢占（`item.is_owner_connection` 且 `is_detached || active_idle_us >= 3s`）；
-    /// 4. 旧会话已失活（`is_detached || active_idle_us >= 4s`）。
-    ///
-    /// 若旧会话活跃（`!is_detached && active_idle_us < 3s`）且到达的是不同设备的非接管请求，返回 `false` 保护当前活跃用户。
-    #[cfg(test)]
-    pub(super) fn has_preempt_candidate(
-        &self,
-        ttl: Duration,
-        active_peer_id: Option<&str>,
-        active_idle_us: u64,
-        is_detached: bool,
-    ) -> bool {
-        self.has_preempt_candidate_filtered(ttl, active_peer_id, active_idle_us, is_detached, None)
-    }
-
-    #[cfg(test)]
-    pub(super) fn has_preempt_candidate_filtered(
-        &self,
-        ttl: Duration,
-        active_peer_id: Option<&str>,
-        active_idle_us: u64,
-        is_detached: bool,
-        ignore_same_peer_lan_before: Option<Instant>,
-    ) -> bool {
-        self.check_preempt_candidate_with_switch(
-            ttl,
-            active_peer_id,
-            active_idle_us,
-            is_detached,
-            ignore_same_peer_lan_before,
-            false,
-        ) != PreemptDecision::None
     }
 
     pub(super) fn check_preempt_candidate_filtered(

@@ -23,8 +23,9 @@ pub mod window_drop_wire;
 
 pub use file_transfer::{
     create_local_dir, default_home_dir, delete_local_path, list_local_dir, rename_local_path,
-    FileClientEngine, FileEntry, FileEvent, FileHostEngine, FileWireMsg, TransferDirection,
-    TransferItem, TransferStatus, FILE_CHUNK_SIZE, MAX_FILE_WIRE_FRAME_BYTES,
+    ConflictPolicy, FileClientEngine, FileEntry, FileEvent, FileHostEngine, FileWireMsg,
+    TransferDirection, TransferItem, TransferStatus, FILE_CHUNK_SIZE, FILE_CONFLICT_ERROR_PREFIX,
+    MAX_FILE_WIRE_FRAME_BYTES,
 };
 pub use fonts::{
     default_font_roots, extract_ttc_face, list_local_fonts, FontCatalog, TerminalFontInfo,

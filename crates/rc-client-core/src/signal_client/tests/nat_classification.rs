@@ -96,9 +96,10 @@ fn mock_server_rcsp_v2_nat_classification_cone_seq_random_retry_and_refresh() {
         });
 
         let server_thread = thread::spawn(move || {
-            let (mut conn, _) = listener.accept().unwrap();
-            let _ = conn.set_nodelay(true);
-            let _ = conn.set_read_timeout(Some(Duration::from_secs(3)));
+            let (tcp, _) = listener.accept().unwrap();
+            let _ = tcp.set_nodelay(true);
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut conn = accept_test_tls(tcp);
 
             let reg = read_test_frame(&mut conn);
             assert_eq!(reg["type"], "register");
@@ -194,7 +195,8 @@ fn mock_server_rcsp_v2_nat_classification_cone_seq_random_retry_and_refresh() {
             server_host: "127.0.0.1".to_string(),
             signal_port: signal_addr.port(),
             relay_port: 21117,
-            use_https: false,
+            use_https: true,
+            ca_cert_pem: test_tls_ca_pem(),
             ..ServerConfig::default()
         };
         let mut client = SignalClientHandle::spawn(

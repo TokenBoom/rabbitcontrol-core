@@ -852,7 +852,11 @@ fn handle_received_mdns_packet(
     };
     let now_ms = discovery_shared.now_ms();
     if pkt.is_response {
-        let (events, followups) = cache.ingest_response(&pkt, self_instance_id, now_ms);
+        let src_ip = src.ip().to_canonical();
+        if src_ip.is_unspecified() || src_ip.is_multicast() || src_ip.is_loopback() {
+            return;
+        }
+        let (events, followups) = cache.ingest_response(&pkt, src_ip, self_instance_id, now_ms);
         for ev in events {
             discovery_shared.apply_mdns_event_checked(ev, Some(seen_discovery_gen));
         }

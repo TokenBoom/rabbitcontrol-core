@@ -578,7 +578,8 @@ fn tier1_lan_auth_reject_mtls_p2p_only_and_post_challenge_never_fallback_to_rela
         );
     }
 
-    // 场景 C：mTLS 证书校验失败绝不回退中继。
+    // 场景 C1（#22）：LAN 候选对端返回伪造/不信任证书时，严格 fail-closed 拒绝该 LAN 连接，
+    // 但不得将其视为全局 fatal_mtls 去 DoS 后续经过服务端鉴权与强制 mTLS 的 P2P / Tier 3 Relay。
     {
         let mut client_ca = TestCa::new("ClientTrustedCA");
         let (c_cert, c_key) = client_ca.issue_device("u1", "100000010");
@@ -636,18 +637,60 @@ fn tier1_lan_auth_reject_mtls_p2p_only_and_post_challenge_never_fallback_to_rela
             }),
             ..UiSessionConfig::default()
         });
-        let (reason, recoverable) = wait_session_end(session);
+        let (reason, _recoverable) = wait_session_end(session);
         spy_stop.store(true, Ordering::Release);
         let _ = spy_jh.join();
         let _ = lan_jh.join();
-        assert!(!recoverable, "mTLS failure must be fatal: {reason}");
+        assert!(
+            touched.load(Ordering::SeqCst),
+            "rogue LAN peer cert must fail-closed on LAN without DoSing authenticated Tier 3 mTLS relay (reason: {reason})"
+        );
+    }
+
+    // 场景 C2：本端 mTLS 证书配置缺失/损坏（不可被远端伪造）仍立即 fatal_mtls，绝不触碰 Tier 3 Relay。
+    {
+        let (spy_addr, touched, spy_stop, spy_jh) = spawn_spy_relay();
+        let broken_bundle = SessionMtlsBundle {
+            ca_cert_pem: String::new(),
+            cert_pem: String::new(),
+            key_pem: String::new(),
+            local_user_id: "u1".to_string(),
+            expected_peer_device_id: Some("200000020".to_string()),
+            expected_peer_user_id: None,
+        };
+        let session = SessionHandle::spawn(UiSessionConfig {
+            connect_addr: "127.0.0.1:1".parse().unwrap(),
+            lan_direct_addr: Some("127.0.0.1:1".parse().unwrap()),
+            encrypt_connection: true,
+            mtls_config: Some(broken_bundle),
+            width: 640,
+            height: 360,
+            fps: 30,
+            bitrate_bps: 2_000_000,
+            connection_mode: ConnectionMode::Auto,
+            relay_grant: Some(ConnectGrant {
+                session_id: "sess-local-mtls-broken".to_string(),
+                relay_addr: spy_addr.to_string(),
+                relay_token: "unused".to_string(),
+                target_id: "200000020".to_string(),
+                ..ConnectGrant::default()
+            }),
+            ..UiSessionConfig::default()
+        });
+        let (reason, recoverable) = wait_session_end(session);
+        spy_stop.store(true, Ordering::Release);
+        let _ = spy_jh.join();
+        assert!(
+            !recoverable,
+            "local mTLS config error must be fatal: {reason}"
+        );
         assert!(
             reason.contains("mTLS") || reason.contains("证书"),
             "expected mTLS error message, got: {reason}"
         );
         assert!(
             !touched.load(Ordering::SeqCst),
-            "mTLS certificate verification failure must never fall back to Tier 3 relay"
+            "local mTLS config error must never fall back to Tier 3 relay"
         );
     }
 

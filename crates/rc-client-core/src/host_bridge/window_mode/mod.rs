@@ -37,14 +37,7 @@ use crate::window_platform::{
 use self::platform_ops::{PlatformOpsReq, WindowPlatformOpsWorker};
 
 #[cfg(test)]
-pub(in crate::host_bridge) type TestWindowCaptureFactory = Arc<
-    dyn Fn(
-            u32,
-            &rc_pipeline::WindowCaptureConfig,
-        ) -> rc_types::Result<Box<dyn rc_capture::CaptureBackend>>
-        + Send
-        + Sync,
->;
+pub(in crate::host_bridge) use super::tests::hooks::TestWindowCaptureFactory;
 
 /// 迁窗至虚拟屏后救回主屏等待 WindowServer 完成重排的短等时长（100ms）。
 pub(in crate::host_bridge) const VIRTUAL_DISPLAY_RESCUE_WAIT: Duration = Duration::from_millis(100);
@@ -210,7 +203,8 @@ pub(in crate::host_bridge) struct HostWindowModeState {
     pub(super) last_tracked_audio_pids: Vec<u32>,
 
     #[cfg(test)]
-    pub(super) capture_factory: Option<TestWindowCaptureFactory>,
+    pub(in crate::host_bridge) capture_factory:
+        Option<super::tests::hooks::TestWindowCaptureFactory>,
 }
 
 impl HostWindowModeState {
@@ -225,18 +219,15 @@ impl HostWindowModeState {
             allow_file_transfer,
             initial_watch_only,
             window_platform_hooks(),
-            #[cfg(test)]
-            None,
         )
     }
 
-    /// 使用显式注入的平台钩子（与可选测试采集工厂）构造会话级窗口模式状态。
+    /// 使用显式注入的平台钩子构造会话级窗口模式状态。
     pub(in crate::host_bridge) fn with_hooks(
         window_mode_allowed: bool,
         allow_file_transfer: bool,
         initial_watch_only: bool,
         hooks: Option<Arc<dyn WindowPlatformHooks>>,
-        #[cfg(test)] capture_factory: Option<TestWindowCaptureFactory>,
     ) -> Self {
         let effective_caps = compute_host_window_caps(window_mode_allowed, hooks.as_deref());
         let drop_allowed =
@@ -297,7 +288,7 @@ impl HostWindowModeState {
             last_reconciled_system_mute_target: false,
             last_tracked_audio_pids: Vec::new(),
             #[cfg(test)]
-            capture_factory,
+            capture_factory: None,
         }
     }
 

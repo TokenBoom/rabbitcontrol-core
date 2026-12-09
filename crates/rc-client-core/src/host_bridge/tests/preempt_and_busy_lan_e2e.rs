@@ -14,9 +14,10 @@ fn host_bridge_force_disconnect_and_busy_lan_rejection_e2e() {
     let (stop_sig_tx, stop_sig_rx) = mpsc::channel::<()>();
 
     let srv_jh = thread::spawn(move || {
-        let (mut conn, _) = listener.accept().expect("accept signal");
-        conn.set_read_timeout(Some(Duration::from_millis(50)))
+        let (tcp, _) = listener.accept().expect("accept signal");
+        tcp.set_read_timeout(Some(Duration::from_secs(3)))
             .expect("set read timeout");
+        let mut conn = crate::test_pki::wrap_server_tls(tcp);
         let reg = read_mock_signal_frame(&mut conn);
         assert_eq!(reg["type"], "register");
         write_mock_signal_frame(
@@ -29,6 +30,9 @@ fn host_bridge_force_disconnect_and_busy_lan_rejection_e2e() {
                 "relay_addr": "127.0.0.1:21117",
             }),
         );
+        conn.sock
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("set short read timeout");
 
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
@@ -84,7 +88,8 @@ fn host_bridge_force_disconnect_and_busy_lan_rejection_e2e() {
         signal_port: signal_addr.port(),
         relay_port: 21117,
         api_port: 21118,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: Some(crate::test_pki::shared_pki().ca_pem.clone()),
         ..ServerConfig::default()
     };
     let sig = crate::signal_client::SignalClientHandle::spawn(

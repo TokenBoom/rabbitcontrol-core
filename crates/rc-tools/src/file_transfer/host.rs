@@ -6,11 +6,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use super::fs_ops::{
-    create_local_dir, default_home_dir, delete_local_path, expand_tilde, list_local_dir,
-    open_regular_file_safe, part_file_path, read_retry_eintr, rename_local_path,
-    validate_single_name,
+    commit_part_file, conflict_exists_error, create_local_dir, default_home_dir, delete_local_path,
+    expand_tilde, list_local_dir, open_regular_file_safe, part_file_path, read_retry_eintr,
+    rename_local_path, validate_single_name,
 };
-use super::wire::{FileWireMsg, FILE_CHUNK_SIZE, FRAME_KIND_DOWNLOAD_CHUNK};
+use super::wire::{ConflictPolicy, FileWireMsg, FILE_CHUNK_SIZE, FRAME_KIND_DOWNLOAD_CHUNK};
 
 /// 主机端允许的最大并发上传或并发下载任务数。
 const MAX_CONCURRENT_HOST_TRANSFERS: usize = 16;
@@ -21,7 +21,9 @@ pub const MAX_FILE_HOST_OUTGOING_FRAMES: usize = 64;
 struct HostActiveUpload {
     file: File,
     part_path: PathBuf,
-    final_path: PathBuf,
+    final_dir: PathBuf,
+    desired_name: String,
+    conflict_policy: ConflictPolicy,
     total_bytes: u64,
     received_bytes: u64,
 }
@@ -203,8 +205,9 @@ impl FileHostEngine {
                 remote_dir,
                 file_name,
                 total_bytes,
+                conflict_policy,
             } => {
-                self.handle_upload_start(id, &remote_dir, &file_name, total_bytes);
+                self.handle_upload_start(id, &remote_dir, &file_name, total_bytes, conflict_policy);
             }
             FileWireMsg::UploadChunk { id, offset, data } => {
                 self.handle_upload_chunk(id, offset, &data);
@@ -237,6 +240,7 @@ impl FileHostEngine {
         remote_dir: &str,
         file_name: &str,
         total_bytes: u64,
+        conflict_policy: ConflictPolicy,
     ) {
         if self.uploads.len() >= MAX_CONCURRENT_HOST_TRANSFERS {
             self.enqueue_critical(&FileWireMsg::UploadAck {
@@ -321,8 +325,17 @@ impl FileHostEngine {
             }
         };
 
-        let part_path = part_file_path(&canonical_dir, id);
         let final_path = canonical_dir.join(valid_name);
+        if conflict_policy == ConflictPolicy::Fail && fs::symlink_metadata(&final_path).is_ok() {
+            self.enqueue_critical(&FileWireMsg::UploadAck {
+                id,
+                ok: false,
+                error: Some(conflict_exists_error(valid_name)),
+            });
+            return;
+        }
+
+        let part_path = part_file_path(&canonical_dir, id);
         let file = match OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -344,7 +357,9 @@ impl FileHostEngine {
             HostActiveUpload {
                 file,
                 part_path,
-                final_path,
+                final_dir: canonical_dir,
+                desired_name: valid_name.to_string(),
+                conflict_policy,
                 total_bytes,
                 received_bytes: 0,
             },
@@ -389,6 +404,7 @@ impl FileHostEngine {
                 id,
                 ok: false,
                 error: Some(err),
+                final_name: None,
             });
         }
     }
@@ -399,6 +415,7 @@ impl FileHostEngine {
                 id,
                 ok: false,
                 error: Some("upload session not found".to_string()),
+                final_name: None,
             });
             return;
         };
@@ -413,6 +430,7 @@ impl FileHostEngine {
                     "incomplete upload: received {} of {} bytes",
                     up.received_bytes, up.total_bytes
                 )),
+                final_name: None,
             });
             return;
         }
@@ -424,6 +442,7 @@ impl FileHostEngine {
                 id,
                 ok: false,
                 error: Some(format!("sync temp file failed: {e}")),
+                final_name: None,
             });
             return;
         }
@@ -439,24 +458,34 @@ impl FileHostEngine {
                 id,
                 ok: false,
                 error: Some("upload cancelled before atomic rename".to_string()),
+                final_name: None,
             });
             return;
         }
 
-        if let Err(e) = fs::rename(&up.part_path, &up.final_path) {
-            let _ = fs::remove_file(&up.part_path);
-            self.enqueue_critical(&FileWireMsg::UploadDone {
-                id,
-                ok: false,
-                error: Some(format!("atomic rename failed: {e}")),
-            });
-            return;
-        }
+        let resolved_name = match commit_part_file(
+            &up.part_path,
+            &up.final_dir,
+            &up.desired_name,
+            up.conflict_policy,
+        ) {
+            Ok((name, _)) => name,
+            Err(err) => {
+                self.enqueue_critical(&FileWireMsg::UploadDone {
+                    id,
+                    ok: false,
+                    error: Some(err),
+                    final_name: None,
+                });
+                return;
+            }
+        };
 
         self.enqueue_critical(&FileWireMsg::UploadDone {
             id,
             ok: true,
             error: None,
+            final_name: Some(resolved_name),
         });
     }
 

@@ -206,7 +206,8 @@ fn my_device_info_allow_remote_control_serde_and_patch_request() {
             .unwrap(),
         )
     });
-    let client = AuthHttpClient::new("127.0.0.1", server.port, false, None).unwrap();
+    let ca_pem = crate::test_pki::shared_pki().ca_pem.clone();
+    let client = AuthHttpClient::new("127.0.0.1", server.port, true, Some(ca_pem)).unwrap();
     let updated = client
         .set_device_allow_remote_control("acc-patch-test", "604 928 235", true)
         .expect("set_device_allow_remote_control must succeed");
@@ -452,7 +453,8 @@ fn hardware_info_wire_compat_in_requests_and_my_devices() {
     };
     hw_guard.set(Some(hw));
 
-    let client = AuthHttpClient::new("127.0.0.1", server.port, false, None).unwrap();
+    let ca_pem = crate::test_pki::shared_pki().ca_pem.clone();
+    let client = AuthHttpClient::new("127.0.0.1", server.port, true, Some(ca_pem)).unwrap();
     let reg_resp = client
         .register(&RegisterRequest {
             email: "alice@example.com".into(),
@@ -515,7 +517,8 @@ fn hardware_info_wire_compat_in_requests_and_my_devices() {
         enabled: true,
         server_host: "127.0.0.1".into(),
         api_port: server.port,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: Some(crate::test_pki::shared_pki().ca_pem.clone()),
         device_key: "d".repeat(64),
         ..ServerConfig::default()
     };
@@ -751,5 +754,73 @@ fn resolve_cert_expiry_validates_device_cert_pem() {
     assert_eq!(
         rfc3339,
         super::super::tls_wire::parse_rfc3339_unix_sec("2026-12-16T00:00:00Z").unwrap()
+    );
+}
+
+#[test]
+fn anchored_endpoints_fail_closed_before_tcp_dial_when_ca_cert_missing() {
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepted = Arc::new(AtomicBool::new(false));
+    let accepted_bg = Arc::clone(&accepted);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let jh = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Acquire) {
+            if listener.accept().is_ok() {
+                accepted_bg.store(true, Ordering::Release);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    // 1) AuthHttpClient::new(..., true, None) 在锚定接口上必须直接 fail-closed 且不拨号 TCP
+    let client_direct = AuthHttpClient::new("127.0.0.1", port, true, None).unwrap();
+    assert!(matches!(
+        client_direct.fetch_auth_config(),
+        Err(AuthClientError::Tls(_))
+    ));
+    assert!(matches!(
+        client_direct.login(&LoginRequest {
+            email: "a@example.com".to_string(),
+            password: "secret".to_string(),
+            device_key: None,
+            hostname: None,
+            os: None,
+            app_version: None,
+            arch: None,
+            device_pubkey: None,
+        }),
+        Err(AuthClientError::Tls(_))
+    ));
+
+    // 2) AuthHttpClient::from_server_config(&cfg_without_ca) 同样 fail-closed 且不拨号 TCP
+    let cfg_no_ca = ServerConfig {
+        enabled: true,
+        server_host: "127.0.0.1".to_string(),
+        api_port: port,
+        use_https: true,
+        ca_cert_pem: None,
+        ..ServerConfig::default()
+    };
+    let client_from_cfg = AuthHttpClient::from_server_config(&cfg_no_ca).unwrap();
+    assert!(matches!(
+        client_from_cfg.refresh("ref-tok"),
+        Err(AuthClientError::Tls(_))
+    ));
+
+    stop.store(true, Ordering::Release);
+    let _ = jh.join();
+    assert!(
+        !accepted.load(Ordering::Acquire),
+        "anchored AuthHttpClient endpoints without ca_cert_pem must fail closed BEFORE dialing TCP"
     );
 }

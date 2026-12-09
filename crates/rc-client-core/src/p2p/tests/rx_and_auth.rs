@@ -8,7 +8,7 @@ fn peek_from_preserves_peer_quic_initial_packet_in_kernel_buffer() {
     let junk_sock = UdpSocket::bind("127.0.0.1:0").expect("bind unknown junk");
 
     let session_id = "peek-preserve-quic-initial";
-    let session_hash = derive_session_hash(session_id);
+    let session_hash = derive_session_hash_v2(session_id);
     let host_addr = SocketAddr::from(([127, 0, 0, 1], host_port));
 
     // 构造合成 QUIC Initial 长包头载荷（非 RCP2 魔数）。
@@ -23,22 +23,26 @@ fn peek_from_preserves_peer_quic_initial_packet_in_kernel_buffer() {
         // 先从未知来源发一条非 RCP2 杂散包，验证不会误触发或卡死。
         let _ = junk_sock.send_to(b"random-noise-from-stranger", host_addr);
 
-        // 等待 Host 绑定并开始发送 Probe 后，发一条 Client Probe 触发 Host 确认对端。
+        // 等待 Host 绑定并开始发送 Probe 后，发一条合法 RCP2 v2 Client Probe 触发 Host 确认对端。
         let mut buf = [0u8; 256];
         let _ = peer_sock.recv_from(&mut buf).expect("recv host probe");
-        let probe = encode_punch_packet(&PunchPacket {
-            version: PUNCH_VERSION,
-            role: P2pRole::Client,
-            ack: false,
+        let client_nonce = [7u8; 8];
+        let probe = encode_punch_packet_v2(
+            P2pRole::Client,
+            false,
             session_hash,
-            nonce: [7; 6],
-        });
+            client_nonce,
+            [0u8; 8],
+            &TEST_PUNCH_SECRET,
+        );
         peer_sock.send_to(&probe, host_addr).unwrap();
 
         // 收到 Host 回复的 Ack 后，模拟对端 Ack 丢失但直接切入 QUIC 发出 Initial。
         let (n, _) = peer_sock.recv_from(&mut buf).expect("recv host ack");
-        let pkt = decode_punch_packet(&buf[..n]).expect("valid host ack");
-        assert!(pkt.ack, "host must reply with ack=true");
+        let pkt = decode_and_verify_punch_packet_v2(&buf[..n], &TEST_PUNCH_SECRET)
+            .expect("valid host v2 ack");
+        assert_eq!(pkt.flags & PUNCH_V2_FLAG_ACK, PUNCH_V2_FLAG_ACK);
+        assert_eq!(pkt.echo_nonce, client_nonce);
         peer_sock.send_to(&fake_quic_initial, host_addr).unwrap();
     });
 
@@ -47,6 +51,7 @@ fn peek_from_preserves_peer_quic_initial_packet_in_kernel_buffer() {
         peer_public_addr: Some(peer_addr.to_string()),
         peer_lan_addrs: Vec::new(),
         local_udp_port: Some(host_port),
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         ..Default::default()
     };
     let cancel = AtomicBool::new(false);
@@ -79,14 +84,15 @@ fn one_way_probe_without_ack_does_not_false_positive_confirm() {
     let host_addr = SocketAddr::from(([127, 0, 0, 1], host_port));
 
     let session_id = "one-way-probe-no-ack";
-    let session_hash = derive_session_hash(session_id);
-    let probe = encode_punch_packet(&PunchPacket {
-        version: PUNCH_VERSION,
-        role: P2pRole::Client,
-        ack: false,
+    let session_hash = derive_session_hash_v2(session_id);
+    let probe = encode_punch_packet_v2(
+        P2pRole::Client,
+        false,
         session_hash,
-        nonce: [3; 6],
-    });
+        [3u8; 8],
+        [0u8; 8],
+        &TEST_PUNCH_SECRET,
+    );
 
     // 模拟单向链路：对端不断发送 Probe（ack=false），永远不发 Ack 也不发 QUIC Initial。
     let stop_sender = Arc::new(AtomicBool::new(false));
@@ -103,6 +109,7 @@ fn one_way_probe_without_ack_does_not_false_positive_confirm() {
         peer_public_addr: Some(peer_addr.to_string()),
         peer_lan_addrs: Vec::new(),
         local_udp_port: Some(host_port),
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         ..Default::default()
     };
     let cancel = AtomicBool::new(false);
@@ -160,23 +167,26 @@ fn drain_punch_rx_continues_across_transient_errors_and_caps_spin() {
         }
     }
 
-    let session_hash = derive_session_hash("sess-transient");
+    let session_hash = derive_session_hash_v2("sess-transient");
+    let local_nonce = [8u8; 8];
+    let peer_nonce = [7u8; 8];
     let peer_addr: SocketAddr = "198.51.100.77:55555".parse().unwrap();
-    let target_canons: HashSet<SocketAddr> = [peer_addr].into_iter().collect();
-    let peer_ack = encode_punch_packet(&PunchPacket {
-        version: PUNCH_VERSION,
-        role: P2pRole::Client,
-        ack: true,
+    let peer_ack = encode_punch_packet_v2(
+        P2pRole::Client,
+        true,
         session_hash,
-        nonce: [7u8; 6],
-    });
-    let local_ack = encode_punch_packet(&PunchPacket {
-        version: PUNCH_VERSION,
-        role: P2pRole::Host,
-        ack: true,
+        peer_nonce,
+        local_nonce,
+        &TEST_PUNCH_SECRET,
+    );
+    let local_probe = encode_punch_packet_v2(
+        P2pRole::Host,
+        false,
         session_hash,
-        nonce: [8u8; 6],
-    });
+        local_nonce,
+        [0u8; 8],
+        &TEST_PUNCH_SECRET,
+    );
 
     // 1) Interrupted + ConnectionReset + ConnectionRefused (< 64) 后立即继续排空并命中对端 ACK 包
     let mut recv_buf = [0u8; 128];
@@ -196,10 +206,12 @@ fn drain_punch_rx_continues_across_transient_errors_and_caps_spin() {
         sent: 0,
         peeks: 0,
     };
-    let mut auth1 = PunchAuthMode::V1 {
+    let mut auth1 = PunchAuthMode {
+        role: P2pRole::Host,
+        secret: TEST_PUNCH_SECRET,
         session_hash,
-        probe_pkt: local_ack,
-        ack_pkt: local_ack,
+        local_sender_nonce: local_nonce,
+        probe_pkt: local_probe,
         rate_limiter: AckRateLimiter::default(),
     };
     let mut peer_nonce1 = None;
@@ -209,8 +221,6 @@ fn drain_punch_rx_continues_across_transient_errors_and_caps_spin() {
         false,
         &mut auth1,
         P2pRole::Client,
-        P2pRole::Host,
-        &target_canons,
         &mut confirmed_peer,
         &mut peer_nonce1,
         &mut valid_rx1,
@@ -238,8 +248,6 @@ fn drain_punch_rx_continues_across_transient_errors_and_caps_spin() {
         false,
         &mut auth1,
         P2pRole::Client,
-        P2pRole::Host,
-        &target_canons,
         &mut confirmed_peer2,
         &mut peer_nonce2,
         &mut valid_rx2,
@@ -264,8 +272,6 @@ fn drain_punch_rx_continues_across_transient_errors_and_caps_spin() {
         false,
         &mut auth1,
         P2pRole::Client,
-        P2pRole::Host,
-        &target_canons,
         &mut confirmed_peer3,
         &mut peer_nonce3,
         &mut valid_rx3,
@@ -274,31 +280,52 @@ fn drain_punch_rx_continues_across_transient_errors_and_caps_spin() {
     .unwrap_err();
     assert!(err.contains("P2P UDP 打洞读取失败"));
 
-    // 4) ConnectionReset 后由 recv_from 返回来自已知对端的非 RCP2（如 QUIC Initial）报文也必须返回 Ready
-    let mut confirmed_peer4 = None;
-    let mut peer_nonce4 = None;
-    let mut valid_rx4 = 0u32;
+    // 4a) #27 安全红线：未确认对端（confirmed_peer == None）时，即使来自候选 peer_addr 的非 RCP2 报文也必须丢弃，不得误判 Ready！
+    let mut confirmed_peer4a = None;
+    let mut peer_nonce4a = None;
+    let mut valid_rx4a = 0u32;
     let quic_initial_like = b"\xc0\x00\x00\x00\x01QUIC-INITIAL".to_vec();
-    let mut fake4 = FakePunchSocket {
+    let mut fake4a = FakePunchSocket {
+        peek_results: VecDeque::from([Err(io::Error::from(ErrorKind::ConnectionReset))]),
+        recv_results: VecDeque::from([Ok((quic_initial_like.clone(), peer_addr))]),
+        sent: 0,
+        peeks: 0,
+    };
+    let res4a = drain_punch_rx(
+        &mut recv_buf,
+        false,
+        &mut auth1,
+        P2pRole::Client,
+        &mut confirmed_peer4a,
+        &mut peer_nonce4a,
+        &mut valid_rx4a,
+        &mut fake4a,
+    )
+    .expect("unconfirmed non-RCP2 packet must be ignored");
+    assert_eq!(res4a, DrainOutcome::Continue);
+
+    // 4b) 已确认对端（confirmed_peer == Some(peer_addr)）时，ConnectionReset 后由 recv_from 返回非 RCP2（QUIC Initial）正常返回 Ready
+    let mut confirmed_peer4b = Some(peer_addr);
+    let mut peer_nonce4b = Some(peer_nonce);
+    let mut valid_rx4b = 1u32;
+    let mut fake4b = FakePunchSocket {
         peek_results: VecDeque::from([Err(io::Error::from(ErrorKind::ConnectionReset))]),
         recv_results: VecDeque::from([Ok((quic_initial_like, peer_addr))]),
         sent: 0,
         peeks: 0,
     };
-    let res4 = drain_punch_rx(
+    let res4b = drain_punch_rx(
         &mut recv_buf,
         false,
         &mut auth1,
         P2pRole::Client,
-        P2pRole::Host,
-        &target_canons,
-        &mut confirmed_peer4,
-        &mut peer_nonce4,
-        &mut valid_rx4,
-        &mut fake4,
+        &mut confirmed_peer4b,
+        &mut peer_nonce4b,
+        &mut valid_rx4b,
+        &mut fake4b,
     )
-    .expect("non-RCP2 packet from target peer via recv_from after ConnectionReset must succeed");
-    assert_eq!(res4, DrainOutcome::Ready(peer_addr));
+    .expect("non-RCP2 packet from confirmed peer via recv_from after ConnectionReset must succeed");
+    assert_eq!(res4b, DrainOutcome::Ready(peer_addr));
 
     // 5) ConnectionReset 清错路径中若 recv_from 返回非瞬态硬错误，不得吞错而应立即向上返回 Err
     let mut confirmed_peer5 = None;
@@ -315,8 +342,6 @@ fn drain_punch_rx_continues_across_transient_errors_and_caps_spin() {
         false,
         &mut auth1,
         P2pRole::Client,
-        P2pRole::Host,
-        &target_canons,
         &mut confirmed_peer5,
         &mut peer_nonce5,
         &mut valid_rx5,
@@ -352,6 +377,7 @@ fn phase2_predicted_port_ignores_stray_non_rcp2_datagram_without_hijack() {
         self_nat_type: NatType::ConeVerified,
         peer_nat_type: NatType::ApdmSeq,
         peer_nat_port_delta: Some(3),
+        punch_secret: Some(TEST_PUNCH_SECRET_HEX.to_string()),
         ..Default::default()
     };
     let cancel = AtomicBool::new(false);
@@ -412,9 +438,8 @@ fn rcp2_v2_auth_failures_silent_drop_echo_nonce_and_1x_rate_limit() {
     let local_nonce = [0x11u8; 8];
     let peer_nonce = [0x22u8; 8];
     let peer_addr: SocketAddr = "198.51.100.44:50000".parse().unwrap();
-    let target_canons: HashSet<SocketAddr> = [peer_addr].into_iter().collect();
 
-    let mut auth = PunchAuthMode::V2 {
+    let mut auth = PunchAuthMode {
         role: P2pRole::Host,
         secret,
         session_hash: sh,
@@ -423,8 +448,8 @@ fn rcp2_v2_auth_failures_silent_drop_echo_nonce_and_1x_rate_limit() {
         rate_limiter: AckRateLimiter::default(),
     };
 
-    // 1) 伪造 MAC、错误 session_hash、同侧 role、错误 echo_nonce 的 Ack 均必须静默丢弃且零回包，
-    //    即使来自 target_canons 也不得误判为 QUIC Initial Ready。
+    // 1) 伪造 MAC、错误 session_hash、同侧 role、错误 echo_nonce 的 Ack 以及旧版 29B RCP2 v1 包均必须静默丢弃且零回包，
+    //    且旧版 v1 包必须计入 rx_bad_hmac 遥测。
     let bad_mac = encode_punch_packet_v2(
         P2pRole::Client,
         false,
@@ -444,42 +469,53 @@ fn rcp2_v2_auth_failures_silent_drop_echo_nonce_and_1x_rate_limit() {
     let same_role = encode_punch_packet_v2(P2pRole::Host, false, sh, peer_nonce, [0u8; 8], &secret);
     let wrong_echo_ack =
         encode_punch_packet_v2(P2pRole::Client, true, sh, peer_nonce, [0x99u8; 8], &secret);
+    let mut legacy_v1_pkt = [0u8; 29];
+    legacy_v1_pkt[0..4].copy_from_slice(PUNCH_MAGIC);
+    legacy_v1_pkt[4] = 1;
+    legacy_v1_pkt[5] = P2pRole::Client as u8;
 
     let mut recv_buf = [0u8; 128];
     let mut confirmed_peer = None;
     let mut peer_sender_nonce = None;
     let mut valid_rx = 0u32;
+    let mut telemetry = PunchTelemetry::default();
     let mut sock_bad = CaptureSocket {
         peek_results: VecDeque::from([
             Ok((bad_mac.to_vec(), peer_addr)),
             Ok((bad_sh.to_vec(), peer_addr)),
             Ok((same_role.to_vec(), peer_addr)),
             Ok((wrong_echo_ack.to_vec(), peer_addr)),
+            Ok((legacy_v1_pkt.to_vec(), peer_addr)),
         ]),
         recv_results: VecDeque::from([
             Ok((bad_mac.to_vec(), peer_addr)),
             Ok((bad_sh.to_vec(), peer_addr)),
             Ok((same_role.to_vec(), peer_addr)),
             Ok((wrong_echo_ack.to_vec(), peer_addr)),
+            Ok((legacy_v1_pkt.to_vec(), peer_addr)),
         ]),
         sent_packets: Vec::new(),
     };
-    let out_bad = drain_punch_rx(
+    let out_bad = drain_punch_rx_with_telemetry(
         &mut recv_buf,
         false,
         &mut auth,
         P2pRole::Client,
-        P2pRole::Host,
-        &target_canons,
         &mut confirmed_peer,
         &mut peer_sender_nonce,
         &mut valid_rx,
+        None,
+        Some(&mut telemetry),
         &mut sock_bad,
     )
     .unwrap();
     assert_eq!(out_bad, DrainOutcome::Continue);
     assert!(confirmed_peer.is_none());
     assert_eq!(valid_rx, 0);
+    assert_eq!(
+        telemetry.rx_bad_hmac, 2,
+        "bad MAC + legacy 29B v1 packet must both increment rx_bad_hmac"
+    );
     assert!(
         sock_bad.sent_packets.is_empty(),
         "invalid packets must yield zero replies"
@@ -503,8 +539,6 @@ fn rcp2_v2_auth_failures_silent_drop_echo_nonce_and_1x_rate_limit() {
         false,
         &mut auth,
         P2pRole::Client,
-        P2pRole::Host,
-        &target_canons,
         &mut confirmed_peer,
         &mut peer_sender_nonce,
         &mut valid_rx,
@@ -542,8 +576,6 @@ fn rcp2_v2_auth_failures_silent_drop_echo_nonce_and_1x_rate_limit() {
         false,
         &mut auth,
         P2pRole::Client,
-        P2pRole::Host,
-        &target_canons,
         &mut confirmed_peer,
         &mut peer_sender_nonce,
         &mut valid_rx,
@@ -576,8 +608,6 @@ fn rcp2_v2_auth_failures_silent_drop_echo_nonce_and_1x_rate_limit() {
         false,
         &mut auth,
         P2pRole::Client,
-        P2pRole::Host,
-        &target_canons,
         &mut unconfirmed_peer,
         &mut unconfirmed_nonce,
         &mut unconfirmed_rx,
@@ -611,8 +641,6 @@ fn rcp2_v2_auth_failures_silent_drop_echo_nonce_and_1x_rate_limit() {
         false,
         &mut auth,
         P2pRole::Client,
-        P2pRole::Host,
-        &target_canons,
         &mut confirmed_peer,
         &mut peer_sender_nonce,
         &mut valid_rx,
@@ -637,12 +665,12 @@ fn rcp2_v2_auth_failures_silent_drop_echo_nonce_and_1x_rate_limit() {
 }
 
 #[test]
-fn rcp2_v2_punch_udp_pair_localhost_and_v1_fallback_on_invalid_secret() {
+fn rcp2_v2_punch_udp_pair_localhost_and_rejects_missing_or_invalid_secret() {
     let host_port = reserve_ephemeral_udp_port();
     let client_port = reserve_ephemeral_udp_port();
     assert_ne!(host_port, client_port);
 
-    let secret = "0123456789abcdef0123456789abcdef".to_string();
+    let secret = TEST_PUNCH_SECRET_HEX.to_string();
     let host_cand = P2pCandidates {
         session_id: "rcp2-v2-e2e".to_string(),
         peer_public_addr: Some(format!("127.0.0.1:{client_port}")),
@@ -679,48 +707,35 @@ fn rcp2_v2_punch_udp_pair_localhost_and_v1_fallback_on_invalid_secret() {
     drop(c_sock);
     drop(h_sock);
 
-    // punch_secret 非法时平滑回退 RCP2 v1 (29B) 并成功打洞
-    let host_port2 = reserve_ephemeral_udp_port();
-    let client_port2 = reserve_ephemeral_udp_port();
-    let host_fallback = P2pCandidates {
-        session_id: "rcp2-v1-fallback".to_string(),
-        peer_public_addr: Some(format!("127.0.0.1:{client_port2}")),
-        local_udp_port: Some(host_port2),
-        punch_secret: Some("invalid-not-32-hex".to_string()),
-        ..Default::default()
-    };
-    let client_fallback = P2pCandidates {
-        session_id: "rcp2-v1-fallback".to_string(),
-        peer_public_addr: Some(format!("127.0.0.1:{host_port2}")),
-        local_udp_port: Some(client_port2),
-        punch_secret: None,
-        ..Default::default()
-    };
-    let cancel2 = Arc::new(AtomicBool::new(false));
-    let cancel2_c = Arc::clone(&cancel2);
-    let h_jh2 = thread::spawn(move || {
-        punch_udp_pair(
-            P2pRole::Host,
-            &host_fallback,
-            DEFAULT_PUNCH_TIMEOUT,
-            &cancel2,
-        )
-    });
-    punch_udp_pair(
-        P2pRole::Client,
-        &client_fallback,
-        DEFAULT_PUNCH_TIMEOUT,
-        &cancel2_c,
-    )
-    .expect("invalid/missing punch_secret must smoothly fallback to v1");
-    h_jh2
-        .join()
-        .unwrap()
-        .expect("host v1 fallback must succeed");
+    // #27: punch_secret 缺失或非法必须 0ms 快速失败（早于 start_after_ms 500ms 与套接字绑定），返回 AuthOrSessionMismatch。
+    let cancel2 = AtomicBool::new(false);
+    for bad_secret in [None, Some("invalid-not-32-hex".to_string())] {
+        let bad_cand = P2pCandidates {
+            session_id: "rcp2-reject-no-v1".to_string(),
+            peer_public_addr: Some("127.0.0.1:50000".to_string()),
+            punch_secret: bad_secret,
+            start_after_ms: Some(500),
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        let failure =
+            punch_udp_pair_diagnosed(P2pRole::Host, &bad_cand, DEFAULT_PUNCH_TIMEOUT, &cancel2)
+                .expect_err("missing/invalid punch_secret must fail closed without v1 fallback");
+        assert_eq!(
+            failure.cause,
+            crate::debug_log::P2pFailCause::AuthOrSessionMismatch
+        );
+        assert_eq!(failure.telemetry.actual_port, 0);
+        assert!(
+            t0.elapsed() < Duration::from_millis(100),
+            "secret validation must fail before start_after_ms/socket bind, took {:?}",
+            t0.elapsed()
+        );
+    }
 }
 
 #[test]
-fn ack_rate_limiter_blocks_alternating_aux_ping_pong_v1_v2_and_caps_rx_drain_per_tick() {
+fn ack_rate_limiter_blocks_alternating_aux_ping_pong_v2_and_caps_rx_drain_per_tick() {
     struct FloodSocket {
         peek_results: VecDeque<(Vec<u8>, SocketAddr)>,
         recv_results: VecDeque<(Vec<u8>, SocketAddr)>,
@@ -757,13 +772,12 @@ fn ack_rate_limiter_blocks_alternating_aux_ping_pong_v1_v2_and_caps_rx_drain_per
 
     let peer_a: SocketAddr = "198.51.100.44:50001".parse().unwrap();
     let peer_b: SocketAddr = "198.51.100.44:50002".parse().unwrap();
-    let target_canons: HashSet<SocketAddr> = [peer_a, peer_b].into_iter().collect();
 
     // 1) RCP2 v2：对端两个辅助端口 A/B 交替发送 10 轮 Probe（20 帧），每个端口 20ms 内最多回 1 次突发（共 2 * IMMEDIATE_ACK_BURST）
     let secret = [0x55u8; 16];
     let sh_v2 = derive_session_hash_v2("sess-ping-pong-v2");
     let local_nonce = [0x11u8; 8];
-    let mut auth_v2 = PunchAuthMode::V2 {
+    let mut auth_v2 = PunchAuthMode {
         role: P2pRole::Host,
         secret,
         session_hash: sh_v2,
@@ -815,8 +829,6 @@ fn ack_rate_limiter_blocks_alternating_aux_ping_pong_v1_v2_and_caps_rx_drain_per
             false,
             &mut auth_v2,
             P2pRole::Client,
-            P2pRole::Host,
-            &target_canons,
             &mut confirmed_v2,
             &mut peer_nonce_v2,
             &mut valid_rx_v2,
@@ -832,66 +844,7 @@ fn ack_rate_limiter_blocks_alternating_aux_ping_pong_v1_v2_and_caps_rx_drain_per
         "alternating peer aux sockets must NOT bypass 20ms AckRateLimiter in RCP2 v2"
     );
 
-    // 2) RCP2 v1：同样受 20ms AckRateLimiter 约束，对端交替 A/B 10 轮仅各回复 1 次突发
-    let sh_v1 = derive_session_hash("sess-ping-pong-v1");
-    let local_ack_v1 = encode_punch_packet(&PunchPacket {
-        version: PUNCH_VERSION,
-        role: P2pRole::Host,
-        ack: true,
-        session_hash: sh_v1,
-        nonce: [1u8; 6],
-    });
-    let mut auth_v1 = PunchAuthMode::V1 {
-        session_hash: sh_v1,
-        probe_pkt: local_ack_v1,
-        ack_pkt: local_ack_v1,
-        rate_limiter: AckRateLimiter::default(),
-    };
-    let probe_v1 = encode_punch_packet(&PunchPacket {
-        version: PUNCH_VERSION,
-        role: P2pRole::Client,
-        ack: false,
-        session_hash: sh_v1,
-        nonce: [2u8; 6],
-    });
-    let mut q_v1 = VecDeque::new();
-    for _ in 0..10 {
-        q_v1.push_back((probe_v1.to_vec(), peer_a));
-        q_v1.push_back((probe_v1.to_vec(), peer_b));
-    }
-    let mut sock_v1 = FloodSocket {
-        peek_results: q_v1.clone(),
-        recv_results: q_v1,
-        sent_packets: Vec::new(),
-        peeks: 0,
-    };
-    let mut confirmed_v1 = None;
-    let mut peer_nonce_v1 = None;
-    let mut valid_rx_v1 = 0u32;
-    assert_eq!(
-        drain_punch_rx(
-            &mut recv_buf,
-            false,
-            &mut auth_v1,
-            P2pRole::Client,
-            P2pRole::Host,
-            &target_canons,
-            &mut confirmed_v1,
-            &mut peer_nonce_v1,
-            &mut valid_rx_v1,
-            &mut sock_v1,
-        )
-        .unwrap(),
-        DrainOutcome::Continue
-    );
-    assert_eq!(valid_rx_v1, 20);
-    assert_eq!(
-        sock_v1.sent_packets.len(),
-        IMMEDIATE_ACK_BURST * 2,
-        "alternating peer aux sockets must also be rate-limited in RCP2 v1"
-    );
-
-    // 3) UDP 洪泛封顶：单次 drain_punch_rx_with_telemetry 最多处理 MAX_RX_DRAIN_PER_TICK (128) 个报文，绝不饿死 cancel/deadline。
+    // 2) UDP 洪泛封顶：单次 drain_punch_rx_with_telemetry 最多处理 MAX_RX_DRAIN_PER_TICK (128) 个报文，绝不饿死 cancel/deadline。
     let stray = b"FLOOD_GARBAGE_UDP_DATAGRAM".to_vec();
     let stranger: SocketAddr = "203.0.113.99:9999".parse().unwrap();
     let flood_total = MAX_RX_DRAIN_PER_TICK + 64;
@@ -913,8 +866,6 @@ fn ack_rate_limiter_blocks_alternating_aux_ping_pong_v1_v2_and_caps_rx_drain_per
             false,
             &mut auth_v2,
             P2pRole::Client,
-            P2pRole::Host,
-            &target_canons,
             &mut confirmed_flood,
             &mut nonce_flood,
             &mut valid_flood,

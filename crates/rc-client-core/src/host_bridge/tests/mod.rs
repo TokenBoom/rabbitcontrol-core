@@ -1,5 +1,6 @@
 #![allow(unused_imports)]
 
+pub(in crate::host_bridge) mod hooks;
 pub(in crate::host_bridge) mod mock;
 
 mod approver_and_handle;
@@ -45,6 +46,114 @@ pub(super) use rc_session::auth::{
     DEFAULT_AUTH_ITERATIONS,
 };
 pub(super) const TEST_SERVER_NAME: &str = "rabbitcontrol";
+
+pub(in crate::host_bridge) type AppAudioCaptureCreator =
+    Arc<dyn Fn(&rc_audio::AppAudioFilter) -> Result<Box<dyn AudioCapture>, String> + Send + Sync>;
+
+pub(in crate::host_bridge) fn try_spawn_test_app_audio(
+    app_creator: &Option<AppAudioCaptureCreator>,
+    filter: &rc_audio::AppAudioFilter,
+    out: &mut Option<mpsc::Receiver<Box<dyn AudioCapture>>>,
+) {
+    if let Some(app_factory) = app_creator {
+        let f = Arc::clone(app_factory);
+        let filter_cloned = filter.clone();
+        *out = Some(super::audio_bwe::spawn_audio_capture_init_with(move || {
+            f(&filter_cloned)
+        }));
+    }
+}
+
+impl super::audio_bwe::HostAudioManager {
+    pub(super) fn with_creator(
+        enabled: bool,
+        initial_capture: Option<Box<dyn AudioCapture>>,
+        creator: super::audio_bwe::AudioCaptureCreator,
+    ) -> Self {
+        let started_at = initial_capture.as_ref().map(|_| Instant::now());
+        let mut mgr = Self {
+            enabled,
+            source_mode: super::audio_bwe::HostAudioSourceMode::SystemMix,
+            capture: initial_capture,
+            started_at,
+            init_rx: None,
+            retry_at: None,
+            retry_backoff: super::types::AUDIO_RECOVERY_INITIAL_BACKOFF,
+            creator: Some(creator),
+            app_creator: None,
+        };
+        if enabled && mgr.capture.is_none() {
+            mgr.start_init();
+        }
+        mgr
+    }
+
+    pub(super) fn set_app_creator(&mut self, app_creator: AppAudioCaptureCreator) {
+        self.app_creator = Some(app_creator);
+    }
+
+    pub(super) fn source_mode(&self) -> &super::audio_bwe::HostAudioSourceMode {
+        &self.source_mode
+    }
+}
+
+impl super::queues::BoundedRelayIncomingQueue {
+    pub(super) fn push_with_enqueued_at(
+        &self,
+        item: crate::signal_client::RelayIncoming,
+        enqueued_at: Instant,
+    ) {
+        self.push_at(item, enqueued_at);
+    }
+
+    pub(super) fn has_preempt_candidate(
+        &self,
+        ttl: Duration,
+        active_peer_id: Option<&str>,
+        active_idle_us: u64,
+        is_detached: bool,
+    ) -> bool {
+        self.has_preempt_candidate_filtered(ttl, active_peer_id, active_idle_us, is_detached, None)
+    }
+
+    pub(super) fn has_preempt_candidate_filtered(
+        &self,
+        ttl: Duration,
+        active_peer_id: Option<&str>,
+        active_idle_us: u64,
+        is_detached: bool,
+        ignore_same_peer_lan_before: Option<Instant>,
+    ) -> bool {
+        self.check_preempt_candidate_with_switch(
+            ttl,
+            active_peer_id,
+            active_idle_us,
+            is_detached,
+            ignore_same_peer_lan_before,
+            false,
+        ) != super::types::PreemptDecision::None
+    }
+}
+
+impl super::tools_worker::FileHostWorker {
+    pub(super) fn from_parked_for_test(
+        in_tx: mpsc::SyncSender<Vec<u8>>,
+        out_rx: mpsc::Receiver<Vec<u8>>,
+        active_transfers: Arc<Mutex<std::collections::HashMap<u64, bool>>>,
+        cancel: Arc<AtomicBool>,
+        thread: thread::JoinHandle<()>,
+    ) -> Self {
+        let exited = Arc::new(super::tools_worker::WorkerExitSignal::new());
+        Self {
+            in_tx: Some(in_tx),
+            out_rx: Some(out_rx),
+            active_transfers,
+            cancel,
+            exited,
+            thread: Some(thread),
+        }
+    }
+}
 
 pub(super) fn test_pem_pair() -> (&'static str, &'static str) {
     let p = crate::test_pki::shared_pki();
@@ -123,7 +232,7 @@ pub(super) fn build_host_session(
     updates: Arc<BoundedHostUpdateQueue>,
 ) -> Result<BuiltUiHost, String> {
     let (cert_pem, key_pem) = test_pem_pair();
-    super::pipeline_factory::build_host_session_with_pem(
+    hooks::build_host_session_with_pem(
         listen_addr,
         cert_pem,
         key_pem,
@@ -188,13 +297,11 @@ pub(super) use super::media_aux::{
 };
 pub(super) use super::pipeline_factory::{
     bind_mtls_lan_endpoint, build_transport_host_session, cap_supersampled_backing,
-    collect_host_lan_addrs, compute_hidpi_stream_target, compute_hidpi_stream_target_with_panel,
-    default_host_session_config, fake_stack_anchored, format_display_addr,
-    format_host_lan_addrs_from_ips, host_hardware_display_backing, host_hardware_display_caps,
-    host_hardware_display_native, make_host_pipeline_factory,
-    make_host_pipeline_factory_with_real_builder, make_session_clock,
-    make_session_clock_for_anchor, BuiltUiHost, CancellableHostTransport, ClockOrigin,
-    HostClockAnchor, HostListener, HostPipelineFactory,
+    collect_host_lan_addrs, compute_hidpi_stream_target_with_panel, default_host_session_config,
+    fake_stack_anchored, format_display_addr, host_hardware_display_backing,
+    host_hardware_display_caps, host_hardware_display_native, make_host_pipeline_factory,
+    make_host_pipeline_factory_with_real_builder, make_session_clock, BuiltUiHost,
+    CancellableHostTransport, ClockOrigin, HostClockAnchor, HostListener, HostPipelineFactory,
 };
 pub(super) use super::queues::{
     build_active_controller_session, clear_active_controllers,
@@ -249,3 +356,8 @@ pub(super) use super::types::{
     TOOL_PERMISSION_DENIED_THROTTLE,
 };
 pub(super) use super::worker::{accept_error_backoff, run_host_worker, sleep_cancelable};
+pub(super) use crate::bridge_shared::format_host_lan_addrs_from_ips;
+pub(super) use hooks::{
+    compute_hidpi_stream_target, compute_hidpi_stream_target_with_dims,
+    make_session_clock_for_anchor,
+};

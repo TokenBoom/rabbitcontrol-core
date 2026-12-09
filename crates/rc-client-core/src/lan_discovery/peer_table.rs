@@ -288,6 +288,34 @@ impl PeerTable {
         }
     }
 
+    fn legacy_multicast_conflicts_with_active_sources(
+        &self,
+        instance_id: u64,
+        candidate_ips: &[IpAddr],
+        now_ms: u64,
+    ) -> bool {
+        let Some(entry) = self.entries.get(&instance_id) else {
+            return false;
+        };
+        let mut has_active_source = false;
+        for (src, rec) in &entry.sources {
+            let active = !src.is_heartbeat_ttl()
+                || now_ms.saturating_sub(rec.last_seen_ms) < super::beacon::DEFAULT_PEER_TTL_MS;
+            if !active {
+                continue;
+            }
+            has_active_source = true;
+            if rec
+                .addrs
+                .iter()
+                .any(|a| candidate_ips.iter().any(|ip| *ip == a.ip()))
+            {
+                return false;
+            }
+        }
+        has_active_source
+    }
+
     /// 插入或刷新一条来自 `RCBC v1` 多播信标的节点记录；自动忽略自身回环包、实例 ID 为 0 与端口为 0 的无效包。
     pub fn upsert(&mut self, peer_ip: IpAddr, beacon: Beacon, now_ms: u64) {
         if beacon.instance_id == 0
@@ -297,7 +325,14 @@ impl PeerTable {
             return;
         }
         let addr = canonicalize_socket_addr(SocketAddr::new(peer_ip, beacon.listen_port));
-        if addr.ip().is_unspecified() || addr.ip().is_multicast() {
+        if !is_acceptable_mdns_addr(addr) {
+            return;
+        }
+        if self.legacy_multicast_conflicts_with_active_sources(
+            beacon.instance_id,
+            &[addr.ip()],
+            now_ms,
+        ) {
             return;
         }
         self.evict_if_full(beacon.instance_id);
@@ -342,17 +377,22 @@ impl PeerTable {
         let mut clean_addrs = Vec::new();
         for addr in addrs {
             let canon = canonicalize_socket_addr(addr);
-            let allowed = if source == DiscoverySource::LegacyMulticast {
-                canon.port() != 0
-            } else {
-                is_acceptable_mdns_addr(canon)
-            };
-            if allowed && !clean_addrs.contains(&canon) {
+            if is_acceptable_mdns_addr(canon) && !clean_addrs.contains(&canon) {
                 clean_addrs.push(canon);
             }
         }
         if clean_addrs.is_empty() {
             return false;
+        }
+        if source == DiscoverySource::LegacyMulticast {
+            let candidate_ips: Vec<IpAddr> = clean_addrs.iter().map(SocketAddr::ip).collect();
+            if self.legacy_multicast_conflicts_with_active_sources(
+                instance_id,
+                &candidate_ips,
+                now_ms,
+            ) {
+                return false;
+            }
         }
         sort_lan_addrs(&mut clean_addrs);
         clean_addrs.truncate(MAX_ADDRS_PER_PEER);

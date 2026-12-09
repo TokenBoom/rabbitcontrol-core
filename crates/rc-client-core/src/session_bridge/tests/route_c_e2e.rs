@@ -39,16 +39,7 @@ use super::super::session_loop::{SessionLoopState, SessionThreadArgs};
 use super::super::tools::{FileClientWorker, ToolClientHub};
 use super::super::types::{SessionUpdate, UiSessionConfig};
 
-fn read_sig_frame(stream: &mut TcpStream) -> Option<serde_json::Value> {
-    let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf).ok()?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    let mut body = vec![0u8; len];
-    stream.read_exact(&mut body).ok()?;
-    serde_json::from_slice(&body).ok()
-}
-
-fn write_sig_frame(stream: &mut TcpStream, msg: &serde_json::Value) -> bool {
+fn write_sig_frame<W: Write>(stream: &mut W, msg: &serde_json::Value) -> bool {
     let Ok(body) = serde_json::to_vec(msg) else {
         return false;
     };
@@ -97,7 +88,7 @@ impl MockTcpPunchSignalServer {
                 pub_addrs: Vec<String>,
                 lan_addrs: Vec<String>,
             }
-            let peers: Arc<Mutex<HashMap<String, TcpStream>>> =
+            let peers: Arc<Mutex<HashMap<String, mpsc::Sender<serde_json::Value>>>> =
                 Arc::new(Mutex::new(HashMap::new()));
             let pending_offers: Arc<Mutex<HashMap<String, PendingOffer>>> =
                 Arc::new(Mutex::new(HashMap::new()));
@@ -107,17 +98,29 @@ impl MockTcpPunchSignalServer {
 
             while !stop_c.load(Ordering::Acquire) {
                 match listener.accept() {
-                    Ok((mut stream, peer_addr)) => {
-                        let _ = stream.set_nodelay(true);
-                        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                    Ok((tcp, peer_addr)) => {
+                        let _ = tcp.set_nonblocking(false);
+                        let _ = tcp.set_nodelay(true);
+                        let _ = tcp.set_read_timeout(Some(Duration::from_secs(3)));
                         let peers_c = Arc::clone(&peers);
                         let offers_c = Arc::clone(&pending_offers);
                         let stop_conn = Arc::clone(&stop_c);
                         let flag_conn = Arc::clone(&flag_c);
                         let probe_conn = Arc::clone(&probe_c);
                         conns.push(thread::spawn(move || {
+                            let mut stream = crate::test_pki::wrap_server_tls(tcp);
+                            if stream.conn.complete_io(&mut stream.sock).is_err() {
+                                return;
+                            }
+                            let _ = stream
+                                .sock
+                                .set_read_timeout(Some(Duration::from_millis(10)));
+                            let (out_tx, out_rx) = mpsc::channel::<serde_json::Value>();
                             let mut my_device_id: Option<String> = None;
                             while !stop_conn.load(Ordering::Acquire) {
+                                while let Ok(out_msg) = out_rx.try_recv() {
+                                    let _ = write_sig_frame(&mut stream, &out_msg);
+                                }
                                 let mut len_buf = [0u8; 4];
                                 match stream.read_exact(&mut len_buf) {
                                     Ok(()) => {}
@@ -150,9 +153,7 @@ impl MockTcpPunchSignalServer {
                                             .map(str::to_string)
                                             .unwrap_or_else(|| "100000001".to_string());
                                         my_device_id = Some(did.clone());
-                                        if let Ok(cloned) = stream.try_clone() {
-                                            peers_c.lock().unwrap().insert(did.clone(), cloned);
-                                        }
+                                        peers_c.lock().unwrap().insert(did.clone(), out_tx.clone());
                                         let _ = write_sig_frame(
                                             &mut stream,
                                             &serde_json::json!({
@@ -208,36 +209,36 @@ impl MockTcpPunchSignalServer {
 
                                         let matched = offers_c.lock().unwrap().remove(&session_id);
                                         if let Some(first) = matched {
-                                            let mut map = peers_c.lock().unwrap();
-                                            if let Some(init_s) = map.get_mut(&first.initiator_id) {
-                                                let _ = write_sig_frame(
-                                                    init_s,
-                                                    &serde_json::json!({
-                                                        "type": "tcp_punch_coord",
-                                                        "session_id": session_id,
-                                                        "role": "client",
-                                                        "peer_id": from_id,
-                                                        "peer_public_tcp_addrs": pub_addrs,
-                                                        "peer_lan_tcp_addrs": lan_addrs,
-                                                        "punch_secret": punch_secret,
-                                                        "start_after_ms": 0,
-                                                    }),
-                                                );
+                                            let (init_opt, resp_opt) = {
+                                                let map = peers_c.lock().unwrap();
+                                                (
+                                                    map.get(&first.initiator_id).cloned(),
+                                                    map.get(&from_id).cloned(),
+                                                )
+                                            };
+                                            if let Some(init_tx) = init_opt {
+                                                let _ = init_tx.send(serde_json::json!({
+                                                    "type": "tcp_punch_coord",
+                                                    "session_id": session_id,
+                                                    "role": "client",
+                                                    "peer_id": from_id,
+                                                    "peer_public_tcp_addrs": pub_addrs,
+                                                    "peer_lan_tcp_addrs": lan_addrs,
+                                                    "punch_secret": punch_secret,
+                                                    "start_after_ms": 0,
+                                                }));
                                             }
-                                            if let Some(resp_s) = map.get_mut(&from_id) {
-                                                let _ = write_sig_frame(
-                                                    resp_s,
-                                                    &serde_json::json!({
-                                                        "type": "tcp_punch_coord",
-                                                        "session_id": session_id,
-                                                        "role": "host",
-                                                        "peer_id": first.initiator_id,
-                                                        "peer_public_tcp_addrs": first.pub_addrs,
-                                                        "peer_lan_tcp_addrs": first.lan_addrs,
-                                                        "punch_secret": punch_secret,
-                                                        "start_after_ms": 0,
-                                                    }),
-                                                );
+                                            if let Some(resp_tx) = resp_opt {
+                                                let _ = resp_tx.send(serde_json::json!({
+                                                    "type": "tcp_punch_coord",
+                                                    "session_id": session_id,
+                                                    "role": "host",
+                                                    "peer_id": first.initiator_id,
+                                                    "peer_public_tcp_addrs": first.pub_addrs,
+                                                    "peer_lan_tcp_addrs": first.lan_addrs,
+                                                    "punch_secret": punch_secret,
+                                                    "start_after_ms": 0,
+                                                }));
                                             }
                                         } else {
                                             offers_c.lock().unwrap().insert(
@@ -248,18 +249,16 @@ impl MockTcpPunchSignalServer {
                                                     lan_addrs: lan_addrs.clone(),
                                                 },
                                             );
-                                            let mut map = peers_c.lock().unwrap();
-                                            if let Some(target_s) = map.get_mut(&target_id) {
-                                                let _ = write_sig_frame(
-                                                    target_s,
-                                                    &serde_json::json!({
-                                                        "type": "tcp_punch_request",
-                                                        "session_id": session_id,
-                                                        "peer_id": from_id,
-                                                        "peer_public_tcp_addrs": pub_addrs,
-                                                        "peer_lan_tcp_addrs": lan_addrs,
-                                                    }),
-                                                );
+                                            let target_opt =
+                                                peers_c.lock().unwrap().get(&target_id).cloned();
+                                            if let Some(target_tx) = target_opt {
+                                                let _ = target_tx.send(serde_json::json!({
+                                                    "type": "tcp_punch_request",
+                                                    "session_id": session_id,
+                                                    "peer_id": from_id,
+                                                    "peer_public_tcp_addrs": pub_addrs,
+                                                    "peer_lan_tcp_addrs": lan_addrs,
+                                                }));
                                             }
                                         }
                                     }
@@ -275,7 +274,6 @@ impl MockTcpPunchSignalServer {
                 }
             }
 
-            let _ = read_sig_frame;
             peers.lock().unwrap().clear();
             for jh in conns {
                 let _ = jh.join();
@@ -328,7 +326,8 @@ fn udp_blocked_to_tcp_p2p_full_mtls_e2e_and_bwe_mutual_exclusion() {
         server_host: "127.0.0.1".to_string(),
         signal_port: srv.addr.port(),
         relay_port: 21117,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: Some(crate::test_pki::shared_pki().ca_pem.clone()),
         device_key: crate::server_config::generate_device_key(),
         cached_device_id: Some(did.to_string()),
         ..ServerConfig::default()
@@ -648,6 +647,7 @@ fn dual_track_shared_budget_and_asymmetric_snat_source_learning() {
         peer_public_addrs: vec![format!("127.0.0.1:{dead_port}")],
         self_nat_type: NatType::ApdmRandom,
         peer_nat_type: NatType::ApdmRandom,
+        punch_secret: Some("0123456789abcdef0123456789abcdef".to_string()),
         ..P2pCandidates::default()
     };
     let cancel_cap = Arc::new(AtomicBool::new(false));

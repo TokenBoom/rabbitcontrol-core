@@ -18,8 +18,8 @@ pub(super) use super::physical_bypass::{
 };
 use super::shared_state::SharedState;
 use super::transport::{
-    establish_connection_transport, should_reset_backoff, write_signal_frame_plain,
-    write_signal_frame_tls, EstablishedTransport, FrameRead, SignalReader, SignalWriter,
+    establish_connection_transport, should_reset_backoff, write_signal_frame_tls,
+    EstablishedTransport, FrameRead, SignalReader,
 };
 use super::types::{
     ConnectionOutcome, IncomingAction, IncomingSignalMsg, OutgoingSignalMsg, SignalTiming,
@@ -352,13 +352,6 @@ fn perform_register_handshake(
     };
     let reg_sent_at = Instant::now();
     let send_reg_res = match &reader {
-        SignalReader::Plain(_) => match &writer_template {
-            SignalWriter::Plain(w) => match w.try_clone() {
-                Ok(mut w_clone) => write_signal_frame_plain(&mut w_clone, &reg_msg),
-                Err(e) => Err(format!("克隆信令写流失败：{e}")),
-            },
-            SignalWriter::Tls { .. } => unreachable!(),
-        },
         SignalReader::Tls {
             stream: shared_tls, ..
         } => {

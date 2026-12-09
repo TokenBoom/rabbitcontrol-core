@@ -1042,7 +1042,7 @@ fn hidpi_120fps_clamps_to_negotiated_codec_hard_dimensions_only() {
         },
     );
 
-    let expected_capped = super::super::pipeline_factory::compute_hidpi_stream_target_with_dims(
+    let expected_capped = compute_hidpi_stream_target_with_dims(
         Resolution::new(1512, 982),
         Some(Resolution::new(3024, 1964)),
         120,
@@ -1053,7 +1053,7 @@ fn hidpi_120fps_clamps_to_negotiated_codec_hard_dimensions_only() {
     assert_eq!(expected_capped.height % 16, 0);
     assert!(expected_capped.width <= 2560 && expected_capped.height <= 1600);
     assert_eq!(
-        super::super::pipeline_factory::compute_hidpi_stream_target(
+        compute_hidpi_stream_target(
             Resolution::new(1512, 982),
             Some(Resolution::new(3024, 1964)),
             144,

@@ -2,6 +2,8 @@
 // ClientAuthenticator（client 侧纯状态机）
 // ─────────────────────────────────────────────────────────────────
 
+use zeroize::Zeroize;
+
 use crate::proto::{
     AuthChallenge, AuthMethod, AuthResponse, AuthStatus, Welcome, MAX_OWNER_SIGNATURE_LEN,
 };
@@ -39,6 +41,12 @@ pub struct ClientAuthenticator {
     hello_session_id: u64,
     state: ClientState,
     hello_sent_at_us: Option<u64>,
+}
+
+impl Drop for ClientAuthenticator {
+    fn drop(&mut self) {
+        self.cfg.zeroize();
+    }
 }
 
 impl ClientAuthenticator {

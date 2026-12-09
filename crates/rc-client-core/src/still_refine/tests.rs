@@ -967,3 +967,54 @@ fn still_refine_pacer_enforces_tight_rate_and_single_tile_burst_cap() {
     pacer.update_network(100_000_000, 0.015);
     assert!(!pacer.can_send());
 }
+
+#[test]
+fn still_refine_blocks_oversized_grid_tile_and_qoi_allocation_amplification() {
+    // 1) 超大画布重建必须 fail-closed 归零
+    let r_huge = StillRefineReceiver::new(1, 20_000, 1080);
+    assert_eq!(r_huge.dimensions(), (0, 0));
+
+    // 2) 超出单 Tile 尺寸的补丁矩形必须被 precheck 拒绝（OutOfBounds）
+    let mut r = StillRefineReceiver::new(1, 1920, 1080);
+    let oversized_msg = DisplayControlMsg::StillTileRefine {
+        stream_epoch: 1,
+        base_frame_seq: 1,
+        x: 0,
+        y: 0,
+        width: 256,
+        height: 256,
+        codec: "qoi".to_string(),
+        format: "bgra8".to_string(),
+        data_base64: "AAAA".to_string(),
+    };
+    assert_eq!(
+        r.decode_msg_without_commit(&oversized_msg),
+        Err(StillPatchRejectReason::OutOfBounds)
+    );
+
+    // 3) 23 字节微载荷声称 1024x1024（1M 像素，需 >= 16913B）必须在分配前以 Truncated 拒绝，且超大尺寸仍返回 DimensionsTooLarge
+    let mut tiny_bomb = Vec::new();
+    tiny_bomb.extend_from_slice(b"qoif");
+    tiny_bomb.extend_from_slice(&1024u32.to_be_bytes());
+    tiny_bomb.extend_from_slice(&1024u32.to_be_bytes());
+    tiny_bomb.push(4);
+    tiny_bomb.push(0);
+    tiny_bomb.push(0xFE); // 1 byte body
+    tiny_bomb.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+    assert_eq!(
+        decode_qoi(&tiny_bomb, PixelFormat::Bgra8),
+        Err(StillRefineError::Truncated)
+    );
+
+    let mut huge_dim = Vec::new();
+    huge_dim.extend_from_slice(b"qoif");
+    huge_dim.extend_from_slice(&4096u32.to_be_bytes());
+    huge_dim.extend_from_slice(&4096u32.to_be_bytes());
+    huge_dim.push(4);
+    huge_dim.push(0);
+    huge_dim.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+    assert_eq!(
+        decode_qoi(&huge_dim, PixelFormat::Bgra8),
+        Err(StillRefineError::DimensionsTooLarge)
+    );
+}

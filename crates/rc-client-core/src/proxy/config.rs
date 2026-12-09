@@ -356,21 +356,107 @@ fn canonicalize_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
-/// 判断目标主机是否属于强制直连的回环地址（`127.0.0.0/8` / `::1` / `localhost`）。
+fn parse_legacy_ipv4_part(part: &str) -> Option<u32> {
+    if part.is_empty() || part.starts_with('+') || part.starts_with('-') {
+        return None;
+    }
+    if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        return u32::from_str_radix(hex, 16).ok();
+    }
+    if part.len() > 1 && part.starts_with('0') {
+        if !part.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+            return None;
+        }
+        return u32::from_str_radix(part, 8).ok();
+    }
+    if !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    part.parse::<u32>().ok()
+}
+
+fn parse_legacy_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+    let mut parts = [0u32; 4];
+    let mut count = 0usize;
+    for seg in host.split('.') {
+        if count >= 4 {
+            return None;
+        }
+        parts[count] = parse_legacy_ipv4_part(seg)?;
+        count += 1;
+    }
+    match count {
+        1 => Some(std::net::Ipv4Addr::from(parts[0])),
+        2 if parts[0] <= 0xff && parts[1] <= 0x00ff_ffff => {
+            Some(std::net::Ipv4Addr::from((parts[0] << 24) | parts[1]))
+        }
+        3 if parts[0] <= 0xff && parts[1] <= 0xff && parts[2] <= 0xffff => Some(
+            std::net::Ipv4Addr::from((parts[0] << 24) | (parts[1] << 16) | parts[2]),
+        ),
+        4 if parts.iter().all(|&p| p <= 0xff) => Some(std::net::Ipv4Addr::new(
+            parts[0] as u8,
+            parts[1] as u8,
+            parts[2] as u8,
+            parts[3] as u8,
+        )),
+        _ => None,
+    }
+}
+
+/// 判断目标主机是否属于强制直连的回环或未指定本地地址（含 `127.0.0.0/8`、`0.0.0.0`、`::1`、`::`、
+/// `localhost`、IPv4-mapped/IPv4-compatible IPv6、带 zone ID 的 IPv6 以及 `inet_aton` 历史整数/八进制/十六进制写法）。
 pub fn is_loopback_target(target_host: &str) -> bool {
-    let clean = target_host
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+    let trimmed = target_host.trim();
+    // 先至多剥离一个 DNS 根点 `.`，再剥离成对单层 `[...]`（覆盖 `[::1].` / `[::ffff:127.0.0.1].`，防止 `[[::1]]` 或 `localhost..` 绕过）。
+    let without_root_dot = if !trimmed.ends_with("..") {
+        trimmed.strip_suffix('.').unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    let unbracketed = match without_root_dot
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+    {
+        Some(inner) => inner,
+        None => without_root_dot,
+    };
+    let clean = unbracketed.to_ascii_lowercase();
+    if clean.is_empty() {
+        return false;
+    }
     if clean == "localhost" || clean.ends_with(".localhost") {
         return true;
     }
-    clean
-        .parse::<IpAddr>()
-        .map(canonicalize_ip)
-        .is_ok_and(|ip| ip.is_loopback())
+    // 若含 IPv6 冒号，剥离 `%...` / `%25...` zone ID 再解析。
+    let ip_candidate = if clean.contains(':') {
+        clean.split('%').next().unwrap_or(&clean)
+    } else {
+        &clean
+    };
+    if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
+            IpAddr::V6(v6) => {
+                if v6.is_loopback() || v6.is_unspecified() {
+                    return true;
+                }
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    return v4.is_loopback() || v4.is_unspecified();
+                }
+                let seg = v6.segments();
+                if seg[0..6] == [0; 6] {
+                    let v4 =
+                        std::net::Ipv4Addr::from((u32::from(seg[6]) << 16) | u32::from(seg[7]));
+                    return v4.is_loopback() || v4.is_unspecified();
+                }
+                false
+            }
+        };
+    }
+    parse_legacy_ipv4(&clean).is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
 }
 
 fn ip_matches_cidr(target: IpAddr, cidr_net: IpAddr, prefix_len: u8) -> bool {

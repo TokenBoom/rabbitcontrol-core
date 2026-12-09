@@ -20,8 +20,9 @@ fn trigger_reconnect_interrupts_active_connection_and_long_backoff_promptly() {
 
     let server = thread::spawn(move || {
         // Round 1: 正常注册后保持空闲等待客户端主动切断
-        let (mut s1, _) = listener.accept().unwrap();
-        let _ = s1.set_read_timeout(Some(Duration::from_secs(3)));
+        let (tcp1, _) = listener.accept().unwrap();
+        let _ = tcp1.set_read_timeout(Some(Duration::from_secs(3)));
+        let mut s1 = accept_test_tls(tcp1);
         let reg1 = read_test_frame(&mut s1);
         assert_eq!(reg1["type"], "register");
         write_test_frame(
@@ -38,8 +39,9 @@ fn trigger_reconnect_interrupts_active_connection_and_long_backoff_promptly() {
         while matches!(s1.read(&mut sink), Ok(n) if n > 0) {}
 
         // Round 2: 客户端快速重连进入第 2 轮
-        let (mut s2, _) = listener.accept().unwrap();
-        let _ = s2.set_read_timeout(Some(Duration::from_secs(3)));
+        let (tcp2, _) = listener.accept().unwrap();
+        let _ = tcp2.set_read_timeout(Some(Duration::from_secs(3)));
+        let mut s2 = accept_test_tls(tcp2);
         let reg2 = read_test_frame(&mut s2);
         assert_eq!(reg2["type"], "register");
         write_test_frame(
@@ -62,7 +64,8 @@ fn trigger_reconnect_interrupts_active_connection_and_long_backoff_promptly() {
         server_host: "127.0.0.1".to_string(),
         signal_port: addr.port(),
         relay_port: 21117,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: test_tls_ca_pem(),
         device_key: crate::server_config::generate_device_key(),
         ..ServerConfig::default()
     };
@@ -117,8 +120,9 @@ fn trigger_reconnect_interrupts_active_connection_and_long_backoff_promptly() {
         round1_dropped_srv.store(true, Ordering::Release);
 
         // Round 2: 被 trigger_reconnect 唤醒后注册成功
-        let (mut s2, _) = listener2.accept().unwrap();
-        let _ = s2.set_read_timeout(Some(Duration::from_secs(3)));
+        let (tcp2, _) = listener2.accept().unwrap();
+        let _ = tcp2.set_read_timeout(Some(Duration::from_secs(3)));
+        let mut s2 = accept_test_tls(tcp2);
         let reg = read_test_frame(&mut s2);
         assert_eq!(reg["type"], "register");
         write_test_frame(
@@ -141,7 +145,8 @@ fn trigger_reconnect_interrupts_active_connection_and_long_backoff_promptly() {
         server_host: "127.0.0.1".to_string(),
         signal_port: addr2.port(),
         relay_port: 21117,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: test_tls_ca_pem(),
         device_key: crate::server_config::generate_device_key(),
         ..ServerConfig::default()
     };
@@ -191,8 +196,9 @@ fn request_connect_timeout_triggers_fast_reconnect_to_break_half_open_socket() {
     let server = thread::spawn(move || {
         // Round 1: 接受 connect_request 但故意不回复，模拟半开死连接
         {
-            let (mut s1, _) = listener.accept().unwrap();
-            let _ = s1.set_read_timeout(Some(Duration::from_secs(3)));
+            let (tcp1, _) = listener.accept().unwrap();
+            let _ = tcp1.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut s1 = accept_test_tls(tcp1);
             let reg1 = read_test_frame(&mut s1);
             assert_eq!(reg1["type"], "register");
             write_test_frame(
@@ -220,8 +226,9 @@ fn request_connect_timeout_triggers_fast_reconnect_to_break_half_open_socket() {
 
         // Round 2: 客户端因 request_connect 超时自动快速重连并恢复正常连接
         {
-            let (mut s2, _) = listener.accept().unwrap();
-            let _ = s2.set_read_timeout(Some(Duration::from_secs(3)));
+            let (tcp2, _) = listener.accept().unwrap();
+            let _ = tcp2.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut s2 = accept_test_tls(tcp2);
             let reg2 = read_test_frame(&mut s2);
             assert_eq!(reg2["type"], "register");
             write_test_frame(
@@ -266,7 +273,8 @@ fn request_connect_timeout_triggers_fast_reconnect_to_break_half_open_socket() {
         server_host: "127.0.0.1".to_string(),
         signal_port: addr.port(),
         relay_port: 21117,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: test_tls_ca_pem(),
         device_key: crate::server_config::generate_device_key(),
         ..ServerConfig::default()
     };
@@ -354,7 +362,6 @@ fn upnp_external_addr_injected_into_effective_lan_addrs_with_dedup_cap_and_heart
         server_host: String::new(),
         signal_port: 0,
         server_addr: String::new(),
-        use_tls: false,
         tls_ca_cert_pem: None,
         connected_signal_peer_addr: Mutex::new(None),
         connected_signal_peer_v4: Mutex::new(None),
@@ -478,8 +485,9 @@ fn upnp_external_addr_injected_into_effective_lan_addrs_with_dedup_cap_and_heart
     let seen_upnp_hb_srv = Arc::clone(&seen_upnp_hb);
 
     let server = thread::spawn(move || {
-        let (mut s, _) = listener.accept().unwrap();
-        let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+        let (tcp, _) = listener.accept().unwrap();
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(3)));
+        let mut s = accept_test_tls(tcp);
         let reg = read_test_frame(&mut s);
         assert_eq!(reg["type"], "register");
         write_test_frame(
@@ -515,7 +523,8 @@ fn upnp_external_addr_injected_into_effective_lan_addrs_with_dedup_cap_and_heart
         server_host: "127.0.0.1".to_string(),
         signal_port: addr.port(),
         relay_port: 21117,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: test_tls_ca_pem(),
         device_key: crate::server_config::generate_device_key(),
         ..ServerConfig::default()
     };
@@ -687,10 +696,11 @@ fn request_connect_timeout_respects_cooldown_recent_activity_and_does_not_reset_
         let mut round = 0usize;
         while !stop_srv_bg.load(Ordering::Acquire) {
             match listener.accept() {
-                Ok((mut s, _)) => {
+                Ok((tcp, _)) => {
                     round += 1;
-                    let _ = s.set_nonblocking(false);
-                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = tcp.set_nonblocking(false);
+                    let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut s = accept_test_tls(tcp);
                     let reg = read_test_frame(&mut s);
                     assert_eq!(reg["type"], "register");
                     write_test_frame(
@@ -723,7 +733,8 @@ fn request_connect_timeout_respects_cooldown_recent_activity_and_does_not_reset_
         server_host: "127.0.0.1".to_string(),
         signal_port: addr.port(),
         relay_port: 21117,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: test_tls_ca_pem(),
         device_key: crate::server_config::generate_device_key(),
         ..ServerConfig::default()
     };
@@ -865,8 +876,9 @@ fn signal_client_with_active_proxy_skips_udp_probe_and_upnp() {
     let sig_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock signal");
     let sig_addr = sig_listener.local_addr().unwrap();
     let sig_srv = thread::spawn(move || {
-        let (mut s, _) = sig_listener.accept().expect("accept via proxy");
-        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+        let (tcp, _) = sig_listener.accept().expect("accept via proxy");
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut s = accept_test_tls(tcp);
         let reg = read_test_frame(&mut s);
         assert_eq!(reg["type"], "register");
         write_test_frame(
@@ -937,7 +949,8 @@ fn signal_client_with_active_proxy_skips_udp_probe_and_upnp() {
         server_host: "signal.corp.internal".to_string(),
         signal_port: 21116,
         relay_port: 21117,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: test_tls_ca_pem(),
         ..ServerConfig::default()
     };
     let mut client = SignalClientHandle::spawn_with_options(

@@ -13,11 +13,13 @@ use crate::proto::AUTH_SALT_LEN;
 pub(super) const OWNER_REPLAY_CACHE_CAP: usize = 256;
 
 /// 默认生产 Unix 秒时钟（仅在 `HostAuthConfig::unix_time_fn` 为 `None` 时使用）。
+///
+/// 系统时钟回拨至 1970 之前时 fail-closed 返回 `u64::MAX`，使所有 `now >= expires_at` 校验恒判定为过期（#45 #5）。
 pub(super) fn default_unix_time_sec() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .unwrap_or(u64::MAX)
 }
 
 /// 经 host 验签通过的自控免密票据元数据。
@@ -76,6 +78,11 @@ impl OwnerReplayCache {
     /// 构造空的自控票据防重放缓存（可跨 `HostSession` 实例共享）。
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 只读检查 `ticket_id` 是否已被消费（不写入缓存，供挑战前预检使用，#45 #6）。
+    pub fn contains(&self, ticket_id: &str) -> bool {
+        self.seen.contains(ticket_id)
     }
 
     /// 若 `ticket_id` 尚未消费则写入并返回 `true`；已消费过则返回 `false`。

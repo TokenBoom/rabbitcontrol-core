@@ -268,6 +268,7 @@ impl SessionLoopState<'_> {
         // 避免主机接收线程死等丢失分块或控制器卡在 92%；重建时另外重新协商 HEVC。
         let was_relaying = self.update_relay.is_active() || self.awaiting_host_relay_finish;
         if matches!(outcome, ReconnectOutcome::Rebuilt) {
+            self.known_host_version = None;
             self.peer_tool_perms = ToolPermissions::all_allowed();
             *self
                 .tool_permissions

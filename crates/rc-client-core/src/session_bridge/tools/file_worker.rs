@@ -6,13 +6,13 @@ use std::time::{Duration, Instant};
 
 use rc_session::TOOL_CHANNEL_FILE;
 use rc_tools::{
-    FileClientEngine, FileEvent, FileWireMsg, TransferDirection, TransferItem, TransferStatus,
+    ConflictPolicy, FileClientEngine, FileEvent, FileWireMsg, TransferItem, TransferStatus,
 };
 
 use super::super::queues::BoundedQueue;
 use super::super::types::{
     FILE_CLIENT_WORKER_CHAN_CAP, MAX_FILE_OVERFLOW_ABORT_FRAMES, MAX_FILE_PENDING_IN_BYTES,
-    MAX_FILE_PENDING_IN_FRAMES, MAX_TOOL_FRAMES_PER_TICK, UPLOAD_PROGRESS_EMIT_INTERVAL,
+    MAX_FILE_PENDING_IN_FRAMES, MAX_TOOL_FRAMES_PER_TICK,
 };
 use super::ToolClientError;
 
@@ -193,11 +193,13 @@ pub(in crate::session_bridge) enum FileWorkerCmd {
     StartUpload {
         local_path: String,
         remote_dir: String,
+        conflict_policy: ConflictPolicy,
         reply: mpsc::SyncSender<Result<u64, String>>,
     },
     StartDownload {
         remote_path: String,
         local_dir: String,
+        conflict_policy: ConflictPolicy,
         reply: mpsc::SyncSender<Result<u64, String>>,
     },
     Cancel {
@@ -375,7 +377,6 @@ impl FileClientWorker {
                 let (cmd_rx, wire_in_rx, wire_out_tx) = (cmd_rx, wire_in_rx, wire_out_tx);
                 let mut engine = FileClientEngine::new().with_cancel_flag(Arc::clone(&t_stop));
                 let mut pending_out: VecDeque<Vec<u8>> = VecDeque::new();
-                let mut last_upload_progress_at = Instant::now();
 
                 loop {
                     if t_stop.load(Ordering::Acquire) {
@@ -438,9 +439,14 @@ impl FileClientWorker {
                             Ok(FileWorkerCmd::StartUpload {
                                 local_path,
                                 remote_dir,
+                                conflict_policy,
                                 reply,
                             }) => {
-                                let res = engine.start_upload(&local_path, &remote_dir);
+                                let res = engine.start_upload_with_policy(
+                                    &local_path,
+                                    &remote_dir,
+                                    conflict_policy,
+                                );
                                 if let Ok(id) = res {
                                     let transfers = engine.transfers();
                                     if let Some(it) = transfers.iter().find(|t| t.id == id).cloned()
@@ -458,9 +464,14 @@ impl FileClientWorker {
                             Ok(FileWorkerCmd::StartDownload {
                                 remote_path,
                                 local_dir,
+                                conflict_policy,
                                 reply,
                             }) => {
-                                let res = engine.start_download(&remote_path, &local_dir);
+                                let res = engine.start_download_with_policy(
+                                    &remote_path,
+                                    &local_dir,
+                                    conflict_policy,
+                                );
                                 if let Ok(id) = res {
                                     let transfers = engine.transfers();
                                     if let Some(it) = transfers.iter().find(|t| t.id == id).cloned()
@@ -548,17 +559,6 @@ impl FileClientWorker {
                             pending_out.extend(frames);
                             did_work = true;
                             transfers_dirty = true;
-                            if last_upload_progress_at.elapsed() >= UPLOAD_PROGRESS_EMIT_INTERVAL {
-                                last_upload_progress_at = Instant::now();
-                                for item in engine.transfers() {
-                                    if item.direction == TransferDirection::Upload
-                                        && item.status == TransferStatus::Active
-                                    {
-                                        file_events
-                                            .push_drop_oldest(FileEvent::TransferUpdated(item));
-                                    }
-                                }
-                            }
                         }
                     }
 

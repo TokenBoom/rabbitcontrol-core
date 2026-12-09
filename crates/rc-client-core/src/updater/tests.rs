@@ -10,6 +10,12 @@ use super::host_worker::*;
 use super::queue::*;
 use super::*;
 
+impl HostUpdateWorker {
+    fn set_awaiting_relay_timeout(&mut self, timeout: Duration) {
+        self.awaiting_relay_timeout = timeout;
+    }
+}
+
 #[test]
 fn semver_parsing_and_ordering() {
     assert!(is_newer_version("0.1.10", "0.1.9"));
@@ -678,4 +684,106 @@ fn updater_awaiting_relay_timeout_and_controller_early_abort() {
     ));
     assert_eq!(progs3.len(), 1);
     assert_eq!(progs3[0].stage, UpdateStage::Failed);
+}
+
+#[test]
+fn updater_anti_downgrade_and_package_verifier_enforce_security_invariants() {
+    use ring::rand::SystemRandom;
+    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+    use sha2::{Digest, Sha256};
+
+    // 1) 防降级校验：严格拒绝降级与同版本，仅放行更高版本
+    assert!(HostUpdateWorker::check_anti_downgrade("0.2.75", "0.2.74").is_ok());
+    assert!(HostUpdateWorker::check_anti_downgrade("0.2.74", "0.2.74").is_err());
+    assert!(HostUpdateWorker::check_anti_downgrade("0.2.73", "0.2.74").is_err());
+    assert!(HostUpdateWorker::check_anti_downgrade("bad", "0.2.74").is_err());
+
+    // 2) verify_file_sha256_and_ecdsa_p256 正常验签 + 篡改拒绝
+    let tmp = std::env::temp_dir().join(format!(
+        "rc-upd-verify-{}.bin",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let payload = b"rabbitcontrol-signed-update-package-v0.2.75";
+    std::fs::write(&tmp, payload).unwrap();
+    let sha_hex = encode_hex_lower(&Sha256::digest(payload));
+
+    let rng = SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+    let kp =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+    let mut signed_msg = Vec::new();
+    signed_msg.extend_from_slice(UPDATE_PACKAGE_SIGNATURE_DOMAIN);
+    signed_msg.extend_from_slice(sha_hex.as_bytes());
+    let sig = kp.sign(&rng, &signed_msg).unwrap();
+
+    verify_file_sha256_and_ecdsa_p256(&tmp, &sha_hex, sig.as_ref(), kp.public_key().as_ref())
+        .expect("valid sha256 + ecdsa p256 signature must verify");
+
+    // 篡改签名必须失败
+    let mut bad_sig = sig.as_ref().to_vec();
+    bad_sig[0] ^= 0xFF;
+    assert!(
+        verify_file_sha256_and_ecdsa_p256(&tmp, &sha_hex, &bad_sig, kp.public_key().as_ref())
+            .is_err()
+    );
+
+    // 错误 SHA-256 必须失败
+    assert!(verify_file_sha256_and_ecdsa_p256(
+        &tmp,
+        &"0".repeat(64),
+        sig.as_ref(),
+        kp.public_key().as_ref()
+    )
+    .is_err());
+
+    // 3) run_host_install_and_report 在注册验签器返回 Err 时必须立即删包并回报 Failed
+    struct RejectVerifier;
+    impl UpdatePackageVerifier for RejectVerifier {
+        fn verify_package(
+            &self,
+            _pkg_path: &std::path::Path,
+            _expected_sha256: &str,
+            _target_version: &str,
+        ) -> Result<(), String> {
+            Err("mock signature rejected".to_string())
+        }
+    }
+    struct TestVerifierGuard(Option<Arc<dyn UpdatePackageVerifier>>);
+    impl Drop for TestVerifierGuard {
+        fn drop(&mut self) {
+            let mut slot = super::verify::TEST_VERIFIER_OVERRIDE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *slot = self.0.take();
+        }
+    }
+    let _verifier_guard = {
+        let mut slot = super::verify::TEST_VERIFIER_OVERRIDE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        TestVerifierGuard(slot.replace(Arc::new(RejectVerifier)))
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    super::host_relay::run_host_install_and_report(&tx, &tmp, &sha_hex, "0.2.75", 7);
+    drop(_verifier_guard);
+
+    assert!(
+        !tmp.exists(),
+        "failed package verification must delete temp update package immediately"
+    );
+    let events: Vec<_> = rx.try_iter().collect();
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            super::host_worker::HostWorkerEvent::Outbound(DisplayControlMsg::UpdateStatus {
+                stage: UpdateStage::Failed,
+                error: Some(err),
+                ..
+            }) if err.contains("mock signature rejected")
+        )),
+        "expected UpdateStatus(Failed) from rejected verifier"
+    );
 }

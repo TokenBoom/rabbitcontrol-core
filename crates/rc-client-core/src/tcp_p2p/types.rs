@@ -154,7 +154,7 @@ pub struct TcpPunchMetrics {
 }
 
 /// TCP P2P 打洞与直连 mTLS 所需的候选地址与会话参数。
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct TcpP2pCandidates {
     /// 信令协调下发的会话标识（用于派生 8 字节 `RCPT` 会话哈希）。
     pub session_id: String,
@@ -178,6 +178,30 @@ pub struct TcpP2pCandidates {
     pub outbound_interface: Option<LocalInterface>,
     /// 可选的对端 9 位设备码（仅用于结构化诊断日志）。
     pub peer_device_id: Option<String>,
+}
+
+impl std::fmt::Debug for TcpP2pCandidates {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TcpP2pCandidates")
+            .field("session_id", &self.session_id)
+            .field("punch_secret", &"[REDACTED]")
+            .field("peer_public_tcp_addrs", &self.peer_public_tcp_addrs)
+            .field("peer_lan_tcp_addrs", &self.peer_lan_tcp_addrs)
+            .field("self_public_addrs", &self.self_public_addrs)
+            .field("local_tcp_port", &self.local_tcp_port)
+            .field("observed_public_tcp_addr", &self.observed_public_tcp_addr)
+            .field("probe_ms", &self.probe_ms)
+            .field("start_after_ms", &self.start_after_ms)
+            .field("outbound_interface", &self.outbound_interface)
+            .field("peer_device_id", &self.peer_device_id)
+            .finish()
+    }
+}
+
+impl zeroize::Zeroize for TcpP2pCandidates {
+    fn zeroize(&mut self) {
+        self.punch_secret.zeroize();
+    }
 }
 
 /// `punch_tcp_pair` 打洞并完成 `RCPT` 单边仲裁后的唯一胜出流。

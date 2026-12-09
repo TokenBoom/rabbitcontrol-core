@@ -23,6 +23,7 @@ rc-decode = { path = "../rc-decode" }
 rc-render = { path = "../rc-render" }
 rc-proto = { path = "../rc-proto" }
 rand = "0.8"
+zeroize = "1"
 
 [dev-dependencies]
 rc-fec = { path = "../rc-fec" }

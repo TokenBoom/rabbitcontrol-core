@@ -37,7 +37,7 @@ struct SharedProbeState {
 }
 
 /// 被控端后台系统探测线程 RAII 句柄（`Drop` 时立刻唤醒并安全 `join`）。
-pub(super) struct HostSystemProbeWorker {
+pub(in crate::host_bridge) struct HostSystemProbeWorker {
     shared: Arc<SharedProbeState>,
     handle: Option<JoinHandle<()>>,
 }

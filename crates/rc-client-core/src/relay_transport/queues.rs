@@ -30,11 +30,11 @@ pub(super) fn extract_payload_media_frame_seq(payload: &[u8]) -> Option<u64> {
 
 /// 预解析头部的待发送中继媒体数据报（避免队列溢出淘汰时重复解析 `MediaHeader`）。
 #[derive(Debug)]
-struct QueuedRelayDatagram {
-    frame: Vec<u8>,
+pub(super) struct QueuedRelayDatagram {
+    pub(super) frame: Vec<u8>,
     frame_seq: Option<u64>,
-    layer_id: u8,
-    is_idr: bool,
+    pub(super) layer_id: u8,
+    pub(super) is_idr: bool,
 }
 
 impl QueuedRelayDatagram {
@@ -165,13 +165,6 @@ pub(super) enum EnqueueOutcome {
     Abandoned { purged_prior: usize },
 }
 
-#[cfg(test)]
-impl EnqueueOutcome {
-    pub(super) const fn is_accepted(self) -> bool {
-        matches!(self, Self::Accepted)
-    }
-}
-
 #[derive(Debug)]
 pub(super) enum TxBatch {
     Frames { payload_bytes: u64 },
@@ -198,10 +191,10 @@ impl DropRateWindow {
 }
 
 #[derive(Debug)]
-struct TxQueueInner {
-    urgent: VecDeque<Vec<u8>>,
-    reliable: VecDeque<Vec<u8>>,
-    datagram: VecDeque<QueuedRelayDatagram>,
+pub(super) struct TxQueueInner {
+    pub(super) urgent: VecDeque<Vec<u8>>,
+    pub(super) reliable: VecDeque<Vec<u8>>,
+    pub(super) datagram: VecDeque<QueuedRelayDatagram>,
     datagram_bytes: usize,
     datagram_idr_bytes: usize,
     non_idr_count: usize,
@@ -212,8 +205,8 @@ struct TxQueueInner {
     layer0_last_idr_frame_seq: Option<u64>,
     /// 窗口流（`layer_id > 0`）按需懒分配分槽状态（单流全屏路径始终为空、零堆分配）。
     window_streams: Vec<StreamTxState>,
-    flush_needed: bool,
-    closed: bool,
+    pub(super) flush_needed: bool,
+    pub(super) closed: bool,
     writer_exited: bool,
 }
 
@@ -352,7 +345,7 @@ impl TxQueueInner {
         }
     }
 
-    fn sub_datagram_accounting(&mut self, layer_id: u8, len: usize, is_idr: bool) {
+    pub(super) fn sub_datagram_accounting(&mut self, layer_id: u8, len: usize, is_idr: bool) {
         self.sub_stream_totals(
             layer_id,
             len,
@@ -438,8 +431,8 @@ impl TxQueueInner {
 
 #[derive(Debug)]
 pub(super) struct TxQueue {
-    inner: Mutex<TxQueueInner>,
-    cv: Condvar,
+    pub(super) inner: Mutex<TxQueueInner>,
+    pub(super) cv: Condvar,
     datagram_cap: usize,
     datagram_max_bytes: usize,
     reliable_cap: usize,
@@ -448,7 +441,7 @@ pub(super) struct TxQueue {
     layer0_queued_bytes: AtomicUsize,
     layer0_queued_idr_bytes: AtomicUsize,
     has_window_streams: AtomicBool,
-    queued_reliable_len: AtomicUsize,
+    pub(super) queued_reliable_len: AtomicUsize,
     enqueued_datagrams: AtomicU64,
     dropped_datagrams: AtomicU64,
     abandoned_idr_frames: AtomicU64,
@@ -494,7 +487,7 @@ impl TxQueue {
     }
 
     #[inline]
-    fn sync_atomic_bytes(&self, guard: &TxQueueInner) {
+    pub(super) fn sync_atomic_bytes(&self, guard: &TxQueueInner) {
         self.queued_datagram_bytes
             .store(guard.datagram_bytes, Ordering::Relaxed);
         self.queued_idr_bytes
@@ -823,34 +816,6 @@ impl TxQueue {
             if guard.flush_needed {
                 guard.flush_needed = false;
                 return Some(TxBatch::FlushTls);
-            }
-            if guard.closed {
-                return None;
-            }
-            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn pop_next(&self) -> Option<Vec<u8>> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            if let Some(frame) = guard.urgent.pop_front() {
-                return Some(frame);
-            }
-            if let Some(frame) = guard.reliable.pop_front() {
-                self.queued_reliable_len
-                    .store(guard.reliable.len(), Ordering::Relaxed);
-                return Some(frame);
-            }
-            if let Some(item) = guard.datagram.pop_front() {
-                guard.sub_datagram_accounting(item.layer_id, item.frame.len(), item.is_idr);
-                self.sync_atomic_bytes(&guard);
-                return Some(item.frame);
-            }
-            if guard.flush_needed {
-                guard.flush_needed = false;
-                continue;
             }
             if guard.closed {
                 return None;

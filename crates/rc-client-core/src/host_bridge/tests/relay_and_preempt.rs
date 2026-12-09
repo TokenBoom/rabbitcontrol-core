@@ -935,15 +935,21 @@ fn race_incoming_hello_aborts_immediately_on_connect_cancel() {
     use crate::server_config::{ServerConfig, ServerConnectionState};
     use crate::signal_client::SignalClientHandle;
 
-    let write_frame = |stream: &mut std::net::TcpStream, val: &serde_json::Value| {
-        let bytes = serde_json::to_vec(val).unwrap();
-        stream
-            .write_all(&(bytes.len() as u32).to_be_bytes())
-            .unwrap();
-        stream.write_all(&bytes).unwrap();
-        stream.flush().unwrap();
-    };
-    let read_frame = |stream: &mut std::net::TcpStream| -> serde_json::Value {
+    let write_frame =
+        |stream: &mut rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream>,
+         val: &serde_json::Value| {
+            let bytes = serde_json::to_vec(val).unwrap();
+            stream
+                .write_all(&(bytes.len() as u32).to_be_bytes())
+                .unwrap();
+            stream.write_all(&bytes).unwrap();
+            stream.flush().unwrap();
+        };
+    let read_frame = |stream: &mut rustls::StreamOwned<
+        rustls::ServerConnection,
+        std::net::TcpStream,
+    >|
+     -> serde_json::Value {
         let mut len_buf = [0u8; 4];
         stream.read_exact(&mut len_buf).unwrap();
         let len = u32::from_be_bytes(len_buf) as usize;
@@ -957,10 +963,9 @@ fn race_incoming_hello_aborts_immediately_on_connect_cancel() {
     let (cancel_trigger_tx, cancel_trigger_rx) = mpsc::channel::<()>();
     let (srv_done_tx, srv_done_rx) = mpsc::sync_channel::<()>(1);
     let srv_jh = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+        let (tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut stream = crate::test_pki::wrap_server_tls(tcp);
         let _reg = read_frame(&mut stream);
         write_frame(
             &mut stream,
@@ -988,7 +993,8 @@ fn race_incoming_hello_aborts_immediately_on_connect_cancel() {
         server_host: "127.0.0.1".to_string(),
         signal_port: port,
         relay_port: 21117,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: Some(crate::test_pki::shared_pki().ca_pem.clone()),
         ..ServerConfig::default()
     };
     let sig = SignalClientHandle::spawn(srv_cfg, "host-cancel-test".to_string(), vec![]);

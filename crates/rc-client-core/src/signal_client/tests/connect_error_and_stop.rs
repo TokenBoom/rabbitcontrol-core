@@ -73,6 +73,7 @@ fn auth_token_provider_failure_sets_structured_relogin_required_ui_error() {
         enabled: true,
         server_host: "127.0.0.1".to_string(),
         signal_port: 21116,
+        ca_cert_pem: test_tls_ca_pem(),
         ..ServerConfig::default()
     };
     let provider: TokenProvider = Arc::new(|| Err(codes::AUTH_RELOGIN_REQUIRED.to_string()));
@@ -124,6 +125,7 @@ fn detach_and_stop_returns_within_max_wait_even_when_worker_is_blocked() {
         enabled: true,
         server_host: "127.0.0.1".to_string(),
         signal_port: 21116,
+        ca_cert_pem: test_tls_ca_pem(),
         ..ServerConfig::default()
     };
     let client = SignalClientHandle::spawn_with_options(
@@ -179,6 +181,7 @@ fn set_drop_max_wait_bounds_drop_of_shared_arc_handle() {
             enabled: true,
             server_host: "127.0.0.1".to_string(),
             signal_port: 21116,
+            ca_cert_pem: test_tls_ca_pem(),
             ..ServerConfig::default()
         },
         "bounded-drop-arc".into(),
@@ -411,7 +414,8 @@ fn request_connect_retries_once_after_transient_signal_disconnect_and_respects_a
 
     let server_jh = thread::spawn(move || {
         // 第 1 次请求：连接 1 收到 connect_request 后瞬断，连接 2 收到新 sid 后回 relay_ready
-        let (mut c1, _) = listener.accept().unwrap();
+        let (tcp1, _) = listener.accept().unwrap();
+        let mut c1 = accept_test_tls(tcp1);
         let _ = read_test_frame(&mut c1);
         write_test_frame(
             &mut c1,
@@ -435,7 +439,8 @@ fn request_connect_retries_once_after_transient_signal_disconnect_and_respects_a
             }
         }
 
-        let (mut c2, _) = listener.accept().unwrap();
+        let (tcp2, _) = listener.accept().unwrap();
+        let mut c2 = accept_test_tls(tcp2);
         let _ = read_test_frame(&mut c2);
         write_test_frame(
             &mut c2,
@@ -475,7 +480,8 @@ fn request_connect_retries_once_after_transient_signal_disconnect_and_respects_a
         }
 
         // 连接 3：第 2 次请求的重试也遭遇瞬断 -> 调用方不得继续第 3 次重试
-        let (mut c3, _) = listener.accept().unwrap();
+        let (tcp3, _) = listener.accept().unwrap();
+        let mut c3 = accept_test_tls(tcp3);
         let _ = read_test_frame(&mut c3);
         write_test_frame(
             &mut c3,
@@ -506,7 +512,8 @@ fn request_connect_retries_once_after_transient_signal_disconnect_and_respects_a
         server_host: "127.0.0.1".to_string(),
         signal_port: port,
         relay_port: 21117,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: test_tls_ca_pem(),
         ..ServerConfig::default()
     };
     let fast_timing = SignalTiming {

@@ -812,21 +812,6 @@ impl Pacer {
         pkts.into_iter().map(|p| p.data).collect()
     }
 
-    /// 取出当前时刻及前瞻合并窗口 `[now, now + coalesce_horizon]` 内允许发送的包，复用调用方缓冲 `out`。
-    ///
-    /// 队列从空闲转忙时首包仍按 `now` 锚定（避免引入额外启动偏移），随后在
-    /// `now + coalesce_horizon` 内的后续包同批放行，消除每包一次的线程唤醒与定时器合并抖动，
-    /// 同时保持速率与包序完全精确。
-    #[cfg(test)]
-    pub(crate) fn poll_coalesced_into(
-        &mut self,
-        now: Instant,
-        coalesce_horizon: Duration,
-        out: &mut Vec<QueuedPacket>,
-    ) {
-        self.poll_coalesced_into_capped(now, coalesce_horizon, None, out);
-    }
-
     /// 底层背压恢复后将已落后的 `next_release` 前锚至 `now`，避免积累的"欠债"时间片在解阻瞬间
     /// 一次性倾泻未平滑的突发包群。
     pub(crate) fn reanchor_release(&mut self, now: Instant) {
@@ -856,18 +841,6 @@ impl Pacer {
         } else {
             self.poll_into_limited(now, horizon, max_bytes, out, &mut emitted);
         }
-    }
-
-    /// 取出当前时刻及前瞻合并窗口 `[now, now + coalesce_horizon]` 内允许发送的包。
-    #[cfg(test)]
-    pub(crate) fn poll_coalesced(
-        &mut self,
-        now: Instant,
-        coalesce_horizon: Duration,
-    ) -> Vec<Vec<u8>> {
-        let mut out = Vec::new();
-        self.poll_coalesced_into(now, coalesce_horizon, &mut out);
-        out.into_iter().map(|p| p.data).collect()
     }
 
     /// 更新速率（由拥塞控制驱动；M3 之前保持初始值）。

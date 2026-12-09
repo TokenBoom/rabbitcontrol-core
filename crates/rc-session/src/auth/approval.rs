@@ -6,6 +6,8 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
+use zeroize::Zeroize;
+
 use crate::proto::{AuthMethod, SessionParams};
 
 use super::owner_ticket::{OwnerReplayCache, OwnerTicketSigner, OwnerTicketVerifier};
@@ -82,6 +84,15 @@ impl Default for HostAuthConfig {
     }
 }
 
+impl Zeroize for HostAuthConfig {
+    fn zeroize(&mut self) {
+        if let Some(p) = &mut self.password {
+            p.zeroize();
+        }
+        self.password = None;
+    }
+}
+
 /// client 侧鉴权配置。
 #[derive(Clone)]
 pub struct ClientAuthConfig {
@@ -110,6 +121,15 @@ impl Default for ClientAuthConfig {
             auth_timeout_us: DEFAULT_CLIENT_AUTH_TIMEOUT_US,
             owner_signer: None,
         }
+    }
+}
+
+impl Zeroize for ClientAuthConfig {
+    fn zeroize(&mut self) {
+        if let Some(p) = &mut self.password {
+            p.zeroize();
+        }
+        self.password = None;
     }
 }
 

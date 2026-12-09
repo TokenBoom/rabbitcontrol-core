@@ -1,4 +1,4 @@
-//! `RCP2` v1/v2 打洞报文编解码、HMAC 认证、限频与候选地址归一化过滤。
+//! `RCP2 v2` 打洞报文编解码、HMAC-SHA256 认证、限频与候选地址归一化过滤。
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr, SocketAddrV6};
@@ -14,55 +14,12 @@ use crate::nat::{
 };
 
 use super::types::{
-    P2pCandidates, P2pRole, PunchPacket, PunchPacketV2, ACK_RATE_MIN_INTERVAL,
-    MAX_ACK_RATE_TRACKED_ENDPOINTS, MAX_CROSS_SITE_PRIVATE_LAN_FALLBACK, PUNCH_MAGIC,
-    PUNCH_PACKET_LEN, PUNCH_V2_FLAG_ACK, PUNCH_V2_PACKET_LEN, PUNCH_VERSION, PUNCH_VERSION_V2,
+    P2pCandidates, P2pRole, PunchPacketV2, ACK_RATE_MIN_INTERVAL, MAX_ACK_RATE_TRACKED_ENDPOINTS,
+    MAX_CROSS_SITE_PRIVATE_LAN_FALLBACK, PUNCH_MAGIC, PUNCH_V2_FLAG_ACK, PUNCH_V2_PACKET_LEN,
+    PUNCH_VERSION_V2,
 };
 
-/// 将 [`PunchPacket`] 编码为 29 字节固定二进制包（`RCP2 v1` 兼容格式）。
-pub fn encode_punch_packet(pkt: &PunchPacket) -> [u8; PUNCH_PACKET_LEN] {
-    let mut out = [0u8; PUNCH_PACKET_LEN];
-    out[0..4].copy_from_slice(PUNCH_MAGIC);
-    out[4] = pkt.version;
-    out[5] = pkt.role as u8;
-    out[6] = u8::from(pkt.ack);
-    out[7..23].copy_from_slice(&pkt.session_hash);
-    out[23..29].copy_from_slice(&pkt.nonce);
-    out
-}
-
-/// 从 UDP 载荷解码 29 字节 `RCP2 v1` 打洞包；长度、魔数、版本、角色或确认位非法均返回 `None`。
-pub fn decode_punch_packet(buf: &[u8]) -> Option<PunchPacket> {
-    if buf.len() != PUNCH_PACKET_LEN {
-        return None;
-    }
-    if &buf[0..4] != PUNCH_MAGIC {
-        return None;
-    }
-    let version = buf[4];
-    if version != PUNCH_VERSION {
-        return None;
-    }
-    let role = P2pRole::from_u8(buf[5])?;
-    let ack = match buf[6] {
-        0 => false,
-        1 => true,
-        _ => return None,
-    };
-    let mut session_hash = [0u8; 16];
-    session_hash.copy_from_slice(&buf[7..23]);
-    let mut nonce = [0u8; 6];
-    nonce.copy_from_slice(&buf[23..29]);
-    Some(PunchPacket {
-        version,
-        role,
-        ack,
-        session_hash,
-        nonce,
-    })
-}
-
-/// 解析 32 位十六进制 `punch_secret` 为 16 字节原始 HMAC 密钥；缺失或非法时返回 `None`（回退 `RCP2 v1`）。
+/// 解析 32 位十六进制 `punch_secret` 为 16 字节原始 HMAC 密钥；缺失或非法时返回 `None`（拒绝打洞）。
 pub fn parse_punch_secret(raw: Option<&str>) -> Option<[u8; 16]> {
     let hex = raw?.trim();
     if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -266,33 +223,6 @@ pub fn parse_candidate_addrs(candidates: &P2pCandidates) -> Vec<SocketAddr> {
     out
 }
 
-/// 由 `session_id` 确定性派生 16 字节会话哈希（零外部依赖，纯 Rust 双路域分离 FNV-1a + 终态雪崩混合）。
-pub fn derive_session_hash(session_id: &str) -> [u8; 16] {
-    let h0 = fnv1a_64_mixed(b"rc-p2p-session-v1-lo:", session_id.as_bytes());
-    let h1 = fnv1a_64_mixed(b"rc-p2p-session-v1-hi:", session_id.as_bytes());
-    let mut out = [0u8; 16];
-    out[0..8].copy_from_slice(&h0.to_be_bytes());
-    out[8..16].copy_from_slice(&h1.to_be_bytes());
-    out
-}
-
-fn fnv1a_64_mixed(domain: &[u8], data: &[u8]) -> u64 {
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-
-    let mut hash = FNV_OFFSET;
-    for &b in domain.iter().chain(data.iter()) {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    // 两轮 SplitMix64 终态雪崩混合，确保任意 1 bit 输入差异扩散到全部 64 位。
-    hash ^= hash >> 30;
-    hash = hash.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    hash ^= hash >> 27;
-    hash = hash.wrapping_mul(0x94d0_49bb_1331_11eb);
-    hash ^ (hash >> 31)
-}
-
 /// 将地址适配为当前套接字的地址族：
 /// - `AF_INET6`（含双栈）套接字绝不剥离 `::ffff:` 前缀，且将 `V4` 映射为 IPv4-mapped IPv6；
 /// - `AF_INET` 套接字则统一解包为 `V4`。
@@ -351,107 +281,65 @@ impl AckRateLimiter {
     }
 }
 
-pub(super) enum PunchAuthMode {
-    V1 {
-        session_hash: [u8; 16],
-        probe_pkt: [u8; PUNCH_PACKET_LEN],
-        ack_pkt: [u8; PUNCH_PACKET_LEN],
-        rate_limiter: AckRateLimiter,
-    },
-    V2 {
-        role: P2pRole,
-        secret: [u8; 16],
-        session_hash: [u8; 8],
-        local_sender_nonce: [u8; 8],
-        probe_pkt: [u8; PUNCH_V2_PACKET_LEN],
-        rate_limiter: AckRateLimiter,
-    },
+pub(super) struct PunchAuthMode {
+    pub(super) role: P2pRole,
+    pub(super) secret: [u8; 16],
+    pub(super) session_hash: [u8; 8],
+    pub(super) local_sender_nonce: [u8; 8],
+    pub(super) probe_pkt: [u8; PUNCH_V2_PACKET_LEN],
+    pub(super) rate_limiter: AckRateLimiter,
+}
+
+impl Drop for PunchAuthMode {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.secret);
+        zeroize::Zeroize::zeroize(&mut self.probe_pkt);
+    }
 }
 
 impl PunchAuthMode {
-    pub(super) fn new(role: P2pRole, session_id: &str, punch_secret: Option<&str>) -> Self {
-        if let Some(secret) = parse_punch_secret(punch_secret) {
-            let session_hash = derive_session_hash_v2(session_id);
-            let mut local_sender_nonce = [0u8; 8];
-            OsRng.fill_bytes(&mut local_sender_nonce);
-            let probe_pkt = encode_punch_packet_v2(
-                role,
-                false,
-                session_hash,
-                local_sender_nonce,
-                [0u8; 8],
-                &secret,
-            );
-            Self::V2 {
-                role,
-                secret,
-                session_hash,
-                local_sender_nonce,
-                probe_pkt,
-                rate_limiter: AckRateLimiter::default(),
-            }
-        } else {
-            let session_hash = derive_session_hash(session_id);
-            let mut nonce = [0u8; 6];
-            OsRng.fill_bytes(&mut nonce);
-            let probe_pkt = encode_punch_packet(&PunchPacket {
-                version: PUNCH_VERSION,
-                role,
-                ack: false,
-                session_hash,
-                nonce,
-            });
-            let ack_pkt = encode_punch_packet(&PunchPacket {
-                version: PUNCH_VERSION,
-                role,
-                ack: true,
-                session_hash,
-                nonce,
-            });
-            Self::V1 {
-                session_hash,
-                probe_pkt,
-                ack_pkt,
-                rate_limiter: AckRateLimiter::default(),
-            }
+    pub(super) fn from_secret(role: P2pRole, session_id: &str, secret: [u8; 16]) -> Self {
+        let session_hash = derive_session_hash_v2(session_id);
+        let mut local_sender_nonce = [0u8; 8];
+        OsRng.fill_bytes(&mut local_sender_nonce);
+        let probe_pkt = encode_punch_packet_v2(
+            role,
+            false,
+            session_hash,
+            local_sender_nonce,
+            [0u8; 8],
+            &secret,
+        );
+        Self {
+            role,
+            secret,
+            session_hash,
+            local_sender_nonce,
+            probe_pkt,
+            rate_limiter: AckRateLimiter::default(),
         }
     }
 
     pub(super) fn probe_bytes(&self) -> &[u8] {
-        match self {
-            Self::V1 { probe_pkt, .. } => probe_pkt,
-            Self::V2 { probe_pkt, .. } => probe_pkt,
-        }
+        &self.probe_pkt
     }
 
     pub(super) fn periodic_ack_bytes(&self, peer_sender_nonce: Option<[u8; 8]>) -> Option<Vec<u8>> {
-        match self {
-            Self::V1 { ack_pkt, .. } => Some(ack_pkt.to_vec()),
-            Self::V2 {
-                role,
-                secret,
-                session_hash,
-                local_sender_nonce,
-                ..
-            } => peer_sender_nonce.map(|echo| {
-                encode_punch_packet_v2(
-                    *role,
-                    true,
-                    *session_hash,
-                    *local_sender_nonce,
-                    echo,
-                    secret,
-                )
-                .to_vec()
-            }),
-        }
+        peer_sender_nonce.map(|echo| {
+            encode_punch_packet_v2(
+                self.role,
+                true,
+                self.session_hash,
+                self.local_sender_nonce,
+                echo,
+                &self.secret,
+            )
+            .to_vec()
+        })
     }
 
     pub(super) fn label(&self) -> &'static str {
-        match self {
-            Self::V1 { .. } => "v1",
-            Self::V2 { .. } => "v2",
-        }
+        "v2"
     }
 }
 

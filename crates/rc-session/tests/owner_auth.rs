@@ -1421,3 +1421,112 @@ fn owner_control_disabled_rejects_none_and_password_even_when_assist_enabled() {
     assert!(def.allow_owner_control);
     assert!(format!("{def:?}").contains("allow_owner_control: true"));
 }
+
+#[test]
+fn failed_owner_pop_does_not_burn_replay_cache_and_concurrent_pop_allows_only_one() {
+    let addr: SocketAddr = "127.0.0.1:45001".parse().unwrap();
+    let spec = sample_spec("t-pop-before-burn-1", 2_000);
+    let payload = spec.encode_signed_payload();
+    let signer = TestOwnerSigner::from_spec(&spec);
+    let verifier = Arc::new(TestOwnerVerifier {
+        expected_target_device_id: "999888777".into(),
+    });
+    let cfg = HostAuthConfig {
+        allow_remote_assist: false,
+        owner_verifier: Some(verifier as Arc<dyn OwnerTicketVerifier>),
+        unix_time_fn: Some(Arc::new(|| 1_000)),
+        ..HostAuthConfig::default()
+    };
+
+    // 1. 攻击者截获票据发 Hello 但 PoP 签验失败 -> 绝不能消费 replay_cache（#45 #6）
+    let mut attacker_host = HostAuthenticator::new(cfg);
+    let hello = Hello {
+        version: PROTOCOL_VERSION,
+        session_id: 700,
+        requested: params(),
+        auth_method: AuthMethod::OwnerTicket,
+        auth_payload: payload.clone(),
+    };
+    let ch_bad = match attacker_host.on_hello_at(&hello, addr, 1_000) {
+        HostAuthAction::Challenge(ch) => ch,
+        other => panic!("expected Challenge, got {other:?}"),
+    };
+    let mut bad_sig = signer.sign_challenge(700, &ch_bad.salt).unwrap();
+    bad_sig[0] ^= 0xFF;
+    assert_eq!(
+        attacker_host.on_owner_auth_response(&bad_sig),
+        HostAuthAction::Conclude(AuthStatus::Rejected)
+    );
+
+    // 合法机主随后持同一票据完成正常 PoP 必须成功！
+    let ch_ok = match attacker_host.on_hello_at(&hello, addr, 1_001) {
+        HostAuthAction::Challenge(ch) => ch,
+        other => panic!("valid owner retry after failed PoP must get Challenge, got {other:?}"),
+    };
+    let ok_sig = signer.sign_challenge(700, &ch_ok.salt).unwrap();
+    assert_eq!(
+        attacker_host.on_owner_auth_response(&ok_sig),
+        HostAuthAction::Conclude(AuthStatus::Ok)
+    );
+
+    // 成功消费后再次重放必须立即拒绝
+    assert_eq!(
+        attacker_host.on_hello_at(&hello, addr, 1_002),
+        HostAuthAction::Conclude(AuthStatus::Rejected)
+    );
+
+    // 2. 双并发握手（共享 OwnerReplayCache）同时拿到 Challenge 并各自完成合法 PoP：
+    //    严格仅 1 路胜出，另 1 路在 on_owner_auth_response 原子判重拒绝！
+    let shared_cache = Arc::new(std::sync::Mutex::new(rc_session::OwnerReplayCache::new()));
+    let spec_race = sample_spec("t-pop-race-1", 2_000);
+    let payload_race = spec_race.encode_signed_payload();
+    let signer_race = TestOwnerSigner::from_spec(&spec_race);
+    let make_race_host = || {
+        let v = Arc::new(TestOwnerVerifier {
+            expected_target_device_id: "999888777".into(),
+        });
+        HostAuthenticator::new(HostAuthConfig {
+            allow_remote_assist: false,
+            owner_verifier: Some(v as Arc<dyn OwnerTicketVerifier>),
+            replay_cache: Some(Arc::clone(&shared_cache)),
+            unix_time_fn: Some(Arc::new(|| 1_000)),
+            ..HostAuthConfig::default()
+        })
+    };
+    let mut host_a = make_race_host();
+    let mut host_b = make_race_host();
+    let hello_a = Hello {
+        version: PROTOCOL_VERSION,
+        session_id: 801,
+        requested: params(),
+        auth_method: AuthMethod::OwnerTicket,
+        auth_payload: payload_race.clone(),
+    };
+    let hello_b = Hello {
+        version: PROTOCOL_VERSION,
+        session_id: 802,
+        requested: params(),
+        auth_method: AuthMethod::OwnerTicket,
+        auth_payload: payload_race,
+    };
+    let ch_a = match host_a.on_hello_at(&hello_a, addr, 1_000) {
+        HostAuthAction::Challenge(c) => c,
+        other => panic!("host_a expected Challenge, got {other:?}"),
+    };
+    let ch_b = match host_b.on_hello_at(&hello_b, addr, 1_000) {
+        HostAuthAction::Challenge(c) => c,
+        other => panic!("host_b expected Challenge, got {other:?}"),
+    };
+    let sig_a = signer_race.sign_challenge(801, &ch_a.salt).unwrap();
+    let sig_b = signer_race.sign_challenge(802, &ch_b.salt).unwrap();
+    assert_eq!(
+        host_a.on_owner_auth_response(&sig_a),
+        HostAuthAction::Conclude(AuthStatus::Ok),
+        "first valid PoP must win"
+    );
+    assert_eq!(
+        host_b.on_owner_auth_response(&sig_b),
+        HostAuthAction::Conclude(AuthStatus::Rejected),
+        "second concurrent valid PoP on same ticket_id must be rejected atomically"
+    );
+}

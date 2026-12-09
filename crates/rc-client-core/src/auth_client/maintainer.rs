@@ -224,8 +224,11 @@ impl AuthSessionManager {
             return Ok(disk.access_token);
         }
 
-        let refresh_token_to_use = disk.refresh_token.clone();
+        // 发起一次性 Refresh Token 轮换前先校验系统时钟，避免时钟异常时消耗服务端单次 RT 后写盘拒收触发重放吊销（#45 #5）。
+        let _ = self.checked_unix_time_sec()?;
+        let refresh_token_to_use = zeroize::Zeroizing::new(disk.refresh_token.clone());
         let (client, cfg) = self.build_http_client()?;
+        let cfg = zeroize::Zeroizing::new(cfg);
         match client.refresh(&refresh_token_to_use) {
             Ok(resp) => {
                 // HTTP 往返结束后再次核对磁盘未在途中被登出或换号（防止超长 HTTP 窗口覆盖新态）。
@@ -307,11 +310,13 @@ impl AuthSessionManager {
             return Ok(false);
         }
 
+        let _ = self.checked_unix_time_sec()?;
         let csr_pem = self
             .cert_manager()
             .generate_csr_pem(Some(&format!("rc-device-{norm_did}")))
             .map_err(AuthClientError::Protocol)?;
-        let (client, _) = self.build_http_client()?;
+        let (client, cfg) = self.build_http_client()?;
+        let _cfg_guard = zeroize::Zeroizing::new(cfg);
 
         let mut token = self.ensure_valid_access_token()?;
         let issued = match client.issue_device_cert(&token, &norm_did, &csr_pem) {
@@ -323,8 +328,9 @@ impl AuthSessionManager {
             Err(err) => return Err(err),
         };
 
-        let expires_at_unix_sec = resolve_cert_expiry_unix_sec(&issued, now)?;
-        let issued_at_unix_sec = parse_rfc3339_unix_sec(&issued.issued_at).unwrap_or(now);
+        let persist_now = self.checked_unix_time_sec()?;
+        let expires_at_unix_sec = resolve_cert_expiry_unix_sec(&issued, persist_now)?;
+        let issued_at_unix_sec = parse_rfc3339_unix_sec(&issued.issued_at).unwrap_or(persist_now);
         let meta = DeviceCertMetadata {
             serial_hex: issued.serial_hex,
             user_id: issued.user_id,
@@ -454,7 +460,9 @@ impl AuthSessionManager {
             *guard = Some(stored.clone());
             Some(stored)
         } else {
+            let _ = self.checked_unix_time_sec()?;
             let (client, live_cfg) = self.build_http_client()?;
+            let live_cfg = zeroize::Zeroizing::new(live_cfg);
             match client.refresh(&stored.refresh_token) {
                 Ok(resp) => {
                     let still_same_user = load_auth_session(auth_path)

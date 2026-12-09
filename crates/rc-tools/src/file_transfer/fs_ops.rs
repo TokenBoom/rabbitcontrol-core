@@ -4,7 +4,13 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::wire::FileEntry;
+use super::wire::{ConflictPolicy, FileEntry, FILE_CONFLICT_ERROR_PREFIX};
+
+/// 自动重命名冲突时允许的最大编号尝试次数（`1..=999`）。
+const MAX_AUTO_RENAME_ATTEMPTS: u32 = 999;
+
+/// POSIX `NAME_MAX` 单段文件名最大字节上限（255 字节）。
+const MAX_FILENAME_BYTES: usize = 255;
 
 static PART_NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -414,4 +420,157 @@ pub(super) fn read_retry_eintr(file: &mut File, buf: &mut [u8]) -> std::io::Resu
             other => return other,
         }
     }
+}
+
+pub(super) fn conflict_exists_error(name: &str) -> String {
+    format!("{FILE_CONFLICT_ERROR_PREFIX}: 目标文件已存在: {name}")
+}
+
+fn split_name_for_auto_rename(desired_name: &str) -> (&str, &str) {
+    if let Some(dot) = desired_name.rfind('.') {
+        if dot > 0 && dot + 1 < desired_name.len() {
+            return (&desired_name[..dot], &desired_name[dot..]);
+        }
+    }
+    (desired_name, "")
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// 按 `index` 构造自动重命名候选名，确保严格保持 UTF-8 边界且不超过 255 字节（`NAME_MAX`）。
+pub(super) fn build_auto_rename_candidate(desired_name: &str, index: u32) -> String {
+    let suffix = format!(" ({index})");
+    let (stem, ext) = split_name_for_auto_rename(desired_name);
+    if ext.len() + suffix.len() < MAX_FILENAME_BYTES {
+        let max_stem = MAX_FILENAME_BYTES - ext.len() - suffix.len();
+        let trimmed_stem = truncate_utf8_bytes(stem, max_stem);
+        if !trimmed_stem.is_empty() {
+            return format!("{trimmed_stem}{suffix}{ext}");
+        }
+    }
+    let max_whole = MAX_FILENAME_BYTES.saturating_sub(suffix.len());
+    let trimmed_whole = truncate_utf8_bytes(desired_name, max_whole);
+    format!("{trimmed_whole}{suffix}")
+}
+
+fn is_hard_link_fallback_error(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(code) = err.raw_os_error() {
+        if matches!(
+            code,
+            libc::EXDEV | libc::EOPNOTSUPP | libc::ENOSYS | libc::EMLINK
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 尝试将 `part_path` 无覆盖提交到 `candidate`（绝不删除 `part_path`，便于 `AutoRename` 多次重试）。
+///
+/// 优先使用 `fs::hard_link` 在内核层原子保证不覆盖既有文件/目录/符号链接；
+/// 仅在文件系统不支持硬链接时回退至 `symlink_metadata` 判重 + `fs::rename`。
+fn try_commit_no_overwrite(part_path: &Path, candidate: &Path) -> std::io::Result<()> {
+    match fs::hard_link(part_path, candidate) {
+        Ok(()) => {
+            let _ = fs::remove_file(part_path);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+        Err(e) if is_hard_link_fallback_error(&e) => {
+            match fs::symlink_metadata(candidate) {
+                Ok(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "target already exists",
+                    ));
+                }
+                Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(meta_err) => return Err(meta_err),
+            }
+            fs::rename(part_path, candidate)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// 按 [`ConflictPolicy`] 将 `.rcpart` 临时文件提交至 `final_dir` 下的目标文件名。
+///
+/// 仅在最终返回 `Err` 时统一清理一次 `part_path`，保证 `AutoRename` 多次重试期间不误删临时文件。
+pub(super) fn commit_part_file(
+    part_path: &Path,
+    final_dir: &Path,
+    desired_name: &str,
+    policy: ConflictPolicy,
+) -> Result<(String, PathBuf), String> {
+    let result = match policy {
+        ConflictPolicy::Overwrite => {
+            let final_path = final_dir.join(desired_name);
+            fs::rename(part_path, &final_path)
+                .map_err(|e| format!("atomic rename failed: {e}"))
+                .map(|()| (desired_name.to_string(), final_path))
+        }
+        ConflictPolicy::Fail => {
+            let final_path = final_dir.join(desired_name);
+            match try_commit_no_overwrite(part_path, &final_path) {
+                Ok(()) => Ok((desired_name.to_string(), final_path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    Err(conflict_exists_error(desired_name))
+                }
+                Err(e) => Err(format!("atomic commit failed: {e}")),
+            }
+        }
+        ConflictPolicy::AutoRename => {
+            let initial_path = final_dir.join(desired_name);
+            match try_commit_no_overwrite(part_path, &initial_path) {
+                Ok(()) => Ok((desired_name.to_string(), initial_path)),
+                Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+                    Err(format!("atomic commit failed: {e}"))
+                }
+                Err(_) => {
+                    let mut committed = None;
+                    for idx in 1..=MAX_AUTO_RENAME_ATTEMPTS {
+                        let candidate_name = build_auto_rename_candidate(desired_name, idx);
+                        let candidate_path = final_dir.join(&candidate_name);
+                        match try_commit_no_overwrite(part_path, &candidate_path) {
+                            Ok(()) => {
+                                committed = Some(Ok((candidate_name, candidate_path)));
+                                break;
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                            Err(e) => {
+                                committed = Some(Err(format!("atomic commit failed: {e}")));
+                                break;
+                            }
+                        }
+                    }
+                    committed.unwrap_or_else(|| {
+                        Err(format!(
+                            "{FILE_CONFLICT_ERROR_PREFIX}: 自动重命名尝试次数已达上限: {desired_name}"
+                        ))
+                    })
+                }
+            }
+        }
+    };
+
+    if result.is_err() {
+        let _ = fs::remove_file(part_path);
+    }
+    result
 }

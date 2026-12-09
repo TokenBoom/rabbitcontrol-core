@@ -53,9 +53,8 @@ pub(crate) fn format_host_lan_addrs_from_ips(
     out
 }
 
-pub(crate) fn is_mtls_cert_or_config_error(msg: &str) -> bool {
-    let lower = msg.to_ascii_lowercase();
-    if lower.contains("timeout")
+fn is_transient_transport_error(msg: &str, lower: &str) -> bool {
+    lower.contains("timeout")
         || lower.contains("timed out")
         || msg.contains("超时")
         || lower.contains("connection refused")
@@ -63,7 +62,37 @@ pub(crate) fn is_mtls_cert_or_config_error(msg: &str) -> bool {
         || lower.contains("connection reset")
         || lower.contains("broken pipe")
         || lower.contains("unreachable")
+}
+
+/// 仅匹配不可被远端伪造的**本端** mTLS 证书/密钥/CA 配置错误。
+pub(crate) fn is_local_mtls_config_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    if is_transient_transport_error(msg, &lower)
+        || lower.contains("aborted by peer")
+        || lower.contains("closed by peer")
+        || lower.contains("handshake:")
     {
+        return false;
+    }
+    lower.contains("pki.cert_missing")
+        || lower.contains("missing mtls_config")
+        || lower.contains("missing client certificate")
+        || lower.contains("mtls ca_certs")
+        || lower.contains("invalid mtls ca cert")
+        || lower.contains("mtls client cert")
+        || lower.contains("mtls server verifier")
+        || lower.contains("expected_peer_device_id is unset")
+        || lower.contains("quic client crypto")
+        || lower.contains("cert pem:")
+        || lower.contains("key pem:")
+        || lower.contains("no private key")
+        || lower.contains("inconsistentkeys")
+        || lower.contains("invalid private key")
+}
+
+fn is_peer_mtls_cert_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    if is_transient_transport_error(msg, &lower) {
         return false;
     }
     lower.contains("invalid peer certificate")
@@ -87,11 +116,14 @@ pub(crate) fn is_mtls_cert_or_config_error(msg: &str) -> bool {
         || lower.contains("san uri")
         || lower.contains("urn:rabbitcontrol")
         || lower.contains("no peer certificate")
-        || lower.contains("missing client certificate")
         || msg.contains("设备证书")
         || msg.contains("证书校验")
         || msg.contains("身份不匹配")
         || lower.contains("root ca")
+}
+
+pub(crate) fn is_mtls_cert_or_config_error(msg: &str) -> bool {
+    is_local_mtls_config_error(msg) || is_peer_mtls_cert_error(msg)
 }
 
 /// 将底层中继建连错误映射为用户可读的具体中文提示，避免将超时/EOF/拒连一刀切报成 mTLS 错误。

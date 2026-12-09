@@ -13,7 +13,9 @@ use crate::p2p;
 use crate::signal_client::ConnectGrant;
 use crate::switchable_transport::TransportPathKind;
 
-use super::super::classify::{classify_relay_connect_error, is_mtls_cert_or_config_error};
+use super::super::classify::{
+    classify_relay_connect_error, is_local_mtls_config_error, is_mtls_cert_or_config_error,
+};
 use super::super::handle::SessionHandle;
 use super::super::routing::{
     build_client_p2p_candidates, collect_lan_candidate_addrs,
@@ -1471,6 +1473,82 @@ fn dial_lan_addrs_happy_eyeballs_does_not_block_on_unreachable_candidate() {
 }
 
 #[test]
+fn dial_lan_peer_cert_mismatch_fails_closed_without_fatal_mtls_downgrade_dos() {
+    // 1) 错误分类边界：本端证书配置错误属于 is_local_mtls_config_error，远端证书/SAN 错误不属于。
+    assert!(is_local_mtls_config_error("pki.cert_missing: no cert"));
+    assert!(is_local_mtls_config_error("missing client certificate"));
+    assert!(is_local_mtls_config_error("quic client crypto: bad key"));
+    assert!(!is_local_mtls_config_error(
+        "invalid peer certificate: UnknownIssuer"
+    ));
+    assert!(!is_local_mtls_config_error("peer SAN URI mismatch"));
+    assert!(!is_local_mtls_config_error(
+        "handshake: aborted by peer: NO_ERROR: pki.cert_missing"
+    ));
+    assert!(!is_local_mtls_config_error(
+        "closed by peer: missing client certificate (code 0)"
+    ));
+    assert!(is_mtls_cert_or_config_error(
+        "invalid peer certificate: UnknownIssuer"
+    ));
+
+    // 2) 真实 QUIC mTLS：构造一个使用错误/不匹配 SAN 证书的恶意 LAN 端点（模拟局域网投毒节点），
+    //    校验 dial_lan_addrs_happy_eyeballs 严格拒绝该 LAN 连接，但返回 fatal_mtls == None，
+    //    确保不取消并行 P2P 也不阻止回退中继。
+    let rogue_mtls = crate::test_pki::host_mtls_bundle()
+        .to_quic_mtls_config()
+        .unwrap();
+    let mut strict_client_mtls = crate::test_pki::client_mtls_bundle()
+        .to_quic_mtls_config()
+        .unwrap();
+    strict_client_mtls.expected_peer_device_id = Some("999888777".to_string());
+
+    let net = NetConfig {
+        role: Role::Host,
+        local_addr: "127.0.0.1:0".parse().unwrap(),
+        peer_addr: None,
+        mtu: rc_session::DEFAULT_SESSION_MTU,
+    };
+    let rogue_ep = QuicEndpoint::new_mtls(&net, &rogue_mtls).unwrap();
+    let rogue_addr = rogue_ep.local_addr().unwrap();
+    let accept_jh = std::thread::spawn(move || {
+        let _ = rogue_ep.accept(Duration::from_secs(2));
+    });
+
+    let cancel = AtomicBool::new(false);
+    let err = match dial_lan_addrs_happy_eyeballs(&[rogue_addr], &strict_client_mtls, true, &cancel)
+    {
+        Ok(_) => panic!("mismatched peer SAN must fail-closed on LAN"),
+        Err(e) => e,
+    };
+    accept_jh.join().unwrap();
+    assert!(
+        err.1.is_none(),
+        "LAN peer cert mismatch must NOT set fatal_mtls (would DoS P2P/Relay), got: {:?}",
+        err.1
+    );
+    assert!(
+        !err.0.is_empty(),
+        "LAN peer cert failure must still be recorded in non-fatal reasons"
+    );
+
+    // 3) 真实本端 mTLS 配置损坏（空 CA/坏 PEM）仍立即返回 fatal_mtls = Some(...)。
+    let mut broken_local_mtls = crate::test_pki::client_mtls_bundle()
+        .to_quic_mtls_config()
+        .unwrap();
+    broken_local_mtls.ca_certs.clear();
+    let local_err =
+        match dial_lan_addrs_happy_eyeballs(&[rogue_addr], &broken_local_mtls, true, &cancel) {
+            Ok(_) => panic!("broken local key must fail"),
+            Err(e) => e,
+        };
+    assert!(
+        local_err.1.is_some(),
+        "local mTLS config error must still trigger fatal_mtls: {local_err:?}"
+    );
+}
+
+#[test]
 fn direct_bwe_fast_recovery_ramps_with_2s_cooldown_and_20pct_or_1mbps_step() {
     let t0 = Instant::now();
     let mut ctrl = DirectBweController::new(14_000_000, t0);
@@ -1773,6 +1851,7 @@ fn dual_track_double_apdm_random_short_circuits_and_clamps_timeout() {
         peer_lan_addrs: Vec::new(),
         self_nat_type: NatType::ApdmRandom,
         peer_nat_type: NatType::ApdmRandom,
+        punch_secret: Some("0123456789abcdef0123456789abcdef".to_string()),
         ..P2pCandidates::default()
     };
     let cancel = AtomicBool::new(false);
@@ -1812,6 +1891,7 @@ fn dual_track_double_apdm_random_short_circuits_and_clamps_timeout() {
         peer_lan_addrs: vec![format!("127.0.0.1:{silent_port}")],
         self_nat_type: NatType::ApdmRandom,
         peer_nat_type: NatType::ApdmRandom,
+        punch_secret: Some("0123456789abcdef0123456789abcdef".to_string()),
         ..P2pCandidates::default()
     };
     let t1 = Instant::now();

@@ -163,6 +163,7 @@ fn host_handle_set_file_transfer_dir_and_worker_dynamic_update_plumbing() {
             remote_dir: String::new(),
             file_name: name.to_string(),
             total_bytes: body.len() as u64,
+            conflict_policy: rc_tools::ConflictPolicy::Fail,
         }
         .encode()
         .unwrap();
@@ -186,6 +187,7 @@ fn host_handle_set_file_transfer_dir_and_worker_dynamic_update_plumbing() {
                     id: done_id,
                     ok,
                     error,
+                    ..
                 }) = rc_tools::FileWireMsg::decode(&frame)
                 {
                     assert_eq!(done_id, id);
@@ -402,6 +404,7 @@ fn file_host_worker_cancel_on_drop_discards_buffered_upload_frames_and_cleans_rc
         remote_dir: base.to_string_lossy().to_string(),
         file_name: "must_not_exist.bin".to_string(),
         total_bytes: 8,
+        conflict_policy: rc_tools::ConflictPolicy::Fail,
     }
     .encode()
     .unwrap();
@@ -431,6 +434,7 @@ fn file_host_worker_cancel_on_drop_discards_buffered_upload_frames_and_cleans_rc
         remote_dir: base.to_string_lossy().to_string(),
         file_name: "partial.bin".to_string(),
         total_bytes: 1024,
+        conflict_policy: rc_tools::ConflictPolicy::Fail,
     }
     .encode()
     .unwrap();

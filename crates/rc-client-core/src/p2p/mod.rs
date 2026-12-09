@@ -1,21 +1,10 @@
-//! P2P UDP 打洞与直连 QUIC 建连引擎（`RCP2` 打洞协议 + `QuicEndpoint::from_socket`）。
+//! P2P UDP 打洞与直连 QUIC 建连引擎（`RCP2 v2` HMAC 认证打洞协议 + `QuicEndpoint::from_socket`）。
 //!
-//! 本模块负责在信令协调（`punch_coord`）下发对端候选地址后，于极短窗口内完成
-//! 双向 UDP 打洞并直接在已打通的 `UdpSocket` 上建立 QUIC 连接；若遇到对称 NAT
+//! 本模块负责在信令协调（`punch_coord`）下发对端候选地址与 `punch_secret` 后，于极短窗口内完成
+//! 双向 UDP 认证打洞并直接在已打通的 `UdpSocket` 上建立 QUIC 连接；若遇到对称 NAT
 //! 或 UDP 阻断，则在超时或取消后快速失败，由上层无缝回退至 TCP 中继。
 //!
-//! # `RCP2` 29 字节打洞包布局
-//!
-//! ```text
-//! [0..4]   magic:        b"RCP2"
-//! [4]      version:      u8 = 1
-//! [5]      role:         u8 (1 = Host, 2 = Client)
-//! [6]      ack:          u8 (0 = Probe, 1 = Ack)
-//! [7..23]  session_hash: [u8; 16]（由 session_id 确定性派生）
-//! [23..29] nonce:        [u8; 6]（本次打洞随机防重放标记）
-//! ```
-//!
-//! # `RCP2 v2` 48 字节认证打洞包布局（提供 `punch_secret` 时默认启用；缺失/非法时平滑回退 `v1` 29 字节）
+//! # `RCP2 v2` 48 字节认证打洞包布局（强制启用，已彻底移除无密钥 `v1` 回退）
 //!
 //! ```text
 //! [0..4]   magic:        b"RCP2"
@@ -52,15 +41,14 @@ pub use budget::{
 
 pub(crate) use codec::has_fast_direct_for_double_random;
 pub use codec::{
-    decode_and_verify_punch_packet_v2, decode_punch_packet, derive_session_hash,
-    derive_session_hash_v2, encode_punch_packet, encode_punch_packet_v2,
+    decode_and_verify_punch_packet_v2, derive_session_hash_v2, encode_punch_packet_v2,
     filter_cross_site_lan_addrs, parse_candidate_addrs, parse_punch_secret,
 };
 pub use punch::{punch_udp_pair, punch_udp_pair_diagnosed, PunchDiagnosedOutput, PunchFailure};
 pub use quic::{attempt_p2p_quic_client_mtls, attempt_p2p_quic_host_mtls};
 pub(crate) use strategy::clamp_punch_timeout;
 pub use types::{
-    P2pCandidates, P2pQuicConnection, P2pRole, PunchPacket, PunchPacketV2, DEFAULT_PUNCH_TIMEOUT,
-    DEFAULT_QUIC_HANDSHAKE_TIMEOUT, P2P_ONLY_PUNCH_TIMEOUT, PUNCH_MAGIC, PUNCH_PACKET_LEN,
-    PUNCH_V2_FLAG_ACK, PUNCH_V2_PACKET_LEN, PUNCH_VERSION, PUNCH_VERSION_V2,
+    P2pCandidates, P2pQuicConnection, P2pRole, PunchPacketV2, DEFAULT_PUNCH_TIMEOUT,
+    DEFAULT_QUIC_HANDSHAKE_TIMEOUT, P2P_ONLY_PUNCH_TIMEOUT, PUNCH_MAGIC, PUNCH_V2_FLAG_ACK,
+    PUNCH_V2_PACKET_LEN, PUNCH_VERSION, PUNCH_VERSION_V2,
 };

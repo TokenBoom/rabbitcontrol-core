@@ -155,8 +155,9 @@ fn allow_remote_control_wire_serialization_and_reconnect_and_legacy_status_fallb
     let server_thread = thread::spawn(move || {
         // Round 1
         {
-            let (mut s, _) = listener.accept().unwrap();
-            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+            let (tcp, _) = listener.accept().unwrap();
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut s = accept_test_tls(tcp);
             let reg1 = read_test_frame(&mut s);
             assert_eq!(reg1["type"], "register");
             assert_eq!(reg1["allow_remote_assist"], false);
@@ -229,7 +230,11 @@ fn allow_remote_control_wire_serialization_and_reconnect_and_legacy_status_fallb
                 }),
             );
 
-            let read_non_hb = |stream: &mut TcpStream| -> serde_json::Value {
+            let read_non_hb = |stream: &mut rustls::StreamOwned<
+                rustls::ServerConnection,
+                TcpStream,
+            >|
+             -> serde_json::Value {
                 for _ in 0..16 {
                     let m = read_test_frame(stream);
                     if m["type"] != "heartbeat" {
@@ -283,16 +288,18 @@ fn allow_remote_control_wire_serialization_and_reconnect_and_legacy_status_fallb
                     "reason": "server_shutdown"
                 }),
             );
-            let _ = s.shutdown(Shutdown::Write);
-            let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
+            s.conn.send_close_notify();
+            let _ = s.flush();
+            let _ = s.sock.set_read_timeout(Some(Duration::from_secs(1)));
             let mut sink = [0u8; 64];
             while matches!(s.read(&mut sink), Ok(n) if n > 0) {}
         }
 
         // Round 2: reconnect Register must carry updated allow_remote_control=true & allow_remote_assist=true
         {
-            let (mut s2, _) = listener.accept().unwrap();
-            let _ = s2.set_read_timeout(Some(Duration::from_secs(3)));
+            let (tcp2, _) = listener.accept().unwrap();
+            let _ = tcp2.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut s2 = accept_test_tls(tcp2);
             let reg2 = read_test_frame(&mut s2);
             assert_eq!(reg2["type"], "register");
             assert_eq!(reg2["allow_remote_assist"], true);
@@ -308,7 +315,7 @@ fn allow_remote_control_wire_serialization_and_reconnect_and_legacy_status_fallb
                 }),
             );
             round2_registered_srv.store(true, Ordering::Release);
-            let _ = s2.set_read_timeout(Some(Duration::from_millis(200)));
+            let _ = s2.sock.set_read_timeout(Some(Duration::from_millis(200)));
             let mut sink = [0u8; 64];
             while matches!(s2.read(&mut sink), Ok(n) if n > 0) {}
         }
@@ -319,7 +326,8 @@ fn allow_remote_control_wire_serialization_and_reconnect_and_legacy_status_fallb
         server_host: "127.0.0.1".to_string(),
         signal_port: addr.port(),
         relay_port: 21117,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: test_tls_ca_pem(),
         device_key: crate::server_config::generate_device_key(),
         ..ServerConfig::default()
     };
@@ -414,8 +422,9 @@ fn self_device_status_changed_syncs_cached_policy_for_reconnect_register() {
         // waits until the client confirms receipt of both DeviceStatusChanged frames, and only then
         // sends kicked + half-closes so Windows TCP does not RST away unread frames.
         {
-            let (mut s1, _) = listener.accept().unwrap();
-            let _ = s1.set_read_timeout(Some(Duration::from_secs(3)));
+            let (tcp1, _) = listener.accept().unwrap();
+            let _ = tcp1.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut s1 = accept_test_tls(tcp1);
             let reg1 = read_test_frame(&mut s1);
             assert_eq!(reg1["type"], "register");
             assert_eq!(reg1["allow_remote_control"], true);
@@ -473,16 +482,18 @@ fn self_device_status_changed_syncs_cached_policy_for_reconnect_register() {
                     "reason": "server_shutdown"
                 }),
             );
-            let _ = s1.shutdown(Shutdown::Write);
-            let _ = s1.set_read_timeout(Some(Duration::from_secs(1)));
+            s1.conn.send_close_notify();
+            let _ = s1.flush();
+            let _ = s1.sock.set_read_timeout(Some(Duration::from_secs(1)));
             let mut sink = [0u8; 64];
             while matches!(s1.read(&mut sink), Ok(n) if n > 0) {}
         }
 
         // Round 2: reconnect Register MUST send synced allow_remote_control=false & allow_remote_assist=false
         {
-            let (mut s2, _) = listener.accept().unwrap();
-            let _ = s2.set_read_timeout(Some(Duration::from_secs(3)));
+            let (tcp2, _) = listener.accept().unwrap();
+            let _ = tcp2.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut s2 = accept_test_tls(tcp2);
             let reg2 = read_test_frame(&mut s2);
             assert_eq!(reg2["type"], "register");
             assert_eq!(
@@ -504,7 +515,7 @@ fn self_device_status_changed_syncs_cached_policy_for_reconnect_register() {
                 }),
             );
             round2_registered_srv.store(true, Ordering::Release);
-            let _ = s2.set_read_timeout(Some(Duration::from_millis(200)));
+            let _ = s2.sock.set_read_timeout(Some(Duration::from_millis(200)));
             let mut sink = [0u8; 64];
             while matches!(s2.read(&mut sink), Ok(n) if n > 0) {}
         }
@@ -515,7 +526,8 @@ fn self_device_status_changed_syncs_cached_policy_for_reconnect_register() {
         server_host: "127.0.0.1".to_string(),
         signal_port: addr.port(),
         relay_port: 21117,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: test_tls_ca_pem(),
         device_key: crate::server_config::generate_device_key(),
         ..ServerConfig::default()
     };
@@ -585,8 +597,9 @@ fn wol_request_ack_mapping_relay_dispatch_and_device_wol_status_e2e() {
     let updates_srv = Arc::clone(&received_updates);
 
     let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept client");
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let (tcp, _) = listener.accept().expect("accept client");
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut stream = accept_test_tls(tcp);
 
         // 1) 读取 Register 并回 Registered
         let reg = read_test_frame(&mut stream);
@@ -713,7 +726,8 @@ fn wol_request_ack_mapping_relay_dispatch_and_device_wol_status_e2e() {
         server_host: "127.0.0.1".to_string(),
         signal_port: addr.port(),
         relay_port: addr.port(),
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: test_tls_ca_pem(),
         ..ServerConfig::default()
     };
     let mut client = SignalClientHandle::spawn_with_options(
@@ -967,7 +981,8 @@ fn signal_register_attaches_device_hardware_info_and_skips_empty_fields() {
     let udp_addr = udp_sock.local_addr().unwrap();
     let (done_tx, done_rx) = mpsc::channel::<()>();
     let server_thread = thread::spawn(move || {
-        let (mut conn, _) = listener.accept().unwrap();
+        let (tcp, _) = listener.accept().unwrap();
+        let mut conn = accept_test_tls(tcp);
         let reg = read_test_frame(&mut conn);
         assert_eq!(reg["type"], "register");
         let cpu = reg["cpu_model"].as_str().unwrap();
@@ -1007,7 +1022,8 @@ fn signal_register_attaches_device_hardware_info_and_skips_empty_fields() {
         signal_port: signal_addr.port(),
         relay_port: 21117,
         api_port: 21118,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: test_tls_ca_pem(),
         ..ServerConfig::default()
     };
     let mut client = SignalClientHandle::spawn(cfg, "hw-mac".to_string(), Vec::new());
