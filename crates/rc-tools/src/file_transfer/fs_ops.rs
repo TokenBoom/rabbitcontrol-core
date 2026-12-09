@@ -463,22 +463,22 @@ pub(super) fn build_auto_rename_candidate(desired_name: &str, index: u32) -> Str
 }
 
 fn is_hard_link_fallback_error(err: &std::io::Error) -> bool {
-    if matches!(
+    let kind_fallback = matches!(
         err.kind(),
         std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
-    ) {
-        return true;
-    }
+    );
     #[cfg(unix)]
-    if let Some(code) = err.raw_os_error() {
-        if matches!(
-            code,
-            libc::EXDEV | libc::EOPNOTSUPP | libc::ENOSYS | libc::EMLINK
-        ) {
-            return true;
-        }
+    {
+        kind_fallback
+            || matches!(
+                err.raw_os_error(),
+                Some(libc::EXDEV | libc::EOPNOTSUPP | libc::ENOSYS | libc::EMLINK)
+            )
     }
-    false
+    #[cfg(not(unix))]
+    {
+        kind_fallback
+    }
 }
 
 /// 尝试将 `part_path` 无覆盖提交到 `candidate`（绝不删除 `part_path`，便于 `AutoRename` 多次重试）。
