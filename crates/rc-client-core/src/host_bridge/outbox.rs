@@ -18,6 +18,7 @@ pub(super) struct HostDisplayCtrlOutbox {
     pub(super) sticky_caps: Option<Vec<u8>>,
     pub(super) responses: VecDeque<Vec<u8>>,
     pub(super) sticky_window_topology: Option<Vec<u8>>,
+    pub(super) sticky_lock_state: Option<Vec<u8>>,
     pub(super) queue: VecDeque<Vec<u8>>,
 }
 
@@ -33,6 +34,7 @@ impl HostDisplayCtrlOutbox {
             && self.sticky_caps.is_none()
             && self.responses.is_empty()
             && self.sticky_window_topology.is_none()
+            && self.sticky_lock_state.is_none()
             && self.queue.is_empty()
     }
 
@@ -43,6 +45,7 @@ impl HostDisplayCtrlOutbox {
         self.sticky_caps = None;
         self.responses.clear();
         self.sticky_window_topology = None;
+        self.sticky_lock_state = None;
         self.queue.clear();
     }
 
@@ -71,6 +74,10 @@ impl HostDisplayCtrlOutbox {
 
     pub(super) fn set_window_topology(&mut self, payload: Vec<u8>) {
         self.sticky_window_topology = Some(payload);
+    }
+
+    pub(super) fn set_lock_state(&mut self, payload: Vec<u8>) {
+        self.sticky_lock_state = Some(payload);
     }
 
     pub(super) fn push_transient(&mut self, payload: Vec<u8>) {
@@ -178,6 +185,15 @@ impl HostDisplayCtrlOutbox {
         }
         if !Self::flush_slot(
             &mut self.sticky_window_topology,
+            &mut budget,
+            &mut sent_any,
+            &mut send_fn,
+            &is_fatal_err,
+        ) {
+            return sent_any;
+        }
+        if !Self::flush_slot(
+            &mut self.sticky_lock_state,
             &mut budget,
             &mut sent_any,
             &mut send_fn,

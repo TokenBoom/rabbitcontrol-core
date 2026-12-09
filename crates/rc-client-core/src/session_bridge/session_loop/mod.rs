@@ -36,7 +36,9 @@ use super::display_ctrl::{
     build_client_media_caps_msg, sample_hud_with_loss_window_u64, HudLossWindow,
 };
 use super::handle::ScrollDispatchState;
-use super::queues::{BoundedInputQueue, BoundedQueue, BoundedUpdateQueue, ZeroizingByteQueue};
+use super::queues::{
+    BoundedInputQueue, BoundedQueue, BoundedUpdateQueue, LockStateSyncShared, ZeroizingByteQueue,
+};
 use super::routing::{
     effective_connection_mode, path_kind_from_transport_label, sync_direct_bwe_ctrl_for_path,
     sync_relay_rtt_ctrl_for_path, DirectBweController, RelayRttController,
@@ -76,6 +78,7 @@ pub(in crate::session_bridge) struct SessionThreadArgs<'a> {
     pub(in crate::session_bridge) scroll_state: Arc<ScrollDispatchState>,
     pub(in crate::session_bridge) external_network_gen: Arc<AtomicU64>,
     pub(in crate::session_bridge) window_shared: Arc<WindowBridgeShared>,
+    pub(in crate::session_bridge) lock_state_sync: LockStateSyncShared,
 }
 
 /// 单拍驱动循环控制流指令（精确对应主 `while` 循环中的继续 / `continue` / `break` / 早退 `return Err`）。
@@ -110,6 +113,7 @@ pub(in crate::session_bridge) struct SessionLoopState<'a> {
     pub(super) tool_permissions: Arc<Mutex<ToolPermissions>>,
     pub(super) still_refine_metrics: Arc<Mutex<crate::still_refine::StillRefineMetrics>>,
     pub(super) scroll_state: Arc<ScrollDispatchState>,
+    pub(super) lock_state_sync: LockStateSyncShared,
 
     pub(super) pending_control: Arc<Mutex<VecDeque<Vec<u8>>>>,
     pub(super) streaming_started: Arc<AtomicBool>,
@@ -646,6 +650,7 @@ impl<'a> SessionLoopState<'a> {
             tool_permissions: args.tool_permissions,
             still_refine_metrics: args.still_refine_metrics,
             scroll_state: args.scroll_state,
+            lock_state_sync: args.lock_state_sync,
             pending_control,
             streaming_started,
             backend_label,

@@ -68,6 +68,65 @@ pub use stream_b::{
 use rc_types::{Error, Result};
 use std::time::Duration;
 
+/// 键盘 CapsLock 的标准 Set 1 扫描码（跨平台统一为边沿触发脉冲语义）。
+///
+/// # 跨平台语义约定
+/// - **控制端（发送侧）**：每次发生 CapsLock 状态翻转均发送成对
+///   `InputEvent::Key { scancode: KEY_SCANCODE_CAPS_LOCK, pressed: true, .. }` 与
+///   `InputEvent::Key { scancode: KEY_SCANCODE_CAPS_LOCK, pressed: false, .. }` 边沿脉冲；
+///   不得纳入失焦自动松键集合，也不得转发长按自动重复（`repeat`）事件；
+/// - **被控端（接收侧）**：仅在 `pressed == true` 边沿翻转大写锁定态，
+///   `pressed == false` 为幂等抬起（Windows `SendInput` 与 macOS `IOHIDSetModifierLockState` 语义对齐）；
+/// - 建连就绪与窗口恢复焦点时的初态对齐由控制面可选 `SetLockState` 消息负责，不与按键脉冲混发。
+pub const KEY_SCANCODE_CAPS_LOCK: u16 = 0x003A;
+
+/// 被控端键盘锁定键状态快照（CapsLock / NumLock / ScrollLock）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KeyboardLockState {
+    /// CapsLock（大写锁定）是否开启。
+    pub caps_lock: bool,
+    /// NumLock（数字小键盘锁定）是否开启。
+    pub num_lock: bool,
+    /// ScrollLock（滚动锁定）是否开启。
+    pub scroll_lock: bool,
+}
+
+impl KeyboardLockState {
+    /// CapsLock 位掩码（bit 0）。
+    pub const BIT_CAPS_LOCK: u8 = 0x01;
+    /// NumLock 位掩码（bit 1）。
+    pub const BIT_NUM_LOCK: u8 = 0x02;
+    /// ScrollLock 位掩码（bit 2）。
+    pub const BIT_SCROLL_LOCK: u8 = 0x04;
+
+    /// 将三项锁定态紧凑编码为低 3 位位图（仅占 bit `0..=2`，绝不触碰高位如 bit 7）。
+    #[inline]
+    #[must_use]
+    pub const fn to_u8(self) -> u8 {
+        (if self.caps_lock {
+            Self::BIT_CAPS_LOCK
+        } else {
+            0
+        }) | (if self.num_lock { Self::BIT_NUM_LOCK } else { 0 })
+            | (if self.scroll_lock {
+                Self::BIT_SCROLL_LOCK
+            } else {
+                0
+            })
+    }
+
+    /// 从低 3 位位图还原锁定态（自动忽略高位元数据标志，如 `0x80` 有效位）。
+    #[inline]
+    #[must_use]
+    pub const fn from_u8(bits: u8) -> Self {
+        Self {
+            caps_lock: (bits & Self::BIT_CAPS_LOCK) != 0,
+            num_lock: (bits & Self::BIT_NUM_LOCK) != 0,
+            scroll_lock: (bits & Self::BIT_SCROLL_LOCK) != 0,
+        }
+    }
+}
+
 /// 鼠标按键。线格式 1 字节：`Left=0 Right=1 Middle=2 X1=3 X2=4`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -135,6 +194,9 @@ pub enum InputEvent {
     /// 按下 / 抬起键盘键。**关键事件**：立即 flush。扫描码而非虚拟键码
     /// （I5，跨布局不乱）：**Set 1 make code**，E0 前缀键编码为
     /// `0xE0 << 8 | code`（如右 Ctrl = `0xE01D`，左 Win = `0xE05B`）。
+    ///
+    /// 特别约定：`scancode == KEY_SCANCODE_CAPS_LOCK`（`0x3A`）跨平台统一为**边沿触发脉冲**
+    /// （每次翻转成对发送 `pressed = true` + `pressed = false`，被控端仅在 `pressed == true` 翻转）。
     Key {
         /// Set 1 扫描码（E0 前缀键 = `0xE0xx`）。
         scancode: u16,
@@ -420,6 +482,19 @@ pub trait InputInjector: Send {
     /// 默认返回 `Ok(())`，保持所有既有平台 `InputInjector` 零改动编译通过。
     fn inject_unicode_text(&mut self, _text: &str) -> Result<()> {
         Ok(())
+    }
+    /// 可选：显式对齐或查询被控端键盘锁定键状态（CapsLock / NumLock / ScrollLock）。
+    ///
+    /// 参数为 `Some(desired)` 时将对应锁定键幂等对齐至目标态；`None` 表示保持被控端原状
+    /// （避免无 NumLock/ScrollLock 的平台误改对端状态）。返回对齐后（或当前）的锁定态快照；
+    /// 不支持该能力的平台默认返回 `Ok(None)`，保持既有下游零改动兼容。
+    fn sync_lock_state(
+        &mut self,
+        _caps_lock: Option<bool>,
+        _num_lock: Option<bool>,
+        _scroll_lock: Option<bool>,
+    ) -> Result<Option<KeyboardLockState>> {
+        Ok(None)
     }
 }
 

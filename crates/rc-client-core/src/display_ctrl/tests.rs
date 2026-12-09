@@ -929,3 +929,46 @@ fn capabilities_capture_backend_and_encoder_hardware_serde_compat() {
     assert!(val_none.get("capture_backend").is_none());
     assert!(val_none.get("encoder_hardware").is_none());
 }
+
+#[test]
+fn lock_state_display_ctrl_messages_roundtrip_and_omit_none_fields() {
+    let set_caps_only = DisplayControlMsg::SetLockState {
+        caps_lock: Some(true),
+        num_lock: None,
+        scroll_lock: None,
+    };
+    let enc = encode_display_ctrl(&set_caps_only).expect("encode SetLockState");
+    let val: serde_json::Value = serde_json::from_slice(&enc).unwrap();
+    assert_eq!(val["kind"], "set_lock_state");
+    assert_eq!(val["caps_lock"], true);
+    assert!(val.get("num_lock").is_none());
+    assert!(val.get("scroll_lock").is_none());
+    assert_eq!(decode_display_ctrl(&enc), Some(set_caps_only));
+
+    let host_lock = DisplayControlMsg::HostLockState {
+        caps_lock: true,
+        num_lock: false,
+        scroll_lock: true,
+    };
+    let enc_host = encode_display_ctrl(&host_lock).expect("encode HostLockState");
+    let val_host: serde_json::Value = serde_json::from_slice(&enc_host).unwrap();
+    assert_eq!(val_host["kind"], "host_lock_state");
+    assert_eq!(val_host["caps_lock"], true);
+    assert_eq!(val_host["num_lock"], false);
+    assert_eq!(val_host["scroll_lock"], true);
+    assert_eq!(decode_display_ctrl(&enc_host), Some(host_lock));
+
+    // 最小 JSON 容错解码与未知未来字段向后兼容
+    assert_eq!(
+        decode_display_ctrl(br#"{"kind":"host_lock_state"}"#),
+        Some(DisplayControlMsg::HostLockState {
+            caps_lock: false,
+            num_lock: false,
+            scroll_lock: false,
+        })
+    );
+    assert_eq!(
+        decode_display_ctrl(br#"{"kind":"future_unknown_msg"}"#),
+        None
+    );
+}

@@ -128,6 +128,49 @@ impl SessionLoopCtx<'_> {
             Some(DisplayControlMsg::SetMediaPaused { paused }) => {
                 self.handle_set_media_paused(paused);
             }
+            Some(DisplayControlMsg::SetLockState {
+                caps_lock,
+                num_lock,
+                scroll_lock,
+            }) => {
+                let watch_only = self.is_watch_only();
+                if watch_only || self.host.state() != rc_session::SessionState::Streaming {
+                    return;
+                }
+                match self.host.sync_lock_state(caps_lock, num_lock, scroll_lock) {
+                    Ok(Some(lock)) => {
+                        // 桌面注入器已同步完成 OS 硬件写入，单窗路由器仅以 `apply_hardware = false` 同步缓存态。
+                        self.window_mode.sync_lock_state(
+                            Some(lock.caps_lock),
+                            Some(lock.num_lock),
+                            Some(lock.scroll_lock),
+                            watch_only,
+                            false,
+                        );
+                        if let Some(payload) =
+                            display_ctrl::encode_display_ctrl(&DisplayControlMsg::HostLockState {
+                                caps_lock: lock.caps_lock,
+                                num_lock: lock.num_lock,
+                                scroll_lock: lock.scroll_lock,
+                            })
+                        {
+                            self.pending_display_tx.set_lock_state(payload);
+                        }
+                    }
+                    Ok(None) => {
+                        self.window_mode.sync_lock_state(
+                            caps_lock,
+                            num_lock,
+                            scroll_lock,
+                            watch_only,
+                            true,
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("[rc-host] SetLockState failed (non-fatal): {e}");
+                    }
+                }
+            }
             Some(
                 upd_msg @ (DisplayControlMsg::UpdateTrigger { .. }
                 | DisplayControlMsg::UpdateCancel

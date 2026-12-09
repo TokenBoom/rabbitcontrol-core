@@ -1014,3 +1014,113 @@ fn reliable_tcp_media_exempts_fec_and_enables_384k_backpressure_above_256k_relay
     );
     host.close(ByeReason::Normal).expect("close");
 }
+
+#[test]
+fn host_sync_lock_state_enforces_streaming_and_watch_only_guards() {
+    use rc_input::KeyboardLockState;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+
+    struct LockTrackingInjector {
+        calls: Arc<AtomicUsize>,
+        state: Arc<Mutex<KeyboardLockState>>,
+    }
+
+    impl InputInjector for LockTrackingInjector {
+        fn inject(&mut self, _events: &[InputEvent]) -> Result<()> {
+            Ok(())
+        }
+        fn set_screen_size(&mut self, _w: u32, _h: u32) {}
+        fn sync_lock_state(
+            &mut self,
+            caps_lock: Option<bool>,
+            num_lock: Option<bool>,
+            scroll_lock: Option<bool>,
+        ) -> Result<Option<KeyboardLockState>> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let mut st = self.state.lock().expect("lock state");
+            if let Some(v) = caps_lock {
+                st.caps_lock = v;
+            }
+            if let Some(v) = num_lock {
+                st.num_lock = v;
+            }
+            if let Some(v) = scroll_lock {
+                st.scroll_lock = v;
+            }
+            Ok(Some(*st))
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let state = Arc::new(Mutex::new(KeyboardLockState {
+        caps_lock: false,
+        num_lock: true,
+        scroll_lock: false,
+    }));
+    let inj = LockTrackingInjector {
+        calls: Arc::clone(&calls),
+        state: Arc::clone(&state),
+    };
+
+    let mut mock = MockTransport::new();
+    mock.deliver_reliable(&hello_msg(caps(), proto::AuthMethod::None));
+    let mut host = HostSession::with_parts(
+        host_cfg(Box::new(inj)),
+        Box::new(mock),
+        fake_capture(FakeContent::Static),
+        fake_encoder(),
+        zero_clock(),
+    )
+    .expect("with_parts");
+
+    // 1) Connected（握手前）：必须拒绝对底层注入器发起锁定态写入
+    assert_eq!(host.state(), SessionState::Connected);
+    assert_eq!(host.sync_lock_state(Some(true), None, None).unwrap(), None);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    // 2) Streaming + watch_only = true：必须严格拦截
+    host.handshake().expect("handshake");
+    assert_eq!(host.state(), SessionState::Streaming);
+    host.controller_meta = Some(proto::ControllerMeta {
+        device_id: "dev-viewer".to_string(),
+        device_name: "viewer".to_string(),
+        os: "macos".to_string(),
+        mode: proto::CONTROLLER_MODE_WATCH_ONLY,
+    });
+    assert_eq!(host.sync_lock_state(Some(true), None, None).unwrap(), None);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    // 3) Streaming + watch_only = false：精确透传且保留未指定键（num_lock=true 不被误改）
+    host.controller_meta = Some(proto::ControllerMeta {
+        device_id: "dev-ctrl".to_string(),
+        device_name: "controller".to_string(),
+        os: "macos".to_string(),
+        mode: proto::CONTROLLER_MODE_REMOTE_CONTROL,
+    });
+    let snap = host
+        .sync_lock_state(Some(true), None, None)
+        .unwrap()
+        .expect("must return updated lock state");
+    assert_eq!(
+        snap,
+        KeyboardLockState {
+            caps_lock: true,
+            num_lock: true,
+            scroll_lock: false,
+        }
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    // 4) Detached（断连保持态）：必须拦截
+    host.on_disconnected(0);
+    assert_eq!(host.state(), SessionState::Detached);
+    assert_eq!(host.sync_lock_state(Some(false), None, None).unwrap(), None);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    // 5) Closed：必须拦截
+    host.close(ByeReason::Normal).expect("close");
+    assert_eq!(host.state(), SessionState::Closed);
+    assert_eq!(host.sync_lock_state(Some(false), None, None).unwrap(), None);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}

@@ -33,6 +33,7 @@ impl SessionLoopState<'_> {
     pub(in crate::session_bridge) fn tick_streaming(&mut self) -> LoopStep {
         let now_us = (self.clock64_reader)();
         if let Err(e) = self.client.pump_probes(now_us) {
+            self.lock_state_sync.clear_host_state();
             return LoopStep::ReturnErr(classify_runtime_err_end(
                 "探测泵失败",
                 &e,
@@ -40,6 +41,7 @@ impl SessionLoopState<'_> {
             ));
         }
         if self.client.state() != SessionState::Streaming {
+            self.lock_state_sync.clear_host_state();
             if self.client.state() == SessionState::Reconnecting {
                 self.streaming_started.store(false, Ordering::Release);
                 self.window_mode.clear_pending_window_inputs();
@@ -69,8 +71,11 @@ impl SessionLoopState<'_> {
         if self.pending_pacing_disable {
             self.sync_renderer_pacing_disabled();
         }
+        // 在 `client.tick()` 泵出 Stream B 键鼠事件之前优先冲刷待发 `SetLockState`，
+        // 杜绝获焦后首字或首按 CapsLock 在 Stream B 上抢跑覆盖锁定态对齐。
+        let pre_tick_lock_sent = self.flush_pending_lock_state_sync();
 
-        let budget = if self.last_busy {
+        let budget = if self.last_busy || pre_tick_lock_sent {
             RUN_POLL_BUDGET
         } else {
             RUN_IDLE_POLL_BUDGET
@@ -92,6 +97,7 @@ impl SessionLoopState<'_> {
         };
         if let Some(stop) = tick_report.closed {
             self.streaming_started.store(false, Ordering::Release);
+            self.lock_state_sync.clear_host_state();
             self.pending_control
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -101,6 +107,7 @@ impl SessionLoopState<'_> {
         }
         if self.client.state() != SessionState::Streaming {
             self.streaming_started.store(false, Ordering::Release);
+            self.lock_state_sync.clear_host_state();
             self.window_mode.clear_pending_window_inputs();
             self.pending_control
                 .lock()
@@ -136,10 +143,56 @@ impl SessionLoopState<'_> {
         let window_busy = self.sync_window_mode_per_tick();
         let audio_busy = self.pump_audio_packets();
         let (tools_busy, decode_failure_busy) = self.pump_tools_and_display_ctrl();
-        self.last_busy =
-            tick_report.busy || window_busy || tools_busy || audio_busy || decode_failure_busy;
+        self.last_busy = pre_tick_lock_sent
+            || tick_report.busy
+            || window_busy
+            || tools_busy
+            || audio_busy
+            || decode_failure_busy;
 
         self.pump_hud_and_decode_health()
+    }
+
+    /// 优先冲刷无锁 `pending_lock_state_sync` 槽位（仅在 `Streaming && !live_watch_only` 下发送）。
+    ///
+    /// 若 `ClientSession::send_tool_message_slice` 遇关键控制让路或 `WouldBlock` 暂未发出，
+    /// 将未发位以“下层合并”原子归还，确保并发期间 UI 写入的新锁定态永不被旧值覆盖。
+    pub(in crate::session_bridge) fn flush_pending_lock_state_sync(&mut self) -> bool {
+        if self.client.state() != SessionState::Streaming {
+            return false;
+        }
+        if self.live_watch_only.load(Ordering::Acquire) {
+            self.lock_state_sync.clear_pending();
+            return false;
+        }
+        let bits = self.lock_state_sync.take_pending();
+        if bits == 0 {
+            return false;
+        }
+        let (caps_lock, num_lock, scroll_lock) =
+            super::super::queues::decode_pending_lock_sync(bits);
+        let Some(payload) = display_ctrl::encode_display_ctrl(&DisplayControlMsg::SetLockState {
+            caps_lock,
+            num_lock,
+            scroll_lock,
+        }) else {
+            return false;
+        };
+        match self
+            .client
+            .send_tool_message_slice(TOOL_CHANNEL_DISPLAY_CTRL, &payload)
+        {
+            Ok(()) => true,
+            Err(rc_types::Error::InvalidConfig(_)) => false,
+            Err(_) => {
+                if self.live_watch_only.load(Ordering::Acquire) {
+                    self.lock_state_sync.clear_pending();
+                } else {
+                    self.lock_state_sync.restore_unsent(bits);
+                }
+                false
+            }
+        }
     }
 
     fn pump_bwe_controller(&mut self) {
@@ -614,6 +667,20 @@ impl SessionLoopState<'_> {
                         false,
                     );
                 }
+            }
+            DisplayControlMsg::HostLockState {
+                caps_lock,
+                num_lock,
+                scroll_lock,
+            } => {
+                // 只读更新本地无锁缓存，绝不回发 SetLockState（零风暴）。
+                self.lock_state_sync
+                    .set_host_state(rc_input::KeyboardLockState {
+                        caps_lock: *caps_lock,
+                        num_lock: *num_lock,
+                        scroll_lock: *scroll_lock,
+                    });
+                suppress_update_emit = true;
             }
             _ => {
                 if self.handle_incoming_window_display_ctrl(&msg) {
@@ -1112,6 +1179,9 @@ impl SessionLoopState<'_> {
                     self.update_tx
                         .push(SessionUpdate::RemoteUpdateStatus(rprog));
                 }
+            }
+            if self.flush_pending_lock_state_sync() {
+                *tools_busy = true;
             }
             if flush_pending_display_tx_checked(
                 &mut self.pending_display_tx,

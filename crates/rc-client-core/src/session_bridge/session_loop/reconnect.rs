@@ -28,6 +28,7 @@ impl SessionLoopState<'_> {
         if !self.in_reconnecting {
             self.in_reconnecting = true;
             self.streaming_started.store(false, Ordering::Release);
+            self.lock_state_sync.clear_host_state();
             self.window_mode.clear_pending_window_inputs();
             self.pending_control
                 .lock()
@@ -97,6 +98,7 @@ impl SessionLoopState<'_> {
         refresh_after_reconnect_outcome(&mut self.client, &self.input_rx, &self.scroll_state);
         self.on_window_mode_reconnect(outcome);
         if matches!(outcome, ReconnectOutcome::Rebuilt) {
+            self.lock_state_sync.clear_host_state();
             self.backend = self
                 .backend_label
                 .lock()

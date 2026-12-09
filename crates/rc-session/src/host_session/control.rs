@@ -310,6 +310,24 @@ impl HostSession {
         Ok((injected, has_key))
     }
 
+    /// 显式对齐或查询被控端键盘锁定键状态（CapsLock / NumLock / ScrollLock）。
+    ///
+    /// 仅在 `SessionState::Streaming` 且非只读观看模式（`!is_watch_only()`）下放行，
+    /// 其余状态一律静默返回 `Ok(None)`，绝不触碰底层系统注入器。
+    pub fn sync_lock_state(
+        &mut self,
+        caps_lock: Option<bool>,
+        num_lock: Option<bool>,
+        scroll_lock: Option<bool>,
+    ) -> Result<Option<rc_input::KeyboardLockState>> {
+        if self.state != SessionState::Streaming || self.is_watch_only() {
+            return Ok(None);
+        }
+        self.cfg
+            .injector
+            .sync_lock_state(caps_lock, num_lock, scroll_lock)
+    }
+
     // ─────────────────────────────────────────────────────────────
     // T20：剪贴板 UTF-8 纯文本双向同步（与 ClientSession 完全对称）
     // ─────────────────────────────────────────────────────────────

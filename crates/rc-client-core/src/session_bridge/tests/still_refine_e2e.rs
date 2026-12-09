@@ -176,6 +176,7 @@ fn make_test_session_loop(
         scroll_state: Arc::new(ScrollDispatchState::new()),
         external_network_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         window_shared: Arc::new(crate::session_bridge::window_mode::WindowBridgeShared::new()),
+        lock_state_sync: Default::default(),
     };
 
     let est = EstablishedSession {

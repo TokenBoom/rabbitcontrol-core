@@ -444,6 +444,19 @@ impl SessionLoopState<'_> {
         for mut dmsg in self.display_ctrl_rx.drain_all() {
             let mut is_update_trigger = false;
             match &mut dmsg {
+                DisplayControlMsg::SetLockState {
+                    caps_lock,
+                    num_lock,
+                    scroll_lock,
+                } => {
+                    // 兜底拦截经 `send_display_ctrl` 直发的 `SetLockState`：观看模式丢弃，
+                    // 否则并入专用无锁槽位优先冲刷，绝不挤占共享 `pending_display_tx`。
+                    if !self.live_watch_only.load(Ordering::Acquire) {
+                        self.lock_state_sync
+                            .merge_pending(*caps_lock, *num_lock, *scroll_lock);
+                    }
+                    continue;
+                }
                 DisplayControlMsg::WindowRequestIdr { stream_id, reason } => {
                     // 外部窗口解码代理发起的 IDR 请求必须经 `ClientSession::request_window_idr`
                     // 接入单流 `IdrController` 去抖、置位 `chain_broken` 并臂装看门狗，

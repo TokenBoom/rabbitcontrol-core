@@ -974,6 +974,30 @@ pub enum DisplayControlMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         count: Option<u32>,
     },
+    /// 控制端 → 被控端：显式对齐键盘锁定键状态（建连就绪 / 窗口获焦时可选发送；`None` 表示保持被控端原状）。
+    SetLockState {
+        /// 目标 CapsLock 状态（`None` = 保持不变）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caps_lock: Option<bool>,
+        /// 目标 NumLock 状态（`None` = 保持不变）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        num_lock: Option<bool>,
+        /// 目标 ScrollLock 状态（`None` = 保持不变）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scroll_lock: Option<bool>,
+    },
+    /// 被控端 → 控制端：只读上报被控端当前键盘锁定键状态快照（控制端仅更新本地缓存，绝不回发 `SetLockState`）。
+    HostLockState {
+        /// 被控端当前 CapsLock 状态。
+        #[serde(default)]
+        caps_lock: bool,
+        /// 被控端当前 NumLock 状态。
+        #[serde(default)]
+        num_lock: bool,
+        /// 被控端当前 ScrollLock 状态。
+        #[serde(default)]
+        scroll_lock: bool,
+    },
 }
 
 const BASE64_ALPHABET: &[u8; 64] =

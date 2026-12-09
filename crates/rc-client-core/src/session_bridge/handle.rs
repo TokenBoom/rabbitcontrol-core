@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use rc_input::{InputEvent, StreamBEvent};
+use rc_input::{InputEvent, KeyboardLockState, StreamBEvent};
 use rc_session::{ToolPermissions, WindowFrameSink, TOOL_CHANNEL_TERMINAL};
 use rc_tools::{FileEvent, PortMapRuleSnapshot, TerminalEvent, WindowDropDirection};
 
@@ -13,7 +13,7 @@ use crate::display_ctrl::{DisplayControlMsg, WindowModeCapabilities};
 use crate::platform::PreallocatedRenderSurface;
 
 use super::adapters::{ActiveRelayInterrupt, LayerLease};
-use super::queues::{BoundedInputQueue, BoundedQueue, BoundedUpdateQueue};
+use super::queues::{BoundedInputQueue, BoundedQueue, BoundedUpdateQueue, LockStateSyncShared};
 use super::session_loop::{run_session_thread, SessionThreadArgs};
 use super::tools::file_worker::{WorkerExitGuard, WorkerExitSignal};
 use super::tools::{FileClientHandle, FileClientWorker, ToolClientHandle, ToolClientHub};
@@ -228,6 +228,7 @@ pub struct SessionHandle {
     pub(in crate::session_bridge) upgrade_surface: Arc<Mutex<Option<PreallocatedRenderSurface>>>,
     pub(in crate::session_bridge) external_network_gen: Arc<AtomicU64>,
     pub(in crate::session_bridge) window_shared: Arc<WindowBridgeShared>,
+    pub(in crate::session_bridge) lock_state_sync: LockStateSyncShared,
     pub(in crate::session_bridge) session_exited: Option<Arc<WorkerExitSignal>>,
     pub(in crate::session_bridge) thread: Option<JoinHandle<()>>,
 }
@@ -285,6 +286,7 @@ impl SessionHandle {
         ));
         let scroll_state = Arc::new(ScrollDispatchState::new());
         let window_shared = Arc::new(WindowBridgeShared::new());
+        let lock_state_sync = LockStateSyncShared::new();
         cfg.encrypt_connection = true;
         let encrypt_connection = true;
         let base_config = cfg.clone();
@@ -308,6 +310,7 @@ impl SessionHandle {
         let t_upgrade_surface = Arc::clone(&upgrade_surface);
         let t_external_network_gen = Arc::clone(&external_network_gen);
         let t_window_shared = Arc::clone(&window_shared);
+        let t_lock_state_sync = lock_state_sync.clone();
         let session_exited = Arc::new(WorkerExitSignal::new());
         let t_session_exited = Arc::clone(&session_exited);
 
@@ -320,6 +323,7 @@ impl SessionHandle {
 
                 let mut file_worker = file_worker;
                 let window_shared_cleanup = Arc::clone(&t_window_shared);
+                let lock_state_cleanup = t_lock_state_sync.clone();
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     run_session_thread(SessionThreadArgs {
                         cfg,
@@ -342,6 +346,7 @@ impl SessionHandle {
                         scroll_state: t_scroll_state,
                         external_network_gen: t_external_network_gen,
                         window_shared: t_window_shared,
+                        lock_state_sync: t_lock_state_sync,
                     })
                 }));
                 let end = match res {
@@ -349,9 +354,11 @@ impl SessionHandle {
                     Err(_) => SessionEnd::fatal("会话线程异常退出"),
                 };
                 // 先标记非运行并回收专用文件工作线程与窗口拖放工作线程（幂等，覆盖早退/panic 路径），
-                // 再重置本地工具枢纽。
+                // 再重置本地工具枢纽与锁定态无锁缓存。
                 // 注意：主机侧后台终端继续保留在被控端供下次重连恢复，不在此伪造 Exited(-1)。
                 t_running.store(false, Ordering::Release);
+                lock_state_cleanup.clear_pending();
+                lock_state_cleanup.clear_host_state();
                 file_worker.shutdown();
                 window_shared_cleanup.window_drop.shutdown();
                 {
@@ -419,6 +426,7 @@ impl SessionHandle {
             upgrade_surface,
             external_network_gen,
             window_shared,
+            lock_state_sync,
             session_exited: Some(session_exited),
             thread: Some(handle),
         })
@@ -606,12 +614,41 @@ impl SessionHandle {
     pub fn set_watch_only(&self, enabled: bool) {
         self.watch_only.store(enabled, Ordering::Release);
         if enabled {
+            self.lock_state_sync.clear_pending();
             self.scroll_state.reset_accumulator();
             self.window_shared.window_input_tx.clear();
             self.window_shared
                 .window_drop
                 .set_permissions_allowed(false);
         }
+    }
+
+    /// 显式请求对齐被控端键盘锁定键状态（CapsLock / NumLock / ScrollLock）。
+    ///
+    /// - 仅在建连就绪、窗口获焦或切回可控制态时调用（**严禁**与按键脉冲 `0x3A` 同时发送，杜绝双翻）；
+    /// - 经专用无锁合并槽下发并立即唤醒底层传输，在 `SessionLoopState::tick_streaming()` 中优先于 Stream B 输入冲刷，
+    ///   绝不挤占共享 `display_ctrl_tx`；
+    /// - 只读观看模式（`watch_only`）、会话未运行或三项均为 `None` 时静默跳过。
+    pub fn sync_lock_state(
+        &self,
+        caps_lock: Option<bool>,
+        num_lock: Option<bool>,
+        scroll_lock: Option<bool>,
+    ) {
+        if !self.is_running() || self.watch_only.load(Ordering::Acquire) {
+            return;
+        }
+        if self
+            .lock_state_sync
+            .merge_pending(caps_lock, num_lock, scroll_lock)
+        {
+            self.input_tx.wake_transport();
+        }
+    }
+
+    /// 无锁读取被控端最近一次通过 `HostLockState` 上报的键盘锁定态快照（尚未收到或断连后返回 `None`）。
+    pub fn host_lock_state(&self) -> Option<KeyboardLockState> {
+        self.lock_state_sync.host_state()
     }
 
     /// 注册或清除单应用窗口压缩帧同步快路径回调（零主线程跳转直推 `DockProxyIPCServer`）。

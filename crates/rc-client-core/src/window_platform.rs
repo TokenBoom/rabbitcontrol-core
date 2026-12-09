@@ -183,6 +183,21 @@ pub trait WindowSilentInputRouter: Send {
 
     /// 同步当前允许接收静默输入与拖出监控的共享窗口 ID 集合。
     fn set_watched_windows(&mut self, _window_ids: &[u32]) {}
+
+    /// 同步单应用窗口输入路由器的键盘锁定态（CapsLock / NumLock / ScrollLock）。
+    ///
+    /// - `apply_hardware == false`：桌面注入器已同步完成 OS 硬件写入，此处仅更新单窗路由器内存缓存，
+    ///   避免跨线程异步重复写硬件覆盖后续桌面按键；
+    /// - `apply_hardware == true`：由窗口路由器执行硬件同步与缓存更新。
+    fn sync_lock_state(
+        &mut self,
+        _caps_lock: Option<bool>,
+        _num_lock: Option<bool>,
+        _scroll_lock: Option<bool>,
+        _apply_hardware: bool,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// 独立的远端窗口文件拖出监听句柄（例如基于线程安全 CarbonCore Pasteboard 轮询）。

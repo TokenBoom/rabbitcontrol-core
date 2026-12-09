@@ -1286,6 +1286,7 @@ fn session_loop_cursor_shape_update_caches_and_respects_mouse_modes() {
         scroll_state: Arc::new(ScrollDispatchState::new()),
         external_network_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         window_shared: Arc::new(crate::session_bridge::window_mode::WindowBridgeShared::new()),
+        lock_state_sync: Default::default(),
     };
 
     let est = EstablishedSession {

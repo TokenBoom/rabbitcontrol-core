@@ -644,6 +644,31 @@ impl HostWindowModeState {
         self.sync_drop_permissions(allow_file_transfer, watch_only);
     }
 
+    /// 同步窗口模式输入路由器的键盘锁定态（受 `is_enabled() && !watch_only && !watch_only_flag` 纵深门控）。
+    ///
+    /// 当桌面注入器已同步完成 OS 硬件写入时，调用方传入 `apply_hardware = false` 仅同步内存缓存，
+    /// 避免后台单窗路由线程异步覆写 OS 硬件引发跨线程竞态。
+    pub(in crate::host_bridge) fn sync_lock_state(
+        &mut self,
+        caps_lock: Option<bool>,
+        num_lock: Option<bool>,
+        scroll_lock: Option<bool>,
+        watch_only: bool,
+        apply_hardware: bool,
+    ) {
+        if !self.is_enabled() || watch_only || self.watch_only_flag.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(ref router) = self.input_router {
+            let sync_res = router.lock().ok().map(|mut guard| {
+                guard.sync_lock_state(caps_lock, num_lock, scroll_lock, apply_hardware)
+            });
+            if let Some(Err(e)) = sync_res {
+                eprintln!("[rc-host] window_mode sync_lock_state failed (non-fatal): {e}");
+            }
+        }
+    }
+
     /// 同步 `WindowDropWorker` 运行期权限（撤销时立即中止在途传输并原子删除所有临时文件）。
     pub(in crate::host_bridge) fn sync_drop_permissions(
         &mut self,

@@ -241,3 +241,31 @@ fn mouse_wheel_pixel_wire_roundtrip_and_validation() {
     let err = decode_events(&extra).unwrap_err();
     assert!(err.to_string().contains("trailing bytes"), "{err}");
 }
+
+#[test]
+fn keyboard_lock_state_bit_packing_and_noop_default() {
+    assert_eq!(KEY_SCANCODE_CAPS_LOCK, 0x003A);
+    assert_eq!(KeyboardLockState::default().to_u8(), 0);
+    for caps in [false, true] {
+        for num in [false, true] {
+            for scroll in [false, true] {
+                let st = KeyboardLockState {
+                    caps_lock: caps,
+                    num_lock: num,
+                    scroll_lock: scroll,
+                };
+                let bits = st.to_u8();
+                assert_eq!(bits & !0x07, 0, "to_u8 仅允许占用低 3 位");
+                assert_eq!(KeyboardLockState::from_u8(bits), st);
+                // 高位元数据标志（如 0x80 有效位）不得污染解码结果
+                assert_eq!(KeyboardLockState::from_u8(bits | 0xF8), st);
+            }
+        }
+    }
+
+    let mut noop = NoopInjector;
+    assert_eq!(
+        noop.sync_lock_state(Some(true), None, Some(false)).unwrap(),
+        None
+    );
+}

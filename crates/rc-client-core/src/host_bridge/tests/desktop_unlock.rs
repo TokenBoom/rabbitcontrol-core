@@ -311,3 +311,377 @@ fn desktop_unlock_async_completion_handles_unlocked_invalid_and_failed() {
         .unwrap_or_else(|e| e.into_inner())
         .record_success();
 }
+
+#[test]
+fn host_outbox_sticky_lock_state_survives_transient_flood_and_window_mode_enforces_watch_only() {
+    use crate::host_bridge::outbox::HostDisplayCtrlOutbox;
+    use crate::host_bridge::window_mode::HostWindowModeState;
+    use crate::window_platform::WindowSilentInputRouter;
+    use std::sync::{Arc, Mutex};
+
+    // 1) 专用 sticky_lock_state 槽位：覆盖最新且不被 64 槽 push_transient 洪峰淘汰，clear() 时一并清空
+    let mut outbox = HostDisplayCtrlOutbox::new();
+    let old_lock = display_ctrl::encode_display_ctrl(&DisplayControlMsg::HostLockState {
+        caps_lock: false,
+        num_lock: false,
+        scroll_lock: false,
+    })
+    .unwrap();
+    let new_lock = display_ctrl::encode_display_ctrl(&DisplayControlMsg::HostLockState {
+        caps_lock: true,
+        num_lock: true,
+        scroll_lock: false,
+    })
+    .unwrap();
+    outbox.set_lock_state(old_lock);
+    outbox.set_lock_state(new_lock.clone());
+    for i in 0..80u32 {
+        outbox.push_transient(vec![i as u8]);
+    }
+    assert!(!outbox.is_empty());
+
+    let mut flushed = Vec::new();
+    outbox.flush(
+        1,
+        |frame| -> Result<(), ()> {
+            flushed.push(frame.to_vec());
+            Ok(())
+        },
+        |_| false,
+    );
+    assert_eq!(
+        flushed,
+        vec![new_lock],
+        "sticky_lock_state must flush latest value before transient queue"
+    );
+
+    outbox.set_lock_state(vec![1, 2, 3]);
+    outbox.clear();
+    assert!(outbox.is_empty());
+
+    // 2) HostWindowModeState::sync_lock_state 强制 watch_only 门控并透传 apply_hardware
+    type LockSyncCall = (Option<bool>, Option<bool>, Option<bool>, bool);
+    #[derive(Default)]
+    struct RecordingRouter {
+        calls: Arc<Mutex<Vec<LockSyncCall>>>,
+    }
+    impl WindowSilentInputRouter for RecordingRouter {
+        fn inject_window_input(
+            &mut self,
+            _window_id: u32,
+            _event: rc_input::InputEvent,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn sync_lock_state(
+            &mut self,
+            caps_lock: Option<bool>,
+            num_lock: Option<bool>,
+            scroll_lock: Option<bool>,
+            apply_hardware: bool,
+        ) -> Result<(), String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((caps_lock, num_lock, scroll_lock, apply_hardware));
+            Ok(())
+        }
+    }
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut wm = HostWindowModeState::with_hooks(true, true, false, None);
+    wm.effective_caps.supports_window_mode = true;
+    wm.input_router = Some(Arc::new(Mutex::new(Box::new(RecordingRouter {
+        calls: Arc::clone(&calls),
+    }))));
+
+    // watch_only 参数为 true 时必须拦死
+    wm.sync_lock_state(Some(true), None, None, true, false);
+    assert!(calls.lock().unwrap().is_empty());
+
+    // watch_only_flag 原子置 true 时即使参数传 false 也必须拦死
+    wm.sync_watch_only(true, true);
+    wm.sync_lock_state(Some(true), None, None, false, false);
+    assert!(calls.lock().unwrap().is_empty());
+
+    // 恢复可控态后精确透传 apply_hardware = false 与 true
+    wm.sync_watch_only(false, true);
+    wm.sync_lock_state(Some(true), Some(false), None, false, false);
+    wm.sync_lock_state(Some(false), None, None, false, true);
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec![
+            (Some(true), Some(false), None, false),
+            (Some(false), None, None, true),
+        ]
+    );
+}
+
+#[test]
+fn host_dispatch_set_lock_state_enforces_single_writer_and_watch_only_across_all_branches() {
+    use super::mock::{TestHostMediaOverride, TestSessionLoopDeps};
+    use crate::window_platform::WindowSilentInputRouter;
+    use rc_input::{InputEvent, InputInjector, KeyboardLockState};
+    use rc_session::proto::{
+        AuthMethod, ControlMessage, ControllerMeta, Hello, SessionParams,
+        CONTROLLER_MODE_REMOTE_CONTROL, CONTROLLER_MODE_WATCH_ONLY, PROTOCOL_VERSION,
+    };
+    use rc_session::{HostSession, HostSessionConfig};
+    use rc_types::{Error, Resolution};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    #[derive(Clone, Copy)]
+    enum MockInjectorBehavior {
+        Updated(KeyboardLockState),
+        Unsupported,
+        Failed,
+    }
+
+    type InjectorSyncCall = (Option<bool>, Option<bool>, Option<bool>);
+
+    struct ConfigurableLockInjector {
+        behavior: Arc<Mutex<MockInjectorBehavior>>,
+        calls: Arc<Mutex<Vec<InjectorSyncCall>>>,
+    }
+    impl InputInjector for ConfigurableLockInjector {
+        fn inject(&mut self, _events: &[InputEvent]) -> rc_types::Result<()> {
+            Ok(())
+        }
+        fn set_screen_size(&mut self, _w: u32, _h: u32) {}
+        fn sync_lock_state(
+            &mut self,
+            caps_lock: Option<bool>,
+            num_lock: Option<bool>,
+            scroll_lock: Option<bool>,
+        ) -> rc_types::Result<Option<KeyboardLockState>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((caps_lock, num_lock, scroll_lock));
+            match *self.behavior.lock().unwrap() {
+                MockInjectorBehavior::Updated(st) => Ok(Some(st)),
+                MockInjectorBehavior::Unsupported => Ok(None),
+                MockInjectorBehavior::Failed => Err(Error::InvalidConfig("iokit denied".into())),
+            }
+        }
+    }
+
+    type RouterSyncCall = (Option<bool>, Option<bool>, Option<bool>, bool);
+    struct RecordingRouter {
+        calls: Arc<Mutex<Vec<RouterSyncCall>>>,
+    }
+    impl WindowSilentInputRouter for RecordingRouter {
+        fn inject_window_input(
+            &mut self,
+            _window_id: u32,
+            _event: InputEvent,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn sync_lock_state(
+            &mut self,
+            caps_lock: Option<bool>,
+            num_lock: Option<bool>,
+            scroll_lock: Option<bool>,
+            apply_hardware: bool,
+        ) -> Result<(), String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((caps_lock, num_lock, scroll_lock, apply_hardware));
+            Ok(())
+        }
+    }
+
+    let behavior = Arc::new(Mutex::new(MockInjectorBehavior::Updated(
+        KeyboardLockState {
+            caps_lock: true,
+            num_lock: true,
+            scroll_lock: false,
+        },
+    )));
+    let inj_calls = Arc::new(Mutex::new(Vec::new()));
+    let router_calls = Arc::new(Mutex::new(Vec::new()));
+
+    let mut harness = TestSessionLoopDeps::new(Arc::new(|| 10_000));
+    let mut mock_t = rc_session::testkit::MockTransport::new();
+    mock_t.deliver_reliable(&ControlMessage::Hello(Hello {
+        version: PROTOCOL_VERSION,
+        session_id: 77,
+        requested: SessionParams {
+            width: 64,
+            height: 64,
+            fps: 30,
+            bitrate_bps: 1_000_000,
+        },
+        auth_method: AuthMethod::None,
+        auth_payload: Vec::new(),
+    }));
+    let mut transport_handle = mock_t.clone();
+    let cfg = HostSessionConfig {
+        listen_addr: "127.0.0.1:9909".parse().unwrap(),
+        mtu: 1200,
+        caps: SessionParams {
+            width: 64,
+            height: 64,
+            fps: 30,
+            bitrate_bps: 1_000_000,
+        },
+        pipeline: rc_pipeline::PipelineConfig {
+            resolution: Resolution::new(64, 64),
+            fps: 30,
+            bitrate_bps: 1_000_000,
+            prefer_hardware: false,
+            ..rc_pipeline::PipelineConfig::default()
+        },
+        handshake_timeout: Duration::from_millis(500),
+        injector: Box::new(ConfigurableLockInjector {
+            behavior: Arc::clone(&behavior),
+            calls: Arc::clone(&inj_calls),
+        }),
+        pace_capture: true,
+        auth: rc_session::HostAuthConfig::default(),
+        approver: Box::new(rc_session::AutoApprover),
+        tool_permissions: rc_session::ToolPermissions::all_allowed(),
+    };
+    let mut host = HostSession::with_parts(
+        cfg,
+        Box::new(mock_t),
+        Box::new(
+            rc_capture::FakeBackend::new(rc_capture::FakeBackendConfig {
+                display: rc_capture::DisplayInfo {
+                    id: rc_types::DisplayId(0),
+                    resolution: Resolution::new(64, 64),
+                    scale: 1.0,
+                    hdr: false,
+                },
+                fps: 30,
+                content: rc_capture::FakeContent::Static,
+                dirty_rect: None,
+            })
+            .unwrap(),
+        ),
+        Box::new(
+            rc_encode::FakeEncoder::new(rc_encode::EncoderConfig {
+                resolution: Resolution::new(64, 64),
+                fps: 30,
+                bitrate_bps: 1_000_000,
+                ..rc_encode::EncoderConfig::default()
+            })
+            .unwrap(),
+        ),
+        Arc::clone(&harness.clock),
+    )
+    .unwrap();
+    host.handshake().unwrap();
+
+    let mut ctx = harness.make_ctx(
+        &mut host,
+        TestHostMediaOverride {
+            native_res: Resolution::new(64, 64),
+            max_res: Resolution::new(64, 64),
+            auto_hidpi: false,
+            hevc_available: false,
+            encode_caps: rc_pipeline::default_codec_capabilities(false),
+            platform: None,
+        },
+    );
+    ctx.window_mode.effective_caps.supports_window_mode = true;
+    ctx.window_mode.input_router = Some(Arc::new(Mutex::new(Box::new(RecordingRouter {
+        calls: Arc::clone(&router_calls),
+    }))));
+
+    let set_caps_true = display_ctrl::encode_display_ctrl(&DisplayControlMsg::SetLockState {
+        caps_lock: Some(true),
+        num_lock: None,
+        scroll_lock: None,
+    })
+    .unwrap();
+
+    // 分支 1：桌面注入器返回 Ok(Some(lock)) -> 单窗仅收 apply_hardware=false + outbox 入队 HostLockState
+    ctx.dispatch_display_ctrl_msg(set_caps_true.clone());
+    assert_eq!(*inj_calls.lock().unwrap(), vec![(Some(true), None, None)]);
+    assert_eq!(
+        *router_calls.lock().unwrap(),
+        vec![(Some(true), Some(true), Some(false), false)]
+    );
+    let sticky = ctx
+        .pending_display_tx
+        .sticky_lock_state
+        .take()
+        .expect("HostLockState must be queued in sticky_lock_state");
+    assert_eq!(
+        display_ctrl::decode_display_ctrl(&sticky),
+        Some(DisplayControlMsg::HostLockState {
+            caps_lock: true,
+            num_lock: true,
+            scroll_lock: false,
+        })
+    );
+
+    // 分支 2：桌面注入器返回 Ok(None) -> 单窗收原始参数且 apply_hardware=true，不入队 HostLockState
+    inj_calls.lock().unwrap().clear();
+    router_calls.lock().unwrap().clear();
+    *behavior.lock().unwrap() = MockInjectorBehavior::Unsupported;
+    ctx.dispatch_display_ctrl_msg(set_caps_true.clone());
+    assert_eq!(*inj_calls.lock().unwrap(), vec![(Some(true), None, None)]);
+    assert_eq!(
+        *router_calls.lock().unwrap(),
+        vec![(Some(true), None, None, true)]
+    );
+    assert!(ctx.pending_display_tx.sticky_lock_state.is_none());
+
+    // 分支 3：桌面注入器返回 Err -> 非致命，不更新单窗缓存也不伪造 HostLockState
+    inj_calls.lock().unwrap().clear();
+    router_calls.lock().unwrap().clear();
+    *behavior.lock().unwrap() = MockInjectorBehavior::Failed;
+    ctx.dispatch_display_ctrl_msg(set_caps_true.clone());
+    assert_eq!(*inj_calls.lock().unwrap(), vec![(Some(true), None, None)]);
+    assert!(router_calls.lock().unwrap().is_empty());
+    assert!(ctx.pending_display_tx.sticky_lock_state.is_none());
+
+    // 分支 4：watch_only == true -> 桌面注入器、单窗路由器、outbox 全部零触碰
+    inj_calls.lock().unwrap().clear();
+    router_calls.lock().unwrap().clear();
+    *behavior.lock().unwrap() = MockInjectorBehavior::Updated(KeyboardLockState {
+        caps_lock: false,
+        num_lock: false,
+        scroll_lock: false,
+    });
+    transport_handle.deliver_reliable(&ControlMessage::ControllerMeta(ControllerMeta {
+        device_id: "viewer-1".to_string(),
+        device_name: "Viewer".to_string(),
+        os: "macos".to_string(),
+        mode: CONTROLLER_MODE_WATCH_ONLY,
+    }));
+    let _ = ctx.host.tick(Duration::ZERO);
+    ctx.dispatch_display_ctrl_msg(set_caps_true.clone());
+    assert!(inj_calls.lock().unwrap().is_empty());
+    assert!(router_calls.lock().unwrap().is_empty());
+    assert!(ctx.pending_display_tx.sticky_lock_state.is_none());
+
+    // 恢复控制模式后恢复正常
+    transport_handle.deliver_reliable(&ControlMessage::ControllerMeta(ControllerMeta {
+        device_id: "ctrl-1".to_string(),
+        device_name: "Controller".to_string(),
+        os: "macos".to_string(),
+        mode: CONTROLLER_MODE_REMOTE_CONTROL,
+    }));
+    let _ = ctx.host.tick(Duration::ZERO);
+    ctx.dispatch_display_ctrl_msg(set_caps_true.clone());
+    assert_eq!(inj_calls.lock().unwrap().len(), 1);
+    assert_eq!(router_calls.lock().unwrap().len(), 1);
+
+    // 分支 5：Detached（非 Streaming）且 window_mode 仍启用 -> 绝不得落入 Ok(None) 回退去写 window_mode 硬件
+    inj_calls.lock().unwrap().clear();
+    router_calls.lock().unwrap().clear();
+    ctx.pending_display_tx.sticky_lock_state = None;
+    ctx.host.on_disconnected(0);
+    assert_eq!(ctx.host.state(), rc_session::SessionState::Detached);
+    assert!(ctx.window_mode.is_enabled());
+    ctx.dispatch_display_ctrl_msg(set_caps_true);
+    assert!(inj_calls.lock().unwrap().is_empty());
+    assert!(router_calls.lock().unwrap().is_empty());
+    assert!(ctx.pending_display_tx.sticky_lock_state.is_none());
+}

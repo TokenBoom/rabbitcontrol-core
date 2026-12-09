@@ -1,7 +1,8 @@
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
-use rc_input::InputEvent;
+use rc_input::{InputEvent, KeyboardLockState};
 
 use super::types::SessionUpdate;
 
@@ -126,6 +127,14 @@ impl BoundedInputQueue {
         *self.wake.lock().unwrap_or_else(|e| e.into_inner()) = wake;
     }
 
+    /// 立即唤醒可能正在 `poll(4ms)` 休眠中的底层传输循环（无锁写后配合出站抢先冲刷使用）。
+    pub(in crate::session_bridge) fn wake_transport(&self) {
+        let cb = self.wake.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(wake) = cb {
+            wake();
+        }
+    }
+
     pub(in crate::session_bridge) fn push(&self, ev: InputEvent) {
         let should_wake = {
             let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -205,6 +214,159 @@ impl Drop for ZeroizingByteQueue {
         use zeroize::Zeroize;
         for mut item in self.0.drain(..) {
             item.zeroize();
+        }
+    }
+}
+
+/// 键盘锁定态无锁共享槽（控制端 UI ↔ 会话线程零锁竞争交互）：
+/// - `host_lock_state_bits`：bit 7 (`0x80`) 为有效标记，低 3 位按 [`KeyboardLockState::to_u8`] 编码；
+/// - `pending_lock_state_sync`：每键 2 bit 编码待发 `SetLockState`（`00=None`、`10=Some(false)`、`11=Some(true)`；
+///   bits `0..2`=caps、`2..4`=num、`4..6`=scroll；`0`=无待发）。
+#[derive(Clone, Default)]
+pub(in crate::session_bridge) struct LockStateSyncShared {
+    pub(in crate::session_bridge) host_lock_state_bits: Arc<AtomicU8>,
+    pub(in crate::session_bridge) pending_lock_state_sync: Arc<AtomicU8>,
+}
+
+const HOST_LOCK_VALID_BIT: u8 = 0x80;
+const LOCK_SLOT_MASK: u8 = 0b11;
+
+#[inline]
+const fn encode_opt_lock(opt: Option<bool>, shift: u8) -> u8 {
+    let code = match opt {
+        None => 0b00,
+        Some(false) => 0b10,
+        Some(true) => 0b11,
+    };
+    code << shift
+}
+
+#[inline]
+const fn decode_opt_lock(bits: u8, shift: u8) -> Option<bool> {
+    match (bits >> shift) & LOCK_SLOT_MASK {
+        0b10 => Some(false),
+        0b11 => Some(true),
+        _ => None,
+    }
+}
+
+/// 将三项可选锁定态编码为 6-bit 紧凑掩码（全 `None` 返回 `0`）。
+#[inline]
+pub(in crate::session_bridge) const fn encode_pending_lock_sync(
+    caps_lock: Option<bool>,
+    num_lock: Option<bool>,
+    scroll_lock: Option<bool>,
+) -> u8 {
+    encode_opt_lock(caps_lock, 0) | encode_opt_lock(num_lock, 2) | encode_opt_lock(scroll_lock, 4)
+}
+
+/// 从 6-bit 紧凑掩码解码三项可选锁定态。
+#[inline]
+pub(in crate::session_bridge) const fn decode_pending_lock_sync(
+    bits: u8,
+) -> (Option<bool>, Option<bool>, Option<bool>) {
+    (
+        decode_opt_lock(bits, 0),
+        decode_opt_lock(bits, 2),
+        decode_opt_lock(bits, 4),
+    )
+}
+
+/// 前台新写入合并：仅覆盖 `incoming` 中非 `None`（非 `00`）的字段，保留 `prev` 中其他键的待发状态。
+#[inline]
+pub(in crate::session_bridge) const fn merge_lock_sync_overwrite(prev: u8, incoming: u8) -> u8 {
+    let mut out = prev;
+    if (incoming & LOCK_SLOT_MASK) != 0 {
+        out = (out & !LOCK_SLOT_MASK) | (incoming & LOCK_SLOT_MASK);
+    }
+    if ((incoming >> 2) & LOCK_SLOT_MASK) != 0 {
+        out = (out & !(LOCK_SLOT_MASK << 2)) | (incoming & (LOCK_SLOT_MASK << 2));
+    }
+    if ((incoming >> 4) & LOCK_SLOT_MASK) != 0 {
+        out = (out & !(LOCK_SLOT_MASK << 4)) | (incoming & (LOCK_SLOT_MASK << 4));
+    }
+    out
+}
+
+/// 发送失败回退合并：仅当 `current` 对应字段仍为 `00`（无更新并发写入）时才填回 `failed_unsent`，确保新写入恒胜。
+#[inline]
+pub(in crate::session_bridge) const fn merge_lock_sync_under(current: u8, failed_unsent: u8) -> u8 {
+    merge_lock_sync_overwrite(failed_unsent, current)
+}
+
+impl LockStateSyncShared {
+    pub(in crate::session_bridge) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(in crate::session_bridge) fn merge_pending(
+        &self,
+        caps_lock: Option<bool>,
+        num_lock: Option<bool>,
+        scroll_lock: Option<bool>,
+    ) -> bool {
+        let incoming = encode_pending_lock_sync(caps_lock, num_lock, scroll_lock);
+        if incoming == 0 {
+            return false;
+        }
+        let mut prev = self.pending_lock_state_sync.load(Ordering::Acquire);
+        loop {
+            let next = merge_lock_sync_overwrite(prev, incoming);
+            match self.pending_lock_state_sync.compare_exchange_weak(
+                prev,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => prev = actual,
+            }
+        }
+        true
+    }
+
+    pub(in crate::session_bridge) fn take_pending(&self) -> u8 {
+        self.pending_lock_state_sync.swap(0, Ordering::AcqRel)
+    }
+
+    pub(in crate::session_bridge) fn restore_unsent(&self, failed_unsent: u8) {
+        if failed_unsent == 0 {
+            return;
+        }
+        let mut cur = self.pending_lock_state_sync.load(Ordering::Acquire);
+        loop {
+            let next = merge_lock_sync_under(cur, failed_unsent);
+            match self.pending_lock_state_sync.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub(in crate::session_bridge) fn clear_pending(&self) {
+        self.pending_lock_state_sync.store(0, Ordering::Release);
+    }
+
+    pub(in crate::session_bridge) fn set_host_state(&self, state: KeyboardLockState) {
+        self.host_lock_state_bits
+            .store(HOST_LOCK_VALID_BIT | state.to_u8(), Ordering::Release);
+    }
+
+    pub(in crate::session_bridge) fn clear_host_state(&self) {
+        self.host_lock_state_bits.store(0, Ordering::Release);
+    }
+
+    pub(in crate::session_bridge) fn host_state(&self) -> Option<KeyboardLockState> {
+        let bits = self.host_lock_state_bits.load(Ordering::Acquire);
+        if (bits & HOST_LOCK_VALID_BIT) != 0 {
+            Some(KeyboardLockState::from_u8(bits))
+        } else {
+            None
         }
     }
 }

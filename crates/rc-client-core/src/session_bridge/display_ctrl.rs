@@ -770,6 +770,8 @@ pub(in crate::session_bridge) fn handle_display_ctrl_msg(
         | DisplayControlMsg::WindowRequestIdr { .. }
         | DisplayControlMsg::WindowIdrAck { .. }
         | DisplayControlMsg::WindowNotificationEvent { .. }
-        | DisplayControlMsg::WindowBadgeUpdate { .. } => None,
+        | DisplayControlMsg::WindowBadgeUpdate { .. }
+        | DisplayControlMsg::SetLockState { .. }
+        | DisplayControlMsg::HostLockState { .. } => None,
     }
 }
