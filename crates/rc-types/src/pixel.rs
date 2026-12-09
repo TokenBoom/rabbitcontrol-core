@@ -25,7 +25,7 @@ impl PixelFormat {
     ///
     /// **注意**：NV12/I420 是 4:2:0 子采样，平均每像素 1.5 字节，
     /// 但这里的返回值用于 **luma 平面**的 stride 校验，所以返回 1。
-    /// 平面尺寸计算请用 [`PixelFormat::plane_dims`]。
+    /// 整帧缓冲字节数请用 [`PixelFormat::min_buffer_size`]。
     pub const fn bytes_per_pixel(self) -> usize {
         match self {
             PixelFormat::Bgra8 | PixelFormat::Rgba8 => 4,
@@ -46,17 +46,19 @@ impl PixelFormat {
     /// 给定尺寸，返回该格式所需的「最小 CPU 缓冲字节数」。
     ///
     /// - BGRA8 / RGBA8: `w * h * 4`
-    /// - NV12: `w * h + 2 * (w/2 * h/2)` = `w * h * 3 / 2`（4:2:0）
-    /// - I420: 同 NV12
+    /// - NV12 / I420: `w * h + 2 * ceil(w / 2) * ceil(h / 2)`（4:2:0；偶数宽高即 `w * h * 3 / 2`）
     ///
-    /// 宽高为奇数时向上取整（YUV 4:2:0 要求偶数尺寸，奇数输入是调用方错误）。
+    /// 宽高为奇数时，色度平面按每维 `ceil(dim / 2)` 向上取整（与实际行跨度一致）。
     pub fn min_buffer_size(self, width: u32, height: u32) -> usize {
         let pixels = (width as usize).saturating_mul(height as usize);
         match self {
             PixelFormat::Bgra8 | PixelFormat::Rgba8 => pixels.saturating_mul(4),
             PixelFormat::Nv12 | PixelFormat::I420 => {
-                // 4:2:0: Y 全采样 + UV 各 1/4 => 1.5 字节/像素
-                pixels.saturating_mul(3) / 2
+                // 4:2:0: Y 全采样 + U/V 各 ceil(w/2) * ceil(h/2)
+                let uv_w = (width as usize).div_ceil(2);
+                let uv_h = (height as usize).div_ceil(2);
+                let uv_bytes = uv_w.saturating_mul(uv_h).saturating_mul(2);
+                pixels.saturating_add(uv_bytes)
             }
         }
     }

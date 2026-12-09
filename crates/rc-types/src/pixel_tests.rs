@@ -14,6 +14,29 @@ fn nv12_buffer_is_1_5_bytes_per_pixel() {
         PixelFormat::Nv12.min_buffer_size(1920, 1080),
         1920 * 1080 * 3 / 2
     );
+    assert_eq!(
+        PixelFormat::I420.min_buffer_size(1920, 1080),
+        1920 * 1080 * 3 / 2
+    );
+}
+
+#[test]
+fn yuv420_min_buffer_size_rounds_chroma_planes_up_for_odd_dims() {
+    for fmt in [PixelFormat::Nv12, PixelFormat::I420] {
+        // 1x1: Y=1, UV=2*(1*1)=2 -> 3
+        assert_eq!(fmt.min_buffer_size(1, 1), 3);
+        // 3x3: Y=9, UV=2*(2*2)=8 -> 17
+        assert_eq!(fmt.min_buffer_size(3, 3), 17);
+        // 3x4: Y=12, UV=2*(2*2)=8 -> 20
+        assert_eq!(fmt.min_buffer_size(3, 4), 20);
+        // 4x3: Y=12, UV=2*(2*2)=8 -> 20
+        assert_eq!(fmt.min_buffer_size(4, 3), 20);
+        // 任一维为 0 时 Y 与 UV 均为 0
+        assert_eq!(fmt.min_buffer_size(0, 5), 0);
+        assert_eq!(fmt.min_buffer_size(5, 0), 0);
+        // 极大尺寸饱和不 panic
+        assert!(fmt.min_buffer_size(u32::MAX, u32::MAX) > 0);
+    }
 }
 
 #[test]

@@ -20,6 +20,13 @@ fn shape_validation_rejects_invalid() {
         matches!(err, Error::InvalidConfig(ref m) if m.contains("hotspot")),
         "{err:?}"
     );
+
+    let err = CursorShape::new(1, u32::MAX, u32::MAX, (0, 0), Vec::new())
+        .expect_err("尺寸乘法溢出必须拒绝而非 panic/回绕");
+    assert!(
+        matches!(err, Error::InvalidConfig(ref m) if m.contains("overflow")),
+        "{err:?}"
+    );
 }
 
 /// 热点决定矩形位置：同一 pos，热点 (0,0) 与 (2,3) 的左上角差 (2,3)。

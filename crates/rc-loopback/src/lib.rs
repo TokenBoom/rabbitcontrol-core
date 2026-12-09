@@ -474,11 +474,6 @@ impl Loopback {
         let merged = rc_pipeline::merge_traces(host.trace(), controller.trace(), trace_cap);
         let summary = merged.summary();
         let sched_stats = host.sched_stats();
-        // 修正 encoded 口径：调度器的 encoded 是「授权编码」，真实完成数
-        // = 授权数 − 编码失败数（失败帧在 trace 里是 DecodeError 结局，
-        // 不变式 B 仍成立；全量计数不经过截断的 trace）。
-        let displayed_full = controller.displayed();
-        let _ = displayed_full;
 
         let mut presented_us: Vec<u32> = merged
             .frames()

@@ -68,7 +68,15 @@ impl CursorShape {
                 self.width, self.height
             )));
         }
-        let expected = self.width as usize * self.height as usize * 4;
+        let expected = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| {
+                Error::InvalidConfig(format!(
+                    "cursor shape: dimensions {}x{} overflow pixel buffer size",
+                    self.width, self.height
+                ))
+            })?;
         if self.bgra.len() != expected {
             return Err(Error::InvalidConfig(format!(
                 "cursor shape: bgra length {} != width*height*4 = {expected}",

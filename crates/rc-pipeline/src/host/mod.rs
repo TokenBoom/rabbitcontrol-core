@@ -4,7 +4,7 @@
 //! - P1：`next_frame` 返回 `None` 时 `tick` 返回 `Ok(None)`，不 sleep 不空转；
 //! - P2：`on_encoded` 在**所有**路径调用（含编码失败）——完成通道里
 //!   `Err` 与 `Ok` 都先释放调度器在途槽位再记结局；
-//! - P3：每次 `on_captured` 之后检查 `needs_keyframe` 与 `take_keyframe_request`；
+//! - P3：每次 `on_captured` 之后检查 `Decision::Drop { needs_keyframe, .. }`；
 //! - P4：调度丢弃的帧当场写结局；
 //! - P5：`capture_ts` 用帧自带的 `timestamp`（内容变化时刻），`now_us` 与之同基准。
 //!
@@ -14,7 +14,7 @@
 //!   满了采集线程阻塞（背压，不是丢弃也不是无界积压）。
 //! - **编码线程**持有 `Encoder`，异步提交、异步完成。这是 `Budget` 语义
 //!   成立的前提：编码进行中（槽位占用）时新帧到达，调度器才会做出
-//!   「挤出最旧」的决策。同步编码下在途恒 ≤1，Budget 永不触发。
+//!   「满员丢弃当前到达帧（Budget）」的决策。同步编码下在途恒 ≤1，Budget 永不触发。
 //! - `tick` 在调用方线程汇聚：先收编码完成（打点/分片/Sent），再收采集
 //!   帧（diff/调度/提交）。
 //!
@@ -290,7 +290,6 @@ impl HostPipeline {
             // 避免 120/240/380fps 高分高刷下利特尔法则被双槽阻塞，同时总排队仍严格有界。
             max_in_flight,
             target_latency_us: compute_target_latency_us(cfg.resolution, cfg.target_latency_us),
-            ..SchedulerConfig::default()
         };
         let sched = Scheduler::new(sched_cfg)
             .map_err(|e| Error::InvalidConfig(format!("scheduler config: {e}")))?;
@@ -1087,12 +1086,14 @@ impl HostPipeline {
             .sched
             .on_captured(seq, kind, is_repeat, sched_capture_ts, now_us);
 
-        // P3：每次 on_captured 后检查两个关键帧来源。
-        let mut want_idr = false;
-        if let Decision::Drop { needs_keyframe, .. } = &decision {
-            want_idr = *needs_keyframe;
-        }
-        if want_idr || self.sched.take_keyframe_request() {
+        // P3：每次 on_captured 后检查被丢弃 IDR 的关键帧粘滞标记（编码前丢弃普通 P 帧不破参考链）。
+        if matches!(
+            decision,
+            Decision::Drop {
+                needs_keyframe: true,
+                ..
+            }
+        ) {
             self.pending_idr = true;
         }
 

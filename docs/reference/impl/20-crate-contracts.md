@@ -145,7 +145,6 @@ impl DiffResult {
 pub struct SchedulerConfig {
     pub max_in_flight: usize,        // 默认 2，硬上限 8
     pub target_latency_us: u32,      // 默认 22_000
-    pub idr_request_threshold: u32,  // 默认 3
 }
 impl Default for SchedulerConfig;
 impl SchedulerConfig { pub fn validate(&self) -> Result<(), ConfigError>; }
@@ -163,7 +162,6 @@ pub struct SchedulerStats {
     pub captured: u64, pub encoded: u64,
     pub dropped_repeat: u64, pub dropped_stale: u64,
     pub dropped_budget: u64, pub dropped_superseded: u64,
-    pub keyframe_requests: u64,
 }
 impl SchedulerStats {
     pub fn dropped_total(&self) -> u64;
@@ -178,7 +176,6 @@ impl Scheduler {
                        is_repeat: bool, capture_ts: Timestamp,
                        now_us: u32) -> Decision;
     pub fn on_encoded(&mut self, seq: FrameSeq, now_us: u32) -> bool;
-    pub fn take_keyframe_request(&mut self) -> bool;
     pub fn in_flight_len(&self) -> usize;
     pub fn in_flight_seqs(&self) -> Vec<FrameSeq>;
     pub fn in_flight_deadlines(&self) -> Vec<(FrameSeq, u32)>;
@@ -192,20 +189,18 @@ impl Scheduler {
 
 ```
 1. is_repeat          → Drop(Repeat, needs_keyframe=false)
-2. now >= deadline    → Drop(Stale, needs_keyframe=kind.is_droppable())
-3. in_flight 满:
-   a. 存在可丢帧(P)   → 挤出最旧的 P，继续处理当前帧
-   b. 全是 IDR        → Drop(Superseded, needs_keyframe=kind.is_droppable())
+2. now >= deadline    → Drop(Stale, needs_keyframe=!kind.is_droppable())
+3. in_flight 满       → Drop(Budget, needs_keyframe=!kind.is_droppable())（丢弃当前到达帧，不逐出在途帧）
 4. 接受               → Encode { seq, deadline_us }
 ```
 
 ### 调用者必须做的三件事
 
 ```rust
-// 1. 每次 on_captured 后检查关键帧请求
+// 1. 每次 on_captured 后检查被丢弃 IDR 的粘滞关键帧标记（普通 P 帧编码前丢弃不破参考链）
 let decision = sched.on_captured(...);
-if sched.take_keyframe_request() {
-    request_keyframe();   // 否则画面会花屏
+if matches!(decision, Decision::Drop { needs_keyframe: true, .. }) {
+    request_keyframe();
 }
 
 // 2. 编码完成后必须调用 on_encoded（否则在途永不释放 → 画面卡死但 CPU 很低）

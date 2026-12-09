@@ -688,3 +688,68 @@ fn my_device_info_deserializes_active_controllers_with_legacy_fallback() {
     .expect("deserialize without active_controllers");
     assert!(legacy_missing.active_controllers.is_empty());
 }
+
+#[test]
+fn resolve_cert_expiry_validates_device_cert_pem() {
+    use super::super::tls_wire::resolve_cert_expiry_unix_sec;
+    use super::super::types::IssuedDeviceCertResponse;
+
+    let (_, _, _, _, valid_cert_pem) = make_test_pki("u-cert", "123456789");
+    let make_resp = |cert_pem: &str, expires_at_unix_sec: Option<u64>, expires_at: &str| {
+        IssuedDeviceCertResponse {
+            serial_hex: "01".repeat(16),
+            user_id: "u-cert".to_string(),
+            device_id: "123456789".to_string(),
+            fingerprint_sha256: "aa".repeat(32),
+            cert_pem: cert_pem.to_string(),
+            ca_cert_pem: String::new(),
+            issued_at: "2026-12-09T00:00:00Z".to_string(),
+            expires_at: expires_at.to_string(),
+            expires_at_unix_sec,
+        }
+    };
+
+    // 空串、纯乱码、空 PEM 块、截断/损坏 base64、私钥块均必须被拒绝（即便带有 expires_at_unix_sec）。
+    for bad in [
+        "",
+        "   \r\n  ",
+        "not a pem certificate",
+        "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n",
+        "-----BEGIN CERTIFICATE-----\n@@@invalid-base64@@@\n-----END CERTIFICATE-----\n",
+        "-----BEGIN CERTIFICATE-----\nMIIB",
+        "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
+    ] {
+        let err =
+            resolve_cert_expiry_unix_sec(&make_resp(bad, Some(1_900_000_000), ""), 1_700_000_000)
+                .expect_err("invalid device cert PEM must be rejected");
+        assert!(
+            matches!(err, AuthClientError::Tls(_)),
+            "expected AuthClientError::Tls for {bad:?}, got {err:?}"
+        );
+    }
+
+    // 合法 PEM 无过期时间时按 7 天兜底。
+    let fallback =
+        resolve_cert_expiry_unix_sec(&make_resp(&valid_cert_pem, None, ""), 1_700_000_000)
+            .expect("valid PEM should fallback to 7 days");
+    assert_eq!(fallback, 1_700_000_000 + 7 * 86_400);
+
+    // 合法 PEM 带显式时间戳时返回显式值。
+    let explicit = resolve_cert_expiry_unix_sec(
+        &make_resp(&valid_cert_pem, Some(1_800_000_000), ""),
+        1_700_000_000,
+    )
+    .expect("valid PEM with explicit expiry");
+    assert_eq!(explicit, 1_800_000_000);
+
+    // 合法 PEM 仅带 RFC3339 expires_at 时解析该时间而非走 7 天兜底。
+    let rfc3339 = resolve_cert_expiry_unix_sec(
+        &make_resp(&valid_cert_pem, None, "2026-12-16T00:00:00Z"),
+        1_700_000_000,
+    )
+    .expect("valid PEM with RFC3339 expiry");
+    assert_eq!(
+        rfc3339,
+        super::super::tls_wire::parse_rfc3339_unix_sec("2026-12-16T00:00:00Z").unwrap()
+    );
+}

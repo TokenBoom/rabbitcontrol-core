@@ -223,11 +223,7 @@ fn consecutive_pre_encode_stale_p_drops_do_not_trigger_spurious_keyframe_request
             }
         );
     }
-    assert!(
-        !s.take_keyframe_request(),
-        "pre-encode stale P drops do not corrupt DPB and must not request IDR"
-    );
-    assert_eq!(s.stats().keyframe_requests, 0);
+    assert_eq!(s.stats().dropped_stale, 5);
 }
 
 #[test]
@@ -245,11 +241,7 @@ fn repeat_drops_do_not_trigger_spurious_keyframe_request() {
             }
         ));
     }
-    assert!(
-        !s.take_keyframe_request(),
-        "repeat drops must not break reference chain or request IDR"
-    );
-    assert_eq!(s.stats().keyframe_requests, 0);
+    assert_eq!(s.stats().dropped_repeat, 10);
 }
 
 #[test]
@@ -275,32 +267,77 @@ fn budget_drops_do_not_trigger_spurious_keyframe_request() {
         ));
     }
     assert_eq!(s.stats().dropped_budget, 6);
-    assert!(
-        !s.take_keyframe_request(),
-        "pre-encode budget drops must not trigger spurious IDR"
-    );
-    assert_eq!(s.stats().keyframe_requests, 0);
 }
 
 #[test]
-fn successful_encode_resets_drop_counter() {
+fn only_dropped_idr_requests_keyframe_never_p_frame() {
     let mut s = sched();
-    let a = s.alloc_seq();
-    s.on_captured(a, FrameKind::P, false, Timestamp(TS0), TS0 + 30_000);
-    let b = s.alloc_seq();
-    s.on_captured(b, FrameKind::P, false, Timestamp(TS0 + 10), TS0 + 20);
-    // 计数已重置，再丢 2 次仍不足阈值 3，不应请求关键帧
-    for i in 0..2 {
-        let seq = s.alloc_seq();
+    let p_seq = s.alloc_seq();
+    assert_eq!(
+        s.on_captured(p_seq, FrameKind::P, false, Timestamp(TS0), TS0 + 30_000),
+        Decision::Drop {
+            seq: p_seq,
+            reason: DropReason::Stale,
+            needs_keyframe: false,
+        }
+    );
+    let idr_seq = s.alloc_seq();
+    assert_eq!(
         s.on_captured(
-            seq,
+            idr_seq,
+            FrameKind::Idr,
+            false,
+            Timestamp(TS0 + 100),
+            TS0 + 30_100,
+        ),
+        Decision::Drop {
+            seq: idr_seq,
+            reason: DropReason::Stale,
+            needs_keyframe: true,
+        }
+    );
+
+    // 占满在途预算后，Budget 分支同样仅在丢弃 IDR 时置 needs_keyframe=true。
+    let f1 = s.alloc_seq();
+    let f2 = s.alloc_seq();
+    assert!(matches!(
+        s.on_captured(f1, FrameKind::P, false, Timestamp(TS0 + 1_000), TS0 + 1_100),
+        Decision::Encode { .. }
+    ));
+    assert!(matches!(
+        s.on_captured(f2, FrameKind::P, false, Timestamp(TS0 + 2_000), TS0 + 2_100),
+        Decision::Encode { .. }
+    ));
+    let budget_p = s.alloc_seq();
+    assert_eq!(
+        s.on_captured(
+            budget_p,
             FrameKind::P,
             false,
-            Timestamp(TS0 + 100 + i),
-            TS0 + 30_100 + i,
-        );
-    }
-    assert!(!s.take_keyframe_request());
+            Timestamp(TS0 + 3_000),
+            TS0 + 3_100,
+        ),
+        Decision::Drop {
+            seq: budget_p,
+            reason: DropReason::Budget,
+            needs_keyframe: false,
+        }
+    );
+    let budget_idr = s.alloc_seq();
+    assert_eq!(
+        s.on_captured(
+            budget_idr,
+            FrameKind::Idr,
+            false,
+            Timestamp(TS0 + 4_000),
+            TS0 + 4_100,
+        ),
+        Decision::Drop {
+            seq: budget_idr,
+            reason: DropReason::Budget,
+            needs_keyframe: true,
+        }
+    );
 }
 
 /// 这是调度器的核心价值验证：编码器变慢时延迟不增长

@@ -982,7 +982,6 @@ pub struct HostCodecNegotiator {
     client_refinement_caps: Option<RefinementCapability>,
     client_pref: CodecSelectionPref,
     client_supports_ext_codec_flags: bool,
-    last_plan: Option<CodecPlan>,
 }
 
 impl HostCodecNegotiator {
@@ -997,7 +996,6 @@ impl HostCodecNegotiator {
             client_refinement_caps: None,
             client_pref: CodecSelectionPref::Auto,
             client_supports_ext_codec_flags: false,
-            last_plan: None,
         }
     }
 
@@ -1097,16 +1095,14 @@ impl HostCodecNegotiator {
     pub fn recompute_plan(&mut self, target: StreamTarget, net: NetworkHint) -> CodecPlan {
         let host_caps = self.effective_host_encode_caps();
         let client_caps = self.client_decode_caps.as_deref().unwrap_or(&[]);
-        let plan = select_codec_plan(
+        select_codec_plan(
             &host_caps,
             client_caps,
             target,
             net,
             self.client_pref,
             &self.breaker,
-        );
-        self.last_plan = Some(plan.clone());
-        plan
+        )
     }
 
     /// 收到控制端 `CodecDecodeFailed` 时按代次与当前生效 codec 校验并触发熔断降级：
@@ -1149,7 +1145,6 @@ impl HostCodecNegotiator {
                 reason: CodecSelectReason::CircuitBreakerFallback,
             }
         };
-        self.last_plan = Some(plan.clone());
         Some(plan)
     }
 
@@ -1171,7 +1166,7 @@ impl HostCodecNegotiator {
                 .breaker
                 .next_fallback(active_codec, tier, lower_fallback_ladder(active_codec))
                 .unwrap_or(Codec::H264);
-            let plan = CodecPlan {
+            CodecPlan {
                 codec: next,
                 fallback_ladder: if next == Codec::H264 {
                     Vec::new()
@@ -1180,9 +1175,7 @@ impl HostCodecNegotiator {
                 },
                 refinement_recommended: false,
                 reason: CodecSelectReason::CircuitBreakerFallback,
-            };
-            self.last_plan = Some(plan.clone());
-            plan
+            }
         }
     }
 

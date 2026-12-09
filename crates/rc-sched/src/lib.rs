@@ -11,13 +11,14 @@
 //! → 网络一卡队列爆掉 → 为追上瞬间猛发 → 把网络再打爆一次。
 //!
 //! # 本实现的三条硬规则
-//! - **R1** 在途帧上限 = `max_in_flight`（默认 2）。超过则丢最旧帧。
+//! - **R1** 在途帧上限 = `max_in_flight`（默认 2）。满员时丢弃当前到达帧（保护在途编码不活锁）。
 //! - **R2** 帧的截止时间 = 采集时刻 + `target_latency`。超期即丢，不编码。
 //! - **R3** 重复帧直接丢（脏区为空 / `is_repeat`）。
 //!
-//! 另有两条由调用方保证的规则：
+//! 另有两条由调用方配合的规则：
 //! - **R4** IDR 不丢（见 [`FrameKind::is_droppable`]）
-//! - **R5** 丢帧必须返回 [`Decision::Drop`] 让调用方通知解码端请求关键帧
+//! - **R5** 编码前丢弃普通 P 帧未进入编码器、不破坏参考链，编码端**不会**因丢帧主动请求 IDR；
+//!   仅当被丢弃的帧本身是 IDR 时，[`Decision::Drop`] 返回 `needs_keyframe: true` 供调用方粘住关键帧请求。
 //!
 //! # 时间注入
 //! 所有时间由调用方通过 [`Scheduler::on_captured`] 的 `now` 参数注入，
@@ -36,8 +37,6 @@ pub struct SchedulerConfig {
     pub max_in_flight: usize,
     /// 目标端到端延迟预算。帧超过 `采集时刻 + 该值` 即视为超期。
     pub target_latency_us: u32,
-    /// 丢帧后触发关键帧请求的阈值（连续丢 N 帧）。
-    pub idr_request_threshold: u32,
 }
 
 impl Default for SchedulerConfig {
@@ -49,7 +48,6 @@ impl Default for SchedulerConfig {
             max_in_flight: 2,
             // 25ms 的 SLO 目标，留 3ms 余量给调度器决策本身
             target_latency_us: 22_000,
-            idr_request_threshold: 3,
         }
     }
 }
@@ -99,14 +97,14 @@ pub enum Decision {
     },
     /// 丢弃，并说明原因。
     ///
-    /// **调用方必须检查 `needs_keyframe`**：为 true 时应向对端请求关键帧，
-    /// 否则画面会因参考链断裂而花屏。
+    /// **调用方必须检查 `needs_keyframe`**：仅当被丢弃的帧本身为 IDR（`!kind.is_droppable()`）时为 `true`，
+    /// 供编码端保持 `pending_idr` 粘滞以便下一帧继续编为 IDR；编码前丢弃普通 P 帧不破坏参考链，此字段为 `false`。
     Drop {
         /// 帧序号
         seq: FrameSeq,
         /// 丢弃原因
         reason: DropReason,
-        /// 是否需要请求关键帧
+        /// 被丢弃帧本身为 IDR 时为 `true`，提醒调用方保持 `pending_idr` 粘滞
         needs_keyframe: bool,
     },
 }
@@ -153,8 +151,6 @@ pub struct SchedulerStats {
     pub dropped_budget: u64,
     /// 因被取代丢弃
     pub dropped_superseded: u64,
-    /// 发出的关键帧请求次数
-    pub keyframe_requests: u64,
 }
 
 impl SchedulerStats {
@@ -183,7 +179,7 @@ impl SchedulerStats {
 /// match sched.on_captured(seq, kind, is_repeat, capture_ts, now_us) {
 ///     Decision::Encode { seq, deadline_us } => { /* 送编码 */ }
 ///     Decision::Drop { reason, needs_keyframe, .. } => {
-///         if needs_keyframe { /* 请求关键帧 */ }
+///         if needs_keyframe { /* 被丢的是 IDR，保持 pending_idr 粘滞 */ }
 ///     }
 /// }
 /// // 编码完成后
@@ -194,8 +190,6 @@ pub struct Scheduler {
     cfg: SchedulerConfig,
     in_flight: Vec<InFlight>,
     stats: SchedulerStats,
-    /// 连续丢帧计数（用于 IDR 请求）
-    consecutive_drops: u32,
     next_seq: u64,
 }
 
@@ -210,7 +204,6 @@ impl Scheduler {
             in_flight: Vec::with_capacity(cfg.max_in_flight),
             cfg,
             stats: SchedulerStats::default(),
-            consecutive_drops: 0,
             next_seq: 0,
         })
     }
@@ -256,7 +249,7 @@ impl Scheduler {
     ) -> Decision {
         self.stats.captured += 1;
 
-        // R3: 重复帧（编码前跳过，不破坏参考链，绝不计入关键帧触发计数）
+        // R3: 重复帧（编码前跳过，不破坏参考链，不触发关键帧）
         if is_repeat {
             self.stats.dropped_repeat += 1;
             return Decision::Drop {
@@ -268,7 +261,7 @@ impl Scheduler {
 
         // R2: 超期（编码前丢弃，未进入编码器，双方已有参考帧完全无损）。
         // 仅当被丢弃的帧本身是 IDR（`!kind.is_droppable()`）时粘住关键帧请求；
-        // 普通 P 帧编码前过期不伤参考链，绝不因此追加昂贵 IDR（也不累加 consecutive_drops）。
+        // 普通 P 帧编码前过期不伤参考链，绝不因此追加昂贵 IDR。
         let deadline_us = capture_ts.0.saturating_add(self.cfg.target_latency_us);
         if now_us >= deadline_us {
             self.stats.dropped_stale += 1;
@@ -282,9 +275,8 @@ impl Scheduler {
 
         // R1: 预算满 → 丢弃当前到达帧（见 on_captured 文档的实测修正说明：
         // 硬件编码无法中途取消，逐出在途帧 = 反复作废在制工作的活锁）。
-        // 到达帧尚未进入编码器，编码端与解码端参考链完全无损，不计入 consecutive_drops，
-        // 避免高分辨率过载时误插昂贵 IDR 造成掉帧正反馈；若被丢帧本身是 IDR，
-        // 仍通过 `needs_keyframe: !kind.is_droppable()` 粘住关键帧请求。
+        // 到达帧尚未进入编码器，编码端与解码端参考链完全无损，绝不因过载丢 P 帧误插昂贵 IDR
+        // 造成掉帧正反馈；若被丢帧本身是 IDR，仍通过 `needs_keyframe: !kind.is_droppable()` 粘住关键帧请求。
         if self.in_flight.len() >= self.cfg.max_in_flight {
             self.stats.dropped_budget += 1;
             return Decision::Drop {
@@ -296,7 +288,6 @@ impl Scheduler {
 
         self.in_flight.push(InFlight { seq, deadline_us });
         self.stats.encoded += 1;
-        self.consecutive_drops = 0;
 
         Decision::Encode { seq, deadline_us }
     }
@@ -317,20 +308,6 @@ impl Scheduler {
                 true
             }
             None => false,
-        }
-    }
-
-    /// 是否需要请求关键帧（由连续丢帧触发）。
-    ///
-    /// 调用方应在每次 [`on_captured`](Self::on_captured) 后检查。
-    /// 返回 `true` 时同时清零计数，避免重复请求。
-    pub fn take_keyframe_request(&mut self) -> bool {
-        if self.consecutive_drops >= self.cfg.idr_request_threshold {
-            self.consecutive_drops = 0;
-            self.stats.keyframe_requests += 1;
-            true
-        } else {
-            false
         }
     }
 
@@ -366,7 +343,6 @@ impl Scheduler {
     pub fn reset(&mut self) {
         self.in_flight.clear();
         self.stats = SchedulerStats::default();
-        self.consecutive_drops = 0;
         self.next_seq = 0;
     }
 }

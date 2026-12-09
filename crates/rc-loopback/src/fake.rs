@@ -555,10 +555,6 @@ impl<'a> Sim<'a> {
         self.next_capture_at = self
             .next_capture_at
             .saturating_add(self.cfg.frame_interval_us().max(1));
-
-        // 假管线不建模 IDR 刷新（画面内容由假采集器决定），但要消费请求
-        // 以免计数一直累积。真实后端应在这里触发关键帧。
-        let _ = self.sched.take_keyframe_request();
     }
 
     /// 若编码器空闲则取出队首帧开始编码。

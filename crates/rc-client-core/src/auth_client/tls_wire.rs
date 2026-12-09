@@ -1,4 +1,4 @@
-use std::io::{BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -539,14 +539,20 @@ pub(super) fn resolve_cert_expiry_unix_sec(
     issued: &IssuedDeviceCertResponse,
     fallback_now: u64,
 ) -> Result<u64, AuthClientError> {
+    let certs = Identity::certs_from_pem(&issued.cert_pem)
+        .map_err(|e| AuthClientError::Tls(format!("解析服务端返回的设备证书 PEM 失败：{e}")))?;
+    if certs.is_empty() || certs.iter().any(|c| c.as_ref().is_empty()) {
+        return Err(AuthClientError::Tls(
+            "服务端返回的设备证书 PEM 为空".to_string(),
+        ));
+    }
     if let Some(ts) = issued.expires_at_unix_sec {
         return Ok(ts);
     }
     if let Some(ts) = parse_rfc3339_unix_sec(&issued.expires_at) {
         return Ok(ts);
     }
-    // 确保证书 PEM 合法；若服务端未提供可解析过期时间，则按 7 天契约兜底。
-    let _ = BufReader::new(issued.cert_pem.as_bytes());
+    // 服务端未提供可解析过期时间时，按 7 天契约兜底。
     Ok(fallback_now.saturating_add(7 * 86_400))
 }
 
