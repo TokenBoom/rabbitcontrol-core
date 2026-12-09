@@ -333,8 +333,8 @@ impl HardwareCapsStore {
                         false
                     } else {
                         *cached.write().unwrap_or_else(|e| e.into_inner()) = Some(entry.clone());
-                        st.active_started_at = None;
                         st.timed_out_probes = 0;
+                        // 保持租约直至磁盘原子落盘完成后由 `_reset_guard` 释放，避免观察者或下轮探测与写盘竞态。
                         true
                     }
                 };
