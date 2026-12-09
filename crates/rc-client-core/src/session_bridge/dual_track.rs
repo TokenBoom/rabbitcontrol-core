@@ -512,130 +512,145 @@ pub(crate) fn dial_p2p_dual_track_with_snapshot(
         let tx_a = tx.clone();
         let cancel_a = Arc::clone(&track_cancel);
         let track_a_ref = &track_a;
-        scope.spawn(move || {
-            let res = dial_p2p_held_transport_for_role(
-                role,
-                track_a_ref,
-                quic_mtls,
-                encrypt_connection,
-                &cancel_a,
-                effective_punch_timeout,
-                quic_timeout,
-            );
-            let _ = tx_a.send(("A", res));
-        });
+        if let Err(e) = std::thread::Builder::new()
+            .name("rc-p2p-track-a".to_string())
+            .spawn_scoped(scope, move || {
+                let res = dial_p2p_held_transport_for_role(
+                    role,
+                    track_a_ref,
+                    quic_mtls,
+                    encrypt_connection,
+                    &cancel_a,
+                    effective_punch_timeout,
+                    quic_timeout,
+                );
+                let _ = tx_a.send(("A", res));
+            })
+        {
+            let _ = tx.send(("A", Err((format!("spawn Track A failed: {e}"), None))));
+        }
 
-        let tx_b = tx;
+        let tx_b = tx.clone();
         let cancel_b = Arc::clone(&track_cancel);
         let track_b_alive_guard_flag = Arc::clone(&track_b_alive);
+        let track_b_alive_err_flag = Arc::clone(&track_b_alive);
         let track_a_port = track_a.local_udp_port;
-        scope.spawn(move || {
-            let _alive_guard = AtomicBoolResetGuard(track_b_alive_guard_flag);
-            let mut b_cands = track_b;
-            let mut parked_socket_slot: Option<std::net::UdpSocket> = None;
-            match pre_probed_track_b {
-                PreProbedTrackB::Reachable {
-                    iface,
-                    local_port,
-                    parked_socket,
-                } => {
-                    b_cands.outbound_interface = Some(iface);
-                    if Some(local_port) != track_a_port {
-                        b_cands.local_udp_port = Some(local_port);
+        if let Err(e) = std::thread::Builder::new()
+            .name("rc-p2p-track-b".to_string())
+            .spawn_scoped(scope, move || {
+                let _alive_guard = AtomicBoolResetGuard(track_b_alive_guard_flag);
+                let mut b_cands = track_b;
+                let mut parked_socket_slot: Option<std::net::UdpSocket> = None;
+                match pre_probed_track_b {
+                    PreProbedTrackB::Reachable {
+                        iface,
+                        local_port,
+                        parked_socket,
+                    } => {
+                        b_cands.outbound_interface = Some(iface);
+                        if Some(local_port) != track_a_port {
+                            b_cands.local_udp_port = Some(local_port);
+                        }
+                        parked_socket_slot = parked_socket;
                     }
-                    parked_socket_slot = parked_socket;
-                }
-                PreProbedTrackB::NotProbed => {
-                    // 双端随机对称 NAT 高速直连分支仅有 <= 700ms 短窗，跳过最长 1.5s 的物理网卡外网 RCSP 预探，
-                    // 避免预探挤占整段短窗，直接在 <= 700ms 内完成受限 Phase 1 探测。
-                    if !both_symmetric_random {
-                        if let Some(sc) = signal_client {
-                            let probe_budget =
-                                Duration::from_millis(1_500).min(effective_punch_timeout / 2);
-                            let probe_deadline = (Instant::now() + probe_budget).min(dual_deadline);
-                            let mut probed_hit: Option<(LocalInterface, u16)> = None;
-                            let total_cands = bypass_candidates.len().max(1);
-                            for (cand_idx, cand_iface) in bypass_candidates.iter().enumerate() {
-                                if cancel_b.load(Ordering::Acquire) {
-                                    break;
+                    PreProbedTrackB::NotProbed => {
+                        // 双端随机对称 NAT 高速直连分支仅有 <= 700ms 短窗，跳过最长 1.5s 的物理网卡外网 RCSP 预探，
+                        // 避免预探挤占整段短窗，直接在 <= 700ms 内完成受限 Phase 1 探测。
+                        if !both_symmetric_random {
+                            if let Some(sc) = signal_client {
+                                let probe_budget =
+                                    Duration::from_millis(1_500).min(effective_punch_timeout / 2);
+                                let probe_deadline =
+                                    (Instant::now() + probe_budget).min(dual_deadline);
+                                let mut probed_hit: Option<(LocalInterface, u16)> = None;
+                                let total_cands = bypass_candidates.len().max(1);
+                                for (cand_idx, cand_iface) in bypass_candidates.iter().enumerate() {
+                                    if cancel_b.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                    let rem =
+                                        probe_deadline.saturating_duration_since(Instant::now());
+                                    if rem.is_zero() {
+                                        break;
+                                    }
+                                    let remaining_cands = (total_cands - cand_idx) as u32;
+                                    let fair_slice =
+                                        (rem / remaining_cands).max(Duration::from_millis(400));
+                                    let per_iface_timeout =
+                                        rem.min(fair_slice).min(Duration::from_millis(750));
+                                    if let Some((probed_port, _obs_pub)) = sc
+                                        .probe_udp_external_addr_on_interface(
+                                            cand_iface,
+                                            per_iface_timeout,
+                                            &cancel_b,
+                                        )
+                                    {
+                                        probed_hit = Some((cand_iface.clone(), probed_port));
+                                        break;
+                                    }
                                 }
-                                let rem = probe_deadline.saturating_duration_since(Instant::now());
-                                if rem.is_zero() {
-                                    break;
+                                if let Some((active_iface, probed_port)) = probed_hit {
+                                    b_cands.outbound_interface = Some(active_iface);
+                                    if Some(probed_port) != track_a_port {
+                                        b_cands.local_udp_port = Some(probed_port);
+                                    }
+                                } else {
+                                    // 所有物理网卡直出探测均不可达（如系统 Kill-Switch 拦截非 TUN 流量），
+                                    // 立即退出 Track B（Drop 释放 track_b_alive），禁止在死网卡上空转 8s。
+                                    let _ = tx_b.send((
+                                        "B",
+                                        Err((
+                                            "Track B 物理网卡直出 UDP 外网探测失败，跳过无效旁路"
+                                                .to_string(),
+                                            None,
+                                        )),
+                                    ));
+                                    return;
                                 }
-                                let remaining_cands = (total_cands - cand_idx) as u32;
-                                let fair_slice =
-                                    (rem / remaining_cands).max(Duration::from_millis(400));
-                                let per_iface_timeout =
-                                    rem.min(fair_slice).min(Duration::from_millis(750));
-                                if let Some((probed_port, _obs_pub)) = sc
-                                    .probe_udp_external_addr_on_interface(
-                                        cand_iface,
-                                        per_iface_timeout,
-                                        &cancel_b,
-                                    )
-                                {
-                                    probed_hit = Some((cand_iface.clone(), probed_port));
-                                    break;
-                                }
-                            }
-                            if let Some((active_iface, probed_port)) = probed_hit {
-                                b_cands.outbound_interface = Some(active_iface);
-                                if Some(probed_port) != track_a_port {
-                                    b_cands.local_udp_port = Some(probed_port);
-                                }
-                            } else {
-                                // 所有物理网卡直出探测均不可达（如系统 Kill-Switch 拦截非 TUN 流量），
-                                // 立即退出 Track B（Drop 释放 track_b_alive），禁止在死网卡上空转 8s。
-                                let _ = tx_b.send((
-                                    "B",
-                                    Err((
-                                        "Track B 物理网卡直出 UDP 外网探测失败，跳过无效旁路"
-                                            .to_string(),
-                                        None,
-                                    )),
-                                ));
-                                return;
                             }
                         }
                     }
+                    PreProbedTrackB::Unreachable => {
+                        let _ = tx_b.send((
+                            "B",
+                            Err((
+                                "Track B 物理网卡预探测不可达，跳过无效旁路".to_string(),
+                                None,
+                            )),
+                        ));
+                        return;
+                    }
                 }
-                PreProbedTrackB::Unreachable => {
-                    let _ = tx_b.send((
-                        "B",
-                        Err((
-                            "Track B 物理网卡预探测不可达，跳过无效旁路".to_string(),
-                            None,
-                        )),
-                    ));
+                if cancel_b.load(Ordering::Acquire) {
+                    drop(parked_socket_slot);
+                    let _ = tx_b.send(("B", Err(("Track B 已取消".to_string(), None))));
                     return;
                 }
-            }
-            if cancel_b.load(Ordering::Acquire) {
+                let remaining_punch = dual_deadline.saturating_duration_since(Instant::now());
+                if remaining_punch.is_zero() {
+                    drop(parked_socket_slot);
+                    let _ = tx_b.send(("B", Err(("Track B 探测耗时耗尽预算".to_string(), None))));
+                    return;
+                }
+                // 仅在 Track B 即将调用 `bind_punch_socket_with_iface` 前最后时刻释放预占套接字，
+                // 消除 Offer/Answer 期间的 ICMP Port Unreachable 与端口抢占，同时避免与打洞套接字双绑抢包或 EADDRINUSE。
                 drop(parked_socket_slot);
-                let _ = tx_b.send(("B", Err(("Track B 已取消".to_string(), None))));
-                return;
-            }
-            let remaining_punch = dual_deadline.saturating_duration_since(Instant::now());
-            if remaining_punch.is_zero() {
-                drop(parked_socket_slot);
-                let _ = tx_b.send(("B", Err(("Track B 探测耗时耗尽预算".to_string(), None))));
-                return;
-            }
-            // 仅在 Track B 即将调用 `bind_punch_socket_with_iface` 前最后时刻释放预占套接字，
-            // 消除 Offer/Answer 期间的 ICMP Port Unreachable 与端口抢占，同时避免与打洞套接字双绑抢包或 EADDRINUSE。
-            drop(parked_socket_slot);
-            let res = dial_p2p_held_transport_for_role(
-                role,
-                &b_cands,
-                quic_mtls,
-                encrypt_connection,
-                &cancel_b,
-                remaining_punch,
-                quic_timeout,
-            );
-            let _ = tx_b.send(("B", res));
-        });
+                let res = dial_p2p_held_transport_for_role(
+                    role,
+                    &b_cands,
+                    quic_mtls,
+                    encrypt_connection,
+                    &cancel_b,
+                    remaining_punch,
+                    quic_timeout,
+                );
+                let _ = tx_b.send(("B", res));
+            })
+        {
+            track_b_alive_err_flag.store(false, Ordering::Release);
+            let _ = tx.send(("B", Err((format!("spawn Track B failed: {e}"), None))));
+        }
+        drop(tx);
 
         let mut received = 0usize;
         let mut errors: Vec<String> = Vec::with_capacity(2);

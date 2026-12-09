@@ -405,6 +405,64 @@ pub fn effective_relay_fallback_delay(
     std::time::Duration::from_millis(effective_ms.clamp(50, 5_000))
 }
 
+/// RAII 取消标记汇聚桥接器：后台线程轮询 `sources`，任一置位即置位 `combined`；
+/// 离开作用域时自动置位 `watch_stop` 并 `join` 退出，杜绝早退泄漏线程。
+/// 若 OS 创建 watcher 线程失败，立即 fail-safe 置位 `combined = true` 取消本次拨号（#46 #6）。
+pub(crate) struct CancelBridgeGuard {
+    watch_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl CancelBridgeGuard {
+    pub(crate) fn spawn(
+        name: &str,
+        sources: Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        combined: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        if sources.iter().any(|s| s.load(Ordering::Acquire)) {
+            combined.store(true, Ordering::Release);
+            return Self {
+                watch_stop: Arc::new(AtomicBool::new(true)),
+                handle: None,
+            };
+        }
+        let watch_stop = Arc::new(AtomicBool::new(false));
+        let ws = Arc::clone(&watch_stop);
+        let comb_w = Arc::clone(&combined);
+        let handle = std::thread::Builder::new()
+            .name(name.to_string())
+            .spawn(move || {
+                while !ws.load(Ordering::Acquire) {
+                    if sources.iter().any(|s| s.load(Ordering::Acquire)) {
+                        comb_w.store(true, Ordering::Release);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+            .ok();
+        if handle.is_none() {
+            // OS 无法创建取消监听线程：立刻 fail-safe 取消本次拨号，绝不在失去取消感知下盲跑超时。
+            combined.store(true, Ordering::Release);
+        }
+        Self { watch_stop, handle }
+    }
+}
+
+impl Drop for CancelBridgeGuard {
+    fn drop(&mut self) {
+        self.watch_stop
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "bridge_shared_tests.rs"]
 mod tests;

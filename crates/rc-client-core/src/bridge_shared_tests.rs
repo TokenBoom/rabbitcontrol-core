@@ -233,3 +233,35 @@ fn effective_relay_fallback_delay_clamps_cross_site_double_random_and_udp_blocke
         Duration::from_millis(50)
     );
 }
+
+#[test]
+fn cancel_bridge_guard_propagates_cancel_and_handles_pre_cancelled_sources() {
+    // 1) 源已取消时零线程立即置位 combined。
+    let src_pre = Arc::new(AtomicBool::new(true));
+    let comb_pre = Arc::new(AtomicBool::new(false));
+    let guard_pre = CancelBridgeGuard::spawn(
+        "test-cancel-pre",
+        vec![Arc::clone(&src_pre)],
+        Arc::clone(&comb_pre),
+    );
+    assert!(comb_pre.load(Ordering::Acquire));
+    drop(guard_pre);
+
+    // 2) 运行期任一源置位即迅速传播至 combined，Drop 时安全回收线程。
+    let s1 = Arc::new(AtomicBool::new(false));
+    let s2 = Arc::new(AtomicBool::new(false));
+    let comb = Arc::new(AtomicBool::new(false));
+    let guard = CancelBridgeGuard::spawn(
+        "test-cancel-live",
+        vec![Arc::clone(&s1), Arc::clone(&s2)],
+        Arc::clone(&comb),
+    );
+    assert!(!comb.load(Ordering::Acquire));
+    s2.store(true, Ordering::Release);
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while !comb.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(comb.load(Ordering::Acquire));
+    drop(guard);
+}

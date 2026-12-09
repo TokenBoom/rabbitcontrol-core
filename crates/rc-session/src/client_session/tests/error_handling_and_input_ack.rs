@@ -582,3 +582,48 @@ fn client_bye_then_disconnected_same_batch_keeps_closed() {
         "停机序列完整收口"
     );
 }
+
+/// #46 #4 回归：长时间会话高频收到 InputAck 时，`input_one_way_samples` 严格受限为
+/// `MAX_INPUT_ONE_WAY_SAMPLES`（4096）并环形覆写最旧样本，杜绝 OOM 无限增长。
+#[test]
+fn client_input_one_way_samples_ring_caps_at_4096() {
+    let (clock, v) = mutable_clock();
+    let q = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let capture = QueueCapture {
+        q: std::sync::Arc::clone(&q),
+    };
+    let (mut client, mut handle) = handshaken_with_clock(clock, Box::new(capture));
+    arm_zero_offset(&mut client, &mut handle, &v, 1_000_000);
+
+    let total = 4_200usize;
+    let base_instant = Instant::now();
+    for i in 1..=total {
+        let send_us = 3_000_000u64 + (i as u64) * 100;
+        let latency_us = (i as u64) * 10;
+        *v.lock().expect("clock") = send_us as u32;
+        q.lock().expect("queue").push(click());
+        client
+            .tick(Duration::from_millis(0), base_instant)
+            .expect("tick send");
+        handle.deliver_reliable(&ControlMessage::InputAck {
+            key_batch_seq: i as u64,
+            inject_done_us: send_us + latency_us,
+        });
+        client
+            .tick(Duration::from_millis(0), base_instant)
+            .expect("tick ack");
+    }
+
+    let samples = client.input_one_way_samples_us();
+    assert_eq!(
+        samples.len(),
+        crate::client_session::MAX_INPUT_ONE_WAY_SAMPLES,
+        "#46 #4：样本数必须封顶 4096"
+    );
+    // 第 4097..=4200 条覆写了索引 0..104，原第 1 条（10µs）应已被第 4097 条（40970µs）覆写
+    assert_eq!(samples[0], (4_097 * 10) as u32);
+    assert_eq!(samples[103], (4_200 * 10) as u32);
+    // 索引 104 仍保留原第 105 条样本（1050µs）
+    assert_eq!(samples[104], (105 * 10) as u32);
+    client.close(ByeReason::Normal).expect("close");
+}

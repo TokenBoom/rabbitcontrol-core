@@ -74,7 +74,7 @@ use crate::proto::{
     AudioFramePacket, ControlMessage, ControllerMeta, SessionParams, ToolPermissions,
 };
 use crate::reconnect::{ReconnectConfig, ReconnectStats, ResumeWindow, DEFAULT_RESUME_TTL};
-use crate::{SessionClock, SessionState, StopReason};
+use crate::{SessionClock, SessionClock64, SessionState, StopReason};
 
 use control::HostTransportPollOutcome;
 use handshake::PendingAuth;
@@ -108,6 +108,10 @@ pub struct HostSession {
     backends: Option<(Box<dyn CaptureBackend>, Box<dyn Encoder>)>,
     pipeline: Option<HostPipeline>,
     clock: SessionClock,
+    /// 控制面 64 位单调微秒时钟（永不归零、永不饱和），供空闲看门狗、保持窗口、鉴权审批与剪贴板使用（#46 #3）。
+    clock64: Option<SessionClock64>,
+    /// 跨端探测 64 位无饱和微秒时钟（与媒体 32 位钟共享纪元零点），供 ProbePong 与 InputAck 使用。
+    probe_clock64: Option<SessionClock64>,
     state: SessionState,
     session_id: Option<u64>,
     negotiated: Option<SessionParams>,
@@ -199,6 +203,10 @@ pub struct HostSession {
     /// 当前（或最新 accept 到的）对端传输层地址（`with_parts` /
     /// `offer_transport` 内存替身模式回退 `0.0.0.0:0`）。
     peer_addr: SocketAddr,
+    /// 最近一次落成会话的对端规范化 IP（`IpAddr::to_canonical()`；`with_parts` 无真实地址时为 `None`，#19）。
+    last_peer_ip: Option<std::net::IpAddr>,
+    /// Detached 期当前候选连接连续失败的 `ReconnectRequest` 次数（达上限立即踢出候选防枚举，#19）。
+    detached_resume_failures: u8,
     /// 在途鉴权上下文（握手未终局前暂存；`Conclude(Ok)` 后清空并落成会话）。
     pending_auth: Option<PendingAuth>,
     /// 本会话已通过自控 PoP 认证的票据元数据（仅 `OwnerTicket` 认证成功时为 `Some`）。
@@ -402,6 +410,8 @@ impl HostSession {
             backends,
             pipeline: None,
             clock,
+            clock64: None,
+            probe_clock64: None,
             state,
             session_id: None,
             negotiated: None,
@@ -437,6 +447,8 @@ impl HostSession {
             accept_errors_total: 0,
             probe_datagrams_sent_total: 0,
             peer_addr,
+            last_peer_ip: None,
+            detached_resume_failures: 0,
             pending_auth: None,
             authenticated_owner: None,
             owner_replay_cache,
@@ -512,6 +524,50 @@ impl HostSession {
         match &self.endpoint {
             Some(ep) => ep.local_addr(),
             None => Ok(self.cfg.listen_addr),
+        }
+    }
+
+    /// 注入控制面 64 位单调微秒时钟（永不归零、永不饱和；#46 #3）。
+    pub fn with_clock64(mut self, clock64: SessionClock64) -> Self {
+        self.clock64 = Some(clock64);
+        self
+    }
+
+    /// 运行期设置控制面 64 位单调微秒时钟。
+    pub fn set_clock64(&mut self, clock64: SessionClock64) {
+        self.clock64 = Some(clock64);
+    }
+
+    /// 注入跨端探测 64 位无饱和微秒时钟（与媒体 32 位钟共享纪元零点；#46 #3）。
+    pub fn with_probe_clock64(mut self, probe_clock64: SessionClock64) -> Self {
+        self.probe_clock64 = Some(probe_clock64);
+        self
+    }
+
+    /// 运行期设置跨端探测 64 位无饱和微秒时钟。
+    pub fn set_probe_clock64(&mut self, probe_clock64: SessionClock64) {
+        self.probe_clock64 = Some(probe_clock64);
+    }
+
+    /// 读取当前控制面 64 位单调微秒时钟（未注入 `clock64` 时回落为 32 位媒体钟零扩展）。
+    #[inline]
+    pub fn monotonic_now_us(&self) -> u64 {
+        self.now_us_u64()
+    }
+
+    #[inline]
+    pub(super) fn now_us_u64(&self) -> u64 {
+        match self.clock64.as_ref() {
+            Some(c) => c(),
+            None => u64::from((self.clock)()),
+        }
+    }
+
+    #[inline]
+    pub(super) fn probe_now_us_u64(&self) -> u64 {
+        match self.probe_clock64.as_ref() {
+            Some(c) => c(),
+            None => u64::from((self.clock)()),
         }
     }
 
@@ -593,7 +649,7 @@ impl HostSession {
             && !poll_outcome.disconnected
             && self.client_idle_timeout_us > 0
         {
-            let idle_now_us = u64::from((self.clock)());
+            let idle_now_us = self.now_us_u64();
             if let Some(last) = self.last_client_rx_us {
                 if idle_now_us < last {
                     // 时钟回跳/重锚（或 32 位钟回绕）时重新锚定，防止 8s 看门狗因 saturating_sub 恒为 0 而失明。
@@ -806,7 +862,7 @@ impl HostSession {
             }
             // ③ T20 剪贴板泵（仅 Streaming 且非 watch_only 态；未启用时空操作、零开销）。
             if self.clipboard.is_some() && !self.is_watch_only() {
-                self.pump_clipboard(u64::from((self.clock)()))?;
+                self.pump_clipboard(self.now_us_u64())?;
             }
         }
 
@@ -854,7 +910,7 @@ impl HostSession {
         // T17（R1）：Disconnected 不再等价于会话结束——保持窗口内进
         // Detached、管线保留；停机/放弃决策交给窗口判定（tick_detached）。
         if poll_outcome.disconnected {
-            self.on_disconnected(u64::from((self.clock)()));
+            self.on_disconnected(self.now_us_u64());
             // T18 修复：对端「先 Bye 后关连接」时，同一 poll 批里 Bye 与
             // Disconnected 一起到达——Bye 先走 stop_with 进 Closed，
             // on_disconnected 对非 Streaming 幂等返回，此时 Closed 是合法

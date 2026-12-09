@@ -23,7 +23,7 @@ impl ClientSession {
     pub(super) fn record_key_batch_sent(&mut self) {
         self.key_batch_seq_next += 1;
         self.pending_input_acks
-            .push_back((self.key_batch_seq_next, u64::from((self.clock)())));
+            .push_back((self.key_batch_seq_next, self.probe_now_us_u64()));
         while self.pending_input_acks.len() > PENDING_ACK_CAP {
             self.pending_input_acks.pop_front();
         }
@@ -133,7 +133,7 @@ impl ClientSession {
         if !self.has_pending_critical_control() {
             return;
         }
-        let now_us = u64::from((self.clock)());
+        let now_us = self.now_us_u64();
         if self.pending_fast_probe {
             match self.try_send_fast_probe(now_us) {
                 Ok(()) => report.busy = true,
@@ -141,7 +141,8 @@ impl ClientSession {
             }
         }
         if self.pending_probe_ping.is_some() {
-            match self.try_send_pending_probe_ping(now_us) {
+            let probe_now_us = self.probe_now_us_u64();
+            match self.try_send_pending_probe_ping(probe_now_us) {
                 Ok(true) => report.busy = true,
                 Ok(false) => {}
                 Err(_) => return,
@@ -660,9 +661,15 @@ impl ClientSession {
             .remove(pos)
             .expect("position 刚找到");
         if let Some(inject_local_us) = self.probe.to_local_us(inject_done_us) {
-            let sample = inject_local_us.saturating_sub(send_at_us);
-            self.input_one_way_samples
-                .push(u32::try_from(sample).unwrap_or(u32::MAX));
+            let sample =
+                u32::try_from(inject_local_us.saturating_sub(send_at_us)).unwrap_or(u32::MAX);
+            if self.input_one_way_samples.len() < super::MAX_INPUT_ONE_WAY_SAMPLES {
+                self.input_one_way_samples.push(sample);
+            } else {
+                self.input_one_way_samples[self.input_one_way_cursor] = sample;
+                self.input_one_way_cursor =
+                    (self.input_one_way_cursor + 1) % super::MAX_INPUT_ONE_WAY_SAMPLES;
+            }
         }
     }
 
@@ -684,9 +691,10 @@ impl ClientSession {
                 ),
             }),
             ControlMessage::Bye { reason } => Ok(ControlFlow::Bye(reason)),
-            // T15（0x06）：ProbePong → 探测引擎（t2 = 会话钟零扩展，B9）。
+            // T15（0x06）：ProbePong → 探测引擎（跨端探测钟域，与控制面活跃钟隔离；#46 #3）。
             msg @ ControlMessage::ProbePong { .. } => {
-                self.on_pong(&msg, u64::from((self.clock)()));
+                self.note_peer_rx(self.now_us_u64());
+                self.probe.on_pong(&msg, self.probe_now_us_u64());
                 Ok(ControlFlow::Handled)
             }
             // T16（0x04）：IdrAck → IdrController 关联确认（帧先到或静屏尾帧确认一致时立即

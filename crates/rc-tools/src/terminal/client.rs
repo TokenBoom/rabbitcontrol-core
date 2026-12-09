@@ -69,12 +69,22 @@ struct ClientFontFetch {
     buf: Vec<u8>,
 }
 
+struct OutgoingFrame {
+    bytes: Vec<u8>,
+    is_ctrl: bool,
+    resize_term_id: Option<u32>,
+}
+
 /// 控制端（Client）远程终端引擎。
 pub struct TerminalClientEngine {
     next_term_id: u32,
     next_font_req_id: u32,
     latest_font_req_id: Option<u32>,
-    outgoing: VecDeque<Vec<u8>>,
+    /// 单一 FIFO 出站队列：控制帧与输入帧严格保持因果顺序（`Close`/`Detach` 永不抢跑先前的 `Input`），
+    /// 同时控制帧拥有独立 `MAX_TERMINAL_OUTGOING_FRAMES` 配额，避免粘贴洪峰饿死/丢弃控制帧（#46 #9）。
+    outgoing: VecDeque<OutgoingFrame>,
+    ctrl_len: usize,
+    dropped_outgoing_frames: u64,
     pub(super) utf8_carry: HashMap<u32, Vec<u8>>,
     pending_font_fetch: Option<ClientFontFetch>,
     cached_fonts: HashMap<String, Vec<u8>>,
@@ -96,6 +106,8 @@ impl TerminalClientEngine {
             next_font_req_id: 1,
             latest_font_req_id: None,
             outgoing: VecDeque::new(),
+            ctrl_len: 0,
+            dropped_outgoing_frames: 0,
             utf8_carry: HashMap::new(),
             pending_font_fetch: None,
             cached_fonts: HashMap::new(),
@@ -104,23 +116,68 @@ impl TerminalClientEngine {
         }
     }
 
-    fn enqueue(&mut self, msg: &TerminalWireMsg) {
-        if self.outgoing.len() >= MAX_TERMINAL_OUTGOING_FRAMES {
-            return;
-        }
-        if let Ok(frame) = msg.encode() {
-            self.outgoing.push_back(frame);
+    fn record_drop(&mut self, kind: &'static str) {
+        self.dropped_outgoing_frames = self.dropped_outgoing_frames.saturating_add(1);
+        let n = self.dropped_outgoing_frames;
+        if n == 1 || n.is_power_of_two() || n.is_multiple_of(64) {
+            eprintln!(
+                "rc-tools terminal client: 出站队列满载，丢弃 {kind} 帧（累计丢弃={n}, total_len={}, ctrl_len={}）",
+                self.outgoing.len(),
+                self.ctrl_len
+            );
         }
     }
 
-    /// 返回出站控制/输入队列当前剩余的可用槽位数。
+    fn enqueue(&mut self, msg: &TerminalWireMsg) {
+        let is_ctrl = !matches!(msg, TerminalWireMsg::Input { .. });
+        let resize_term_id = match msg {
+            TerminalWireMsg::Resize { term_id, .. } => Some(*term_id),
+            _ => None,
+        };
+        if let Some(tid) = resize_term_id {
+            if let Some(back) = self.outgoing.back_mut() {
+                if back.resize_term_id == Some(tid) {
+                    if let Ok(frame) = msg.encode() {
+                        back.bytes = frame;
+                    }
+                    return;
+                }
+            }
+        }
+        if is_ctrl {
+            if self.ctrl_len >= MAX_TERMINAL_OUTGOING_FRAMES {
+                self.record_drop("control");
+                return;
+            }
+        } else if self.outgoing.len() >= MAX_TERMINAL_OUTGOING_FRAMES {
+            self.record_drop("input");
+            return;
+        }
+        if let Ok(frame) = msg.encode() {
+            if is_ctrl {
+                self.ctrl_len = self.ctrl_len.saturating_add(1);
+            }
+            self.outgoing.push_back(OutgoingFrame {
+                bytes: frame,
+                is_ctrl,
+                resize_term_id,
+            });
+        }
+    }
+
+    /// 返回出站输入队列当前剩余的可用槽位数（输入帧受总队列深度 [`MAX_TERMINAL_OUTGOING_FRAMES`] 约束）。
     pub fn available_outgoing_slots(&self) -> usize {
         MAX_TERMINAL_OUTGOING_FRAMES.saturating_sub(self.outgoing.len())
     }
 
-    /// 返回出站控制/输入队列当前是否仍有空位（未达到 [`MAX_TERMINAL_OUTGOING_FRAMES`] 上限）。
+    /// 返回控制帧出站通道当前是否仍有可用配额（独立于输入洪峰，上限 [`MAX_TERMINAL_OUTGOING_FRAMES`]）。
     pub fn can_enqueue(&self) -> bool {
-        self.available_outgoing_slots() > 0
+        self.ctrl_len < MAX_TERMINAL_OUTGOING_FRAMES
+    }
+
+    /// 累计因出站队列满载被丢弃的线帧数（观测指标）。
+    pub fn dropped_outgoing_frames(&self) -> u64 {
+        self.dropped_outgoing_frames
     }
 
     /// 请求打开一个新的远程终端会话，返回分配的 `term_id`。
@@ -473,7 +530,10 @@ impl TerminalClientEngine {
             let Some(frame) = self.outgoing.pop_front() else {
                 break;
             };
-            out.push(frame);
+            if frame.is_ctrl {
+                self.ctrl_len = self.ctrl_len.saturating_sub(1);
+            }
+            out.push(frame.bytes);
         }
         out
     }

@@ -821,6 +821,9 @@ pub(in crate::session_bridge) fn dial_lan_addrs_happy_eyeballs(
     outer_cancel: &AtomicBool,
 ) -> LanDialResult {
     let _ = encrypt_conn;
+    if outer_cancel.load(Ordering::Acquire) {
+        return Err((Vec::new(), None));
+    }
     if lan_addrs.len() <= 1 {
         let mut reasons = Vec::new();
         for &lan_addr in lan_addrs {
@@ -851,35 +854,40 @@ pub(in crate::session_bridge) fn dial_lan_addrs_happy_eyeballs(
     )>();
 
     std::thread::scope(|scope| {
-        let total = capped.len();
+        let mut reasons = Vec::new();
+        let mut spawned_total = 0usize;
         for (idx, &addr) in capped.iter().enumerate() {
             let tx_c = tx.clone();
             let cancel_ref = &local_cancel;
-            scope.spawn(move || {
-                if idx > 0 {
-                    let delay_end = Instant::now() + Duration::from_millis((idx as u64) * 50);
-                    while Instant::now() < delay_end {
-                        if cancel_ref.load(Ordering::Acquire)
-                            || outer_cancel.load(Ordering::Acquire)
-                        {
-                            return;
+            match std::thread::Builder::new()
+                .name("rc-lan-dial".to_string())
+                .spawn_scoped(scope, move || {
+                    if idx > 0 {
+                        let delay_end = Instant::now() + Duration::from_millis((idx as u64) * 50);
+                        while Instant::now() < delay_end {
+                            if cancel_ref.load(Ordering::Acquire)
+                                || outer_cancel.load(Ordering::Acquire)
+                            {
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
                         }
-                        std::thread::sleep(Duration::from_millis(5));
                     }
-                }
-                if cancel_ref.load(Ordering::Acquire) || outer_cancel.load(Ordering::Acquire) {
-                    return;
-                }
-                let res = dial_lan_direct_quic(addr, mtls, cancel_ref);
-                let _ = tx_c.send((addr, res));
-            });
+                    if cancel_ref.load(Ordering::Acquire) || outer_cancel.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let res = dial_lan_direct_quic(addr, mtls, cancel_ref);
+                    let _ = tx_c.send((addr, res));
+                }) {
+                Ok(_) => spawned_total += 1,
+                Err(e) => reasons.push(format!("spawn LAN dial thread for {addr} failed: {e}")),
+            }
         }
         drop(tx);
 
-        let mut reasons = Vec::new();
         let mut fatal_mtls: Option<String> = None;
         let mut received = 0usize;
-        while received < total {
+        while received < spawned_total {
             if outer_cancel.load(Ordering::Acquire) {
                 local_cancel.store(true, Ordering::Release);
                 break;
@@ -914,43 +922,57 @@ where
     FLan: FnOnce(&AtomicBool) -> LanDialResult + Send,
     FP2p: FnOnce(&AtomicBool) -> P2pDialResult + Send,
 {
+    if disconnect_flag.load(Ordering::Acquire) {
+        return Err(DirectTierRaceError::Cancelled);
+    }
     let lan_cancel = AtomicBool::new(false);
     let p2p_cancel = AtomicBool::new(false);
     let (tx, rx) = mpsc::sync_channel::<RaceBranchOutcome>(2);
 
     std::thread::scope(|scope| {
+        let mut lan_res: Option<LanDialResult> = None;
+        let mut p2p_res: Option<P2pDialResult> = None;
+
         let tx_lan = tx.clone();
         let lan_cancel_ref = &lan_cancel;
-        scope.spawn(move || {
-            let msg = match dial_lan(lan_cancel_ref) {
-                Ok((transport, peer_cert_fingerprint, lan_addr)) => RaceBranchOutcome::LanOk {
-                    transport,
-                    peer_cert_fingerprint,
-                    lan_addr,
-                },
-                Err((reasons, fatal_mtls)) => RaceBranchOutcome::LanErr {
-                    reasons,
-                    fatal_mtls,
-                },
-            };
-            let _ = tx_lan.send(msg);
-        });
+        if let Err(e) = std::thread::Builder::new()
+            .name("rc-race-lan".to_string())
+            .spawn_scoped(scope, move || {
+                let msg = match dial_lan(lan_cancel_ref) {
+                    Ok((transport, peer_cert_fingerprint, lan_addr)) => RaceBranchOutcome::LanOk {
+                        transport,
+                        peer_cert_fingerprint,
+                        lan_addr,
+                    },
+                    Err((reasons, fatal_mtls)) => RaceBranchOutcome::LanErr {
+                        reasons,
+                        fatal_mtls,
+                    },
+                };
+                let _ = tx_lan.send(msg);
+            })
+        {
+            lan_res = Some(Err((vec![format!("spawn lan dial thread: {e}")], None)));
+        }
 
         let tx_p2p = tx;
         let p2p_cancel_ref = &p2p_cancel;
-        scope.spawn(move || {
-            let msg = match dial_p2p(p2p_cancel_ref) {
-                Ok((transport, peer_cert_fingerprint)) => RaceBranchOutcome::P2pOk {
-                    transport,
-                    peer_cert_fingerprint,
-                },
-                Err((reason, fatal_mtls)) => RaceBranchOutcome::P2pErr { reason, fatal_mtls },
-            };
-            let _ = tx_p2p.send(msg);
-        });
+        if let Err(e) = std::thread::Builder::new()
+            .name("rc-race-p2p".to_string())
+            .spawn_scoped(scope, move || {
+                let msg = match dial_p2p(p2p_cancel_ref) {
+                    Ok((transport, peer_cert_fingerprint)) => RaceBranchOutcome::P2pOk {
+                        transport,
+                        peer_cert_fingerprint,
+                    },
+                    Err((reason, fatal_mtls)) => RaceBranchOutcome::P2pErr { reason, fatal_mtls },
+                };
+                let _ = tx_p2p.send(msg);
+            })
+        {
+            p2p_res = Some(Err((format!("spawn p2p dial thread: {e}"), None)));
+        }
 
-        let mut lan_res: Option<LanDialResult> = None;
-        let mut p2p_res: Option<P2pDialResult> = None;
         let mut first_ok: Option<FirstOk> = None;
         let mut p2p_failed_before_lan_win = false;
 

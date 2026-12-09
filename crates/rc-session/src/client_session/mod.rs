@@ -55,7 +55,10 @@ use crate::reconnect::{Backoff, ReconnectConfig, ReconnectStats};
 use crate::watchdog::{
     DeliveryTracker, IdrController, IdrControllerConfig, StallWatchdog, DEFAULT_STALL_US,
 };
-use crate::{SessionClock, SessionState, StopReason};
+use crate::{SessionClock, SessionClock64, SessionState, StopReason};
+
+/// 输入单向延迟采样环形缓冲上限（#46 #4：防长会话 `Vec` 无限增长，约 16 KiB）。
+pub(super) const MAX_INPUT_ONE_WAY_SAMPLES: usize = 4_096;
 
 /// 媒体数据报首字节：rc-proto `MAGIC` = 0x3156_4352 的 LE 编码首字节
 /// （`RCV1` 的 `R`）。rc-proto 不是 rc-session 的正式依赖（仅 dev），完整
@@ -144,6 +147,10 @@ pub struct ClientSession {
     pipeline: Option<ControllerPipeline>,
     input: rc_input::InputBatcher,
     clock: SessionClock,
+    /// 控制面 64 位单调微秒时钟（永不归零、永不饱和），供重连、空闲超时、剪贴板与鉴权使用（#46 #3）。
+    clock64: Option<SessionClock64>,
+    /// 跨端探测 64 位无饱和微秒时钟（与 `clock` 共享媒体纪元零点），供 ProbeEngine 与 InputAck 使用。
+    probe_clock64: Option<SessionClock64>,
     state: SessionState,
     negotiated: Option<SessionParams>,
     /// 对端在 `Welcome.host_flags` 中通告是否支持像素级连续滚轮（`HostFlags::SUPPORTS_PIXEL_SCROLL`）。
@@ -175,8 +182,10 @@ pub struct ClientSession {
     /// 换算单向延迟；容量上限 `PENDING_ACK_CAP`）。
     pending_input_acks: std::collections::VecDeque<(u64, u64)>,
     /// 输入单向延迟样本（µs；InputAck 换算：inject_done(host) 经偏移折算
-    /// 到 client 域后 − 发送时刻）。
+    /// 到 client 域后 − 发送时刻；上限 `MAX_INPUT_ONE_WAY_SAMPLES` 环形覆写，#46 #4）。
     input_one_way_samples: Vec<u32>,
+    /// `input_one_way_samples` 满容后的环形写入游标。
+    input_one_way_cursor: usize,
     /// 重组表深度峰值（铁律 1：恒 ≤ 2；每拍采样 tracker.in_flight()）。
     max_reassembly_depth: u32,
     /// 最近一拍的 NetStats 快照（停机后 transport 丢弃，报告取缓存）。
@@ -245,6 +254,8 @@ pub struct ClientSession {
     connect_factory: Option<ConnectFactory>,
     /// Reconnecting 期的子阶段（连接发起前/裁定前）。
     reconnect_phase: ReconnectPhase,
+    /// `ReconnectPhase::AwaitingVerdict` 发出 `ReconnectRequest` 的时刻（微秒），用于应用层裁定超时。
+    verdict_sent_at_us: Option<u64>,
     /// 饱和刷新重建进行中（下一个 Welcome 必须带 host_flags bit1=1）。
     refresh_pending: bool,
     /// T19：握手期鉴权子态（Init/Connected ⇄ 终局 Welcome/超时；A6：未终局前零启动管线）。
@@ -501,6 +512,8 @@ impl ClientSession {
             pipeline: None,
             input,
             clock,
+            clock64: None,
+            probe_clock64: None,
             state,
             negotiated: None,
             peer_supports_pixel_scroll: false,
@@ -517,6 +530,7 @@ impl ClientSession {
             key_batch_seq_next: 0,
             pending_input_acks: std::collections::VecDeque::new(),
             input_one_way_samples: Vec::new(),
+            input_one_way_cursor: 0,
             max_reassembly_depth: 0,
             net_stats_cache: rc_net::NetStats::default(),
             last_net_stats_at: None,
@@ -554,6 +568,7 @@ impl ClientSession {
             pipeline_factory_for: None,
             connect_factory: None,
             reconnect_phase: ReconnectPhase::Idle,
+            verdict_sent_at_us: None,
             refresh_pending: false,
             auth_phase: AuthPhase::Idle,
             handshake_entered_auth: false,
@@ -586,6 +601,50 @@ impl ClientSession {
             pending_fast_probe_since_us: None,
             pending_clipboard_tx: None,
             pending_set_bitrate_probe: None,
+        }
+    }
+
+    /// 注入控制面 64 位单调微秒时钟（永不归零、永不饱和；#46 #3）。
+    pub fn with_clock64(mut self, clock64: SessionClock64) -> Self {
+        self.clock64 = Some(clock64);
+        self
+    }
+
+    /// 运行期设置控制面 64 位单调微秒时钟。
+    pub fn set_clock64(&mut self, clock64: SessionClock64) {
+        self.clock64 = Some(clock64);
+    }
+
+    /// 注入跨端探测 64 位无饱和微秒时钟（与媒体 32 位钟共享纪元零点；#46 #3）。
+    pub fn with_probe_clock64(mut self, probe_clock64: SessionClock64) -> Self {
+        self.probe_clock64 = Some(probe_clock64);
+        self
+    }
+
+    /// 运行期设置跨端探测 64 位无饱和微秒时钟。
+    pub fn set_probe_clock64(&mut self, probe_clock64: SessionClock64) {
+        self.probe_clock64 = Some(probe_clock64);
+    }
+
+    /// 读取当前控制面 64 位单调微秒时钟（未注入 `clock64` 时回落为 32 位媒体钟零扩展）。
+    #[inline]
+    pub fn monotonic_now_us(&self) -> u64 {
+        self.now_us_u64()
+    }
+
+    #[inline]
+    pub(super) fn now_us_u64(&self) -> u64 {
+        match self.clock64.as_ref() {
+            Some(c) => c(),
+            None => u64::from((self.clock)()),
+        }
+    }
+
+    #[inline]
+    pub(super) fn probe_now_us_u64(&self) -> u64 {
+        match self.probe_clock64.as_ref() {
+            Some(c) => c(),
+            None => u64::from((self.clock)()),
         }
     }
 
@@ -740,7 +799,7 @@ impl ClientSession {
                     }
                 }
                 NetEvent::Reliable(msg) => {
-                    self.note_peer_rx(u64::from((self.clock)()));
+                    self.note_peer_rx(self.now_us_u64());
                     match self.dispatch_control(&msg) {
                         Ok(ControlFlow::Handled) => {
                             report.busy = true;
@@ -798,8 +857,12 @@ impl ClientSession {
         // ③ 拍末（T16 接线，顺序按任务卡 W 节）：解码器/看门狗触发 →
         // IdrController（去抖状态机；poll 是唯一发送出口），再超时复核、
         // 发送与残帧 gc。纯工具态暂停期间跳过解码器/看门狗的 IDR 请求。
+        // 统一走 dirty/stop_with 收尾，严禁 `?` 裸上抛导致会话残留 Streaming 态（#46 #2）。
         if !dirty && bye.is_none() && !disconnected {
-            self.post_poll_tick(&mut report)?;
+            if let Err(e) = self.post_poll_tick(&mut report) {
+                dirty = true;
+                first_err.get_or_insert(e);
+            }
         }
 
         // 上屏增量（本拍新上屏帧数）。
@@ -808,7 +871,7 @@ impl ClientSession {
             .as_ref()
             .expect("Streaming implies pipeline")
             .displayed();
-        report.frames_displayed_delta = displayed - self.last_displayed;
+        report.frames_displayed_delta = displayed.saturating_sub(self.last_displayed);
         self.last_displayed = displayed;
         report.busy |= report.frames_displayed_delta > 0;
         self.datagrams_pushed_total += report.datagrams_pushed;
@@ -821,7 +884,7 @@ impl ClientSession {
                 // T17（R6）：Bye(Refresh) = host 时钟饱和刷新——零退避
                 // 全新重建（on_bye_refresh），不是会话结束。到达此处时
                 // 状态必为 Streaming（事件循环只记标志不停机）。
-                self.on_bye_refresh(u64::from((self.clock)()))?;
+                self.on_bye_refresh(self.now_us_u64())?;
                 debug_assert_eq!(self.state, SessionState::Reconnecting);
                 report.busy = true;
             } else {
@@ -832,7 +895,7 @@ impl ClientSession {
         }
         // T17：Disconnected → 保留管线自动重连（会话不结束）。
         if disconnected {
-            self.on_disconnected(u64::from((self.clock)()));
+            self.on_disconnected(self.now_us_u64());
             // 对端「先 Bye 后关连接」竞态（与 host 侧 tick 同型，
             // host_session.rs 已注明实测竞态）：同一 poll 批里 Bye(Normal)
             // 与 Disconnected 一起到达——Bye 先走 stop_with 进 Closed，

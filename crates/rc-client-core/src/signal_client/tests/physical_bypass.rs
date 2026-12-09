@@ -853,6 +853,7 @@ fn dispatch_coord_propagates_local_udp_outbound_interface_and_skips_json_wire() 
         PendingConnect {
             target_id: "222333444".to_string(),
             tx,
+            enqueued_seq: 1,
         },
     );
     dispatch_coord(

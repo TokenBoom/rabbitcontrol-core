@@ -14,10 +14,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rc_encode::Codec;
 use rc_pipeline::{ChromaSubsampling, CodecCapability, LatencyTier, RefinementCapability};
@@ -34,6 +33,20 @@ pub const MAX_HARDWARE_CAPS_CACHE_BYTES: u64 = 256 * 1024;
 
 /// 硬件能力缓存落盘遗留 `.tmp.*` 孤儿临时文件的安全清扫年龄门槛（5 分钟），避免误删并发写入中的活跃临时文件。
 const STALE_HARDWARE_CAPS_TMP_MAX_AGE: Duration = Duration::from_secs(300);
+
+/// 后台硬件能力探测租约超时（20s）：防止卡死/挂死的平台驱动令探测标记永久锁死（#46 #13）。
+const HARDWARE_CAPS_PROBE_LEASE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// 后台硬件探测连续超时熔断上限（2 次）：达上限后仅在内存切入降级态，绝不向磁盘写入降级假缓存。
+const MAX_CONSECUTIVE_PROBE_TIMEOUTS: u32 = 2;
+
+#[derive(Debug, Default)]
+struct ProbeLeaseState {
+    generation: u64,
+    active_started_at: Option<Instant>,
+    timed_out_probes: u32,
+    permanently_fallback: bool,
+}
 
 /// 弱网带宽阈值（8 Mbps）：低于该值或处于中继链路时偏向压缩率更高的 `AV1(SCC) > HEVC > H264`。
 pub const WEAK_NETWORK_BITRATE_BPS: u32 = 8_000_000;
@@ -205,19 +218,29 @@ pub struct HardwareCapsStore {
     path: PathBuf,
     key: HardwareCapsCacheKey,
     cached: Arc<RwLock<Option<HardwareCapsCacheEntry>>>,
-    probe_in_flight: Arc<AtomicBool>,
+    probe_lease: Arc<Mutex<ProbeLeaseState>>,
+    probe_lease_timeout: Duration,
 }
 
 impl HardwareCapsStore {
     /// 启动时从磁盘加载匹配当前 `key` 的缓存条目（未命中时内存为空，不阻塞探测），并顺带清扫陈旧孤儿 `.tmp.*`。
     pub fn new_from_disk(path: PathBuf, key: HardwareCapsCacheKey) -> Self {
+        Self::new_from_disk_with_lease_timeout(path, key, HARDWARE_CAPS_PROBE_LEASE_TIMEOUT)
+    }
+
+    pub(crate) fn new_from_disk_with_lease_timeout(
+        path: PathBuf,
+        key: HardwareCapsCacheKey,
+        probe_lease_timeout: Duration,
+    ) -> Self {
         sweep_stale_tmp_files(&path);
         let initial = load_hardware_caps_cache(&path, &key);
         Self {
             path,
             key,
             cached: Arc::new(RwLock::new(initial)),
-            probe_in_flight: Arc::new(AtomicBool::new(false)),
+            probe_lease: Arc::new(Mutex::new(ProbeLeaseState::default())),
+            probe_lease_timeout,
         }
     }
 
@@ -229,13 +252,27 @@ impl HardwareCapsStore {
             .clone()
     }
 
-    /// 判断当前是否已有后台探测线程在途。
+    /// 判断当前是否已有未过期的后台探测租约在途。
     pub fn is_probe_in_flight(&self) -> bool {
-        self.probe_in_flight.load(Ordering::Acquire)
+        let st = self.probe_lease.lock().unwrap_or_else(|e| e.into_inner());
+        st.active_started_at
+            .is_some_and(|t| t.elapsed() < self.probe_lease_timeout)
+    }
+
+    /// 判断后台硬件探测是否已因连续超时进入仅内存降级态（#46 #13）。
+    pub fn is_probe_permanently_fallback(&self) -> bool {
+        self.probe_lease
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .permanently_fallback
     }
 
     /// 触发一次非阻塞后台硬件探测并在完成后更新内存缓存及原子落盘；
-    /// 若已有探测在途则幂等返回 `false`。
+    /// 若已有未过期探测租约在途或已熔断降级则返回 `false`。
+    ///
+    /// 若上一轮探测线程超过租约超时（默认 20s）仍未完成，回收租约并递增超时计数；
+    /// 连续超时达到 2 次后切入仅内存降级态（停止再启新探测线程，且绝不向磁盘写入降级数据）；
+    /// 过期旧线程即使事后苏醒也会因 `generation` 不匹配被丢弃。
     pub fn trigger_background_probe<F>(&self, probe_fn: F) -> bool
     where
         F: FnOnce() -> (
@@ -245,34 +282,71 @@ impl HardwareCapsStore {
             ) + Send
             + 'static,
     {
-        if self
-            .probe_in_flight
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return false;
-        }
+        let my_gen = {
+            let mut st = self.probe_lease.lock().unwrap_or_else(|e| e.into_inner());
+            if st.permanently_fallback {
+                return false;
+            }
+            if let Some(started_at) = st.active_started_at {
+                if started_at.elapsed() < self.probe_lease_timeout {
+                    return false;
+                }
+                st.timed_out_probes = st.timed_out_probes.saturating_add(1);
+                st.active_started_at = None;
+                if st.timed_out_probes >= MAX_CONSECUTIVE_PROBE_TIMEOUTS {
+                    st.permanently_fallback = true;
+                    return false;
+                }
+            }
+            st.generation = st.generation.wrapping_add(1);
+            st.active_started_at = Some(Instant::now());
+            st.generation
+        };
         let path = self.path.clone();
         let key = self.key.clone();
         let cached = Arc::clone(&self.cached);
-        let in_flight = Arc::clone(&self.probe_in_flight);
+        let lease = Arc::clone(&self.probe_lease);
         let spawn_res = thread::Builder::new()
             .name("rc-hw-caps-probe".to_string())
             .spawn(move || {
-                struct InFlightResetGuard(Arc<AtomicBool>);
-                impl Drop for InFlightResetGuard {
+                struct LeaseReleaseGuard {
+                    lease: Arc<Mutex<ProbeLeaseState>>,
+                    my_gen: u64,
+                }
+                impl Drop for LeaseReleaseGuard {
                     fn drop(&mut self) {
-                        self.0.store(false, Ordering::Release);
+                        let mut st = self.lease.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.generation == self.my_gen {
+                            st.active_started_at = None;
+                        }
                     }
                 }
-                let _reset_guard = InFlightResetGuard(in_flight);
+                let _reset_guard = LeaseReleaseGuard {
+                    lease: Arc::clone(&lease),
+                    my_gen,
+                };
                 let (enc, dec, refinement) = probe_fn();
                 let entry = HardwareCapsCacheEntry::new(key, enc, dec, refinement);
-                *cached.write().unwrap_or_else(|e| e.into_inner()) = Some(entry.clone());
-                let _ = save_hardware_caps_cache(&path, &entry);
+                let should_persist = {
+                    let mut st = lease.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.generation != my_gen || st.permanently_fallback {
+                        false
+                    } else {
+                        *cached.write().unwrap_or_else(|e| e.into_inner()) = Some(entry.clone());
+                        st.active_started_at = None;
+                        st.timed_out_probes = 0;
+                        true
+                    }
+                };
+                if should_persist {
+                    let _ = save_hardware_caps_cache(&path, &entry);
+                }
             });
         if spawn_res.is_err() {
-            self.probe_in_flight.store(false, Ordering::Release);
+            let mut st = self.probe_lease.lock().unwrap_or_else(|e| e.into_inner());
+            if st.generation == my_gen {
+                st.active_started_at = None;
+            }
             return false;
         }
         true

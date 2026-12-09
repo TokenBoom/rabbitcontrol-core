@@ -889,3 +889,86 @@ fn sweep_stale_tmp_files_removes_old_orphans_and_preserves_fresh_future_and_syml
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// #46 #13 回归：后台探测卡死超过租约后可被回收重试；连续超时 2 次后切入仅内存降级态（绝不污染磁盘缓存），
+/// 且过期旧探测线程事后苏醒的结果因 generation 不匹配被丢弃。
+#[test]
+fn hardware_caps_probe_lease_reclaims_hung_probe_and_falls_back_in_memory_only() {
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, SystemTime};
+
+    let dir = std::env::temp_dir().join(format!(
+        "rc-hw-caps-lease-test-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let cache_path = dir.join("caps-lease.json");
+    let key = HardwareCapsCacheKey::current_default();
+    let store = HardwareCapsStore::new_from_disk_with_lease_timeout(
+        cache_path.clone(),
+        key.clone(),
+        Duration::from_millis(25),
+    );
+
+    // 阻塞信号：用于挂起第 1/2 次探测线程，随后释放验证过期结果被丢弃
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let g1 = Arc::clone(&gate);
+    assert!(store.trigger_background_probe(move || {
+        let (lock, cv) = &*g1;
+        let mut released = lock.lock().unwrap();
+        while !*released {
+            released = cv.wait(released).unwrap();
+        }
+        (
+            macos_m3_client_decode_caps(),
+            macos_m3_client_decode_caps(),
+            RefinementCapability::default(),
+        )
+    }));
+    assert!(store.is_probe_in_flight());
+    // 租约内重复触发被幂等拒绝
+    assert!(!store.trigger_background_probe(|| (vec![], vec![], RefinementCapability::default())));
+
+    // 等待第 1 次探测超过 25ms 租约 -> 租约回收，允许第 2 次探测启动
+    std::thread::sleep(Duration::from_millis(40));
+    assert!(!store.is_probe_in_flight());
+
+    let g2 = Arc::clone(&gate);
+    assert!(store.trigger_background_probe(move || {
+        let (lock, cv) = &*g2;
+        let mut released = lock.lock().unwrap();
+        while !*released {
+            released = cv.wait(released).unwrap();
+        }
+        (
+            macos_m3_client_decode_caps(),
+            macos_m3_client_decode_caps(),
+            RefinementCapability::default(),
+        )
+    }));
+
+    // 等待第 2 次探测也超过租约 -> 再次触发记录第 2 次超时，切入仅内存降级态并拒绝继续派发线程
+    std::thread::sleep(Duration::from_millis(40));
+    assert!(!store.trigger_background_probe(|| (vec![], vec![], RefinementCapability::default())));
+    assert!(store.is_probe_permanently_fallback());
+    assert!(
+        !cache_path.exists(),
+        "#46 #13：连续超时降级绝不得将降级假数据写入磁盘缓存"
+    );
+
+    // 释放两个被挂起的旧探测线程：过期 generation / permanently_fallback 必须丢弃其结果，不写内存也不写盘
+    {
+        let (lock, cv) = &*gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(store.cached_snapshot().is_none());
+    assert!(!cache_path.exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

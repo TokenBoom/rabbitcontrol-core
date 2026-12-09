@@ -148,14 +148,18 @@ pub struct HostHandle {
     thread: Option<JoinHandle<()>>,
 }
 
-fn bind_initial_listener(cfg: &UiHostConfig) -> Result<(HostListener, SocketAddr), String> {
+fn bind_initial_listener(
+    cfg: &UiHostConfig,
+    startup_cancel: Option<&AtomicBool>,
+) -> Result<(HostListener, SocketAddr), String> {
     // 强制全路径双向 mTLS：有设备证书束时绑定 mTLS LAN QuicEndpoint；缺少证书时保持 AwaitingMtlsCert
     // （绝不回落至开发证书/明文监听）。
-    // 在系统后台服务切换会话（LoginWindow → Aqua）时，短轮询退避等待旧 Agent 释放 9901 端口，避免落入临时随机端口。
+    // 在系统后台服务切换会话（LoginWindow → Aqua）时，轮询退避等待旧 Agent 释放 9901 端口（25 × 100ms = 2.5s；#17 §4），
+    // 并支持 `startup_cancel` 即时中断，避免退出阶段卡顿。
     let service_bind_retries = if cfg.listen_addr.port() == DEFAULT_HOST_PORT
         && crate::config_paths::is_service_managed()
     {
-        8
+        25
     } else {
         0
     };
@@ -164,9 +168,9 @@ fn bind_initial_listener(cfg: &UiHostConfig) -> Result<(HostListener, SocketAddr
             let ep = bind_with_fallbacks(
                 cfg.listen_addr,
                 service_bind_retries,
-                Duration::from_millis(80),
+                Duration::from_millis(100),
                 cfg.listen_addr.port() == DEFAULT_HOST_PORT,
-                None,
+                startup_cancel,
                 |addr| bind_mtls_lan_endpoint(addr, bundle),
             )?;
             let actual = ep
@@ -348,6 +352,14 @@ impl HostHandle {
     /// 启动被控端服务：先同步绑定 QUIC 监听端口（默认 `9901` 冲突时自动回退临时端口），
     /// 随后派发后台单会话循环线程。
     pub fn spawn(cfg: UiHostConfig) -> Result<Self, String> {
+        Self::spawn_cancelable(cfg, None)
+    }
+
+    /// 可取消版被控端服务启动入口（#17 §4）：`startup_cancel` 在初始端口绑定重试期间置位时立即中断返回。
+    pub fn spawn_cancelable(
+        cfg: UiHostConfig,
+        startup_cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<Self, String> {
         let updates = Arc::new(BoundedHostUpdateQueue::new(HOST_UPDATE_CHANNEL_CAP));
         let approver = UiApprover::new(
             Arc::clone(&updates),
@@ -357,6 +369,7 @@ impl HostHandle {
         let password_state = Arc::new(Mutex::new(PasswordState {
             password: cfg.password.clone(),
             auto_rotate: cfg.auto_rotate_password,
+            version: 0,
         }));
         let password_version = Arc::new(AtomicU64::new(0));
         let shared_owner_replay = Arc::new(Mutex::new(rc_session::OwnerReplayCache::new()));
@@ -369,6 +382,7 @@ impl HostHandle {
             auth_rate_limiter: Arc::clone(&shared_auth_rate_limiter),
             mtls_config: cfg.mtls_config.clone(),
             accept_mtls_lan: true,
+            version: 0,
         }));
         let config_version = Arc::new(AtomicU64::new(0));
         let relay_incoming = Arc::new(BoundedRelayIncomingQueue::new(RELAY_INCOMING_QUEUE_CAP));
@@ -387,7 +401,7 @@ impl HostHandle {
         // 上层可按需调用 `HostHandle::set_window_mode_allowed` 运行期动态覆盖。
         let window_mode_allowed = Arc::new(AtomicBool::new(!cfg.forbid_passwordless_auto_approve));
 
-        let (first_listener, actual_addr) = bind_initial_listener(&cfg)?;
+        let (first_listener, actual_addr) = bind_initial_listener(&cfg, startup_cancel.as_deref())?;
 
         let shared_signal_client: SharedSignalClient =
             Arc::new(RwLock::new(cfg.signal_client.clone()));
@@ -508,7 +522,7 @@ impl HostHandle {
                 t_running.store(false, Ordering::Release);
                 t_updates.push(HostUpdate::Stopped);
             })
-            .expect("spawn rc-ui-host thread");
+            .map_err(|e| format!("启动被控端工作线程失败: {e}"))?;
 
         Ok(Self {
             listen_addr: listen_addr_shared,
@@ -582,6 +596,8 @@ impl HostHandle {
             let changed = st.password != password;
             st.password = password;
             st.auto_rotate = auto_rotate;
+            st.version = st.version.wrapping_add(1);
+            self.password_version.store(st.version, Ordering::Release);
             changed
         };
         if password_changed {
@@ -591,7 +607,6 @@ impl HostHandle {
             };
             limiter.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
-        self.password_version.fetch_add(1, Ordering::AcqRel);
     }
 
     /// 更新访问密码（保留既有自动轮换策略，对下一次新握手生效）。
@@ -605,6 +620,8 @@ impl HostHandle {
                 .unwrap_or_else(|e| e.into_inner());
             let changed = st.password != password;
             st.password = password;
+            st.version = st.version.wrapping_add(1);
+            self.password_version.store(st.version, Ordering::Release);
             changed
         };
         if password_changed {
@@ -614,7 +631,6 @@ impl HostHandle {
             };
             limiter.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
-        self.password_version.fetch_add(1, Ordering::AcqRel);
     }
 
     /// 运行时切换是否允许本机被远程控制（含同账号本人自控与他人远程协助总门控；对下一次新握手生效，关闭时同步拒收在途审批）。
@@ -622,10 +638,11 @@ impl HostHandle {
         let effective_assist = {
             let mut st = self.auth_state.lock().unwrap_or_else(|e| e.into_inner());
             st.allow_owner_control = allow;
+            st.version = st.version.wrapping_add(1);
+            self.config_version.store(st.version, Ordering::Release);
             st.allow_owner_control && st.allow_remote_assist
         };
         self.approver.set_remote_assist_enabled(effective_assist);
-        self.config_version.fetch_add(1, Ordering::AcqRel);
         if !allow {
             self.approver.reject_in_flight();
         }
@@ -636,10 +653,11 @@ impl HostHandle {
         let effective_assist = {
             let mut st = self.auth_state.lock().unwrap_or_else(|e| e.into_inner());
             st.allow_remote_assist = allow;
+            st.version = st.version.wrapping_add(1);
+            self.config_version.store(st.version, Ordering::Release);
             st.allow_owner_control && st.allow_remote_assist
         };
         self.approver.set_remote_assist_enabled(effective_assist);
-        self.config_version.fetch_add(1, Ordering::AcqRel);
         if !effective_assist {
             self.approver.reject_in_flight();
         }
@@ -647,22 +665,20 @@ impl HostHandle {
 
     /// 运行时注入或清除同账号 `OwnerTicket` 验签器（对下一次新握手生效，切换账号或置 `None` 时立即吊销旧账号的后台终端）。
     pub fn set_owner_verifier(&self, verifier: Option<Arc<dyn OwnerTicketVerifier>>) {
-        {
-            let mut st = self.auth_state.lock().unwrap_or_else(|e| e.into_inner());
-            st.owner_verifier = verifier;
-        }
-        self.config_version.fetch_add(1, Ordering::AcqRel);
+        let mut st = self.auth_state.lock().unwrap_or_else(|e| e.into_inner());
+        st.owner_verifier = verifier;
+        st.version = st.version.wrapping_add(1);
+        self.config_version.store(st.version, Ordering::Release);
     }
 
     /// 运行时更新双向 mTLS 证书束（对下一次监听与入站会话生效；`accept_mtls_lan` 全局强制恒视为 `true`）。
     pub fn set_mtls_config(&self, mtls_config: Option<SessionMtlsBundle>, accept_mtls_lan: bool) {
         let _ = accept_mtls_lan;
-        {
-            let mut st = self.auth_state.lock().unwrap_or_else(|e| e.into_inner());
-            st.mtls_config = mtls_config;
-            st.accept_mtls_lan = true;
-        }
-        self.config_version.fetch_add(1, Ordering::AcqRel);
+        let mut st = self.auth_state.lock().unwrap_or_else(|e| e.into_inner());
+        st.mtls_config = mtls_config;
+        st.accept_mtls_lan = true;
+        st.version = st.version.wrapping_add(1);
+        self.config_version.store(st.version, Ordering::Release);
     }
 
     /// 动态更新被控端 W2 文件传输默认接收目录（对当前及后续会话实时生效）。

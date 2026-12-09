@@ -11,7 +11,9 @@ use rc_session::proto::{
     ByeReason, ControllerMeta, SessionParams, CONTROLLER_MODE_REMOTE_CONTROL,
     CONTROLLER_MODE_TOOLS, CONTROLLER_MODE_WATCH_ONLY, MAX_CONTROLLER_META_FIELD_BYTES,
 };
-use rc_session::{ClientAuthConfig, ClientSession, ClientSessionConfig, SessionClock};
+use rc_session::{
+    ClientAuthConfig, ClientSession, ClientSessionConfig, SessionClock, SessionClock64,
+};
 use rc_types::Resolution;
 
 use crate::app_prefs::ConnectionMode;
@@ -51,26 +53,50 @@ pub(in crate::session_bridge) type BgP2pUpgradeRx = mpsc::Receiver<BgP2pUpgradeM
 type PipelineFactory =
     Box<dyn FnMut(&PipelineConfig) -> rc_types::Result<ControllerPipeline> + Send>;
 
-/// 可重锚的会话钟（同 `rc-cli/src/cmd/client.rs` 修复卡 C-1）。
+/// 可重锚的 32 位媒体会话钟（自然回绕，不再于 `u32::MAX` 饱和停表；#46 #3）。
+#[allow(dead_code)]
 pub(in crate::session_bridge) fn reanchorable_clock(
     origin: Instant,
 ) -> (SessionClock, Arc<Mutex<Instant>>) {
-    let anchor = Arc::new(Mutex::new(origin));
-    let clock: SessionClock = {
-        let anchor = Arc::clone(&anchor);
-        Arc::new(move || {
-            let a = *anchor.lock().unwrap_or_else(|e| e.into_inner());
-            u32::try_from(a.elapsed().as_micros()).unwrap_or(u32::MAX)
-        })
-    };
+    let (clock, _, _, anchor) = reanchorable_clocks(origin);
     (clock, anchor)
 }
 
-/// 生成进程内唯一会话号（同 `rc-cli/src/cmd/client.rs`）。
+/// 构造三域隔离会话时钟：
+/// - `clock32`: 可重锚 32 位媒体钟（自然回绕，用于媒体管线/看门狗/tracker）；
+/// - `clock64`: 固定 `origin` 的 64 位单调控制面钟（永不归零、永不饱和，用于重连/空闲超时/HUD）；
+/// - `probe_clock64`: 与 `clock32` 共享 `anchor` 的 64 位无饱和跨端探测钟（用于 ProbeEngine/InputAck）。
+pub(in crate::session_bridge) fn reanchorable_clocks(
+    origin: Instant,
+) -> (
+    SessionClock,
+    SessionClock64,
+    SessionClock64,
+    Arc<Mutex<Instant>>,
+) {
+    let anchor = Arc::new(Mutex::new(origin));
+    let clock32: SessionClock = {
+        let anchor = Arc::clone(&anchor);
+        Arc::new(move || {
+            let a = *anchor.lock().unwrap_or_else(|e| e.into_inner());
+            (a.elapsed().as_micros() as u64) as u32
+        })
+    };
+    let clock64: SessionClock64 =
+        Arc::new(move || origin.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
+    let probe_clock64: SessionClock64 = {
+        let anchor = Arc::clone(&anchor);
+        Arc::new(move || {
+            let a = *anchor.lock().unwrap_or_else(|e| e.into_inner());
+            a.elapsed().as_micros().min(u128::from(u64::MAX)) as u64
+        })
+    };
+    (clock32, clock64, probe_clock64, anchor)
+}
+
+/// 生成高熵非零 64 位会话号（#19：复用 `rc_session::generate_session_id`）。
 pub(in crate::session_bridge) fn derive_session_id() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    (u64::from(std::process::id()) << 20) | (n & 0xF_FFFF) | 0x200_000
+    rc_session::generate_session_id()
 }
 
 pub(in crate::session_bridge) fn clamp_meta_field(raw: &str) -> String {
@@ -125,6 +151,8 @@ pub(in crate::session_bridge) struct ConnectEnv<'a> {
     pub(in crate::session_bridge) cfg: &'a UiSessionConfig,
     pub(in crate::session_bridge) t0: Instant,
     pub(in crate::session_bridge) clock: SessionClock,
+    pub(in crate::session_bridge) clock64: SessionClock64,
+    pub(in crate::session_bridge) probe_clock64: SessionClock64,
     pub(in crate::session_bridge) pipeline_cfg: PipelineConfig,
     pub(in crate::session_bridge) initial_controller_meta: ControllerMeta,
     pub(in crate::session_bridge) effective_mode: ConnectionMode,
@@ -336,6 +364,8 @@ impl ConnectEnv<'_> {
                 ))));
             }
         };
+        client.set_clock64(Arc::clone(&self.clock64));
+        client.set_probe_clock64(Arc::clone(&self.probe_clock64));
         client.set_pipeline_factory_for(self.make_pipeline_factory(backend_suffix));
         client.set_controller_meta(Some(self.initial_controller_meta.clone()));
         if let Some(cb) = create_clipboard_backend(self.cfg.prefer_hardware) {
@@ -580,6 +610,12 @@ fn connect_direct_ip_session(
         Arc::clone(&env.clock),
     )
     .map_err(|e| Err(SessionEnd::fatal(format!("会话构造失败: {e}"))))?;
+    client.set_clock64(Arc::clone(&env.clock64));
+    client.set_probe_clock64(Arc::clone(&env.probe_clock64));
+    let _ = client.set_reconnect(rc_session::ReconnectConfig {
+        backoff_jitter_seed: rc_session::generate_session_id(),
+        ..rc_session::ReconnectConfig::default()
+    });
     if let Some(cb) = create_clipboard_backend(cfg.prefer_hardware) {
         client.enable_clipboard(Box::new(ToggleableClipboardBackend::with_outbound_gate(
             cb,

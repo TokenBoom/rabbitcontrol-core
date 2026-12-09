@@ -196,24 +196,15 @@ pub(super) fn spawn_initial_p2p_dial(
             // 完全释放后才唤醒退出等待方。
             let _worker_guard = worker_guard;
             let combined_cancel = Arc::new(AtomicBool::new(false));
-            let watch_stop = Arc::new(AtomicBool::new(false));
-            let comb_w = Arc::clone(&combined_cancel);
-            let sc_w = Arc::clone(&session_cancel);
-            let bg_w = Arc::clone(&bg_cancel);
-            let uc_w = Arc::clone(&udp_cancel);
-            let ws_w = Arc::clone(&watch_stop);
-            let watcher = thread::spawn(move || {
-                while !ws_w.load(Ordering::Acquire) {
-                    if sc_w.load(Ordering::Acquire)
-                        || bg_w.load(Ordering::Acquire)
-                        || uc_w.load(Ordering::Acquire)
-                    {
-                        comb_w.store(true, Ordering::Release);
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(5));
-                }
-            });
+            let _cancel_bridge = crate::bridge_shared::CancelBridgeGuard::spawn(
+                "rc-host-p2p-cancel",
+                vec![
+                    Arc::clone(&session_cancel),
+                    Arc::clone(&bg_cancel),
+                    Arc::clone(&udp_cancel),
+                ],
+                Arc::clone(&combined_cancel),
+            );
             let dial_res = crate::session_bridge::dial_p2p_dual_track(
                 crate::session_bridge::DualTrackUdpDialConfig {
                     role: P2pRole::Host,
@@ -229,8 +220,7 @@ pub(super) fn spawn_initial_p2p_dial(
                     pre_probed_track_b: crate::session_bridge::PreProbedTrackB::NotProbed,
                 },
             );
-            watch_stop.store(true, Ordering::Release);
-            let _ = watcher.join();
+            drop(_cancel_bridge);
 
             let out = match dial_res {
                 Ok((transport, fp)) => Some(PendingP2pTransport {
@@ -271,20 +261,11 @@ pub(in crate::host_bridge) fn spawn_initial_relay_dial(
         .name("rc-host-relay-dial".to_string())
         .spawn(move || {
             let combined_cancel = Arc::new(AtomicBool::new(false));
-            let watch_stop = Arc::new(AtomicBool::new(false));
-            let comb_w = Arc::clone(&combined_cancel);
-            let sc_w = Arc::clone(&sc_c);
-            let rc_w = Arc::clone(&rc_c);
-            let ws_w = Arc::clone(&watch_stop);
-            let watcher = thread::spawn(move || {
-                while !ws_w.load(Ordering::Acquire) {
-                    if sc_w.load(Ordering::Acquire) || rc_w.load(Ordering::Acquire) {
-                        comb_w.store(true, Ordering::Release);
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(5));
-                }
-            });
+            let _cancel_bridge = crate::bridge_shared::CancelBridgeGuard::spawn(
+                "rc-host-relay-cancel",
+                vec![Arc::clone(&sc_c), Arc::clone(&rc_c)],
+                Arc::clone(&combined_cancel),
+            );
             let res = dial_relay_for_incoming_with_cancels(
                 &inc_c,
                 bundle_c.as_ref(),
@@ -297,8 +278,7 @@ pub(in crate::host_bridge) fn spawn_initial_relay_dial(
                 &sf_c,
             )
             .map(|(t, k, l, fp)| (t, k, l, mtls_did_if_verified(fp.as_deref(), &inc_c.peer_id)));
-            watch_stop.store(true, Ordering::Release);
-            let _ = watcher.join();
+            drop(_cancel_bridge);
             let _ = tx.send(res);
         });
     rx

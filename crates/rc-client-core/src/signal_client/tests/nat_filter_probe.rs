@@ -668,6 +668,7 @@ fn nat_filtering_signaling_wire_serialization_and_punch_coord_dispatch() {
         PendingConnect {
             target_id: "987654321".to_string(),
             tx,
+            enqueued_seq: 1,
         },
     );
     let client_coord_json = r#"{

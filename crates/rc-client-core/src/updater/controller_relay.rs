@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
@@ -101,6 +102,7 @@ pub struct ControllerUpdateRelay {
     cancel: Arc<AtomicBool>,
     ack_gate: Arc<RelayAckGate>,
     events_rx: Option<mpsc::Receiver<ControllerRelayEvent>>,
+    pending_immediate_events: VecDeque<ControllerRelayEvent>,
 }
 
 impl Default for ControllerUpdateRelay {
@@ -118,6 +120,7 @@ impl ControllerUpdateRelay {
             cancel: Arc::new(AtomicBool::new(false)),
             ack_gate: Arc::new(RelayAckGate::new()),
             events_rx: None,
+            pending_immediate_events: VecDeque::new(),
         }
     }
 
@@ -133,6 +136,7 @@ impl ControllerUpdateRelay {
         self.ack_gate.notify_cancel();
         self.relay_active = false;
         self.events_rx = None;
+        self.pending_immediate_events.clear();
         self.confirmed = None;
         self.cancel = Arc::new(AtomicBool::new(false));
         self.ack_gate = Arc::new(RelayAckGate::new());
@@ -148,8 +152,32 @@ impl ControllerUpdateRelay {
         self.relay_active
     }
 
+    fn push_immediate_abort(&mut self, target_version: String, reason: String) {
+        self.pending_immediate_events
+            .push_back(ControllerRelayEvent::Outbound(
+                DisplayControlMsg::UpdateChunkAbort {
+                    reason: reason.clone(),
+                },
+            ));
+        self.pending_immediate_events
+            .push_back(ControllerRelayEvent::LocalProgress(UpdateProgress {
+                stage: UpdateStage::Failed,
+                progress_pct: 0,
+                downloaded_bytes: 0,
+                total_bytes: 0,
+                target_version,
+                message: reason.clone(),
+                need_controller_relay: false,
+                error: Some(reason),
+            }));
+    }
+
     /// 收到被控端 `UpdateStatus { stage: Relaying, need_controller_relay: true, .. }` 时，
     /// 若本会话存在用户已确认请求且尚未启动中转，则**一次性消耗**该确认请求并启动后台下载 + 分块推送线程。
+    ///
+    /// - 未武装（`confirmed == None`）时必须保持静默，防止未授权/重复消息误刷 UI；
+    /// - 已武装但配置禁用中转兜底或镜像 URL 校验失败时，主动排队发送 `UpdateChunkAbort` 与本地 `Failed`，
+    ///   避免被控端永久滞留 `awaiting_relay`（#46 #8）。
     pub fn maybe_start_relay_for_host_request(&mut self) {
         if self.relay_active {
             return;
@@ -158,11 +186,21 @@ impl ControllerUpdateRelay {
             return;
         };
         if !req.relay_fallback_allowed {
+            self.push_immediate_abort(
+                req.target_version,
+                "当前更新配置未启用控制端中转兜底".to_string(),
+            );
             return;
         }
         let effective_url = match apply_mirror_prefix(&req.mirror_url, &req.download_url) {
             Ok(u) => u,
-            Err(_) => return,
+            Err(err) => {
+                self.push_immediate_abort(
+                    req.target_version,
+                    format!("中转下载地址校验失败：{err}"),
+                );
+                return;
+            }
         };
 
         self.relay_active = true;
@@ -294,6 +332,16 @@ impl ControllerUpdateRelay {
     ) -> (Vec<DisplayControlMsg>, Vec<UpdateProgress>) {
         let mut msgs = Vec::new();
         let mut progs = Vec::new();
+        while let Some(front) = self.pending_immediate_events.front() {
+            if matches!(front, ControllerRelayEvent::Outbound(_)) && msgs.len() >= max_outbound {
+                break;
+            }
+            match self.pending_immediate_events.pop_front() {
+                Some(ControllerRelayEvent::Outbound(m)) => msgs.push(m),
+                Some(ControllerRelayEvent::LocalProgress(p)) => progs.push(p),
+                Some(ControllerRelayEvent::Done) | None => {}
+            }
+        }
         let mut done = false;
         if let Some(ref rx) = self.events_rx {
             while msgs.len() < max_outbound {

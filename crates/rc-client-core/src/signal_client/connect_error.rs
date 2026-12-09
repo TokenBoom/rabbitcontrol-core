@@ -21,6 +21,8 @@ pub struct SignalConnectError {
     pub code: String,
     /// 面向日志与旧版 `String` API 的原始错误细节。
     pub detail: String,
+    /// 仅由信令连接非踢线瞬断置位，用于 `request_connect_inner_typed` 内部单次重连等待重试（绝不污染规范 `code`；#46 #10）。
+    pub(super) transient_disconnect: bool,
 }
 
 impl SignalConnectError {
@@ -29,6 +31,7 @@ impl SignalConnectError {
         Self {
             code: code.into(),
             detail: detail.into(),
+            transient_disconnect: false,
         }
     }
 
@@ -43,7 +46,11 @@ impl SignalConnectError {
         } else {
             classify_signal_error(&detail, ErrorPlatform::Generic).code
         };
-        Self { code, detail }
+        Self {
+            code,
+            detail,
+            transient_disconnect: false,
+        }
     }
 
     /// 兼容旧版纯文本原因（如传输层断连文案）转为结构化错误。
@@ -53,6 +60,7 @@ impl SignalConnectError {
         Self {
             code: ui.code,
             detail,
+            transient_disconnect: false,
         }
     }
 }
@@ -145,107 +153,136 @@ impl SignalClientHandle {
             )
         })?;
 
-        let session_id = random_hex(16);
-        let (tx, rx) = mpsc::sync_channel(1);
+        let total_deadline = Instant::now() + timeout;
+        let mut retried_after_disconnect = false;
 
-        {
-            let mut pending = self
+        loop {
+            let connected_epoch_before = self.shared.connected_epoch.load(Ordering::Acquire);
+            let session_id = random_hex(16);
+            let (tx, rx) = mpsc::sync_channel(1);
+            let enqueued_seq = self
                 .shared
-                .pending_connects
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if self.shared.stop_flag.load(Ordering::Acquire) {
-                return Err(SignalConnectError::new(
-                    codes::SIGNAL_NOT_STARTED,
-                    "信令客户端已停止",
-                ));
-            }
-            pending.insert(
-                session_id.clone(),
-                PendingConnect {
-                    target_id: normalized.clone(),
-                    tx,
-                },
-            );
-        }
+                .pending_connect_seq
+                .fetch_add(1, Ordering::Relaxed);
 
-        let msg = if force_relay {
-            OutgoingSignalMsg::RelayAlloc {
-                target_id: normalized,
-                session_id: session_id.clone(),
-                takeover,
-            }
-        } else {
-            self.shared.trigger_lightweight_probe_refresh();
-            let nonce = random_hex(8);
-            let (local_udp_port, local_udp_families) =
-                self.shared.snapshot_local_udp_port_and_families();
-            let nat_fields = self.shared.current_nat_wire_fields();
-            let connection_mode = connection_mode
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            OutgoingSignalMsg::ConnectRequest {
-                target_id: normalized,
-                session_id: session_id.clone(),
-                lan_addrs: self.shared.current_effective_lan_addrs(
-                    &self.shared.lan_addrs,
-                    local_udp_port,
-                    local_udp_families,
-                ),
-                nonce,
-                nat_type: nat_fields.nat_type,
-                nat_port_delta: nat_fields.nat_port_delta,
-                nat_port_range: nat_fields.nat_port_range,
-                nat_filtering: nat_fields.nat_filtering,
-                takeover,
-                connection_mode,
-            }
-        };
-
-        if let Err(err) = self.shared.send_msg(&msg) {
-            let mut pending = self
-                .shared
-                .pending_connects
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            pending.remove(&session_id);
-            return Err(SignalConnectError::from_legacy_reason(err));
-        }
-
-        match rx.recv_timeout(timeout) {
-            Ok(result) => result,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                {
-                    let mut pending = self
-                        .shared
-                        .pending_connects
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    pending.remove(&session_id);
-                }
-                if self
+            {
+                let mut pending = self
                     .shared
-                    .try_acquire_timeout_reconnect_slot(Instant::now())
-                {
-                    self.trigger_reconnect_inner("connect_request_timeout", false);
+                    .pending_connects
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if self.shared.stop_flag.load(Ordering::Acquire) {
+                    return Err(SignalConnectError::new(
+                        codes::SIGNAL_NOT_STARTED,
+                        "信令客户端已停止",
+                    ));
                 }
-                Err(SignalConnectError::new(
-                    codes::NETWORK_TIMEOUT,
-                    "等待服务器下发连接凭据超时",
-                ))
+                pending.insert(
+                    session_id.clone(),
+                    PendingConnect {
+                        target_id: normalized.clone(),
+                        tx,
+                        enqueued_seq,
+                    },
+                );
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
+
+            let msg = if force_relay {
+                OutgoingSignalMsg::RelayAlloc {
+                    target_id: normalized.clone(),
+                    session_id: session_id.clone(),
+                    takeover,
+                }
+            } else {
+                self.shared.trigger_lightweight_probe_refresh();
+                let nonce = random_hex(8);
+                let (local_udp_port, local_udp_families) =
+                    self.shared.snapshot_local_udp_port_and_families();
+                let nat_fields = self.shared.current_nat_wire_fields();
+                let connection_mode = connection_mode
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                OutgoingSignalMsg::ConnectRequest {
+                    target_id: normalized.clone(),
+                    session_id: session_id.clone(),
+                    lan_addrs: self.shared.current_effective_lan_addrs(
+                        &self.shared.lan_addrs,
+                        local_udp_port,
+                        local_udp_families,
+                    ),
+                    nonce,
+                    nat_type: nat_fields.nat_type,
+                    nat_port_delta: nat_fields.nat_port_delta,
+                    nat_port_range: nat_fields.nat_port_range,
+                    nat_filtering: nat_fields.nat_filtering,
+                    takeover,
+                    connection_mode,
+                }
+            };
+
+            if let Err(err) = self.shared.send_msg(&msg) {
                 let mut pending = self
                     .shared
                     .pending_connects
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 pending.remove(&session_id);
-                Err(SignalConnectError::new(
-                    codes::SESSION_DISCONNECTED,
-                    "信令连接已断开",
-                ))
+                return Err(SignalConnectError::from_legacy_reason(err));
+            }
+
+            let wait_budget = total_deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(wait_budget) {
+                Ok(Ok(grant)) => return Ok(grant),
+                Ok(Err(mut err)) => {
+                    if err.transient_disconnect && !retried_after_disconnect {
+                        let rem = total_deadline.saturating_duration_since(Instant::now());
+                        if rem >= Duration::from_secs(3) {
+                            let reconnect_wait = (rem / 2).min(Duration::from_millis(2_500));
+                            if self
+                                .shared
+                                .wait_for_reconnected_after(connected_epoch_before, reconnect_wait)
+                            {
+                                retried_after_disconnect = true;
+                                continue;
+                            }
+                        }
+                    }
+                    err.transient_disconnect = false;
+                    return Err(err);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    {
+                        let mut pending = self
+                            .shared
+                            .pending_connects
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        pending.remove(&session_id);
+                    }
+                    if self
+                        .shared
+                        .try_acquire_timeout_reconnect_slot(Instant::now())
+                    {
+                        self.trigger_reconnect_inner("connect_request_timeout", false);
+                    }
+                    return Err(SignalConnectError::new(
+                        codes::NETWORK_TIMEOUT,
+                        "等待服务器下发连接凭据超时",
+                    ));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let mut pending = self
+                        .shared
+                        .pending_connects
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    pending.remove(&session_id);
+                    return Err(SignalConnectError::new(
+                        codes::SESSION_DISCONNECTED,
+                        "信令连接已断开",
+                    ));
+                }
             }
         }
     }

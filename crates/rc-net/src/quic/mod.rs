@@ -77,7 +77,7 @@ use endpoint::ReliableStream;
 use tracker::ArrivalTracker;
 use workers::{
     control_stream_reader, datagram_reader, ensure_reliable_len, frame_reliable_payload,
-    pacer_worker, reliable_writer, spawn_named, urgent_enqueue_error, urgent_stream_reader,
+    pacer_worker, reliable_writer, try_spawn_named, urgent_enqueue_error, urgent_stream_reader,
     urgent_writer, DatagramRxQueue, Shared,
 };
 
@@ -430,33 +430,43 @@ impl QuicTransport {
         let (urgent_send_tx, urgent_send_rx) =
             std::sync::mpsc::sync_channel::<Vec<u8>>(URGENT_QUEUE_CAPACITY);
 
-        let threads = vec![
-            spawn_named("rc-net-datagram", {
+        let mut threads: Vec<JoinHandle<()>> = Vec::with_capacity(6);
+        let spawn_all = (|| -> Result<()> {
+            threads.push(try_spawn_named("rc-net-datagram", {
                 let shared = shared.clone();
                 let conn = conn.clone();
                 move || datagram_reader(conn, shared)
-            }),
-            spawn_named("rc-net-stream", {
+            })?);
+            threads.push(try_spawn_named("rc-net-stream", {
                 let shared = shared.clone();
                 move || control_stream_reader(control_recv, reliable_tx, shared)
-            }),
-            spawn_named("rc-net-stream-urgent", {
+            })?);
+            threads.push(try_spawn_named("rc-net-stream-urgent", {
                 let shared = shared.clone();
                 move || urgent_stream_reader(urgent_recv, urgent_recv_tx, shared)
-            }),
-            spawn_named("rc-net-reliable-writer", {
+            })?);
+            threads.push(try_spawn_named("rc-net-reliable-writer", {
                 let shared = shared.clone();
                 move || reliable_writer(send_stream, reliable_send_rx, shared)
-            }),
-            spawn_named("rc-net-urgent-writer", {
+            })?);
+            threads.push(try_spawn_named("rc-net-urgent-writer", {
                 let shared = shared.clone();
                 move || urgent_writer(urgent_send, urgent_send_rx, shared)
-            }),
-            spawn_named("rc-net-pacer", {
+            })?);
+            threads.push(try_spawn_named("rc-net-pacer", {
                 let shared = shared.clone();
                 move || pacer_worker(shared)
-            }),
-        ];
+            })?);
+            Ok(())
+        })();
+        if let Err(err) = spawn_all {
+            drop(reliable_send_tx);
+            drop(urgent_send_tx);
+            drop(reliable_rx);
+            drop(urgent_recv_rx);
+            shutdown_quic_workers(&conn, &shared, threads, b"spawn failed");
+            return Err(err);
+        }
 
         let initial_path = conn.stats().path;
         Ok(Self {
@@ -1151,6 +1161,24 @@ fn infer_local_ip_for_remote(remote: SocketAddr) -> Option<IpAddr> {
         .filter(|ip| !ip.is_unspecified())
 }
 
+fn shutdown_quic_workers(
+    conn: &quinn::Connection,
+    shared: &Shared,
+    threads: impl IntoIterator<Item = JoinHandle<()>>,
+    reason: &[u8],
+) {
+    shared.stop.store(true, Ordering::Release);
+    {
+        let _guard = shared.pacer.lock().unwrap_or_else(|e| e.into_inner());
+        shared.pacer_cv.notify_all();
+    }
+    conn.close(quinn::VarInt::from(0u32), reason);
+    shared.notify_event();
+    for t in threads {
+        let _ = t.join();
+    }
+}
+
 impl Drop for QuicTransport {
     fn drop(&mut self) {
         // 先关闭 reliable_tx 并短暂等待（≤20ms）排空收尾消息（如 Bye），再置停机并关闭 QUIC 连接。
@@ -1163,22 +1191,14 @@ impl Drop for QuicTransport {
                 let _ = cv.wait_timeout(guard, Duration::from_millis(20));
             }
         }
-        self.shared.stop.store(true, Ordering::Release);
-        {
-            // 先拿放 `pacer` 锁再 notify_all，消除 `pacer_worker` 检 stop 与 wait_timeout 间的丢唤醒竞态。
-            let _guard = self.shared.pacer.lock().unwrap_or_else(|e| e.into_inner());
-            self.shared.pacer_cv.notify_all();
-        }
-        // 先丢弃有界 reliable / urgent 接收端：若控制流或 urgent 读线程正因队列满阻塞在
-        // sync_channel::send，此处立即以 SendError 解除阻塞再关闭连接并 join。
+        // 先丢弃有界 reliable / urgent 接收端：若读线程正阻塞在 sync_channel::send，此处立即解除阻塞。
         self.reliable_rx = None;
         self.urgent_rx = None;
-        // 关闭连接让阻塞中的读 future 立即出错返回，线程随之退出。
-        self.conn
-            .close(quinn::VarInt::from(0u32), b"transport dropped");
-        self.shared.notify_event();
-        for t in self.threads.drain(..) {
-            let _ = t.join();
-        }
+        shutdown_quic_workers(
+            &self.conn,
+            &self.shared,
+            self.threads.drain(..),
+            b"transport dropped",
+        );
     }
 }

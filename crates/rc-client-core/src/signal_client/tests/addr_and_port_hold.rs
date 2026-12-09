@@ -375,6 +375,9 @@ fn shared_state_current_effective_lan_addrs_and_clear_active_writer() {
     let cfg = ServerConfig::default();
     let make_shared = |dynamic_lan_discovery: bool| SharedState {
         status: Mutex::new(cfg.disabled_snapshot()),
+        status_cv: Condvar::new(),
+        connected_epoch: AtomicU64::new(0),
+        worker_terminated: AtomicBool::new(false),
         status_updates: Mutex::new(VecDeque::new()),
         incoming: Mutex::new(VecDeque::new()),
         device_status_events: Mutex::new(VecDeque::new()),
@@ -384,6 +387,7 @@ fn shared_state_current_effective_lan_addrs_and_clear_active_writer() {
         latest_control_state: Mutex::new(Vec::new()),
         kicked_reasons: Mutex::new(VecDeque::new()),
         pending_connects: Mutex::new(HashMap::new()),
+        pending_connect_seq: AtomicU64::new(1),
         pending_tcp_punch_requests: Mutex::new(VecDeque::new()),
         pending_tcp_punch_coords: Mutex::new(HashMap::new()),
         tcp_punch_offer_history: Mutex::new(HashMap::new()),
@@ -537,6 +541,9 @@ fn persistent_udp_probe_invalid_target_returns_none_and_clears_local_udp_port() 
     let cfg = ServerConfig::default();
     let shared = SharedState {
         status: Mutex::new(cfg.disabled_snapshot()),
+        status_cv: Condvar::new(),
+        connected_epoch: AtomicU64::new(0),
+        worker_terminated: AtomicBool::new(false),
         status_updates: Mutex::new(VecDeque::new()),
         incoming: Mutex::new(VecDeque::new()),
         device_status_events: Mutex::new(VecDeque::new()),
@@ -546,6 +553,7 @@ fn persistent_udp_probe_invalid_target_returns_none_and_clears_local_udp_port() 
         latest_control_state: Mutex::new(Vec::new()),
         kicked_reasons: Mutex::new(VecDeque::new()),
         pending_connects: Mutex::new(HashMap::new()),
+        pending_connect_seq: AtomicU64::new(1),
         pending_tcp_punch_requests: Mutex::new(VecDeque::new()),
         pending_tcp_punch_coords: Mutex::new(HashMap::new()),
         tcp_punch_offer_history: Mutex::new(HashMap::new()),

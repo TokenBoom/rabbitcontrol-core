@@ -12,7 +12,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rc_net::{TransportRxDiag, TransportTxDiag};
@@ -35,6 +35,7 @@ const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
 static DEBUG_LOG_ENABLED: AtomicBool = AtomicBool::new(false);
 static ENV_OVERRIDE_CACHE: OnceLock<bool> = OnceLock::new();
+static DEBUG_LOG_DIR_OVERRIDE: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
 static WRITER_TX: OnceLock<SyncSender<(PathBuf, String)>> = OnceLock::new();
 
 /// P2P 建连、打洞、升级与回退的结构化根因分类码。
@@ -164,11 +165,23 @@ pub fn is_debug_log_enabled() -> bool {
     DEBUG_LOG_ENABLED.load(Ordering::Relaxed) || env_override_enabled()
 }
 
-/// 返回当前生效的调试日志目录（与 `config_paths::logs_dir()` 一致）。
+/// 覆盖进程级调试日志目录（供移动平台等沙盒路径显式注入；空路径自动归一化为 `None` 回落默认目录；#17 §2.1）。
+pub fn set_debug_log_dir_override(dir: Option<PathBuf>) {
+    let normalized = dir.filter(|p| !p.as_os_str().is_empty());
+    let lock = DEBUG_LOG_DIR_OVERRIDE.get_or_init(|| RwLock::new(None));
+    *lock.write().unwrap_or_else(|e| e.into_inner()) = normalized;
+}
+
+/// 返回当前生效的调试日志目录（优先级：`#[cfg(test)]` 线程局部覆盖 > 进程目录覆盖 > `config_paths::logs_dir()`）。
 pub fn debug_log_dir() -> PathBuf {
     #[cfg(test)]
     if let Some(dir) = tests::test_log_dir_override() {
         return dir;
+    }
+    if let Some(lock) = DEBUG_LOG_DIR_OVERRIDE.get() {
+        if let Some(dir) = lock.read().unwrap_or_else(|e| e.into_inner()).clone() {
+            return dir;
+        }
     }
     config_paths::logs_dir()
 }

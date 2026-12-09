@@ -425,3 +425,33 @@ fn open_debug_log_and_write_line_on_fifo_return_immediately_without_blocking() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn debug_log_dir_override_respects_priority_and_normalizes_empty_path() {
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            set_debug_log_dir_override(None);
+        }
+    }
+    let _guard = ResetGuard;
+
+    let default_dir = config_paths::logs_dir();
+    set_debug_log_dir_override(None);
+    assert_eq!(debug_log_dir(), default_dir);
+
+    // 空路径归一化为 None
+    set_debug_log_dir_override(Some(PathBuf::new()));
+    assert_eq!(debug_log_dir(), default_dir);
+
+    // 显式目录覆盖生效
+    let custom = std::env::temp_dir().join("rc-custom-mobile-logs");
+    set_debug_log_dir_override(Some(custom.clone()));
+    assert_eq!(debug_log_dir(), custom);
+
+    // #[cfg(test)] 线程局部覆盖优先级高于进程覆盖
+    let scoped = ScopedTestLogEnv::new("priority-check", false);
+    assert_eq!(debug_log_dir(), scoped.dir);
+    drop(scoped);
+    assert_eq!(debug_log_dir(), custom);
+}

@@ -729,3 +729,42 @@ fn clear_and_refresh_invalidates_shared_net_iface_cache() {
         "clear_and_refresh must invalidate shared net_iface cache (before={gen_before}, after={gen_after})"
     );
 }
+
+/// #17 §2.2 回归：平台 mDNS `start_browsing` 启动失败时不得静默失明，必须自动降级为内置 `Builtin` mDNS 后端。
+#[test]
+fn platform_mdns_start_browsing_error_falls_back_to_builtin_backend() {
+    struct FailingMdnsProvider;
+    impl MdnsProvider for FailingMdnsProvider {
+        fn start_browsing(
+            &self,
+            _on_event: MdnsEventCallback,
+        ) -> Result<Box<dyn std::any::Any + Send>, String> {
+            Err("simulated platform mDNS daemon unavailable".to_string())
+        }
+        fn set_advertising(
+            &self,
+            _instance_id: u64,
+            _record: Option<MdnsServiceRecord>,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn refresh(&self) {}
+    }
+
+    let cfg = LanDiscoveryConfig {
+        enable_legacy_multicast: false,
+        enable_active_probe: false,
+        enable_mdns: true,
+    };
+    let mut handle = LanDiscoveryHandle::spawn_inner(
+        99,
+        "FallbackHost".to_string(),
+        cfg,
+        Some(Arc::new(FailingMdnsProvider)),
+    );
+    assert!(
+        matches!(handle.mdns, Some(ActiveMdnsBackend::Builtin(_))),
+        "#17 §2.2：平台 mDNS start_browsing 失败后必须回退到 Builtin mDNS 后端"
+    );
+    handle.stop();
+}

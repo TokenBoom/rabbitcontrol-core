@@ -403,7 +403,7 @@ impl SessionLoopState<'_> {
                 }
                 SessionCommand::ProbeNow => {
                     if self.client.state() == SessionState::Streaming {
-                        let now_us = u64::from((self.clock_reader)());
+                        let now_us = (self.clock64_reader)();
                         let _ = self.client.trigger_fast_probe(now_us);
                     }
                 }

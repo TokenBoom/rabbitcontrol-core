@@ -173,13 +173,53 @@ pub(crate) fn send_reliable_drain_shutdown(
     }
 }
 
-/// 会话时钟：微秒，相对会话零点。照抄 run_real 的 clock Arc 模式
-/// （`crates/rc-loopback/src/lib.rs` 的 `run_real`）：由构造方注入，两侧
-/// 管线共享同一闭包；会话内部除驱动循环的 poll 预算外不读任何时钟。
-///
-/// 闭包返回值用 `u32::try_from(...).unwrap_or(u32::MAX)` 饱和，不 `as`
-/// 截断（坑 6；饱和守卫本身是 T17 的 `Bye(Refresh)`）。
+/// 媒体域 32 位会话时钟：微秒，相对媒体纪元零点。由构造方注入，两侧
+/// 管线共享同一闭包；用于媒体包头、`StallWatchdog`、`DeliveryTracker` 与
+/// `IdrController`（全仓 `wrapping_sub` 纪律）。
 pub type SessionClock = std::sync::Arc<dyn Fn() -> u32 + Send + Sync>;
+
+/// 控制面 64 位单调会话时钟：微秒，永不饱和、永不回绕（#46 #3）。
+///
+/// 由构造方经 `with_clock64` / `with_probe_clock64` 可选注入，用于重连退避、
+/// 空闲/鉴权/审批超时与跨端偏移探测，彻底避免 71.58 分钟 `u32::MAX` 饱和死锁。
+pub type SessionClock64 = std::sync::Arc<dyn Fn() -> u64 + Send + Sync>;
+
+/// 生成高熵非零 64 位会话号（#19：替代可预测的 `pid << 20 | seq`）。
+///
+/// 优先从操作系统加密随机源（`OsRng`）读取 8 字节；若极端环境 `OsRng` 短暂不可用，
+/// 回退混合系统时间戳、进程号与原子计数器经 SplitMix64 混淆，确保结果永不为 `0`。
+pub fn generate_session_id() -> u64 {
+    use rand::RngCore;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let mut bytes = [0u8; 8];
+    for _ in 0..4 {
+        if rand::rngs::OsRng.try_fill_bytes(&mut bytes).is_ok() {
+            let v = u64::from_le_bytes(bytes);
+            if v != 0 {
+                return v;
+            }
+        }
+    }
+    static FALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut z = nanos
+        ^ (u64::from(std::process::id()).rotate_left(32))
+        ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    if z == 0 {
+        1
+    } else {
+        z
+    }
+}
 
 /// 会话生命周期（严格单向：Init→Connected→Streaming→Closed；`Detached` 与
 /// `Reconnecting` 是 T17 的重连中间态——传输层断开不再等价于会话结束）。

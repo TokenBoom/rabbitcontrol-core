@@ -141,6 +141,7 @@ fn race_incoming_hello_dials_relay_at_most_once_after_connect_success() {
     let password_state = Mutex::new(PasswordState {
         password: None,
         auto_rotate: false,
+        version: 0,
     });
     let password_version = AtomicU64::new(0);
     let auth_state = Mutex::new(AuthRuntimeState {
@@ -151,6 +152,7 @@ fn race_incoming_hello_dials_relay_at_most_once_after_connect_success() {
         auth_rate_limiter: Arc::new(Mutex::new(rc_session::AuthRateLimiter::new())),
         mtls_config: Some(crate::test_pki::host_mtls_bundle()),
         accept_mtls_lan: true,
+        version: 0,
     });
     let config_version = AtomicU64::new(0);
     let active_relay_interrupt = Arc::new(Mutex::new(None));
@@ -449,6 +451,7 @@ fn race_incoming_hello_with_timeout_drops_cap_flooding_silent_relay_peer_early()
     let password_state = Mutex::new(PasswordState {
         password: None,
         auto_rotate: false,
+        version: 0,
     });
     let password_version = AtomicU64::new(0);
     let auth_state = Mutex::new(AuthRuntimeState {
@@ -459,6 +462,7 @@ fn race_incoming_hello_with_timeout_drops_cap_flooding_silent_relay_peer_early()
         auth_rate_limiter: Arc::new(Mutex::new(rc_session::AuthRateLimiter::new())),
         mtls_config: Some(crate::test_pki::host_mtls_bundle()),
         accept_mtls_lan: true,
+        version: 0,
     });
     let config_version = AtomicU64::new(0);
     let active_relay_interrupt = Arc::new(Mutex::new(None));

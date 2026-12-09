@@ -240,11 +240,21 @@ impl LanDiscoveryHandle {
             if let Some(provider) = platform_provider {
                 let init_gen = shared.refresh_gen.load(Ordering::Acquire);
                 let on_event = Self::make_platform_mdns_callback(Arc::clone(&shared), init_gen);
-                let guard = provider.start_browsing(on_event).ok();
-                Some(ActiveMdnsBackend::Platform {
-                    provider,
-                    browse_guard: Mutex::new(guard),
-                })
+                match provider.start_browsing(on_event) {
+                    Ok(guard) => Some(ActiveMdnsBackend::Platform {
+                        provider,
+                        browse_guard: Mutex::new(Some(guard)),
+                    }),
+                    Err(err) => {
+                        eprintln!(
+                            "rc-client-core lan_discovery: platform mDNS start_browsing failed ({err}); falling back to builtin mDNS"
+                        );
+                        Some(ActiveMdnsBackend::Builtin(BuiltinMdnsHandle::spawn(
+                            instance_id,
+                            Arc::clone(&shared),
+                        )))
+                    }
+                }
             } else {
                 Some(ActiveMdnsBackend::Builtin(BuiltinMdnsHandle::spawn(
                     instance_id,
@@ -286,7 +296,11 @@ impl LanDiscoveryHandle {
         };
         match backend {
             ActiveMdnsBackend::Platform { provider, .. } => {
-                let _ = provider.set_advertising(self.instance_id, record);
+                if let Err(err) = provider.set_advertising(self.instance_id, record) {
+                    eprintln!(
+                        "rc-client-core lan_discovery: platform mDNS set_advertising failed: {err}"
+                    );
+                }
             }
             ActiveMdnsBackend::Builtin(builtin) => {
                 builtin.set_advertising(record);
@@ -449,7 +463,15 @@ impl LanDiscoveryHandle {
                         let cur_gen = self.shared.refresh_gen.load(Ordering::Acquire);
                         let on_event =
                             Self::make_platform_mdns_callback(Arc::clone(&self.shared), cur_gen);
-                        *guard = provider.start_browsing(on_event).ok();
+                        match provider.start_browsing(on_event) {
+                            Ok(new_guard) => *guard = Some(new_guard),
+                            Err(err) => {
+                                eprintln!(
+                                    "rc-client-core lan_discovery: platform mDNS start_browsing failed during refresh ({err})"
+                                );
+                                *guard = None;
+                            }
+                        }
                     }
                 }
                 ActiveMdnsBackend::Builtin(builtin) => builtin.refresh(),

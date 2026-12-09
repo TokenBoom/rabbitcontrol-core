@@ -3,7 +3,7 @@ use std::time::Instant;
 use crate::hud::HudSnapshot;
 
 use super::super::display_ctrl::{
-    count_decode_errors, is_persistent_decode_failure, sample_hud_with_loss_window,
+    count_decode_errors, is_persistent_decode_failure, sample_hud_with_loss_window_u64,
 };
 use super::super::types::{SessionEnd, SessionUpdate, HUD_INTERVAL};
 use super::{LoopStep, SessionLoopState};
@@ -24,9 +24,9 @@ impl SessionLoopState<'_> {
             let mut cur_negotiated = self.client.negotiated().unwrap_or(self.negotiated);
             cur_negotiated.width = self.hud_width;
             cur_negotiated.height = self.hud_height;
-            let cur = sample_hud_with_loss_window(
+            let cur = sample_hud_with_loss_window_u64(
                 &self.client,
-                &self.clock_reader,
+                (self.clock64_reader)(),
                 cur_negotiated,
                 &mut self.hud_loss_window,
             );

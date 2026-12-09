@@ -1054,7 +1054,7 @@ impl SessionLoopCtx<'_> {
         if let Some(relay_q) = self.incoming_relay {
             let idle_us = self
                 .host
-                .idle_since_last_client_rx_us(u64::from((self.clock)()));
+                .idle_since_last_client_rx_us(self.host.monotonic_now_us());
             let ignore_lan_before = matches!(
                 self.transport_kind,
                 HostTransportKind::Lan | HostTransportKind::MtlsLan

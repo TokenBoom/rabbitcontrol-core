@@ -1117,3 +1117,50 @@ fn catalog_scanned_none_unwind_does_not_poison_font_catalog() {
         }
     )));
 }
+
+/// #46 #9 回归：输入粘贴洪峰填满 64 帧后，控制帧（Resize/Close/Detach）仍拥有独立配额、
+/// 绝不被丢弃，且在单一 FIFO 中严格位于先前 Input 之后（无乱序抢跑）；尾部连续同 term Resize 原地合并。
+#[test]
+fn client_control_frames_survive_input_flood_in_causal_fifo_order_and_coalesce_resize() {
+    let mut client = TerminalClientEngine::new();
+    for _ in 0..(MAX_TERMINAL_OUTGOING_FRAMES + 5) {
+        client.send_input(1, b"x");
+    }
+    assert_eq!(client.available_outgoing_slots(), 0);
+    assert_eq!(client.dropped_outgoing_frames(), 5);
+    assert!(client.can_enqueue(), "#46 #9：输入洪峰不得饿死控制帧配额");
+
+    // 连续 3 次同 term Resize 合并为 1 帧，随后 Close 同样入队
+    client.resize(1, 100, 30);
+    client.resize(1, 120, 40);
+    client.resize(1, 140, 50);
+    client.close(1);
+
+    let drained: Vec<TerminalWireMsg> = client
+        .poll_outgoing(MAX_TERMINAL_OUTGOING_FRAMES + 16)
+        .into_iter()
+        .map(|f| TerminalWireMsg::decode(&f).unwrap())
+        .collect();
+    assert_eq!(drained.len(), MAX_TERMINAL_OUTGOING_FRAMES + 2);
+    // 前 64 帧全是 Input，第 65 帧为合并后的 Resize(140x50)，末帧为 Close(1)
+    assert!(drained[..MAX_TERMINAL_OUTGOING_FRAMES]
+        .iter()
+        .all(|m| matches!(m, TerminalWireMsg::Input { term_id: 1, .. })));
+    assert_eq!(
+        drained[MAX_TERMINAL_OUTGOING_FRAMES],
+        TerminalWireMsg::Resize {
+            term_id: 1,
+            cols: 140,
+            rows: 50,
+        }
+    );
+    assert_eq!(
+        drained[MAX_TERMINAL_OUTGOING_FRAMES + 1],
+        TerminalWireMsg::Close { term_id: 1 }
+    );
+    assert_eq!(
+        client.available_outgoing_slots(),
+        MAX_TERMINAL_OUTGOING_FRAMES
+    );
+    assert!(client.can_enqueue());
+}

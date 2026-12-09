@@ -1000,3 +1000,81 @@ fn relay_rx_queue_poll_drain_resets_idr_index_for_reconnect_seq_zero() {
         .collect();
     assert_eq!(seqs_after, vec![0, 1, 2]);
 }
+
+#[test]
+fn relay_rx_push_reliable_times_out_when_consumer_stalled_and_drain_errors() {
+    let q = RxQueue::with_reliable_push_timeout(1, 1024, Duration::from_millis(20));
+    assert!(q.push_reliable(NetEvent::Reliable(vec![1, 2, 3])));
+    // 队列已被 Reliable 占满且无消费者排空，必须在超时内返回 false 而非永久阻塞。
+    assert!(!q.push_reliable(NetEvent::Reliable(vec![4, 5, 6])));
+
+    // drain_plain_frames 遇到 push_reliable 超时应返回明确错误而非锁死读线程。
+    let mut plain_buf = Vec::new();
+    plain_buf.push(CH_RELIABLE);
+    plain_buf.extend_from_slice(&3u32.to_be_bytes());
+    plain_buf.extend_from_slice(&[7, 8, 9]);
+    let mut read_pos = 0usize;
+    let bytes_recv = AtomicU64::new(0);
+    let mut datagram_batch = Vec::new();
+    let err = drain_plain_frames(
+        &mut plain_buf,
+        &mut read_pos,
+        &q,
+        &bytes_recv,
+        &mut datagram_batch,
+    )
+    .expect_err("stalled rx queue must return error");
+    assert!(
+        err.contains("stalled"),
+        "expected stalled error, got: {err}"
+    );
+}
+
+#[test]
+fn relay_rx_push_reliable_unblocks_immediately_on_push_disconnected_without_reordering() {
+    use std::sync::Arc;
+
+    let q = Arc::new(RxQueue::with_reliable_push_timeout(
+        1,
+        1024,
+        Duration::from_secs(5),
+    ));
+    assert!(q.push_reliable(NetEvent::Reliable(vec![1])));
+
+    let q_bg = Arc::clone(&q);
+    let started = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let started_bg = Arc::clone(&started);
+    let handle = std::thread::spawn(move || {
+        {
+            let mut flag = started_bg.0.lock().unwrap();
+            *flag = true;
+            started_bg.1.notify_one();
+        }
+        let t0 = Instant::now();
+        let ok = q_bg.push_reliable(NetEvent::Reliable(vec![2]));
+        (ok, t0.elapsed())
+    });
+
+    {
+        let mut flag = started.0.lock().unwrap();
+        while !*flag {
+            flag = started.1.wait(flag).unwrap();
+        }
+    }
+    // 触发外部断连（closed=true, shutdown=false）：必须毫秒级唤醒阻塞中的 push_reliable 返回 false，
+    // 不得等满 5s，也不得在 Disconnected 之后乱序追加新 Reliable。
+    q.push_disconnected("relay shutdown requested".to_string());
+    let (ok, elapsed) = handle.join().expect("push thread join");
+    assert!(!ok, "closed queue must unblock push_reliable with false");
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "push_reliable must unblock promptly on push_disconnected, took {elapsed:?}"
+    );
+
+    let events = q.poll(Duration::ZERO);
+    assert_eq!(events.len(), 2);
+    assert!(matches!(&events[0], NetEvent::Reliable(v) if v == &[1]));
+    assert!(
+        matches!(&events[1], NetEvent::Disconnected { reason } if reason == "relay shutdown requested")
+    );
+}

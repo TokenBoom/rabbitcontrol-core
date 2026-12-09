@@ -9,7 +9,9 @@ use rc_pipeline::{DiffMode, PipelineConfig};
 use rc_session::auth::{ConnectionApprover, OwnerTicketVerifier, DEFAULT_AUTH_ITERATIONS};
 use rc_session::proto::SessionParams;
 use rc_session::testkit::RecordingInjector;
-use rc_session::{ClipboardBackend, HostAuthConfig, HostSession, HostSessionConfig, SessionClock};
+use rc_session::{
+    ClipboardBackend, HostAuthConfig, HostSession, HostSessionConfig, SessionClock, SessionClock64,
+};
 use rc_types::Resolution;
 
 use crate::display_ctrl;
@@ -44,14 +46,29 @@ fn make_session_clock_with(
         let guard = origin.lock().unwrap_or_else(|e| e.into_inner());
         match *guard {
             ClockOrigin::Pending(i) | ClockOrigin::Fake(i) => {
-                u32::try_from(i.elapsed().as_micros()).unwrap_or(u32::MAX)
+                (i.elapsed().as_micros() as u64) as u32
+            }
+            ClockOrigin::HostClock(o) => read_host_clock_us().unwrap_or(o).saturating_sub(o) as u32,
+        }
+    })
+}
+
+fn make_probe_clock64(origin: Arc<Mutex<ClockOrigin>>) -> SessionClock64 {
+    Arc::new(move || {
+        let guard = origin.lock().unwrap_or_else(|e| e.into_inner());
+        match *guard {
+            ClockOrigin::Pending(i) | ClockOrigin::Fake(i) => {
+                i.elapsed().as_micros().min(u128::from(u64::MAX)) as u64
             }
             ClockOrigin::HostClock(o) => {
-                u32::try_from(read_host_clock_us().unwrap_or(o).saturating_sub(o))
-                    .unwrap_or(u32::MAX)
+                rc_pipeline::host_clock_us().unwrap_or(o).saturating_sub(o)
             }
         }
     })
+}
+
+fn make_monotonic_clock64(origin: Instant) -> SessionClock64 {
+    Arc::new(move || origin.elapsed().as_micros().min(u128::from(u64::MAX)) as u64)
 }
 
 #[cfg(test)]
@@ -405,6 +422,7 @@ pub(super) fn default_host_session_config(
         max_packet_payload: rc_pipeline::MAX_PAYLOAD,
         ..PipelineConfig::default()
     };
+    let allow_passwordless_resume = !approver.requires_user_approval();
     let cfg = HostSessionConfig {
         listen_addr,
         mtu: rc_net::quic::DEFAULT_MTU, // RFC 9000 保证不分片上限（1200B），免疫 quinn 黑洞误判 drop_oversized()
@@ -423,6 +441,7 @@ pub(super) fn default_host_session_config(
             replay_cache: Some(owner_replay_cache),
             rate_limiter: Some(auth_rate_limiter),
             peer_rate_limit_key,
+            allow_passwordless_resume,
             ..HostAuthConfig::default()
         },
         approver,
@@ -848,6 +867,8 @@ pub(super) fn build_host_session_with_pem(
 
     let clock_anchor = HostClockAnchor::new_pending();
     let clock = make_session_clock(Arc::clone(&clock_anchor.origin));
+    let clock64 = make_monotonic_clock64(Instant::now());
+    let probe_clock64 = make_probe_clock64(Arc::clone(&clock_anchor.origin));
     let backend_label: Arc<Mutex<String>> = Arc::new(Mutex::new(if prefer_hardware {
         "auto".to_string()
     } else {
@@ -867,6 +888,8 @@ pub(super) fn build_host_session_with_pem(
 
     let mut host = HostSession::new(host_cfg, cert_pem, key_pem, Arc::clone(&clock))
         .map_err(|e| format!("host 会话构造失败: {e}"))?;
+    host.set_clock64(clock64);
+    host.set_probe_clock64(probe_clock64);
     let _ = host.set_reconnect(rc_session::ReconnectConfig {
         resume_ttl: host_resume_ttl(HostTransportKind::Lan),
         ..rc_session::ReconnectConfig::default()
@@ -927,6 +950,8 @@ pub(super) fn build_transport_host_session(
 
     let clock_anchor = HostClockAnchor::new_pending();
     let clock = make_session_clock(Arc::clone(&clock_anchor.origin));
+    let clock64 = make_monotonic_clock64(Instant::now());
+    let probe_clock64 = make_probe_clock64(Arc::clone(&clock_anchor.origin));
     let backend_label: Arc<Mutex<String>> = Arc::new(Mutex::new(if prefer_hardware {
         "auto".to_string()
     } else {
@@ -966,6 +991,8 @@ pub(super) fn build_transport_host_session(
         Arc::clone(&clock),
     )
     .map_err(|e| format!("信令 host 会话构造失败: {e}"))?;
+    host.set_clock64(clock64);
+    host.set_probe_clock64(probe_clock64);
     let _ = host.set_reconnect(rc_session::ReconnectConfig {
         resume_ttl: host_resume_ttl(transport_kind),
         ..rc_session::ReconnectConfig::default()

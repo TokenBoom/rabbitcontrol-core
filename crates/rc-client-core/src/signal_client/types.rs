@@ -920,6 +920,8 @@ impl Default for SignalTiming {
 pub(super) struct PendingConnect {
     pub(super) target_id: String,
     pub(super) tx: mpsc::SyncSender<Result<ConnectGrant, super::connect_error::SignalConnectError>>,
+    /// 单调递增入队序号（#46 #10：无 `session_id` 的旧版服务端建连错误仅定向失败最早入队的在途请求）。
+    pub(super) enqueued_seq: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

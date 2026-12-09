@@ -316,6 +316,9 @@ fn dispatch_coord_and_peer_offline_enforce_strict_role_and_session_matching() {
     let cfg = ServerConfig::default();
     let shared = Arc::new(SharedState {
         status: Mutex::new(cfg.disabled_snapshot()),
+        status_cv: Condvar::new(),
+        connected_epoch: AtomicU64::new(0),
+        worker_terminated: AtomicBool::new(false),
         status_updates: Mutex::new(VecDeque::new()),
         incoming: Mutex::new(VecDeque::new()),
         device_status_events: Mutex::new(VecDeque::new()),
@@ -325,6 +328,7 @@ fn dispatch_coord_and_peer_offline_enforce_strict_role_and_session_matching() {
         latest_control_state: Mutex::new(Vec::new()),
         kicked_reasons: Mutex::new(VecDeque::new()),
         pending_connects: Mutex::new(HashMap::new()),
+        pending_connect_seq: AtomicU64::new(1),
         pending_tcp_punch_requests: Mutex::new(VecDeque::new()),
         pending_tcp_punch_coords: Mutex::new(HashMap::new()),
         tcp_punch_offer_history: Mutex::new(HashMap::new()),
@@ -399,6 +403,7 @@ fn dispatch_coord_and_peer_offline_enforce_strict_role_and_session_matching() {
         PendingConnect {
             target_id: "987654321".to_string(),
             tx: tx1,
+            enqueued_seq: 1,
         },
     );
 
@@ -1090,6 +1095,7 @@ fn tcp_punch_dispatch_uses_dedicated_bounded_channels_never_polluting_incoming()
         PendingConnect {
             target_id: "987654321".to_string(),
             tx: tx_connect,
+            enqueued_seq: 1,
         },
     );
 
@@ -1633,6 +1639,7 @@ fn tcp_punch_offer_purges_stale_coord_and_tcp_punch_cap_error_preserves_pending_
         PendingConnect {
             target_id: "987654321".to_string(),
             tx: conn_tx,
+            enqueued_seq: 1,
         },
     );
     let action = handle_incoming_message(
@@ -1769,6 +1776,7 @@ fn tcp_punch_scoped_error_disconnect_wakeup_and_track_nonce_isolation() {
         PendingConnect {
             target_id: "987654321".to_string(),
             tx: conn_tx,
+            enqueued_seq: 1,
         },
     );
     let client_a = Arc::clone(&client);

@@ -978,3 +978,267 @@ fn host_detached_auth_rejected_flushes_transport_before_drop() {
     );
     host.close(ByeReason::Normal).expect("close");
 }
+
+#[test]
+fn generate_session_id_is_nonzero_and_distinct() {
+    let mut ids = std::collections::HashSet::new();
+    for _ in 0..64 {
+        let id = crate::generate_session_id();
+        assert_ne!(id, 0, "#19：generate_session_id 不得返回 0");
+        ids.insert(id);
+    }
+    assert_eq!(ids.len(), 64, "#19：64 次高熵会话号应全部唯一");
+}
+
+/// #19 回归：非 `AutoApprover`（fail-closed）或 `allow_passwordless_resume = false`
+/// 时一律拒绝无密码快速 `ReconnectRequest`，迫使走完整 `Hello` 审批流。
+#[test]
+fn host_reconnect_rejects_when_approval_required_or_passwordless_resume_disabled() {
+    // 子用例 1：自定义交互审批器（ScriptedApprover）默认 requires_user_approval()==true → fail-closed 拒 resume
+    let (inj, _) = RecordingInjector::new();
+    let mut cfg = host_cfg(Box::new(inj));
+    cfg.approver = Box::new(crate::auth::ScriptedApprover::new(vec![Some(
+        crate::auth::ApprovalVerdict::Accepted,
+    )]));
+    let mut t0 = MockTransport::new();
+    t0.deliver_reliable(&hello_msg(caps(), proto::AuthMethod::None));
+    let mut host = HostSession::with_parts(
+        cfg,
+        Box::new(YieldingTransport(t0)),
+        fake_capture(FakeContent::Dynamic),
+        fake_encoder(),
+        zero_clock(),
+    )
+    .expect("with_parts");
+    host.handshake().expect("handshake");
+    host.on_disconnected(1_000);
+
+    let mut cand = MockTransport::new();
+    cand.deliver_reliable(&ControlMessage::ReconnectRequest {
+        session_id: 4242,
+        resume: true,
+    });
+    let cand_h = cand.clone();
+    host.offer_transport(Box::new(cand)).expect("offer");
+    assert_eq!(
+        host.tick_detached(2_000).expect("tick"),
+        DetachOutcome::Waiting
+    );
+    match ControlMessage::decode(&cand_h.reliable_sent()[0]).unwrap() {
+        ControlMessage::Welcome(w) => assert!(
+            !w.host_flags.resume_accepted(),
+            "#19：需人工审批时必须拒绝无密码快速 resume"
+        ),
+        other => panic!("unexpected {other:?}"),
+    }
+    host.close(ByeReason::Normal).expect("close");
+
+    // 子用例 2：AutoApprover 但显式关闭 allow_passwordless_resume → 同样拒绝快速 resume
+    let (inj2, _) = RecordingInjector::new();
+    let mut cfg2 = host_cfg(Box::new(inj2));
+    cfg2.auth.allow_passwordless_resume = false;
+    let mut t1 = MockTransport::new();
+    t1.deliver_reliable(&hello_msg(caps(), proto::AuthMethod::None));
+    let mut host2 = HostSession::with_parts(
+        cfg2,
+        Box::new(YieldingTransport(t1)),
+        fake_capture(FakeContent::Dynamic),
+        fake_encoder(),
+        zero_clock(),
+    )
+    .expect("with_parts");
+    host2.handshake().expect("handshake");
+    host2.on_disconnected(1_000);
+
+    let mut cand2 = MockTransport::new();
+    cand2.deliver_reliable(&ControlMessage::ReconnectRequest {
+        session_id: 4242,
+        resume: true,
+    });
+    let cand2_h = cand2.clone();
+    host2.offer_transport(Box::new(cand2)).expect("offer");
+    assert_eq!(
+        host2.tick_detached(2_000).expect("tick"),
+        DetachOutcome::Waiting
+    );
+    match ControlMessage::decode(&cand2_h.reliable_sent()[0]).unwrap() {
+        ControlMessage::Welcome(w) => assert!(
+            !w.host_flags.resume_accepted(),
+            "#19：allow_passwordless_resume=false 时必须拒绝快速 resume"
+        ),
+        other => panic!("unexpected {other:?}"),
+    }
+    host2.close(ByeReason::Normal).expect("close");
+}
+
+/// #19 回归：同一 Detached 候选连接第 2 次失败 `ReconnectRequest` 必须立即被踢出防枚举，
+/// 且不影响旧管线存活与后续合法候选恢复。
+#[test]
+fn host_detached_drops_candidate_after_second_failed_reconnect_request() {
+    let (inj, _) = RecordingInjector::new();
+    let (mut host, mut handle) = handshaken(Box::new(inj), caps());
+    let gen1 = host.pipeline_generation();
+    handle.deliver(NetEvent::Disconnected {
+        reason: "drop".into(),
+    });
+    host.tick(Duration::from_millis(0)).expect("tick");
+    assert_eq!(host.state(), SessionState::Detached);
+
+    let mut attacker = MockTransport::new();
+    let mut attacker_h = attacker.clone();
+    attacker.deliver_reliable(&ControlMessage::ReconnectRequest {
+        session_id: 1111,
+        resume: true,
+    });
+    host.offer_transport(Box::new(attacker))
+        .expect("offer attacker");
+    // 第 1 次失败：保持连接等合法客户端补发 Hello
+    assert_eq!(
+        host.tick_detached(2_000).expect("1st miss"),
+        DetachOutcome::Waiting
+    );
+    assert!(
+        host.transport.is_some(),
+        "首次失败应保留连接以兼容合法降级 Hello"
+    );
+    assert_eq!(host.dirty_candidates(), 0);
+
+    // 第 2 次失败：立即踢出候选防暴力枚举
+    attacker_h.deliver_reliable(&ControlMessage::ReconnectRequest {
+        session_id: 2222,
+        resume: true,
+    });
+    assert_eq!(
+        host.tick_detached(3_000).expect("2nd miss"),
+        DetachOutcome::Waiting
+    );
+    assert!(
+        host.transport.is_none(),
+        "#19：连续 2 次失败 ReconnectRequest 必须立即踢出候选"
+    );
+    assert_eq!(host.dirty_candidates(), 1);
+    assert!(host.pipeline_alive, "踢出攻击候选不得拆除保留管线");
+
+    // 合法客户端随后仍可正常 resume
+    let mut legit = MockTransport::new();
+    legit.deliver_reliable(&ControlMessage::ReconnectRequest {
+        session_id: 4242,
+        resume: true,
+    });
+    host.offer_transport(Box::new(legit)).expect("offer legit");
+    assert_eq!(
+        host.tick_detached(4_000).expect("legit resume"),
+        DetachOutcome::Resumed
+    );
+    assert_eq!(host.pipeline_generation(), gen1);
+    host.close(ByeReason::Normal).expect("close");
+}
+
+/// #19 回归：快速 resume 校验规范化对端 IP（IPv4 与 `::ffff:x.x.x.x` 视为同源，跨 IP 拒绝）。
+#[test]
+fn host_reconnect_matches_canonical_ip_and_rejects_cross_ip() {
+    struct AddrTransport {
+        inner: MockTransport,
+        addr: std::net::SocketAddr,
+    }
+    impl Transport for AddrTransport {
+        fn send_datagram(&mut self, data: &[u8]) -> Result<()> {
+            self.inner.send_datagram(data)
+        }
+        fn send_reliable(&mut self, data: &[u8]) -> Result<()> {
+            self.inner.send_reliable(data)
+        }
+        fn send_reliable_urgent(&mut self, data: &[u8]) -> Result<()> {
+            self.inner.send_reliable_urgent(data)
+        }
+        fn poll(&mut self, timeout: Duration) -> Result<Vec<NetEvent>> {
+            self.inner.poll(timeout)
+        }
+        fn stats(&self) -> rc_net::NetStats {
+            self.inner.stats()
+        }
+        fn remote_addr(&self) -> Option<std::net::SocketAddr> {
+            Some(self.addr)
+        }
+    }
+
+    let (inj, _) = RecordingInjector::new();
+    let cfg = host_cfg(Box::new(inj));
+    let mut t0 = MockTransport::new();
+    t0.deliver_reliable(&hello_msg(caps(), proto::AuthMethod::None));
+    let mut host = HostSession::with_parts(
+        cfg,
+        Box::new(AddrTransport {
+            inner: t0,
+            addr: "10.0.0.1:50000".parse().unwrap(),
+        }),
+        fake_capture(FakeContent::Dynamic),
+        fake_encoder(),
+        zero_clock(),
+    )
+    .expect("with_parts");
+    host.handshake().expect("handshake");
+    host.on_disconnected(1_000);
+
+    // 跨 IP（10.0.0.2）带正确 session_id → 拒绝快速 resume
+    let mut cross = MockTransport::new();
+    cross.deliver_reliable(&ControlMessage::ReconnectRequest {
+        session_id: 4242,
+        resume: true,
+    });
+    let cross_h = cross.clone();
+    host.offer_transport(Box::new(AddrTransport {
+        inner: cross,
+        addr: "10.0.0.2:50001".parse().unwrap(),
+    }))
+    .expect("offer cross");
+    assert_eq!(
+        host.tick_detached(2_000).expect("cross ip"),
+        DetachOutcome::Waiting
+    );
+    match ControlMessage::decode(&cross_h.reliable_sent()[0]).unwrap() {
+        ControlMessage::Welcome(w) => assert!(
+            !w.host_flags.resume_accepted(),
+            "#19：跨 IP 候选不得命中快速 resume"
+        ),
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // 缺失对端地址的候选（remote_addr() == None）在原会话已记录 IP 时必须 fail-closed 拒绝
+    let mut no_addr = MockTransport::new();
+    no_addr.deliver_reliable(&ControlMessage::ReconnectRequest {
+        session_id: 4242,
+        resume: true,
+    });
+    let no_addr_h = no_addr.clone();
+    host.offer_transport(Box::new(no_addr))
+        .expect("offer no_addr");
+    assert_eq!(
+        host.tick_detached(2_500).expect("no_addr ip"),
+        DetachOutcome::Waiting
+    );
+    match ControlMessage::decode(&no_addr_h.reliable_sent()[0]).unwrap() {
+        ControlMessage::Welcome(w) => assert!(
+            !w.host_flags.resume_accepted(),
+            "#19：原会话已知 IP 时，无 remote_addr 候选必须 fail-closed 拒绝快速 resume"
+        ),
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // 同源 IPv4-mapped IPv6（[::ffff:10.0.0.1]:60000）→ 规范化匹配，允许 resume
+    let mut mapped = MockTransport::new();
+    mapped.deliver_reliable(&ControlMessage::ReconnectRequest {
+        session_id: 4242,
+        resume: true,
+    });
+    host.offer_transport(Box::new(AddrTransport {
+        inner: mapped,
+        addr: "[::ffff:10.0.0.1]:60000".parse().unwrap(),
+    }))
+    .expect("offer mapped");
+    assert_eq!(
+        host.tick_detached(3_000).expect("mapped ip"),
+        DetachOutcome::Resumed
+    );
+    host.close(ByeReason::Normal).expect("close");
+}

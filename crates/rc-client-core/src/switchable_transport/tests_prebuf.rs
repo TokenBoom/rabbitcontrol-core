@@ -173,3 +173,23 @@ fn push_prebuffered_events_drops_new_datagram_when_full_and_handles_cap_req_help
     assert_eq!(&ack[6..14], &req[6..14]);
     assert!(super::try_handle_host_cap_req_datagram(b"not-rcsw-media-pkt").is_none());
 }
+
+#[test]
+fn runtime_path_monitor_min_samples_zero_does_not_divide_by_zero_on_empty_samples() {
+    use super::{HysteresisConfig, HysteresisDecision, RuntimePathMonitor};
+
+    let cfg = HysteresisConfig {
+        min_samples: 0,
+        ..HysteresisConfig::default()
+    };
+    let mut monitor = RuntimePathMonitor::new(cfg);
+    let now = std::time::Instant::now();
+    // stats 全 0 时 samples 不入队（保持为空），min_samples=0 夹紧为 1 后绝不触发整数除零 panic。
+    let decision = monitor.evaluate(
+        now,
+        TransportPathKind::P2p,
+        rc_net::NetStats::default(),
+        Duration::ZERO,
+    );
+    assert_eq!(decision, HysteresisDecision::Hold);
+}

@@ -202,14 +202,17 @@ impl Drop for CloseDatagramOnDrop<'_> {
     }
 }
 
-pub(super) fn spawn_named(name: &str, f: impl FnOnce() + Send + 'static) -> JoinHandle<()> {
+pub(super) fn try_spawn_named(
+    name: &str,
+    f: impl FnOnce() + Send + 'static,
+) -> rc_types::Result<JoinHandle<()>> {
     std::thread::Builder::new()
         .name(name.to_string())
         .spawn(move || {
             crate::promote_current_thread_qos();
             f();
         })
-        .expect("spawn transport thread")
+        .map_err(rc_types::Error::Io)
 }
 
 /// datagram 接收线程：独自等待 `read_datagram`，结果入有界丢旧队列。

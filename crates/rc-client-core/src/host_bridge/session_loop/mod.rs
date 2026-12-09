@@ -131,6 +131,7 @@ impl HostMouseMode {
 
 pub(super) struct SessionLoopCtx<'a> {
     pub(super) host: &'a mut HostSession,
+    #[allow(dead_code)]
     pub(super) clock: &'a SessionClock,
     pub(super) clock_anchor: Option<&'a HostClockAnchor>,
     pub(super) updates: &'a BoundedHostUpdateQueue,

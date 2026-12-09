@@ -212,7 +212,7 @@ impl HostSession {
             for ev in events {
                 match ev {
                     NetEvent::Reliable(msg) => {
-                        let now_us = u64::from((self.clock)());
+                        let now_us = self.now_us_u64();
                         match self.handle_handshake_reliable(&msg, now_us) {
                             Ok(AuthStepOutcome::Accepted {
                                 session_id,
@@ -271,7 +271,7 @@ impl HostSession {
                 }
             }
             if !polled_approval_this_tick && self.pending_auth.is_some() {
-                let now_us = u64::from((self.clock)());
+                let now_us = self.now_us_u64();
                 match self.poll_pending_auth(now_us) {
                     Ok(AuthStepOutcome::Accepted {
                         session_id,
@@ -750,7 +750,13 @@ impl HostSession {
         self.allow_stream_b_unicode_text = false;
         self.stream_b_caps_explicit = false;
         self.stream_b_target_window = 0;
-        self.last_client_rx_us = Some(u64::from((self.clock)()));
+        self.last_client_rx_us = Some(self.now_us_u64());
+        self.last_peer_ip = self
+            .transport
+            .as_ref()
+            .and_then(|t| t.remote_addr())
+            .map(|a| a.ip().to_canonical());
+        self.detached_resume_failures = 0;
         Ok(granted)
     }
 
@@ -760,6 +766,7 @@ impl HostSession {
         self.close_all_window_streams();
         self.pending_auth = None;
         self.detached_candidate_deadline_us = None;
+        self.detached_resume_failures = 0;
         self.last_client_rx_us = None;
         self.clear_pending_critical_controls();
         self.tool_rx.clear();

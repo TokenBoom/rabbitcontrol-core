@@ -431,6 +431,8 @@ pub(super) enum PreemptDecision {
 pub(super) struct PasswordState {
     pub(super) password: Option<String>,
     pub(super) auto_rotate: bool,
+    /// 与外部 `password_version` 严格同锁递增的内部快照版本号（#46 #12）。
+    pub(super) version: u64,
 }
 
 #[derive(Clone)]
@@ -442,6 +444,8 @@ pub(super) struct AuthRuntimeState {
     pub(super) auth_rate_limiter: Arc<Mutex<rc_session::AuthRateLimiter>>,
     pub(super) mtls_config: Option<SessionMtlsBundle>,
     pub(super) accept_mtls_lan: bool,
+    /// 与外部 `config_version` 严格同锁递增的内部快照版本号（#46 #12）。
+    pub(super) version: u64,
 }
 
 /// 当传输层已完成双向 mTLS 验签（`cert_fingerprint.is_some()`）且存在非空对端设备 ID 时，

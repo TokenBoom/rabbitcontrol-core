@@ -54,6 +54,9 @@ pub struct ReconnectConfig {
     /// 时钟饱和守卫线（微秒）。生产恒 [`REFRESH_GUARD_US`]；
     /// 集成测试注入小值走完整刷新路径（不真等 70 分钟）。
     pub refresh_guard_us: u64,
+    /// 重连退避 ±20% 抖动确定性种子（#46 #11）：`0` 表示关闭抖动（测试与默认配置严格确定）；
+    /// 生产建连路径注入随机非零种子以打散多客户端同时重连的惊群效应。
+    pub backoff_jitter_seed: u64,
 }
 
 impl Default for ReconnectConfig {
@@ -64,6 +67,7 @@ impl Default for ReconnectConfig {
             backoff_max: DEFAULT_BACKOFF_MAX,
             backoff_max_attempts: DEFAULT_BACKOFF_MAX_ATTEMPTS,
             refresh_guard_us: REFRESH_GUARD_US,
+            backoff_jitter_seed: 0,
         }
     }
 }
@@ -168,6 +172,8 @@ pub struct Backoff {
     max_attempts: u32,
     /// 已用尝试次数。
     used: u32,
+    /// ±20% 抖动确定性种子（`0` = 无抖动，保持精确退避序列）。
+    jitter_seed: u64,
 }
 
 impl Backoff {
@@ -201,10 +207,17 @@ impl Backoff {
             max_ms: max.as_millis() as u64,
             max_attempts,
             used: 0,
+            jitter_seed: 0,
         })
     }
 
-    /// 第 `attempt` 次（从 1 计）尝试**前**应等待的时长：
+    /// 配置 ±20% 抖动种子（`0` 关闭抖动；#46 #11）。
+    pub fn with_jitter_seed(mut self, seed: u64) -> Self {
+        self.jitter_seed = seed;
+        self
+    }
+
+    /// 第 `attempt` 次（从 1 计）尝试**前**应等待的精确基准时长（无抖动）：
     /// `initial × 2^(attempt−1)`，封顶 `max`。500ms 起步 →
     /// 500/1000/2000/4000/8000ms。
     pub fn delay_before(&self, attempt: u32) -> Duration {
@@ -215,6 +228,28 @@ impl Backoff {
         Duration::from_millis(raw.min(self.max_ms))
     }
 
+    /// 第 `attempt` 次（从 1 计）尝试**前**带 ±20% 确定性抖动的等待时长（#46 #11）。
+    ///
+    /// - `jitter_seed == 0` 时与 [`Self::delay_before`] 逐毫秒完全一致；
+    /// - `jitter_seed != 0` 时按 SplitMix64(seed, attempt) 映射到 `[0.8×, 1.2×]` 并夹紧到 `[1ms, max_ms]`。
+    pub fn delay_before_with_jitter(&self, attempt: u32) -> Duration {
+        let base_ms = self.delay_before(attempt).as_millis() as u64;
+        if self.jitter_seed == 0 {
+            return Duration::from_millis(base_ms);
+        }
+        let mut z = self
+            .jitter_seed
+            .wrapping_add(u64::from(attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        // [8_000, 12_000] / 10_000 => [0.80, 1.20]
+        let factor_bps = 8_000u64 + (z % 4_001);
+        let jittered = ((u128::from(base_ms) * u128::from(factor_bps) + 5_000) / 10_000)
+            .clamp(1, u128::from(self.max_ms)) as u64;
+        Duration::from_millis(jittered)
+    }
+
     /// 记录一次失败。`Some(delay)` = 按该延迟再试；`None` = 次数用尽，
     /// 放弃（GaveUp）。
     pub fn on_failure(&mut self) -> Option<Duration> {
@@ -222,7 +257,7 @@ impl Backoff {
         if self.used >= self.max_attempts {
             return None;
         }
-        Some(self.delay_before(self.used + 1))
+        Some(self.delay_before_with_jitter(self.used + 1))
     }
 
     /// 重连成功后清零（下次断线从 initial 重新退避）。

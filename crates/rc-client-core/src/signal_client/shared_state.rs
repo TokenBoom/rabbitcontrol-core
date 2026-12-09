@@ -41,6 +41,12 @@ pub(super) type WolRelayTestSink = Mutex<Option<mpsc::Sender<(String, Vec<String
 
 pub(super) struct SharedState {
     pub(super) status: Mutex<ServerStatusSnapshot>,
+    /// 与 `status` 互斥锁配对的条件变量（#46 #10：用于瞬断重连等待，零轮询、停机/鉴权失败即时唤醒）。
+    pub(super) status_cv: Condvar,
+    /// 每次进入 `ServerConnectionState::Connected` 递增的单调纪元号，防止将断线前旧 `Connected` 误判为已重连。
+    pub(super) connected_epoch: AtomicU64,
+    /// 信令后台工作线程已终止标记（TerminalError / 退出时置位，立即终止重连等待）。
+    pub(super) worker_terminated: AtomicBool,
     pub(super) status_updates: Mutex<VecDeque<ServerStatusSnapshot>>,
     pub(super) incoming: Mutex<VecDeque<RelayIncoming>>,
     pub(super) device_status_events: Mutex<VecDeque<DeviceStatusEvent>>,
@@ -50,6 +56,8 @@ pub(super) struct SharedState {
     pub(super) latest_control_state: Mutex<Vec<ActiveControllerSummary>>,
     pub(super) kicked_reasons: Mutex<VecDeque<String>>,
     pub(super) pending_connects: Mutex<HashMap<String, PendingConnect>>,
+    /// `pending_connects` 入队单调序号（#46 #10：保证无 `session_id` 建连错误仅失败最早在途请求）。
+    pub(super) pending_connect_seq: AtomicU64,
     /// 入站 TCP P2P 打洞请求独立有界队列（容量 32，严禁混入 `incoming`）。
     pub(super) pending_tcp_punch_requests: Mutex<VecDeque<TcpPunchRequestIncoming>>,
     /// 待消费 TCP P2P 打洞协调消息或会话级错误独立有界表（容量 64，按 `(session_id, nonce)` 索引，严禁混入 `incoming`）。
@@ -233,6 +241,9 @@ impl SharedState {
 
         Arc::new(Self {
             status: Mutex::new(initial_snapshot),
+            status_cv: Condvar::new(),
+            connected_epoch: AtomicU64::new(0),
+            worker_terminated: AtomicBool::new(false),
             status_updates: Mutex::new(VecDeque::new()),
             incoming: Mutex::new(VecDeque::new()),
             device_status_events: Mutex::new(VecDeque::new()),
@@ -242,6 +253,7 @@ impl SharedState {
             latest_control_state: Mutex::new(Vec::new()),
             kicked_reasons: Mutex::new(VecDeque::new()),
             pending_connects: Mutex::new(HashMap::new()),
+            pending_connect_seq: AtomicU64::new(1),
             pending_tcp_punch_requests: Mutex::new(VecDeque::new()),
             pending_tcp_punch_coords: Mutex::new(HashMap::new()),
             tcp_punch_offer_history: Mutex::new(HashMap::new()),
@@ -326,7 +338,11 @@ impl SharedState {
                 return;
             }
             snapshot.revision = next_status_revision();
+            if snapshot.state == crate::server_config::ServerConnectionState::Connected {
+                self.connected_epoch.fetch_add(1, Ordering::AcqRel);
+            }
             *guard = snapshot.clone();
+            self.status_cv.notify_all();
         }
         {
             let mut q = self
@@ -641,6 +657,118 @@ impl SharedState {
         }
     }
 
+    /// 仅定向失败匹配 `session_id` 的在途建连请求（存在时返回 `true`）。
+    pub(super) fn fail_pending_connect_by_session(
+        &self,
+        session_id: &str,
+        err: super::connect_error::SignalConnectError,
+    ) -> bool {
+        let waiter = self
+            .pending_connects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id);
+        if let Some(waiter) = waiter {
+            let _ = waiter.tx.try_send(Err(err));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 仅失败最早入队（`enqueued_seq` 最小）的一条在途建连请求，不误伤并发建连或 WoL 请求（#46 #10）。
+    pub(super) fn fail_oldest_pending_connect_typed(
+        &self,
+        err: super::connect_error::SignalConnectError,
+    ) {
+        let oldest = {
+            let mut pending = self
+                .pending_connects
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let oldest_key = pending
+                .iter()
+                .min_by_key(|(_, w)| w.enqueued_seq)
+                .map(|(k, _)| k.clone());
+            oldest_key.and_then(|k| pending.remove(&k))
+        };
+        if let Some(waiter) = oldest {
+            let _ = waiter.tx.try_send(Err(err));
+        }
+    }
+
+    /// 仅失败在途 WoL 请求，不误伤并发在途建连请求（#46 #10）。
+    pub(super) fn fail_pending_wols_typed(&self, err: super::connect_error::SignalConnectError) {
+        use crate::ui_error::IntoUiError;
+
+        let ui_err = err.to_ui_error(crate::ui_error::current_platform());
+        let mut pending_wols = self.pending_wols.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, tx) in pending_wols.drain() {
+            let _ = tx.try_send(Err(ui_err.clone()));
+        }
+    }
+
+    /// 标记后台工作线程已终止并唤醒全部等待重连的调用方。
+    pub(super) fn mark_worker_terminated(&self) {
+        self.worker_terminated.store(true, Ordering::Release);
+        let _guard = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        self.status_cv.notify_all();
+    }
+
+    /// 在 `wait_budget` 内等待信令重连成功进入新纪元 `Connected`（`connected_epoch > epoch_before`）；
+    /// 遇停机、后台线程终止、鉴权失败或超时立即返回 `false`（零轮询、零嵌套锁；#46 #10）。
+    pub(super) fn wait_for_reconnected_after(
+        &self,
+        epoch_before: u64,
+        wait_budget: Duration,
+    ) -> bool {
+        use crate::server_config::ServerConnectionState;
+
+        if wait_budget.is_zero() {
+            return false;
+        }
+        let deadline = Instant::now() + wait_budget;
+        let mut guard = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if self.stop_flag.load(Ordering::Acquire)
+                || self.worker_terminated.load(Ordering::Acquire)
+            {
+                return false;
+            }
+            if guard.state == ServerConnectionState::Error
+                && guard.ui_error.as_ref().is_some_and(|e| {
+                    e.code.starts_with("auth.")
+                        || e.code.starts_with("account.")
+                        || matches!(
+                            e.code.as_str(),
+                            "device.disabled" | "device.unbound" | "pki.cert_revoked"
+                        )
+                })
+            {
+                return false;
+            }
+            if guard.state == ServerConnectionState::Connected
+                && self.connected_epoch.load(Ordering::Acquire) > epoch_before
+            {
+                return true;
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (next_guard, wait_res) = self
+                .status_cv
+                .wait_timeout(guard, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+            if wait_res.timed_out() {
+                return !self.stop_flag.load(Ordering::Acquire)
+                    && !self.worker_terminated.load(Ordering::Acquire)
+                    && guard.state == ServerConnectionState::Connected
+                    && self.connected_epoch.load(Ordering::Acquire) > epoch_before;
+            }
+        }
+    }
+
     /// 取出并关闭独立的 `shutdown_stream`，不触碰 `active_writer` 锁。
     pub(super) fn shutdown_active_socket(&self) {
         let stream = self
@@ -794,6 +922,10 @@ impl SharedState {
             let mut guard = self.stop_lock.lock().unwrap_or_else(|e| e.into_inner());
             *guard = true;
             self.stop_cv.notify_all();
+        }
+        {
+            let _status_guard = self.status.lock().unwrap_or_else(|e| e.into_inner());
+            self.status_cv.notify_all();
         }
         self.clear_tcp_punch_state_and_wake();
         // 先立即失败所有在途请求，再通过独立 shutdown_stream 切断套接字（绝不等待 active_writer 锁）。

@@ -31,6 +31,8 @@ const DRAIN_ROUNDS: u32 = 100;
 /// Reconnecting 期 poll 等待重连裁定（Welcome）的分片（防驱动循环自旋；
 /// mock transport 忽略超时不受影响）。
 const RECONNECT_POLL_SLICE: Duration = Duration::from_millis(5);
+/// `ReconnectPhase::AwaitingVerdict` 应用层裁定等待超时上限（10s，对齐 `DEFAULT_RESUME_TTL`；#46 #7）。
+const RECONNECT_VERDICT_TIMEOUT_US: u64 = 10_000_000;
 
 impl ClientSession {
     // ─────────────────────────────────────────────────────────────
@@ -46,7 +48,8 @@ impl ClientSession {
             cfg.backoff_initial,
             cfg.backoff_max,
             cfg.backoff_max_attempts,
-        )?;
+        )?
+        .with_jitter_seed(cfg.backoff_jitter_seed);
         self.reconnect = cfg;
         Ok(())
     }
@@ -130,8 +133,10 @@ impl ClientSession {
         self.state = SessionState::Reconnecting;
         self.refresh_pending = false;
         self.reconnect_phase = ReconnectPhase::ResumePending;
-        // 首次尝试时刻 = 断开时刻 + initial（退避序列 0.5/1.5/3.5/7.5/15.5s）。
-        self.next_attempt_at_us = now_us + self.backoff.delay_before(1).as_micros() as u64;
+        self.verdict_sent_at_us = None;
+        // 首次尝试时刻 = 断开时刻 + initial（退避序列 0.5/1.5/3.5/7.5/15.5s；生产配置 ±20% 抖动打散惊群）。
+        self.next_attempt_at_us =
+            now_us.saturating_add(self.backoff.delay_before_with_jitter(1).as_micros() as u64);
     }
 
     /// T17：重连驱动拍（时间注入；到点判定全凭 `now_us`，不读墙钟，R3）。
@@ -193,6 +198,7 @@ impl ClientSession {
                     NetEvent::Disconnected { .. } => {
                         self.transport = None;
                         self.auth_phase = AuthPhase::Idle;
+                        self.verdict_sent_at_us = None;
                         self.reconnect_phase = if self.refresh_pending {
                             ReconnectPhase::FreshPending
                         } else {
@@ -205,6 +211,29 @@ impl ClientSession {
                         self.early_events_dropped += 1;
                     }
                     NetEvent::Connected => {}
+                }
+            }
+            // #46 #7：重连发出 ReconnectRequest 等 Welcome 裁定期间复核应用层超时
+            //（避免 QUIC 1s keep-alive 持续续命导致永久卡在 AwaitingVerdict）。
+            if self.reconnect_phase == ReconnectPhase::AwaitingVerdict {
+                if let Some(sent_at) = self.verdict_sent_at_us {
+                    if now_us < sent_at {
+                        // M7：时钟回跳重锚守卫（兼容未注入 64 位单调钟的旧调用方）。
+                        self.verdict_sent_at_us = Some(now_us);
+                    } else {
+                        let verdict_timeout_us = self
+                            .cfg
+                            .auth
+                            .auth_timeout_us
+                            .min(RECONNECT_VERDICT_TIMEOUT_US);
+                        if now_us.saturating_sub(sent_at) >= verdict_timeout_us {
+                            self.transport = None;
+                            self.auth_phase = AuthPhase::Idle;
+                            self.verdict_sent_at_us = None;
+                            self.reconnect_phase = ReconnectPhase::ResumePending;
+                            return Ok(self.on_attempt_failure(now_us));
+                        }
+                    }
                 }
             }
             // A7：重连全新握手鉴权期间每拍复核超时（注入时钟口径）。
@@ -246,14 +275,21 @@ impl ClientSession {
             match attempt {
                 Ok(()) => {
                     self.reconnect_phase = match self.reconnect_phase {
-                        ReconnectPhase::FreshPending => ReconnectPhase::AwaitingFresh,
-                        _ => ReconnectPhase::AwaitingVerdict,
+                        ReconnectPhase::FreshPending => {
+                            self.verdict_sent_at_us = None;
+                            ReconnectPhase::AwaitingFresh
+                        }
+                        _ => {
+                            self.verdict_sent_at_us = Some(now_us);
+                            ReconnectPhase::AwaitingVerdict
+                        }
                     };
                     return Ok(ReconnectOutcome::Connecting);
                 }
                 Err(_) => {
                     self.transport = None;
                     self.auth_phase = AuthPhase::Idle;
+                    self.verdict_sent_at_us = None;
                     return Ok(self.on_attempt_failure(now_us));
                 }
             }
@@ -307,6 +343,7 @@ impl ClientSession {
         self.session_id_current = self.session_id_current.wrapping_add(1);
         self.refresh_pending = true;
         self.reconnect_phase = ReconnectPhase::FreshPending;
+        self.verdict_sent_at_us = None;
         self.backoff.reset();
         // 零退避不能写 `now_us`：驱动器紧接着会把注入钟归零（刷新语义），
         // 新纪元读数（≈0）会比旧纪元锚定的到点时刻小，零退避反而变成
@@ -337,6 +374,7 @@ impl ClientSession {
         };
         match (decoded, self.reconnect_phase) {
             (ControlMessage::Welcome(w), ReconnectPhase::AwaitingVerdict) => {
+                self.verdict_sent_at_us = None;
                 // 修复卡 B-1：Welcome 校验失败（对端可触发——session_id 不
                 // 回显 / auth 拒绝 / HostBusyControlled）不再 `?` 裸上抛——先按红线完整停机
                 //（S6/S8）再返回 Err，不得把会话晾在 Reconnecting。
@@ -373,7 +411,12 @@ impl ClientSession {
                             return Err(e);
                         }
                     }
-                    self.watchdog.arm(u32::try_from(now_us).unwrap_or(u32::MAX));
+                    let media_now = if self.clock64.is_some() {
+                        (self.clock)()
+                    } else {
+                        u32::try_from(now_us).unwrap_or(u32::MAX)
+                    };
+                    self.watchdog.arm(media_now);
                     self.state = SessionState::Streaming;
                     self.reconnect_phase = ReconnectPhase::Idle;
                     self.backoff.reset();
@@ -388,15 +431,15 @@ impl ClientSession {
                     // handle_reconnect 不复位），client 同样延续计数。
                     self.pending_input_acks.clear();
                     // T18：恢复计时起点——首个完整到达的 IDR 帧结出
-                    // recovery_ms（上面强制的 IdrRequest 的响应）。
-                    self.recovery_pending_since_us = Some(now_us);
+                    // recovery_ms（上面强制的 IdrRequest 的响应；与 tracker 同属 32 位媒体钟域）。
+                    self.recovery_pending_since_us = Some(u64::from(media_now));
                     // H6：resume 恢复重置剪贴板纪元态（避免复用断线前的基线与回声状态）。
                     self.reset_clipboard_epoch();
                     self.tool_rx.clear();
                     self.audio_ctrl_rx = None;
                     self.audio_rx.clear();
                     self.last_sent_target_window = 0;
-                    self.on_window_streams_resumed(u32::try_from(now_us).unwrap_or(u32::MAX));
+                    self.on_window_streams_resumed(media_now);
                     self.note_peer_rx(now_us);
                     if let Err(e) = self.maybe_send_controller_meta() {
                         let stop = StopReason::Disconnected(format!(
@@ -532,7 +575,12 @@ impl ClientSession {
                         self.manual_bitrate_cap = None;
                         self.tracker = DeliveryTracker::new(); // FrameSeq 重启，旧水位作废
                         self.idr = IdrController::new(IdrControllerConfig::default());
-                        self.watchdog.arm(u32::try_from(now_us).unwrap_or(u32::MAX));
+                        let media_now = if self.clock64.is_some() {
+                            (self.clock)()
+                        } else {
+                            u32::try_from(now_us).unwrap_or(u32::MAX)
+                        };
+                        self.watchdog.arm(media_now);
                         self.refresh_pending = false;
                         self.backoff.reset();
                         self.rstats.rebuilds += 1;
@@ -733,6 +781,7 @@ impl ClientSession {
             return;
         }
         self.auth_phase = AuthPhase::Idle;
+        self.verdict_sent_at_us = None;
         if let Some(why) = send_bye {
             if !self.bye_sent {
                 let mut buf = Vec::new();
@@ -867,7 +916,7 @@ impl ClientSession {
         while !stop() && self.state != SessionState::Closed {
             match self.state {
                 SessionState::Streaming => {
-                    let now_us = u64::from((self.clock)());
+                    let now_us = self.now_us_u64();
                     self.pump_probes(now_us)?;
                     if self.state != SessionState::Streaming {
                         continue;
@@ -887,7 +936,7 @@ impl ClientSession {
                 // T17：重连驱动拍（时间注入；退避等待靠短睡眠防自旋——
                 // 驱动器的合法时钟源，坑 5 同源豁免）。
                 SessionState::Reconnecting => {
-                    let outcome = self.tick_reconnect(u64::from((self.clock)()))?;
+                    let outcome = self.tick_reconnect(self.now_us_u64())?;
                     if let ReconnectOutcome::Waiting { next_attempt_in_ms } = outcome {
                         let nap =
                             Duration::from_millis(next_attempt_in_ms).min(RUN_RECONNECT_SLEEP);

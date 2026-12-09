@@ -150,6 +150,7 @@ fn host_update_worker_rejects_guest_and_validates_relay_chunks() {
         asset_name: "RabbitControl-0.1.10-arm64.dmg".to_string(),
         expected_sha256: wrong_hash.clone(),
         request_id: 7,
+        armed_at: Instant::now(),
     });
     worker.handle_message(
         DisplayControlMsg::UpdateChunkBegin {
@@ -341,6 +342,7 @@ fn host_update_global_lock_and_phase_cas_prevent_concurrent_install() {
                 asset_name: "RabbitControl-0.1.10-arm64.dmg".to_string(),
                 expected_sha256: "a".repeat(64),
                 request_id: 42,
+                armed_at: Instant::now(),
             },
         })
         .unwrap();
@@ -389,6 +391,7 @@ fn host_update_global_lock_and_phase_cas_prevent_concurrent_install() {
                 asset_name: "RabbitControl-0.1.10-arm64.dmg".to_string(),
                 expected_sha256: "a".repeat(64),
                 request_id: 43,
+                armed_at: Instant::now(),
             },
         })
         .is_err());
@@ -531,4 +534,148 @@ fn host_update_global_lock_and_phase_cas_prevent_concurrent_install() {
             ..
         }
     )));
+}
+
+/// #46 #8 回归：
+/// 1) 被控端 `awaiting_relay` 超时自动清空并上报 `Failed`，拒绝迟到 `UpdateChunkBegin`；
+/// 2) 控制端已确认请求因 `relay_fallback_allowed == false` 或非法 `mirror_url` 提前返回时，
+///    主动输出 `UpdateChunkAbort` + 本地 `Failed`，不令被控端永久滞留。
+#[test]
+fn updater_awaiting_relay_timeout_and_controller_early_abort() {
+    let lock = Arc::new(HostUpdateGlobalLock::new());
+    let mut worker = HostUpdateWorker::with_lock(lock);
+    worker.set_awaiting_relay_timeout(Duration::from_millis(10));
+    worker.active_request_id = 99;
+    worker.relay_target_version = "0.2.74".to_string();
+    worker.awaiting_relay = Some(AwaitingRelayMeta {
+        target_version: "0.2.74".to_string(),
+        asset_name: "RabbitControl-0.2.74-arm64.dmg".to_string(),
+        expected_sha256: "a".repeat(64),
+        request_id: 99,
+        armed_at: Instant::now() - Duration::from_millis(20),
+    });
+
+    let out = worker.poll_outgoing();
+    assert!(!worker.has_active_or_pending_relay());
+    assert_eq!(worker.active_request_id, 0);
+    assert!(worker.relay_target_version.is_empty());
+    assert_eq!(out.len(), 1);
+    assert!(matches!(
+        &out[0],
+        DisplayControlMsg::UpdateStatus {
+            stage: UpdateStage::Failed,
+            request_id: 99,
+            ..
+        }
+    ));
+
+    // 超时后迟到的 UpdateChunkBegin 必须被拒绝（不得复用已过期的 awaiting_relay）
+    worker.handle_message(
+        DisplayControlMsg::UpdateChunkBegin {
+            target_version: "0.2.74".to_string(),
+            asset_name: "RabbitControl-0.2.74-arm64.dmg".to_string(),
+            total_bytes: 128,
+            expected_sha256: "a".repeat(64),
+        },
+        true,
+    );
+    let late_out = worker.poll_outgoing();
+    assert_eq!(late_out.len(), 1);
+    assert!(matches!(
+        &late_out[0],
+        DisplayControlMsg::UpdateStatus {
+            stage: UpdateStage::Failed,
+            request_id: 0,
+            ..
+        }
+    ));
+
+    // awaiting_relay 期间收到非法参数的 UpdateTrigger 必须同步清理 active_request_id 与 relay_target_version
+    worker.active_request_id = 100;
+    worker.relay_target_version = "0.2.74".to_string();
+    worker.awaiting_relay = Some(AwaitingRelayMeta {
+        target_version: "0.2.74".to_string(),
+        asset_name: "RabbitControl-0.2.74-arm64.dmg".to_string(),
+        expected_sha256: "a".repeat(64),
+        request_id: 100,
+        armed_at: Instant::now(),
+    });
+    worker.handle_message(
+        DisplayControlMsg::UpdateTrigger {
+            target_version: "not-a-semver".to_string(),
+            download_url:
+                "https://github.com/TokenBoom/rabbitcontrol-macos/releases/download/v0.2.74/app.dmg"
+                    .to_string(),
+            expected_sha256: "bad".to_string(),
+            asset_name: "../evil.dmg".to_string(),
+            mirror_url: String::new(),
+            relay_fallback_allowed: true,
+            request_id: 101,
+        },
+        true,
+    );
+    assert!(!worker.has_active_or_pending_relay());
+    assert_eq!(worker.active_request_id, 0);
+    assert!(worker.relay_target_version.is_empty());
+    let invalid_out = worker.poll_outgoing();
+    assert_eq!(invalid_out.len(), 1);
+    assert!(matches!(
+        &invalid_out[0],
+        DisplayControlMsg::UpdateStatus {
+            stage: UpdateStage::Failed,
+            request_id: 101,
+            ..
+        }
+    ));
+
+    // 控制端：relay_fallback_allowed == false 时主动发 UpdateChunkAbort + LocalProgress(Failed)
+    let mut relay = ControllerUpdateRelay::new();
+    relay.arm_confirmed_request(RemoteUpdateRequest {
+        target_version: "0.2.74".to_string(),
+        download_url:
+            "https://github.com/TokenBoom/rabbitcontrol-macos/releases/download/v0.2.74/app.dmg"
+                .to_string(),
+        expected_sha256: "a".repeat(64),
+        asset_name: "app.dmg".to_string(),
+        mirror_url: String::new(),
+        relay_fallback_allowed: false,
+    });
+    relay.maybe_start_relay_for_host_request();
+    assert!(!relay.is_active());
+    let (msgs, progs) = relay.poll();
+    assert_eq!(msgs.len(), 1);
+    assert!(matches!(
+        msgs[0],
+        DisplayControlMsg::UpdateChunkAbort { .. }
+    ));
+    assert_eq!(progs.len(), 1);
+    assert_eq!(progs[0].stage, UpdateStage::Failed);
+
+    // 控制端：非法 mirror_url 同样主动发 UpdateChunkAbort + LocalProgress(Failed)
+    relay.arm_confirmed_request(RemoteUpdateRequest {
+        target_version: "0.2.74".to_string(),
+        download_url:
+            "https://github.com/TokenBoom/rabbitcontrol-macos/releases/download/v0.2.74/app.dmg"
+                .to_string(),
+        expected_sha256: "a".repeat(64),
+        asset_name: "app.dmg".to_string(),
+        mirror_url: "http://insecure.example.com".to_string(),
+        relay_fallback_allowed: true,
+    });
+    relay.maybe_start_relay_for_host_request();
+    assert!(!relay.is_active());
+    let (msgs2, progs2) = relay.poll_bounded(0);
+    assert!(
+        msgs2.is_empty(),
+        "max_outbound=0 应遵守背压上限不提前弹出 Outbound"
+    );
+    assert!(progs2.is_empty());
+    let (msgs3, progs3) = relay.poll_bounded(4);
+    assert_eq!(msgs3.len(), 1);
+    assert!(matches!(
+        msgs3[0],
+        DisplayControlMsg::UpdateChunkAbort { .. }
+    ));
+    assert_eq!(progs3.len(), 1);
+    assert_eq!(progs3[0].stage, UpdateStage::Failed);
 }

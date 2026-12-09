@@ -1050,3 +1050,64 @@ fn bridge_transport_forwards_tx_loss_rate_batch_and_hints() {
     );
     assert_eq!(bt.send_datagrams_owned(vec![vec![4], vec![5]]).unwrap(), 2);
 }
+
+/// #17 §2.3 回归：滚轮/按下洪峰绝不能挤出已排队的 KeyUp/MouseButtonUp 释放事件，
+/// 且全队列为释放事件时新释放事件享有有界 +64 弹性余量而不会无限增长。
+#[test]
+fn bounded_input_queue_protects_release_events_under_critical_and_wheel_flood() {
+    let q = BoundedInputQueue::new(4);
+    let key_up = InputEvent::Key {
+        scancode: 0x1E,
+        pressed: false,
+        modifiers: 0,
+    };
+    let mouse_up = InputEvent::MouseButton {
+        button: MouseButton::Left,
+        pressed: false,
+    };
+    let wheel = InputEvent::MouseWheel {
+        delta: 1,
+        horizontal: false,
+    };
+    let key_down = InputEvent::Key {
+        scancode: 0x1F,
+        pressed: true,
+        modifiers: 0,
+    };
+
+    // 1) 队列含释放事件 + 滚轮，随后大量滚轮/按下洪峰到达 -> 释放事件必须存活
+    q.push(key_up);
+    q.push(mouse_up);
+    for _ in 0..32 {
+        q.push(wheel);
+        q.push(key_down);
+    }
+    let drained = q.drain_all();
+    assert_eq!(drained.len(), 4);
+    assert!(drained.contains(&key_up), "KeyUp 绝不能被滚轮/按下挤出");
+    assert!(
+        drained.contains(&mouse_up),
+        "MouseButtonUp 绝不能被滚轮/按下挤出"
+    );
+
+    // 2) 队列全为释放事件时，后续非释放事件直接丢弃；新释放事件允许使用 +64 弹性余量但严格封顶 cap+64
+    for sc in 0..4u16 {
+        q.push(InputEvent::Key {
+            scancode: sc,
+            pressed: false,
+            modifiers: 0,
+        });
+    }
+    q.push(wheel);
+    q.push(key_down);
+    assert_eq!(q.len(), 4, "全释放队列不得被非释放事件破坏");
+
+    for sc in 4..80u16 {
+        q.push(InputEvent::Key {
+            scancode: sc,
+            pressed: false,
+            modifiers: 0,
+        });
+    }
+    assert_eq!(q.len(), 4 + 64, "释放事件弹性余量必须严格有界（cap + 64）");
+}

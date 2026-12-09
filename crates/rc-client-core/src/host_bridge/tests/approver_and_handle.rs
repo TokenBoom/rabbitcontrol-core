@@ -1162,3 +1162,28 @@ fn format_display_addr_respects_v4_only_and_canonicalizes_v4_mapped() {
     let v6_specific: SocketAddr = "[2001:db8::9]:9901".parse().unwrap();
     assert_eq!(format_display_addr(v6_specific), "[2001:db8::9]:9901");
 }
+
+#[test]
+fn host_handle_spawn_cancelable_aborts_immediately_when_pre_cancelled() {
+    let cancel = Arc::new(AtomicBool::new(true));
+    let res = HostHandle::spawn_cancelable(
+        UiHostConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            prefer_hardware: false,
+            require_approval: false,
+            mtls_config: Some(crate::test_pki::host_mtls_bundle()),
+            ..UiHostConfig::default()
+        },
+        Some(cancel),
+    );
+    match res {
+        Ok(mut h) => {
+            h.stop();
+            panic!("pre-cancelled startup_cancel must abort initial bind immediately");
+        }
+        Err(err) => assert!(
+            err.contains("stopped during bind"),
+            "unexpected cancel error: {err}"
+        ),
+    }
+}

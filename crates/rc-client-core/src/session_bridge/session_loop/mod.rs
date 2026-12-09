@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use rc_audio::AudioPlayer;
 use rc_session::proto::{ByeReason, ControllerMeta, SessionParams};
 use rc_session::{
-    ClientSession, SessionClock, SessionState, ToolPermissions, TOOL_CHANNEL_DISPLAY_CTRL,
+    ClientSession, SessionClock, SessionClock64, SessionState, ToolPermissions,
+    TOOL_CHANNEL_DISPLAY_CTRL,
 };
 use rc_tools::{PortMapRuleSnapshot, TerminalEvent};
 
@@ -28,11 +29,11 @@ use super::adapters::{
 use super::classify::classify_stop_reason_end;
 use super::connect::{
     build_initial_pipeline_config, clamp_meta_field, compute_controller_meta_mode,
-    establish_session, reanchorable_clock, BgP2pUpgradeRx, ConnectEnv, EstablishedSession,
+    establish_session, reanchorable_clocks, BgP2pUpgradeRx, ConnectEnv, EstablishedSession,
 };
 use super::diagnostics::{elapsed_ms_since, stage_name_for_path_kind, NetworkDiagTracker};
 use super::display_ctrl::{
-    build_client_media_caps_msg, sample_hud_with_loss_window, HudLossWindow,
+    build_client_media_caps_msg, sample_hud_with_loss_window_u64, HudLossWindow,
 };
 use super::handle::ScrollDispatchState;
 use super::queues::{BoundedInputQueue, BoundedQueue, BoundedUpdateQueue, ZeroizingByteQueue};
@@ -89,7 +90,7 @@ pub(in crate::session_bridge) struct SessionLoopState<'a> {
     pub(super) cfg: UiSessionConfig,
     pub(super) t0: Instant,
     pub(super) clock_anchor: Arc<Mutex<Instant>>,
-    pub(super) clock_reader: SessionClock,
+    pub(super) clock64_reader: SessionClock64,
     pub(super) initial_controller_meta: ControllerMeta,
     pub(super) last_sent_controller_mode: u8,
 
@@ -267,8 +268,8 @@ pub(in crate::session_bridge) fn run_session_thread(
 
     // ── 计时起点：Endpoint 创建之前（T21 U8 / 坑 11，对齐 T18 口径）──
     let t0 = Instant::now();
-    let (clock, clock_anchor) = reanchorable_clock(t0);
-    let clock_reader = Arc::clone(&clock);
+    let (clock, clock64, probe_clock64, clock_anchor) = reanchorable_clocks(t0);
+    let clock64_reader = Arc::clone(&clock64);
     let live_watch_only = Arc::clone(&args.watch_only);
 
     let last_sent_controller_mode =
@@ -297,6 +298,8 @@ pub(in crate::session_bridge) fn run_session_thread(
         cfg: &args.cfg,
         t0,
         clock,
+        clock64,
+        probe_clock64,
         pipeline_cfg,
         initial_controller_meta: initial_controller_meta.clone(),
         effective_mode,
@@ -324,12 +327,12 @@ pub(in crate::session_bridge) fn run_session_thread(
     };
     drop(connect_env);
 
-    let mut state = SessionLoopState::from_established(
+    let mut state = SessionLoopState::from_established_with_clock64(
         args,
         established,
         t0,
         clock_anchor,
-        clock_reader,
+        clock64_reader,
         initial_controller_meta,
         last_sent_controller_mode,
         live_watch_only,
@@ -349,6 +352,8 @@ pub(in crate::session_bridge) fn run_session_thread(
         crate::platform::begin_latency_critical_activity("RabbitControl 远控会话", true);
 
     // ── 驱动循环（无 duration 上限，直到 Disconnect 或对端 Bye/错误）──
+    // 所有出口（含 LoopStep::ReturnErr）均统一收敛到 state.shutdown(...)，避免跳过停机清理（#46 #1）。
+    let mut loop_err: Option<SessionEnd> = None;
     while state.client.state() != SessionState::Closed {
         state.sync_controller_meta();
         state.process_ui_commands();
@@ -374,14 +379,21 @@ pub(in crate::session_bridge) fn run_session_thread(
             LoopStep::Continue => {}
             LoopStep::NextIter => continue,
             LoopStep::Break => break,
-            LoopStep::ReturnErr(err) => return Err(err),
+            LoopStep::ReturnErr(err) => {
+                loop_err = Some(err);
+                break;
+            }
         }
 
         // 4) 纪元检测：T17 全新重建时重锚会话钟（同 rc-cli/src/cmd/client.rs）。
         state.check_epoch_reanchor();
     }
 
-    Ok(state.shutdown())
+    let shutdown_end = state.shutdown(loop_err.is_none());
+    if let Some(err) = loop_err {
+        return Err(err);
+    }
+    Ok(shutdown_end)
 }
 
 pub(in crate::session_bridge) fn format_non_unspecified_ip(
@@ -393,13 +405,57 @@ pub(in crate::session_bridge) fn format_non_unspecified_ip(
 }
 
 impl<'a> SessionLoopState<'a> {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub(in crate::session_bridge) fn from_established(
+        args: SessionThreadArgs<'a>,
+        est: EstablishedSession,
+        t0: Instant,
+        clock_anchor: Arc<Mutex<Instant>>,
+        clock_reader: SessionClock,
+        initial_controller_meta: ControllerMeta,
+        last_sent_controller_mode: u8,
+        live_watch_only: Arc<AtomicBool>,
+        pending_control: Arc<Mutex<VecDeque<Vec<u8>>>>,
+        backend_label: Arc<Mutex<String>>,
+        renderer_handle: Arc<Mutex<Option<RendererHandle>>>,
+        renderer_pending_resize: Arc<Mutex<Arc<AtomicU64>>>,
+        is_signaling_session: bool,
+        streaming_started: Arc<AtomicBool>,
+        clipboard_enabled_flag: Arc<AtomicBool>,
+        want_real_pipeline: Arc<AtomicBool>,
+        real_pipeline_built: Arc<AtomicBool>,
+        is_hw_decoder_slot: Arc<AtomicBool>,
+    ) -> Self {
+        let clock64_reader: SessionClock64 = Arc::new(move || u64::from((clock_reader)()));
+        Self::from_established_with_clock64(
+            args,
+            est,
+            t0,
+            clock_anchor,
+            clock64_reader,
+            initial_controller_meta,
+            last_sent_controller_mode,
+            live_watch_only,
+            pending_control,
+            backend_label,
+            renderer_handle,
+            renderer_pending_resize,
+            is_signaling_session,
+            streaming_started,
+            clipboard_enabled_flag,
+            want_real_pipeline,
+            real_pipeline_built,
+            is_hw_decoder_slot,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::session_bridge) fn from_established_with_clock64(
         args: SessionThreadArgs<'a>,
         mut est: EstablishedSession,
         t0: Instant,
         clock_anchor: Arc<Mutex<Instant>>,
-        clock_reader: SessionClock,
+        clock64_reader: SessionClock64,
         initial_controller_meta: ControllerMeta,
         last_sent_controller_mode: u8,
         live_watch_only: Arc<AtomicBool>,
@@ -458,9 +514,9 @@ impl<'a> SessionLoopState<'a> {
 
         // 初始 HUD 快照（prev = None → fps/bitrate 均为 0.0）。
         let mut hud_loss_window = HudLossWindow::new();
-        let initial_sample = sample_hud_with_loss_window(
+        let initial_sample = sample_hud_with_loss_window_u64(
             &est.client,
-            &clock_reader,
+            (clock64_reader)(),
             est.negotiated,
             &mut hud_loss_window,
         );
@@ -570,7 +626,7 @@ impl<'a> SessionLoopState<'a> {
             cfg: args.cfg,
             t0,
             clock_anchor,
-            clock_reader,
+            clock64_reader,
             initial_controller_meta,
             last_sent_controller_mode,
             render_surface: args.render_surface,
@@ -871,12 +927,11 @@ impl<'a> SessionLoopState<'a> {
             self.epoch_sid = self.client.session_id();
             *self.clock_anchor.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
             self.client.reset_clipboard_epoch();
-            self.client
-                .reset_activity_clock(u64::from((self.clock_reader)()));
+            self.client.reset_activity_clock((self.clock64_reader)());
         }
     }
 
-    fn shutdown(mut self) -> SessionEnd {
+    fn shutdown(mut self, allow_lock_on_disconnect: bool) -> SessionEnd {
         self.shutdown_window_mode();
         if let Some(ref mut player) = self.audio_player {
             player.stop();
@@ -886,7 +941,7 @@ impl<'a> SessionLoopState<'a> {
             bg_cancel.store(true, Ordering::Release);
         }
 
-        if self.lock_on_disconnect.load(Ordering::Acquire) {
+        if allow_lock_on_disconnect && self.lock_on_disconnect.load(Ordering::Acquire) {
             let _ = send_lock_screen_with_retry(&mut self.client, Duration::from_millis(150));
         }
 

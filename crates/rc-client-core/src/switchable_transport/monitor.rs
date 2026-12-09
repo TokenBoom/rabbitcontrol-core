@@ -128,8 +128,9 @@ pub struct RuntimePathMonitor {
 }
 
 impl RuntimePathMonitor {
-    /// 以指定迟滞配置构造监控器。
-    pub fn new(cfg: HysteresisConfig) -> Self {
+    /// 以指定迟滞配置构造监控器（自动夹紧 `min_samples >= 1` 防空窗口除零；#46 #5）。
+    pub fn new(mut cfg: HysteresisConfig) -> Self {
+        cfg.min_samples = cfg.min_samples.max(1);
         Self {
             cfg,
             last_path_kind: None,
@@ -207,7 +208,7 @@ impl RuntimePathMonitor {
                 reason: format!("{path_name} 连续 {}ms 无收包", rx_silence.as_millis()),
             });
         }
-        if self.samples.len() >= self.cfg.min_samples {
+        if !self.samples.is_empty() && self.samples.len() >= self.cfg.min_samples.max(1) {
             let avg_rtt = (self
                 .samples
                 .iter()

@@ -393,13 +393,23 @@ pub(in crate::session_bridge) fn sample_hud(
 }
 
 /// 从 `ClientSession` 提取当前 [`HudSample`]，并通过滑动窗口 [`HudLossWindow`] 计算近期真实丢包率（铁律 4）。
+#[allow(dead_code)]
 pub(in crate::session_bridge) fn sample_hud_with_loss_window(
     client: &ClientSession,
     clock: &SessionClock,
     negotiated: SessionParams,
     loss_window: &mut HudLossWindow,
 ) -> HudSample {
-    let at_us = u64::from((clock)());
+    sample_hud_with_loss_window_u64(client, u64::from((clock)()), negotiated, loss_window)
+}
+
+/// 同 [`sample_hud_with_loss_window`]，但直接接收 64 位单调控制面微秒时钟，避免 71.58 分钟回绕或重锚导致 HUD 指标倒退（#46 #3）。
+pub(in crate::session_bridge) fn sample_hud_with_loss_window_u64(
+    client: &ClientSession,
+    at_us: u64,
+    negotiated: SessionParams,
+    loss_window: &mut HudLossWindow,
+) -> HudSample {
     let displayed = client.pipeline().displayed();
     let net = client.net_stats();
     let probe = client.probe_snapshot();

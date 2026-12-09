@@ -438,8 +438,11 @@ pub(super) fn handle_incoming_message(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                // 会话级错误仅定向唤醒对应 session_id 的 TCP 打洞等待者，严禁误杀并发在途 connect / wol 请求。
-                shared.push_tcp_punch_error(sid, detail);
+                // 会话级错误定向唤醒对应 session_id 的在途建连或 TCP 打洞等待者，严禁误杀其他并发请求。
+                let err = super::connect_error::SignalConnectError::from_wire_code(&code, &detail);
+                if !shared.fail_pending_connect_by_session(sid, err) {
+                    shared.push_tcp_punch_error(sid, detail);
+                }
             } else {
                 // 兼容老版本服务端（Error 不携带 session_id）：混部灰度期后台可选 tcp_punch_offer
                 // 遇到老版本对端会收到 invalid_payload("both peers must declare tcp_punch support")，
@@ -447,9 +450,16 @@ pub(super) fn handle_incoming_message(
                 let is_optional_tcp_punch_cap_err =
                     code == "invalid_payload" && message.contains("tcp_punch");
                 if !is_optional_tcp_punch_cap_err {
-                    shared.fail_all_pending_typed(
-                        super::connect_error::SignalConnectError::from_wire_code(&code, detail),
-                    );
+                    let err =
+                        super::connect_error::SignalConnectError::from_wire_code(&code, detail);
+                    // #46 #10：按错误码作用域精准路由，杜绝单个 WoL 或建连错误广播误杀全部并发等待者。
+                    if code.starts_with("wol_") {
+                        shared.fail_pending_wols_typed(err);
+                    } else if is_connect_scoped_wire_error(&code) {
+                        shared.fail_oldest_pending_connect_typed(err);
+                    } else {
+                        shared.fail_all_pending_typed(err);
+                    }
                 }
             }
             IncomingAction::Continue
@@ -471,6 +481,29 @@ pub(super) fn handle_incoming_message(
             IncomingAction::Continue
         }
     }
+}
+
+fn is_connect_scoped_wire_error(code: &str) -> bool {
+    matches!(
+        code,
+        "peer_offline"
+            | "peer_not_found"
+            | "peer_busy"
+            | "target_offline"
+            | "target_in_session"
+            | "assist_disabled"
+            | "remote_control_disabled"
+            | "relay_unavailable"
+            | "relay_failed"
+            | "relay_alloc_failed"
+            | "relay_capacity_exceeded"
+            | "relay_token_error"
+            | "connect_failed"
+            | "invalid_target"
+            | "self_connect"
+            | "target_not_found"
+            | "rate_limited"
+    )
 }
 
 fn format_signal_error(code: &str, message: &str) -> String {

@@ -120,7 +120,7 @@ impl HostSession {
             .as_mut()
             .expect("Streaming implies transport")
             .poll(budget)?;
-        let rx_now_us = u64::from((self.clock)());
+        let rx_now_us = self.now_us_u64();
 
         for ev in events {
             match ev {
@@ -156,7 +156,7 @@ impl HostSession {
                                     self.key_batches_total += 1;
                                     let ack = ControlMessage::InputAck {
                                         key_batch_seq: self.key_batches_total,
-                                        inject_done_us: u64::from((self.clock)()),
+                                        inject_done_us: self.probe_now_us_u64(),
                                     };
                                     let mut buf = Vec::new();
                                     ack.encode(&mut buf);
@@ -186,7 +186,7 @@ impl HostSession {
                                         self.key_batches_total += 1;
                                         let ack = ControlMessage::InputAck {
                                             key_batch_seq: self.key_batches_total,
-                                            inject_done_us: u64::from((self.clock)()),
+                                            inject_done_us: self.probe_now_us_u64(),
                                         };
                                         let mut buf = Vec::new();
                                         ack.encode(&mut buf);
@@ -607,10 +607,10 @@ impl HostSession {
             }
             // T15（0x05）：ProbePing → 无状态应答 ProbePong（reliable 流）。
             msg @ ControlMessage::ProbePing { .. } => {
-                // 应答钟 = 本端会话钟 u32 零扩展（B9：与 client 探测钟同源
-                // 同纪元）；pong_for 的 echoed 原样回显 t0、responder 打 t1。
+                // 应答钟 = 跨端探测钟（与媒体 32 位钟同源同纪元且无饱和；#46 #3）。
+                // pong_for 的 echoed 原样回显 t0、responder 打 t1。
                 // 遇 WouldBlock 写入 pending_probe_pong 下拍优先补发，防保活丢包误断线。
-                let responder_now_us = u64::from((self.clock)());
+                let responder_now_us = self.probe_now_us_u64();
                 let pong = crate::probe::pong_for(&msg, responder_now_us)
                     .expect("ProbePing 臂的输入必为 ProbePing 变体");
                 let mut buf = Vec::new();

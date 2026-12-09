@@ -41,7 +41,7 @@ impl SessionLoopState<'_> {
                 reason: "连接已中断，正在尝试重连…".to_string(),
             });
         }
-        let outcome = match self.client.tick_reconnect(u64::from((self.clock_reader)())) {
+        let outcome = match self.client.tick_reconnect((self.clock64_reader)()) {
             Ok(outcome) => outcome,
             Err(e) => {
                 return LoopStep::ReturnErr(classify_runtime_err_end(

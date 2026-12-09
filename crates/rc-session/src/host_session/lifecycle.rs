@@ -35,6 +35,8 @@ const DRAIN_WAIT: Duration = Duration::from_millis(5);
 const DETACHED_ACCEPT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Detached 期读新连接首条控制消息的 poll 分片（同坑 1）。
 const DETACHED_POLL_SLICE: Duration = Duration::from_millis(2);
+/// Detached 期单个候选连接允许的失败 `ReconnectRequest` 次数上限（#19：第 2 次失败即踢出防枚举）。
+const MAX_DETACHED_RESUME_FAILURES: u8 = 2;
 
 impl HostSession {
     /// 主动优雅关闭（停机红线顺序见模块文档与 S6）。
@@ -89,7 +91,7 @@ impl HostSession {
                 }
                 // T17：断线保持窗口内的驱动拍（accept 阻塞 ≤ 短超时，不自旋）。
                 SessionState::Detached => {
-                    self.tick_detached(u64::from((self.clock)()))?;
+                    self.tick_detached(self.now_us_u64())?;
                 }
                 SessionState::Init
                 | SessionState::Connected
@@ -162,6 +164,7 @@ impl HostSession {
         self.cfg.approver.cancel();
         self.pending_auth = None;
         self.detached_candidate_deadline_us = None;
+        self.detached_resume_failures = 0;
         self.peer_addr = transport.remote_addr().unwrap_or(FALLBACK_PEER_ADDR);
         self.cfg.auth.peer_rate_limit_key = None;
         self.transport = Some(transport);
@@ -182,6 +185,7 @@ impl HostSession {
         self.cfg.approver.cancel();
         self.pending_auth = None;
         self.detached_candidate_deadline_us = None;
+        self.detached_resume_failures = 0;
         self.resume_window.detach(now_us);
         self.rstats.disconnects += 1;
         self.transport = None; // 死连接即弃（Drop 关闭）；重连用新 transport
@@ -217,7 +221,12 @@ impl HostSession {
         } else {
             None
         };
-        self.refresh_base_us = Some(now_us as u32);
+        let media_now = if self.clock64.is_some() {
+            (self.clock)()
+        } else {
+            now_us as u32
+        };
+        self.refresh_base_us = Some(media_now);
         self.last_frame_sent_at = None;
         self.last_frame_sent_tx_dropped = 0;
         self.last_idr_sent_at = None;
@@ -247,9 +256,13 @@ impl HostSession {
             }
         }
         // ① 饱和守卫：Detached 期管线仍在保留（或等待重建），到线照样
-        //    刷新（无连接时 Bye 发不出去——对端 resume 会 miss，同样收敛
-        //    到全新 Hello 路径；刷新在途期间不重复触发，见 check_refresh）。
-        self.check_refresh(now_us)?;
+        //    刷新（媒体 32 位钟域与 refresh_base_us 严格同源；未注入 clock64 时沿用 now_us）。
+        let refresh_now = if self.clock64.is_some() {
+            u64::from((self.clock)())
+        } else {
+            now_us
+        };
+        self.check_refresh(refresh_now)?;
         // ② 窗口过期 → 拆管线与全部窗口流（幂等：拆过即不重复）。
         if !self.resume_window.is_open(now_us)
             && (self.pipeline_alive || self.has_active_window_streams())
@@ -267,6 +280,7 @@ impl HostSession {
                     self.peer_addr = t.remote_addr();
                     self.cfg.auth.peer_rate_limit_key = None;
                     self.pending_auth = None;
+                    self.detached_resume_failures = 0;
                     self.detached_candidate_deadline_us =
                         Some(now_us.saturating_add(self.detached_candidate_timeout_us()));
                     self.transport = Some(Box::new(t));
@@ -373,10 +387,19 @@ impl HostSession {
                             // 保持 Detached 继续服务。
                             match self.handle_reconnect(&req, now_us) {
                                 Ok(welcome) if welcome.host_flags.resume_accepted() => {
+                                    self.detached_resume_failures = 0;
                                     Ok(DetachOutcome::Resumed)
                                 }
                                 Ok(_) => {
-                                    Ok(DetachOutcome::Waiting) // 未命中：连接保持等全新 Hello
+                                    self.detached_resume_failures =
+                                        self.detached_resume_failures.saturating_add(1);
+                                    if self.detached_resume_failures >= MAX_DETACHED_RESUME_FAILURES
+                                    {
+                                        self.drop_detached_candidate(
+                                            "Detached 期候选连续多次失败 ReconnectRequest",
+                                        );
+                                    }
+                                    Ok(DetachOutcome::Waiting) // 首回未命中保持连接等全新 Hello；重复失败立即踢出候选
                                 }
                                 Err(e) => {
                                     self.drop_detached_candidate(&format!(
@@ -400,6 +423,7 @@ impl HostSession {
                     self.cfg.approver.cancel();
                     self.pending_auth = None;
                     self.detached_candidate_deadline_us = None;
+                    self.detached_resume_failures = 0;
                     self.transport = None;
                     return Ok(DetachOutcome::Waiting);
                 }
@@ -433,12 +457,26 @@ impl HostSession {
     /// 新到达的连接（真网络由 `tick_detached` accept；测试经
     /// [`HostSession::offer_transport`] 注入）。
     pub fn handle_reconnect(&mut self, req: &ReconnectRequest, now_us: u64) -> Result<Welcome> {
-        // H1：启用密码鉴权、自控免密会话、关闭远控总开关或禁用远程协助时拒绝未鉴权的快速 resume，
-        // 迫使对端降级到全新 Hello 走完整鉴权；仅无密码且允许远控与协助的会话保留 T17 快速 resume。
+        // H1 / #19：启用密码鉴权、自控免密会话、关闭远控总开关、禁用远程协助、禁用无密码续传、
+        // 需要人工审批（fail-closed）或规范化对端 IP 不匹配时，一律拒绝未鉴权的快速 resume，
+        // 迫使对端降级到全新 Hello 走完整鉴权/审批。
+        let candidate_peer_ip = self
+            .transport
+            .as_ref()
+            .and_then(|t| t.remote_addr())
+            .map(|a| a.ip().to_canonical());
+        let peer_ip_ok = match (self.last_peer_ip, candidate_peer_ip) {
+            (Some(prev), Some(curr)) => prev == curr,
+            (None, None) => true,
+            (Some(_), None) | (None, Some(_)) => false,
+        };
         let hit = self.cfg.auth.allow_owner_control
             && self.cfg.auth.allow_remote_assist
+            && self.cfg.auth.allow_passwordless_resume
+            && !self.cfg.approver.requires_user_approval()
             && self.cfg.auth.password.is_none()
             && self.authenticated_owner.is_none()
+            && peer_ip_ok
             && req.resume
             && self.session_id == Some(req.session_id)
             && self.resume_window.is_open(now_us)
@@ -502,6 +540,7 @@ impl HostSession {
             self.rstats.resumes += 1;
             self.state = SessionState::Streaming;
             self.detached_candidate_deadline_us = None;
+            self.detached_resume_failures = 0;
             // 发现 5：resume 命中重开保持窗口——下一轮断线从新时刻起算
             // TTL，否则第二轮沿用首轮锚点，必被旧窗口过期错杀成全量重建。
             self.resume_window.reopen();
@@ -581,6 +620,7 @@ impl HostSession {
         // 转 accept 新连接。
         self.pending_epoch_reset = true;
         self.detached_candidate_deadline_us = None;
+        self.detached_resume_failures = 0;
         // 发现 4：基准截断存 u32（会话钟域），配合上面的 wrapping 差。
         self.refresh_base_us = Some(now_us as u32);
         self.rstats.refreshes += 1;
@@ -616,6 +656,7 @@ impl HostSession {
         self.cfg.approver.cancel();
         self.pending_auth = None;
         self.detached_candidate_deadline_us = None;
+        self.detached_resume_failures = 0;
         self.dirty_candidates_total += 1;
         eprintln!("rc-session host: {msg}（丢候选继续服务）");
         self.transport = None;
@@ -640,6 +681,7 @@ impl HostSession {
                 self.cfg.approver.cancel();
                 self.pending_auth = None;
                 self.detached_candidate_deadline_us = None;
+                self.detached_resume_failures = 0;
                 self.dirty_candidates_total += 1;
                 self.transport = None;
                 DetachOutcome::Waiting
@@ -651,6 +693,7 @@ impl HostSession {
             } => {
                 self.pending_auth = None;
                 self.detached_candidate_deadline_us = None;
+                self.detached_resume_failures = 0;
                 // 确认全新会话且鉴权已通过（A6 / 发现 3）：此时才拆旧管线与全部窗口流。
                 if self.pipeline_alive || self.has_active_window_streams() {
                     self.teardown_pipeline();
@@ -688,6 +731,7 @@ impl HostSession {
         self.cfg.approver.cancel();
         self.pending_auth = None;
         self.detached_candidate_deadline_us = None;
+        self.detached_resume_failures = 0;
         let mut bye_queued = false;
         if let Some(why) = send_bye {
             if !self.bye_sent {

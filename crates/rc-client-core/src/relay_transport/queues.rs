@@ -926,12 +926,16 @@ pub(super) struct RxQueueInner {
     pub(super) external_wake_seq: u64,
 }
 
+/// `RxQueue::push_reliable` 等待消费的最大时长（15s，防消费者线程僵死锁死中继读线程；#46 #14）。
+const RELAY_RX_RELIABLE_PUSH_TIMEOUT: Duration = Duration::from_secs(15);
+
 #[derive(Debug)]
 pub(super) struct RxQueue {
     pub(super) inner: Mutex<RxQueueInner>,
     pub(super) cv: Condvar,
     cap: usize,
     max_bytes: usize,
+    reliable_push_timeout: Duration,
 }
 
 fn event_payload_bytes(ev: &NetEvent) -> usize {
@@ -982,6 +986,14 @@ fn evict_oldest_datagram(guard: &mut RxQueueInner) -> bool {
 
 impl RxQueue {
     pub(super) fn new(cap: usize, max_bytes: usize) -> Self {
+        Self::with_reliable_push_timeout(cap, max_bytes, RELAY_RX_RELIABLE_PUSH_TIMEOUT)
+    }
+
+    pub(super) fn with_reliable_push_timeout(
+        cap: usize,
+        max_bytes: usize,
+        reliable_push_timeout: Duration,
+    ) -> Self {
         Self {
             inner: Mutex::new(RxQueueInner {
                 events: VecDeque::with_capacity(cap.min(64)),
@@ -994,6 +1006,7 @@ impl RxQueue {
             cv: Condvar::new(),
             cap,
             max_bytes,
+            reliable_push_timeout,
         }
     }
 
@@ -1048,13 +1061,18 @@ impl RxQueue {
     }
 
     /// 推入 `Reliable` / `ReliableUrgent`：满（条数或总字节超限）时优先淘汰最旧 `Datagram`；
-    /// 若全为可靠消息则短暂等待消费，且 `shutdown` 时立即唤醒，绝不死锁。
-    pub(super) fn push_reliable(&self, ev: NetEvent) {
+    /// 若全为可靠消息则在 `reliable_push_timeout` 内等待消费（`shutdown` 时立即返回 `true`）；
+    /// 超时仍无法入队返回 `false`，由调用方断开连接防止锁死中继读线程（#46 #14）。
+    pub(super) fn push_reliable(&self, ev: NetEvent) -> bool {
         let incoming_bytes = event_payload_bytes(&ev);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut deadline: Option<Instant> = None;
         loop {
             if guard.shutdown {
-                return;
+                return true;
+            }
+            if guard.closed {
+                return false;
             }
             let fits_count = guard.events.len() < self.cap;
             let fits_bytes = guard.events.is_empty()
@@ -1063,12 +1081,22 @@ impl RxQueue {
                 guard.total_bytes = guard.total_bytes.saturating_add(incoming_bytes);
                 guard.events.push_back(ev);
                 self.cv.notify_one();
-                return;
+                return true;
             }
             if evict_oldest_datagram(&mut guard) {
                 continue;
             }
-            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            let dl = *deadline.get_or_insert_with(|| Instant::now() + self.reliable_push_timeout);
+            let now = Instant::now();
+            if now >= dl {
+                return false;
+            }
+            let rem = dl.saturating_duration_since(now);
+            let (next_guard, _) = self
+                .cv
+                .wait_timeout(guard, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
         }
     }
 

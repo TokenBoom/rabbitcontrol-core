@@ -106,13 +106,13 @@ impl HostWorkerCtx {
     }
 
     fn rebuild_listener(&mut self) -> Option<HostListener> {
+        // #46 #12：与 `auth_state` 同锁原子读取 `version`，杜绝 `cur_auth` 与 `observed_cfg_ver` 撕裂。
+        let (cur_auth, observed_cfg_ver) = {
+            let st = self.auth_state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.clone(), st.version)
+        };
+        self.observed_cfg_ver = observed_cfg_ver;
         self.observed_pw_ver = self.password_version.load(Ordering::Acquire);
-        self.observed_cfg_ver = self.config_version.load(Ordering::Acquire);
-        let cur_auth = self
-            .auth_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
         if cur_auth.mtls_config.is_none() {
             return Some(HostListener::AwaitingMtlsCert);
         }

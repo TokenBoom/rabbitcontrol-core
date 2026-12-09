@@ -116,21 +116,28 @@ pub(super) fn worker_loop(
                     backoff_idx = 0;
                 }
                 shared.clear_active_writer();
-                shared.fail_all_pending(&reason);
-                if shared.stop_flag.load(Ordering::Acquire) {
+                let stopped = shared.stop_flag.load(Ordering::Acquire);
+                if !stopped {
+                    shared.set_status(
+                        build_snapshot(
+                            &cfg,
+                            ServerConnectionState::Error,
+                            cached_device_id.clone(),
+                            Some(reason.clone()),
+                            Some(default_signal_addr.clone()),
+                            Some(default_relay_addr.clone()),
+                        ),
+                        on_status,
+                    );
+                }
+                let mut err = super::connect_error::SignalConnectError::from_legacy_reason(&reason);
+                if !kicked && !stopped {
+                    err.transient_disconnect = true;
+                }
+                shared.fail_all_pending_typed(err);
+                if stopped || shared.stop_flag.load(Ordering::Acquire) {
                     break;
                 }
-                shared.set_status(
-                    build_snapshot(
-                        &cfg,
-                        ServerConnectionState::Error,
-                        cached_device_id.clone(),
-                        Some(reason),
-                        Some(default_signal_addr.clone()),
-                        Some(default_relay_addr.clone()),
-                    ),
-                    on_status,
-                );
             }
             ConnectionOutcome::AuthTokenFailed {
                 raw_error,
@@ -216,6 +223,7 @@ pub(super) fn worker_loop(
     }
 
     shared.clear_active_writer();
+    shared.mark_worker_terminated();
     shared.fail_all_pending("信令客户端已停止");
 }
 

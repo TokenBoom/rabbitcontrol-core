@@ -463,6 +463,7 @@ fn spawn_relay_transport_threads(
 
     let rx_for_reader = Arc::clone(&rx);
     let tx_for_reader = Arc::clone(&tx);
+    let shutdown_for_reader = shutdown_handle.clone();
     let recv_counter = Arc::clone(&bytes_recv);
     let tls_for_reader = tls_stack.clone();
     let cancel_for_reader = Arc::clone(&shutdown_handle.cancel);
@@ -477,6 +478,7 @@ fn spawn_relay_transport_threads(
                     initial_plaintext,
                     tx_for_reader,
                     rx_for_reader,
+                    shutdown_for_reader,
                     recv_counter,
                     cancel_for_reader,
                 );
@@ -485,6 +487,7 @@ fn spawn_relay_transport_threads(
                     read_stream,
                     initial_plaintext,
                     rx_for_reader,
+                    shutdown_for_reader,
                     recv_counter,
                     cancel_for_reader,
                 );

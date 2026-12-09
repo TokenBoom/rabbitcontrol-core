@@ -236,6 +236,7 @@ impl SessionHandle {
     /// 启动会话线程（构造 `ClientSession` → 握手 → 驱动循环 → `Ended` 后自然退出）。
     ///
     /// 返回的句柄立即可用；连接进度与 HUD 更新经 [`Self::try_recv_update`] 非阻塞拉取。
+    /// **生产/FFI 调用请优先使用 [`Self::try_spawn`] 以避免在 `panic = "abort"` 下因线程创建失败触发中止。**
     pub fn spawn(cfg: UiSessionConfig) -> Self {
         Self::spawn_with_surface(cfg, None)
     }
@@ -246,6 +247,8 @@ impl SessionHandle {
     }
 
     /// 启动会话线程并可选传入平台主线程预分配的渲染表面（例如 macOS `CAMetalLayer`）。
+    ///
+    /// **生产/FFI 调用请优先使用 [`Self::try_spawn_with_surface`] 以避免在 `panic = "abort"` 下触发中止。**
     pub fn spawn_with_surface(
         cfg: UiSessionConfig,
         preallocated_surface: Option<PreallocatedRenderSurface>,

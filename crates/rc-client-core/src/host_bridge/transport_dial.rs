@@ -67,7 +67,8 @@ pub(super) fn maybe_rotate_password_after_session(
             }
             let changed = prev.as_deref() != Some(next.as_str());
             st.password = Some(next.clone());
-            password_version.fetch_add(1, Ordering::AcqRel);
+            st.version = st.version.wrapping_add(1);
+            password_version.store(st.version, Ordering::Release);
             Some((next, changed))
         }
     };
@@ -125,9 +126,9 @@ pub(super) fn build_and_handshake_transport(
     updates: &Arc<BoundedHostUpdateQueue>,
     approver: &UiApprover,
     password_state: &Mutex<PasswordState>,
-    password_version: &AtomicU64,
+    _password_version: &AtomicU64,
     auth_state: &Mutex<AuthRuntimeState>,
-    config_version: &AtomicU64,
+    _config_version: &AtomicU64,
     disconnect_flag: &Arc<AtomicBool>,
     stop_flag: &Arc<AtomicBool>,
 ) -> HandshakeTransportOutcome {
@@ -139,14 +140,15 @@ pub(super) fn build_and_handshake_transport(
         streaming_started: Arc::clone(&streaming_started),
     });
 
-    let live_pw_ver = password_version.load(Ordering::Acquire);
-    let live_cfg_ver = config_version.load(Ordering::Acquire);
-    let live_pw = password_state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .password
-        .clone();
-    let live_auth = auth_state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    // #46 #12：状态与版本号在同一把锁内原子配对读取，彻底消除读到新口令/配置却配旧版本号导致的虚警重建。
+    let (live_pw, live_pw_ver) = {
+        let st = password_state.lock().unwrap_or_else(|e| e.into_inner());
+        (st.password.clone(), st.version)
+    };
+    let (live_auth, live_cfg_ver) = {
+        let st = auth_state.lock().unwrap_or_else(|e| e.into_inner());
+        (st.clone(), st.version)
+    };
 
     let box_approver: Box<dyn ConnectionApprover> = if opts.require_approval {
         approver.set_remote_addr_override(Some(peer_label.to_string()));
@@ -431,28 +433,17 @@ pub(super) fn spawn_host_tcp_p2p_responder(
         .name("rc-host-tcp-p2p-resp".to_string())
         .spawn(move || {
             let combined_cancel = Arc::new(AtomicBool::new(false));
-            let watch_stop = Arc::new(AtomicBool::new(false));
-            let comb_w = Arc::clone(&combined_cancel);
-            let sc_w = Arc::clone(&session_cancel);
-            let bg_w = Arc::clone(&bg_cancel);
-            let sib_w = Arc::clone(&sibling_cancel);
-            let df_w = Arc::clone(&disconnect_flag);
-            let sf_w = Arc::clone(&stop_flag);
-            let ws_w = Arc::clone(&watch_stop);
-            let watcher = thread::spawn(move || {
-                while !ws_w.load(Ordering::Acquire) {
-                    if sc_w.load(Ordering::Acquire)
-                        || bg_w.load(Ordering::Acquire)
-                        || sib_w.load(Ordering::Acquire)
-                        || df_w.load(Ordering::Acquire)
-                        || sf_w.load(Ordering::Acquire)
-                    {
-                        comb_w.store(true, Ordering::Release);
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(5));
-                }
-            });
+            let _cancel_bridge = crate::bridge_shared::CancelBridgeGuard::spawn(
+                "rc-host-tcp-p2p-cancel",
+                vec![
+                    Arc::clone(&session_cancel),
+                    Arc::clone(&bg_cancel),
+                    Arc::clone(&sibling_cancel),
+                    Arc::clone(&disconnect_flag),
+                    Arc::clone(&stop_flag),
+                ],
+                Arc::clone(&combined_cancel),
+            );
 
             let is_cancelled = || {
                 combined_cancel.load(Ordering::Acquire)
@@ -632,8 +623,7 @@ pub(super) fn spawn_host_tcp_p2p_responder(
                 }
             }
 
-            watch_stop.store(true, Ordering::Release);
-            let _ = watcher.join();
+            drop(_cancel_bridge);
             let _ = tx.send(result_opt);
         })
         .ok();

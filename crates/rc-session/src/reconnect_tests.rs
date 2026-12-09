@@ -164,3 +164,79 @@ fn refresh_guard_margin_below_u32_max() {
         "REFRESH_GUARD_US 必须落在 u32 值域内（守卫先于饱和触发）"
     );
 }
+
+/// #46 #11 回归：seed=0 保持逐毫秒精确退避；非零 seed 落在 ±20% 且严格夹紧在 `[1ms, max_ms]`，不同 seed 打散重连时刻。
+#[test]
+fn backoff_jitter_is_exact_for_zero_seed_and_bounded_for_nonzero_seeds() {
+    let exact = Backoff::new(Duration::from_millis(500), Duration::from_secs(8), 5).unwrap();
+    for attempt in 1..=5 {
+        assert_eq!(
+            exact.delay_before_with_jitter(attempt),
+            exact.delay_before(attempt),
+            "seed=0 必须严格等于精确退避"
+        );
+    }
+
+    let mut distinct_first = std::collections::HashSet::new();
+    for seed in 1u64..=64 {
+        let mut b = Backoff::new(Duration::from_millis(500), Duration::from_secs(8), 5)
+            .unwrap()
+            .with_jitter_seed(seed);
+        let d1 = b.delay_before_with_jitter(1).as_millis() as u64;
+        assert!(
+            (400..=600).contains(&d1),
+            "attempt=1 抖动必须落在 [400ms, 600ms]，seed={seed} got {d1}ms"
+        );
+        distinct_first.insert(d1);
+
+        // 连续 4 次失败均在 [0.8×base, min(1.2×base, max_ms)] 内，第 5 次返回 None
+        let expected_bases = [1000u64, 2000, 4000, 8000];
+        for &base in &expected_bases {
+            let d = b.on_failure().expect("should yield next delay").as_millis() as u64;
+            let lo = (base * 80 / 100).max(1);
+            let hi = (base * 120 / 100).min(8_000);
+            assert!(
+                (lo..=hi).contains(&d),
+                "base={base}ms 抖动必须落在 [{lo}, {hi}]，seed={seed} got {d}ms"
+            );
+        }
+        assert_eq!(b.on_failure(), None);
+    }
+    assert!(
+        distinct_first.len() >= 16,
+        "64 个不同 seed 应充分打散首次退避时刻，实际仅 {} 个不同值",
+        distinct_first.len()
+    );
+
+    // 极小 1ms 边界绝不退化为 0ms
+    let tiny = Backoff::new(Duration::from_millis(1), Duration::from_millis(1), 2)
+        .unwrap()
+        .with_jitter_seed(12345);
+    assert_eq!(tiny.delay_before_with_jitter(1), Duration::from_millis(1));
+
+    // 极大 u64::MAX 毫秒边界绝不因 u128->u64 截断回绕
+    let huge = Backoff::new(
+        Duration::from_millis(u64::MAX),
+        Duration::from_millis(u64::MAX),
+        2,
+    )
+    .unwrap();
+    let min_expected = ((u128::from(u64::MAX) * 8_000) / 10_000) as u64;
+    for seed in 1u64..=32 {
+        let d = huge.delay_before_with_jitter(1).as_millis() as u64;
+        assert_eq!(d, u64::MAX);
+        let j = Backoff::new(
+            Duration::from_millis(u64::MAX),
+            Duration::from_millis(u64::MAX),
+            2,
+        )
+        .unwrap()
+        .with_jitter_seed(seed)
+        .delay_before_with_jitter(1)
+        .as_millis() as u64;
+        assert!(
+            j >= min_expected,
+            "u64::MAX 毫秒边界抖动不得截断回绕，seed={seed} got {j}"
+        );
+    }
+}

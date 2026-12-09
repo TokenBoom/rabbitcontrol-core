@@ -285,17 +285,20 @@ fn spawn_direct_race_thread(
     let _ = thread::Builder::new()
         .name("rc-client-direct-race".to_string())
         .spawn(move || {
-            let watch_stop = Arc::new(AtomicBool::new(false));
-            let ws_c = Arc::clone(&watch_stop);
-            let watcher = thread::spawn(move || {
-                while !ws_c.load(Ordering::Acquire) {
-                    if disc_c.load(Ordering::Acquire) || bg_c.load(Ordering::Acquire) {
-                        dc_watch.store(true, Ordering::Release);
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(5));
-                }
-            });
+            let _cancel_bridge = crate::bridge_shared::CancelBridgeGuard::spawn(
+                "rc-client-direct-cancel",
+                vec![disc_c, bg_c],
+                dc_watch,
+            );
+            if direct_cancel.load(Ordering::Acquire) {
+                drop(_cancel_bridge);
+                let _ = direct_tx.send(DirectRaceMsg {
+                    outcome: Err(DirectTierRaceError::Cancelled),
+                    stages: Vec::new(),
+                    fail_reasons: Vec::new(),
+                });
+                return;
+            }
 
             let bg_upgrade_deadline = Instant::now() + BG_DIRECT_UPGRADE_WINDOW;
             let bg_udp_punch_timeout = compute_bg_udp_punch_timeout(
@@ -326,13 +329,12 @@ fn spawn_direct_race_thread(
                         detail: Some(msg.clone()),
                     });
                     winner_res = Some(Err(DirectTierRaceError::FatalMtls(msg)));
+                    drop(_cancel_bridge);
                     let _ = direct_tx.send(DirectRaceMsg {
                         outcome: winner_res.expect("fatal"),
                         stages,
                         fail_reasons: accumulated_reasons,
                     });
-                    watch_stop.store(true, Ordering::Release);
-                    let _ = watcher.join();
                     return;
                 };
                 let udp_res = if has_lan && has_udp_p2p {
@@ -499,13 +501,12 @@ fn spawn_direct_race_thread(
                             detail: Some(msg.clone()),
                         });
                         winner_res = Some(Err(DirectTierRaceError::FatalMtls(msg)));
+                        drop(_cancel_bridge);
                         let _ = direct_tx.send(DirectRaceMsg {
                             outcome: winner_res.expect("fatal"),
                             stages,
                             fail_reasons: accumulated_reasons,
                         });
-                        watch_stop.store(true, Ordering::Release);
-                        let _ = watcher.join();
                         return;
                     };
                     match dial_lan_addrs_happy_eyeballs(
@@ -635,8 +636,7 @@ fn spawn_direct_race_thread(
                 }
             };
 
-            watch_stop.store(true, Ordering::Release);
-            let _ = watcher.join();
+            drop(_cancel_bridge);
             let _ = direct_tx.send(DirectRaceMsg {
                 outcome: res,
                 stages,
@@ -791,16 +791,34 @@ fn race_relay_and_direct_handshakes(
                         }
                         let (hs_tx, hs_rx) = mpsc::sync_channel(1);
                         let peer_c = cfg.connect_addr;
-                        scope.spawn(move || {
-                            let r = env.attempt_tier_handshake(
-                                relay_path,
-                                peer_c,
-                                Duration::from_secs(10),
-                                true,
-                            );
-                            let _ = hs_tx.send(r);
-                        });
-                        relay_hs_rx = Some(hs_rx);
+                        match thread::Builder::new()
+                            .name("rc-client-relay-hs".to_string())
+                            .spawn_scoped(scope, move || {
+                                let r = env.attempt_tier_handshake(
+                                    relay_path,
+                                    peer_c,
+                                    Duration::from_secs(10),
+                                    true,
+                                );
+                                let _ = hs_tx.send(r);
+                            }) {
+                            Ok(_) => {
+                                relay_hs_rx = Some(hs_rx);
+                            }
+                            Err(e) => {
+                                if let Some(h) = relay_hs_shutdown.take() {
+                                    h.shutdown();
+                                }
+                                let msg = format!("启动中继握手线程失败: {e}");
+                                diag.record_stage(
+                                    "relay",
+                                    "failed",
+                                    elapsed_ms_since(relay_t0),
+                                    Some(msg.clone()),
+                                );
+                                relay_done_err = Some(Err(SessionEnd::fatal(msg)));
+                            }
+                        }
                     }
                     Ok(Err(err_res)) => {
                         let detail = match &err_res {

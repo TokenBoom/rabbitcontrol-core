@@ -287,10 +287,10 @@ impl HostSession {
         self.last_idr_sent_at = None;
         let was_initial_pending = self.pending_initial_pipeline && self.pipeline.is_none();
         let now = (self.clock)();
+        let now_u64 = self.now_us_u64();
         if was_initial_pending {
             let jumped_back = self.refresh_base_us.is_some_and(|base| now < base);
             self.refresh_base_us = Some(now);
-            let now_u64 = u64::from(now);
             if self.last_client_rx_us.is_some() {
                 self.last_client_rx_us = Some(now_u64);
             }
@@ -306,7 +306,6 @@ impl HostSession {
                     self.refresh_base_us = Some(now);
                 }
             }
-            let now_u64 = u64::from(now);
             if let Some(last) = self.last_client_rx_us {
                 if now_u64 < last {
                     self.last_client_rx_us = Some(now_u64);
@@ -643,10 +642,10 @@ impl HostSession {
         // 延迟首次建流从 Pending 时钟切入真实主机时钟零点时，无条件重锚刷新基准与失活看门狗，
         // 防止 `now < pending_base` 触发 71.58 分钟回绕误判；常规热切换保留既有回绕守卫。
         let now = (self.clock)();
+        let now_u64 = self.now_us_u64();
         if was_initial_pending {
             let jumped_back = self.refresh_base_us.is_some_and(|base| now < base);
             self.refresh_base_us = Some(now);
-            let now_u64 = u64::from(now);
             if self.last_client_rx_us.is_some() {
                 self.last_client_rx_us = Some(now_u64);
             }
@@ -661,7 +660,6 @@ impl HostSession {
                     self.refresh_base_us = Some(now);
                 }
             }
-            let now_u64 = u64::from(now);
             if let Some(last) = self.last_client_rx_us {
                 if now_u64 < last {
                     self.last_client_rx_us = Some(now_u64);

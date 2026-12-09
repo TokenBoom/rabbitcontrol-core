@@ -252,6 +252,7 @@ fn password_auto_rotation_clears_rate_limiter_only_when_rotated() {
     let password_state = Mutex::new(PasswordState {
         password: Some("ABCDEFGH".to_string()),
         auto_rotate: false,
+        version: 0,
     });
     let password_version = AtomicU64::new(0);
     let auth_state = Mutex::new(AuthRuntimeState {
@@ -262,6 +263,7 @@ fn password_auto_rotation_clears_rate_limiter_only_when_rotated() {
         auth_rate_limiter: Arc::clone(&limiter),
         mtls_config: None,
         accept_mtls_lan: false,
+        version: 0,
     });
     let updates = BoundedHostUpdateQueue::new(16);
     let stop_flag = AtomicBool::new(false);
@@ -293,8 +295,113 @@ fn password_auto_rotation_clears_rate_limiter_only_when_rotated() {
         limiter.lock().unwrap().is_empty(),
         "auto-rotating to a new password must clear rate limiter"
     );
+    assert_eq!(
+        password_state.lock().unwrap().version,
+        1,
+        "#46 #12：自动轮换必须在同锁内推进 PasswordState.version"
+    );
+    assert_eq!(
+        password_version.load(Ordering::Acquire),
+        1,
+        "#46 #12：外部 password_version 必须与锁内 version 严格同步"
+    );
     assert!(matches!(
         updates.try_pop(),
         Some(HostUpdate::PasswordRotated { .. })
     ));
+}
+
+#[test]
+fn build_and_handshake_reads_atomic_version_from_state_mutex() {
+    let mut mock = rc_session::MockTransport::new();
+    let mut hello = Vec::new();
+    rc_session::ControlMessage::Hello(rc_session::proto::Hello {
+        version: rc_session::proto::PROTOCOL_VERSION,
+        session_id: 777,
+        requested: rc_session::proto::SessionParams {
+            width: 1280,
+            height: 720,
+            fps: 30,
+            bitrate_bps: 4_000_000,
+        },
+        auth_method: rc_session::AuthMethod::None,
+        auth_payload: Vec::new(),
+    })
+    .encode(&mut hello);
+    mock.deliver_reliable(&rc_session::ControlMessage::decode(&hello).unwrap());
+
+    let updates = Arc::new(BoundedHostUpdateQueue::new(16));
+    let approver = UiApprover::new(Arc::clone(&updates), true, true);
+    // 故意制造外部 AtomicU64 滞后于锁内 version 的场景，验证读取点从锁内原子配对取版本号。
+    let password_state = Mutex::new(PasswordState {
+        password: None,
+        auto_rotate: false,
+        version: 42,
+    });
+    let stale_pw_atomic = AtomicU64::new(0);
+    let auth_state = Mutex::new(AuthRuntimeState {
+        allow_owner_control: true,
+        allow_remote_assist: true,
+        owner_verifier: None,
+        owner_replay_cache: Arc::new(Mutex::new(rc_session::OwnerReplayCache::new())),
+        auth_rate_limiter: Arc::new(Mutex::new(rc_session::AuthRateLimiter::new())),
+        mtls_config: None,
+        accept_mtls_lan: true,
+        version: 99,
+    });
+    let stale_cfg_atomic = AtomicU64::new(0);
+    let opts = HostWorkerOptions {
+        approval_timeout_us: 5_000_000,
+        prefer_hardware: false,
+        require_approval: false,
+        clipboard_enabled: false,
+        audio_enabled: false,
+        forbid_passwordless_auto_approve: false,
+        ephemeral_listen_port: true,
+        allow_assist_file_transfer: Arc::new(AtomicBool::new(false)),
+        window_mode_allowed: Arc::new(AtomicBool::new(true)),
+        signal_client: Arc::new(std::sync::RwLock::new(None)),
+    };
+    let disconnect_flag = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+
+    match build_and_handshake_transport(
+        Box::new(mock),
+        HostTransportKind::MtlsLan,
+        "127.0.0.1:9901",
+        None,
+        "127.0.0.1:0".parse().unwrap(),
+        &opts,
+        &updates,
+        &approver,
+        &password_state,
+        &stale_pw_atomic,
+        &auth_state,
+        &stale_cfg_atomic,
+        &disconnect_flag,
+        &stop_flag,
+    ) {
+        HandshakeTransportOutcome::Ready {
+            live_pw_ver,
+            live_cfg_ver,
+            ..
+        } => {
+            assert_eq!(
+                live_pw_ver, 42,
+                "#46 #12：live_pw_ver 必须取自 PasswordState 锁内快照"
+            );
+            assert_eq!(
+                live_cfg_ver, 99,
+                "#46 #12：live_cfg_ver 必须取自 AuthRuntimeState 锁内快照"
+            );
+        }
+        other => panic!(
+            "expected Ready, got {}",
+            match other {
+                HandshakeTransportOutcome::Failed(e) => format!("Failed({e})"),
+                HandshakeTransportOutcome::BuildError => "BuildError".to_string(),
+                HandshakeTransportOutcome::Ready { .. } => unreachable!(),
+            }
+        ),
+    }
 }

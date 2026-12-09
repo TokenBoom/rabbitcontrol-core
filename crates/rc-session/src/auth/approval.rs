@@ -40,6 +40,10 @@ pub struct HostAuthConfig {
     /// 本次入站连接的显式限流来源键（如 `device:<did>`、`signal:<peer_id>` 或 `relay:anon`）；
     /// `None` 时回退为去端口后的对端 IP（`ip:<remote_addr.ip()>`）。
     pub peer_rate_limit_key: Option<String>,
+    /// 是否允许无密码会话在断线保持窗口内走 `ReconnectRequest` 快速续传（#19）。
+    /// 默认 `true` 保持 CLI/单测兼容；需人工审批（`approver.requires_user_approval()`）或
+    /// 显式设为 `false` 时，强制退回完整 `Hello` 鉴权/审批流。
+    pub allow_passwordless_resume: bool,
 }
 
 impl fmt::Debug for HostAuthConfig {
@@ -55,6 +59,7 @@ impl fmt::Debug for HostAuthConfig {
             .field("unix_time_fn", &self.unix_time_fn.is_some())
             .field("rate_limiter", &self.rate_limiter.is_some())
             .field("peer_rate_limit_key", &self.peer_rate_limit_key)
+            .field("allow_passwordless_resume", &self.allow_passwordless_resume)
             .finish()
     }
 }
@@ -72,6 +77,7 @@ impl Default for HostAuthConfig {
             unix_time_fn: None,
             rate_limiter: None,
             peer_rate_limit_key: None,
+            allow_passwordless_resume: true,
         }
     }
 }
@@ -158,6 +164,13 @@ pub trait ConnectionApprover: Send {
     /// 撤销在途审批（client 在等待期断开 / 会话被终止）；弹窗应随之
     /// 关闭。无在途请求时为幂等 no-op。
     fn cancel(&mut self);
+    /// 是否需要人工/策略审批确认（#19 fail-closed 默认 `true`）。
+    ///
+    /// 仅全自动放行的 [`AutoApprover`] 覆写为 `false`；任何交互式审批器或拒绝器
+    /// 均禁止无密码 `ReconnectRequest` 快速续传绕过审批。
+    fn requires_user_approval(&self) -> bool {
+        true
+    }
 }
 
 /// 即时接受的审批人：无头 CLI 默认 / 测试基线（submit 即 Accepted，
@@ -173,6 +186,10 @@ impl ConnectionApprover for AutoApprover {
     }
 
     fn cancel(&mut self) {}
+
+    fn requires_user_approval(&self) -> bool {
+        false
+    }
 }
 
 /// 一律拒绝的审批人：远程运维锁主机 / CI 验证拒绝路径（T22 的

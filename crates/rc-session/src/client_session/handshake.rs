@@ -174,7 +174,7 @@ impl ClientSession {
         ) {
             return Err(self.handshake_fail(e));
         }
-        auth.on_hello_sent(u64::from((self.clock)()));
+        auth.on_hello_sent(self.now_us_u64());
         self.auth_phase = AuthPhase::Authenticating(auth);
 
         let slice = self.cfg.handshake_timeout.min(HANDSHAKE_POLL_SLICE);
@@ -246,7 +246,7 @@ impl ClientSession {
                 }
             }
             // A7：每拍复核注入时钟口径的鉴权超时窗口。
-            let now_us = u64::from((self.clock)());
+            let now_us = self.now_us_u64();
             if let AuthPhase::Authenticating(ref mut auth) = self.auth_phase {
                 if auth.poll_timeout(now_us) {
                     let timeout = Duration::from_micros(self.cfg.auth.auth_timeout_us);
@@ -407,7 +407,7 @@ impl ClientSession {
         self.audio_rx.clear();
         self.clear_pending_critical_controls();
         self.clear_input_backpressure();
-        self.note_peer_rx(u64::from((self.clock)()));
+        self.note_peer_rx(self.now_us_u64());
         self.maybe_send_controller_meta()?;
         Ok(())
     }

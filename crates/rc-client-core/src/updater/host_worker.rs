@@ -21,6 +21,9 @@ use super::{
     UpdateStage, MAX_UPDATE_PACKAGE_BYTES,
 };
 
+/// 等待控制端回传 `UpdateChunkBegin` 的兜底超时（#46 #8：防控制端早退/丢包导致 `awaiting_relay` 永久悬挂）。
+pub(super) const AWAITING_RELAY_TIMEOUT: Duration = Duration::from_secs(300);
+
 pub(super) enum RelayRxCmd {
     Data { offset: u64, data_base64: String },
     End,
@@ -32,6 +35,7 @@ pub(super) struct AwaitingRelayMeta {
     pub(super) asset_name: String,
     pub(super) expected_sha256: String,
     pub(super) request_id: u64,
+    pub(super) armed_at: Instant,
 }
 
 pub(super) enum HostWorkerEvent {
@@ -59,6 +63,7 @@ pub struct HostUpdateWorker {
     pub(super) saw_terminal_or_install: bool,
     pub(super) events_rx: Option<mpsc::Receiver<HostWorkerEvent>>,
     pub(super) awaiting_relay: Option<AwaitingRelayMeta>,
+    awaiting_relay_timeout: Duration,
     pub(super) relay_cmd_tx: Option<mpsc::SyncSender<RelayRxCmd>>,
     pub(super) relay_target_version: String,
     #[cfg(test)]
@@ -87,6 +92,7 @@ impl HostUpdateWorker {
             saw_terminal_or_install: false,
             events_rx: None,
             awaiting_relay: None,
+            awaiting_relay_timeout: AWAITING_RELAY_TIMEOUT,
             relay_cmd_tx: None,
             relay_target_version: String::new(),
             #[cfg(test)]
@@ -102,6 +108,38 @@ impl HostUpdateWorker {
     /// 当前会话是否处于控制端中转接收或等待中转阶段。
     pub fn has_active_or_pending_relay(&self) -> bool {
         self.relay_cmd_tx.is_some() || self.awaiting_relay.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_awaiting_relay_timeout(&mut self, timeout: Duration) {
+        self.awaiting_relay_timeout = timeout;
+    }
+
+    fn clear_abandoned_awaiting_relay_fields(&mut self, meta: &AwaitingRelayMeta) {
+        if self.active_request_id == meta.request_id {
+            self.active_request_id = 0;
+        }
+        if !self.busy && self.relay_cmd_tx.is_none() {
+            self.relay_target_version.clear();
+        }
+    }
+
+    fn expire_stale_awaiting_relay(&mut self) {
+        let expired = self
+            .awaiting_relay
+            .as_ref()
+            .is_some_and(|m| m.armed_at.elapsed() >= self.awaiting_relay_timeout);
+        if expired {
+            if let Some(meta) = self.awaiting_relay.take() {
+                self.clear_abandoned_awaiting_relay_fields(&meta);
+                self.push_pending_out(fail_status_msg(
+                    meta.request_id,
+                    &meta.target_version,
+                    "等待控制端中转安装包超时，已重置更新状态",
+                    "等待控制端中转安装包超时",
+                ));
+            }
+        }
     }
 
     fn push_pending_out(&mut self, msg: DisplayControlMsg) {
@@ -217,7 +255,8 @@ impl HostUpdateWorker {
                     }
                     self.push_pending_out(msg);
                 }
-                HostWorkerEvent::DirectDownloadFailedForRelay { status, meta } => {
+                HostWorkerEvent::DirectDownloadFailedForRelay { status, mut meta } => {
+                    meta.armed_at = Instant::now();
                     self.awaiting_relay = Some(meta);
                     self.busy = false;
                     self.owned_gen = 0;
@@ -488,6 +527,7 @@ impl HostUpdateWorker {
     /// 非阻塞拉取所有待发往控制端的更新状态/流控确认消息。
     pub fn poll_outgoing(&mut self) -> Vec<DisplayControlMsg> {
         self.drain_worker_events();
+        self.expire_stale_awaiting_relay();
         self.pending_out.drain(..).collect()
     }
 
@@ -503,6 +543,7 @@ impl HostUpdateWorker {
         request_id: u64,
     ) {
         self.drain_worker_events();
+        self.expire_stale_awaiting_relay();
         if self.busy || self.relay_cmd_tx.is_some() {
             self.push_pending_out(fail_status_msg(
                 request_id,
@@ -521,6 +562,10 @@ impl HostUpdateWorker {
             ));
             return;
         };
+        // 新的合法更新触发已抢占会话槽位：立即清理任何残留的旧 awaiting_relay 及关联字段（即使后续参数校验失败）。
+        if let Some(old_meta) = self.awaiting_relay.take() {
+            self.clear_abandoned_awaiting_relay_fields(&old_meta);
+        }
         let mut alive_guard = WorkerAliveGuard::new(Arc::clone(&self.global_lock), task_gen);
         if !crate::platform::can_self_update() {
             alive_guard.release();
@@ -559,7 +604,6 @@ impl HostUpdateWorker {
             }
         };
 
-        self.awaiting_relay = None;
         self.busy = true;
         self.saw_terminal_or_install = false;
         self.owned_gen = task_gen;
@@ -670,6 +714,7 @@ impl HostUpdateWorker {
                                     asset_name,
                                     expected_sha256: expected_lower,
                                     request_id,
+                                    armed_at: Instant::now(),
                                 },
                             });
                         } else {
@@ -709,6 +754,7 @@ impl HostUpdateWorker {
         expected_sha256: String,
     ) {
         self.drain_worker_events();
+        self.expire_stale_awaiting_relay();
         if self.is_task_running() {
             self.push_pending_out(fail_status_msg(
                 self.active_request_id,
@@ -734,6 +780,7 @@ impl HostUpdateWorker {
             || total_bytes == 0
             || total_bytes > MAX_UPDATE_PACKAGE_BYTES
         {
+            self.clear_abandoned_awaiting_relay_fields(&meta);
             self.push_pending_out(fail_status_msg(
                 req_id,
                 &target_version,

@@ -24,7 +24,7 @@ use crate::tcp_p2p::{self, TcpP2pCandidates, DEFAULT_TCP_MTLS_TIMEOUT, DEFAULT_T
 
 use super::super::connect::BgP2pUpgradeMsg;
 use super::super::diagnostics::stage_name_for_path_kind;
-use super::super::display_ctrl::sample_hud_with_loss_window;
+use super::super::display_ctrl::sample_hud_with_loss_window_u64;
 use super::super::routing::{
     dial_p2p_dual_track_with_snapshot, is_wan_p2p_switch_from_tcp, prepare_peer_mtls_bundle,
     prepare_reprobe_physical_udp, resolve_reprobe_local_udp_binding, resolve_switch_rtt_us,
@@ -225,9 +225,9 @@ impl SessionLoopState<'_> {
             });
             self.record_diag_path_switched(prev_kind, ev.kind);
             self.hud_loss_window.reset();
-            let cur = sample_hud_with_loss_window(
+            let cur = sample_hud_with_loss_window_u64(
                 &self.client,
-                &self.clock_reader,
+                (self.clock64_reader)(),
                 cur_neg,
                 &mut self.hud_loss_window,
             );

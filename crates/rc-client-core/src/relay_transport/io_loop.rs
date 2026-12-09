@@ -90,10 +90,13 @@ pub(super) fn writer_loop(
     }
 }
 
+const RELAY_RX_STALLED_REASON: &str = "relay reliable rx queue stalled (consumer unresponsive)";
+
 pub(super) fn reader_loop_plain(
     stream: TcpStream,
     initial_plaintext: Vec<u8>,
     rx: Arc<RxQueue>,
+    shutdown_handle: RelayShutdownHandle,
     bytes_recv: Arc<AtomicU64>,
     cancel: Arc<AtomicBool>,
 ) {
@@ -102,7 +105,11 @@ pub(super) fn reader_loop_plain(
         loop {
             match read_exact_frame_cancellable(&mut stream, &cancel) {
                 Ok((ch, payload)) => {
-                    dispatch_decoded_frame(ch, payload, &rx, &bytes_recv);
+                    if !dispatch_decoded_frame(ch, payload, &rx, &bytes_recv) {
+                        rx.push_disconnected(RELAY_RX_STALLED_REASON.to_string());
+                        shutdown_handle.shutdown();
+                        return;
+                    }
                 }
                 Err(FrameReadError::Eof) => {
                     rx.push_disconnected("relay stream closed by peer".to_string());
@@ -127,7 +134,11 @@ pub(super) fn reader_loop_plain(
         loop {
             match read_exact_frame_cancellable(&mut chained, &cancel) {
                 Ok((ch, payload)) => {
-                    dispatch_decoded_frame(ch, payload, &rx, &bytes_recv);
+                    if !dispatch_decoded_frame(ch, payload, &rx, &bytes_recv) {
+                        rx.push_disconnected(RELAY_RX_STALLED_REASON.to_string());
+                        shutdown_handle.shutdown();
+                        return;
+                    }
                 }
                 Err(FrameReadError::Eof) => {
                     rx.push_disconnected("relay stream closed by peer".to_string());
@@ -150,10 +161,13 @@ pub(super) fn reader_loop_plain(
     }
 }
 
-fn dispatch_decoded_frame(ch: u8, payload: Vec<u8>, rx: &RxQueue, bytes_recv: &AtomicU64) {
+fn dispatch_decoded_frame(ch: u8, payload: Vec<u8>, rx: &RxQueue, bytes_recv: &AtomicU64) -> bool {
     bytes_recv.fetch_add(payload.len() as u64, Ordering::Relaxed);
     match ch {
-        CH_DATAGRAM => rx.push_datagram(payload),
+        CH_DATAGRAM => {
+            rx.push_datagram(payload);
+            true
+        }
         CH_RELIABLE => rx.push_reliable(NetEvent::Reliable(payload)),
         CH_RELIABLE_URGENT => rx.push_reliable(NetEvent::ReliableUrgent(payload)),
         _ => unreachable!("channel validated in read_exact_frame"),
@@ -196,7 +210,9 @@ pub(super) fn drain_plain_frames(
             datagram_batch.push(payload);
         } else {
             rx.push_datagram_batch(datagram_batch);
-            dispatch_decoded_frame(ch, payload, rx, bytes_recv);
+            if !dispatch_decoded_frame(ch, payload, rx, bytes_recv) {
+                return Err(RELAY_RX_STALLED_REASON.to_string());
+            }
         }
     }
     rx.push_datagram_batch(datagram_batch);
@@ -212,12 +228,14 @@ pub(super) fn drain_plain_frames(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn reader_loop_tls(
     mut stream: TcpStream,
     tls: Arc<Mutex<TlsStack>>,
     initial_plaintext: Vec<u8>,
     tx: Arc<TxQueue>,
     rx: Arc<RxQueue>,
+    shutdown_handle: RelayShutdownHandle,
     bytes_recv: Arc<AtomicU64>,
     cancel: Arc<AtomicBool>,
 ) {
@@ -244,7 +262,11 @@ pub(super) fn reader_loop_tls(
                 &bytes_recv,
                 &mut datagram_batch,
             ) {
+                let stalled = reason == RELAY_RX_STALLED_REASON;
                 rx.push_disconnected(reason);
+                if stalled {
+                    shutdown_handle.shutdown();
+                }
                 return;
             }
             if init_eof {
@@ -312,7 +334,11 @@ pub(super) fn reader_loop_tls(
                     &bytes_recv,
                     &mut datagram_batch,
                 ) {
+                    let stalled = reason == RELAY_RX_STALLED_REASON;
                     rx.push_disconnected(reason);
+                    if stalled {
+                        shutdown_handle.shutdown();
+                    }
                     return;
                 }
                 if eof {

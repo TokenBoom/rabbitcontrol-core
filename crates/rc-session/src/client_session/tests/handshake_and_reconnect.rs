@@ -740,3 +740,299 @@ fn with_parts_without_connect_factory_does_not_bind_real_endpoint_on_reconnect()
         "with_parts 未注入 connect_factory 时不得绑定真实 UDP QuicEndpoint"
     );
 }
+
+#[test]
+fn awaiting_verdict_times_out_and_backs_off_to_gave_up() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+
+    let (mut client, mut handle) = handshaken(Vec::new());
+    client
+        .set_reconnect(ReconnectConfig {
+            backoff_initial: Duration::from_millis(500),
+            backoff_max: Duration::from_secs(2),
+            backoff_max_attempts: 2,
+            ..Default::default()
+        })
+        .expect("set_reconnect");
+
+    let calls = Arc::new(AtomicU32::new(0));
+    let calls_c = Arc::clone(&calls);
+    client.set_connect_factory(Box::new(move || {
+        calls_c.fetch_add(1, Ordering::SeqCst);
+        // 模拟对端接受传输但永不回 Welcome（静默挂死）。
+        Ok(Box::new(MockTransport::new()))
+    }));
+
+    handle.deliver(NetEvent::Disconnected {
+        reason: "net drop".into(),
+    });
+    client
+        .tick(Duration::from_millis(0), Instant::now())
+        .expect("enter reconnecting");
+    assert_eq!(client.state(), SessionState::Reconnecting);
+
+    // 第 1 次尝试：500ms 到点发出 ReconnectRequest，进入 AwaitingVerdict。
+    assert_eq!(
+        client.tick_reconnect(500_000).expect("attempt 1 connect"),
+        ReconnectOutcome::Connecting
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // 9.999s 尚未到 10s 超时，继续等待。
+    assert_eq!(
+        client.tick_reconnect(10_499_999).expect("before timeout"),
+        ReconnectOutcome::Waiting {
+            next_attempt_in_ms: 0
+        }
+    );
+
+    // 10s 到达：AwaitingVerdict 超时算 1 次失败，进入退避等待（下一次 1000ms 后）。
+    let after_timeout = client
+        .tick_reconnect(10_500_000)
+        .expect("attempt 1 verdict timeout");
+    assert_eq!(
+        after_timeout,
+        ReconnectOutcome::Waiting {
+            next_attempt_in_ms: 1_000
+        }
+    );
+
+    // 第 2 次尝试在 11.5s 到点发出，再静默 10s 触发 GaveUp 并停机。
+    assert_eq!(
+        client
+            .tick_reconnect(11_500_000)
+            .expect("attempt 2 connect"),
+        ReconnectOutcome::Connecting
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        client
+            .tick_reconnect(21_500_000)
+            .expect("attempt 2 verdict timeout -> GaveUp"),
+        ReconnectOutcome::GaveUp
+    );
+    assert_eq!(client.state(), SessionState::Closed);
+}
+
+#[test]
+fn awaiting_verdict_clock_rewind_reanchors_without_stuck_timeout() {
+    let (mut client, mut handle) = handshaken(Vec::new());
+    client
+        .set_reconnect(ReconnectConfig {
+            backoff_initial: Duration::from_millis(500),
+            backoff_max: Duration::from_secs(2),
+            backoff_max_attempts: 1,
+            ..Default::default()
+        })
+        .expect("set_reconnect");
+    client.set_connect_factory(Box::new(|| Ok(Box::new(MockTransport::new()))));
+
+    handle.deliver(NetEvent::Disconnected {
+        reason: "net drop".into(),
+    });
+    client
+        .tick(Duration::from_millis(0), Instant::now())
+        .expect("enter reconnecting");
+
+    // 在较大时钟读数下发起尝试，随后时钟回跳到 1000（模拟旧调用方归零），重锚后再等 10s 必超时。
+    assert_eq!(
+        client.tick_reconnect(5_000_000).expect("attempt connect"),
+        ReconnectOutcome::Connecting
+    );
+    assert_eq!(
+        client.tick_reconnect(1_000).expect("clock rewind reanchor"),
+        ReconnectOutcome::Waiting {
+            next_attempt_in_ms: 0
+        }
+    );
+    assert_eq!(
+        client
+            .tick_reconnect(10_001_000)
+            .expect("timeout after reanchor"),
+        ReconnectOutcome::GaveUp
+    );
+    assert_eq!(client.state(), SessionState::Closed);
+}
+
+#[test]
+fn clock64_past_u32_max_advances_reconnect_and_isolates_probe_domain() {
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    // 模拟会话已运行 >71.58 分钟（5_000s = 5_000_000_000 µs > u32::MAX），
+    // 而媒体 32 位钟与跨端探测钟已重锚归零至小值（1_000_000 µs）。
+    let mono_us = Arc::new(AtomicU64::new(5_000_000_000));
+    let probe_us = Arc::new(AtomicU64::new(1_000_000));
+    let media_us = Arc::new(AtomicU32::new(1_000_000));
+
+    let clock32: SessionClock = {
+        let m = Arc::clone(&media_us);
+        Arc::new(move || m.load(Ordering::Acquire))
+    };
+    let clock64: crate::SessionClock64 = {
+        let m = Arc::clone(&mono_us);
+        Arc::new(move || m.load(Ordering::Acquire))
+    };
+    let probe_clock64: crate::SessionClock64 = {
+        let p = Arc::clone(&probe_us);
+        Arc::new(move || p.load(Ordering::Acquire))
+    };
+
+    let mut mock = MockTransport::new();
+    mock.deliver_reliable(&welcome_msg(7, req(), proto::AuthStatus::Ok));
+    let handle = mock.clone();
+    let mut client = ClientSession::with_parts(
+        cfg(Vec::new()),
+        Box::new(mock),
+        fake_decoder(0),
+        fake_renderer(),
+        clock32,
+    )
+    .expect("with_parts")
+    .with_clock64(clock64)
+    .with_probe_clock64(probe_clock64);
+    client.handshake().expect("handshake");
+
+    // 1) 探测泵在 clock64 = 5_000s 时发出的 ProbePing 必须携带 probe_clock64（2_000_000）而非 5_001_000_000。
+    client
+        .pump_probes(mono_us.load(Ordering::Acquire))
+        .expect("pump_probes initial");
+    mono_us.store(5_001_000_000, Ordering::Release);
+    probe_us.store(2_000_000, Ordering::Release);
+    media_us.store(2_000_000, Ordering::Release);
+    client
+        .pump_probes(mono_us.load(Ordering::Acquire))
+        .expect("pump_probes after 1s");
+    let pings: Vec<_> = handle
+        .reliable_sent()
+        .into_iter()
+        .filter_map(|raw| ControlMessage::decode(&raw).ok())
+        .filter_map(|m| match m {
+            ControlMessage::ProbePing {
+                sender_clock_us, ..
+            } => Some(sender_clock_us),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        pings.first().copied(),
+        Some(2_000_000),
+        "ProbePing 必须取跨端探测钟域，避免与媒体 32 位钟原点脱钩"
+    );
+
+    // 2) 在 >71.58 分钟断线后，重连退避必须正常推进，绝不卡死在 u32::MAX 饱和线。
+    client
+        .set_reconnect(ReconnectConfig {
+            backoff_initial: Duration::from_millis(500),
+            backoff_max: Duration::from_secs(2),
+            backoff_max_attempts: 2,
+            ..Default::default()
+        })
+        .expect("set_reconnect");
+    let dial_calls = Arc::new(AtomicU32::new(0));
+    let dial_calls_c = Arc::clone(&dial_calls);
+    client.set_connect_factory(Box::new(move || {
+        dial_calls_c.fetch_add(1, Ordering::SeqCst);
+        let mut next = MockTransport::new();
+        next.deliver_reliable(&welcome_with_flags(7, 1));
+        Ok(Box::new(next))
+    }));
+
+    let mut h = handle;
+    h.deliver(NetEvent::Disconnected {
+        reason: "drop past 71m".into(),
+    });
+    client
+        .tick(Duration::from_millis(0), Instant::now())
+        .expect("enter reconnecting");
+    assert_eq!(client.state(), SessionState::Reconnecting);
+
+    // 5_001_000_000 + 500_000 = 5_001_500_000 到点立即发起重连并恢复 Streaming。
+    mono_us.store(5_001_500_000, Ordering::Release);
+    assert_eq!(
+        client
+            .tick_reconnect(mono_us.load(Ordering::Acquire))
+            .expect("dial past u32::MAX"),
+        ReconnectOutcome::Connecting
+    );
+    assert_eq!(dial_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        client
+            .tick_reconnect(mono_us.load(Ordering::Acquire))
+            .expect("resume past u32::MAX"),
+        ReconnectOutcome::Resumed
+    );
+    assert_eq!(client.state(), SessionState::Streaming);
+}
+
+#[test]
+fn clock64_without_probe_clock64_keeps_probe_and_on_pong_domain_aligned() {
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let mono_us = Arc::new(AtomicU64::new(5_000_000_000));
+    let media_us = Arc::new(AtomicU32::new(1_000_000));
+    let clock32: SessionClock = {
+        let m = Arc::clone(&media_us);
+        Arc::new(move || m.load(Ordering::Acquire))
+    };
+    let clock64: crate::SessionClock64 = {
+        let m = Arc::clone(&mono_us);
+        Arc::new(move || m.load(Ordering::Acquire))
+    };
+
+    let mut mock = MockTransport::new();
+    mock.deliver_reliable(&welcome_msg(7, req(), proto::AuthStatus::Ok));
+    let handle = mock.clone();
+    // 刻意仅注入 clock64、不注入 probe_clock64：验证 ProbePing 与 on_pong 均落在 clock32 域而不混用 clock64。
+    let mut client = ClientSession::with_parts(
+        cfg(Vec::new()),
+        Box::new(mock),
+        fake_decoder(0),
+        fake_renderer(),
+        clock32,
+    )
+    .expect("with_parts")
+    .with_clock64(clock64);
+    client.handshake().expect("handshake");
+
+    client
+        .pump_probes(mono_us.load(Ordering::Acquire))
+        .expect("initial pump");
+    mono_us.store(5_001_000_000, Ordering::Release);
+    media_us.store(2_000_000, Ordering::Release);
+    client
+        .pump_probes(mono_us.load(Ordering::Acquire))
+        .expect("second pump emits ping");
+
+    let (probe_id, sent_t0) = handle
+        .reliable_sent()
+        .into_iter()
+        .filter_map(|raw| ControlMessage::decode(&raw).ok())
+        .find_map(|m| match m {
+            ControlMessage::ProbePing {
+                probe_id,
+                sender_clock_us,
+            } => Some((probe_id, sender_clock_us)),
+            _ => None,
+        })
+        .expect("must emit ProbePing");
+    assert_eq!(
+        sent_t0, 2_000_000,
+        "仅注入 clock64 时 ProbePing 必须对齐 probe_now_us_u64 (clock32 域)"
+    );
+
+    // 模拟 10ms RTT 回包，经公开 on_pong 喂入任意参数（如 clock64），RTT 必须精确为 10_000 µs 而非跨域畸变值。
+    mono_us.store(5_001_010_000, Ordering::Release);
+    media_us.store(2_010_000, Ordering::Release);
+    let pong = ControlMessage::ProbePong {
+        probe_id,
+        echoed_clock_us: sent_t0,
+        responder_clock_us: 2_005_000,
+    };
+    client.on_pong(&pong, mono_us.load(Ordering::Acquire));
+    let snap = client.probe_snapshot();
+    assert_eq!(snap.rtt_us_median, Some(10_000));
+    assert_eq!(snap.offset_us_median, Some(0));
+}

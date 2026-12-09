@@ -86,7 +86,8 @@ impl SessionLoopCtx<'_> {
                 anchor.reset_pending();
             }
             self.heartbeat_watchdog();
-            self.host.reset_activity_clock(u64::from((self.clock)()));
+            let mono_now = self.host.monotonic_now_us();
+            self.host.reset_activity_clock(mono_now);
             self.epoch_reanchored_in_detached = true;
         }
         if let Some(anchor) = self.clock_anchor {
@@ -101,7 +102,7 @@ impl SessionLoopCtx<'_> {
             }
             self.detached_caps_calibrated = true;
         }
-        let now_us = u64::from((self.clock)());
+        let now_us = self.host.monotonic_now_us();
         let detach_res = self.host.tick_detached(now_us);
         let factory_consumed_reanchor = self
             .clock_anchor
@@ -243,7 +244,8 @@ impl SessionLoopCtx<'_> {
             }
         }
         self.heartbeat_watchdog();
-        self.host.reset_activity_clock(u64::from((self.clock)()));
+        let mono_now = self.host.monotonic_now_us();
+        self.host.reset_activity_clock(mono_now);
         // M9：新控制端顶替旧会话时复位隐私幕布/被控端静音/虚拟屏、音频静音与全部会话级工具引擎，
         // 避免新客户端继承旧客户端的隐私/音频/虚拟屏状态、终端 PTY 或陈旧线帧。
         // `finalize_session` 已基于 `cfg.pipeline` 基线模板在主屏上启动新管线，

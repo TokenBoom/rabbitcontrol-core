@@ -29,7 +29,7 @@ impl ClientSession {
         data: &[u8],
         report: &mut ClientTickReport,
     ) -> Result<()> {
-        self.note_peer_rx(u64::from((self.clock)()));
+        self.note_peer_rx(self.now_us_u64());
         // 首行用 `rc_proto::peek_stream_id` 分流：
         // - `layer_id >= 1`（单应用窗口流）不受全屏 `media_paused` 门控，独立走 `window_streams`；
         // - `layer_id == 0`（全屏桌面流）受 `media_paused` 门控并走既有全屏路径。
@@ -41,7 +41,7 @@ impl ClientSession {
         }
         // T15（B4 分流）：探测块（首字节 0x09）→ 带宽估计器；截短/畸形 `RCV1` 首字节 0x52 → 全屏校验报错（S8）；其余丢弃。
         if data.first() == Some(&proto::TYPE_BW_PROBE_DATA) {
-            self.on_bw_datagram(data, u64::from((self.clock)()))?;
+            self.on_bw_datagram(data, self.now_us_u64())?;
             report.busy = true;
         } else if data.first() == Some(&MEDIA_DATAGRAM_FIRST_BYTE) {
             return self.handle_desktop_datagram(data, report);
@@ -219,7 +219,7 @@ impl ClientSession {
         }
         // T20 剪贴板泵（仅 Streaming 且非只读观看态；未启用时空操作、零开销）。
         if self.clipboard.is_some() && !self.is_watch_only() {
-            self.pump_clipboard(u64::from(now))?;
+            self.pump_clipboard(self.now_us_u64())?;
         }
         Ok(())
     }
@@ -384,7 +384,12 @@ impl ClientSession {
         self.pending_fast_probe = false;
         self.pending_fast_probe_since_us = None;
         self.probe = crate::probe::ProbeEngine::new();
-        self.watchdog.arm(u32::try_from(now_us).unwrap_or(u32::MAX));
+        let media_now = if self.clock64.is_some() {
+            (self.clock)()
+        } else {
+            u32::try_from(now_us).unwrap_or(u32::MAX)
+        };
+        self.watchdog.arm(media_now);
     }
 
     /// 内部辅助：尝试发送一条快速探测 `ProbePing`；仅底层 `send_reliable` 返回 `Ok(())` 时
@@ -392,10 +397,15 @@ impl ClientSession {
     /// 并锚定首次滞留时刻供黑洞兜底检测使用。
     pub(super) fn try_send_fast_probe(&mut self, now_us: u64) -> Result<()> {
         let probe_id = self.fast_probe_id_next;
+        let wire_clock_us = if self.probe_clock64.is_some() || self.clock64.is_some() {
+            self.probe_now_us_u64()
+        } else {
+            now_us
+        };
         let mut buf = Vec::new();
         ControlMessage::ProbePing {
             probe_id,
-            sender_clock_us: now_us,
+            sender_clock_us: wire_clock_us,
         }
         .encode(&mut buf);
         let Some(t) = self.transport.as_mut() else {
@@ -488,7 +498,8 @@ impl ClientSession {
         }
         if let Some(armed_us) = self.fast_probe_armed_at_us {
             let elapsed_us = elapsed_since_us(now_us, armed_us, CLIENT_FAST_PROBE_TIMEOUT_US);
-            let saturated_expired = now_us >= u64::from(u32::MAX)
+            let saturated_expired = self.clock64.is_none()
+                && now_us == u64::from(u32::MAX)
                 && self.fast_probe_armed_at_instant.is_some_and(|t| {
                     t.elapsed() >= Duration::from_micros(CLIENT_FAST_PROBE_TIMEOUT_US)
                 });
@@ -519,11 +530,16 @@ impl ClientSession {
                 }
             }
         }
+        let probe_now_us = if self.probe_clock64.is_some() || self.clock64.is_some() {
+            self.probe_now_us_u64()
+        } else {
+            now_us
+        };
         if self.pending_probe_ping.is_some() {
-            let _ = self.try_send_pending_probe_ping(now_us);
+            let _ = self.try_send_pending_probe_ping(probe_now_us);
         }
         if self.pending_probe_ping.is_none() {
-            if let Some(ping) = self.probe.pump(now_us) {
+            if let Some(ping) = self.probe.pump(probe_now_us) {
                 let probe_id = match ping {
                     ControlMessage::ProbePing { probe_id, .. } => Some(probe_id),
                     _ => None,
@@ -570,12 +586,18 @@ impl ClientSession {
     }
 
     /// 控制分发臂（0x06，T15）：ProbePong → [`crate::probe::ProbeEngine::on_pong`]
-    /// （now_us = 本端收到时刻，会话钟零扩展）。非 Pong 输入忽略。
+    /// （已注入 `clock64`/`probe_clock64` 时严格分离活跃看门狗与跨端探测钟域，未注入时沿用 `now_us`）。
     pub fn on_pong(&mut self, pong: &ControlMessage, now_us: u64) {
         if matches!(pong, ControlMessage::ProbePong { .. }) {
-            self.note_peer_rx(now_us);
+            let liveness_now = self.clock64.as_ref().map_or(now_us, |c| c());
+            self.note_peer_rx(liveness_now);
         }
-        self.probe.on_pong(pong, now_us);
+        let probe_now = if self.probe_clock64.is_some() || self.clock64.is_some() {
+            self.probe_now_us_u64()
+        } else {
+            now_us
+        };
+        self.probe.on_pong(pong, probe_now);
     }
 
     /// 刷新对端活跃时刻并清除连续未应答计数与快检武装态。
