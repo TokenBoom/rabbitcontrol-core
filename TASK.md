@@ -13,7 +13,7 @@
 | 语言 | **Rust**（已定，不再讨论） |
 | 被控端优先级 | **macOS 为 P0**，Windows 为 P1，Linux 为 P2 |
 | 核心命题 | 打赢 RustDesk 的**实际**帧率与延迟 |
-| 当前状态 | **2026-12-13 · Core 本机检查通过，原生 CI 与移动目标待验**。Core 默认与四线程各 2,005/2,005，Release 五库 1,375/1,375；macOS 默认 762/762、基准 806/806，Apple Media 105/105、Android Media 168/168。V1 在途上限与时钟边界通过。相对 v0.2.78 的 54 组模拟逐帧一致，双方 36 组超过原回环门槛。下游诊断 S3 为 103.65 FPS，S6 首帧 90.45 ms，S1 两轮仍有解码输出。详见 §12、§13。 |
+| 当前状态 | **2026-12-13 · [Core v0.2.79](https://github.com/TokenBoom/rabbitcontrol-core/releases/tag/v0.2.79) 已正式发布**。Core CI 7/7，本机 2,005/2,005，Ubuntu 2,004/2,004。Apple 和 Android 构建成功，9 个附件复核通过。此前联调 Apple Media 105/105、Android Media 168/168、macOS 默认 762/762、基准 806/806。会话 V1 与 ABI v2 不变。双机弱网、长稳和 macOS 体验指标仍待验收。详见 §12、§13。 |
 | 上次发版验收（受控工况） | **已发版（`core v0.2.25` / `apple-media v0.2.22` / `android-media 0.2.25` / `macos v0.2.23` 四仓全绿正式发布，双仓真机 A/B 与独立对抗评审全闭环，未提下游 Issue）**：100% 实证并根治 3K@120Hz 拖动窗口掉帧/飙丢包/不跟手与稳态掉帧三大问题（并实证后台窗口被任意前景应用遮挡掉 60Hz 属 macOS WindowServer 后台合成降频机制）——① `rc-net` / `rc-session`：`MIN_PACING_RATE_BPS 24→36 Mbps`、`Pacer` 稳态窗口扩至 `40ms`（`>=24M` 底限 `192 KiB`、`<24M` 窄带保 `64 KiB`、上限 `384 KiB`）、编码前背压收紧至 `12ms`（`48–96 KiB`）、`effective_coalesce_horizon` 降至 `12M` 彻底消除 Apple AVE 3K@120 硬件码率下限（`26–32 Mbps`）撞爆 Pacer 引发的 `5–10%` 假丢包与 IDR 风暴；② `Transport::notify_fec_recovered` + `FrameAssembler::drain_fec_recovered_headers()` 回填 `ArrivalTracker`，杜绝 FEC 已恢复分片 500ms 后过期计为假 NACK；③ `quinn` 升级为角色非对称 `transport_config_for_role`（Host→Controller 视频 `pkt=32 / ack_eliciting=8 / 5ms`，Controller→Host 输入 `pkt=3 / ack_eliciting=0 / 1ms / reorder=2`），叠加 `input_window=1ms` + `InputBatcher::has_pending()` 1ms poll 上限 + `HostSession::run` 1ms 休眠 + `HostSession::tick` `Some(vec![])` 置 `busy=true` + `ClientSession` `net_stats_cache` 10ms 节流与 `ControllerPipeline` 90Hz+ 3/3 对齐；④ `macos`：`rc-input-macos` 置 `CGEventSourceSetLocalEventsSuppressionInterval(0.0)`、补全 `MOUSE_EVENT_DELTA_X/Y`（整点量化防亚像素漂移）、贯通 `MOUSE_EVENT_NUMBER` 与拖拽 `CLICK_STATE`；`rc-platform-macos` 将真机 `CGEventPost` 卸载至 `QOS_CLASS_USER_INTERACTIVE` 非阻塞 `rc-input-inject` 线程（队尾 Move 合并、释放事件零丢弃）；`rc-encode-vt` 上浮码率与 `set_bitrate` 均避开 `in_flight>0` 同步排空（12 帧/100ms 兜底）；`rc-capture-macos` 撤除 `Sparse120Pacer` 60fps 限帧并对齐 `SCK_SURFACE_POOL_DEPTH=8`；`rc-ui` 前端 Stage 补齐 `user-select:none / touch-action:none`、`.sn-hud-wrap { pointer-events:none }`、`setPointerCapture`、`pointercancel`/`lostpointercapture`/`blur` 安全松键与 `2ms` 移动合批。真机 A/B：`D1` 洁净 6ms LAN 拖动从 `54–68fps / 5.3–10.0% loss / 36–37ms frm / pDrop=178–267 / 46 IDR` 提升至 **`120fps / 0.00% loss / 24.4ms frm / pDrop=0 / 0 IDR / 输入 3.6–4.2ms`**；`D2` 2.5% Wi-Fi 丢包从 `50–65fps / 9–14%` 提升至 **`64–99fps / 0.18–0.50%`**；`V1a`（`120fps / 0 drops`）与 `deep3`（`R4 16.36ms / R5 18.42ms`）零回退；四仓 CI & Release 全绿，详参 §12–§13 |
 | 你的第一个动作 | 读完 §1–§5，然后接 §8 的第一张任务卡 |
 
@@ -481,7 +481,9 @@ VideoToolbox `RealTime=true` + `EnableLowLatencyRateControl=true` 单段编码�
 
 | 指标 / 场景（所属仓库与配置） | 实测结果 | 门槛 / 结论 |
 |---|---|---|
-| Core 独立复核，Rust 1.100.1，macOS arm64 与交叉目标 x86_64 Linux GNU | 规范锁 v1.0.2 一致，Linux 目标 dev-cert 检查通过。rc-session 与 rc-client-core 默认特性 Release 各两份库，按 CI 检查开发私钥文本共 0 命中。另将正式 v0.2.78 与候选 B 逐帧比较，54 组共 145,800 帧和全部报告完全一致 | 本机检查通过。相同的 36 组固定延迟超限保留。缺 iOS SDK 和 Android NDK，移动目标与远端原生 CI 待验 |
+| Core v0.2.79（`8e45fe8`），macOS arm64 本机离线锁定依赖，GitHub Actions 原生及移动目标 | 本机 fmt、严格 Clippy、规范锁 v1.0.2、发布清单版本与自检通过。nextest 本机 2,005/2,005，Ubuntu 2,004/2,004，各另跳过既有 2 项。本机 18 个 crate 文档测试命令通过，实际 0 例 | [Core CI #169](https://github.com/TokenBoom/rabbitcontrol-core/actions/runs/49104618109) 7/7 通过，含 Linux、macOS、Windows、iOS、Android。Ubuntu 发布库开发私钥文本 0 命中 |
+| Core v0.2.79 正式发布，Apple Media `a8b89e9` 与 Android Media `50dbe06` | 两份平台清单均指向 `8e45fe8`。下载复核 9/9 个附件的大小与 SHA-256，校验 SHA256SUMS。Android 清单 ECDSA 签名通过，arm64 库 4 个 LOAD 段均为 16 KB 对齐。iOS 真机 arm64，模拟器 arm64 与 x86_64 | 双平台清单齐全，正式版于北京时间 2026-12-13 19:47:08 发布。附件核验通过 |
+| Core 独立复核，Rust 1.100.1，macOS arm64 与交叉目标 x86_64 Linux GNU | 规范锁 v1.0.2 一致，Linux 目标 dev-cert 检查通过。rc-session 与 rc-client-core 默认特性 Release 各两份库，按 CI 检查开发私钥文本共 0 命中。另将正式 v0.2.78 与候选 B 逐帧比较，54 组共 145,800 帧和全部报告完全一致 | 本机检查通过。相同的 36 组固定延迟超限保留。本机缺 iOS SDK 和 Android NDK，移动目标与远端原生 CI 已由本节首行的云端验证覆盖 |
 | Core 工作树（基于 `25247d5`），macOS arm64，Rust 1.100.1，离线锁定依赖 | Debug 全工作区 nextest 默认与 4 线程各 2,005/2,005，各跳过原有 2 项。Release 的 rc-sched、rc-pipeline、rc-net、rc-session、rc-client-core 库合计 1,375/1,375，另跑专项 78/78。fmt、文档测试、三目标严格 Clippy 成功 | 本机离线通过。Linux GNU 和 Windows MSVC 为 x86_64 交叉检查，未在这两个系统原生运行。Cargo 清单仍有历史未使用依赖告警 |
 | Core rc-loopback，Debug 假管线 128×128，单向每帧 64 B，60/120 FPS × RTT 0/20/80 ms × 丢失 0/1/3% × 3 种子，每组 30 秒 | A/B 各 54 组、145,800 帧，逐帧与报告字节一致。每版显示 144,075，随机丢失 1,725，未结 0。队列峰值 1，呈现间隔最大 49,998 µs | P50 分别 10/20/50 ms。原回环门槛 ≤18 ms，各档 18/18、0/18、0/18。只验证模拟回归，未覆盖双机 QUIC |
 | Core #57，V1 已受理请求，虚拟时钟，恢复、恢复后跟拍与真实丢失各 10 轮 | 原零次判定下 5/6，新判定及故障注入 7/7。恢复组 0/1/≥2 个额外 IDR 的分布为 0/10/0。540 和 620 ms 跟拍均为 P，至 800 ms 无二次请求。真丢帧 10/10 均在 505.001 ms 转发、514 ms 编码、519 ms 呈现 | 每次在途事件允许最多 1 个额外 IDR，恢复后重复为 0，真实丢失不延迟。未发和提前恢复路径仍要求 0。通过 |
@@ -630,6 +632,12 @@ VideoToolbox `RealTime=true` + `EnableLowLatencyRateControl=true` 单段编码�
 
 ## 13. 过程记录（近期）
 
+### 2026-12-13 · Core v0.2.79 正式发布
+
+- Core `a97737b` 汇总 #57、#58 的修复与回归，`8e45fe8` 同步更新 `Cargo.toml` 和 `Cargo.lock` 的工作区版本。确认 [Core CI](https://github.com/TokenBoom/rabbitcontrol-core/actions/runs/49104618109) 全部通过后，将不可变标签 `v0.2.79` 指向同一提交。会话协议 V1、移动 ABI v2 和规范锁 v1.0.2 保持不变。
+- [发布工作流](https://github.com/TokenBoom/rabbitcontrol-core/actions/runs/49104952487) 建立草稿并触发 [Android](https://github.com/TokenBoom/rabbitcontrol-android-media/actions/runs/49104973490) 与 [Apple](https://github.com/TokenBoom/rabbitcontrol-apple-media/actions/runs/49104973979) 构建。[首次核验](https://github.com/TokenBoom/rabbitcontrol-core/actions/runs/49105354302) 仅收到 Android 产物，继续保留草稿。两端回传后[最终核验](https://github.com/TokenBoom/rabbitcontrol-core/actions/runs/49105632192)通过并公开[正式版](https://github.com/TokenBoom/rabbitcontrol-core/releases/tag/v0.2.79)。随后独立复核全部附件、平台清单、签名、对齐与架构，结果见 §12。
+- 本次发布范围为 Core。上轮模拟中两版相同的 36 组超限仍保留，macOS S1、S3、S6 诊断及双机弱网和长稳体验单列，未据本次构建结果判为通过。
+
 ### 2026-12-13 · 发版前复核，V1、回绕、容量与平台联调
 
 - 按 Core `.github/workflows/ci.yml` 补验规范锁、Linux 目标 dev-cert 及默认特性发布库。为避免把本批前工作树当成正式版，另从 v0.2.78 提取基线，弃用未重编 rc-sched 的首份结果，重编所有本地回环依赖后比较逐帧时间与结局。macOS 下游体验问题单列，现有证据不支持归因到 Core。
@@ -641,7 +649,7 @@ VideoToolbox `RealTime=true` + `EnableLowLatencyRateControl=true` 单段编码�
 - Core `crates/rc-net/src/mtls.rs` 将显式选择 ring 的 30 处调用收口到唯一提供方函数。仅对函数内的弃用表达式豁免，保留 rustls 0.23.46/0.23.48 与现有证书校验。ring 缺少后量子密钥交换，后续迁移需单独作兼容验证。macOS `crates/rc-capture-macos/src/ffi/stream_handler.rs` 仅调整日志条件。`crates/rc-render-macos/tests/{curtain,bench_target}.rs` 仅对两个精确的 nextest 枚举参数组合无界面退出，错误参数仍返回 2。未提交本地依赖覆盖或更换标签。
 - macOS 真机经已授权的 `com.rabbitcontrol.localdev`，用 `scripts/macos-dev-run.sh check-cert` 与 `cli --release --features bench-metrics -- probe --json` 核实三项权限。相同入口跑 `loopback --backend real --resolution 1512x982 --fps 120 --duration 30s`，静态改为 60 FPS 并加 `--static-content`。用 `curtain --mode anim|static --fps 120|60` 覆盖主屏。另跑独立动画源与 `bench run --suite s3|s6|s1 --runs 1 --bench-target <本地探针>`。没有保存屏幕图像或修改系统权限。CPU 以每半秒左右采样进程累计时间估算，没有绑定到单帧时钟。
 - Core `crates/rc-loopback/src/lib.rs` 在创建 SCK 采集前取主机时钟原点，按完整一秒滑窗统计首次达标时刻，单凭报告不能从中分离首帧启动与后续供给。这里的队列峰值读取主机调度在途数；`report.rs` 对静态画面仍套用动态 FPS 和收敛条件。保留这两处原判定，另列实际编码数与时序，不以某个门槛单独替代发版验收。
-- macOS `crates/rc-cli/src/bench/runner/report_helpers.rs` 的 S1 统计使用解码成功数，S6 首帧缺少唯一输入关联，爬坡只查连续三个间隔。独立源已有不完整回报，S3 的源到上屏样本只覆盖部分呈现。暂不据此调整排队深度或丢帧策略。需要可交叉核对的编码完成、采集存活、源帧号、唤醒首输入和真实上屏时刻。仍缺双机 RTT 0/20/80 ms × 丢包 0/1/3% 对照、30 分钟冻结和 8 小时稳定性记录、正式标签与原生 CI 验证。
+- macOS `crates/rc-cli/src/bench/runner/report_helpers.rs` 的 S1 统计使用解码成功数，S6 首帧缺少唯一输入关联，爬坡只查连续三个间隔。独立源已有不完整回报，S3 的源到上屏样本只覆盖部分呈现。暂不据此调整排队深度或丢帧策略。需要可交叉核对的编码完成、采集存活、源帧号、唤醒首输入和真实上屏时刻。正式标签与原生 CI 已在本日发布记录中验证。仍缺双机 RTT 0/20/80 ms × 丢包 0/1/3% 对照、30 分钟冻结和 8 小时稳定性记录。
 
 ### 2026-12-13 · 第二阶段第三批，旧传输混合积压、回环测试与基准兼容
 
