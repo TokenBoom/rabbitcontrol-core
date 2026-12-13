@@ -13,7 +13,7 @@
 | 语言 | **Rust**（已定，不再讨论） |
 | 被控端优先级 | **macOS 为 P0**，Windows 为 P1，Linux 为 P2 |
 | 核心命题 | 打赢 RustDesk 的**实际**帧率与延迟 |
-| 当前状态 | **2026-12-13 · [Core v0.2.79](https://github.com/TokenBoom/rabbitcontrol-core/releases/tag/v0.2.79) 已正式发布**。Core CI 7/7，本机 2,005/2,005，Ubuntu 2,004/2,004。9 个附件复核通过。Apple Media 和 Android Media 主分支均已锁定 Core v0.2.79，本机分别通过 105/105、168/168，云端 CI 均通过。此前 macOS 联调默认 762/762、基准 806/806。会话 V1 与 ABI v2 不变。双机弱网、长稳和 macOS 体验指标仍待验收。详见 §12、§13。 |
+| 当前状态 | **2026-12-13 · [Core v0.2.79](https://github.com/TokenBoom/rabbitcontrol-core/releases/tag/v0.2.79) 已正式发布**。Core CI 7/7，本机 2,005/2,005，Ubuntu 2,004/2,004。9 个附件复核通过。Apple Media 和 Android Media 主分支均已锁定 Core v0.2.79，本机分别通过 105/105、168/168，云端 CI 均通过。此前 macOS 联调默认 762/762、基准 806/806。会话 V1 与 ABI v2 不变。四个客户端已分别建单跟踪升级，双机弱网、长稳和 macOS 体验指标仍待验收。详见 §12、§13。 |
 | 上次发版验收（受控工况） | **已发版（`core v0.2.25` / `apple-media v0.2.22` / `android-media 0.2.25` / `macos v0.2.23` 四仓全绿正式发布，双仓真机 A/B 与独立对抗评审全闭环，未提下游 Issue）**：100% 实证并根治 3K@120Hz 拖动窗口掉帧/飙丢包/不跟手与稳态掉帧三大问题（并实证后台窗口被任意前景应用遮挡掉 60Hz 属 macOS WindowServer 后台合成降频机制）——① `rc-net` / `rc-session`：`MIN_PACING_RATE_BPS 24→36 Mbps`、`Pacer` 稳态窗口扩至 `40ms`（`>=24M` 底限 `192 KiB`、`<24M` 窄带保 `64 KiB`、上限 `384 KiB`）、编码前背压收紧至 `12ms`（`48–96 KiB`）、`effective_coalesce_horizon` 降至 `12M` 彻底消除 Apple AVE 3K@120 硬件码率下限（`26–32 Mbps`）撞爆 Pacer 引发的 `5–10%` 假丢包与 IDR 风暴；② `Transport::notify_fec_recovered` + `FrameAssembler::drain_fec_recovered_headers()` 回填 `ArrivalTracker`，杜绝 FEC 已恢复分片 500ms 后过期计为假 NACK；③ `quinn` 升级为角色非对称 `transport_config_for_role`（Host→Controller 视频 `pkt=32 / ack_eliciting=8 / 5ms`，Controller→Host 输入 `pkt=3 / ack_eliciting=0 / 1ms / reorder=2`），叠加 `input_window=1ms` + `InputBatcher::has_pending()` 1ms poll 上限 + `HostSession::run` 1ms 休眠 + `HostSession::tick` `Some(vec![])` 置 `busy=true` + `ClientSession` `net_stats_cache` 10ms 节流与 `ControllerPipeline` 90Hz+ 3/3 对齐；④ `macos`：`rc-input-macos` 置 `CGEventSourceSetLocalEventsSuppressionInterval(0.0)`、补全 `MOUSE_EVENT_DELTA_X/Y`（整点量化防亚像素漂移）、贯通 `MOUSE_EVENT_NUMBER` 与拖拽 `CLICK_STATE`；`rc-platform-macos` 将真机 `CGEventPost` 卸载至 `QOS_CLASS_USER_INTERACTIVE` 非阻塞 `rc-input-inject` 线程（队尾 Move 合并、释放事件零丢弃）；`rc-encode-vt` 上浮码率与 `set_bitrate` 均避开 `in_flight>0` 同步排空（12 帧/100ms 兜底）；`rc-capture-macos` 撤除 `Sparse120Pacer` 60fps 限帧并对齐 `SCK_SURFACE_POOL_DEPTH=8`；`rc-ui` 前端 Stage 补齐 `user-select:none / touch-action:none`、`.sn-hud-wrap { pointer-events:none }`、`setPointerCapture`、`pointercancel`/`lostpointercapture`/`blur` 安全松键与 `2ms` 移动合批。真机 A/B：`D1` 洁净 6ms LAN 拖动从 `54–68fps / 5.3–10.0% loss / 36–37ms frm / pDrop=178–267 / 46 IDR` 提升至 **`120fps / 0.00% loss / 24.4ms frm / pDrop=0 / 0 IDR / 输入 3.6–4.2ms`**；`D2` 2.5% Wi-Fi 丢包从 `50–65fps / 9–14%` 提升至 **`64–99fps / 0.18–0.50%`**；`V1a`（`120fps / 0 drops`）与 `deep3`（`R4 16.36ms / R5 18.42ms`）零回退；四仓 CI & Release 全绿，详参 §12–§13 |
 | 你的第一个动作 | 读完 §1–§5，然后接 §8 的第一张任务卡 |
 
@@ -481,6 +481,7 @@ VideoToolbox `RealTime=true` + `EnableLowLatencyRateControl=true` 单段编码�
 
 | 指标 / 场景（所属仓库与配置） | 实测结果 | 门槛 / 结论 |
 |---|---|---|
+| Core v0.2.79 发布后，核对六个下游仓库主分支的默认取包脚本或 Cargo 依赖 | Apple Media 与 Android Media 已同步。Windows 默认 v0.2.76，macOS 和 Android 默认 v0.2.78，iOS 默认 v0.2.62 | 四个客户端均已建单并回读确认，升级与应用验收仍待完成，见 §13 |
 | Apple Media `7aec055` 与 Android Media `e5c6b68`，macOS arm64、Rust 1.100.1、锁定远端 Core v0.2.79，无本地依赖覆盖 | 两仓格式、脚本语法和严格 Clippy 通过。本机与云端 nextest 均为 Apple 105/105、Android 168/168，均无跳过。文档测试分别 1/1、0 例，命令成功。远端主分支各 17 个 Core 包全部解析到 `8e45fe8` | [Apple CI](https://github.com/TokenBoom/rabbitcontrol-apple-media/actions/runs/49108929841) 2/2，含 iOS 真机及模拟器目标检查。[Android CI](https://github.com/TokenBoom/rabbitcontrol-android-media/actions/runs/49108928283) 1/1，含 NDK arm64-v8a Release 编译及 4 个 LOAD 段的 16 KB 对齐检查 |
 | iOS 与 Android 应用取包脚本，独立空目录，显式指定 `RC_CORE_TAG=v0.2.79`，强制下载 | iOS XCFramework 摘要与解压校验通过，Android 签名、ABI v2、摘要与 ELF 对齐校验通过。两端下载摘要均与 Core 发布清单一致 | 2/2 取包通过。未重新发布应用，未验证设备安装 |
 | Core v0.2.79（`8e45fe8`），macOS arm64 本机离线锁定依赖，GitHub Actions 原生及移动目标 | 本机 fmt、严格 Clippy、规范锁 v1.0.2、发布清单版本与自检通过。nextest 本机 2,005/2,005，Ubuntu 2,004/2,004，各另跳过既有 2 项。本机 18 个 crate 文档测试命令通过，实际 0 例 | [Core CI #169](https://github.com/TokenBoom/rabbitcontrol-core/actions/runs/49104618109) 7/7 通过，含 Linux、macOS、Windows、iOS、Android。Ubuntu 发布库开发私钥文本 0 命中 |
@@ -633,6 +634,11 @@ VideoToolbox `RealTime=true` + `EnableLowLatencyRateControl=true` 单段编码�
 ---
 
 ## 13. 过程记录（近期）
+
+### 2026-12-13 · Core v0.2.79 下游升级跟踪
+
+- 发布时只在 Core 提交中引用了 #57、#58，遗漏客户端升级跟踪。核对六个下游仓库并查重后，补提 [Windows #41](https://github.com/TokenBoom/rabbitcontrol-win/issues/41)、[macOS #24](https://github.com/TokenBoom/rabbitcontrol-macos/issues/24)、[iOS #30](https://github.com/TokenBoom/rabbitcontrol-ios/issues/30) 和 [Android #65](https://github.com/TokenBoom/rabbitcontrol-android/issues/65)。提单时四项均为开放状态，已逐项核对正式版链接、适配范围及验收清单。
+- 两个媒体仓已完成主分支同步。macOS 的 `rc-decode-vt` 仍需配套的 Apple Media 正式标签，提单时最新标签 v0.2.71 仍依赖旧 Core。两个移动应用还需更新默认取包版本，分别验证首次构建与运行表现。
 
 ### 2026-12-13 · 同步两个媒体仓的 Core v0.2.79 依赖
 
