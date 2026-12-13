@@ -567,12 +567,11 @@ impl AuthHttpClient {
 
         let captured = Arc::new(Mutex::new(None));
         let verifier = Arc::new(TofuProbeCertVerifier {
-            supported_algs: rustls::crypto::ring::default_provider()
-                .signature_verification_algorithms,
+            supported_algs: rc_net::mtls::ring_crypto_provider().signature_verification_algorithms,
             captured: Arc::clone(&captured),
         });
         let tls_cfg =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            ClientConfig::builder_with_provider(Arc::new(rc_net::mtls::ring_crypto_provider()))
                 .with_safe_default_protocol_versions()
                 .map_err(|e| AuthClientError::Tls(format!("配置 TLS 协议版本失败：{e}")))?
                 .dangerous()

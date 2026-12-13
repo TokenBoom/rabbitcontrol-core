@@ -253,6 +253,11 @@ impl DeliveryTracker {
         }
     }
 
+    /// 已结案水位高于最后完整帧时，有更新的残帧被回收，不能证明参考链连续。
+    pub(crate) fn retired_through(&self, seq: FrameSeq) -> bool {
+        self.highest_retired == Some(seq.0)
+    }
+
     /// 最近一次完整帧（任意类型）。看门狗的数据源。
     pub fn last_complete(&self) -> Option<DeliveredFrame> {
         self.last_complete
@@ -487,6 +492,11 @@ pub struct IdrController {
     escalated_resend: bool,
     /// 最近完整到达的 IDR 帧（帧先到、ack 后到的关联查询用）。
     last_completed_idr: Option<DeliveredFrame>,
+    /// 首次看门狗请求被明确拒收，之后尚无任何发送获受理。不能靠是否可撤回推断。
+    watchdog_unaccepted: bool,
+    /// 仅用于尚未被传输受理的首次自动请求，记录已呈现帧及其管线代次。
+    /// 旧 ACK 无法确认这个请求。实际发送、其他请求或重试均作废撤回资格。
+    unsent_watchdog_baseline: Option<(FrameSeq, u32)>,
     /// 计数。
     stats: IdrStats,
 }
@@ -502,6 +512,8 @@ impl IdrController {
             reason: None,
             escalated_resend: false,
             last_completed_idr: None,
+            watchdog_unaccepted: false,
+            unsent_watchdog_baseline: None,
             stats: IdrStats::default(),
         }
     }
@@ -511,6 +523,7 @@ impl IdrController {
     pub fn request(&mut self, reason: IdrReason, now_us: u32) {
         // 时间不参与判定（只记意图）；参数保留以对齐契约签名。
         let _ = now_us;
+        self.unsent_watchdog_baseline = None;
         match self.state {
             IdrState::Idle => {
                 let replace = self
@@ -559,6 +572,10 @@ impl IdrController {
         now_us: u32,
         static_tail_completed: bool,
     ) {
+        // 当前请求还未进入传输队列，此时收到的确认一定属于别的轮次。
+        if self.watchdog_unaccepted {
+            return;
+        }
         match self.state {
             IdrState::InFlight { attempt, sent_at } => {
                 self.stats.acks_received += 1;
@@ -587,6 +604,7 @@ impl IdrController {
     /// 匹配且 is_idr 时闭环；同时记住最近完整到达的 IDR 帧供 on_ack 查询。
     pub fn on_frame_complete(&mut self, frame: DeliveredFrame) {
         if frame.is_idr {
+            self.unsent_watchdog_baseline = None;
             self.last_completed_idr = Some(frame);
         }
         if let IdrState::AwaitFrame { seq, .. } = self.state {
@@ -606,6 +624,7 @@ impl IdrController {
         if !frame.is_idr {
             return;
         }
+        self.unsent_watchdog_baseline = None;
         self.last_completed_idr = Some(frame);
         match self.state {
             IdrState::AwaitFrame { seq, .. } if frame.seq >= seq => {
@@ -623,6 +642,65 @@ impl IdrController {
     /// 当前是否正处于在途等待 `IdrAck` 或等待目标 IDR 帧到达状态（诊断用）。
     pub fn is_active(&self) -> bool {
         !matches!(self.state, IdrState::Idle)
+    }
+
+    /// 当前是否完全空闲且无待发/在途/被吞意图（仅内部首次未发看门狗撤回资格判定用）。
+    pub(crate) fn is_completely_idle(&self) -> bool {
+        matches!(self.state, IdrState::Idle)
+            && self.pending.is_none()
+            && self.swallowed.is_none()
+            && self.reason.is_none()
+            && !self.escalated_resend
+    }
+
+    /// 只有传输明确拒收首次请求时才登记。缺乏连续呈现证据时仅隔离旧 ACK。
+    pub(crate) fn block_first_watchdog(&mut self, baseline: Option<FrameSeq>, generation: u32) {
+        self.watchdog_unaccepted = true;
+        self.unsent_watchdog_baseline = baseline
+            .filter(|_| self.first_watchdog_only())
+            .map(|seq| (seq, generation));
+    }
+
+    /// 已受理、状态不再确定或连接销毁后，不再隔离 ACK。
+    pub(crate) fn finish_unsent_watchdog(&mut self) {
+        self.watchdog_unaccepted = false;
+        self.unsent_watchdog_baseline = None;
+    }
+
+    fn first_watchdog_only(&self) -> bool {
+        matches!(self.state, IdrState::InFlight { attempt: 1, .. })
+            && self.reason == Some(IdrReason::WatchdogStall)
+            && self.pending.is_none()
+            && self.swallowed.is_none()
+            && !self.escalated_resend
+    }
+
+    /// 作废未发出自动看门狗请求的撤回资格（实际发送、原因升级、直发或不确定状态时调用）。
+    pub(crate) fn clear_unsent_watchdog_baseline(&mut self) {
+        self.unsent_watchdog_baseline = None;
+    }
+
+    /// 若当前仍处于可撤回的首次自动看门狗 `InFlight(attempt=1)` 态（无升级、无其他原因），
+    /// 返回触发前记录的连续基线帧序号。
+    pub(crate) fn unsent_watchdog_baseline(&self) -> Option<(FrameSeq, u32)> {
+        self.unsent_watchdog_baseline
+            .filter(|_| self.first_watchdog_only())
+    }
+
+    /// 撤回尚未实际发出的首次自动看门狗 `InFlight(attempt=1)` 重试状态：
+    /// 回到 `Idle` 并清空本轮原因与标记，不伪造 `acks_received` 或 `resolved_by_idr`。
+    /// 仅当状态仍严格满足首次未发 `WatchdogStall` 资格且基线匹配时生效，返回是否成功撤回。
+    pub(crate) fn retract_unsent_watchdog(&mut self, expected_baseline: (FrameSeq, u32)) -> bool {
+        if self.unsent_watchdog_baseline() != Some(expected_baseline) {
+            return false;
+        }
+        self.state = IdrState::Idle;
+        self.pending = None;
+        self.swallowed = None;
+        self.reason = None;
+        self.escalated_resend = false;
+        self.finish_unsent_watchdog();
+        true
     }
 
     /// 每拍超时复核与**唯一发送出口**（`request` 只记意图，发送全部经此）。
@@ -682,6 +760,7 @@ impl IdrController {
 
     /// 唯一发送路径：转入 InFlight 并计数。
     fn send(&mut self, reason: IdrReason, now_us: u32, attempt: u8) -> Option<SendIdrRequest> {
+        self.unsent_watchdog_baseline = None;
         self.stats.requests_sent += 1;
         self.stats.requests_by_reason[reason as usize] += 1;
         self.reason = Some(reason);
@@ -698,6 +777,7 @@ impl IdrController {
         self.swallowed = None;
         self.reason = None;
         self.escalated_resend = false;
+        self.finish_unsent_watchdog();
         self.stats.resolved_by_idr += 1;
     }
 }

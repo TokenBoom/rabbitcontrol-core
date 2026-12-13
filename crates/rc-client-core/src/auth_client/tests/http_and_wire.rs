@@ -37,7 +37,7 @@ fn https_probe_tofu_chunked_and_fingerprint_pinning_work() {
     let did = "604928235";
     let (ca_pem, ca_fp, srv_der, srv_pk8, _) = make_test_pki(uid, did);
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rc_net::mtls::ring_crypto_provider());
     let tls_cfg = Arc::new(
         rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()

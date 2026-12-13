@@ -92,6 +92,10 @@ pub struct ProbeEngine {
     pending: std::collections::VecDeque<(u32, u64)>,
     /// 样本窗口（最近 `PROBE_MEDIAN_WINDOW` 个，FIFO）。
     samples: std::collections::VecDeque<ProbeSample>,
+    /// 缓存的窗口 RTT 中位数（微秒；仅在 `!self.samples.is_empty()` 时有效）。
+    cached_rtt_us_median: u64,
+    /// 缓存的窗口时钟偏移中位数（微秒；仅在 `!self.samples.is_empty()` 时有效）。
+    cached_offset_us_median: i64,
     /// 上次发出 ProbePing 的时刻（None = 尚未发过，从首次 pump 起算）。
     last_ping_us: Option<u64>,
     pings_sent: u64,
@@ -127,6 +131,8 @@ impl ProbeEngine {
             next_id: 1,
             pending: std::collections::VecDeque::new(),
             samples: std::collections::VecDeque::new(),
+            cached_rtt_us_median: 0,
+            cached_offset_us_median: 0,
             last_ping_us: None,
             pings_sent: 0,
             pongs_received: 0,
@@ -200,6 +206,9 @@ impl ProbeEngine {
         while self.samples.len() > PROBE_MEDIAN_WINDOW {
             self.samples.pop_front();
         }
+        self.cached_rtt_us_median = median_u64(self.samples.iter().map(|s| &s.rtt_us)).unwrap_or(0);
+        self.cached_offset_us_median =
+            median_i64(self.samples.iter().map(|s| &s.offset_us)).unwrap_or(0);
         Some(sample)
     }
 
@@ -207,8 +216,10 @@ impl ProbeEngine {
     /// offset）。无样本返回 None——报告侧必须把 None 当「无数据」，
     /// 不是当 0（B3）。换算结果按 0 饱和（会话 µs 轴从 0 起）。
     pub fn to_local_us(&self, remote_us: u64) -> Option<u64> {
-        let offsets: Vec<i64> = self.samples.iter().map(|s| s.offset_us).collect();
-        let off = median_i64(&offsets)?;
+        if self.samples.is_empty() {
+            return None;
+        }
+        let off = self.cached_offset_us_median;
         let local = i64::try_from(remote_us)
             .unwrap_or(i64::MAX)
             .saturating_sub(off)
@@ -237,15 +248,16 @@ impl ProbeEngine {
     pub fn reset_rtt_samples(&mut self) {
         self.samples.clear();
         self.pending.clear();
+        self.cached_rtt_us_median = 0;
+        self.cached_offset_us_median = 0;
     }
 
     /// 统计快照（中位数取当前窗口）。
     pub fn stats(&self) -> ProbeStats {
-        let rtts: Vec<u64> = self.samples.iter().map(|s| s.rtt_us).collect();
-        let offsets: Vec<i64> = self.samples.iter().map(|s| s.offset_us).collect();
+        let has_samples = !self.samples.is_empty();
         ProbeStats {
-            rtt_us_median: median_u64(&rtts),
-            offset_us_median: median_i64(&offsets),
+            rtt_us_median: has_samples.then_some(self.cached_rtt_us_median),
+            offset_us_median: has_samples.then_some(self.cached_offset_us_median),
             pings_sent: self.pings_sent,
             pongs_received: self.pongs_received,
             probes_lost: self.probes_lost,
@@ -488,40 +500,53 @@ pub fn initial_bitrate_from(estimate_bps: Option<u64>, host_cap_bps: u32) -> Opt
     Some(scaled.clamp(INITIAL_BITRATE_MIN_BPS, cap) as u32)
 }
 
-/// u64 中位数（偶数个取中间两数均值向下取整；空 = None）。
-fn median_u64(v: &[u64]) -> Option<u64> {
-    if v.is_empty() {
+/// 固定上界栈排序中位数（空 = None）。
+///
+/// 仅接受内部已知上界（≤ [`PROBE_MEDIAN_WINDOW`]）的有界样本输入：每个值仅
+/// 拷贝一次入栈数组并就地排序，零堆分配；超界直接断言失败，禁止静默截断。
+fn median_window<'a, T: Copy + Ord + Default + 'a>(
+    values: impl IntoIterator<Item = &'a T>,
+    midpoint: impl FnOnce(T, T) -> T,
+) -> Option<T> {
+    let mut buf = [T::default(); PROBE_MEDIAN_WINDOW];
+    let mut n = 0;
+    for &value in values {
+        assert!(
+            n < PROBE_MEDIAN_WINDOW,
+            "probe median window exceeds {PROBE_MEDIAN_WINDOW} samples"
+        );
+        buf[n] = value;
+        n += 1;
+    }
+    if n == 0 {
         return None;
     }
-    let mut s = v.to_vec();
+    let s = &mut buf[..n];
     s.sort_unstable();
-    let n = s.len();
     Some(if n % 2 == 1 {
         s[n / 2]
     } else {
-        (s[n / 2 - 1] + s[n / 2]) / 2
+        midpoint(s[n / 2 - 1], s[n / 2])
     })
+}
+
+/// u64 中位数（偶数个取中间两数均值向下取整；空 = None）。
+///
+/// 复用 [`median_window`] 在固定栈数组上排序，零堆分配；偶数窗经
+/// [`u64::midpoint`] 取向下均值，避免大样本相加溢出。
+fn median_u64<'a>(values: impl IntoIterator<Item = &'a u64>) -> Option<u64> {
+    median_window(values, u64::midpoint)
 }
 
 /// i64 中位数（同 [`median_u64`]；空 = None）。
 ///
-/// 偶数窗均值经 i128 中转（修复卡 C-2，发现 2）：裸加 `(a+b)/2` 在
-/// 两样本都近 [`i64::MAX`] 时溢出（debug panic / release 回绕）。时钟
-/// 偏移样本是 i64 且可为负，位技巧 `a/2+b/2+(a&b&1)` 在负数截断除法
-/// 语义下不成立（如 a=b=-3 时算出 -1 而非 -3），故用加宽中转——语义
-/// 与旧实现的无溢出区间完全一致（截断除法）。
-fn median_i64(v: &[i64]) -> Option<i64> {
-    if v.is_empty() {
-        return None;
-    }
-    let mut s = v.to_vec();
-    s.sort_unstable();
-    let n = s.len();
-    Some(if n % 2 == 1 {
-        s[n / 2]
-    } else {
-        ((i128::from(s[n / 2 - 1]) + i128::from(s[n / 2])) / 2) as i64
-    })
+/// 复用 [`median_window`] 在固定栈数组上排序，零堆分配。偶数窗均值经 i128
+/// 中转（修复卡 C-2，发现 2）：裸加 `(a+b)/2` 在两样本都近 [`i64::MAX`] 时
+/// 溢出（debug panic / release 回绕）。时钟偏移样本是 i64 且可为负，位技巧
+/// `a/2+b/2+(a&b&1)` 在负数截断除法语义下不成立（如 a=b=-3 时算出 -1 而非
+/// -3），故用加宽中转——语义与旧实现的无溢出区间完全一致（截断除法）。
+fn median_i64<'a>(values: impl IntoIterator<Item = &'a i64>) -> Option<i64> {
+    median_window(values, |a, b| ((i128::from(a) + i128::from(b)) / 2) as i64)
 }
 
 // ─────────────────────────────────────────────────────────────────

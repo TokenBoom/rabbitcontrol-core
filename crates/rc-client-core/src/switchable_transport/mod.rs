@@ -186,6 +186,10 @@ impl Transport for SwitchableTransport {
         self.active.tx_queued_bytes()
     }
 
+    fn tx_queued_bytes_and_idr(&self) -> Option<(usize, usize)> {
+        self.active.tx_queued_bytes_and_idr()
+    }
+
     fn tx_queued_bytes_for_stream(&self, layer_id: u8) -> usize {
         self.active.tx_queued_bytes_for_stream(layer_id)
     }

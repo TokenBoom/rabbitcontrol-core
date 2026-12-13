@@ -23,6 +23,7 @@
 //! （[`HostPipeline::set_clock`]），不信任后端内部时钟。未注入时钟时
 //! 退化为 `now_us`（分段退化为 0，诚实可解释）。
 
+mod cap_mailbox;
 mod diag;
 mod encode_loop;
 
@@ -32,6 +33,7 @@ pub use diag::{HostComputeBweSnapshot, HostPipelineDiagSnapshot, HostPipelineOpt
 
 use crate::window::SharedWake;
 use crate::{select_all, select_window_encoder, DiffMode, PipelineConfig};
+use cap_mailbox::{CapMailbox, CapMsg, PopPolicy};
 use diag::{
     effective_host_target_latency_us as compute_target_latency_us, join_with_timeout,
     ThreadExitSignal,
@@ -39,8 +41,7 @@ use diag::{
 #[cfg(test)]
 use encode_loop::run_pipelined_encode_loop_with_idr;
 use encode_loop::{
-    signal_wake, spawn_capture_thread, spawn_encode_thread, CapCmd, CapMailbox, CapMsg, EncCmd,
-    EncodeDone, EncodeReq,
+    signal_wake, spawn_capture_thread, spawn_encode_thread, CapCmd, EncCmd, EncodeDone, EncodeReq,
 };
 use rc_capture::{
     CaptureBackend, CaptureDiagCounters, CaptureDiagSnapshot, CapturedFrame, FrameTexture,
@@ -52,7 +53,9 @@ use rc_net::fec_adapter::FecSender;
 use rc_proto::{
     split_frame_with_wire_seq_and_stream, HeaderFlags, MediaHeader, DESKTOP_STREAM_ID, HEADER_LEN,
 };
-use rc_sched::{Decision, DropReason, Scheduler, SchedulerConfig, SchedulerStats};
+use rc_sched::{
+    is_frame_deadline_expired, Decision, DropReason, Scheduler, SchedulerConfig, SchedulerStats,
+};
 use rc_trace::{Mark, Outcome, TraceCollector};
 use rc_types::{Error, FrameKind, Result, Timestamp};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -141,8 +144,11 @@ pub struct HostPipeline {
     /// 实际编码产出并送上网络的连续 16 位线缆帧序号（静屏重复帧与编码前调度丢帧不递增）。
     next_wire_seq: u16,
     /// 传输层待发队列背压标志（由会话层每拍按 `Pacer` 排队字节刷新）：
-    /// 为 `true` 时在编码前直接丢弃非 IDR 普通 P 帧，避免已编码 P 帧进 Pacer 后被淘汰导致参考链断裂与 IDR 级联风暴。
+    /// 为 `true` 时在编码前让路非 IDR 普通 P 帧，避免已编码 P 帧进 Pacer 后被淘汰导致参考链断裂与 IDR 级联风暴。
     tx_queue_congested: bool,
+    /// 本流当前背压是否由在途 IDR 排空引起（本流在途 IDR，或共享 live RTT 队列因外流 IDR 占用越过全局门槛；
+    /// 仅 `tx_queue_congested && tx_idr_backpressure` 时在 `CapMailbox.latest_frame` 单槽原地留存安全且未超期的最新普通画面）。
+    tx_idr_backpressure: bool,
     /// 因传输层队列背压在编码前丢弃的非 IDR 帧数（并入 [`Self::sched_stats`]，保持与 `trace.summary()` 口径一致）。
     tx_backpressure_drops: u64,
     /// 采集层跨线程无锁诊断计数器（构造期捕获，运动热路径零锁开销）。
@@ -399,6 +405,7 @@ impl HostPipeline {
             last_dirty_rects: Vec::new(),
             next_wire_seq: 0,
             tx_queue_congested: false,
+            tx_idr_backpressure: false,
             tx_backpressure_drops: 0,
             capture_diag,
             enc_done_ok: 0,
@@ -637,11 +644,32 @@ impl HostPipeline {
         // 用最新 `now_us` 先收 `enc_done` 再收下一帧，既保持微秒级交接又防止无节流
         // 假采集在 `Condvar` 瞬时唤醒下把单次 `tick` 锁死在循环内。
         let mut saw_frame = false;
-        while let (Some(msg), freed_frame_slot) = self.cap_mailbox.pop_next() {
-            if freed_frame_slot {
-                // 交接槽已腾出空位，立即唤醒背压等待中的采集线程。
+        let cap_stopping = self.cap_stop.load(Ordering::Acquire);
+        let budget_us = self.sched.config().target_latency_us;
+        let max_in_flight = self.sched.config().max_in_flight;
+        loop {
+            let submit_idr = (self.no_idr_yet && self.idr_in_flight.is_none()) || self.pending_idr;
+            let hold_allowed_base = !self.pre_encoded_passthrough && !submit_idr && !cap_stopping;
+            let outcome = self.cap_mailbox.pop_next_with_policy(PopPolicy {
+                now_us,
+                target_latency_us: budget_us,
+                allow_hold_idr_bp: hold_allowed_base
+                    && self.tx_queue_congested
+                    && self.tx_idr_backpressure,
+                allow_hold_quota_if_already_held: hold_allowed_base
+                    && !self.tx_queue_congested
+                    && self.sched.in_flight_len() >= max_in_flight,
+            });
+            if let Some(evicted_ts) = outcome.idr_bp_evicted_ts {
+                self.record_tx_backpressure_drop(evicted_ts, now_us);
+            }
+            if outcome.wake_producer {
+                // 交接槽已腾出空位或刚授予阻塞采集源一次性覆写许可，立即唤醒等待中的采集线程。
                 signal_wake(&self.cap_space);
             }
+            let Some(msg) = outcome.msg else {
+                break;
+            };
             match msg {
                 CapMsg::Invalidated(reason) => {
                     self.capture_invalidation = Some(reason);
@@ -692,7 +720,9 @@ impl HostPipeline {
                 CapMsg::Frame(frame, dirty_rects) => {
                     saw_frame = true;
                     self.last_dirty_rects = dirty_rects;
-                    if let Some(dgs) = self.process_frame(*frame, now_us)? {
+                    if let Some(dgs) =
+                        self.process_frame(*frame, outcome.popped_was_held, now_us)?
+                    {
                         out.extend(dgs);
                     }
                     break;
@@ -836,8 +866,36 @@ impl HostPipeline {
 
     /// 更新传输层待发队列背压状态（供会话层在 `Pacer` 排队超出稳态预算时于编码前让路非 IDR 帧，
     /// 保持 H.264/HEVC 参考链 100% 完整，杜绝编码后 Pacer 淘汰引发的级联 IDR 风暴）。
+    ///
+    /// 本接口保持既有普通背压直接丢弃与统计语义；若背压由在途 IDR 排空引起并需启用单槽尾帧留存，
+    /// 请调用 [`Self::set_tx_queue_backpressure`]。
     pub fn set_tx_queue_congested(&mut self, congested: bool) {
+        self.set_tx_queue_backpressure(congested, false);
+    }
+
+    /// 更新传输层待发队列背压状态，并显式标明本次背压是否由在途 IDR 排空引起
+    /// （本流在途 IDR，或共享 live RTT 队列因外流 IDR 占用越过全局门槛）。
+    ///
+    /// 仅当 `congested && idr_backpressure` 为真时在 `CapMailbox` 单槽原地留存安全且未超期
+    /// 的最新普通非重复画面；普通非 IDR 拥塞仍沿用编码前直接丢弃与统计语义。
+    pub fn set_tx_queue_backpressure(&mut self, congested: bool, idr_backpressure: bool) {
         self.tx_queue_congested = congested;
+        let next_idr_bp = congested && idr_backpressure;
+        if self.tx_idr_backpressure != next_idr_bp {
+            self.tx_idr_backpressure = next_idr_bp;
+            self.cap_mailbox.set_tx_idr_backpressure(next_idr_bp);
+        }
+    }
+
+    /// 进入 `Detached` 时取消本连接的 IDR 留存和一次性覆写许可。
+    /// 刷新停机还会排空普通帧，必须保留原队列拥塞判断。恢复后的首轮会重新读取新连接的队列。
+    /// - 仅取消留存周期（含 `Inherited` / `EncodeQuota`）内的旧帧并在锁外释放、唤醒阻塞生产者；
+    /// - 保留无留存普通单槽、控制队列及已发生的 `pending_idr_bp_evicted_ts` 单次结算，不计为 TX 背压丢包。
+    pub fn cancel_tx_backpressure_hold(&mut self) {
+        self.tx_idr_backpressure = false;
+        if self.cap_mailbox.cancel_backpressure_hold() {
+            signal_wake(&self.cap_space);
+        }
     }
 
     /// 动态更新自适应 FEC 观测丢包率（`0.0..=1.0`，非有限值按 `0.0` 处理）。
@@ -1034,11 +1092,26 @@ impl HostPipeline {
                 all_joined = false;
             }
         }
+        self.cap_mailbox.clear_latest_frame();
         all_joined
     }
 
+    fn record_tx_backpressure_drop(&mut self, capture_ts: Timestamp, now_us: u32) {
+        self.tx_backpressure_drops = self.tx_backpressure_drops.saturating_add(1);
+        let seq = self.alloc_frame_seq();
+        let f = self.trace.begin(seq);
+        f.mark(Mark::Captured, capture_ts);
+        f.mark(Mark::Diffed, Timestamp(now_us));
+        f.finish(Outcome::DroppedBudget);
+    }
+
     /// 处理一帧采集数据：diff → 调度 →（Encode 决策时）提交编码线程。
-    fn process_frame(&mut self, frame: CapturedFrame, now_us: u32) -> Result<Option<Vec<Vec<u8>>>> {
+    fn process_frame(
+        &mut self,
+        frame: CapturedFrame,
+        was_held: bool,
+        now_us: u32,
+    ) -> Result<Option<Vec<Vec<u8>>>> {
         if self.first_capture.is_none() {
             self.first_capture = Some(std::time::Instant::now());
         }
@@ -1052,15 +1125,22 @@ impl HostPipeline {
             && !frame.is_repeat
             && self.tx_queue_congested
         {
-            self.tx_backpressure_drops = self.tx_backpressure_drops.saturating_add(1);
-            let seq = self.alloc_frame_seq();
-            let f = self.trace.begin(seq);
-            f.mark(Mark::Captured, frame.timestamp);
-            f.mark(Mark::Diffed, Timestamp(now_us));
-            f.finish(Outcome::DroppedBudget);
+            self.record_tx_backpressure_drop(frame.timestamp, now_us);
             return Ok(None);
         }
-        let is_repeat = self.judge_repeat(&frame);
+        // 仅对曾经留存且已超期的帧跳过软件差分，防止过期留存内容推进 `TileDiff` 参考导致下一帧误判重复；
+        // 与 `rc-sched` R2 共用 [`is_frame_deadline_expired`] 统一裁决，
+        // 丢弃统计、trace 记账与 IDR 粘滞全部仍经由下方 `sched.on_captured` 单一路径执行。
+        let budget_us = self.sched.config().target_latency_us;
+        let held_expired = was_held
+            && !self.pre_encoded_passthrough
+            && !frame.is_repeat
+            && is_frame_deadline_expired(frame.timestamp, now_us, budget_us);
+        let is_repeat = if held_expired {
+            false
+        } else {
+            self.judge_repeat(&frame)
+        };
         let seq = self.alloc_frame_seq();
         {
             // 坑 3：Captured 打内容变化时刻，不是采集返回时刻。
@@ -1075,8 +1155,8 @@ impl HostPipeline {
             FrameKind::P
         };
 
-        // 预编码透传模式下编码耗时已付清，跳过 22ms 编码前 `DropReason::Stale` 丢弃（避免误撕参考链），
-        // trace 与输出包头仍保留真实 `frame.timestamp`，且零触碰 `rc-sched` 既有红线实现。
+        // 预编码透传模式下编码耗时已付清，以 `now_us` 送入调度器跳过编码前 `DropReason::Stale` 丢弃
+        // （避免误撕参考链），trace 与输出包头仍保留真实 `frame.timestamp`。
         let sched_capture_ts = if self.pre_encoded_passthrough {
             Timestamp(now_us)
         } else {

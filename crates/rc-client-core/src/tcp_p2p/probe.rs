@@ -133,7 +133,7 @@ pub fn build_tcp_probe_tls_config(ca_cert_pem: &str) -> Result<Arc<ClientConfig>
             )
         })?;
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rc_net::mtls::ring_crypto_provider());
     let cfg = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| {

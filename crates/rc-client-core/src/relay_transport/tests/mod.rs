@@ -380,7 +380,7 @@ pub(crate) fn build_mock_mtls_relay_server_config(
     }
     let client_verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(root_store),
-        Arc::new(rustls::crypto::ring::default_provider()),
+        Arc::new(rc_net::mtls::ring_crypto_provider()),
     )
     .build()
     .unwrap();
@@ -388,14 +388,13 @@ pub(crate) fn build_mock_mtls_relay_server_config(
     let key = rustls_pemfile::private_key(&mut srv_key_pem.as_bytes())
         .unwrap()
         .unwrap();
-    let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap()
-    .with_client_cert_verifier(client_verifier)
-    .with_single_cert(certs, key)
-    .unwrap();
+    let cfg =
+        rustls::ServerConfig::builder_with_provider(Arc::new(rc_net::mtls::ring_crypto_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_client_cert_verifier(client_verifier)
+            .with_single_cert(certs, key)
+            .unwrap();
     Arc::new(cfg)
 }
 

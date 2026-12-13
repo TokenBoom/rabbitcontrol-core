@@ -301,7 +301,7 @@ pub(crate) fn server_tls_config() -> Arc<rustls::ServerConfig> {
             .unwrap();
         Arc::new(
             rustls::ServerConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
+                rc_net::mtls::ring_crypto_provider(),
             ))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
@@ -327,7 +327,7 @@ pub(crate) fn mtls_relay_server_config() -> Arc<rustls::ServerConfig> {
     }
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(root_store),
-        Arc::new(rustls::crypto::ring::default_provider()),
+        Arc::new(rc_net::mtls::ring_crypto_provider()),
     )
     .build()
     .unwrap();
@@ -336,14 +336,12 @@ pub(crate) fn mtls_relay_server_config() -> Arc<rustls::ServerConfig> {
         .unwrap()
         .unwrap();
     Arc::new(
-        rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_client_cert_verifier(verifier)
-        .with_single_cert(certs, key)
-        .unwrap(),
+        rustls::ServerConfig::builder_with_provider(Arc::new(rc_net::mtls::ring_crypto_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(certs, key)
+            .unwrap(),
     )
 }
 

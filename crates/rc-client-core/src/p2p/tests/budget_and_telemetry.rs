@@ -905,8 +905,6 @@ fn aux_loop_2d_cursor_makes_progress_under_1_token_per_tick_multi_dest() {
         .unwrap_or_else(|e| e.into_inner());
     let rx_a = UdpSocket::bind("127.0.0.1:0").unwrap();
     let rx_b = UdpSocket::bind("127.0.0.1:0").unwrap();
-    rx_a.set_nonblocking(true).unwrap();
-    rx_b.set_nonblocking(true).unwrap();
     let dest_a = rx_a.local_addr().unwrap();
     let dest_b = rx_b.local_addr().unwrap();
     let targets = [dest_a, dest_b];
@@ -967,14 +965,32 @@ fn aux_loop_2d_cursor_makes_progress_under_1_token_per_tick_multi_dest() {
     let mut seen_a = HashSet::new();
     let mut seen_b = HashSet::new();
     let mut buf = [0u8; 256];
-    while let Ok((_, from)) = rx_a.recv_from(&mut buf) {
-        if aux_ports.contains(&from.port()) {
-            seen_a.insert(from.port());
-        }
-    }
-    while let Ok((_, from)) = rx_b.recv_from(&mut buf) {
-        if aux_ports.contains(&from.port()) {
-            seen_b.insert(from.port());
+    // 虚拟时间已走完 20 拍，回环包可能还没送达。两端共用一个收包期限，
+    // 只等本轮辅助口的实际数据报，不追加发送，也不把超时当成进展。
+    let deadline = Instant::now() + Duration::from_secs(1);
+    for (rx, seen) in [(&rx_a, &mut seen_a), (&rx_b, &mut seen_b)] {
+        while seen.len() < 3 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            rx.set_read_timeout(Some(remaining)).unwrap();
+            match rx.recv_from(&mut buf) {
+                Ok((_, from)) if from.ip().is_loopback() && aux_ports.contains(&from.port()) => {
+                    seen.insert(from.port());
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break
+                }
+                Err(e) => panic!("loopback recv_from failed: {e}"),
+            }
         }
     }
     assert!(
@@ -1434,122 +1450,12 @@ fn two_wave_birthday_aux_pre_wave4_keepalive_preserves_packet_budget_for_wave4()
     );
 }
 
+#[path = "loopback_delivery.rs"]
+mod loopback_delivery;
+
 #[test]
 fn two_wave_cone_scan_preopens_at_150ms_and_throttles_base_keepalive() {
-    let sink_base_socks: Vec<UdpSocket> = (0..4)
-        .map(|_| {
-            let s = UdpSocket::bind("127.0.0.1:0").unwrap();
-            s.set_nonblocking(true).unwrap();
-            s
-        })
-        .collect();
-    let sink_scan = UdpSocket::bind("127.0.0.1:0").unwrap();
-    sink_scan.set_nonblocking(true).unwrap();
-    let base_addrs: Vec<SocketAddr> = sink_base_socks
-        .iter()
-        .map(|s| s.local_addr().unwrap())
-        .collect();
-    let scan_addr = sink_scan.local_addr().unwrap();
-
-    let w1 = vec![scan_addr; 64];
-    let w2 = vec![scan_addr; 64];
-    let strategy = PunchStrategy::TwoWaveConeScan {
-        wave1_targets: w1.clone(),
-        wave2_targets: w2,
-    };
-    let cfg = PunchBudgetConfig::birthday_asymmetric();
-    let budget = Arc::new(SharedPunchRateBudget::new(cfg));
-    let cancel = AtomicBool::new(false);
-    let punch_start = Instant::now();
-    let candidates = P2pCandidates {
-        session_id: "sess-cone-preopen".to_string(),
-        peer_public_addr: Some(base_addrs[0].to_string()),
-        ..Default::default()
-    };
-    let ctx = PunchLoopCtx {
-        role: P2pRole::Host,
-        expected_role: P2pRole::Client,
-        candidates: &candidates,
-        punch_secret: TEST_PUNCH_SECRET,
-        targets: &base_addrs,
-        socket_is_ipv6: false,
-        has_ipv4: true,
-        strategy: &strategy,
-        timeout: P2P_ONLY_PUNCH_TIMEOUT,
-        punch_start,
-        deadline: punch_start + P2P_ONLY_PUNCH_TIMEOUT,
-        p2b_start_at: punch_start + PHASE2A_END,
-        p2b_swap_at: None,
-        budget: Arc::clone(&budget),
-        budget_cfg: cfg,
-        cancel: &cancel,
-    };
-    let mut state = init_punch_loop_state(&ctx, P2P_ONLY_PUNCH_TIMEOUT, PunchTelemetry::default());
-    let main_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-    main_sock.set_nonblocking(true).unwrap();
-    let auth = PunchAuthMode::from_secret(P2pRole::Host, &candidates.session_id, TEST_PUNCH_SECRET);
-    let mut buf = [0u8; 256];
-
-    // t = 0..149ms：尚未预开洞（留 5 拍给 4 个基线目标；故意消费掉接近 20 包 Phase 1 预算）
-    let mut now = punch_start;
-    for _ in 0..5 {
-        advance_punch_phase(&ctx, &mut state, now);
-        assert!(state.scan_targets.is_empty());
-        crate::p2p::punch_loop::send_probe_tick(&main_sock, &auth, &ctx, &mut state, now);
-        now += Duration::from_millis(31);
-    }
-    for s in &sink_base_socks {
-        while s.recv_from(&mut buf).is_ok() {}
-    }
-
-    // t = 155ms..340ms（仍在 PHASE1_DURATION=350ms 之前）：
-    // 即使 4 个基线目标已耗尽 Phase 1 原始 19 包预算，TwoWaveConeScan 必须切入 phase2a_max_pps=320 实际预开 >= 40 个洞口！
-    now = punch_start + CONE_SCAN_PREOPEN_DELAY + Duration::from_millis(5);
-    advance_punch_phase(&ctx, &mut state, now);
-    assert_eq!(state.scan_targets, w1);
-    assert_eq!(state.telemetry.phase_reached, "p2a");
-    for _ in 0..6 {
-        crate::p2p::punch_loop::send_probe_tick(&main_sock, &auth, &ctx, &mut state, now);
-        now += Duration::from_millis(31);
-    }
-    let mut preopen_scan_rx = 0usize;
-    while sink_scan.recv_from(&mut buf).is_ok() {
-        preopen_scan_rx += 1;
-    }
-    assert!(
-        preopen_scan_rx >= 40,
-        "TwoWaveConeScan must actively pre-open >= 40 pinholes during 150..350ms even with 4 base targets, got {preopen_scan_rx}"
-    );
-    for s in &sink_base_socks {
-        while s.recv_from(&mut buf).is_ok() {}
-    }
-
-    // 活跃扫描期内连续 16 拍仅触发 1 轮基线保活（4 目标 × 1 轮 = 4 包），其余预算全用于预开洞
-    state.send_tick_count = 0;
-    state.last_send = None;
-    now = punch_start + Duration::from_millis(400);
-    for _ in 0..16 {
-        crate::p2p::punch_loop::send_probe_tick(&main_sock, &auth, &ctx, &mut state, now);
-        now += Duration::from_millis(32);
-    }
-    let mut base_rx = 0usize;
-    for s in &sink_base_socks {
-        while s.recv_from(&mut buf).is_ok() {
-            base_rx += 1;
-        }
-    }
-    let mut scan_rx = 0usize;
-    while sink_scan.recv_from(&mut buf).is_ok() {
-        scan_rx += 1;
-    }
-    assert_eq!(
-        base_rx, 4,
-        "TwoWaveConeScan active scan must send 4 base targets only once per 16 ticks, got {base_rx}"
-    );
-    assert!(
-        scan_rx >= 100,
-        "Phase 2a @ 320 pps must drive fast Cone pre-opening, got scan_rx={scan_rx}"
-    );
+    loopback_delivery::verify_two_wave_delivery();
 }
 
 #[test]

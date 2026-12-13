@@ -31,6 +31,10 @@ use crate::fec_adapter::{
     ValidatedParityMeta, FEC_GROUP_STALE_US, MAX_ENTRIES_PER_GROUP_ID, MAX_FEC_TRACKED_GROUPS,
 };
 
+mod packet;
+pub use packet::ParsedDatagram;
+use packet::SlotPayload;
+
 /// **默认并发帧数 = 2**（对应架构文档 Q3）。不要改成 8 或更大。
 /// 队列越深 = 用户看到的画面越旧。RustDesk 用 120 帧，代价是 2 秒延迟。
 pub const DEFAULT_MAX_CONCURRENT_FRAMES: usize = 2;
@@ -117,11 +121,12 @@ struct PartialFrame {
 }
 
 impl PartialFrame {
-    fn new(header: &MediaHeader, payload: &[u8], now_us: u32, stores_wire: bool) -> Self {
+    fn new(header: &MediaHeader, payload: SlotPayload<'_>, now_us: u32, stores_wire: bool) -> Self {
         let cnt = header.packet_cnt as usize;
         let idx = header.packet_idx as usize;
+        let payload_len = payload.payload_slice().len();
         let mut slots = vec![None; cnt];
-        slots[idx] = Some(encode_slot_bytes(header, payload, stores_wire));
+        slots[idx] = Some(payload.into_slot_bytes(header, stores_wire));
         let contiguous_prefix = if idx == 0 { 1 } else { 0 };
         Self {
             kind: kind_of(header),
@@ -132,7 +137,7 @@ impl PartialFrame {
             encode_done_ts: header.encode_done_ts,
             packet_cnt: header.packet_cnt,
             slots,
-            total_bytes: payload.len(),
+            total_bytes: payload_len,
             received: 1,
             first_seen_us: now_us,
             last_seen_us: now_us,
@@ -142,13 +147,20 @@ impl PartialFrame {
         }
     }
 
-    fn insert_slot(&mut self, idx: usize, header: &MediaHeader, payload: &[u8], now_us: u32) {
+    fn insert_slot(
+        &mut self,
+        idx: usize,
+        header: &MediaHeader,
+        payload: SlotPayload<'_>,
+        now_us: u32,
+    ) {
         if idx >= self.slots.len() || self.slots[idx].is_some() {
             return;
         }
+        let payload_len = payload.payload_slice().len();
         let had_gap = self.highest_idx_seen > self.contiguous_prefix;
-        self.slots[idx] = Some(encode_slot_bytes(header, payload, self.stores_wire));
-        self.total_bytes = self.total_bytes.saturating_add(payload.len());
+        self.slots[idx] = Some(payload.into_slot_bytes(header, self.stores_wire));
+        self.total_bytes = self.total_bytes.saturating_add(payload_len);
         self.received += 1;
         self.last_seen_us = now_us;
         let idx_u16 = idx as u16;
@@ -386,9 +398,17 @@ impl FrameAssembler {
         header: &MediaHeader,
         payload: &[u8],
     ) -> Result<(Option<AssembledFrame>, EvictedFrames)> {
+        self.push_evicting_inner(header, payload.into())
+    }
+
+    fn push_evicting_inner(
+        &mut self,
+        header: &MediaHeader,
+        payload: SlotPayload<'_>,
+    ) -> Result<(Option<AssembledFrame>, EvictedFrames)> {
         if header.flags.is_parity() {
             if self.fec_enabled {
-                self.observe_parity(header, payload);
+                self.observe_parity(header, payload.payload_slice());
             }
             return Ok((None, Vec::new()));
         }
@@ -434,7 +454,7 @@ impl FrameAssembler {
                 codec: codec_of(header),
                 capture_ts: header.capture_ts,
                 encode_done_ts: header.encode_done_ts,
-                data: payload.to_vec(),
+                data: payload.payload_slice().to_vec(),
             };
             let delivered = self.complete_assembled_frame(seq, frame, &mut evicted);
             return Ok((delivered, evicted));
@@ -1013,7 +1033,7 @@ impl FrameAssembler {
             return None;
         }
         if let Some(f) = self.frames.get_mut(&seq) {
-            f.insert_slot(idx, header, payload, self.last_now_us);
+            f.insert_slot(idx, header, payload.into(), self.last_now_us);
             if f.received == f.packet_cnt {
                 let f = self.frames.remove(&seq).expect("just borrowed");
                 let frame = self.build_frame(seq, f);
@@ -1041,7 +1061,7 @@ impl FrameAssembler {
                 data: payload.to_vec(),
             });
         }
-        let f = PartialFrame::new(header, payload, self.last_now_us, self.fec_enabled);
+        let f = PartialFrame::new(header, payload.into(), self.last_now_us, self.fec_enabled);
         self.frames.insert(seq, f);
         None
     }
@@ -1065,7 +1085,7 @@ impl FrameAssembler {
         }
 
         if let Some(f) = self.frames.get_mut(&seq) {
-            f.insert_slot(idx, header, payload, self.last_now_us);
+            f.insert_slot(idx, header, payload.into(), self.last_now_us);
             // 重复分片不计入 received，不会提前触发交付。
             if f.received == f.packet_cnt {
                 let f = self.frames.remove(&seq).expect("just borrowed");
@@ -1096,7 +1116,7 @@ impl FrameAssembler {
             let delivered = self.complete_assembled_frame(seq, frame, &mut evicted);
             return (delivered, evicted);
         }
-        let f = PartialFrame::new(header, payload, self.last_now_us, self.fec_enabled);
+        let f = PartialFrame::new(header, payload.into(), self.last_now_us, self.fec_enabled);
         self.frames.insert(seq, f);
         (None, evicted)
     }
@@ -1125,19 +1145,6 @@ impl FrameAssembler {
             data,
         }
     }
-}
-
-/// 按槽位存储模式编码单分片缓冲：`stores_wire == true` 时拼接 32B 包头 + 负载，否则仅拷负载。
-fn encode_slot_bytes(header: &MediaHeader, payload: &[u8], stores_wire: bool) -> Vec<u8> {
-    if !stores_wire {
-        return payload.to_vec();
-    }
-    let mut wire = Vec::with_capacity(HEADER_LEN + payload.len());
-    let mut head = [0u8; HEADER_LEN];
-    header.write(&mut head);
-    wire.extend_from_slice(&head);
-    wire.extend_from_slice(payload);
-    wire
 }
 
 /// 从包头标志取帧类型。
@@ -1169,3 +1176,6 @@ impl std::fmt::Debug for FrameAssembler {
 #[cfg(test)]
 #[path = "reassemble_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod p1_3_owned_reassembly;

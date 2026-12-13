@@ -20,11 +20,14 @@ use codec_swap::{
     read_clock, SwapStatus,
 };
 use rc_decode::{DecodeOutput, Decoder};
-use rc_net::reassemble::{AssembledFrame, FrameAssembler, DEFAULT_MAX_CONCURRENT_FRAMES};
+use rc_net::reassemble::{
+    AssembledFrame, FrameAssembler, ParsedDatagram, DEFAULT_MAX_CONCURRENT_FRAMES,
+};
 use rc_proto::{MediaHeader, HEADER_LEN};
 use rc_render::{RenderDiagCounters, RenderDiagSnapshot, Renderer};
 use rc_trace::{Mark, Outcome, TraceCollector};
 use rc_types::{Error, FrameKind, FrameSeq, Resolution, Result, Timestamp};
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -540,10 +543,20 @@ impl ControllerPipeline {
         Ok(presented_now)
     }
 
+    /// 消费已拥有的数据报并投入管线（与 [`Self::push_datagram`] 语义等价，合格独占多片缓冲零复制入槽）。
+    pub fn push_datagram_owned(&mut self, data: Vec<u8>, now_us: u32) -> Result<bool> {
+        self.push_datagram_inner(Cow::Owned(data), now_us)
+    }
+
     /// 投入一个收到的数据报。返回 `Ok(true)` 表示有新帧上屏。
     pub fn push_datagram(&mut self, data: &[u8], now_us: u32) -> Result<bool> {
+        self.push_datagram_inner(Cow::Borrowed(data), now_us)
+    }
+
+    fn push_datagram_inner(&mut self, data: Cow<'_, [u8]>, now_us: u32) -> Result<bool> {
         let mut presented_now = self.drain_async_completions()?;
-        let (header, payload) = MediaHeader::parse_datagram(data)?;
+        let parsed = ParsedDatagram::parse(data)?;
+        let header = *parsed.header();
         let Some(_frame_codec) = header.flags.codec() else {
             return Err(Error::Protocol {
                 offset: 26,
@@ -584,7 +597,7 @@ impl ControllerPipeline {
             }
         }
 
-        let (direct_frame, evicted) = self.assembler.push_evicting(&header, payload)?;
+        let (direct_frame, evicted) = self.assembler.push_parsed_evicting(parsed)?;
         for (ev_seq, ev_ts) in evicted {
             self.asm_evict_cap = self.asm_evict_cap.saturating_add(1);
             self.mark_lost(ev_seq, ev_ts);

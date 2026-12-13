@@ -1018,3 +1018,9 @@ fn still_refine_blocks_oversized_grid_tile_and_qoi_allocation_amplification() {
         Err(StillRefineError::DimensionsTooLarge)
     );
 }
+
+#[path = "p0_2_snapshot_base.rs"]
+mod p0_2_snapshot_base;
+
+#[path = "desktop_state_tests.rs"]
+mod desktop_state_tests;

@@ -422,3 +422,6 @@ fn stale_idr_requests_keyframe_marker() {
         other => panic!("expected Drop, got {other:?}"),
     }
 }
+
+#[path = "expiry_tests.rs"]
+mod expiry_tests;

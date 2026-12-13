@@ -30,6 +30,26 @@
 
 use rc_types::{FrameKind, FrameSeq, Timestamp};
 
+/// 已用时间达到延迟预算时丢帧。调度器与采集邮箱共用同一边界。
+///
+/// 正向时间差保留长时间静止后的真实帧龄。仅当当前读数小于采集时刻时，
+/// 才用半环区分短距离回绕和跨线程采样造成的时间戳略微超前。
+/// 跨回绕的帧龄须小于半环（约 35.8 分钟），零预算总是过期。
+pub fn is_frame_deadline_expired(
+    capture_ts: Timestamp,
+    now_us: u32,
+    target_latency_us: u32,
+) -> bool {
+    if target_latency_us == 0 {
+        return true;
+    }
+    if now_us >= capture_ts.0 {
+        return (now_us - capture_ts.0) >= target_latency_us;
+    }
+    let elapsed_us = now_us.wrapping_sub(capture_ts.0);
+    elapsed_us < (1 << 31) && elapsed_us >= target_latency_us
+}
+
 /// 调度器配置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchedulerConfig {
@@ -92,7 +112,10 @@ pub enum Decision {
     Encode {
         /// 帧序号
         seq: FrameSeq,
-        /// 该帧的截止时间（编码完成必须在此之前，否则调用方应放弃）
+        /// 该帧的截止时间（编码完成必须在此之前，否则调用方应放弃）。
+        ///
+        /// VT/MF 按截止时间饱和减去采集时间换算编码预算，故此处仍用饱和加法。
+        /// 帧龄和过期判定见 [`is_frame_deadline_expired`]。
         deadline_us: u32,
     },
     /// 丢弃，并说明原因。
@@ -262,8 +285,9 @@ impl Scheduler {
         // R2: 超期（编码前丢弃，未进入编码器，双方已有参考帧完全无损）。
         // 仅当被丢弃的帧本身是 IDR（`!kind.is_droppable()`）时粘住关键帧请求；
         // 普通 P 帧编码前过期不伤参考链，绝不因此追加昂贵 IDR。
-        let deadline_us = capture_ts.0.saturating_add(self.cfg.target_latency_us);
-        if now_us >= deadline_us {
+        // 统一使用 `is_frame_deadline_expired` 按已流逝时间判定，避免 `saturating_add`
+        // 在时钟接近 `u32::MAX` 时把新鲜帧误判超期、或在回绕到 0 后放行已超期旧帧。
+        if is_frame_deadline_expired(capture_ts, now_us, self.cfg.target_latency_us) {
             self.stats.dropped_stale += 1;
             let needs_keyframe = !kind.is_droppable();
             return Decision::Drop {
@@ -286,6 +310,7 @@ impl Scheduler {
             };
         }
 
+        let deadline_us = capture_ts.0.saturating_add(self.cfg.target_latency_us);
         self.in_flight.push(InFlight { seq, deadline_us });
         self.stats.encoded += 1;
 

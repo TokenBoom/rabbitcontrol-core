@@ -116,7 +116,7 @@ pub(super) fn verify_captured_tls_against_ca(
     ca_cert_pem: &str,
 ) -> Result<(), AuthClientError> {
     let roots = build_root_store(ca_cert_pem)?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rc_net::mtls::ring_crypto_provider());
     let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
         .build()
         .map_err(|e| AuthClientError::Tls(format!("构造 WebPkiServerVerifier 失败：{e}")))?;
@@ -159,7 +159,7 @@ pub(super) fn build_anchored_tls_config(
     ca_cert_pem: &str,
 ) -> Result<ClientConfig, AuthClientError> {
     let roots = build_root_store(ca_cert_pem)?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rc_net::mtls::ring_crypto_provider());
     ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| AuthClientError::Tls(format!("配置 TLS 协议版本失败：{e}")))?

@@ -460,3 +460,6 @@ fn reset_rtt_samples_clears_stale_window_and_preserves_monotonic_counters() {
     assert_eq!(e.stats().rtt_us_median, Some(50_000));
     assert_eq!(e.stats().pongs_received, 2);
 }
+
+#[path = "p1_2_probe_equivalence.rs"]
+mod p1_2_probe_equivalence;

@@ -125,18 +125,17 @@ impl SessionLoopCtx<'_> {
             self.still_snapshot_retry_after = None;
         }
         let cur_encoded_frames = self.host.encoded_frame_count();
-        let frame_activity =
-            cur_encoded_frames != self.still_last_encoded_frame_count || r.datagrams_sent > 0;
-        if frame_activity {
+        let submitted = cur_encoded_frames != self.still_last_encoded_frame_count;
+        let published = self.host.desktop_batch_seq();
+        if submitted || published.is_some() {
             self.still_last_encoded_frame_count = cur_encoded_frames;
             self.still_snapshot_retry_after = None;
-            let seq = self
-                .host
-                .last_sent_frame_seq()
-                .unwrap_or(cur_encoded_frames)
-                .max(cur_encoded_frames);
-            self.still_refine
-                .on_dynamic_frame(now_ms, seq, self.host.last_dirty_rects());
+            self.still_refine.on_desktop_tick(
+                now_ms,
+                submitted.then(|| self.host.last_dirty_rects()),
+                published,
+                self.host.has_pipeline() && self.host.pipeline().has_pending_encodes(),
+            );
         }
         if r.datagrams_sent > 0 {
             self.still_window_sent_dgrams = self
@@ -774,7 +773,11 @@ impl SessionLoopCtx<'_> {
             || still_idr_paused
             || self.host.transport_reliable_tx_queued_len() >= 2
             || self.host.transport_tx_queued_bytes() > 32 * 1024;
-        if !self.host.is_media_paused() && !still_stream_busy && self.pending_display_tx.is_empty()
+        if !self.host.is_media_paused()
+            && self.host.has_pipeline()
+            && !self.host.pipeline().has_pending_encodes()
+            && !still_stream_busy
+            && self.pending_display_tx.is_empty()
         {
             let now_ms =
                 u64::try_from(self.session_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);

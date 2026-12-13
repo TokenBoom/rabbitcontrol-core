@@ -600,9 +600,11 @@ fn host_window_stream_send_failure_requests_recovery_idr() {
                     let mode = self.drop_mode.load(Ordering::Acquire);
                     // 故意让第 2 帧（首个 P 帧）发送返回 Ok(0)，第 4 帧发送返回 Err。
                     if idx == 1 && mode == 1 {
+                        assert!(!h.is_idr(), "Ok(0) 必须注入到 P 帧");
                         return Ok(0);
                     }
                     if idx == 3 && mode == 2 {
+                        assert!(!h.is_idr(), "Err 必须注入到 P 帧");
                         return Err(Error::Network(
                             "simulated window datagram send failure".into(),
                         ));
@@ -686,28 +688,16 @@ fn host_window_stream_send_failure_requests_recovery_idr() {
 
     /// 按需逐帧放行的确定性采集替身（消除异步采集/编码流水线竞态，确保每次发送失败后下一帧即受 `request_idr` 控制）。
     struct GatedCapture {
-        permits: Arc<AtomicUsize>,
+        permits: std::sync::mpsc::Receiver<u32>,
         seq: u64,
-        clock: Arc<AtomicU32>,
         resolution: Resolution,
     }
 
     impl CaptureBackend for GatedCapture {
         fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>> {
-            let cur = self.permits.load(Ordering::Acquire);
-            if cur == 0 {
-                if !timeout.is_zero() {
-                    std::thread::sleep(timeout.min(Duration::from_millis(1)));
-                }
+            let Ok(capture_us) = self.permits.recv_timeout(timeout) else {
                 return Ok(None);
-            }
-            if self
-                .permits
-                .compare_exchange(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
-                return Ok(None);
-            }
+            };
             self.seq += 1;
             let fill = (self.seq & 0xFF) as u8;
             let cpu = CpuFrame {
@@ -719,7 +709,7 @@ fn host_window_stream_send_failure_requests_recovery_idr() {
             };
             Ok(Some(CapturedFrame {
                 seq: CaptureSeq(self.seq),
-                timestamp: Timestamp(self.clock.load(Ordering::Relaxed)),
+                timestamp: Timestamp(capture_us),
                 texture: FrameTexture::Cpu(cpu),
                 dirty: None,
                 is_repeat: false,
@@ -745,14 +735,13 @@ fn host_window_stream_send_failure_requests_recovery_idr() {
         }
     }
 
-    let permits = Arc::new(AtomicUsize::new(0));
+    let (permit_tx, permits) = std::sync::mpsc::channel();
     let sid = host
         .open_window_stream_with_encoder(
             WindowStreamConfig::new(901, res),
             Box::new(GatedCapture {
-                permits: Arc::clone(&permits),
+                permits,
                 seq: 0,
-                clock: Arc::clone(&clock),
                 resolution: res,
             }),
             make_fake_encoder(res, 256),
@@ -769,12 +758,15 @@ fn host_window_stream_send_failure_requests_recovery_idr() {
         if expected_seen == 4 {
             drop_mode.store(2, Ordering::Release);
         }
-        permits.fetch_add(1, Ordering::AcqRel);
+        // 每帧只推进一次虚拟时间。异步线程等待不应消耗 22 ms 的帧龄预算。
+        let capture_us = clock.fetch_add(16_000, Ordering::Relaxed) + 16_000;
+        permit_tx.send(capture_us).expect("window capture active");
         let deadline = Instant::now() + Duration::from_secs(2);
         while win_frames_seen.load(Ordering::Acquire) < expected_seen && Instant::now() < deadline {
-            clock.fetch_add(16_000, Ordering::Relaxed);
-            let _ = host.tick(Duration::from_millis(2));
-            std::thread::sleep(Duration::from_millis(1));
+            host.tick(Duration::ZERO).expect("host tick");
+            if win_frames_seen.load(Ordering::Acquire) < expected_seen {
+                host.wait_media_event(deadline.saturating_duration_since(Instant::now()));
+            }
         }
         assert_eq!(
             win_frames_seen.load(Ordering::Acquire),

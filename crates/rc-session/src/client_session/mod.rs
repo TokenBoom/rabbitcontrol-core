@@ -29,6 +29,7 @@ mod control;
 mod handshake;
 mod media_and_probes;
 mod reconnect;
+mod unsent_watchdog;
 mod window_streams;
 
 pub use window_streams::{ClientWindowStreamStats, WindowEncodedFrame, WindowFrameSink};
@@ -799,7 +800,7 @@ impl ClientSession {
                     self.early_events_dropped += 1;
                 }
                 NetEvent::Datagram(data) => {
-                    if let Err(e) = self.handle_datagram_event(&data, &mut report) {
+                    if let Err(e) = self.handle_datagram_event(data, &mut report) {
                         dirty = true;
                         first_err.get_or_insert(e);
                         break;

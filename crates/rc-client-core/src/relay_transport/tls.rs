@@ -219,7 +219,7 @@ pub(super) fn parse_relay_server_name(
 }
 
 pub(super) fn build_outer_relay_client_config(mtls: &RelayMtlsConfig) -> Result<ClientConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rc_net::mtls::ring_crypto_provider());
     let roots = build_root_cert_store(&mtls.ca_cert_pem)?;
     let identity = Identity::from_pem(&mtls.client_cert_pem, &mtls.client_key_pem)?;
     ClientConfig::builder_with_provider(provider)
@@ -243,7 +243,7 @@ pub(super) fn build_outer_relay_client_config(mtls: &RelayMtlsConfig) -> Result<
 
 pub(super) fn build_e2ee_server_config(bundle: &SessionMtlsBundle) -> Result<ServerConfig> {
     let mtls = bundle.to_quic_mtls_config().map_err(Error::InvalidConfig)?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rc_net::mtls::ring_crypto_provider());
     let mut roots = RootCertStore::empty();
     for c in &mtls.ca_certs {
         roots
@@ -282,7 +282,7 @@ pub(super) fn build_e2ee_client_config(
     let server_name = ServerName::try_from(format!("device-{peer_did}.rc.internal"))
         .map_err(|e| Error::InvalidConfig(format!("e2ee server name: {e}")))?;
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rc_net::mtls::ring_crypto_provider());
     let mut roots = RootCertStore::empty();
     for c in &mtls.ca_certs {
         roots

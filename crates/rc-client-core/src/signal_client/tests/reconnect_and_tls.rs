@@ -256,13 +256,11 @@ fn dial_tcp_and_signal_stop_interrupt_promptly_without_waiting_on_writer_lock() 
     let stream = TcpStream::connect(addr).unwrap();
     let shutdown_clone = stream.try_clone().unwrap();
     let dummy_tls_cfg = Arc::new(
-        rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_root_certificates(rustls::RootCertStore::empty())
-        .with_no_client_auth(),
+        rustls::ClientConfig::builder_with_provider(Arc::new(rc_net::mtls::ring_crypto_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth(),
     );
     let dummy_tls_conn = rustls::ClientConnection::new(
         dummy_tls_cfg,
@@ -399,14 +397,12 @@ fn tls13_signal_reconnect_fetches_rotated_token_and_handles_assist_status_owner_
         .unwrap()
         .unwrap();
     let tls_server_cfg = Arc::new(
-        rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .unwrap(),
+        rustls::ServerConfig::builder_with_provider(Arc::new(rc_net::mtls::ring_crypto_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap(),
     );
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

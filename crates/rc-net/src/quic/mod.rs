@@ -952,6 +952,11 @@ impl Transport for QuicTransport {
         self.shared.pacer.lock().expect("pacer").queued_bytes()
     }
 
+    fn tx_queued_bytes_and_idr(&self) -> Option<(usize, usize)> {
+        let p = self.shared.pacer.lock().expect("pacer");
+        Some((p.queued_bytes(), p.queued_idr_bytes()))
+    }
+
     fn tx_queued_bytes_for_stream(&self, layer_id: u8) -> usize {
         self.shared
             .pacer

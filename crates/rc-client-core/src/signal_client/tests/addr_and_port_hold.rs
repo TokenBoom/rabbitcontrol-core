@@ -985,6 +985,36 @@ fn slot_port_hold_drop_sends_rcsp_refresh_after_rebinding_probe_socket() {
 
 #[test]
 fn aux_pair_burst_uses_anonymous_device_id_to_avoid_overwriting_primary_mapping() {
+    run_aux_pair_burst(false);
+}
+
+#[test]
+fn aux_pair_burst_ignores_unrelated_local_packet_before_fourth_echo() {
+    run_aux_pair_burst(true);
+}
+
+fn run_aux_pair_burst(with_noise: bool) {
+    fn recv_rcsp(sock: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(io::Error::new(ErrorKind::TimedOut, "rcsp recv timeout"));
+            }
+            sock.set_read_timeout(Some(rem))?;
+            let (n, from) = match sock.recv_from(buf) {
+                Ok(pkt) => pkt,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            if !buf[..n].starts_with(UDP_PROBE_MAGIC) {
+                continue;
+            }
+            assert!(n >= UDP_PROBE_LEN, "truncated RCSP datagram: {n} bytes");
+            return Ok((n, from));
+        }
+    }
+
     let primary_srv = UdpSocket::bind("127.0.0.1:0").unwrap();
     let alt_srv = UdpSocket::bind("127.0.0.1:0").unwrap();
     primary_srv
@@ -1002,27 +1032,34 @@ fn aux_pair_burst_uses_anonymous_device_id_to_avoid_overwriting_primary_mapping(
         let mut p_seen: Vec<Vec<u8>> = Vec::new();
         let mut buf = [0u8; 128];
         // 1) m1 on primary
-        if let Ok((n, from)) = p_echo.recv_from(&mut buf) {
+        if let Ok((n, from)) = recv_rcsp(&p_echo, &mut buf) {
             p_seen.push(buf[..n].to_vec());
             let nonce: [u8; 8] = buf[14..22].try_into().unwrap();
             let ans = build_test_rcsa(SocketAddr::from(([223, 160, 134, 187], 62679)), nonce);
             let _ = p_echo.send_to(&ans, from);
         }
         // 2) m2 on alt (different port -> triggers probe_aux_pair_burst)
-        if let Ok((n, from)) = a_echo.recv_from(&mut buf) {
+        if let Ok((n, from)) = recv_rcsp(&a_echo, &mut buf) {
             let _ = n;
             let nonce: [u8; 8] = buf[14..22].try_into().unwrap();
             let ans = build_test_rcsa(SocketAddr::from(([223, 160, 134, 187], 20980)), nonce);
+            if with_noise {
+                // m4 尚未发出，队首只需确认有非 RCSP 干扰，其他并行用例的无关包也可能先到。
+                let noise = [0x41; 32];
+                assert_eq!(a_echo.send_to(&noise, alt_addr).unwrap(), noise.len());
+                let (len, _) = a_echo.peek_from(&mut buf).unwrap();
+                assert!(!buf[..len].starts_with(UDP_PROBE_MAGIC));
+            }
             let _ = a_echo.send_to(&ans, from);
         }
         // 3) m3 on primary + m4 on alt from temporary aux socket
-        if let Ok((n, from)) = p_echo.recv_from(&mut buf) {
+        if let Ok((n, from)) = recv_rcsp(&p_echo, &mut buf) {
             p_seen.push(buf[..n].to_vec());
             let nonce: [u8; 8] = buf[14..22].try_into().unwrap();
             let ans = build_test_rcsa(SocketAddr::from(([223, 160, 134, 187], 62680)), nonce);
             let _ = p_echo.send_to(&ans, from);
         }
-        if let Ok((_n, from)) = a_echo.recv_from(&mut buf) {
+        if let Ok((_n, from)) = recv_rcsp(&a_echo, &mut buf) {
             let nonce: [u8; 8] = buf[14..22].try_into().unwrap();
             let ans = build_test_rcsa(SocketAddr::from(([223, 160, 134, 187], 20981)), nonce);
             let _ = a_echo.send_to(&ans, from);

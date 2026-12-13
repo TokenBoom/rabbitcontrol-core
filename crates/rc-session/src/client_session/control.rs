@@ -120,6 +120,7 @@ impl ClientSession {
     pub(super) fn clear_pending_critical_controls(&mut self) {
         self.pending_controller_meta = None;
         self.pending_idr_request = None;
+        self.idr.finish_unsent_watchdog();
         self.pending_probe_ping = None;
         self.pending_probe_ping_since_us = None;
         self.pending_fast_probe = false;

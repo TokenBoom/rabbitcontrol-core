@@ -230,7 +230,7 @@ impl QuicEndpoint {
         timeout: Duration,
         cancel: Option<&AtomicBool>,
     ) -> Result<QuicTransport> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(crate::mtls::ring_crypto_provider());
         let mut roots = rustls::RootCertStore::empty();
         for c in server_certs {
             roots
@@ -620,7 +620,7 @@ fn order_by_stream_index(
 
 /// 构造 QUIC 服务端 TLS 与传输配置（`QuicEndpoint::new` 与 `from_socket` 共用）。
 fn build_server_config(identity: &Identity) -> Result<quinn::ServerConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::mtls::ring_crypto_provider());
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| Error::InvalidConfig(format!("tls versions: {e}")))?

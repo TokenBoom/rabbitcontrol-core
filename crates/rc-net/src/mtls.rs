@@ -76,6 +76,16 @@ impl MtlsConfig {
     }
 }
 
+/// 统一选择 ring，保留 Core 与消费仓现有的 TLS 配置。
+/// rustls 0.23.48 因 ring 缺少后量子算法而弃用此入口。迁移提供程序后移除豁免。
+pub fn ring_crypto_provider() -> rustls::crypto::CryptoProvider {
+    #[allow(
+        deprecated,
+        reason = "兼容 rustls 0.23.46 和 0.23.48，保留显式 ring 选择"
+    )]
+    rustls::crypto::ring::default_provider()
+}
+
 /// 计算 DER 编码证书的 SHA-256 指纹（64 位小写十六进制字符串）。
 pub fn cert_sha256_hex(cert_der: &[u8]) -> String {
     let digest = ring::digest::digest(&ring::digest::SHA256, cert_der);
@@ -481,7 +491,7 @@ pub(crate) fn build_mtls_server_tls(
     mtls: &MtlsConfig,
     alpn: &[u8],
 ) -> Result<rustls::ServerConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(ring_crypto_provider());
     let roots = build_root_store(&mtls.ca_certs)?;
     let inner = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
         .build()
@@ -510,7 +520,7 @@ pub(crate) fn build_mtls_client_tls(
     mtls: &MtlsConfig,
     alpn: &[u8],
 ) -> Result<rustls::ClientConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(ring_crypto_provider());
     let roots = build_root_store(&mtls.ca_certs)?;
     let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
         .build()

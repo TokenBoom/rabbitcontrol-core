@@ -204,6 +204,7 @@ impl HostSession {
         self.bw_probe_pacing_boost = false;
         self.stream_b_target_window = 0;
         self.pending_window_idr_acks.clear();
+        self.cancel_pipelines_tx_backpressure_hold();
         for ws in self.window_streams.values_mut() {
             ws.last_frame_sent_at = None;
             ws.last_frame_sent_tx_dropped = 0;
@@ -212,6 +213,18 @@ impl HostSession {
             ws.staggered_idr_at_us = None;
         }
         self.state = SessionState::Detached;
+    }
+
+    /// `Streaming -> Detached` 迁移时取消主桌面与全部窗口管线因旧连接 IDR 背压引入的留存周期。
+    fn cancel_pipelines_tx_backpressure_hold(&mut self) {
+        if self.pipeline_alive {
+            if let Some(p) = self.pipeline.as_mut() {
+                p.cancel_tx_backpressure_hold();
+            }
+        }
+        for ws in self.window_streams.values_mut() {
+            ws.pipeline.cancel_tx_backpressure_hold();
+        }
     }
 
     /// 在驱动器重锚/归零会话钟后重置被控端客户端失活看门狗与饱和刷新基准。
@@ -609,6 +622,9 @@ impl HostSession {
                 &buf,
                 crate::HANDSHAKE_RELIABLE_RETRY_WAIT,
             );
+        }
+        if self.state == SessionState::Streaming {
+            self.cancel_pipelines_tx_backpressure_hold();
         }
         if self.pipeline_alive || self.has_active_window_streams() {
             self.teardown_pipeline();

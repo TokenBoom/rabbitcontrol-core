@@ -14,7 +14,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use rc_net::reassemble::{AssembledFrame, FrameAssembler, DEFAULT_MAX_CONCURRENT_FRAMES};
+use rc_net::reassemble::{
+    AssembledFrame, FrameAssembler, ParsedDatagram, DEFAULT_MAX_CONCURRENT_FRAMES,
+};
 use rc_proto::{MediaHeader, DESKTOP_STREAM_ID};
 use rc_types::{Error, FrameKind, FrameSeq, Result, Timestamp};
 
@@ -579,7 +581,7 @@ impl ClientSession {
     pub(super) fn handle_window_datagram(
         &mut self,
         stream_id: u8,
-        data: &[u8],
+        data: Vec<u8>,
         report: &mut ClientTickReport,
     ) -> Result<()> {
         if !self.window_streams.contains_key(&stream_id) {
@@ -600,7 +602,8 @@ impl ClientSession {
             }
             return Ok(());
         }
-        let (header, payload) = MediaHeader::parse_datagram(data)?;
+        let parsed = ParsedDatagram::parse(data)?;
+        let header = *parsed.header();
         if header.flags.codec().is_none() {
             return Err(Error::Protocol {
                 offset: 26,
@@ -625,7 +628,7 @@ impl ClientSession {
                 .expect("checked contains_key");
             ws.assembler.set_fec_enabled(fec_enabled);
             let seq = header.frame_seq;
-            ws.tracker.observe(data, now)?;
+            ws.tracker.observe(parsed.as_bytes(), now)?;
 
             let stale_by_delivered = ws.highest_delivered.is_some_and(|hi| seq <= hi);
             let stale_by_evicted =
@@ -641,7 +644,7 @@ impl ClientSession {
                     ws.accept_assembled(ready, now, &mut ready_frames);
                 }
 
-                let (direct_frame, evicted) = ws.assembler.push_evicting(&header, payload)?;
+                let (direct_frame, evicted) = ws.assembler.push_parsed_evicting(parsed)?;
                 let direct_is_idr = direct_frame
                     .as_ref()
                     .is_some_and(|f| f.kind == FrameKind::Idr);

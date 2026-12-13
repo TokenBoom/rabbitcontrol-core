@@ -542,3 +542,6 @@ fn codec_swap_drain_preserves_held_idr_in_flight_until_swap_completes() {
 
     ctrl.shutdown();
 }
+
+#[path = "capacity_observations.rs"]
+mod capacity_observations;

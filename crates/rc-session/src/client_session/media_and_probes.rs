@@ -26,14 +26,14 @@ impl ClientSession {
     /// 处理单条 `NetEvent::Datagram`（探测块或媒体数据报）。
     pub(super) fn handle_datagram_event(
         &mut self,
-        data: &[u8],
+        data: Vec<u8>,
         report: &mut ClientTickReport,
     ) -> Result<()> {
         self.note_peer_rx(self.now_us_u64());
         // 首行用 `rc_proto::peek_stream_id` 分流：
         // - `layer_id >= 1`（单应用窗口流）不受全屏 `media_paused` 门控，独立走 `window_streams`；
         // - `layer_id == 0`（全屏桌面流）受 `media_paused` 门控并走既有全屏路径。
-        if let Some(stream_id) = rc_proto::peek_stream_id(data) {
+        if let Some(stream_id) = rc_proto::peek_stream_id(&data) {
             if stream_id != rc_proto::DESKTOP_STREAM_ID {
                 return self.handle_window_datagram(stream_id, data, report);
             }
@@ -41,7 +41,7 @@ impl ClientSession {
         }
         // T15（B4 分流）：探测块（首字节 0x09）→ 带宽估计器；截短/畸形 `RCV1` 首字节 0x52 → 全屏校验报错（S8）；其余丢弃。
         if data.first() == Some(&proto::TYPE_BW_PROBE_DATA) {
-            self.on_bw_datagram(data, self.now_us_u64())?;
+            self.on_bw_datagram(&data, self.now_us_u64())?;
             report.busy = true;
         } else if data.first() == Some(&MEDIA_DATAGRAM_FIRST_BYTE) {
             return self.handle_desktop_datagram(data, report);
@@ -55,7 +55,7 @@ impl ClientSession {
     /// 处理全屏桌面流（`layer_id == 0` 或畸形 `0x52` 首字节）媒体数据报。
     fn handle_desktop_datagram(
         &mut self,
-        data: &[u8],
+        data: Vec<u8>,
         report: &mut ClientTickReport,
     ) -> Result<()> {
         if self.media_paused {
@@ -63,7 +63,7 @@ impl ClientSession {
             return Ok(());
         }
         let now = (self.clock)();
-        if let Ok(h) = rc_pipeline::host::datagram_header(data) {
+        if let Ok(h) = rc_pipeline::host::datagram_header(&data) {
             if !h.flags.is_parity() {
                 self.frame_headers
                     .insert(h.frame_seq.0, (h.capture_ts.0, h.encode_done_ts.0));
@@ -74,7 +74,7 @@ impl ClientSession {
             }
         }
         let before = self.tracker.last_complete().map(|f| (f.seq, f.at_us));
-        self.tracker.observe(data, now)?;
+        self.tracker.observe(&data, now)?;
         let fec_enabled = !self
             .transport
             .as_ref()
@@ -82,7 +82,7 @@ impl ClientSession {
         let pipeline = self.pipeline.as_mut().expect("Streaming implies pipeline");
         pipeline.set_fec_enabled(fec_enabled);
         let prev_delivered = pipeline.highest_delivered_seq();
-        pipeline.push_datagram(data, now)?;
+        pipeline.push_datagram_owned(data, now)?;
         let new_delivered = pipeline.highest_delivered_seq();
         let new_delivered_idr = pipeline.highest_delivered_is_idr();
         report.datagrams_pushed += 1;
@@ -164,7 +164,8 @@ impl ClientSession {
                 });
             }
             let fec_recovered = pipeline.drain_fec_recovered_headers();
-            if pipeline.take_keyframe_request() {
+            let decoder_need_keyframe = pipeline.take_keyframe_request();
+            if decoder_need_keyframe {
                 self.idr.request(IdrReason::DecoderNeedKeyframe, now);
             }
             if !fec_recovered.is_empty() {
@@ -177,8 +178,16 @@ impl ClientSession {
                     }
                 }
             }
-            if self.watchdog.poll(now) {
+            let auto_watchdog_baseline = if self.watchdog.poll(now) {
+                // 只有自动触发时才查询已呈现帧的轨迹，正常收帧不做额外查表。
+                let baseline = self.unsent_watchdog_arm_baseline(decoder_need_keyframe);
                 self.idr.request(IdrReason::WatchdogStall, now);
+                baseline
+            } else {
+                None
+            };
+            if self.pending_idr_request == Some(IdrReason::WatchdogStall) {
+                self.maybe_retract_unsent_watchdog(decoder_need_keyframe);
             }
             if let Some(pipeline) = self.pipeline.as_mut() {
                 pipeline.set_transport_rtt_us(rtt_us);
@@ -192,6 +201,12 @@ impl ClientSession {
                     }
                     Err(e) if e.is_would_block() => {
                         self.queue_pending_idr_request(req.reason);
+                        if req.reason == IdrReason::WatchdogStall && req.attempt == 1 {
+                            self.idr.block_first_watchdog(
+                                auto_watchdog_baseline,
+                                self.pipeline_generation,
+                            );
+                        }
                         report.busy = true;
                     }
                     Err(_) => {
@@ -250,6 +265,7 @@ impl ClientSession {
                 )))
             }
         }
+        self.idr.clear_unsent_watchdog_baseline();
         match self.send_idr_request(IdrReason::ReconnectRecovery) {
             Ok(()) => {
                 self.pending_idr_request = None;
@@ -266,6 +282,9 @@ impl ClientSession {
     /// 按优先级合入待发 `IdrReason` 粘性槽（`ReconnectRecovery > DecoderNeedKeyframe > WatchdogStall`），
     /// 防止后续看门狗 `WatchdogStall` 把尚未发出的高优先级恢复 IDR 降级覆盖。
     pub(super) fn queue_pending_idr_request(&mut self, reason: IdrReason) {
+        if reason != IdrReason::WatchdogStall {
+            self.idr.clear_unsent_watchdog_baseline();
+        }
         let rank = |r: IdrReason| -> u8 {
             match r {
                 IdrReason::WatchdogStall => 0,
@@ -286,7 +305,9 @@ impl ClientSession {
     /// - `paused == false`：重新武装 `StallWatchdog` 并清空旧 IDR 去抖态，恢复正常解码与停滞检测。
     pub fn set_media_paused(&mut self, paused: bool) {
         self.media_paused = paused;
-        if !paused {
+        if paused {
+            self.idr.clear_unsent_watchdog_baseline();
+        } else {
             self.idr = IdrController::new(IdrControllerConfig::default());
             self.watchdog.arm((self.clock)());
         }
@@ -389,6 +410,7 @@ impl ClientSession {
         } else {
             u32::try_from(now_us).unwrap_or(u32::MAX)
         };
+        self.idr.clear_unsent_watchdog_baseline();
         self.watchdog.arm(media_now);
     }
 
@@ -762,10 +784,15 @@ impl ClientSession {
     pub(super) fn send_idr_request(&mut self, reason: IdrReason) -> Result<()> {
         let mut buf = Vec::new();
         ControlMessage::IdrRequest { reason }.encode(&mut buf);
-        self.transport
+        let result = self
+            .transport
             .as_mut()
             .expect("Streaming implies transport")
-            .send_reliable(&buf)?;
+            .send_reliable(&buf);
+        if !matches!(&result,Err(e) if e.is_would_block()) {
+            self.idr.finish_unsent_watchdog();
+        }
+        result?;
         self.idr_requests_total += 1;
         Ok(())
     }

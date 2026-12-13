@@ -9,6 +9,11 @@ use serde::{Deserialize, Serialize};
 use crate::codec_selector::CodecSelectionPref;
 use crate::display_ctrl::{base64_decode, DisplayControlMsg};
 
+#[path = "desktop.rs"]
+mod desktop;
+
+use desktop::DesktopDirtyState;
+
 use super::codec::{QOI_MAGIC, QOI_MIN_LEN};
 use super::{
     decode_qoi, encode_tile_with_subdivision, parse_still_pixel_format, StillRefineConfig,
@@ -430,10 +435,12 @@ pub struct HostStillRefineController {
     peer_supported: bool,
     /// 已入队待发但尚未全部出队发送的网格 Tile 记账：`(col, row) -> (stream_epoch, base_frame_seq, remaining_subtiles)`。
     in_queue_tiles: BTreeMap<(u32, u32), (u64, u64, usize)>,
-    cached_snapshot: Option<(u64, CpuFrame)>,
+    cached_snapshot: Option<(u64, Option<u64>, CpuFrame)>,
     last_synced_cancel_gen: u64,
     last_input_ms: Option<u64>,
     last_dynamic_frame_ms: Option<u64>,
+    latest_dynamic_seq: Option<u64>,
+    desktop_pending: DesktopDirtyState,
 }
 
 impl HostStillRefineController {
@@ -452,6 +459,8 @@ impl HostStillRefineController {
             last_synced_cancel_gen: cancel_gen,
             last_input_ms: None,
             last_dynamic_frame_ms: None,
+            latest_dynamic_seq: None,
+            desktop_pending: DesktopDirtyState::default(),
         }
     }
 
@@ -514,9 +523,7 @@ impl HostStillRefineController {
 
     /// 返回当前控制器是否仍持有对应当前纪元与尺寸的增量快照缓存。
     pub fn has_cached_snapshot(&self) -> bool {
-        self.cached_snapshot.as_ref().is_some_and(|(ep, frame)| {
-            *ep == self.grid.stream_epoch() && (frame.width, frame.height) == self.grid.dimensions()
-        })
+        self.has_valid_cached_snapshot()
     }
 
     /// 更新当前估算可用带宽与丢包率。
@@ -543,7 +550,7 @@ impl HostStillRefineController {
     ///
     /// 主循环仅在此方法返回 `true` 时才允许触发 `snapshot_still_frame()`，保证运动期间零额外帧拷贝开销。
     pub fn should_collect_snapshot(&self, now_ms: u64) -> bool {
-        if !self.is_active() || self.pacer.pending_len() > 0 {
+        if !self.is_active() || self.desktop_pending.is_blocked() || self.pacer.pending_len() > 0 {
             return false;
         }
         let delay_ms = self.pacer.config().still_delay_ms;
@@ -565,13 +572,8 @@ impl HostStillRefineController {
 
     /// 检测到新动态视频帧：立即抢占清空待发补帧并更新网格局部脏区状态。
     pub fn on_dynamic_frame(&mut self, now_ms: u64, frame_seq: u64, dirty_rects: &[Rect]) {
-        self.last_dynamic_frame_ms = Some(
-            self.last_dynamic_frame_ms
-                .map_or(now_ms, |prev| prev.max(now_ms)),
-        );
-        self.cached_snapshot = None;
-        self.pacer.on_motion_detected();
-        self.sync_in_queue_with_pacer();
+        self.preempt_motion(now_ms);
+        self.record_dynamic_seq(frame_seq);
         self.grid.on_dynamic_frame(now_ms, frame_seq, dirty_rects);
     }
 
@@ -579,6 +581,8 @@ impl HostStillRefineController {
     pub fn on_stream_reset(&mut self, width: u32, height: u32) -> u64 {
         self.cached_snapshot = None;
         self.last_dynamic_frame_ms = None;
+        self.latest_dynamic_seq = None;
+        self.desktop_pending.reset();
         let next = self.grid.stream_epoch().saturating_add(1);
         self.grid.on_stream_reset(next, width, height);
         self.pacer.on_motion_detected();
@@ -595,7 +599,10 @@ impl HostStillRefineController {
         max_duration: Option<Duration>,
     ) -> (usize, bool) {
         self.sync_in_queue_with_pacer();
-        if !self.is_active() || self.pacer.remaining_capacity() == 0 {
+        if !self.is_active()
+            || self.desktop_pending.is_blocked()
+            || self.pacer.remaining_capacity() == 0
+        {
             return (0, false);
         }
         let delay_ms = self.pacer.config().still_delay_ms;
@@ -628,10 +635,13 @@ impl HostStillRefineController {
             {
                 return (enqueued, false);
             }
+            let base_frame_seq = self
+                .latest_dynamic_seq
+                .map_or(tile.base_frame_seq, |seq| seq.max(tile.base_frame_seq));
             if self
                 .in_queue_tiles
                 .get(&(tile.col, tile.row))
-                .is_some_and(|&(ep, seq, _)| ep == tile.stream_epoch && seq == tile.base_frame_seq)
+                .is_some_and(|&(ep, seq, _)| ep == tile.stream_epoch && seq == base_frame_seq)
             {
                 continue;
             }
@@ -639,7 +649,7 @@ impl HostStillRefineController {
                 frame,
                 tile.rect,
                 tile.stream_epoch,
-                tile.base_frame_seq,
+                base_frame_seq,
                 cfg.max_tile_payload_bytes,
             ) {
                 tiles_encoded = tiles_encoded.saturating_add(1);
@@ -649,7 +659,7 @@ impl HostStillRefineController {
                         tile.col,
                         tile.row,
                         tile.stream_epoch,
-                        tile.base_frame_seq,
+                        base_frame_seq,
                     );
                     continue;
                 }
@@ -667,7 +677,7 @@ impl HostStillRefineController {
                 if pushed > 0 {
                     self.in_queue_tiles.insert(
                         (tile.col, tile.row),
-                        (tile.stream_epoch, tile.base_frame_seq, pushed),
+                        (tile.stream_epoch, base_frame_seq, pushed),
                     );
                 }
             }
@@ -711,11 +721,9 @@ impl HostStillRefineController {
             return None;
         }
         let cur_epoch = self.grid.stream_epoch();
+        let cur_base_seq = self.latest_dynamic_seq;
         let expected_dims = self.grid.dimensions();
-        let cached_valid = self.cached_snapshot.as_ref().is_some_and(|(ep, frame)| {
-            *ep == cur_epoch && (frame.width, frame.height) == expected_dims
-        });
-        if !cached_valid {
+        if !self.has_valid_cached_snapshot() {
             self.cached_snapshot = None;
             let Some(frame) = fetch_frame() else {
                 return Some(0);
@@ -723,9 +731,9 @@ impl HostStillRefineController {
             if (frame.width, frame.height) != expected_dims {
                 return Some(0);
             }
-            self.cached_snapshot = Some((cur_epoch, frame));
+            self.cached_snapshot = Some((cur_epoch, cur_base_seq, frame));
         }
-        let Some((ep, frame)) = self.cached_snapshot.take() else {
+        let Some((ep, base_seq, frame)) = self.cached_snapshot.take() else {
             return Some(0);
         };
         let (enqueued, completed_all) = self.collect_and_enqueue_budgeted(
@@ -735,8 +743,14 @@ impl HostStillRefineController {
             Some(max_tiles.max(1)),
             Some(max_duration),
         );
-        if !completed_all && enqueued > 0 && self.is_active() && ep == self.grid.stream_epoch() {
-            self.cached_snapshot = Some((ep, frame));
+        if !completed_all
+            && enqueued > 0
+            && self.is_active()
+            && !self.desktop_pending.is_blocked()
+            && ep == self.grid.stream_epoch()
+            && base_seq == self.latest_dynamic_seq
+        {
+            self.cached_snapshot = Some((ep, base_seq, frame));
         }
         Some(enqueued)
     }

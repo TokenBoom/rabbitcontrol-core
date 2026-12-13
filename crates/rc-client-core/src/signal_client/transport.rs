@@ -382,7 +382,7 @@ pub(super) fn build_signal_tls_config(ca_cert_pem: &str) -> Result<ClientConfig,
             .add(cert)
             .map_err(|e| format!("添加信令 Root CA 证书失败：{e}"))?;
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rc_net::mtls::ring_crypto_provider());
     ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| format!("配置信令 TLS 1.3 版本失败：{e}"))?

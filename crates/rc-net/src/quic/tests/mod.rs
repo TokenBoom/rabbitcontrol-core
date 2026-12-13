@@ -1,3 +1,4 @@
+mod p0_2_queue_snapshot;
 mod rx_backpressure;
 mod tracker_bitmap_tests;
 

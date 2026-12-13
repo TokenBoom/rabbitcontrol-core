@@ -114,6 +114,7 @@ pub trait Transport: Send {
     /// - 发送队列满时**绝不阻塞调用方**，立即返回满足 [`rc_types::Error::is_would_block`] 的
     ///   [`rc_types::Error::would_block`] 暂态错误（调用方应留待后续拍次重试，而非视为断连）；
     /// - 仅在底层连接永久关闭或单条消息越限时返回 [`rc_types::Error::Network`]。
+    /// - 返回 `WouldBlock` 表示本条消息没有任何部分被受理，调用方可以重试或撤回。
     fn send_reliable(&mut self, data: &[u8]) -> Result<()>;
 
     /// 发送输入事件（可靠有序，**独立 urgent 流，严格非阻塞有界入队**）。
@@ -153,6 +154,15 @@ pub trait Transport: Send {
     /// 当前发送端待发送媒体队列字节数（用于传输背压观测与自适应码率控制；默认 0）。
     fn tx_queued_bytes(&self) -> usize {
         0
+    }
+
+    /// 原子读取当前发送端媒体队列的 `(总发送积压字节数, 其中的 IDR 字节数)` 快照（默认 `None`）。
+    ///
+    /// 仅当实现能在同一次同步中取得一致的 `(total, idr)` 时才可返回 `Some`（空队列返回 `Some((0, 0))`）；
+    /// 不具备原子联合读取能力时返回 `None`，严禁先后调用 [`Self::tx_queued_bytes`] 与
+    /// [`Self::tx_queued_idr_bytes`] 伪造一致性。
+    fn tx_queued_bytes_and_idr(&self) -> Option<(usize, usize)> {
+        None
     }
 
     /// 当前发送端待发送媒体队列中指定流（`layer_id`）的积压字节数（默认仅 `layer_id == 0` 回退 [`Self::tx_queued_bytes`]）。

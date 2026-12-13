@@ -16,6 +16,7 @@ mod hidpi_and_codec;
 mod hidpi_panel_cap;
 mod item2_polish_regressions;
 mod item2_window_mode;
+mod p0_2_snapshot_forwarding;
 mod pipeline_fallback_regression;
 mod preempt_and_busy_lan_e2e;
 mod race_hello;

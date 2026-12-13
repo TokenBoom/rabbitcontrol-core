@@ -2596,3 +2596,6 @@ fn capture_rebuild_propagates_live_capture_resolution_without_mutating_cfg() {
     );
     pipe.shutdown();
 }
+
+#[path = "held_resource_tests.rs"]
+mod held_resource_tests;

@@ -33,6 +33,7 @@ mod control;
 mod handshake;
 mod lifecycle;
 mod stream_reconfig;
+mod tx_backpressure;
 mod types;
 mod window_streams;
 
@@ -248,6 +249,8 @@ pub struct HostSession {
     frame_seq_offset: u64,
     /// 本会话已发出的最高线上 `frame_seq`（用于热切换时推算下一代 `frame_seq_offset`）。
     last_sent_frame_seq: Option<u64>,
+    /// 本拍主桌面非空整批实际被传输层受理时的最高线上 `frame_seq`（仅本拍传输受理，非对端网络确认）。
+    desktop_batch_seq: Option<u64>,
     /// 本会话当前生效的视频编码器（初始跟随 `cfg.pipeline.codec`，每次全新会话落成时复位）。
     active_codec: rc_encode::Codec,
     /// 下一次管线热重建目标显示器 ID（与 `cfg.pipeline.display_id` 基线模板分离，避免污染新会话 `finalize_session`）。
@@ -298,6 +301,9 @@ pub struct HostSession {
     last_shared_wake_gen: u64,
     /// 旁路单应用窗口流表（key = `stream_id` in `1..=255`，上限 [`MAX_WINDOW_STREAMS`]）。
     window_streams: HashMap<u8, HostWindowStream>,
+    /// 是否曾成功打开过旁路窗口流且共享发送队列尚未在无活跃窗口时观测到归零；
+    /// 关闭最后一个窗口后 `Pacer::reset_layer` 不会清除已在途的分片，故不能仅凭 `window_streams.is_empty()` 排除外流 IDR。
+    pub(super) may_have_foreign_queued_media: bool,
     /// 下一个待分配的窗口流 ID 游标（`1..=255` 循环跳过已占用 ID）。
     next_window_stream_id: u8,
     /// 当前焦点窗口流 ID（`WindowBitrateAllocator` 赋予 2.0× 面积权重）。
@@ -469,6 +475,7 @@ impl HostSession {
             controller_meta_gen: 0,
             frame_seq_offset: 0,
             last_sent_frame_seq: None,
+            desktop_batch_seq: None,
             active_codec,
             target_display_id,
             target_shows_cursor,
@@ -492,6 +499,7 @@ impl HostSession {
             shared_wake: Arc::new((Mutex::new(0u64), Condvar::new())),
             last_shared_wake_gen: 0,
             window_streams: HashMap::new(),
+            may_have_foreign_queued_media: false,
             next_window_stream_id: 1,
             focused_window_stream: None,
             pending_window_idr_acks: Vec::new(),
@@ -621,6 +629,7 @@ impl HostSession {
     /// 序列再返回 Err**（宁拒收不猜测，S8；对齐 rc-input 安全边界纪律），
     /// 调用方拿到 Err 时会话已处于 Closed、账目已闭合。
     pub fn tick(&mut self, poll_budget: Duration) -> Result<HostTickReport> {
+        self.desktop_batch_seq = None;
         match self.state {
             SessionState::Streaming => {}
             other => {
@@ -703,30 +712,17 @@ impl HostSession {
                                 self.idr_requests_forwarded_total.saturating_add(1);
                         }
                     }
-                    const TCP_MEDIA_BACKPRESSURE_BYTES: usize = 384 * 1024;
-                    let tx_congested = if is_passthrough {
-                        false
-                    } else {
-                        let tx_backpressure_threshold = ((pacing_bps / 8).saturating_mul(12) / 1000)
-                            .clamp(16 * 1024, 96 * 1024)
-                            as usize;
-                        self.transport.as_ref().is_some_and(|t| {
-                            if t.has_live_rtt() {
-                                t.tx_queued_bytes() >= tx_backpressure_threshold
-                                    || queued_idr_bytes > 0
-                            } else if t.is_reliable_media() {
-                                t.tx_queued_bytes() >= TCP_MEDIA_BACKPRESSURE_BYTES
-                                    || queued_idr_bytes > 0
-                            } else {
-                                false
-                            }
-                        })
-                    };
+                    let (tx_congested, tx_idr_backpressure) = self
+                        .classify_desktop_tx_backpressure(
+                            is_passthrough,
+                            pacing_bps,
+                            queued_idr_bytes,
+                        );
                     let (produced, desktop_uses_shared_seq) = match self.pipeline.as_mut() {
                         Some(p) => {
                             p.set_max_packet_payload(effective_payload);
                             p.set_fec_loss_rate(effective_fec_loss);
-                            p.set_tx_queue_congested(tx_congested);
+                            p.set_tx_queue_backpressure(tx_congested, tx_idr_backpressure);
                             (p.tick((self.clock)())?, p.uses_shared_frame_seq())
                         }
                         None => (None, true),
@@ -738,14 +734,17 @@ impl HostSession {
                         } else {
                             self.frame_seq_offset
                         };
-                        stamp_and_track_datagrams(
-                            &mut datagrams,
-                            seq_offset,
-                            &mut self.last_sent_frame_seq,
-                        );
+                        let mut batch_max_seq = None;
+                        stamp_and_track_datagrams(&mut datagrams, seq_offset, &mut batch_max_seq);
+                        if let Some(seq) = batch_max_seq {
+                            self.last_sent_frame_seq =
+                                Some(self.last_sent_frame_seq.map_or(seq, |prev| prev.max(seq)));
+                        }
                         let mut idr_seqs = crate::watchdog::idr_frame_seqs(&datagrams);
                         let mut passthrough_p_dropped = false;
                         let mut latest_tx_dropped: Option<u64> = None;
+                        let expected = datagrams.len();
+                        let mut all_chunks_accepted = true;
                         if is_passthrough && !datagrams.is_empty() {
                             let mut total_sent = 0usize;
                             let mut idr_sent_seqs = Vec::with_capacity(idr_seqs.len());
@@ -766,6 +765,7 @@ impl HostSession {
                                     }
                                 }
                                 let is_chunk_idr = cur_seq.is_some_and(|s| idr_seqs.contains(&s));
+                                let chunk_len = chunk.len();
                                 if is_chunk_idr {
                                     let abandoned_idr_before = self
                                         .transport
@@ -773,6 +773,7 @@ impl HostSession {
                                         .map_or(0, |t| t.tx_abandoned_idr_frames());
                                     let sent = self.send_datagrams_owned_best_effort(chunk);
                                     total_sent += sent;
+                                    all_chunks_accepted &= sent == chunk_len;
                                     let abandoned_idr_after = self
                                         .transport
                                         .as_ref()
@@ -793,6 +794,7 @@ impl HostSession {
                                     });
                                     let sent = self.send_datagrams_owned_best_effort(chunk);
                                     total_sent += sent;
+                                    all_chunks_accepted &= sent == chunk_len;
                                     let dropped_after = self
                                         .transport
                                         .as_ref()
@@ -809,6 +811,13 @@ impl HostSession {
                         } else {
                             report.datagrams_sent =
                                 self.send_datagrams_owned_best_effort(datagrams);
+                        }
+                        if expected > 0
+                            && report.datagrams_sent == expected
+                            && !passthrough_p_dropped
+                            && all_chunks_accepted
+                        {
+                            self.desktop_batch_seq = batch_max_seq;
                         }
                         if report.datagrams_sent > 0 {
                             self.last_frame_sent_at = Some((self.clock)());
@@ -949,6 +958,65 @@ impl HostSession {
         Ok(report)
     }
 
+    /// 分类全屏桌面发送队列背压状态，返回 `(tx_congested, tx_idr_backpressure)`。
+    fn classify_desktop_tx_backpressure(
+        &mut self,
+        is_passthrough: bool,
+        pacing_bps: u64,
+        queued_idr_bytes: usize,
+    ) -> (bool, bool) {
+        const TCP_MEDIA_BACKPRESSURE_BYTES: usize = 384 * 1024;
+        if is_passthrough {
+            return (false, false);
+        }
+        let Some(t) = self.transport.as_ref() else {
+            return (false, false);
+        };
+        if t.has_live_rtt() {
+            let total_queued_bytes = t.tx_queued_bytes();
+            let has_open_windows = !self.window_streams.is_empty();
+            if total_queued_bytes == 0 && !has_open_windows {
+                self.may_have_foreign_queued_media = false;
+            }
+            if queued_idr_bytes > 0 {
+                return (true, true);
+            }
+            let tx_backpressure_threshold =
+                ((pacing_bps / 8).saturating_mul(12) / 1000).clamp(16 * 1024, 96 * 1024) as usize;
+            if total_queued_bytes < tx_backpressure_threshold {
+                return (false, false);
+            }
+            if !has_open_windows && !self.may_have_foreign_queued_media {
+                return (true, false);
+            }
+            if let Some((total, idr)) = t.tx_queued_bytes_and_idr() {
+                if total == 0 && !has_open_windows {
+                    self.may_have_foreign_queued_media = false;
+                }
+                return tx_backpressure::classify_global_pair(
+                    total,
+                    idr,
+                    tx_backpressure_threshold,
+                );
+            }
+            let outcome = tx_backpressure::classify_global_split_above_threshold(
+                t.as_ref(),
+                total_queued_bytes,
+                tx_backpressure_threshold,
+            );
+            if outcome.latest_total_bytes == 0 && !has_open_windows {
+                self.may_have_foreign_queued_media = false;
+            }
+            (outcome.global_congested, outcome.foreign_idr_backpressure)
+        } else if t.is_reliable_media() {
+            let congested =
+                t.tx_queued_bytes() >= TCP_MEDIA_BACKPRESSURE_BYTES || queued_idr_bytes > 0;
+            (congested, congested && queued_idr_bytes > 0)
+        } else {
+            (false, false)
+        }
+    }
+
     /// 结合配置 MTU 上限与传输层实时 `max_media_payload_hint()` 计算当前单包最大媒体载荷。
     pub(super) fn effective_max_packet_payload(&self) -> usize {
         let base = rc_net::quic::max_media_payload(self.cfg.mtu)
@@ -1040,6 +1108,13 @@ impl HostSession {
     /// 最近已发送至网络的最高动态视频帧线序号（供静止无损补帧标记 `base_frame_seq`）。
     pub fn last_sent_frame_seq(&self) -> Option<u64> {
         self.last_sent_frame_seq
+    }
+
+    /// 仅当最近一次 [`Self::tick`] 中主桌面产出非空批次且整批数据报实际被传输层受理时，
+    /// 返回该批最高线上 `frame_seq`（仅表示本地传输受理，非对端网络确认）；
+    /// 初始、空闲、早退、窗口流或部分/全部发送失败时均为 `None`。
+    pub fn desktop_batch_seq(&self) -> Option<u64> {
+        self.desktop_batch_seq
     }
 
     /// 最近一帧采集经 `CaptureBackend::last_dirty_rects` 上报的真实脏区矩形列表（无活跃管线时为空）。

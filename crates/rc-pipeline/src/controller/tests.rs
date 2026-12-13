@@ -1312,3 +1312,6 @@ fn update_stream_fps_expands_assembler_concurrency_across_90fps_threshold() {
     );
     ctrl.shutdown();
 }
+
+#[path = "assembly_capacity.rs"]
+mod assembly_capacity;

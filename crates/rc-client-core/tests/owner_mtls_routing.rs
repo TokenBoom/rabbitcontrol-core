@@ -240,7 +240,7 @@ fn spawn_mtls_rcr1_relay(
     }
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(root_store),
-        Arc::new(rustls::crypto::ring::default_provider()),
+        Arc::new(rc_net::mtls::ring_crypto_provider()),
     )
     .build()
     .unwrap();
@@ -249,14 +249,12 @@ fn spawn_mtls_rcr1_relay(
         .unwrap()
         .unwrap();
     let cfg = Arc::new(
-        rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_client_cert_verifier(verifier)
-        .with_single_cert(certs, key)
-        .unwrap(),
+        rustls::ServerConfig::builder_with_provider(Arc::new(rc_net::mtls::ring_crypto_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(certs, key)
+            .unwrap(),
     );
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

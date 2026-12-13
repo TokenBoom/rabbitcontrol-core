@@ -60,7 +60,7 @@ fn build_mock_tls_server_config(cert_pem: &str, key_pem: &str) -> Arc<ServerConf
     let key = rustls_pemfile::private_key(&mut key_reader)
         .expect("read server key")
         .expect("server key present");
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rc_net::mtls::ring_crypto_provider());
     let cfg = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("tls13 server")

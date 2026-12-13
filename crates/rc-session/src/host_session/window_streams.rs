@@ -23,6 +23,7 @@ use crate::proto::IdrReason;
 use crate::SessionState;
 
 use super::stream_reconfig::compute_pacing_rate_bps_for_loss;
+use super::tx_backpressure::classify_window_tx_backpressure;
 use super::{HostSession, HostTickReport};
 
 /// 单连接允许的最大并发单应用窗口流数量（对齐 `rc_proto::MAX_WINDOW_STREAMS`）。
@@ -632,6 +633,7 @@ impl HostSession {
             staggered_idr_at_us: None,
         };
         self.window_streams.insert(stream_id, stream);
+        self.may_have_foreign_queued_media = true;
         if !cfg.is_floating_popover && self.focused_window_stream.is_none() {
             self.focused_window_stream = Some(stream_id);
         }
@@ -939,37 +941,13 @@ impl HostSession {
         let mut area_changed = false;
 
         for stream_id in stream_ids {
-            let stream_idr_bytes = self
-                .transport
-                .as_ref()
-                .map_or(0, |t| t.tx_queued_idr_bytes_for_stream(stream_id));
-            let total_idr_bytes = self
-                .transport
-                .as_ref()
-                .map_or(0, |t| t.tx_queued_idr_bytes());
-            let total_queued_bytes = self.transport.as_ref().map_or(0, |t| t.tx_queued_bytes());
-            let queue_has_idr_headroom = self.transport.as_ref().is_none_or(|t| {
-                if t.has_live_rtt() {
-                    total_queued_bytes < window_quic_soft_threshold
-                } else if t.is_reliable_media() {
-                    total_queued_bytes < WINDOW_TCP_HARD_BYTES
-                } else {
-                    true
-                }
-            });
-            let stream_tx_congested = self.transport.as_ref().is_some_and(|t| {
-                if stream_idr_bytes > 0 {
-                    true
-                } else if t.has_live_rtt() {
-                    t.tx_queued_bytes_for_stream(stream_id) >= stream_backpressure_threshold
-                        || total_queued_bytes >= window_quic_soft_threshold
-                } else if t.is_reliable_media() {
-                    total_queued_bytes >= WINDOW_TCP_HARD_BYTES
-                } else {
-                    false
-                }
-            });
-
+            let bp = classify_window_tx_backpressure(
+                self.transport.as_deref(),
+                stream_id,
+                stream_backpressure_threshold,
+                window_quic_soft_threshold,
+                WINDOW_TCP_HARD_BYTES,
+            );
             let tick_res = {
                 let Some(ws) = self.window_streams.get_mut(&stream_id) else {
                     continue;
@@ -977,7 +955,7 @@ impl HostSession {
                 if let Some(target_at) = ws.staggered_idr_at_us {
                     if now_u32.wrapping_sub(target_at) < 0x8000_0000 {
                         ws.staggered_idr_at_us = None;
-                        if stream_idr_bytes > 0 {
+                        if bp.stream_idr_bytes > 0 {
                             ws.deferred_idr_request = true;
                         } else {
                             ws.pipeline.request_idr();
@@ -989,12 +967,7 @@ impl HostSession {
                 let idr_cooldown_elapsed = ws.last_idr_sent_at.is_none_or(|sent_at| {
                     now_u32.wrapping_sub(sent_at) >= WINDOW_IN_FLIGHT_IDR_DEFER_MAX_US
                 });
-                if ws.deferred_idr_request
-                    && stream_idr_bytes == 0
-                    && total_idr_bytes == 0
-                    && queue_has_idr_headroom
-                    && idr_cooldown_elapsed
-                {
+                if ws.deferred_idr_request && bp.deferred_idr_ready && idr_cooldown_elapsed {
                     ws.deferred_idr_request = false;
                     ws.pipeline.request_idr();
                     self.idr_requests_forwarded_total =
@@ -1002,7 +975,8 @@ impl HostSession {
                 }
                 ws.pipeline.set_max_packet_payload(effective_payload);
                 ws.pipeline.set_fec_loss_rate(effective_fec_loss);
-                ws.pipeline.set_tx_queue_congested(stream_tx_congested);
+                ws.pipeline
+                    .set_tx_queue_backpressure(bp.tx_congested, bp.idr_backpressure);
                 let res = ws.pipeline.tick(now_u32);
                 if let Some((res_gen, live_res)) = ws.pipeline.live_capture_resolution_with_gen() {
                     if res_gen != ws.last_synced_capture_res_gen {
