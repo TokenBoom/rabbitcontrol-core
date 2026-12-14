@@ -87,6 +87,7 @@ pub(in crate::session_bridge) struct DesktopUpgradeCtx<'a> {
     pub(in crate::session_bridge) client_supports_hevc: &'a mut bool,
     pub(in crate::session_bridge) client_supports_av1: &'a mut bool,
     pub(in crate::session_bridge) client_decode_caps: &'a mut Vec<rc_pipeline::CodecCapability>,
+    pub(in crate::session_bridge) client_refinement_caps: &'a mut rc_pipeline::RefinementCapability,
     pub(in crate::session_bridge) desired_codec_pref: CodecSelectionPref,
     pub(in crate::session_bridge) pending_codec_pref_sync: &'a mut bool,
     pub(in crate::session_bridge) user_pinned_codec: Option<StreamCodec>,
@@ -186,12 +187,10 @@ where
         let use_hw_decode =
             ctx.prefer_hardware && ctx.prefer_hardware_decode && *ctx.is_hardware_decoder;
         *ctx.client_decode_caps = codec_selector::cached_or_platform_decode_caps(use_hw_decode);
-        *ctx.client_supports_hevc = use_hw_decode
-            && (rc_pipeline::platform_supports_hevc()
-                || ctx
-                    .client_decode_caps
-                    .iter()
-                    .any(|c| c.codec == rc_encode::Codec::Hevc && c.hardware));
+        *ctx.client_refinement_caps =
+            codec_selector::cached_or_platform_refinement_caps(use_hw_decode);
+        *ctx.client_supports_hevc =
+            use_hw_decode && codec_selector::caps_have_hardware_hevc(ctx.client_decode_caps);
         *ctx.client_supports_av1 = use_hw_decode
             && ctx
                 .client_decode_caps
@@ -201,26 +200,28 @@ where
             .user_pinned_codec
             .map(|c| CodecSelectionPref::Manual(c.into()))
             .unwrap_or_else(|| ctx.desired_codec_pref.sanitize_user_pref());
-        if let Some(payload) = display_ctrl::encode_display_ctrl(&build_client_media_caps_msg(
-            ctx.client_decode_caps,
-            use_hw_decode,
-            pref,
-        )) {
+        if let Some(payload) =
+            display_ctrl::encode_display_ctrl(&build_client_media_caps_msg_with_refinement(
+                ctx.client_decode_caps,
+                ctx.client_refinement_caps,
+                pref,
+            ))
+        {
             ctx.pending_display_tx.push_back(payload);
         }
         *ctx.pending_codec_pref_sync = false;
     } else if *ctx.pending_codec_pref_sync {
-        let use_hw_decode =
-            ctx.prefer_hardware && ctx.prefer_hardware_decode && *ctx.is_hardware_decoder;
         let pref = ctx
             .user_pinned_codec
             .map(|c| CodecSelectionPref::Manual(c.into()))
             .unwrap_or_else(|| ctx.desired_codec_pref.sanitize_user_pref());
-        if let Some(payload) = display_ctrl::encode_display_ctrl(&build_client_media_caps_msg(
-            ctx.client_decode_caps,
-            use_hw_decode,
-            pref,
-        )) {
+        if let Some(payload) =
+            display_ctrl::encode_display_ctrl(&build_client_media_caps_msg_with_refinement(
+                ctx.client_decode_caps,
+                ctx.client_refinement_caps,
+                pref,
+            ))
+        {
             ctx.pending_display_tx.push_back(payload);
         }
         *ctx.pending_codec_pref_sync = false;
@@ -459,17 +460,15 @@ fn compute_recent_e2e_p50_ms(client: &ClientSession) -> Option<f64> {
     Some(samples_ms[samples_ms.len() / 2])
 }
 
-/// 构造控制端入流后上报给被控端的 `ClientMediaCaps` 协商消息（只读非阻塞缓存，不阻塞首帧）。
-pub(in crate::session_bridge) fn build_client_media_caps_msg(
+/// 构造控制端入流后上报给被控端的 `ClientMediaCaps` 协商消息（使用调用方已同源采样的静帧细化能力）。
+pub(in crate::session_bridge) fn build_client_media_caps_msg_with_refinement(
     decode_caps: &[rc_pipeline::CodecCapability],
-    prefer_hardware: bool,
+    refinement_caps: &rc_pipeline::RefinementCapability,
     pref: CodecSelectionPref,
 ) -> DisplayControlMsg {
     DisplayControlMsg::ClientMediaCaps {
         decode_caps: decode_caps.to_vec(),
-        refinement_caps: Some(codec_selector::cached_or_platform_refinement_caps(
-            prefer_hardware,
-        )),
+        refinement_caps: Some(refinement_caps.clone()),
         pref,
         supports_ext_codec_flags: true,
         supports_window_mode: true,
@@ -479,6 +478,17 @@ pub(in crate::session_bridge) fn build_client_media_caps_msg(
         supports_window_notifications: true,
         supports_window_file_drop: true,
     }
+}
+
+/// 构造控制端入流后上报给被控端的 `ClientMediaCaps` 协商消息（只读非阻塞缓存，不阻塞首帧）。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::session_bridge) fn build_client_media_caps_msg(
+    decode_caps: &[rc_pipeline::CodecCapability],
+    prefer_hardware: bool,
+    pref: CodecSelectionPref,
+) -> DisplayControlMsg {
+    let refinement = codec_selector::cached_or_platform_refinement_caps(prefer_hardware);
+    build_client_media_caps_msg_with_refinement(decode_caps, &refinement, pref)
 }
 
 /// 解析控制端收到的 [`DisplayControlMsg`]，同步更新 HUD 尺寸并产出对应的 [`SessionUpdate`]。

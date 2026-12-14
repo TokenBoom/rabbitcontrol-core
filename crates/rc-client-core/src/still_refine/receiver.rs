@@ -498,6 +498,14 @@ impl HostStillRefineController {
         self.host_supported && self.peer_supported && self.pacer.can_send()
     }
 
+    /// 后台硬件能力探测完成后热同步本端（被控端）静帧细化支持状态。
+    pub fn set_host_supported(&mut self, supported: bool) {
+        self.host_supported = supported;
+        self.pacer
+            .set_peer_supported(self.host_supported && self.peer_supported);
+        self.sync_in_queue_with_pacer();
+    }
+
     /// 收到控制端 `ClientMediaCaps` 时同步对端静帧细化能力与编解码偏好模式。
     pub fn on_client_media_caps(
         &mut self,

@@ -14,6 +14,7 @@ mod display_refresh_and_bwe;
 mod file_in_queue_bounds;
 mod hidpi_and_codec;
 mod hidpi_panel_cap;
+mod hw_caps_refresh;
 mod item2_polish_regressions;
 mod item2_window_mode;
 mod p0_2_snapshot_forwarding;

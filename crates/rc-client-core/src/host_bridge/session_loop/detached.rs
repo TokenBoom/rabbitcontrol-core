@@ -289,6 +289,7 @@ impl SessionLoopCtx<'_> {
             );
         }
         self.hevc_runtime_failed = false;
+        self.sync_hw_caps_snapshot_if_updated();
         self.codec_negotiator = HostCodecNegotiator::new(self.host_encode_caps.clone());
         let replaced_dims = self
             .host

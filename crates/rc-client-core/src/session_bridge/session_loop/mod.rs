@@ -33,7 +33,7 @@ use super::connect::{
 };
 use super::diagnostics::{elapsed_ms_since, stage_name_for_path_kind, NetworkDiagTracker};
 use super::display_ctrl::{
-    build_client_media_caps_msg, sample_hud_with_loss_window_u64, HudLossWindow,
+    build_client_media_caps_msg_with_refinement, sample_hud_with_loss_window_u64, HudLossWindow,
 };
 use super::handle::ScrollDispatchState;
 use super::queues::{
@@ -169,8 +169,10 @@ pub(in crate::session_bridge) struct SessionLoopState<'a> {
     pub(super) pending_update_tx: VecDeque<(bool, Vec<u8>)>,
 
     pub(super) client_decode_caps: Vec<rc_pipeline::CodecCapability>,
+    pub(super) client_refinement_caps: rc_pipeline::RefinementCapability,
     pub(super) client_supports_hevc: bool,
     pub(super) client_supports_av1: bool,
+    pub(super) last_hw_caps_rev: u64,
     pub(super) active_codec: StreamCodec,
     pub(super) desired_codec_pref: CodecSelectionPref,
     pub(super) pending_codec_pref_sync: bool,
@@ -536,12 +538,13 @@ impl<'a> SessionLoopState<'a> {
             && args.cfg.prefer_hardware_decode
             && (is_hardware_decoder
                 || (args.cfg.tools_only && !real_pipeline_built.load(Ordering::Acquire)));
+        // 必须在读缓存前采样修订号，防止探测恰在读缓存后完成导致漏刷新。
+        let last_hw_caps_rev = codec_selector::default_hardware_caps_revision();
         let client_decode_caps = codec_selector::cached_or_platform_decode_caps(use_hw_decode);
-        let client_supports_hevc = use_hw_decode
-            && (rc_pipeline::platform_supports_hevc()
-                || client_decode_caps
-                    .iter()
-                    .any(|c| c.codec == rc_encode::Codec::Hevc && c.hardware));
+        let client_refinement_caps =
+            codec_selector::cached_or_platform_refinement_caps(use_hw_decode);
+        let client_supports_hevc =
+            use_hw_decode && codec_selector::caps_have_hardware_hevc(&client_decode_caps);
         let client_supports_av1 = use_hw_decode
             && client_decode_caps
                 .iter()
@@ -559,11 +562,13 @@ impl<'a> SessionLoopState<'a> {
                 pending_display_tx.push_back(payload);
             }
         } else {
-            if let Some(payload) = display_ctrl::encode_display_ctrl(&build_client_media_caps_msg(
-                &client_decode_caps,
-                use_hw_decode,
-                desired_codec_pref,
-            )) {
+            if let Some(payload) =
+                display_ctrl::encode_display_ctrl(&build_client_media_caps_msg_with_refinement(
+                    &client_decode_caps,
+                    &client_refinement_caps,
+                    desired_codec_pref,
+                ))
+            {
                 pending_display_tx.push_back(payload);
             }
             if !args.cfg.still_refinement_enabled {
@@ -698,8 +703,10 @@ impl<'a> SessionLoopState<'a> {
             pending_display_tx,
             pending_update_tx: VecDeque::new(),
             client_decode_caps,
+            client_refinement_caps,
             client_supports_hevc,
             client_supports_av1,
+            last_hw_caps_rev,
             active_codec: StreamCodec::H264,
             desired_codec_pref,
             pending_codec_pref_sync: false,

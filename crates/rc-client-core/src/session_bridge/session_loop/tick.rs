@@ -1180,6 +1180,7 @@ impl SessionLoopState<'_> {
                         .push(SessionUpdate::RemoteUpdateStatus(rprog));
                 }
             }
+            self.poll_client_hw_caps_refresh();
             if self.flush_pending_lock_state_sync() {
                 *tools_busy = true;
             }

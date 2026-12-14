@@ -12,8 +12,8 @@ use super::super::adapters::{
 };
 use super::super::connect::compute_controller_meta_mode;
 use super::super::display_ctrl::{
-    build_client_media_caps_msg, try_clear_still_overlay, try_resume_or_upgrade_desktop,
-    DesktopUpgradeCtx,
+    build_client_media_caps_msg_with_refinement, try_clear_still_overlay,
+    try_resume_or_upgrade_desktop, DesktopUpgradeCtx,
 };
 use super::super::types::{SessionCommand, SessionUpdate, COMMAND_CHANNEL_CAP};
 use super::SessionLoopState;
@@ -59,13 +59,14 @@ impl SessionLoopState<'_> {
     }
 
     pub(in crate::session_bridge) fn enqueue_client_media_caps(&mut self) {
-        let use_hw_decode = self.effective_use_hw_decode();
         let pref = self.effective_codec_pref();
-        if let Some(payload) = display_ctrl::encode_display_ctrl(&build_client_media_caps_msg(
-            &self.client_decode_caps,
-            use_hw_decode,
-            pref,
-        )) {
+        if let Some(payload) =
+            display_ctrl::encode_display_ctrl(&build_client_media_caps_msg_with_refinement(
+                &self.client_decode_caps,
+                &self.client_refinement_caps,
+                pref,
+            ))
+        {
             self.pending_display_tx.push_back(payload);
         }
     }
@@ -79,6 +80,8 @@ impl SessionLoopState<'_> {
         let prefer_hw = self.cfg.prefer_hardware;
         let prefer_hw_decode = self.cfg.prefer_hardware_decode;
         let t0 = self.t0;
+        let had_real_pipeline = self.real_pipeline_built.load(Ordering::Acquire);
+        let pre_upgrade_hw_caps_rev = crate::codec_selector::default_hardware_caps_revision();
         let upgraded = try_resume_or_upgrade_desktop(
             DesktopUpgradeCtx {
                 client: &mut self.client,
@@ -95,6 +98,7 @@ impl SessionLoopState<'_> {
                 client_supports_hevc: &mut self.client_supports_hevc,
                 client_supports_av1: &mut self.client_supports_av1,
                 client_decode_caps: &mut self.client_decode_caps,
+                client_refinement_caps: &mut self.client_refinement_caps,
                 desired_codec_pref: self.desired_codec_pref,
                 pending_codec_pref_sync: &mut self.pending_codec_pref_sync,
                 user_pinned_codec: self.user_pinned_codec,
@@ -122,8 +126,16 @@ impl SessionLoopState<'_> {
                 )
             },
         );
-        if upgraded && (self.desired_stream_size.is_some() || self.desired_stream_fps.is_some()) {
-            self.replay_desired_stream_params();
+        if upgraded {
+            // 仅首次由占位管线升级至真实管线时（try_resume_or_upgrade_desktop 已同源写入并发送了
+            // client_decode_caps / client_refinement_caps）才推进 last_hw_caps_rev；
+            // 已建真实管线的暂停恢复不覆写，避免吞掉暂停期间完成的后台探测事件。
+            if !had_real_pipeline {
+                self.last_hw_caps_rev = pre_upgrade_hw_caps_rev;
+            }
+            if self.desired_stream_size.is_some() || self.desired_stream_fps.is_some() {
+                self.replay_desired_stream_params();
+            }
         }
         upgraded
     }

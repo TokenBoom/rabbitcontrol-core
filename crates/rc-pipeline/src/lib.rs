@@ -250,19 +250,34 @@ pub trait PlatformMediaProvider: Send + Sync {
         None
     }
 
-    /// 当前平台硬件编解码后端是否支持 HEVC（H.265）低延迟路径。
+    /// 当前平台硬件编解码后端是否支持 HEVC（H.265）低延迟路径（向后兼容对称入口；
+    /// 编解码能力非对称的平台请优先覆写 [`Self::supports_hevc_encode`] 与 [`Self::supports_hevc_decode`]）。
     fn supports_hevc(&self) -> bool {
         false
     }
 
-    /// 查询当前平台编码端编解码器能力清单（默认基于 [`Self::supports_hevc`] 推导，零破坏既有实现）。
-    fn encode_capabilities(&self) -> Vec<CodecCapability> {
-        default_codec_capabilities(self.supports_hevc())
+    /// 当前平台作为**被控端**是否支持 HEVC（H.265）硬件编码（默认回落 [`Self::supports_hevc`]，零破坏既有实现）。
+    ///
+    /// 实现必须 O(1) 非阻塞（建连热路径缓存未命中时会同步调用，严禁在此执行耗时硬件探测）。
+    fn supports_hevc_encode(&self) -> bool {
+        self.supports_hevc()
     }
 
-    /// 查询当前平台解码端编解码器能力清单（默认基于 [`Self::supports_hevc`] 推导，零破坏既有实现）。
+    /// 当前平台作为**控制端**是否支持 HEVC（H.265）硬件解码（默认回落 [`Self::supports_hevc`]，零破坏既有实现）。
+    ///
+    /// 实现必须 O(1) 非阻塞（建连热路径缓存未命中时会同步调用，严禁在此执行耗时硬件探测）。
+    fn supports_hevc_decode(&self) -> bool {
+        self.supports_hevc()
+    }
+
+    /// 查询当前平台编码端编解码器能力清单（默认基于 [`Self::supports_hevc_encode`] 推导，零破坏既有实现）。
+    fn encode_capabilities(&self) -> Vec<CodecCapability> {
+        default_codec_capabilities(self.supports_hevc_encode())
+    }
+
+    /// 查询当前平台解码端编解码器能力清单（默认基于 [`Self::supports_hevc_decode`] 推导，零破坏既有实现）。
     fn decode_capabilities(&self) -> Vec<CodecCapability> {
-        default_codec_capabilities(self.supports_hevc())
+        default_codec_capabilities(self.supports_hevc_decode())
     }
 
     /// 查询当前平台静帧无损/文字细化能力（默认不支持）。
@@ -622,11 +637,25 @@ pub fn select_all(
     ))
 }
 
-/// 查询已注册平台后端是否支持 HEVC（H.265）硬件编解码。
+/// 查询已注册平台后端是否支持 HEVC（H.265）硬件编解码（兼容旧对称查询）。
 pub fn platform_supports_hevc() -> bool {
     PLATFORM_MEDIA_PROVIDER
         .get()
         .is_some_and(|provider| provider.supports_hevc())
+}
+
+/// 查询已注册平台后端是否支持 HEVC（H.265）硬件编码（被控端用）。
+pub fn platform_supports_hevc_encode() -> bool {
+    PLATFORM_MEDIA_PROVIDER
+        .get()
+        .is_some_and(|provider| provider.supports_hevc_encode())
+}
+
+/// 查询已注册平台后端是否支持 HEVC（H.265）硬件解码（控制端用）。
+pub fn platform_supports_hevc_decode() -> bool {
+    PLATFORM_MEDIA_PROVIDER
+        .get()
+        .is_some_and(|provider| provider.supports_hevc_decode())
 }
 
 /// 查询已注册平台后端的编码能力清单；未注册硬件提供者时返回软件兜底能力。

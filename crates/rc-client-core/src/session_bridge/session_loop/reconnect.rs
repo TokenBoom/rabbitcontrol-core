@@ -106,13 +106,12 @@ impl SessionLoopState<'_> {
                 .clone();
             self.is_hardware_decoder = self.is_hw_decoder_slot.load(Ordering::Acquire);
             let use_hw_decode = self.effective_use_hw_decode();
+            self.last_hw_caps_rev = codec_selector::default_hardware_caps_revision();
             self.client_decode_caps = codec_selector::cached_or_platform_decode_caps(use_hw_decode);
-            self.client_supports_hevc = use_hw_decode
-                && (rc_pipeline::platform_supports_hevc()
-                    || self
-                        .client_decode_caps
-                        .iter()
-                        .any(|c| c.codec == rc_encode::Codec::Hevc && c.hardware));
+            self.client_refinement_caps =
+                codec_selector::cached_or_platform_refinement_caps(use_hw_decode);
+            self.client_supports_hevc =
+                use_hw_decode && codec_selector::caps_have_hardware_hevc(&self.client_decode_caps);
             self.client_supports_av1 = use_hw_decode
                 && self
                     .client_decode_caps
@@ -332,5 +331,39 @@ impl SessionLoopState<'_> {
                 self.replay_desired_stream_params();
             }
         }
+    }
+
+    /// 活跃会话中检查本机后台硬件能力探测是否刚刚完成：
+    /// 仅做单次无锁原子读；发现新修订号且解码或静帧细化能力发生变化时，同步更新并补发一次 `ClientMediaCaps`。
+    pub(in crate::session_bridge) fn poll_client_hw_caps_refresh(&mut self) {
+        if (self.client.is_media_paused() && !self.client.has_registered_window_streams())
+            || !self.effective_use_hw_decode()
+        {
+            return;
+        }
+        let rev = codec_selector::default_hardware_caps_revision();
+        if rev == self.last_hw_caps_rev {
+            return;
+        }
+        // 先推进已消费修订号，确保每轮探测完成最多触发一次（零风暴）。
+        self.last_hw_caps_rev = rev;
+        let new_decode_caps = codec_selector::cached_or_platform_decode_caps(true);
+        let new_refinement_caps = codec_selector::cached_or_platform_refinement_caps(true);
+        let new_hevc = codec_selector::caps_have_hardware_hevc(&new_decode_caps);
+        let new_av1 = new_decode_caps
+            .iter()
+            .any(|c| c.codec == rc_encode::Codec::Av1 && c.hardware);
+        if new_decode_caps == self.client_decode_caps
+            && new_refinement_caps == self.client_refinement_caps
+            && new_hevc == self.client_supports_hevc
+            && new_av1 == self.client_supports_av1
+        {
+            return;
+        }
+        self.client_decode_caps = new_decode_caps;
+        self.client_refinement_caps = new_refinement_caps;
+        self.client_supports_hevc = new_hevc;
+        self.client_supports_av1 = new_av1;
+        self.enqueue_client_media_caps();
     }
 }

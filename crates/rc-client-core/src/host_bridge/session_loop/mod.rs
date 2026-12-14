@@ -3,6 +3,7 @@ mod detached;
 mod display_ctrl_features;
 mod display_ctrl_media;
 mod display_helpers;
+mod hw_caps_refresh;
 mod io_pump;
 pub(super) mod stall_guard;
 pub(in crate::host_bridge) mod sys_probe;
@@ -227,6 +228,7 @@ pub(super) struct SessionLoopCtx<'a> {
     pub(super) still_idr_pause_until: Option<Instant>,
     pub(super) hevc_runtime_failed: bool,
     pub(super) base_hevc_supported: bool,
+    pub(super) last_hw_caps_rev: u64,
 
     pub(super) last_reported_screen_state: Option<(bool, bool, bool)>,
     pub(super) last_screen_state_check: Instant,
@@ -344,6 +346,8 @@ impl<'a> SessionLoopCtx<'a> {
 
         let hardware_media_active = prefer_hardware && hardware_video_active;
         let auto_hidpi_active = prefer_hardware && hardware_video_active;
+        // 必须在读缓存前采样修订号，杜绝「读到旧兜底后探测恰好落盘」导致的漏刷新竞态。
+        let last_hw_caps_rev = codec_selector::default_hardware_caps_revision();
         let host_encode_caps =
             codec_selector::cached_or_platform_encode_caps(hardware_media_active);
 
@@ -362,7 +366,9 @@ impl<'a> SessionLoopCtx<'a> {
         );
         let still_last_dropped_total = host.transport_tx_dropped_datagrams();
         let still_last_encoded_frame_count = host.encoded_frame_count();
-        let base_hevc_supported = hardware_media_active && rc_pipeline::platform_supports_hevc();
+        // 被控端仅以本机编码能力（硬件 HEVC）为准，与控制端解码能力彻底解耦。
+        let base_hevc_supported =
+            hardware_media_active && codec_selector::caps_have_hardware_hevc(&host_encode_caps);
 
         let last_controller_meta_gen = host.controller_meta_gen();
         let active_controller_connected_at_ms = unix_now_ms();
@@ -526,6 +532,7 @@ impl<'a> SessionLoopCtx<'a> {
             still_idr_pause_until: None,
             hevc_runtime_failed: false,
             base_hevc_supported,
+            last_hw_caps_rev,
             last_reported_screen_state: None,
             last_screen_state_check: Instant::now(),
             mid_session_wake: MidSessionWakeDriver::new(),
@@ -708,6 +715,9 @@ impl<'a> SessionLoopCtx<'a> {
         self.poll_screen_state_and_wake();
         self.poll_cursor_shape();
         stall_guard.mark_sys();
+
+        // 2.6) 若后台硬件能力探测在会话进行中完成，单次无锁原子比对触发热刷新并重推 Capabilities。
+        self.poll_hardware_caps_refresh();
 
         // 3) & 4) 工具复用通道出站节流泵、静止补帧与系统音频泵。
         let audio_busy = self.flush_outgoing_tools_and_media(&mut tools_busy);

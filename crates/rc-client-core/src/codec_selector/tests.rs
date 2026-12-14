@@ -1,3 +1,6 @@
+use std::fs;
+use std::thread;
+
 use super::*;
 use std::time::{Duration, Instant};
 
@@ -969,6 +972,206 @@ fn hardware_caps_probe_lease_reclaims_hung_probe_and_falls_back_in_memory_only()
     std::thread::sleep(Duration::from_millis(30));
     assert!(store.cached_snapshot().is_none());
     assert!(!cache_path.exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn platform_provider_role_separated_hevc_defaults_and_selectable_hardware_gate() {
+    use rc_pipeline::PlatformMediaProvider;
+
+    struct AsymmetricEncodeOnlyHevcProvider;
+    impl PlatformMediaProvider for AsymmetricEncodeOnlyHevcProvider {
+        fn supports_hevc(&self) -> bool {
+            false
+        }
+        fn supports_hevc_encode(&self) -> bool {
+            true
+        }
+        fn supports_hevc_decode(&self) -> bool {
+            false
+        }
+    }
+
+    struct LegacySymmetricProvider(bool);
+    impl PlatformMediaProvider for LegacySymmetricProvider {
+        fn supports_hevc(&self) -> bool {
+            self.0
+        }
+    }
+
+    let asym = AsymmetricEncodeOnlyHevcProvider;
+    assert!(!asym.supports_hevc());
+    assert!(asym.supports_hevc_encode());
+    assert!(!asym.supports_hevc_decode());
+    assert!(caps_have_hardware_hevc(&asym.encode_capabilities()));
+    assert!(!caps_have_hardware_hevc(&asym.decode_capabilities()));
+
+    let legacy_yes = LegacySymmetricProvider(true);
+    assert!(legacy_yes.supports_hevc_encode());
+    assert!(legacy_yes.supports_hevc_decode());
+    assert!(caps_have_hardware_hevc(&legacy_yes.encode_capabilities()));
+    assert!(caps_have_hardware_hevc(&legacy_yes.decode_capabilities()));
+
+    let legacy_no = LegacySymmetricProvider(false);
+    assert!(!legacy_no.supports_hevc_encode());
+    assert!(!legacy_no.supports_hevc_decode());
+    assert!(!caps_have_hardware_hevc(&legacy_no.encode_capabilities()));
+
+    // 软件 HEVC/AV1 编码档不得通过 caps_have_hardware_hevc 或 is_codec_selectable
+    let sw_hevc_only = vec![
+        CodecCapability {
+            codec: Codec::Hevc,
+            hardware: false,
+            max_width: 1920,
+            max_height: 1080,
+            max_pixel_rate: 62_000_000,
+            screen_content_tools: false,
+            chroma: ChromaSubsampling::Yuv420,
+            latency_tier: LatencyTier::Normal,
+        },
+        CodecCapability {
+            codec: Codec::Av1,
+            hardware: false,
+            max_width: 1920,
+            max_height: 1080,
+            max_pixel_rate: 62_000_000,
+            screen_content_tools: false,
+            chroma: ChromaSubsampling::Yuv420,
+            latency_tier: LatencyTier::Normal,
+        },
+        CodecCapability {
+            codec: Codec::H264,
+            hardware: false,
+            max_width: 1920,
+            max_height: 1080,
+            max_pixel_rate: 62_000_000,
+            screen_content_tools: false,
+            chroma: ChromaSubsampling::Yuv420,
+            latency_tier: LatencyTier::Normal,
+        },
+    ];
+    assert!(!caps_have_hardware_hevc(&sw_hevc_only));
+    let mut neg = HostCodecNegotiator::new(sw_hevc_only);
+    let _ = neg.on_client_media_caps(
+        macos_m3_client_decode_caps(),
+        None,
+        CodecSelectionPref::Auto,
+        true,
+        StreamTarget {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+        },
+        NetworkHint::default(),
+    );
+    assert!(!neg.is_codec_selectable(Codec::Hevc, ResolutionTier::Fhd1080));
+    assert!(!neg.is_codec_selectable(Codec::Av1, ResolutionTier::Fhd1080));
+    assert!(neg.is_codec_selectable(Codec::H264, ResolutionTier::Fhd1080));
+}
+
+#[test]
+fn hardware_caps_store_revision_and_negotiator_live_update() {
+    let dir = std::env::temp_dir().join(format!(
+        "rc-hw-caps-rev-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let cache_path = dir.join("caps.json");
+    let key = HardwareCapsCacheKey::current_default();
+
+    // 1) 磁盘无缓存时修订号从 0 起步；后台探测完成后单调递增至 1
+    let store = HardwareCapsStore::new_from_disk(cache_path.clone(), key.clone());
+    assert_eq!(store.revision(), 0);
+    assert!(store.trigger_background_probe(|| {
+        (
+            win_host_caps(),
+            macos_m3_client_decode_caps(),
+            RefinementCapability {
+                supported: true,
+                true_rgb_capture: true,
+                formats: vec!["qoi".into()],
+            },
+        )
+    }));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while store.revision() == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(store.revision(), 1);
+    assert!(store.cached_snapshot().is_some());
+
+    // 2) 新进程从已有磁盘缓存加载时修订号初始为 1
+    let deadline_disk = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while store.is_probe_in_flight() && std::time::Instant::now() < deadline_disk {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let reloaded = HardwareCapsStore::new_from_disk(cache_path, key);
+    assert_eq!(reloaded.revision(), 1);
+
+    // 2.5) 重复写入相同能力表时修订号不得无意义自增（防空转风暴）
+    assert!(reloaded.trigger_background_probe(|| {
+        (
+            win_host_caps(),
+            macos_m3_client_decode_caps(),
+            RefinementCapability {
+                supported: true,
+                true_rgb_capture: true,
+                formats: vec!["qoi".into()],
+            },
+        )
+    }));
+    let deadline_same = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while reloaded.is_probe_in_flight() && std::time::Instant::now() < deadline_same {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(
+        reloaded.revision(),
+        1,
+        "identical probe output must not bump revision"
+    );
+
+    // 3) HostCodecNegotiator::update_host_encode_caps 幂等且保留既有熔断器与手动偏好
+    let h264_only = rc_pipeline::default_codec_capabilities(false);
+    let mut neg = HostCodecNegotiator::new(h264_only.clone());
+    assert!(!neg.update_host_encode_caps(h264_only));
+    let target = StreamTarget {
+        width: 2560,
+        height: 1440,
+        fps: 120,
+    };
+    let net = NetworkHint {
+        is_lan: true,
+        is_relay: false,
+        estimated_bitrate_bps: 30_000_000,
+        ..NetworkHint::default()
+    };
+    let p_before = neg.on_client_media_caps(
+        macos_m3_client_decode_caps(),
+        None,
+        CodecSelectionPref::Auto,
+        true,
+        target,
+        net,
+    );
+    assert_eq!(p_before.codec, Codec::H264);
+    assert!(neg.has_client_media_caps());
+    assert!(!neg.is_manual_pref());
+
+    // 探测补回 HEVC 硬件编码能力后，recompute_plan 自动升级至 HEVC
+    assert!(neg.update_host_encode_caps(rc_pipeline::default_codec_capabilities(true)));
+    assert!(!neg.update_host_encode_caps(rc_pipeline::default_codec_capabilities(true)));
+    let p_after = neg.recompute_plan(target, net);
+    assert_eq!(p_after.codec, Codec::Hevc);
+
+    // 熔断 HEVC 后再次更新能力表，不得清除熔断状态
+    let _ = neg.on_encode_failure(Codec::Hevc, "hevc failed", Codec::H264, target, net);
+    assert!(neg.update_host_encode_caps(win_host_caps()));
+    assert!(!neg.is_codec_selectable(Codec::Hevc, target.resolution_tier()));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

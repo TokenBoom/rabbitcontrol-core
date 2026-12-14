@@ -459,6 +459,7 @@ impl SessionLoopCtx<'_> {
         supports_ext_codec_flags: bool,
     ) {
         self.clear_deferred_set_stream_codec();
+        self.sync_hw_caps_snapshot_if_updated();
         self.still_refine
             .on_client_media_caps(refinement_caps.as_ref(), pref);
         if let Some(cur) = self.host.negotiated() {
