@@ -155,6 +155,7 @@ fn encode_decode_roundtrip_and_size_limit() {
         supports_window_notifications: false,
         supports_window_file_drop: false,
         supports_window_virtual_display: None,
+        codec_choice_v1: Default::default(),
     };
     let encoded_caps = encode_display_ctrl(&caps).expect("encode capabilities");
     assert_eq!(decode_display_ctrl(&encoded_caps), Some(caps));
@@ -211,6 +212,7 @@ fn encode_decode_roundtrip_and_size_limit() {
             supports_window_notifications: false,
             supports_window_file_drop: false,
             supports_window_virtual_display: None,
+            codec_choice_v1: Default::default(),
         }
     );
 
@@ -258,6 +260,7 @@ fn encode_decode_roundtrip_and_size_limit() {
         supports_app_audio: false,
         supports_window_notifications: false,
         supports_window_file_drop: false,
+        codec_choice_v1: Default::default(),
     };
     let enc_client_caps = encode_display_ctrl(&client_caps).expect("encode client_media_caps");
     assert_eq!(decode_display_ctrl(&enc_client_caps), Some(client_caps));
@@ -896,6 +899,7 @@ fn capabilities_capture_backend_and_encoder_hardware_serde_compat() {
         supports_window_notifications: false,
         supports_window_file_drop: false,
         supports_window_virtual_display: None,
+        codec_choice_v1: Default::default(),
     };
     let enc_hw = encode_display_ctrl(&hw_caps).expect("encode hw caps");
     let val_hw: serde_json::Value = serde_json::from_slice(&enc_hw).unwrap();

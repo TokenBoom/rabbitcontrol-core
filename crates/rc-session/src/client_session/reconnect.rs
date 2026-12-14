@@ -554,6 +554,7 @@ impl ClientSession {
                             }
                         };
                         pipeline.set_clock(Arc::clone(&self.clock));
+                        pipeline.set_recoverable_decode_errors(self.recoverable_decode_errors);
                         // H4：替换管线前累加旧管线的无界上屏帧数。
                         if let Some(old_p) = self.pipeline.as_ref() {
                             self.prev_pipelines_displayed = self

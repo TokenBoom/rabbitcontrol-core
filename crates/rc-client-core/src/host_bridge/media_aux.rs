@@ -305,23 +305,37 @@ pub(super) fn normalize_capture_backend(
     }
 }
 
-/// 根据当前激活编码器、编码能力表与硬件媒体激活标志，精确判定当前是否使用硬件编码。
+/// 根据当前激活编码器、实时后端加速证据、编码能力表与硬件媒体激活标志，精确判定当前是否使用硬件编码。
+///
+/// 当平台工厂已提供结构化实时加速证据（`live_accel`）时优先以实测/实时证据为准；
+/// 绝不对不在 `encode_caps` 中的未知/手动格式盲目返回 `Some(true)`。
 pub(super) fn resolve_host_encoder_hardware(
     active_codec: rc_encode::Codec,
     encode_caps: &[rc_pipeline::CodecCapability],
     hardware_media_active: bool,
+    live_accel: Option<rc_pipeline::CodecAccelerationEvidence>,
 ) -> Option<bool> {
     if !hardware_media_active {
         return Some(false);
     }
-    if let Some(cap) = encode_caps.iter().find(|c| c.codec == active_codec) {
-        Some(cap.hardware)
-    } else {
-        Some(true)
+    if let Some(accel) = live_accel {
+        return match accel {
+            rc_pipeline::CodecAccelerationEvidence::VerifiedHardware
+            | rc_pipeline::CodecAccelerationEvidence::DeclaredHardware => Some(true),
+            rc_pipeline::CodecAccelerationEvidence::Software => Some(false),
+            rc_pipeline::CodecAccelerationEvidence::Unverified => None,
+        };
     }
+    encode_caps
+        .iter()
+        .find(|c| c.codec == active_codec)
+        .map(|cap| cap.hardware)
 }
 
-/// 编码当前被控端 `DisplayControlMsg::Capabilities` 载荷（含非对称能力明细、扩展标志位声明、权威编解码代次、静止补帧流纪元、算力自适应状态及采集/硬编明细）。
+/// 编码当前被控端 `DisplayControlMsg::Capabilities` 载荷（含非对称能力明细、扩展标志位声明、权威编解码代次、静止补帧流纪元、算力自适应状态、采集/硬编明细与 `codec_choice_v1` 权威快照）。
+///
+/// 若包含完整预设与诊断明细时超过 `256 KiB` 上限，自动剥离非必需预设与冗余明细重试，
+/// 确保 `codec_choice_v1` 确认与操作回执绝不因超限被静默丢弃。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn encode_host_display_caps(
     host: &HostSession,
@@ -337,6 +351,8 @@ pub(super) fn encode_host_display_caps(
     adaptive: &AdaptiveCapsMeta,
     capture_backend: Option<String>,
     window_caps: display_ctrl::WindowModeCapabilities,
+    live_encoder_accel: Option<rc_pipeline::CodecAccelerationEvidence>,
+    codec_choice_v1: display_ctrl::CodecChoiceExtField<display_ctrl::HostCodecChoiceExt>,
 ) -> Option<Vec<u8>> {
     let cur = host.negotiated()?;
     let tier = ResolutionTier::from_dimensions(cur.width, cur.height);
@@ -345,13 +361,17 @@ pub(super) fn encode_host_display_caps(
     let current_codec = Some(active_codec.as_str().to_string());
     let supported_codecs = host_supported_codecs(negotiator, tier, hevc_available);
     let encode_caps = negotiator.host_encode_caps().to_vec();
-    let encoder_hardware =
-        resolve_host_encoder_hardware(active_codec, &encode_caps, hardware_media_active);
+    let encoder_hardware = resolve_host_encoder_hardware(
+        active_codec,
+        &encode_caps,
+        hardware_media_active,
+        live_encoder_accel,
+    );
     let decode_caps = codec_selector::cached_or_platform_decode_caps(hardware_media_active);
     let refinement_caps = Some(codec_selector::cached_or_platform_refinement_caps(
         hardware_media_active,
     ));
-    display_ctrl::encode_display_ctrl(&DisplayControlMsg::Capabilities {
+    let full = DisplayControlMsg::Capabilities {
         current_width: cur.width,
         current_height: cur.height,
         current_fps: cur.fps,
@@ -361,8 +381,8 @@ pub(super) fn encode_host_display_caps(
         max_height: max_res.height,
         max_fps,
         presets,
-        current_codec,
-        supported_codecs,
+        current_codec: current_codec.clone(),
+        supported_codecs: supported_codecs.clone(),
         encode_caps,
         decode_caps,
         refinement_caps,
@@ -378,6 +398,48 @@ pub(super) fn encode_host_display_caps(
         requested_width: adaptive.requested_width,
         requested_height: adaptive.requested_height,
         requested_fps: adaptive.requested_fps,
+        capture_backend: capture_backend.clone(),
+        encoder_hardware,
+        supports_window_mode: window_caps.supports_window_mode,
+        max_window_streams: window_caps.max_window_streams,
+        supports_unicode_text_input: window_caps.supports_unicode_text_input,
+        supports_app_audio: window_caps.supports_app_audio,
+        supports_window_notifications: window_caps.supports_window_notifications,
+        supports_window_file_drop: window_caps.supports_window_file_drop,
+        supports_window_virtual_display: window_caps.supports_window_virtual_display,
+        codec_choice_v1: codec_choice_v1.clone(),
+    };
+    if let Some(bytes) = display_ctrl::encode_display_ctrl(&full) {
+        return Some(bytes);
+    }
+    // 超限降级：剥离大型 presets 与冗余明细，保底送出必需字段与 codec_choice_v1 状态快照。
+    display_ctrl::encode_display_ctrl(&DisplayControlMsg::Capabilities {
+        current_width: cur.width,
+        current_height: cur.height,
+        current_fps: cur.fps,
+        native_width: native_res.width,
+        native_height: native_res.height,
+        max_width: max_res.width,
+        max_height: max_res.height,
+        max_fps,
+        presets: Vec::new(),
+        current_codec,
+        supported_codecs,
+        encode_caps: Vec::new(),
+        decode_caps: Vec::new(),
+        refinement_caps: None,
+        supports_ext_codec_flags: true,
+        codec_generation: negotiator.codec_generation(),
+        still_stream_epoch,
+        supports_pixel_scroll: true,
+        supports_controller_meta: true,
+        display_width: active_display_logical.width,
+        display_height: active_display_logical.height,
+        display_hidpi,
+        adaptive_reason: None,
+        requested_width: None,
+        requested_height: None,
+        requested_fps: None,
         capture_backend,
         encoder_hardware,
         supports_window_mode: window_caps.supports_window_mode,
@@ -387,6 +449,7 @@ pub(super) fn encode_host_display_caps(
         supports_window_notifications: window_caps.supports_window_notifications,
         supports_window_file_drop: window_caps.supports_window_file_drop,
         supports_window_virtual_display: window_caps.supports_window_virtual_display,
+        codec_choice_v1,
     })
 }
 

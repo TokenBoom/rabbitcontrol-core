@@ -354,6 +354,7 @@ impl ClientSession {
                 .saturating_add(old_p.displayed());
         }
         pipeline.set_clock(Arc::clone(&self.clock));
+        pipeline.set_recoverable_decode_errors(self.recoverable_decode_errors);
         self.pipeline = Some(pipeline);
         self.pipeline_generation += 1;
         self.last_displayed = 0;

@@ -536,7 +536,10 @@ impl SessionLoopCtx<'_> {
         stream_cfg.codec = if is_popover {
             rc_encode::Codec::H264
         } else {
-            self.host.active_codec()
+            self.codec_choice.effective_window_codec(
+                self.host.active_codec(),
+                self.codec_negotiator.host_encode_caps(),
+            )
         };
         stream_cfg.prefer_hardware = self.prefer_hardware;
         stream_cfg.pace_capture = !self.prefer_hardware;

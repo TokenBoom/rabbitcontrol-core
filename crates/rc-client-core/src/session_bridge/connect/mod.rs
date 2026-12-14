@@ -24,9 +24,9 @@ use crate::relay_transport::{
 use crate::switchable_transport::{CandidateTransport, SwitchHandle, SwitchableTransport};
 
 use super::adapters::{
-    build_controller_pipeline, create_clipboard_backend, fake_controller_stack,
-    ActiveRelayInterrupt, BridgeInputCapture, BridgeTransport, LanQuicTransport, LayerLease,
-    RendererHandle,
+    build_controller_pipeline_with_policy, create_clipboard_backend, fake_controller_stack,
+    ActiveDecoderInfoSlot, ActiveRelayInterrupt, BridgeInputCapture, BridgeTransport,
+    LanQuicTransport, LayerLease, RendererHandle,
 };
 use super::classify::{
     classify_relay_connect_error, is_busy_controlled_reason, is_preempted_reason,
@@ -172,6 +172,8 @@ pub(in crate::session_bridge) struct ConnectEnv<'a> {
     pub(in crate::session_bridge) want_real_pipeline: Arc<AtomicBool>,
     pub(in crate::session_bridge) real_pipeline_built: Arc<AtomicBool>,
     pub(in crate::session_bridge) is_hw_decoder_slot: Arc<AtomicBool>,
+    pub(in crate::session_bridge) active_decoder_info: ActiveDecoderInfoSlot,
+    pub(in crate::session_bridge) manual_decoder_bypass_cache: Arc<AtomicBool>,
 }
 
 /// 建连与握手成功后的会话运行要素。
@@ -236,6 +238,8 @@ impl ConnectEnv<'_> {
         let want_real = Arc::clone(&self.want_real_pipeline);
         let built_real = Arc::clone(&self.real_pipeline_built);
         let hw_slot = Arc::clone(&self.is_hw_decoder_slot);
+        let active_decoder_info = Arc::clone(&self.active_decoder_info);
+        let manual_decoder_bypass_cache = Arc::clone(&self.manual_decoder_bypass_cache);
         let prefer_hw = self.cfg.prefer_hardware;
         let prefer_hw_decode = self.cfg.prefer_hardware_decode;
         let surface_slot = Arc::clone(&self.render_surface);
@@ -263,18 +267,24 @@ impl ConnectEnv<'_> {
                 // tools_only 模式严禁创建硬件 VT/Metal，也不写入 layer_lease。
                 built_real.store(false, Ordering::Release);
                 hw_slot.store(false, Ordering::Release);
+                active_decoder_info.set(
+                    Some("tools-only".to_string()),
+                    rc_pipeline::CodecAccelerationEvidence::Unverified,
+                );
                 return Ok(pipeline);
             }
             let pre_surface = surface_slot
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            let built = build_controller_pipeline(
+            let built = build_controller_pipeline_with_policy(
                 pcfg,
                 prefer_hw,
                 prefer_hw_decode,
                 t0,
                 pre_surface.as_ref(),
+                &active_decoder_info,
+                &manual_decoder_bypass_cache,
             )?;
             let final_label = match backend_suffix {
                 Some(suffix) => format!("{} {suffix}", built.backend_label),

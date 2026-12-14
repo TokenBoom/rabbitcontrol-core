@@ -91,34 +91,50 @@ impl SessionLoopCtx<'_> {
         let req_h = self.adaptive_caps.requested_height.unwrap_or(cur.height);
         let req_fps = self.adaptive_caps.requested_fps.unwrap_or(cur.fps);
         self.heartbeat_watchdog();
-        let reconfig_res = self.host.reconfigure_stream(
-            step.target_width,
-            step.target_height,
-            Some(step.target_fps),
-            Some(self.session_max_res),
-        );
+        let reconfig_res = if self.codec_choice.is_v1_activated() {
+            self.rebuild_desktop_v1_aware(
+                prev_codec,
+                super::codec_choice_ops::RebuildResPolicy::Exact(rc_types::Resolution::new(
+                    step.target_width,
+                    step.target_height,
+                )),
+                step.target_fps,
+                false,
+                false,
+                rc_pipeline::CodecRestrictionReason::EncoderInitFailed,
+            )
+        } else {
+            self.host.reconfigure_stream(
+                step.target_width,
+                step.target_height,
+                Some(step.target_fps),
+                Some(self.session_max_res),
+            )
+        };
         self.heartbeat_watchdog();
         match reconfig_res {
             Ok(actual) => {
                 let actual_codec = self.host.active_codec();
                 if actual_codec != prev_codec {
-                    let fail_target = crate::codec_selector::StreamTarget {
-                        width: step.target_width,
-                        height: step.target_height,
-                        fps: step.target_fps,
-                    };
-                    let net_hint = self.current_net_hint();
-                    let _ = self.codec_negotiator.on_encode_failure(
-                        prev_codec,
-                        "compute bwe step-down encoder fallback",
-                        actual_codec,
-                        fail_target,
-                        net_hint,
-                    );
-                    if prev_codec == rc_encode::Codec::Hevc {
-                        self.hevc_runtime_failed = true;
+                    if !self.codec_choice.is_v1_activated() {
+                        let fail_target = crate::codec_selector::StreamTarget {
+                            width: step.target_width,
+                            height: step.target_height,
+                            fps: step.target_fps,
+                        };
+                        let net_hint = self.current_net_hint();
+                        let _ = self.codec_negotiator.on_encode_failure(
+                            prev_codec,
+                            "compute bwe step-down encoder fallback",
+                            actual_codec,
+                            fail_target,
+                            net_hint,
+                        );
+                        if prev_codec == rc_encode::Codec::Hevc {
+                            self.hevc_runtime_failed = true;
+                        }
+                        self.codec_negotiator.bump_generation();
                     }
-                    self.codec_negotiator.bump_generation();
                     self.reset_compute_bwe_for_change(Some(prev_ceiling_key), true);
                 } else {
                     self.adaptive_caps = AdaptiveCapsMeta {
@@ -140,6 +156,10 @@ impl SessionLoopCtx<'_> {
                 eprintln!(
                     "[rc-ui-host] 算力自适应降档 ({}x{}@{}fps, {}) 失败: {err}",
                     step.target_width, step.target_height, step.target_fps, step.reason
+                );
+                self.commit_v1_unavailable_if_pipeline_lost(
+                    prev_codec,
+                    rc_pipeline::CodecRestrictionReason::EncoderInitFailed,
                 );
             }
         }

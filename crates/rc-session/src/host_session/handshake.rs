@@ -728,6 +728,8 @@ impl HostSession {
         self.key_batches_total = 0;
         self.frame_seq_offset = 0;
         self.last_sent_frame_seq = None;
+        self.accepted_desktop_seqs.clear();
+        self.capture_recoverable_encode_errors = false;
         self.encoded_frames_offset = 0;
         self.fec_smoothed_loss = 0.0;
         self.last_tx_loss_rate = 0.0;

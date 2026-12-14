@@ -29,6 +29,7 @@
 //! 会话零点锚首个采集帧是构造闭包方的职责（照 `run_real`
 //! 的 `origin_slot` 模式，`crates/rc-loopback/src/lib.rs` 的 `run_real`）。
 
+mod codec_reconfig;
 mod control;
 mod handshake;
 mod lifecycle;
@@ -43,6 +44,7 @@ pub use handshake::{
 };
 pub use types::{
     DetachOutcome, HostRunSummary, HostSessionConfig, HostTickReport, PipelineFactoryFor,
+    PipelineFactoryForAttempt, StreamRebuildCandidate, StreamRebuildOutcome,
 };
 pub use window_streams::{
     ClosedWindowStream, WindowBitrateAllocator, WindowBitrateInput, WindowInputHandler,
@@ -177,6 +179,10 @@ pub struct HostSession {
     pipeline_factory: Option<Box<dyn FnMut() -> Result<HostPipeline> + Send>>,
     /// T18：带裁定参数的管线工厂（CLI 用；优先于 `pipeline_factory`）。
     pipeline_factory_for: Option<PipelineFactoryFor>,
+    /// 新版按次尝试策略的管线工厂（优先于 `pipeline_factory_for`）。
+    pipeline_factory_for_attempt: Option<PipelineFactoryForAttempt>,
+    /// 新版恢复模式开关：运行中桌面编码 `Error::Encoder(_)` 转为非中止事件上报。
+    capture_recoverable_encode_errors: bool,
     /// 下一个全新会话的 Welcome 置 host_flags bit1（饱和刷新后置位）。
     /// 消费点**不是**发出 Welcome——而是「进入 Streaming 后收到对端后续
     /// 证据（该连接首条 Reliable/Urgent 消息）」或 resume 命中（发现 6：
@@ -251,6 +257,8 @@ pub struct HostSession {
     last_sent_frame_seq: Option<u64>,
     /// 本拍主桌面非空整批实际被传输层受理时的最高线上 `frame_seq`（仅本拍传输受理，非对端网络确认）。
     desktop_batch_seq: Option<u64>,
+    /// 近期已提交传输层受理的主桌面单帧序号有界环（容量 256，用于 `CodecChoiceFailure` 精确核对来源）。
+    accepted_desktop_seqs: VecDeque<u64>,
     /// 本会话当前生效的视频编码器（初始跟随 `cfg.pipeline.codec`，每次全新会话落成时复位）。
     active_codec: rc_encode::Codec,
     /// 下一次管线热重建目标显示器 ID（与 `cfg.pipeline.display_id` 基线模板分离，避免污染新会话 `finalize_session`）。
@@ -448,6 +456,8 @@ impl HostSession {
             pipeline_alive: false,
             pipeline_factory: None,
             pipeline_factory_for: None,
+            pipeline_factory_for_attempt: None,
+            capture_recoverable_encode_errors: false,
             pending_epoch_reset: false,
             refresh_base_us: None,
             dirty_candidates_total: 0,
@@ -476,6 +486,9 @@ impl HostSession {
             frame_seq_offset: 0,
             last_sent_frame_seq: None,
             desktop_batch_seq: None,
+            accepted_desktop_seqs: VecDeque::with_capacity(
+                codec_reconfig::MAX_ACCEPTED_DESKTOP_SEQS,
+            ),
             active_codec,
             target_display_id,
             target_shows_cursor,
@@ -779,6 +792,11 @@ impl HostSession {
                                         .as_ref()
                                         .map_or(0, |t| t.tx_abandoned_idr_frames());
                                     latest_tx_dropped = None;
+                                    if sent > 0 {
+                                        if let Some(s) = cur_seq {
+                                            self.record_accepted_desktop_seq(s.0);
+                                        }
+                                    }
                                     if abandoned_idr_after > abandoned_idr_before {
                                         passthrough_p_dropped = true;
                                         break;
@@ -795,6 +813,11 @@ impl HostSession {
                                     let sent = self.send_datagrams_owned_best_effort(chunk);
                                     total_sent += sent;
                                     all_chunks_accepted &= sent == chunk_len;
+                                    if sent > 0 {
+                                        if let Some(s) = cur_seq {
+                                            self.record_accepted_desktop_seq(s.0);
+                                        }
+                                    }
                                     let dropped_after = self
                                         .transport
                                         .as_ref()
@@ -809,8 +832,21 @@ impl HostSession {
                             idr_seqs = idr_sent_seqs;
                             report.datagrams_sent = total_sent;
                         } else {
+                            let mut batch_seqs: Vec<u64> = Vec::with_capacity(4);
+                            for d in &datagrams {
+                                if let Ok(h) = rc_proto::MediaHeader::parse(d) {
+                                    if batch_seqs.last().copied() != Some(h.frame_seq.0) {
+                                        batch_seqs.push(h.frame_seq.0);
+                                    }
+                                }
+                            }
                             report.datagrams_sent =
                                 self.send_datagrams_owned_best_effort(datagrams);
+                            if report.datagrams_sent > 0 {
+                                for s in batch_seqs {
+                                    self.record_accepted_desktop_seq(s);
+                                }
+                            }
                         }
                         if expected > 0
                             && report.datagrams_sent == expected

@@ -261,6 +261,7 @@ impl HostSession {
         pipeline.set_clock(Arc::clone(&self.clock));
         pipeline.set_shared_frame_seq(Arc::clone(&self.shared_frame_seq));
         pipeline.attach_shared_wake(Arc::clone(&self.shared_wake));
+        pipeline.set_capture_recoverable_encode_errors(self.capture_recoverable_encode_errors);
         pipeline.request_idr();
         pipeline.set_fec_loss_rate(if self.fec_active {
             self.fec_smoothed_loss
@@ -426,6 +427,8 @@ impl HostSession {
 
         if !force
             && !was_initial_pending
+            && self.pipeline_alive
+            && self.pipeline.is_some()
             && target_w == cur.width
             && target_h == cur.height
             && target_fps == cur.fps
@@ -473,7 +476,7 @@ impl HostSession {
         let mut prev_pcfg = self.cfg.pipeline.clone();
         prev_pcfg.resolution = rc_types::Resolution::new(cur.width, cur.height);
         prev_pcfg.fps = cur.fps;
-        prev_pcfg.bitrate_bps = target_bitrate;
+        prev_pcfg.bitrate_bps = desktop_bitrate;
         prev_pcfg.codec = prev_codec;
         prev_pcfg.display_id = self.live_display_id;
         prev_pcfg.shows_cursor = self.live_shows_cursor;
@@ -534,6 +537,9 @@ impl HostSession {
                     restored.set_clock(Arc::clone(&session.clock));
                     restored.set_shared_frame_seq(Arc::clone(&session.shared_frame_seq));
                     restored.attach_shared_wake(Arc::clone(&session.shared_wake));
+                    restored.set_capture_recoverable_encode_errors(
+                        session.capture_recoverable_encode_errors,
+                    );
                     restored.request_idr();
                     restored.set_fec_loss_rate(if session.fec_active {
                         session.fec_smoothed_loss
@@ -616,6 +622,7 @@ impl HostSession {
         pipeline.set_clock(Arc::clone(&self.clock));
         pipeline.set_shared_frame_seq(Arc::clone(&self.shared_frame_seq));
         pipeline.attach_shared_wake(Arc::clone(&self.shared_wake));
+        pipeline.set_capture_recoverable_encode_errors(self.capture_recoverable_encode_errors);
         pipeline.request_idr();
         pipeline.set_fec_loss_rate(if self.fec_active {
             self.fec_smoothed_loss

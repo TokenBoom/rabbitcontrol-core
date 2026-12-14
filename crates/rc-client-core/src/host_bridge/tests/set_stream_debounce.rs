@@ -369,6 +369,7 @@ fn set_stream_cross_control_cleanup_r18_and_error_cooldown() {
             supports_app_audio: false,
             supports_window_notifications: false,
             supports_window_file_drop: false,
+            codec_choice_v1: Default::default(),
         },
     );
     assert!(
@@ -399,6 +400,7 @@ fn set_stream_cross_control_cleanup_r18_and_error_cooldown() {
             supports_app_audio: false,
             supports_window_notifications: false,
             supports_window_file_drop: false,
+            codec_choice_v1: Default::default(),
         },
     );
     assert_eq!(

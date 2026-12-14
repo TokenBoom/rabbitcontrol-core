@@ -16,6 +16,7 @@ fn client_media_caps_payload(pref: crate::codec_selector::CodecSelectionPref) ->
         supports_app_audio: false,
         supports_window_notifications: false,
         supports_window_file_drop: false,
+        codec_choice_v1: Default::default(),
     })
     .expect("encode ClientMediaCaps")
 }
@@ -142,6 +143,7 @@ fn host_hw_caps_refresh_activates_still_refine_and_preserves_compute_ceiling() {
         supports_app_audio: false,
         supports_window_notifications: false,
         supports_window_file_drop: false,
+        codec_choice_v1: Default::default(),
     })
     .expect("encode ClientMediaCaps with refinement");
     ctx.dispatch_display_ctrl_msg(caps_with_refine);

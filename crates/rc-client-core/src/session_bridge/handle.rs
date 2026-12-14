@@ -9,10 +9,13 @@ use rc_input::{InputEvent, KeyboardLockState, StreamBEvent};
 use rc_session::{ToolPermissions, WindowFrameSink, TOOL_CHANNEL_TERMINAL};
 use rc_tools::{FileEvent, PortMapRuleSnapshot, TerminalEvent, WindowDropDirection};
 
-use crate::display_ctrl::{DisplayControlMsg, WindowModeCapabilities};
+use crate::display_ctrl::{
+    CodecChoiceMode, DisplayControlMsg, StreamCodec, WindowModeCapabilities,
+};
 use crate::platform::PreallocatedRenderSurface;
 
 use super::adapters::{ActiveRelayInterrupt, LayerLease};
+use super::codec_choice_client::CodecChoiceSnapshot;
 use super::queues::{BoundedInputQueue, BoundedQueue, BoundedUpdateQueue, LockStateSyncShared};
 use super::session_loop::{run_session_thread, SessionThreadArgs};
 use super::tools::file_worker::{WorkerExitGuard, WorkerExitSignal};
@@ -229,6 +232,7 @@ pub struct SessionHandle {
     pub(in crate::session_bridge) external_network_gen: Arc<AtomicU64>,
     pub(in crate::session_bridge) window_shared: Arc<WindowBridgeShared>,
     pub(in crate::session_bridge) lock_state_sync: LockStateSyncShared,
+    pub(in crate::session_bridge) codec_choice_snapshot: Arc<Mutex<Option<CodecChoiceSnapshot>>>,
     pub(in crate::session_bridge) session_exited: Option<Arc<WorkerExitSignal>>,
     pub(in crate::session_bridge) thread: Option<JoinHandle<()>>,
 }
@@ -287,6 +291,8 @@ impl SessionHandle {
         let scroll_state = Arc::new(ScrollDispatchState::new());
         let window_shared = Arc::new(WindowBridgeShared::new());
         let lock_state_sync = LockStateSyncShared::new();
+        let codec_choice_snapshot: Arc<Mutex<Option<CodecChoiceSnapshot>>> =
+            Arc::new(Mutex::new(None));
         cfg.encrypt_connection = true;
         let encrypt_connection = true;
         let base_config = cfg.clone();
@@ -311,6 +317,7 @@ impl SessionHandle {
         let t_external_network_gen = Arc::clone(&external_network_gen);
         let t_window_shared = Arc::clone(&window_shared);
         let t_lock_state_sync = lock_state_sync.clone();
+        let t_codec_choice_snapshot = Arc::clone(&codec_choice_snapshot);
         let session_exited = Arc::new(WorkerExitSignal::new());
         let t_session_exited = Arc::clone(&session_exited);
 
@@ -347,6 +354,7 @@ impl SessionHandle {
                         external_network_gen: t_external_network_gen,
                         window_shared: t_window_shared,
                         lock_state_sync: t_lock_state_sync,
+                        codec_choice_snapshot: t_codec_choice_snapshot,
                     })
                 }));
                 let end = match res {
@@ -427,6 +435,7 @@ impl SessionHandle {
             external_network_gen,
             window_shared,
             lock_state_sync,
+            codec_choice_snapshot,
             session_exited: Some(session_exited),
             thread: Some(handle),
         })
@@ -479,6 +488,24 @@ impl SessionHandle {
     /// 运行期切换编解码选型偏好模式（`Auto` / `OfficeClear` / `UltraLowLatency`）；会话已结束时静默忽略。
     pub fn set_codec_pref(&self, pref: crate::codec_selector::CodecSelectionPref) {
         self.send(SessionCommand::SetCodecPref { pref });
+    }
+
+    /// 端到端视频编解码选择（`Auto` 自动推荐或 `Manual` 手动指定 `AV1` / `HEVC` / `H.264`）。
+    pub fn set_codec_choice(&self, mode: CodecChoiceMode, codec: Option<StreamCodec>) {
+        self.send(SessionCommand::SetCodecChoice { mode, codec });
+    }
+
+    /// 主动触发本机硬件编解码能力重新检测（后台非阻塞执行，完成后自动刷新活跃会话）。
+    pub fn trigger_codec_reprobe(&self) {
+        self.send(SessionCommand::TriggerCodecReprobe);
+    }
+
+    /// 读取当前会话最新的编解码能力与切换确认快照（仅低频控制面更新，无媒体热路径锁争用）。
+    pub fn codec_choice_snapshot(&self) -> Option<CodecChoiceSnapshot> {
+        self.codec_choice_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// 将纯工具态会话原地热升级为桌面控屏模式（可选传入平台主线程预分配的渲染表面）。

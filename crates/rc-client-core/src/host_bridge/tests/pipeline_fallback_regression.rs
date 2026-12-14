@@ -143,6 +143,7 @@ fn deferred_initial_hevc_failure_falls_back_to_h264_silently_without_permission_
         supports_app_audio: false,
         supports_window_notifications: false,
         supports_window_file_drop: false,
+        codec_choice_v1: Default::default(),
     })
     .expect("encode ClientMediaCaps");
     ctx.dispatch_display_ctrl_msg(caps_payload);
@@ -467,6 +468,7 @@ fn deferred_initial_tcc_failure_on_hidpi_high_refresh_emits_single_modal_and_dis
         supports_app_audio: false,
         supports_window_notifications: false,
         supports_window_file_drop: false,
+        codec_choice_v1: Default::default(),
     })
     .expect("encode ClientMediaCaps");
     ctx.dispatch_display_ctrl_msg(caps_payload);

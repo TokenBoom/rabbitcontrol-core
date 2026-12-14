@@ -113,6 +113,7 @@ fn all_window_control_messages_roundtrip_json() {
             supports_app_audio: true,
             supports_window_notifications: true,
             supports_window_file_drop: true,
+            codec_choice_v1: Default::default(),
         },
         DisplayControlMsg::WindowListAppsReq,
         DisplayControlMsg::WindowListAppsResp {

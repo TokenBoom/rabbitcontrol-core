@@ -65,6 +65,10 @@ impl HostDisplayCtrlOutbox {
         self.sticky_caps = Some(payload);
     }
 
+    pub(super) fn has_pending_caps(&self) -> bool {
+        self.sticky_caps.is_some()
+    }
+
     pub(super) fn push_response(&mut self, payload: Vec<u8>) {
         while self.responses.len() >= DISPLAY_CTRL_QUEUE_CAP {
             self.responses.pop_front();

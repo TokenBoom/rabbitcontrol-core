@@ -41,6 +41,44 @@ impl InputCapture for BridgeInputCapture {
 /// 共享渲染器句柄（会话线程用于 `StageRect` resize，不改 `ControllerPipeline` API）。
 pub(in crate::session_bridge) type RendererHandle = Arc<Mutex<Box<dyn Renderer>>>;
 
+/// 当前会话实际激活解码器后端标签与诚实加速证据共享槽（无锁修订号门控，零热路径锁争用与堆分配）。
+pub(in crate::session_bridge) struct ActiveDecoderInfoShared {
+    rev: AtomicU64,
+    inner: Mutex<(Option<String>, rc_pipeline::CodecAccelerationEvidence)>,
+}
+
+impl ActiveDecoderInfoShared {
+    pub(in crate::session_bridge) fn new() -> Self {
+        Self {
+            rev: AtomicU64::new(0),
+            inner: Mutex::new((None, rc_pipeline::CodecAccelerationEvidence::Unverified)),
+        }
+    }
+
+    pub(in crate::session_bridge) fn set(
+        &self,
+        backend: Option<String>,
+        accel: rc_pipeline::CodecAccelerationEvidence,
+    ) {
+        *self.inner.lock().unwrap_or_else(|e| e.into_inner()) = (backend, accel);
+        self.rev.fetch_add(1, Ordering::Release);
+    }
+
+    pub(in crate::session_bridge) fn revision(&self) -> u64 {
+        self.rev.load(Ordering::Acquire)
+    }
+
+    pub(in crate::session_bridge) fn snapshot(
+        &self,
+    ) -> (u64, Option<String>, rc_pipeline::CodecAccelerationEvidence) {
+        let rev = self.rev.load(Ordering::Acquire);
+        let (backend, accel) = self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        (rev, backend, accel)
+    }
+}
+
+pub(in crate::session_bridge) type ActiveDecoderInfoSlot = Arc<ActiveDecoderInfoShared>;
+
 /// 保持离屏 `CAMetalLayer` 存活的渲染器租约（纯安全封装，零 `unsafe`）。
 ///
 /// 内部持有底层 [`Renderer`] 的强引用：只要任意 `LayerLease` 存活，底层 `MetalRenderer`
@@ -718,7 +756,8 @@ impl Drop for RelayInterruptSlotGuard<'_> {
     }
 }
 
-/// 构造控制端管线（硬件优先 + 假后端降级）。
+/// 构造控制端管线（硬件优先 + 假后端降级；离线单测兼容入口）。
+#[cfg(test)]
 pub(in crate::session_bridge) fn build_controller_pipeline(
     pcfg: &PipelineConfig,
     prefer_hardware: bool,
@@ -726,12 +765,37 @@ pub(in crate::session_bridge) fn build_controller_pipeline(
     session_start: Instant,
     preallocated_surface: Option<&PreallocatedRenderSurface>,
 ) -> rc_types::Result<BuiltPipeline> {
+    let info_slot: ActiveDecoderInfoSlot = Arc::new(ActiveDecoderInfoShared::new());
+    let manual_bypass = Arc::new(AtomicBool::new(false));
+    build_controller_pipeline_with_policy(
+        pcfg,
+        prefer_hardware,
+        prefer_hardware_decode,
+        session_start,
+        preallocated_surface,
+        &info_slot,
+        &manual_bypass,
+    )
+}
+
+/// 构造控制端管线并挂载会话级解码器热切策略与诚实加速诊断槽（N11：严禁覆盖 `prefer_hardware_decode == false`）。
+pub(in crate::session_bridge) fn build_controller_pipeline_with_policy(
+    pcfg: &PipelineConfig,
+    prefer_hardware: bool,
+    prefer_hardware_decode: bool,
+    session_start: Instant,
+    preallocated_surface: Option<&PreallocatedRenderSurface>,
+    active_decoder_info: &ActiveDecoderInfoSlot,
+    manual_bypass_cache: &Arc<AtomicBool>,
+) -> rc_types::Result<BuiltPipeline> {
     if prefer_hardware {
-        match try_hardware_controller_stack(
+        match try_hardware_controller_stack_with_policy(
             pcfg,
             prefer_hardware_decode,
             session_start,
             preallocated_surface,
+            active_decoder_info,
+            manual_bypass_cache,
         ) {
             Ok(hw) => return Ok(hw),
             Err(e) => {
@@ -741,6 +805,10 @@ pub(in crate::session_bridge) fn build_controller_pipeline(
             }
         }
         let (pipeline, renderer, pending_resize) = fake_controller_stack(pcfg)?;
+        active_decoder_info.set(
+            Some("fake".to_string()),
+            rc_pipeline::CodecAccelerationEvidence::Software,
+        );
         return Ok(BuiltPipeline {
             pipeline,
             backend_label: "fake(降级)".to_string(),
@@ -752,6 +820,10 @@ pub(in crate::session_bridge) fn build_controller_pipeline(
     }
     let _ = (session_start, prefer_hardware_decode);
     let (pipeline, renderer, pending_resize) = fake_controller_stack(pcfg)?;
+    active_decoder_info.set(
+        Some("fake".to_string()),
+        rc_pipeline::CodecAccelerationEvidence::Software,
+    );
     Ok(BuiltPipeline {
         pipeline,
         backend_label: "fake".to_string(),
@@ -762,16 +834,27 @@ pub(in crate::session_bridge) fn build_controller_pipeline(
     })
 }
 
-/// 平台真实解码 + 硬件渲染栈（`prefer_hardware_decode == false` 时保留真实平台后端但以软件解码语义建链）。
-fn try_hardware_controller_stack(
+/// 平台真实解码 + 硬件渲染栈（`prefer_hardware_decode == false` 时保留真实平台后端但诚实传递软解策略）。
+fn try_hardware_controller_stack_with_policy(
     pcfg: &PipelineConfig,
     prefer_hardware_decode: bool,
     session_start: Instant,
     preallocated_surface: Option<&PreallocatedRenderSurface>,
+    active_decoder_info: &ActiveDecoderInfoSlot,
+    manual_bypass_cache: &Arc<AtomicBool>,
 ) -> rc_types::Result<BuiltPipeline> {
     let mut hw_cfg = pcfg.clone();
-    hw_cfg.prefer_hardware = true;
-    let (decoder, dl) = rc_pipeline::select_decoder_labeled(&hw_cfg)?;
+    hw_cfg.prefer_hardware = prefer_hardware_decode;
+    let init_policy = rc_pipeline::CodecAttemptPolicy {
+        mode: rc_pipeline::CodecAttemptMode::Auto,
+        require_hardware: false,
+        bypass_soft_probe_cache: false,
+        allow_low_perf_candidate: false,
+        attempt_id: 0,
+    };
+    let created = rc_pipeline::select_decoder_for_attempt(&hw_cfg, &init_policy)?;
+    let dl = created.label;
+    let initial_accel = created.acceleration;
     if dl == "fake" {
         return Err(rc_types::Error::InvalidConfig(format!(
             "hardware decoder unavailable, got {dl}"
@@ -790,14 +873,49 @@ fn try_hardware_controller_stack(
     let shared: RendererHandle = Arc::new(Mutex::new(hw_rend.renderer));
     let pending_resize = Arc::new(AtomicU64::new(0));
     let wrapper = SharedRenderer::new(Arc::clone(&shared), Arc::clone(&pending_resize));
-    let pipeline = ControllerPipeline::with_backends(hw_cfg, decoder, Box::new(wrapper))?;
+    let mut pipeline =
+        ControllerPipeline::with_backends(hw_cfg, created.decoder, Box::new(wrapper))?;
+    active_decoder_info.set(Some(dl.to_string()), initial_accel);
+
+    let swap_info = Arc::clone(active_decoder_info);
+    let swap_manual = Arc::clone(manual_bypass_cache);
+    pipeline.set_decoder_swap_factory(Arc::new(move |next_cfg: &PipelineConfig| {
+        let mut req_cfg = next_cfg.clone();
+        req_cfg.prefer_hardware = prefer_hardware_decode;
+        let is_manual = swap_manual.load(Ordering::Acquire);
+        let policy = rc_pipeline::CodecAttemptPolicy {
+            mode: if is_manual {
+                rc_pipeline::CodecAttemptMode::Manual
+            } else {
+                rc_pipeline::CodecAttemptMode::Auto
+            },
+            require_hardware: false,
+            bypass_soft_probe_cache: is_manual,
+            allow_low_perf_candidate: is_manual,
+            attempt_id: 0,
+        };
+        let swapped = rc_pipeline::select_decoder_for_attempt(&req_cfg, &policy)?;
+        if swapped.label == "fake" {
+            return Err(rc_types::Error::Decoder(
+                "decoder swap resolved to fake backend".to_string(),
+            ));
+        }
+        swap_info.set(Some(swapped.label.to_string()), swapped.acceleration);
+        Ok(swapped.decoder)
+    }));
+
+    let is_hw = prefer_hardware_decode
+        && !matches!(
+            initial_accel,
+            rc_pipeline::CodecAccelerationEvidence::Software
+        );
     Ok(BuiltPipeline {
         pipeline,
         backend_label: format!("{dl}+{}", hw_rend.label),
         renderer: shared,
         pending_resize,
         layer_addr: hw_rend.layer_addr,
-        is_hardware: prefer_hardware_decode,
+        is_hardware: is_hw,
     })
 }
 

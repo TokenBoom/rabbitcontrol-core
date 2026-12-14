@@ -16,8 +16,8 @@ use async_worker::{
     ASYNC_DECODE_QUEUE_CAP, ASYNC_DECODE_TOTAL_CAP,
 };
 use codec_swap::{
-    decode_failed_codec_u8, frame_decode_budget_us, maybe_swap_decoder_for_codec, pack_resolution,
-    read_clock, SwapStatus,
+    decode_failed_codec_u8, encode_failed_codec_u8, frame_decode_budget_us,
+    maybe_swap_decoder_for_codec, pack_resolution, read_clock, SwapStatus,
 };
 use rc_decode::{DecodeOutput, Decoder};
 use rc_net::reassemble::{
@@ -42,13 +42,38 @@ const HIGH_FPS_IDR_BURST_DRAIN_TAIL_US: u32 = 80_000;
 /// 控制端热切解码器失败或收到无法解码的编解码器时向上层上报的结构化诊断事件。
 ///
 /// 上层（如 `session_bridge`）通过 [`ControllerPipeline::take_decode_failure`] 消费后，
-/// 立即向被控端发送 `DisplayControlMsg::CodecDecodeFailed` 触发熔断降级（如 `AV1 → HEVC → H.264`）。
+/// 立即向被控端发送 `DisplayControlMsg::CodecDecodeFailed` 或 `CodecChoiceFailure` 触发熔断降级。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodecDecodeFailure {
     /// 失败的目标编解码器。
     pub codec: rc_encode::Codec,
     /// 人类可读的失败原因（来自硬件解码器构造错误或协议校验）。
     pub reason: String,
+    /// 触发该失败的桌面帧序号（可精确归属到 Host 的 `start_seq` 尝试区间）。
+    pub frame_seq: Option<FrameSeq>,
+    /// 触发该失败时的本地连接纪元（跨 `Resumed` / `Rebuilt` 递增，防旧纪元回声）。
+    pub conn_epoch: u64,
+    /// 结构化受限/失败原因枚举。
+    pub restriction_reason: crate::CodecRestrictionReason,
+}
+
+/// 控制端已在本地真实解码并上屏确认的桌面 IDR 事件（带连接纪元与编解码器归属）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodedIdrEvent {
+    /// 解码入队时的本地连接纪元。
+    pub conn_epoch: u64,
+    /// 解码上屏的桌面 IDR 帧序号。
+    pub seq: FrameSeq,
+    /// 该 IDR 实际使用的编解码器。
+    pub codec: rc_encode::Codec,
+    /// 解码完成时间戳（会话钟微秒）。
+    pub decoded_at_us: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DecodeRetryPermit {
+    pub(super) codec: rc_encode::Codec,
+    pub(super) start_seq: u64,
 }
 
 type ClockSlot = Arc<Mutex<Option<Arc<dyn Fn() -> u32 + Send + Sync>>>>;
@@ -56,10 +81,11 @@ type ClockSlot = Arc<Mutex<Option<Arc<dyn Fn() -> u32 + Send + Sync>>>>;
 pub type DecoderSwapFactory =
     Arc<dyn Fn(&PipelineConfig) -> Result<Box<dyn Decoder>> + Send + Sync>;
 type DecoderSwapSlot = Arc<Mutex<Option<DecoderSwapFactory>>>;
+type RetryPermitSlot = Arc<Mutex<Option<DecodeRetryPermit>>>;
 
 enum ControllerExecMode {
     Sync {
-        decoder: Box<dyn Decoder>,
+        decoder: Option<Box<dyn Decoder>>,
         renderer: Box<dyn Renderer>,
         active_codec: rc_encode::Codec,
         failed_codec: Option<rc_encode::Codec>,
@@ -78,6 +104,8 @@ enum ControllerExecMode {
         /// 主线程收到任意 `codec != failed_codec` 的降级帧（含首 IDR 丢包后的 P 帧）时立即清零，
         /// 解除对 [`ControllerPipeline::take_keyframe_request`] 的抑制，杜绝断链死锁黑屏。
         failed_codec_code: Arc<AtomicU8>,
+        active_codec_code: Arc<AtomicU8>,
+        decoder_deactivated: Arc<AtomicBool>,
         displayed: Arc<AtomicU64>,
         in_flight_len: Arc<AtomicUsize>,
         idr_in_flight: Arc<AtomicUsize>,
@@ -113,6 +141,16 @@ pub struct ControllerPipeline {
     /// 已在本地**真正解码成功**的 IDR 队列 `(FrameSeq, decoded_at_us)`，
     /// 供会话层 `IdrController` 以“本地解码成功”而非“仅网络收齐”确认参考链恢复。
     decoded_idrs: VecDeque<(FrameSeq, u32)>,
+    /// 已在本地真实解码并上屏确认的桌面 IDR 事件队列（带 `conn_epoch` 与 `codec`，供 `codec_choice_v1` 确认出画）。
+    decoded_desktop_idrs: VecDeque<DecodedIdrEvent>,
+    /// 本地无锁连接纪元（每次重连恢复/重建递增，热路径仅单次 Acquire 读）。
+    conn_epoch: Arc<AtomicU64>,
+    /// 是否启用 `codec_choice_v1` 可恢复运行时解码错误处理（启用时 `Error::Decoder` 停用解码器并上报而非杀会话）。
+    recoverable_decode_errors: Arc<AtomicBool>,
+    /// 同格式重试许可快路径原子标记（零锁热路径判定）。
+    has_retry_permit: Arc<AtomicBool>,
+    /// 同格式重试许可槽（`(codec, start_seq)`，仅在 `has_retry_permit == true` 时读取）。
+    retry_permit: RetryPermitSlot,
     /// 会话时钟（微秒）。**管线是计时员**：`Decoded` / `Presented` 在操作
     /// 返回后读本时钟打点，而不是信任后端内部时钟——假后端各持独立
     /// 逻辑时钟，真后端的时间基准也不保证与会话同轴。`None` 时退化为
@@ -203,6 +241,10 @@ impl ControllerPipeline {
         let trace = TraceCollector::new(cfg.trace_capacity);
         let clock: ClockSlot = Arc::new(Mutex::new(None));
         let swap_factory: DecoderSwapSlot = Arc::new(Mutex::new(None));
+        let conn_epoch = Arc::new(AtomicU64::new(1));
+        let recoverable_decode_errors = Arc::new(AtomicBool::new(false));
+        let has_retry_permit = Arc::new(AtomicBool::new(false));
+        let retry_permit: RetryPermitSlot = Arc::new(Mutex::new(None));
         let stream_resolution = Arc::new(AtomicU64::new(pack_resolution(cfg.resolution)));
         let active_codec = cfg.codec;
         let async_queue_cap = if cfg.fps >= 90 {
@@ -223,6 +265,9 @@ impl ControllerPipeline {
             let need_keyframe = Arc::new(AtomicBool::new(false));
             let decoder_waiting_keyframe = Arc::new(AtomicBool::new(false));
             let failed_codec_code = Arc::new(AtomicU8::new(0));
+            let active_codec_code =
+                Arc::new(AtomicU8::new(encode_failed_codec_u8(Some(active_codec))));
+            let decoder_deactivated = Arc::new(AtomicBool::new(false));
             let displayed = Arc::new(AtomicU64::new(0));
             let in_flight_len = Arc::new(AtomicUsize::new(0));
             let idr_in_flight = Arc::new(AtomicUsize::new(0));
@@ -233,6 +278,8 @@ impl ControllerPipeline {
                 decoder,
                 renderer,
                 active_codec,
+                Arc::clone(&active_codec_code),
+                Arc::clone(&decoder_deactivated),
                 Arc::clone(&slot),
                 Arc::clone(&stop),
                 Arc::clone(&worker_alive),
@@ -245,6 +292,9 @@ impl ControllerPipeline {
                 Arc::clone(&idr_in_flight),
                 Arc::clone(&clock),
                 Arc::clone(&swap_factory),
+                Arc::clone(&has_retry_permit),
+                Arc::clone(&retry_permit),
+                Arc::clone(&recoverable_decode_errors),
             )?;
 
             ControllerExecMode::Async {
@@ -255,6 +305,8 @@ impl ControllerPipeline {
                 need_keyframe,
                 decoder_waiting_keyframe,
                 failed_codec_code,
+                active_codec_code,
+                decoder_deactivated,
                 displayed,
                 in_flight_len,
                 idr_in_flight,
@@ -262,7 +314,7 @@ impl ControllerPipeline {
             }
         } else {
             ControllerExecMode::Sync {
-                decoder,
+                decoder: Some(decoder),
                 renderer,
                 active_codec,
                 failed_codec: None,
@@ -290,6 +342,11 @@ impl ControllerPipeline {
             displayed: 0,
             hard_decode_errors: 0,
             decoded_idrs: VecDeque::new(),
+            decoded_desktop_idrs: VecDeque::new(),
+            conn_epoch,
+            recoverable_decode_errors,
+            has_retry_permit,
+            retry_permit,
             clock,
             pending_decode_failures: VecDeque::new(),
             latched_fatal_error: None,
@@ -316,6 +373,101 @@ impl ControllerPipeline {
     /// 注入自定义解码器热切工厂（用于确定性测试或自定义解码后端注入；不触碰全局注册表）。
     pub fn set_decoder_swap_factory(&mut self, factory: DecoderSwapFactory) {
         *self.swap_factory.lock().unwrap_or_else(|e| e.into_inner()) = Some(factory);
+    }
+
+    /// 启停 `codec_choice_v1` 可恢复运行时解码错误处理（开启后 `Error::Decoder` 停用损坏解码器并上报而非杀会话）。
+    pub fn set_recoverable_decode_errors(&mut self, enabled: bool) {
+        self.recoverable_decode_errors
+            .store(enabled, Ordering::Release);
+    }
+
+    /// 读取当前本地无锁连接纪元。
+    pub fn conn_epoch(&self) -> u64 {
+        self.conn_epoch.load(Ordering::Acquire)
+    }
+
+    /// 推进本地连接纪元（用于 `Resumed` / `Rebuilt` 后隔离旧连接延迟回报与旧 IDR）。
+    pub fn advance_conn_epoch(&mut self) -> u64 {
+        let next = self
+            .conn_epoch
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
+        self.clear_codec_retry_permit();
+        self.decoded_desktop_idrs.clear();
+        next
+    }
+
+    /// 安装同格式重试许可 `(codec, start_seq)`，允许在收到 `seq >= start_seq` 的新流帧时重建解码器。
+    ///
+    /// - 若本机解码器当前已处于健康运行且格式已为 `codec`，直接无副作用返回 `false`（不破坏正常出画流）；
+    /// - 否则写入许可并立即清零 `failed_codec_code`，避免 `start_seq` 首张 IDR 丢包淘汰时被旧失败态抑制关键帧请求；
+    /// - 返回 `true` 表示 `highest_delivered >= start_seq || highest_evicted >= start_seq`，
+    ///   调用方应立即通过 `IdrController` 索取新 IDR 消除异步同格式重试黑屏死锁（N05）。
+    pub fn install_codec_retry_permit(&mut self, codec: rc_encode::Codec, start_seq: u64) -> bool {
+        let already_healthy_on_codec = match &self.mode {
+            ControllerExecMode::Sync {
+                decoder,
+                active_codec,
+                failed_codec,
+                ..
+            } => decoder.is_some() && *active_codec == codec && failed_codec.is_none(),
+            ControllerExecMode::Async {
+                active_codec_code,
+                decoder_deactivated,
+                failed_codec_code,
+                ..
+            } => {
+                !decoder_deactivated.load(Ordering::Acquire)
+                    && failed_codec_code.load(Ordering::Acquire) == 0
+                    && decode_failed_codec_u8(active_codec_code.load(Ordering::Acquire))
+                        == Some(codec)
+            }
+        };
+        if already_healthy_on_codec {
+            return false;
+        }
+        {
+            let mut guard = self.retry_permit.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(DecodeRetryPermit { codec, start_seq });
+            self.has_retry_permit.store(true, Ordering::Release);
+        }
+        if let ControllerExecMode::Async {
+            failed_codec_code, ..
+        } = &self.mode
+        {
+            failed_codec_code.store(0, Ordering::Release);
+        }
+        let early_arrived = self.highest_delivered.is_some_and(|hi| hi.0 >= start_seq)
+            || self.highest_evicted.is_some_and(|ev| ev.0 >= start_seq);
+        if early_arrived {
+            let mut is_async = false;
+            if let ControllerExecMode::Async {
+                decoder_waiting_keyframe,
+                ..
+            } = &mut self.mode
+            {
+                decoder_waiting_keyframe.store(true, Ordering::Release);
+                is_async = true;
+            }
+            if is_async {
+                self.set_chain_broken(true);
+            }
+            self.need_keyframe = true;
+        }
+        early_arrived
+    }
+
+    /// 清除当前待消费的同格式重试许可。
+    pub fn clear_codec_retry_permit(&mut self) {
+        let mut guard = self.retry_permit.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+        self.has_retry_permit.store(false, Ordering::Release);
+    }
+
+    /// 取出全部已在本地真实解码上屏确认的桌面 IDR 事件（带 `conn_epoch` 与 `codec`）。
+    pub fn drain_decoded_desktop_idrs(&mut self) -> Vec<DecodedIdrEvent> {
+        let _ = self.drain_async_state();
+        self.decoded_desktop_idrs.drain(..).collect()
     }
 
     /// 同步最新接收流物理分辨率（供 HiDPI 热升级后将 P 帧解码 deadline 预算切换至高分档位）。
@@ -473,6 +625,8 @@ impl ControllerPipeline {
             match item {
                 AsyncFrameOutcome::Finished {
                     seq,
+                    codec,
+                    conn_epoch,
                     capture_ts,
                     received_ts,
                     decoded_ts,
@@ -500,6 +654,15 @@ impl ControllerPipeline {
                             }
                             let at_us = decoded_ts.unwrap_or(received_ts).0;
                             self.decoded_idrs.push_back((seq, at_us));
+                            if self.decoded_desktop_idrs.len() >= 16 {
+                                self.decoded_desktop_idrs.pop_front();
+                            }
+                            self.decoded_desktop_idrs.push_back(DecodedIdrEvent {
+                                conn_epoch,
+                                seq,
+                                codec,
+                                decoded_at_us: at_us,
+                            });
                         }
                     }
                     if is_hard_error {
@@ -646,6 +809,7 @@ impl ControllerPipeline {
             self.idr_delivered = self.idr_delivered.saturating_add(1);
         }
 
+        let cur_conn_epoch = self.conn_epoch.load(Ordering::Acquire);
         match &mut self.mode {
             ControllerExecMode::Sync {
                 decoder,
@@ -663,7 +827,11 @@ impl ControllerPipeline {
                     failed_codec,
                     decoder,
                     &self.swap_factory,
+                    &self.has_retry_permit,
+                    &self.retry_permit,
                     codec,
+                    seq,
+                    cur_conn_epoch,
                 ) {
                     SwapStatus::Ready => {}
                     SwapStatus::FailedNow(failure) => {
@@ -685,8 +853,15 @@ impl ControllerPipeline {
                         return Ok(false);
                     }
                 }
+                let Some(dec) = decoder.as_mut() else {
+                    self.need_keyframe = false;
+                    if let Some(f) = self.trace.get_mut(seq) {
+                        f.finish(Outcome::DecodeError);
+                    }
+                    return Ok(false);
+                };
                 let budget = frame_decode_budget_us(&self.cfg, kind);
-                match decoder.decode(&payload_all, kind, Timestamp(now_us.saturating_add(budget))) {
+                match dec.decode(&payload_all, kind, Timestamp(now_us.saturating_add(budget))) {
                     Ok(DecodeOutput::NeedKeyframe) => {
                         self.need_keyframe = true;
                         if let Some(f) = self.trace.get_mut(seq) {
@@ -716,6 +891,15 @@ impl ControllerPipeline {
                                 self.decoded_idrs.pop_front();
                             }
                             self.decoded_idrs.push_back((seq, decoded_at.0));
+                            if self.decoded_desktop_idrs.len() >= 16 {
+                                self.decoded_desktop_idrs.pop_front();
+                            }
+                            self.decoded_desktop_idrs.push_back(DecodedIdrEvent {
+                                conn_epoch: cur_conn_epoch,
+                                seq,
+                                codec,
+                                decoded_at_us: decoded_at.0,
+                            });
                         }
                         Ok(true)
                     }
@@ -723,6 +907,26 @@ impl ControllerPipeline {
                         self.hard_decode_errors = self.hard_decode_errors.saturating_add(1);
                         if let Some(f) = self.trace.get_mut(seq) {
                             f.finish(Outcome::DecodeError);
+                        }
+                        let recoverable = self.recoverable_decode_errors.load(Ordering::Acquire)
+                            && matches!(e, Error::Decoder(_));
+                        if recoverable {
+                            if let Some(mut old_dec) = decoder.take() {
+                                let _ = old_dec.flush();
+                            }
+                            *failed_codec = Some(codec);
+                            self.need_keyframe = false;
+                            if self.pending_decode_failures.len() >= 8 {
+                                self.pending_decode_failures.pop_front();
+                            }
+                            self.pending_decode_failures.push_back(CodecDecodeFailure {
+                                codec,
+                                reason: e.to_string(),
+                                frame_seq: Some(seq),
+                                conn_epoch: cur_conn_epoch,
+                                restriction_reason: crate::CodecRestrictionReason::DecodeFailed,
+                            });
+                            return Ok(false);
                         }
                         if e.is_fatal() {
                             return Err(e);
@@ -775,6 +979,7 @@ impl ControllerPipeline {
                     received_ts,
                     kind,
                     codec,
+                    conn_epoch: cur_conn_epoch,
                 };
                 let dropped_frames: Vec<(FrameSeq, Timestamp, Timestamp)> = {
                     let (lock, cv) = &**slot;
@@ -869,7 +1074,7 @@ impl ControllerPipeline {
                     self.need_keyframe = false;
                     return false;
                 }
-                let kf = self.need_keyframe || decoder.needs_keyframe();
+                let kf = self.need_keyframe || decoder.as_ref().is_some_and(|d| d.needs_keyframe());
                 self.need_keyframe = false;
                 kf
             }
@@ -895,7 +1100,7 @@ impl ControllerPipeline {
     pub fn is_waiting_for_keyframe(&self) -> bool {
         match &self.mode {
             ControllerExecMode::Sync { decoder, .. } => {
-                self.need_keyframe || decoder.needs_keyframe()
+                self.need_keyframe || decoder.as_ref().is_some_and(|d| d.needs_keyframe())
             }
             ControllerExecMode::Async {
                 need_keyframe,
@@ -940,7 +1145,9 @@ impl ControllerPipeline {
         self.finish_in_flight();
         match &mut self.mode {
             ControllerExecMode::Sync { decoder, .. } => {
-                let _ = decoder.flush();
+                if let Some(dec) = decoder.as_mut() {
+                    let _ = dec.flush();
+                }
             }
             ControllerExecMode::Async {
                 slot, stop, worker, ..
@@ -1060,6 +1267,8 @@ fn update_chain_broken_state(
     }
 }
 
+#[cfg(test)]
+mod codec_retry_tests;
 #[cfg(test)]
 mod idr_cushion_tests;
 #[cfg(test)]

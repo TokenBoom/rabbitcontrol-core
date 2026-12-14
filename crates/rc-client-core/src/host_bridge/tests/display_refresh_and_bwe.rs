@@ -91,6 +91,7 @@ fn t8_display_switch_60hz_main_and_144hz_secondary_converges_fps_and_resets_bwe(
         supports_app_audio: false,
         supports_window_notifications: false,
         supports_window_file_drop: false,
+        codec_choice_v1: Default::default(),
     })
     .expect("encode ClientMediaCaps");
     ctx.dispatch_display_ctrl_msg(hevc_caps);
@@ -524,6 +525,7 @@ fn t8_capabilities_backward_compatible_serde_omits_none_and_deserializes_legacy_
         supports_window_notifications: false,
         supports_window_file_drop: false,
         supports_window_virtual_display: None,
+        codec_choice_v1: Default::default(),
     };
     let encoded_some = display_ctrl::encode_display_ctrl(&with_adaptive).expect("encode Some caps");
     let val_some: serde_json::Value =
@@ -594,19 +596,29 @@ fn normalize_capture_backend_and_encoder_hardware_resolution() {
         },
     ];
     assert_eq!(
-        resolve_host_encoder_hardware(rc_encode::Codec::Hevc, &caps, true),
+        resolve_host_encoder_hardware(rc_encode::Codec::Hevc, &caps, true, None),
         Some(true)
     );
     assert_eq!(
-        resolve_host_encoder_hardware(rc_encode::Codec::Av1, &caps, true),
+        resolve_host_encoder_hardware(rc_encode::Codec::Av1, &caps, true, None),
         Some(false)
     );
+    // 缺失于旧 encode_caps 且无实时加速证据时不得盲目假报 Some(true)，返回 None（未确认）
     assert_eq!(
-        resolve_host_encoder_hardware(rc_encode::Codec::H264, &caps, true),
+        resolve_host_encoder_hardware(rc_encode::Codec::H264, &caps, true, None),
+        None
+    );
+    assert_eq!(
+        resolve_host_encoder_hardware(
+            rc_encode::Codec::H264,
+            &caps,
+            true,
+            Some(rc_pipeline::CodecAccelerationEvidence::VerifiedHardware),
+        ),
         Some(true)
     );
     assert_eq!(
-        resolve_host_encoder_hardware(rc_encode::Codec::Hevc, &caps, false),
+        resolve_host_encoder_hardware(rc_encode::Codec::Hevc, &caps, false, None),
         Some(false)
     );
 }

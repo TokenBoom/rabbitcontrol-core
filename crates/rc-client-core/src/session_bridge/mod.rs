@@ -20,6 +20,7 @@
 mod adapters;
 mod classify;
 mod clipboard_gate;
+mod codec_choice_client;
 mod connect;
 mod diagnostics;
 mod display_ctrl;
@@ -42,6 +43,7 @@ pub use classify::classify_relay_connect_error;
 #[allow(unused_imports)]
 pub(crate) use classify::is_mtls_cert_or_config_error;
 pub use clipboard_gate::{ClipboardOutboundBroker, ClipboardOutboundGate};
+pub use codec_choice_client::{CodecChoiceSnapshot, CodecChoiceUiState, CodecOptionStatus};
 #[allow(unused_imports)]
 pub(crate) use dual_track::{
     dial_p2p_dual_track, dial_p2p_dual_track_with_snapshot, prepare_reprobe_physical_udp,

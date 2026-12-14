@@ -68,7 +68,8 @@ pub use clipboard::{
 pub use host_session::{
     reject_transport_busy_controlled, reject_transport_busy_controlled_cancelable,
     send_bye_and_drain, ClosedWindowStream, DetachOutcome, HostRunSummary, HostSession,
-    HostSessionConfig, HostTickReport, WindowBitrateAllocator, WindowBitrateInput,
+    HostSessionConfig, HostTickReport, PipelineFactoryFor, PipelineFactoryForAttempt,
+    StreamRebuildCandidate, StreamRebuildOutcome, WindowBitrateAllocator, WindowBitrateInput,
     WindowInputHandler, WindowStreamConfig, MAX_WINDOW_STREAMS, MIN_NORMAL_WINDOW_BITRATE_BPS,
     POPOVER_MAX_BITRATE_BPS, POPOVER_MIN_BITRATE_BPS, WINDOW_BITRATE_ACTIVE_WINDOW_US,
     WINDOW_BITRATE_CHANGE_THRESHOLD_PCT,

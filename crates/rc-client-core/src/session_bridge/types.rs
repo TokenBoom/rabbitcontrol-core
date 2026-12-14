@@ -10,8 +10,8 @@ use crate::app_prefs::ConnectionMode;
 use crate::cert_manager::OwnerGrantPayload;
 use crate::codec_selector::CodecSelectionPref;
 use crate::display_ctrl::{
-    DisplayDescriptor, DisplayPreset, HighRefreshAdvisory, RemoteAppIcon, RemoteAppInfo,
-    StreamCodec, WindowModeCapabilities, WindowTopologyItem,
+    CodecChoiceMode, DisplayDescriptor, DisplayPreset, HighRefreshAdvisory, RemoteAppIcon,
+    RemoteAppInfo, StreamCodec, WindowModeCapabilities, WindowTopologyItem,
 };
 use crate::hud::HudSnapshot;
 use crate::relay_transport::SessionMtlsBundle;
@@ -19,6 +19,7 @@ use crate::signal_client::{ConnectGrant, SignalClientHandle};
 use crate::ui_error::UiError;
 
 use super::clipboard_gate::ClipboardOutboundGate;
+use super::codec_choice_client::CodecChoiceSnapshot;
 
 /// 命令通道容量上限（T21 U6 / 铁律 1 UI 侧延伸）。
 pub const COMMAND_CHANNEL_CAP: usize = 64;
@@ -368,6 +369,16 @@ pub enum SessionCommand {
     },
     /// 请求被控端立即编出并发送关键帧（IDR）。
     RequestIdr,
+    /// `codec_choice_v1` 统一编解码选择指令（自动或手动锁定指定格式；旧端自动平滑兼容）。
+    SetCodecChoice {
+        /// 选择模式（`auto` / `manual`）。
+        mode: CodecChoiceMode,
+        /// 当 `mode == Manual` 时的目标编码格式。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codec: Option<StreamCodec>,
+    },
+    /// 用户主动触发本机硬件编解码能力重新检测（非阻塞后台重探，完成后自动刷新活跃会话）。
+    TriggerCodecReprobe,
 }
 
 /// 连接进度（对齐 T18 计时口径：起点 = Endpoint 创建之前）。
@@ -751,6 +762,8 @@ pub enum SessionUpdate {
     },
     /// 单应用窗口双向文件拖放状态与落盘完成通知。
     WindowDropEvent(super::window_mode::WindowDropUpdateEvent),
+    /// `codec_choice_v1` 端到端视频编解码能力、实际加速状态与切换确认快照（低频事件，绝不进入帧热路径）。
+    CodecChoiceState(CodecChoiceSnapshot),
     /// 会话断连结构化通知（紧邻 `Ended` 之前推送，透传接管、目标被控中与自动重连资格）。
     Disconnected {
         /// 人类可读的断开原因。

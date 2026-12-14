@@ -58,13 +58,24 @@ impl SessionLoopCtx<'_> {
         fps: u32,
         codec: rc_encode::Codec,
     ) -> Resolution {
+        let confirmed_dims = crate::codec_selector::confirmed_manual_max_dimensions(
+            self.codec_choice.host_encode_evidence(),
+            self.codec_choice.client_decode_evidence(),
+            codec,
+        );
+        let legacy_dims = self.codec_negotiator.negotiated_max_dimensions(codec);
+        let max_dims = match (confirmed_dims, legacy_dims) {
+            (Some((cw, ch)), Some((lw, lh))) => Some((cw.min(lw), ch.min(lh))),
+            (Some(c), None) => Some(c),
+            (None, l) => l,
+        };
         super::super::pipeline_factory::compute_hidpi_stream_target_with_panel(
             logical,
             backing,
             native_panel,
             fps,
             codec,
-            self.codec_negotiator.negotiated_max_dimensions(codec),
+            max_dims,
         )
     }
 
@@ -191,6 +202,10 @@ impl SessionLoopCtx<'_> {
             self.hardware_video_active,
         );
         let capture_backend = self.current_capture_backend();
+        let (_, live_accel) = self.current_live_encoder_evidence();
+        let live_accel_opt = (live_accel != rc_pipeline::CodecAccelerationEvidence::Unverified)
+            .then_some(live_accel);
+        let codec_choice_v1 = self.build_codec_choice_host_ext();
         if let Some(caps_payload) = encode_host_display_caps(
             self.host,
             caps_native,
@@ -205,6 +220,8 @@ impl SessionLoopCtx<'_> {
             &self.adaptive_caps,
             capture_backend,
             self.window_mode.capabilities(),
+            live_accel_opt,
+            codec_choice_v1,
         ) {
             self.pending_display_tx.set_caps(caps_payload);
         }

@@ -62,6 +62,39 @@ impl HostSessionConfig {
 /// T18：带裁定参数的管线工厂类型（CLI 组合根注入；[`super::HostSession::set_pipeline_factory_for`]）。
 pub type PipelineFactoryFor = Box<dyn FnMut(&PipelineConfig) -> Result<HostPipeline> + Send>;
 
+/// 新版按次尝试策略的管线工厂类型（[`super::HostSession::set_pipeline_factory_for_attempt`]）。
+pub type PipelineFactoryForAttempt = Box<
+    dyn FnMut(&PipelineConfig, &rc_pipeline::CodecAttemptPolicy) -> Result<HostPipeline> + Send,
+>;
+
+/// 单次受控重建的候选项（显式携带目标分辨率与帧率，消除 HiDPI 回退二次重建）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamRebuildCandidate {
+    /// 目标视频编码格式。
+    pub codec: rc_encode::Codec,
+    /// 该格式对应的实际物理流分辨率。
+    pub resolution: rc_types::Resolution,
+    /// 该格式对应的目标帧率（fps）。
+    pub fps: u32,
+    /// 本次尝试对应的会话级工厂策略。
+    pub policy: rc_pipeline::CodecAttemptPolicy,
+}
+
+/// 受控候选重建的权威结果（以实际存活管线与真实生效参数为准）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamRebuildOutcome {
+    /// 实际生效的会话参数。
+    pub params: SessionParams,
+    /// 实际生效的视频编码格式。
+    pub actual_codec: rc_encode::Codec,
+    /// 新桌面管线可分配的首个帧序号下界（在旧管线停分配后、新管线出帧前采样）。
+    pub start_seq: u64,
+    /// 本次调用实际尝试创建编码管线的次数（用于单测断言每个候选至多尝试一次）。
+    pub tried_count: usize,
+    /// 本次调用中实际初始化失败的格式列表（按尝试顺序）。
+    pub failed_codecs: Vec<rc_encode::Codec>,
+}
+
 /// Detached 期一拍驱动的迁移结果（[`super::HostSession::tick_detached`] 返回值，
 /// 测试断言点）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

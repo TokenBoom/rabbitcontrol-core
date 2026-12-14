@@ -171,6 +171,11 @@ pub struct HostPipeline {
     enc_bytes_sum: u64,
     /// 本诊断窗口内观测到的最大单帧编码字节数（`diag_snapshot` 读取时清零）。
     enc_frame_bytes_max: AtomicU64,
+    /// 新版恢复模式开关：为 `true` 时，运行中 `Error::Encoder(_)` 不中断 `tick()`，
+    /// 而是暂存归属错误交由会话层安全回退（默认 `false` 保持旧行为）。
+    capture_recoverable_encode_errors: bool,
+    /// 最近一次被捕获的运行中编码错误 `(frame_seq, reason)`。
+    recoverable_encode_error: Option<(rc_types::FrameSeq, String)>,
 }
 
 impl HostPipeline {
@@ -417,6 +422,8 @@ impl HostPipeline {
             last_idr_frame_seq: None,
             enc_bytes_sum: 0,
             enc_frame_bytes_max: AtomicU64::new(0),
+            capture_recoverable_encode_errors: false,
+            recoverable_encode_error: None,
         })
     }
 
@@ -633,10 +640,22 @@ impl HostPipeline {
                         _ => {}
                     }
                     if err.is_fatal() {
+                        if self.capture_recoverable_encode_errors
+                            && matches!(err, Error::Encoder(_))
+                        {
+                            self.recoverable_encode_error
+                                .get_or_insert_with(|| (seq, err.to_string()));
+                            continue;
+                        }
                         return Err(err);
                     }
                 }
             }
+        }
+
+        // 若已捕获可恢复的运行中编码错误，立即跳过本拍采集提交，避免继续向损坏编码器灌帧。
+        if self.recoverable_encode_error.is_some() {
+            return Ok((!out.is_empty()).then_some(out));
         }
 
         // ── 2. 采集帧（消费当前交接槽并立刻唤醒背压中的采集线程）────────
@@ -802,6 +821,16 @@ impl HostPipeline {
         } else {
             self.pending_idr = false;
         }
+    }
+
+    /// 配置是否在运行中捕获桌面编码器 `Error::Encoder(_)` 为非中止恢复事件（仅新版 `codec_choice_v1` 启用）。
+    pub fn set_capture_recoverable_encode_errors(&mut self, enable: bool) {
+        self.capture_recoverable_encode_errors = enable;
+    }
+
+    /// 取出并清空最近一次被捕获的运行中编码错误 `(frame_seq, reason)`。
+    pub fn take_recoverable_encode_error(&mut self) -> Option<(rc_types::FrameSeq, String)> {
+        self.recoverable_encode_error.take()
     }
 
     /// 运行期同步传输层当前允许的单个媒体包最大载荷字节数。
@@ -1201,10 +1230,7 @@ impl HostPipeline {
                 let slot = Mutex::new(Some(req));
                 if let Err(e) = self.enc_req.try_send(slot) {
                     self.enc_req_rejected = self.enc_req_rejected.saturating_add(1);
-                    // 不该发生（容量 = 在途上限 + 孤儿余量）。防御性释放并
-                    // 记 Budget 结局；留 stderr 痕迹便于发现账目回归。
-                    // Full/Disconnected 分别指向容量计算错误与编码线程
-                    // 提前退出——修的是根因，不是这里的兜底。
+                    let disconnected = matches!(e, std::sync::mpsc::TrySendError::Disconnected(_));
                     eprintln!("rc-pipeline: encode req rejected ({e:?}) despite scheduler budget");
                     self.sched.on_encoded(seq, now_us);
                     if self.pre_encoded_passthrough {
@@ -1212,6 +1238,14 @@ impl HostPipeline {
                     }
                     if let Some(f) = self.trace.get_mut(seq) {
                         f.finish(Outcome::DroppedBudget);
+                    }
+                    if disconnected && !self.enc_stop.load(Ordering::Acquire) {
+                        let msg = "encode thread exited unexpectedly".to_string();
+                        if self.capture_recoverable_encode_errors {
+                            self.recoverable_encode_error.get_or_insert((seq, msg));
+                        } else {
+                            return Err(Error::Encoder(msg));
+                        }
                     }
                 } else if submit_idr {
                     self.idr_in_flight = Some(seq);

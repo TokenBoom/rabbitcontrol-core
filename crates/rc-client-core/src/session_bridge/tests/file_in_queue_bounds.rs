@@ -290,6 +290,7 @@ fn with_streaming_client_state_with_tx_gate(
         external_network_gen: Arc::new(AtomicU64::new(0)),
         window_shared: Arc::new(crate::session_bridge::window_mode::WindowBridgeShared::new()),
         lock_state_sync: Default::default(),
+        codec_choice_snapshot: Default::default(),
     };
     let est = EstablishedSession {
         client,

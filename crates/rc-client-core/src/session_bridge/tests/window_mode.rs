@@ -162,6 +162,7 @@ fn make_test_session_loop(
         external_network_gen: Arc::new(AtomicU64::new(0)),
         window_shared: Arc::clone(&window_shared),
         lock_state_sync: Default::default(),
+        codec_choice_snapshot: Default::default(),
     };
 
     let est = EstablishedSession {
@@ -281,6 +282,7 @@ fn session_window_caps_topology_honest_meta_and_rebuilt_reset() {
         supports_window_notifications: true,
         supports_window_file_drop: true,
         supports_window_virtual_display: Some(true),
+        codec_choice_v1: Default::default(),
     })
     .unwrap();
     let mut busy = false;

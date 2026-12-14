@@ -22,6 +22,15 @@ impl SessionLoopCtx<'_> {
         {
             return;
         }
+        if self.codec_choice.is_v1_activated() {
+            let failed = self.host.active_codec();
+            self.execute_v1_runtime_fallback(
+                failed,
+                rc_pipeline::CodecRestrictionReason::EncodeFailed,
+                "consecutive encoder overload",
+            );
+            return;
+        }
         let Some(cur) = self.host.negotiated() else {
             return;
         };
@@ -161,12 +170,12 @@ impl SessionLoopCtx<'_> {
         let Some(deferred) = self.deferred_set_stream.take() else {
             return false;
         };
-        self.apply_set_stream_now(
-            deferred.width,
-            deferred.height,
-            deferred.fps,
-            deferred.codec,
-        );
+        let eff_codec = if self.codec_choice.is_v1_activated() {
+            None
+        } else {
+            deferred.codec
+        };
+        self.apply_set_stream_now(deferred.width, deferred.height, deferred.fps, eff_codec);
         true
     }
 
@@ -177,7 +186,12 @@ impl SessionLoopCtx<'_> {
         fps: u32,
         codec: Option<String>,
     ) {
-        self.handle_set_stream_at(width, height, fps, codec, Instant::now());
+        let effective_codec = if self.codec_choice.is_v1_activated() {
+            None
+        } else {
+            codec
+        };
+        self.handle_set_stream_at(width, height, fps, effective_codec, Instant::now());
     }
 
     pub(in crate::host_bridge) fn handle_set_stream_at(
@@ -270,9 +284,11 @@ impl SessionLoopCtx<'_> {
             return;
         }
         if width > 0 && height > 0 {
-            self.codec_negotiator
-                .reset_breaker_on_manual_or_res_change();
-            self.hevc_runtime_failed = false;
+            if !self.codec_choice.is_v1_activated() {
+                self.codec_negotiator
+                    .reset_breaker_on_manual_or_res_change();
+                self.hevc_runtime_failed = false;
+            }
             self.resolution_policy = HostResolutionPolicy::NativeExact;
         }
         let attempted_codec = requested_codec.unwrap_or_else(|| self.host.active_codec());
@@ -316,7 +332,20 @@ impl SessionLoopCtx<'_> {
                 // 系统显示模式真实切换（例如 1512×982 HiDPI ↔ 3024×1964 1×，流尺寸同为 3024×1964@120）
                 // 必须强制重建采集/编码管线，避免旧 SCStream 跨 CGDisplaySetDisplayMode 复用被系统降拍至 60fps；
                 // 幂等重复请求同一模式则走非强制路径，防止重建风暴。
-                let reconfig_res = if display_mode_changed {
+                let reconfig_res = if self.codec_choice.is_v1_activated() {
+                    self.rebuild_desktop_v1_aware(
+                        attempted_codec,
+                        super::codec_choice_ops::RebuildResPolicy::AutoHiDpi {
+                            native: switched_res,
+                            max: self.session_max_res,
+                            panel: self.session_native_panel,
+                        },
+                        eff_fps,
+                        display_mode_changed,
+                        false,
+                        rc_pipeline::CodecRestrictionReason::EncoderInitFailed,
+                    )
+                } else if display_mode_changed {
                     self.host.force_reconfigure_stream(
                         stream_res.width,
                         stream_res.height,
@@ -350,20 +379,32 @@ impl SessionLoopCtx<'_> {
                     self.session_max_res.width,
                     self.session_max_res.height,
                 );
+                let eff_fps = target_fps.unwrap_or(cur.fps);
                 self.heartbeat_watchdog();
-                match self.host.reconfigure_stream_with_codec(
-                    target_w,
-                    target_h,
-                    target_fps,
-                    Some(self.session_max_res),
-                    requested_codec,
-                ) {
-                    Ok(_) => {}
-                    Err(err) => {
-                        eprintln!(
-                            "[rc-ui-host] 热切换流参数 ({target_w}x{target_h}@{fps}fps, {requested_codec:?}) 失败: {err}"
-                        );
-                    }
+                let reconfig_res = if self.codec_choice.is_v1_activated() {
+                    self.rebuild_desktop_v1_aware(
+                        attempted_codec,
+                        super::codec_choice_ops::RebuildResPolicy::Exact(Resolution::new(
+                            target_w, target_h,
+                        )),
+                        eff_fps,
+                        false,
+                        false,
+                        rc_pipeline::CodecRestrictionReason::EncoderInitFailed,
+                    )
+                } else {
+                    self.host.reconfigure_stream_with_codec(
+                        target_w,
+                        target_h,
+                        target_fps,
+                        Some(self.session_max_res),
+                        requested_codec,
+                    )
+                };
+                if let Err(err) = reconfig_res {
+                    eprintln!(
+                        "[rc-ui-host] 热切换流参数 ({target_w}x{target_h}@{fps}fps, {requested_codec:?}) 失败: {err}"
+                    );
                 }
             }
         } else {
@@ -379,13 +420,34 @@ impl SessionLoopCtx<'_> {
                 Resolution::new(cur.width, cur.height)
             };
             self.heartbeat_watchdog();
-            if let Err(err) = self.host.reconfigure_stream_with_codec(
-                target_res.width,
-                target_res.height,
-                target_fps,
-                Some(self.session_max_res),
-                requested_codec,
-            ) {
+            let reconfig_res = if self.codec_choice.is_v1_activated() {
+                let policy = if self.auto_hidpi_active {
+                    super::codec_choice_ops::RebuildResPolicy::AutoHiDpi {
+                        native: self.session_native_res,
+                        max: self.session_max_res,
+                        panel: self.session_native_panel,
+                    }
+                } else {
+                    super::codec_choice_ops::RebuildResPolicy::Exact(target_res)
+                };
+                self.rebuild_desktop_v1_aware(
+                    attempted_codec,
+                    policy,
+                    eff_fps,
+                    false,
+                    false,
+                    rc_pipeline::CodecRestrictionReason::EncoderInitFailed,
+                )
+            } else {
+                self.host.reconfigure_stream_with_codec(
+                    target_res.width,
+                    target_res.height,
+                    target_fps,
+                    Some(self.session_max_res),
+                    requested_codec,
+                )
+            };
+            if let Err(err) = reconfig_res {
                 eprintln!(
                     "[rc-ui-host] 热切换流参数 ({}x{}@{fps}fps, {requested_codec:?}) 失败: {err}",
                     target_res.width, target_res.height
@@ -399,48 +461,55 @@ impl SessionLoopCtx<'_> {
                 self.codec_negotiator.set_manual_pref(req_c);
             }
         }
-        if attempted_codec != rc_encode::Codec::H264 && actual_codec != attempted_codec {
-            let fail_target = StreamTarget {
-                width: cur.width,
-                height: cur.height,
-                fps: target_fps.unwrap_or(cur.fps),
-            };
-            let net_hint = self.current_net_hint();
-            let _ = self.codec_negotiator.on_encode_failure(
-                attempted_codec,
-                "reconfigure stream encoder init failed",
-                actual_codec,
-                fail_target,
-                net_hint,
-            );
-            if attempted_codec == rc_encode::Codec::Hevc {
-                self.hevc_runtime_failed = true;
-            }
-        }
-        if actual_codec != attempted_codec && self.auto_hidpi_active {
-            let eff_fps = target_fps.unwrap_or(cur.fps);
-            let fb_res = self.compute_session_hidpi_target(
-                self.session_native_res,
-                Some(self.session_max_res),
-                eff_fps,
-                actual_codec,
-            );
-            if let Some(n) = self.host.negotiated() {
-                if (fb_res.width, fb_res.height) != (n.width, n.height) {
-                    self.heartbeat_watchdog();
-                    let _ = self.host.reconfigure_stream_with_codec(
-                        fb_res.width,
-                        fb_res.height,
-                        target_fps,
-                        Some(self.session_max_res),
-                        Some(actual_codec),
-                    );
-                    self.heartbeat_watchdog();
+        if !self.codec_choice.is_v1_activated() {
+            if attempted_codec != rc_encode::Codec::H264 && actual_codec != attempted_codec {
+                let fail_target = StreamTarget {
+                    width: cur.width,
+                    height: cur.height,
+                    fps: target_fps.unwrap_or(cur.fps),
+                };
+                let net_hint = self.current_net_hint();
+                let _ = self.codec_negotiator.on_encode_failure(
+                    attempted_codec,
+                    "reconfigure stream encoder init failed",
+                    actual_codec,
+                    fail_target,
+                    net_hint,
+                );
+                if attempted_codec == rc_encode::Codec::Hevc {
+                    self.hevc_runtime_failed = true;
                 }
             }
-        }
-        if self.host.active_codec() != prev_codec {
-            self.codec_negotiator.bump_generation();
+            if actual_codec != attempted_codec && self.auto_hidpi_active {
+                let eff_fps = target_fps.unwrap_or(cur.fps);
+                let fb_res = self.compute_session_hidpi_target(
+                    self.session_native_res,
+                    Some(self.session_max_res),
+                    eff_fps,
+                    actual_codec,
+                );
+                if let Some(n) = self.host.negotiated() {
+                    if (fb_res.width, fb_res.height) != (n.width, n.height) {
+                        self.heartbeat_watchdog();
+                        let _ = self.host.reconfigure_stream_with_codec(
+                            fb_res.width,
+                            fb_res.height,
+                            target_fps,
+                            Some(self.session_max_res),
+                            Some(actual_codec),
+                        );
+                        self.heartbeat_watchdog();
+                    }
+                }
+            }
+            if self.host.active_codec() != prev_codec {
+                self.codec_negotiator.bump_generation();
+            }
+        } else {
+            self.commit_v1_unavailable_if_pipeline_lost(
+                attempted_codec,
+                rc_pipeline::CodecRestrictionReason::EncoderInitFailed,
+            );
         }
         self.reset_compute_bwe_for_change(Some(prev_ceiling_key), true);
         if let Some(n) = self.host.negotiated() {
@@ -671,16 +740,38 @@ impl SessionLoopCtx<'_> {
             return;
         };
         self.heartbeat_watchdog();
-        if let Err(err) = self.host.start_initial_pipeline(
-            cur.width,
-            cur.height,
-            Some(cur.fps),
-            Some(self.session_max_res),
-            None,
-        ) {
+        let init_res = if self.codec_choice.is_v1_activated() {
+            let active = self.host.active_codec();
+            self.rebuild_desktop_v1_aware(
+                active,
+                super::codec_choice_ops::RebuildResPolicy::Exact(Resolution::new(
+                    cur.width, cur.height,
+                )),
+                cur.fps,
+                true,
+                false,
+                rc_pipeline::CodecRestrictionReason::EncoderInitFailed,
+            )
+            .map(|_| ())
+        } else {
+            self.host
+                .start_initial_pipeline(
+                    cur.width,
+                    cur.height,
+                    Some(cur.fps),
+                    Some(self.session_max_res),
+                    None,
+                )
+                .map(|_| ())
+        };
+        if let Err(err) = init_res {
             eprintln!(
                 "[rc-ui-host] 延迟首次建流兜底启动 ({}x{}@{}fps) 失败: {err}",
                 cur.width, cur.height, cur.fps
+            );
+            self.commit_v1_unavailable_if_pipeline_lost(
+                self.host.active_codec(),
+                rc_pipeline::CodecRestrictionReason::EncoderInitFailed,
             );
         }
         self.heartbeat_watchdog();
@@ -694,6 +785,9 @@ impl SessionLoopCtx<'_> {
         generation: u64,
         reason: String,
     ) {
+        if self.codec_choice.is_v1_activated() {
+            return;
+        }
         let (Some(failed_codec), Some(cur)) = (
             rc_encode::Codec::parse_lossy(&codec),
             self.host.negotiated(),
@@ -795,6 +889,10 @@ impl SessionLoopCtx<'_> {
     }
 
     pub(super) fn handle_set_codec(&mut self, codec: String) {
+        if self.codec_choice.is_v1_activated() {
+            self.push_session_display_caps();
+            return;
+        }
         self.clear_deferred_set_stream_codec();
         let prev_ceiling_key = self.current_compute_ceiling_key(self.host.active_codec());
         self.codec_negotiator
@@ -919,16 +1017,40 @@ impl SessionLoopCtx<'_> {
             let was_first_desktop_build =
                 was_initial_pending || (was_paused && !self.host.has_pipeline());
             self.heartbeat_watchdog();
-            match self.host.resume_media() {
+            let resume_res = if self.codec_choice.is_v1_activated() && !self.host.has_pipeline() {
+                if let Some(cur) = self.host.negotiated() {
+                    let target_codec = self.codec_choice.manual_lock().unwrap_or(prev_codec);
+                    self.rebuild_desktop_v1_aware(
+                        target_codec,
+                        super::codec_choice_ops::RebuildResPolicy::Exact(Resolution::new(
+                            cur.width, cur.height,
+                        )),
+                        cur.fps,
+                        true,
+                        true,
+                        rc_pipeline::CodecRestrictionReason::EncoderInitFailed,
+                    )
+                    .map(|_| ())
+                } else {
+                    self.host.resume_media()
+                }
+            } else {
+                self.host.resume_media()
+            };
+            match resume_res {
                 Ok(()) => {
                     self.heartbeat_watchdog();
                     self.sync_after_initial_pipeline_build(was_first_desktop_build);
-                    let fell_back = self.handle_codec_fallback_hidpi(
-                        prev_codec,
-                        self.auto_hidpi_active,
-                        self.session_native_res,
-                        self.session_max_res,
-                    );
+                    let fell_back = if self.codec_choice.is_v1_activated() {
+                        self.host.active_codec() != prev_codec
+                    } else {
+                        self.handle_codec_fallback_hidpi(
+                            prev_codec,
+                            self.auto_hidpi_active,
+                            self.session_native_res,
+                            self.session_max_res,
+                        )
+                    };
                     self.reset_compute_bwe_for_change(None, fell_back);
                     if let Some(n) = self.host.negotiated() {
                         self.still_refine.on_stream_reset(n.width, n.height);
@@ -982,6 +1104,10 @@ impl SessionLoopCtx<'_> {
                 }
                 Err(err) => {
                     eprintln!("[rc-ui-host] 恢复媒体管线失败: {err}");
+                    self.commit_v1_unavailable_if_pipeline_lost(
+                        prev_codec,
+                        rc_pipeline::CodecRestrictionReason::EncoderInitFailed,
+                    );
                     if let Some(mp) =
                         display_ctrl::encode_display_ctrl(&DisplayControlMsg::MediaState {
                             paused: self.host.is_media_paused(),

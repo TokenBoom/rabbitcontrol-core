@@ -70,6 +70,7 @@ impl HostClockAnchor {
         Self {
             origin: Arc::new(Mutex::new(ClockOrigin::Pending(started_at))),
             reanchor_next_build: Arc::new(AtomicBool::new(false)),
+            live_encoder_accel: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             test_host_clock: host_clock,
         }
     }

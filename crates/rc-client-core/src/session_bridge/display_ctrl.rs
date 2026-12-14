@@ -104,6 +104,8 @@ pub(in crate::session_bridge) struct DesktopUpgradeCtx<'a> {
     pub(in crate::session_bridge) decode_error_logged: &'a mut bool,
     pub(in crate::session_bridge) pending_display_tx: &'a mut VecDeque<Vec<u8>>,
     pub(in crate::session_bridge) update_tx: &'a BoundedUpdateQueue,
+    pub(in crate::session_bridge) codec_choice:
+        Option<&'a mut super::codec_choice_client::ClientCodecChoiceState>,
 }
 
 /// 执行纯工具态到桌面控屏的原地热升级（或从暂停恢复媒体推流）。
@@ -200,11 +202,19 @@ where
             .user_pinned_codec
             .map(|c| CodecSelectionPref::Manual(c.into()))
             .unwrap_or_else(|| ctx.desired_codec_pref.sanitize_user_pref());
+        let v1_ext = if let Some(cc) = ctx.codec_choice {
+            let decode_ev = codec_selector::cached_or_platform_codec_evidence(use_hw_decode).decode;
+            let _ = cc.update_client_decode_evidence(decode_ev);
+            cc.current_client_ext(cc.is_v1_active())
+        } else {
+            display_ctrl::CodecChoiceExtField::Absent
+        };
         if let Some(payload) =
-            display_ctrl::encode_display_ctrl(&build_client_media_caps_msg_with_refinement(
+            display_ctrl::encode_display_ctrl(&build_client_media_caps_msg_with_v1(
                 ctx.client_decode_caps,
                 ctx.client_refinement_caps,
                 pref,
+                v1_ext,
             ))
         {
             ctx.pending_display_tx.push_back(payload);
@@ -215,11 +225,16 @@ where
             .user_pinned_codec
             .map(|c| CodecSelectionPref::Manual(c.into()))
             .unwrap_or_else(|| ctx.desired_codec_pref.sanitize_user_pref());
+        let v1_ext = ctx
+            .codec_choice
+            .map(|cc| cc.current_client_ext(cc.is_v1_active()))
+            .unwrap_or_default();
         if let Some(payload) =
-            display_ctrl::encode_display_ctrl(&build_client_media_caps_msg_with_refinement(
+            display_ctrl::encode_display_ctrl(&build_client_media_caps_msg_with_v1(
                 ctx.client_decode_caps,
                 ctx.client_refinement_caps,
                 pref,
+                v1_ext,
             ))
         {
             ctx.pending_display_tx.push_back(payload);
@@ -277,17 +292,6 @@ pub(in crate::session_bridge) fn reconcile_decode_failure_on_capabilities(
         });
     }
     None
-}
-
-/// 统计控制端 trace 环形缓冲中 `Outcome::DecodeError` 的帧数。
-pub(in crate::session_bridge) fn count_decode_errors(client: &ClientSession) -> usize {
-    client
-        .pipeline()
-        .trace()
-        .frames()
-        .iter()
-        .filter(|f| f.outcome() == Some(rc_trace::Outcome::DecodeError))
-        .count()
 }
 
 /// 判定硬件解码器是否处于持续不可恢复的码流不兼容/解码失败状态（纯逻辑，便于单测）。
@@ -466,6 +470,15 @@ pub(in crate::session_bridge) fn build_client_media_caps_msg_with_refinement(
     refinement_caps: &rc_pipeline::RefinementCapability,
     pref: CodecSelectionPref,
 ) -> DisplayControlMsg {
+    build_client_media_caps_msg_with_v1(decode_caps, refinement_caps, pref, Default::default())
+}
+
+pub(in crate::session_bridge) fn build_client_media_caps_msg_with_v1(
+    decode_caps: &[rc_pipeline::CodecCapability],
+    refinement_caps: &rc_pipeline::RefinementCapability,
+    pref: CodecSelectionPref,
+    codec_choice_v1: display_ctrl::CodecChoiceExtField<display_ctrl::ClientCodecChoiceExt>,
+) -> DisplayControlMsg {
     DisplayControlMsg::ClientMediaCaps {
         decode_caps: decode_caps.to_vec(),
         refinement_caps: Some(refinement_caps.clone()),
@@ -477,6 +490,7 @@ pub(in crate::session_bridge) fn build_client_media_caps_msg_with_refinement(
         supports_app_audio: true,
         supports_window_notifications: true,
         supports_window_file_drop: true,
+        codec_choice_v1,
     }
 }
 
@@ -742,6 +756,8 @@ pub(in crate::session_bridge) fn handle_display_ctrl_msg(
         | DisplayControlMsg::LockScreen
         | DisplayControlMsg::SetCodec { .. }
         | DisplayControlMsg::ClientMediaCaps { .. }
+        | DisplayControlMsg::CodecChoice { .. }
+        | DisplayControlMsg::CodecChoiceFailure { .. }
         | DisplayControlMsg::CodecDecodeFailed { .. }
         | DisplayControlMsg::SetPrivacyMode { .. }
         | DisplayControlMsg::SetHostMute { .. }

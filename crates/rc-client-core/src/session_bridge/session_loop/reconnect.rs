@@ -30,6 +30,7 @@ impl SessionLoopState<'_> {
             self.streaming_started.store(false, Ordering::Release);
             self.lock_state_sync.clear_host_state();
             self.window_mode.clear_pending_window_inputs();
+            self.reset_codec_choice_on_disconnect();
             self.pending_control
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -97,7 +98,8 @@ impl SessionLoopState<'_> {
         self.streaming_started.store(true, Ordering::Release);
         refresh_after_reconnect_outcome(&mut self.client, &self.input_rx, &self.scroll_state);
         self.on_window_mode_reconnect(outcome);
-        if matches!(outcome, ReconnectOutcome::Rebuilt) {
+        let is_rebuilt = matches!(outcome, ReconnectOutcome::Rebuilt);
+        if is_rebuilt {
             self.lock_state_sync.clear_host_state();
             self.backend = self
                 .backend_label
@@ -140,7 +142,8 @@ impl SessionLoopState<'_> {
                 );
             }
         }
-        let is_rebuilt = matches!(outcome, ReconnectOutcome::Rebuilt);
+        // Resumed 与 Rebuilt 均必须清空旧连接残留显示控制队列并推进连接纪元/重置 v1 作用域（N01 / N02）。
+        self.reset_codec_choice_on_reconnect_restored(is_rebuilt);
         if is_rebuilt || self.current_fps == 0 {
             if let Some(n) = self.client.negotiated() {
                 self.hud_width = n.width;
@@ -320,6 +323,7 @@ impl SessionLoopState<'_> {
         } else {
             if self.pending_codec_pref_sync
                 && (!self.client.is_media_paused() || self.client.has_registered_window_streams())
+                && (!self.codec_choice.peer_ever_v1() || self.codec_choice.scope() != 0)
             {
                 self.enqueue_client_media_caps();
                 self.pending_codec_pref_sync = false;
@@ -342,7 +346,7 @@ impl SessionLoopState<'_> {
             return;
         }
         let rev = codec_selector::default_hardware_caps_revision();
-        if rev == self.last_hw_caps_rev {
+        if rev == self.last_hw_caps_rev && !self.codec_choice.has_pending_local_decode_evidence() {
             return;
         }
         // 先推进已消费修订号，确保每轮探测完成最多触发一次（零风暴）。
@@ -353,11 +357,17 @@ impl SessionLoopState<'_> {
         let new_av1 = new_decode_caps
             .iter()
             .any(|c| c.codec == rc_encode::Codec::Av1 && c.hardware);
-        if new_decode_caps == self.client_decode_caps
+        let new_decode_evidence = self.sample_client_decode_evidence();
+        let evidence_changed = self
+            .codec_choice
+            .update_client_decode_evidence(new_decode_evidence);
+        if !evidence_changed
+            && new_decode_caps == self.client_decode_caps
             && new_refinement_caps == self.client_refinement_caps
             && new_hevc == self.client_supports_hevc
             && new_av1 == self.client_supports_av1
         {
+            self.publish_codec_choice_snapshot();
             return;
         }
         self.client_decode_caps = new_decode_caps;
@@ -365,5 +375,6 @@ impl SessionLoopState<'_> {
         self.client_supports_hevc = new_hevc;
         self.client_supports_av1 = new_av1;
         self.enqueue_client_media_caps();
+        self.publish_codec_choice_snapshot();
     }
 }

@@ -45,6 +45,7 @@ impl SessionLoopState<'_> {
             if self.client.state() == SessionState::Reconnecting {
                 self.streaming_started.store(false, Ordering::Release);
                 self.window_mode.clear_pending_window_inputs();
+                self.reset_codec_choice_on_disconnect();
                 self.pending_control
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -109,6 +110,7 @@ impl SessionLoopState<'_> {
             self.streaming_started.store(false, Ordering::Release);
             self.lock_state_sync.clear_host_state();
             self.window_mode.clear_pending_window_inputs();
+            self.reset_codec_choice_on_disconnect();
             self.pending_control
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -143,12 +145,14 @@ impl SessionLoopState<'_> {
         let window_busy = self.sync_window_mode_per_tick();
         let audio_busy = self.pump_audio_packets();
         let (tools_busy, decode_failure_busy) = self.pump_tools_and_display_ctrl();
+        let codec_choice_busy = self.poll_codec_choice_per_tick();
         self.last_busy = pre_tick_lock_sent
             || tick_report.busy
             || window_busy
             || tools_busy
             || audio_busy
-            || decode_failure_busy;
+            || decode_failure_busy
+            || codec_choice_busy;
 
         self.pump_hud_and_decode_health()
     }
@@ -359,6 +363,10 @@ impl SessionLoopState<'_> {
         };
         let mut suppress_update_emit = false;
         let mut caps_ext_meta: Option<(bool, u64)> = None;
+        let mut caps_codec_choice_ext: Option<(
+            display_ctrl::CodecChoiceExtField<display_ctrl::HostCodecChoiceExt>,
+            Option<bool>,
+        )> = None;
         match &msg {
             DisplayControlMsg::Capabilities {
                 current_width,
@@ -375,8 +383,11 @@ impl SessionLoopState<'_> {
                 supports_window_notifications,
                 supports_window_file_drop,
                 supports_window_virtual_display,
+                encoder_hardware,
+                codec_choice_v1,
                 ..
             } => {
+                caps_codec_choice_ext = Some((codec_choice_v1.clone(), *encoder_hardware));
                 self.handle_host_window_capabilities(display_ctrl::WindowModeCapabilities {
                     supports_window_mode: *supports_window_mode,
                     max_window_streams: *max_window_streams,
@@ -755,6 +766,7 @@ impl SessionLoopState<'_> {
             }
             let reported_codec = codec.as_deref().and_then(StreamCodec::parse_lossy);
             self.active_codec = reported_codec.unwrap_or(StreamCodec::H264);
+            self.host_legacy_supported_codecs = supported_codecs.clone();
             self.host_supports_hevc = supported_codecs
                 .iter()
                 .any(|c| StreamCodec::parse_lossy(c) == Some(StreamCodec::Hevc))
@@ -764,47 +776,86 @@ impl SessionLoopState<'_> {
                 if codec_gen > 0 {
                     self.host_codec_generation = codec_gen;
                 }
-                if let Some(pinned) = self.user_pinned_codec {
-                    let supported_contains_pinned = !supported_codecs.is_empty()
-                        && supported_codecs
-                            .iter()
-                            .any(|c| StreamCodec::parse_lossy(c) == Some(pinned));
-                    let rejected_by_caps = (pinned == StreamCodec::Hevc
-                        && !self.host_supports_hevc)
-                        || (pinned == StreamCodec::Av1 && !ext_flags)
-                        || (!supported_codecs.is_empty() && !supported_contains_pinned);
-                    if rejected_by_caps {
-                        self.user_pinned_codec = None;
-                    }
-                }
-                if let Some(reemit) = reconcile_decode_failure_on_capabilities(
-                    &mut self.pending_unrecovered_decode_failure,
-                    self.active_codec.into(),
-                    self.host_codec_generation,
-                ) {
-                    if let Some(payload) = display_ctrl::encode_display_ctrl(&reemit) {
-                        self.pending_display_tx.push_front(payload);
+                if let Some((ext_field, enc_hw)) = caps_codec_choice_ext.take() {
+                    let had_scope = self.codec_choice.scope() != 0;
+                    let pref = self.effective_codec_pref();
+                    let actions = self.codec_choice.on_host_capabilities(
+                        &ext_field,
+                        reported_codec,
+                        enc_hw,
+                        Instant::now(),
+                        &self.client_decode_caps,
+                        &self.client_refinement_caps,
+                        pref,
+                    );
+                    if self.apply_codec_choice_actions(actions) {
                         *tools_busy = true;
                     }
-                }
-                // 兼容老版被控端（不支持 ClientMediaCaps / supports_ext_codec_flags == false）：
-                // 若双端支持 HEVC 且当前仍为 H.264，则按旧协议发送 SetCodec("hevc")。
-                if !ext_flags
-                    && !self.client.is_media_paused()
-                    && self.client_supports_hevc
-                    && self.host_supports_hevc
-                    && self.active_codec == StreamCodec::H264
-                    && self.user_pinned_codec != Some(StreamCodec::H264)
-                    && !self.legacy_hevc_requested
-                {
-                    self.legacy_hevc_requested = true;
-                    if let Some(payload) =
-                        display_ctrl::encode_display_ctrl(&DisplayControlMsg::SetCodec {
-                            codec: StreamCodec::Hevc.as_str().to_string(),
-                        })
+                    if self.pending_codec_pref_sync
+                        && (!self.client.is_media_paused()
+                            || self.client.has_registered_window_streams())
                     {
-                        self.pending_display_tx.push_back(payload);
-                        self.active_codec = StreamCodec::Hevc;
+                        if !had_scope && self.codec_choice.scope() != 0 {
+                            self.pending_codec_pref_sync = false;
+                            if self.client.is_media_paused() {
+                                self.window_mode.sent_paused_window_caps = true;
+                            }
+                        } else if self.codec_choice.is_peer_legacy_confirmed() {
+                            self.enqueue_client_media_caps();
+                            self.pending_codec_pref_sync = false;
+                            *tools_busy = true;
+                            if self.client.is_media_paused() {
+                                self.window_mode.sent_paused_window_caps = true;
+                            }
+                        }
+                    }
+                }
+                let v1_handling =
+                    self.codec_choice.is_v1_active() || self.codec_choice.is_negotiating_v1();
+                if !v1_handling {
+                    if let Some(pinned) = self.user_pinned_codec {
+                        let supported_contains_pinned = !supported_codecs.is_empty()
+                            && supported_codecs
+                                .iter()
+                                .any(|c| StreamCodec::parse_lossy(c) == Some(pinned));
+                        let rejected_by_caps = (pinned == StreamCodec::Hevc
+                            && !self.host_supports_hevc)
+                            || (pinned == StreamCodec::Av1 && !ext_flags)
+                            || (!supported_codecs.is_empty() && !supported_contains_pinned);
+                        if rejected_by_caps {
+                            self.user_pinned_codec = None;
+                        }
+                    }
+                    if let Some(reemit) = reconcile_decode_failure_on_capabilities(
+                        &mut self.pending_unrecovered_decode_failure,
+                        self.active_codec.into(),
+                        self.host_codec_generation,
+                    ) {
+                        if let Some(payload) = display_ctrl::encode_display_ctrl(&reemit) {
+                            self.pending_display_tx
+                                .push_priority_legacy_decode_fail(payload);
+                            *tools_busy = true;
+                        }
+                    }
+                    // 兼容老版被控端（不支持 ClientMediaCaps / supports_ext_codec_flags == false）：
+                    // 若双端支持 HEVC 且当前仍为 H.264，则按旧协议发送 SetCodec("hevc")。
+                    if !ext_flags
+                        && !self.client.is_media_paused()
+                        && self.client_supports_hevc
+                        && self.host_supports_hevc
+                        && self.active_codec == StreamCodec::H264
+                        && self.user_pinned_codec != Some(StreamCodec::H264)
+                        && !self.legacy_hevc_requested
+                    {
+                        self.legacy_hevc_requested = true;
+                        if let Some(payload) =
+                            display_ctrl::encode_display_ctrl(&DisplayControlMsg::SetCodec {
+                                codec: StreamCodec::Hevc.as_str().to_string(),
+                            })
+                        {
+                            self.pending_display_tx.push_back(payload);
+                            self.active_codec = StreamCodec::Hevc;
+                        }
                     }
                 }
             }
@@ -964,13 +1015,34 @@ impl SessionLoopState<'_> {
             ))
             .to_ui_error(crate::ui_error::current_platform());
             eprintln!(
-                "rc-ui: [{}] {} (codec={}, gen={}, detail={})",
+                "rc-ui: [{}] {} (codec={}, gen={}, seq={:?}, epoch={}, detail={})",
                 ui_err.code,
                 ui_err.title,
                 failure.codec.as_str(),
                 self.host_codec_generation,
+                failure.frame_seq.map(|s| s.0),
+                failure.conn_epoch,
                 failure.reason
             );
+            if self.codec_choice.is_v1_active() {
+                if let Some(v1_fail_msg) = self
+                    .codec_choice
+                    .on_pipeline_decode_failure(&failure, Instant::now())
+                {
+                    let tier = crate::codec_selector::ResolutionTier::from_dimensions(
+                        self.hud_width,
+                        self.hud_height,
+                    );
+                    self.client_codec_breaker
+                        .trip(failure.codec, tier, failure.reason.clone());
+                    if let Some(payload) = display_ctrl::encode_display_ctrl(&v1_fail_msg) {
+                        self.pending_display_tx.push_back(payload);
+                        decode_failure_busy = true;
+                    }
+                    self.publish_codec_choice_snapshot();
+                }
+                continue;
+            }
             self.pending_unrecovered_decode_failure = Some((
                 failure.codec,
                 self.host_codec_generation,
@@ -983,7 +1055,8 @@ impl SessionLoopState<'_> {
                     reason: failure.reason,
                 })
             {
-                self.pending_display_tx.push_front(payload);
+                self.pending_display_tx
+                    .push_priority_legacy_decode_fail(payload);
                 decode_failure_busy = true;
             }
         }

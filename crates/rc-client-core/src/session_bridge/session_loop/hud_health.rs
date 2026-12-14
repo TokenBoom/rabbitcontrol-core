@@ -2,9 +2,8 @@ use std::time::Instant;
 
 use crate::hud::HudSnapshot;
 
-use super::super::display_ctrl::{
-    count_decode_errors, is_persistent_decode_failure, sample_hud_with_loss_window_u64,
-};
+use super::super::codec_choice_client::CodecChoiceUiState;
+use super::super::display_ctrl::{is_persistent_decode_failure, sample_hud_with_loss_window_u64};
 use super::super::types::{SessionEnd, SessionUpdate, HUD_INTERVAL};
 use super::{LoopStep, SessionLoopState};
 
@@ -86,37 +85,42 @@ impl SessionLoopState<'_> {
                 return LoopStep::Break;
             }
 
-            // 2) 当本地启用 VideoToolbox 硬件解码但远端持续产出无法解码码流时：
-            // - 首帧前（`displayed_now == 0`）：沿用快速判定（如未授屏幕录制权限而降级到 FakeEncoder）；
-            // - 首帧后（`displayed_now > 0`）：若连续 5 个 HUD 周期持续收到媒体流量且 `Δdisplayed == 0`
-            //   同时 `Δdecode_errors > 0`，明确报错退出，避免运行时参考链/会话永久卡死。
+            // 2) 当本地启用真实硬件解码但远端持续产出无法解码码流时：
+            // - 首帧前（`displayed_now == 0`）：改为消费单调 `hard_decode_errors`（排除 `NeedKeyframe`/`Nothing`/`Blocked` 误杀，N07），
+            //   并在 `codec_choice_v1` 8s 有界切换/回退恢复窗口内让渡判定，杜绝回退中途误杀会话；
+            // - 首帧后（`displayed_now > 0`）：同样在有界 8s 恢复窗口或 `Unavailable` 终态让渡误杀计数。
             // 媒体处于暂停态（纯工具模式）时跳过检查。
             if !self.client.is_media_paused() && self.is_hardware_decoder {
-                let decode_errors = count_decode_errors(&self.client);
                 let hard_decode_errors = self.client.pipeline().hard_decode_errors();
                 let delta_hard_decode_errors =
                     hard_decode_errors.saturating_sub(self.last_hud_hard_decode_errors);
                 self.last_hud_hard_decode_errors = hard_decode_errors;
+                let now_health = Instant::now();
+                let recovery_in_flight = self.codec_choice.is_recovery_in_flight(now_health)
+                    || self.codec_choice.switch_state() == CodecChoiceUiState::Unavailable;
 
                 if displayed_now == 0 {
                     self.post_first_frame_decode_fail_ticks = 0;
-                    if decode_errors > 0 && !self.decode_error_logged {
+                    let hard_err_count = usize::try_from(hard_decode_errors).unwrap_or(usize::MAX);
+                    if hard_err_count > 0 && !self.decode_error_logged {
                         self.decode_error_logged = true;
                         eprintln!(
-                            "rc-ui: hardware decoder reporting decode errors before first frame \
-                             (backend={}, decode_errors={decode_errors})",
+                            "rc-ui: hardware decoder reporting hard decode errors before first frame \
+                             (backend={}, hard_decode_errors={hard_decode_errors})",
                             self.backend
                         );
                     }
-                    if is_persistent_decode_failure(
-                        self.is_hardware_decoder,
-                        displayed_now,
-                        decode_errors,
-                        self.stream_started_at.elapsed(),
-                    ) {
+                    if !recovery_in_flight
+                        && is_persistent_decode_failure(
+                            self.is_hardware_decoder,
+                            displayed_now,
+                            hard_err_count,
+                            self.stream_started_at.elapsed(),
+                        )
+                    {
                         eprintln!(
                             "rc-ui: persistent hardware decode failure \
-                             (backend={}, displayed=0, decode_errors={decode_errors}); \
+                             (backend={}, displayed=0, hard_decode_errors={hard_decode_errors}); \
                              ending session",
                             self.backend
                         );
@@ -128,7 +132,12 @@ impl SessionLoopState<'_> {
                     const POST_FIRST_FRAME_FAIL_TICKS: u8 = 5;
                     let delta_displayed = displayed_now.saturating_sub(prev_displayed);
                     let delta_bytes = cur_bytes_recv.saturating_sub(prev_bytes_recv);
-                    if delta_displayed == 0 && delta_bytes > 0 && delta_hard_decode_errors > 0 {
+                    if recovery_in_flight {
+                        self.post_first_frame_decode_fail_ticks = 0;
+                    } else if delta_displayed == 0
+                        && delta_bytes > 0
+                        && delta_hard_decode_errors > 0
+                    {
                         self.post_first_frame_decode_fail_ticks =
                             self.post_first_frame_decode_fail_ticks.saturating_add(1);
                         if self.post_first_frame_decode_fail_ticks >= POST_FIRST_FRAME_FAIL_TICKS {

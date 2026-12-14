@@ -1,12 +1,12 @@
 use super::async_worker::{
-    drain_pipelined_in_flight, AsyncSharedState, InFlightCounters, InFlightDecodeMeta,
-    PIPELINED_DRAIN_TIMEOUT,
+    drain_pipelined_in_flight, fail_remaining_in_flight, AsyncSharedState, InFlightCounters,
+    InFlightDecodeMeta, PIPELINED_DRAIN_TIMEOUT,
 };
-use super::{ClockSlot, CodecDecodeFailure, DecoderSwapSlot};
-use crate::PipelineConfig;
+use super::{ClockSlot, CodecDecodeFailure, DecodeRetryPermit, DecoderSwapSlot, RetryPermitSlot};
+use crate::{CodecRestrictionReason, PipelineConfig};
 use rc_decode::Decoder;
 use rc_render::Renderer;
-use rc_types::{FrameKind, Resolution, Timestamp};
+use rc_types::{FrameKind, FrameSeq, Resolution, Timestamp};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
@@ -96,39 +96,115 @@ pub(super) fn create_swap_decoder(
     None
 }
 
+pub(super) fn take_matching_retry_permit(
+    has_permit: &AtomicBool,
+    permit_slot: &RetryPermitSlot,
+    codec: rc_encode::Codec,
+    seq: FrameSeq,
+) -> Option<DecodeRetryPermit> {
+    if !has_permit.load(Ordering::Acquire) {
+        return None;
+    }
+    let mut guard = permit_slot.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(p) = guard.as_ref().copied() else {
+        has_permit.store(false, Ordering::Release);
+        return None;
+    };
+    if p.codec == codec && seq.0 >= p.start_seq {
+        let permit = guard.take();
+        has_permit.store(false, Ordering::Release);
+        permit
+    } else if p.codec != codec && seq.0 >= p.start_seq {
+        // 对端已切至其他编码格式的新尝试区间：清掉陈旧许可，避免后续每帧重复持锁。
+        *guard = None;
+        has_permit.store(false, Ordering::Release);
+        None
+    } else {
+        None
+    }
+}
+
+pub(super) fn classify_decoder_swap_error(err: &rc_types::Error) -> CodecRestrictionReason {
+    let lower = err.to_string().to_ascii_lowercase();
+    if lower.contains("hardware") && (lower.contains("required") || lower.contains("unavailable")) {
+        CodecRestrictionReason::HardwareDisabled
+    } else if lower.contains("unsupported") || lower.contains("no implementation") {
+        CodecRestrictionReason::NoImplementation
+    } else {
+        CodecRestrictionReason::DecoderInitFailed
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn maybe_swap_decoder_for_codec(
     cfg: &PipelineConfig,
     active_codec: &mut rc_encode::Codec,
     failed_codec: &mut Option<rc_encode::Codec>,
-    decoder: &mut Box<dyn Decoder>,
+    decoder: &mut Option<Box<dyn Decoder>>,
     swap_factory: &DecoderSwapSlot,
+    has_retry_permit: &AtomicBool,
+    retry_permit: &RetryPermitSlot,
     target: rc_encode::Codec,
+    seq: FrameSeq,
+    conn_epoch: u64,
 ) -> SwapStatus {
-    if target == *active_codec {
+    let retry_matched =
+        take_matching_retry_permit(has_retry_permit, retry_permit, target, seq).is_some();
+    if retry_matched {
         *failed_codec = None;
-        return SwapStatus::Ready;
     }
-    if *failed_codec == Some(target) {
-        return SwapStatus::Blocked;
+
+    // 必须先检查 `decoder.is_none()` 与 `failed_codec`，再放行 `target == *active_codec`，
+    // 防止同格式硬解码失败停用后下一帧绕过熔断复活损坏解码器（N05）。
+    if !retry_matched {
+        if *failed_codec == Some(target) {
+            return SwapStatus::Blocked;
+        }
+        if decoder.is_some() && target == *active_codec {
+            *failed_codec = None;
+            return SwapStatus::Ready;
+        }
     }
+
     match create_swap_decoder(cfg, target, swap_factory) {
         None => {
-            *active_codec = target;
-            *failed_codec = None;
-            SwapStatus::Ready
+            if decoder.is_some() {
+                *active_codec = target;
+                *failed_codec = None;
+                SwapStatus::Ready
+            } else {
+                *failed_codec = Some(target);
+                SwapStatus::FailedNow(CodecDecodeFailure {
+                    codec: target,
+                    reason: "decoder deactivated and no swap factory available".to_string(),
+                    frame_seq: Some(seq),
+                    conn_epoch,
+                    restriction_reason: CodecRestrictionReason::DecoderInitFailed,
+                })
+            }
         }
         Some(Ok(new_dec)) => {
-            let _ = decoder.flush();
-            *decoder = new_dec;
+            if let Some(mut old_dec) = decoder.take() {
+                let _ = old_dec.flush();
+            }
+            *decoder = Some(new_dec);
             *active_codec = target;
             *failed_codec = None;
             SwapStatus::Ready
         }
         Some(Err(err)) => {
+            if target == *active_codec || retry_matched {
+                if let Some(mut old_dec) = decoder.take() {
+                    let _ = old_dec.flush();
+                }
+            }
             *failed_codec = Some(target);
             SwapStatus::FailedNow(CodecDecodeFailure {
                 codec: target,
                 reason: err.to_string(),
+                frame_seq: Some(seq),
+                conn_epoch,
+                restriction_reason: classify_decoder_swap_error(&err),
             })
         }
     }
@@ -140,11 +216,16 @@ pub(super) fn maybe_swap_decoder_for_codec(
 pub(super) fn maybe_swap_async_decoder_for_codec(
     cfg: &PipelineConfig,
     active_codec: &mut rc_encode::Codec,
+    active_codec_code_w: &AtomicU8,
+    decoder_deactivated_w: &AtomicBool,
     failed_codec: &mut Option<rc_encode::Codec>,
     failed_codec_code_w: &AtomicU8,
-    decoder: &mut Box<dyn Decoder>,
+    decoder: &mut Option<Box<dyn Decoder>>,
     renderer: &mut dyn Renderer,
     swap_factory: &DecoderSwapSlot,
+    has_retry_permit: &AtomicBool,
+    retry_permit: &RetryPermitSlot,
+    recoverable_decode_errors: &AtomicBool,
     in_flight: &mut VecDeque<InFlightDecodeMeta>,
     counters: InFlightCounters<'_>,
     held_idr: usize,
@@ -154,54 +235,97 @@ pub(super) fn maybe_swap_async_decoder_for_codec(
     waiting_kf_w: &AtomicBool,
     disp_w: &AtomicU64,
     target: rc_encode::Codec,
+    seq: FrameSeq,
+    conn_epoch: u64,
 ) -> SwapStatus {
-    if target == *active_codec {
+    let retry_matched =
+        take_matching_retry_permit(has_retry_permit, retry_permit, target, seq).is_some();
+    if retry_matched {
         *failed_codec = None;
         failed_codec_code_w.store(0, Ordering::Release);
-        return SwapStatus::Ready;
     }
-    if *failed_codec == Some(target) {
-        return SwapStatus::Blocked;
-    }
-    let new_dec = match create_swap_decoder(cfg, target, swap_factory) {
-        None => {
-            *active_codec = target;
+
+    if !retry_matched {
+        if *failed_codec == Some(target) {
+            return SwapStatus::Blocked;
+        }
+        if decoder.is_some() && target == *active_codec {
             *failed_codec = None;
             failed_codec_code_w.store(0, Ordering::Release);
             return SwapStatus::Ready;
         }
+    }
+
+    let new_dec = match create_swap_decoder(cfg, target, swap_factory) {
+        None => {
+            if decoder.is_some() {
+                *active_codec = target;
+                active_codec_code_w.store(encode_failed_codec_u8(Some(target)), Ordering::Release);
+                decoder_deactivated_w.store(false, Ordering::Release);
+                *failed_codec = None;
+                failed_codec_code_w.store(0, Ordering::Release);
+                return SwapStatus::Ready;
+            }
+            *failed_codec = Some(target);
+            failed_codec_code_w.store(encode_failed_codec_u8(Some(target)), Ordering::Release);
+            decoder_deactivated_w.store(true, Ordering::Release);
+            need_kf_w.store(false, Ordering::Release);
+            return SwapStatus::FailedNow(CodecDecodeFailure {
+                codec: target,
+                reason: "decoder deactivated and no swap factory available".to_string(),
+                frame_seq: Some(seq),
+                conn_epoch,
+                restriction_reason: CodecRestrictionReason::DecoderInitFailed,
+            });
+        }
         Some(Ok(d)) => d,
         Some(Err(err)) => {
+            if target == *active_codec || retry_matched {
+                fail_remaining_in_flight(in_flight, counters, 1, held_idr, shared_w);
+                if let Some(mut old_dec) = decoder.take() {
+                    let _ = old_dec.flush();
+                }
+                decoder_deactivated_w.store(true, Ordering::Release);
+            }
             *failed_codec = Some(target);
             failed_codec_code_w.store(encode_failed_codec_u8(Some(target)), Ordering::Release);
             need_kf_w.store(false, Ordering::Release);
             return SwapStatus::FailedNow(CodecDecodeFailure {
                 codec: target,
                 reason: err.to_string(),
+                frame_seq: Some(seq),
+                conn_epoch,
+                restriction_reason: classify_decoder_swap_error(&err),
             });
         }
     };
-    if !in_flight.is_empty()
-        && drain_pipelined_in_flight(
-            PIPELINED_DRAIN_TIMEOUT,
-            decoder.as_mut(),
-            renderer,
-            in_flight,
-            counters,
-            1,
-            held_idr,
-            clock_w,
-            shared_w,
-            need_kf_w,
-            waiting_kf_w,
-            disp_w,
-        )
-    {
-        return SwapStatus::Fatal;
+    if let Some(old_dec) = decoder.as_mut() {
+        if !in_flight.is_empty()
+            && drain_pipelined_in_flight(
+                PIPELINED_DRAIN_TIMEOUT,
+                old_dec.as_mut(),
+                renderer,
+                in_flight,
+                counters,
+                1,
+                held_idr,
+                clock_w,
+                shared_w,
+                need_kf_w,
+                waiting_kf_w,
+                disp_w,
+                recoverable_decode_errors.load(Ordering::Acquire),
+                false,
+            )
+        {
+            return SwapStatus::Fatal;
+        }
+        let _ = old_dec.flush();
     }
-    let _ = decoder.flush();
-    *decoder = new_dec;
+    *decoder = Some(new_dec);
     *active_codec = target;
+    active_codec_code_w.store(encode_failed_codec_u8(Some(target)), Ordering::Release);
+    decoder_deactivated_w.store(false, Ordering::Release);
     *failed_codec = None;
     failed_codec_code_w.store(0, Ordering::Release);
     SwapStatus::Ready

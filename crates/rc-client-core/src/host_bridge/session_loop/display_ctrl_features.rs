@@ -7,8 +7,7 @@ use crate::display_ctrl::{self, DisplayControlMsg};
 
 use super::super::desktop_unlock::handle_desktop_unlock_request;
 use super::super::media_aux::{
-    build_hardware_display_presets, compute_host_display_bounds, encode_host_display_caps,
-    is_valid_privacy_image_bytes, trigger_host_lock_screen,
+    compute_host_display_bounds, is_valid_privacy_image_bytes, trigger_host_lock_screen,
 };
 use super::super::tools_worker::handle_terminal_unlock_request;
 use super::super::types::MAX_VIRTUAL_DISPLAYS_PER_SESSION;
@@ -69,6 +68,7 @@ impl SessionLoopCtx<'_> {
                 supports_window_mode,
                 supports_unicode_text_input,
                 supports_window_file_drop,
+                codec_choice_v1,
                 ..
             }) => {
                 self.on_client_window_caps(
@@ -76,13 +76,28 @@ impl SessionLoopCtx<'_> {
                     supports_unicode_text_input,
                     supports_window_file_drop,
                 );
-                self.handle_client_media_caps(
+                self.handle_client_media_caps_with_v1(
                     decode_caps,
                     refinement_caps,
                     pref,
                     supports_ext_codec_flags,
+                    codec_choice_v1,
                 );
             }
+            Some(DisplayControlMsg::CodecChoice {
+                scope,
+                request_id,
+                decode_caps_rev,
+                mode,
+                codec,
+            }) => self.handle_codec_choice_v1(scope, request_id, decode_caps_rev, mode, codec),
+            Some(DisplayControlMsg::CodecChoiceFailure {
+                scope,
+                stream_id,
+                frame_seq,
+                codec,
+                reason,
+            }) => self.handle_codec_choice_failure_v1(scope, stream_id, frame_seq, codec, reason),
             Some(DisplayControlMsg::StillRefineConfig { enabled }) => {
                 self.still_refine.on_still_refine_config(enabled);
             }
@@ -291,14 +306,38 @@ impl SessionLoopCtx<'_> {
                     if let Some(cur) = self.host.negotiated() {
                         let prev_codec = self.host.active_codec();
                         self.heartbeat_watchdog();
-                        if let Err(err) = self.host.force_reconfigure_stream(
-                            cur.width,
-                            cur.height,
-                            Some(cur.fps),
-                            Some(self.session_max_res),
-                            None,
-                        ) {
+                        let reconfig_res = if self.codec_choice.is_v1_activated() {
+                            self.rebuild_desktop_v1_aware(
+                                prev_codec,
+                                super::codec_choice_ops::RebuildResPolicy::Exact(Resolution::new(
+                                    cur.width, cur.height,
+                                )),
+                                cur.fps,
+                                true,
+                                false,
+                                rc_pipeline::CodecRestrictionReason::EncoderInitFailed,
+                            )
+                            .map(|_| ())
+                        } else {
+                            self.host
+                                .force_reconfigure_stream(
+                                    cur.width,
+                                    cur.height,
+                                    Some(cur.fps),
+                                    Some(self.session_max_res),
+                                    None,
+                                )
+                                .map(|_| ())
+                        };
+                        if let Err(err) = reconfig_res {
                             eprintln!("[rc-ui-host] 关闭防窥隐私幕布后重建流失败: {err}");
+                            self.commit_v1_unavailable_if_pipeline_lost(
+                                prev_codec,
+                                rc_pipeline::CodecRestrictionReason::EncoderInitFailed,
+                            );
+                        } else if self.codec_choice.is_v1_activated() {
+                            hevc_fell_back = self.host.active_codec() != prev_codec;
+                            self.push_session_display_caps();
                         } else if self.handle_codec_fallback_hidpi(
                             prev_codec,
                             self.auto_hidpi_active,
@@ -341,17 +380,63 @@ impl SessionLoopCtx<'_> {
                         if let Some(cur) = self.host.negotiated() {
                             let prev_codec = self.host.active_codec();
                             self.heartbeat_watchdog();
-                            if let Err(err) = self.host.force_reconfigure_stream(
-                                cur.width,
-                                cur.height,
-                                Some(cur.fps),
-                                Some(self.session_max_res),
-                                None,
-                            ) {
+                            let reconfig_res = if self.codec_choice.is_v1_activated() {
+                                self.rebuild_desktop_v1_aware(
+                                    prev_codec,
+                                    super::codec_choice_ops::RebuildResPolicy::Exact(
+                                        Resolution::new(cur.width, cur.height),
+                                    ),
+                                    cur.fps,
+                                    true,
+                                    false,
+                                    rc_pipeline::CodecRestrictionReason::EncoderInitFailed,
+                                )
+                                .map(|_| ())
+                            } else {
+                                self.host
+                                    .force_reconfigure_stream(
+                                        cur.width,
+                                        cur.height,
+                                        Some(cur.fps),
+                                        Some(self.session_max_res),
+                                        None,
+                                    )
+                                    .map(|_| ())
+                            };
+                            if let Err(err) = reconfig_res {
                                 eprintln!(
                                     "[rc-ui-host] 开启防窥隐私幕布后重建流失败（回滚）: {err}"
                                 );
                                 reconfig_ok = false;
+                                if self.codec_choice.is_v1_activated() {
+                                    if !self.has_test_platform() {
+                                        crate::platform::clear_privacy_curtain();
+                                    }
+                                    if self
+                                        .rebuild_desktop_v1_aware(
+                                            prev_codec,
+                                            super::codec_choice_ops::RebuildResPolicy::Exact(
+                                                Resolution::new(cur.width, cur.height),
+                                            ),
+                                            cur.fps,
+                                            true,
+                                            false,
+                                            rc_pipeline::CodecRestrictionReason::EncoderInitFailed,
+                                        )
+                                        .is_ok()
+                                    {
+                                        hevc_fell_back = self.host.active_codec() != prev_codec;
+                                        self.push_session_display_caps();
+                                    } else {
+                                        self.commit_v1_unavailable_if_pipeline_lost(
+                                            prev_codec,
+                                            rc_pipeline::CodecRestrictionReason::EncoderInitFailed,
+                                        );
+                                    }
+                                }
+                            } else if self.codec_choice.is_v1_activated() {
+                                hevc_fell_back = self.host.active_codec() != prev_codec;
+                                self.push_session_display_caps();
                             } else if self.handle_codec_fallback_hidpi(
                                 prev_codec,
                                 self.auto_hidpi_active,
@@ -465,18 +550,61 @@ impl SessionLoopCtx<'_> {
             if let Some(cur) = self.host.negotiated() {
                 let prev_codec = self.host.active_codec();
                 self.heartbeat_watchdog();
-                if let Err(err) = self.host.force_reconfigure_stream(
-                    cur.width,
-                    cur.height,
-                    Some(cur.fps),
-                    Some(self.session_max_res),
-                    None,
-                ) {
+                let reconfig_res = if self.codec_choice.is_v1_activated() {
+                    self.rebuild_desktop_v1_aware(
+                        prev_codec,
+                        super::codec_choice_ops::RebuildResPolicy::Exact(Resolution::new(
+                            cur.width, cur.height,
+                        )),
+                        cur.fps,
+                        true,
+                        false,
+                        rc_pipeline::CodecRestrictionReason::EncoderInitFailed,
+                    )
+                    .map(|_| ())
+                } else {
+                    self.host
+                        .force_reconfigure_stream(
+                            cur.width,
+                            cur.height,
+                            Some(cur.fps),
+                            Some(self.session_max_res),
+                            None,
+                        )
+                        .map(|_| ())
+                };
+                if let Err(err) = reconfig_res {
                     eprintln!("[rc-ui-host] 切换鼠标光标采集失败（回滚）: {err}");
                     self.shows_cursor = prev_cursor;
                     self.mouse_mode = prev_mode;
                     self.host
                         .set_capture_options(self.active_display_id, self.shows_cursor);
+                    if self.codec_choice.is_v1_activated() {
+                        if self
+                            .rebuild_desktop_v1_aware(
+                                prev_codec,
+                                super::codec_choice_ops::RebuildResPolicy::Exact(Resolution::new(
+                                    cur.width, cur.height,
+                                )),
+                                cur.fps,
+                                true,
+                                false,
+                                rc_pipeline::CodecRestrictionReason::EncoderInitFailed,
+                            )
+                            .is_ok()
+                        {
+                            hevc_fell_back = self.host.active_codec() != prev_codec;
+                            self.push_session_display_caps();
+                        } else {
+                            self.commit_v1_unavailable_if_pipeline_lost(
+                                prev_codec,
+                                rc_pipeline::CodecRestrictionReason::EncoderInitFailed,
+                            );
+                        }
+                    }
+                } else if self.codec_choice.is_v1_activated() {
+                    hevc_fell_back = self.host.active_codec() != prev_codec;
+                    self.push_session_display_caps();
                 } else if self.handle_codec_fallback_hidpi(
                     prev_codec,
                     self.auto_hidpi_active,
@@ -537,16 +665,36 @@ impl SessionLoopCtx<'_> {
                 tx.disp_res
             };
             self.heartbeat_watchdog();
-            let res = self
-                .host
-                .force_reconfigure_stream(
-                    target_stream_res.width,
-                    target_stream_res.height,
-                    Some(target_fps),
-                    Some(tx.next_max),
-                    None,
+            let res = if self.codec_choice.is_v1_activated() {
+                let res_policy = if tx.next_auto_hidpi {
+                    super::codec_choice_ops::RebuildResPolicy::AutoHiDpi {
+                        native: tx.disp_res,
+                        max: tx.next_max,
+                        panel: tx.next_native_panel,
+                    }
+                } else {
+                    super::codec_choice_ops::RebuildResPolicy::Exact(tx.disp_res)
+                };
+                self.rebuild_desktop_v1_aware(
+                    prev_codec,
+                    res_policy,
+                    target_fps,
+                    true,
+                    false,
+                    rc_pipeline::CodecRestrictionReason::EncoderInitFailed,
                 )
-                .map(|_| ());
+                .map(|_| ())
+            } else {
+                self.host
+                    .force_reconfigure_stream(
+                        target_stream_res.width,
+                        target_stream_res.height,
+                        Some(target_fps),
+                        Some(tx.next_max),
+                        None,
+                    )
+                    .map(|_| ())
+            };
             if tx.heartbeat_after_reconfigure {
                 self.heartbeat_watchdog();
             }
@@ -573,6 +721,41 @@ impl SessionLoopCtx<'_> {
             self.host.update_caps_fps(prev_caps_fps);
             self.host
                 .set_capture_options(prev_active, self.shows_cursor);
+            if self.codec_choice.is_v1_activated() {
+                if let Some(cur) = self.host.negotiated() {
+                    if self
+                        .rebuild_desktop_v1_aware(
+                            prev_codec,
+                            super::codec_choice_ops::RebuildResPolicy::Exact(Resolution::new(
+                                cur.width, cur.height,
+                            )),
+                            cur.fps.min(prev_caps_fps),
+                            true,
+                            false,
+                            rc_pipeline::CodecRestrictionReason::EncoderInitFailed,
+                        )
+                        .is_ok()
+                    {
+                        if self.host.active_codec() != prev_codec {
+                            self.reset_compute_bwe_for_change(Some(prev_ceiling_key), true);
+                            if let Some(n) = self.host.negotiated() {
+                                self.still_refine.on_stream_reset(n.width, n.height);
+                            }
+                        }
+                        self.push_session_display_caps();
+                    } else {
+                        self.commit_v1_unavailable_if_pipeline_lost(
+                            prev_codec,
+                            rc_pipeline::CodecRestrictionReason::EncoderInitFailed,
+                        );
+                    }
+                } else {
+                    self.commit_v1_unavailable_if_pipeline_lost(
+                        prev_codec,
+                        rc_pipeline::CodecRestrictionReason::EncoderInitFailed,
+                    );
+                }
+            }
             if *emit_virtual_display_error {
                 if let Some(ep) =
                     display_ctrl::encode_display_ctrl(&DisplayControlMsg::VirtualDisplayError {
@@ -583,6 +766,12 @@ impl SessionLoopCtx<'_> {
                 }
             }
             return;
+        }
+        if reconfig_res.is_err() {
+            self.commit_v1_unavailable_if_pipeline_lost(
+                prev_codec,
+                rc_pipeline::CodecRestrictionReason::EncoderInitFailed,
+            );
         }
 
         self.deferred_set_stream = None;
@@ -599,7 +788,7 @@ impl SessionLoopCtx<'_> {
         self.session_native_panel = tx.next_native_panel;
         self.auto_hidpi_active = tx.next_auto_hidpi;
         self.session_display_hidpi = tx.next_display_hidpi;
-        if had_negotiated {
+        if had_negotiated && !self.codec_choice.is_v1_activated() {
             let _ = self.handle_codec_fallback_hidpi(
                 prev_codec,
                 tx.next_auto_hidpi,
@@ -614,48 +803,11 @@ impl SessionLoopCtx<'_> {
             tx.injector_bounds.2,
             tx.injector_bounds.3,
         );
-        let (caps_native, presets) = if tx.use_main_presets {
-            let nat = self.original_native_res.unwrap_or(tx.disp_res);
-            (
-                nat,
-                build_hardware_display_presets(
-                    self.prefer_hardware,
-                    self.hardware_video_active,
-                    Some(nat),
-                ),
-            )
-        } else {
-            (
-                tx.disp_res,
-                display_ctrl::build_resolution_presets(
-                    tx.disp_res.width,
-                    tx.disp_res.height,
-                    self.session_max_res.width,
-                    self.session_max_res.height,
-                ),
-            )
-        };
+        let _ = tx.use_main_presets;
         if let Some(n) = self.host.negotiated() {
             self.still_refine.on_stream_reset(n.width, n.height);
         }
-        let capture_backend = self.current_capture_backend();
-        if let Some(cp) = encode_host_display_caps(
-            self.host,
-            caps_native,
-            self.session_native_res,
-            self.session_max_res,
-            self.session_display_hidpi,
-            presets,
-            self.host_hevc_available(),
-            &self.codec_negotiator,
-            self.hardware_media_active,
-            self.still_refine.stream_epoch(),
-            &self.adaptive_caps,
-            capture_backend,
-            self.window_mode.capabilities(),
-        ) {
-            self.pending_display_tx.set_caps(cp);
-        }
+        self.push_session_display_caps();
     }
 
     fn handle_switch_display(&mut self, display_id: u32) {

@@ -177,6 +177,7 @@ fn make_test_session_loop(
         external_network_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         window_shared: Arc::new(crate::session_bridge::window_mode::WindowBridgeShared::new()),
         lock_state_sync: Default::default(),
+        codec_choice_snapshot: Default::default(),
     };
 
     let est = EstablishedSession {
@@ -380,6 +381,7 @@ fn still_tile_refine_renders_expected_rgba8_and_clears_on_disable_and_reset() {
         supports_window_notifications: false,
         supports_window_file_drop: false,
         supports_window_virtual_display: None,
+        codec_choice_v1: Default::default(),
     })
     .unwrap();
     state.handle_incoming_display_ctrl(&caps_reset, &mut tools_busy);

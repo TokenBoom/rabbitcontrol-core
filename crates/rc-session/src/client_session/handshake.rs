@@ -389,6 +389,7 @@ impl ClientSession {
     ) -> Result<()> {
         let mut pipeline = self.build_controller_pipeline(granted)?;
         pipeline.set_clock(Arc::clone(&self.clock));
+        pipeline.set_recoverable_decode_errors(self.recoverable_decode_errors);
 
         self.pipeline = Some(pipeline);
         self.negotiated = Some(granted);

@@ -8,6 +8,13 @@
 
 #![deny(unsafe_code)]
 
+pub mod codec_choice;
+pub use codec_choice::{
+    sanitize_backend_label, ClientCodecChoiceExt, CodecChoiceExtField, CodecChoiceMode,
+    CodecOpOutcome, CodecOpResult, HostCodecChoiceExt, ValidateCodecChoiceExt,
+    CODEC_CHOICE_PROTOCOL_VERSION, MAX_BACKEND_LABEL_BYTES, MAX_CODEC_EVIDENCE_ITEMS,
+};
+
 /// `TOOL_CHANNEL_DISPLAY_CTRL` 单条 JSON 载荷的最大允许字节数（对齐 `rc_session::MAX_TOOL_PAYLOAD_BYTES` = 256 KiB，
 /// 保证经 `encode_display_ctrl` 编码后的载荷绝不会超过会话层单帧上限而卡死通道）。
 pub const MAX_DISPLAY_CTRL_BYTES: usize = rc_session::MAX_TOOL_PAYLOAD_BYTES;
@@ -386,6 +393,9 @@ pub enum DisplayControlMsg {
         /// 被控端是否支持窗口模式隔离 2× HiDPI 虚拟显示器（`Some(true)` = 明确支持、`Some(false)` = 明确不支持如当前 Windows、旧端缺省为 `None`）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         supports_window_virtual_display: Option<bool>,
+        /// 端到端 `codec_choice_v1` 扩展协商与权威状态快照（旧端省略）。
+        #[serde(default, skip_serializing_if = "CodecChoiceExtField::is_omitted")]
+        codec_choice_v1: CodecChoiceExtField<HostCodecChoiceExt>,
     },
     /// 控制端 → 被控端：握手入流后上报本端非对称解码能力、细化能力、选型偏好与扩展包头位支持标志。
     ClientMediaCaps {
@@ -419,6 +429,37 @@ pub enum DisplayControlMsg {
         /// 控制端是否支持窗口内双向文件拖放（旧端缺省为 `false`）。
         #[serde(default)]
         supports_window_file_drop: bool,
+        /// 端到端 `codec_choice_v1` 控制端回显、激活边界与解码依据（旧端省略）。
+        #[serde(default, skip_serializing_if = "CodecChoiceExtField::is_omitted")]
+        codec_choice_v1: CodecChoiceExtField<ClientCodecChoiceExt>,
+    },
+    /// 控制端 → 被控端：新版 `codec_choice_v1` 编解码选择请求（仅在双向激活后发送）。
+    CodecChoice {
+        /// 连接级非零作用域标识。
+        scope: u64,
+        /// 控制端单调非零请求号。
+        request_id: u64,
+        /// 本次请求依赖的控制端解码依据修订号。
+        decode_caps_rev: u64,
+        /// 自动或手动模式。
+        mode: CodecChoiceMode,
+        /// 手动模式下的目标编解码格式。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codec: Option<rc_encode::Codec>,
+    },
+    /// 控制端 → 被控端：新版 `codec_choice_v1` 带归属解码失败上报（仅在双向激活后发送）。
+    CodecChoiceFailure {
+        /// 连接级非零作用域标识。
+        scope: u64,
+        /// 失败视频流 ID（`0` = 主桌面流）。
+        stream_id: u16,
+        /// 触发失败的桌面帧序号。
+        frame_seq: u64,
+        /// 触发失败的编码格式。
+        codec: rc_encode::Codec,
+        /// 有限失败原因枚举。
+        #[serde(default)]
+        reason: rc_pipeline::CodecRestrictionReason,
     },
     /// 控制端 → 被控端：上报当前代次编解码器解码/热切失败，触发被控端熔断并无黑屏顺延下一档。
     CodecDecodeFailed {

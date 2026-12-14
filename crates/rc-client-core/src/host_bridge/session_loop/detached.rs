@@ -10,8 +10,7 @@ use crate::display_ctrl::{self, DisplayControlMsg};
 
 use super::super::compute_bwe::{process_monotonic_ms, ComputeBweController, HostResolutionPolicy};
 use super::super::media_aux::{
-    build_hardware_display_presets, compute_host_display_bounds, encode_host_display_caps,
-    spawn_wallpaper_fetcher, AdaptiveCapsMeta,
+    compute_host_display_bounds, spawn_wallpaper_fetcher, AdaptiveCapsMeta,
 };
 use super::super::queues::{
     build_active_controller_session, emit_peer_connected, publish_active_controller, unix_now_ms,
@@ -162,6 +161,15 @@ impl SessionLoopCtx<'_> {
             let active_max_fps = self.query_display_max_fps(self.active_display_id);
             self.host.update_caps_fps(active_max_fps);
         }
+        let encode_ev =
+            crate::codec_selector::cached_or_platform_codec_evidence(self.hardware_media_active)
+                .encode;
+        self.codec_choice.reset_for_renegotiation(
+            encode_ev,
+            Some(self.host.next_desktop_frame_seq_bound()),
+            true,
+        );
+        self.host.set_capture_recoverable_encode_errors(false);
         self.push_session_display_caps();
         if let Some(mmp) = display_ctrl::encode_display_ctrl(&DisplayControlMsg::MouseModeState {
             mode: self.mouse_mode.as_str().to_string(),
@@ -362,28 +370,17 @@ impl SessionLoopCtx<'_> {
                 self.heartbeat_watchdog();
             }
         }
-        let presets = build_hardware_display_presets(
-            self.prefer_hardware,
-            self.hardware_video_active,
-            self.original_native_res,
+        let encode_ev =
+            crate::codec_selector::cached_or_platform_codec_evidence(self.hardware_media_active)
+                .encode;
+        self.codec_choice.reset_for_renegotiation(
+            encode_ev,
+            Some(self.host.next_desktop_frame_seq_bound()),
+            false,
         );
-        let capture_backend = self.current_capture_backend();
-        if let Some(payload) = encode_host_display_caps(
-            self.host,
-            self.original_native_res.unwrap_or(self.session_native_res),
-            self.session_native_res,
-            self.session_max_res,
-            self.session_display_hidpi,
-            presets,
-            self.host_hevc_available(),
-            &self.codec_negotiator,
-            self.hardware_media_active,
-            self.still_refine.stream_epoch(),
-            &self.adaptive_caps,
-            capture_backend,
-            self.window_mode.capabilities(),
-        ) {
-            self.pending_display_tx.set_caps(payload);
+        self.host.set_capture_recoverable_encode_errors(false);
+        if !self.host.is_initial_pipeline_pending() {
+            self.push_session_display_caps();
         }
         if self.hw_display_ops_active {
             if let Some(dp) = self.encode_displays_state(self.active_display_id) {

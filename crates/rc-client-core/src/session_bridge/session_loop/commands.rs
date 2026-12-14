@@ -5,15 +5,14 @@ use rc_session::proto::{BitrateReason, ControlMessage, ControllerMeta};
 use rc_session::SessionState;
 
 use crate::codec_selector::CodecSelectionPref;
-use crate::display_ctrl::{self, DisplayControlMsg, StreamCodec};
+use crate::display_ctrl::{self, CodecChoiceMode, DisplayControlMsg, StreamCodec};
 
 use super::super::adapters::{
-    apply_stage_rect_to_slot, build_controller_pipeline, encode_audio_ctrl_muted,
+    apply_stage_rect_to_slot, build_controller_pipeline_with_policy, encode_audio_ctrl_muted,
 };
 use super::super::connect::compute_controller_meta_mode;
 use super::super::display_ctrl::{
-    build_client_media_caps_msg_with_refinement, try_clear_still_overlay,
-    try_resume_or_upgrade_desktop, DesktopUpgradeCtx,
+    try_clear_still_overlay, try_resume_or_upgrade_desktop, DesktopUpgradeCtx,
 };
 use super::super::types::{SessionCommand, SessionUpdate, COMMAND_CHANNEL_CAP};
 use super::SessionLoopState;
@@ -60,13 +59,8 @@ impl SessionLoopState<'_> {
 
     pub(in crate::session_bridge) fn enqueue_client_media_caps(&mut self) {
         let pref = self.effective_codec_pref();
-        if let Some(payload) =
-            display_ctrl::encode_display_ctrl(&build_client_media_caps_msg_with_refinement(
-                &self.client_decode_caps,
-                &self.client_refinement_caps,
-                pref,
-            ))
-        {
+        let msg = self.build_current_client_media_caps(pref);
+        if let Some(payload) = display_ctrl::encode_display_ctrl(&msg) {
             self.pending_display_tx.push_back(payload);
         }
     }
@@ -79,6 +73,8 @@ impl SessionLoopState<'_> {
             .clone();
         let prefer_hw = self.cfg.prefer_hardware;
         let prefer_hw_decode = self.cfg.prefer_hardware_decode;
+        let active_decoder_info = std::sync::Arc::clone(&self.active_decoder_info);
+        let manual_bypass = std::sync::Arc::clone(&self.manual_decoder_bypass_cache);
         let t0 = self.t0;
         let had_real_pipeline = self.real_pipeline_built.load(Ordering::Acquire);
         let pre_upgrade_hw_caps_rev = crate::codec_selector::default_hardware_caps_revision();
@@ -115,23 +111,27 @@ impl SessionLoopState<'_> {
                 decode_error_logged: &mut self.decode_error_logged,
                 pending_display_tx: &mut self.pending_display_tx,
                 update_tx: &self.update_tx,
+                codec_choice: Some(&mut self.codec_choice),
             },
             |upgrade_pcfg| {
-                build_controller_pipeline(
+                build_controller_pipeline_with_policy(
                     upgrade_pcfg,
                     prefer_hw,
                     prefer_hw_decode,
                     t0,
                     surface.as_ref(),
+                    &active_decoder_info,
+                    &manual_bypass,
                 )
             },
         );
         if upgraded {
             // 仅首次由占位管线升级至真实管线时（try_resume_or_upgrade_desktop 已同源写入并发送了
-            // client_decode_caps / client_refinement_caps）才推进 last_hw_caps_rev；
+            // client_decode_caps / client_refinement_caps / codec_choice_v1）才推进 last_hw_caps_rev；
             // 已建真实管线的暂停恢复不覆写，避免吞掉暂停期间完成的后台探测事件。
             if !had_real_pipeline {
                 self.last_hw_caps_rev = pre_upgrade_hw_caps_rev;
+                self.publish_codec_choice_snapshot();
             }
             if self.desired_stream_size.is_some() || self.desired_stream_fps.is_some() {
                 self.replay_desired_stream_params();
@@ -147,11 +147,13 @@ impl SessionLoopState<'_> {
             (self.hud_width, self.hud_height)
         };
         let eff_fps = if fps > 0 { fps } else { self.current_fps };
-        // 当用户未手动锁定 H.264、切入高刷（>= 90fps）或超 1080p（> 2.3M px）分辨率且双端均支持 HEVC 时，
-        // 通过 SetStream 附带 codec="hevc" 原子升级，避免两次硬件管线重建与中间态 Capabilities 抖动。
+        // 仅在旧端兼容模式且用户未手动锁定任意编解码器时，允许切入高刷或超 1080p 时附带 codec="hevc"；
+        // v1 已激活或存在手动锁定时严禁借 SetStream 擅自覆写编解码器（T10 / T11）。
         let eff_pixels = u64::from(eff_w).saturating_mul(u64::from(eff_h));
-        let auto_hevc = self.active_codec == StreamCodec::H264
-            && self.user_pinned_codec != Some(StreamCodec::H264)
+        let auto_hevc = !self.codec_choice.is_v1_active()
+            && !self.codec_choice.is_manual_locked()
+            && self.active_codec == StreamCodec::H264
+            && self.user_pinned_codec.is_none()
             && self.host_supports_hevc
             && self.client_supports_hevc
             && (eff_fps >= display_ctrl::HIGH_REFRESH_FPS_THRESHOLD || eff_pixels > 2_300_000);
@@ -303,14 +305,20 @@ impl SessionLoopState<'_> {
                     if let Some((w, h, fps)) = pending_batch_stream.take() {
                         self.enqueue_stream_params(w, h, fps);
                     }
+                    if self.codec_choice.is_v1_active() || self.codec_choice.is_negotiating_v1() {
+                        self.handle_set_codec_choice_cmd(CodecChoiceMode::Manual, Some(codec));
+                        continue;
+                    }
                     if codec == StreamCodec::Hevc
                         && (!self.client_supports_hevc || !self.host_supports_hevc)
                     {
+                        self.publish_codec_choice_snapshot();
                         continue;
                     }
                     if codec == StreamCodec::Av1
                         && (!self.client_supports_av1 || !self.host_supports_ext_codec_flags)
                     {
+                        self.publish_codec_choice_snapshot();
                         continue;
                     }
                     self.user_pinned_codec = Some(codec);
@@ -323,9 +331,44 @@ impl SessionLoopState<'_> {
                         self.active_codec = codec;
                     }
                 }
+                SessionCommand::SetCodecChoice { mode, codec } => {
+                    if let Some((w, h, fps)) = pending_batch_stream.take() {
+                        self.enqueue_stream_params(w, h, fps);
+                    }
+                    self.handle_set_codec_choice_cmd(mode, codec);
+                }
+                SessionCommand::TriggerCodecReprobe => {
+                    self.handle_trigger_codec_reprobe_cmd();
+                }
                 SessionCommand::SetCodecPref { pref } => {
                     if let Some((w, h, fps)) = pending_batch_stream.take() {
                         self.enqueue_stream_params(w, h, fps);
+                    }
+                    if self.codec_choice.is_v1_active() || self.codec_choice.is_negotiating_v1() {
+                        match pref {
+                            CodecSelectionPref::Manual(codec) => {
+                                self.handle_set_codec_choice_cmd(
+                                    CodecChoiceMode::Manual,
+                                    Some(StreamCodec::from(codec)),
+                                );
+                            }
+                            CodecSelectionPref::Auto
+                            | CodecSelectionPref::OfficeClear
+                            | CodecSelectionPref::UltraLowLatency => {
+                                // v1 激活态下修改画质偏好（Auto/OfficeClear/UltraLowLatency）绝不覆写手动编码锁定（T10）。
+                                self.desired_codec_pref = pref;
+                                if self.client.state() == SessionState::Streaming
+                                    && (!self.client.is_media_paused()
+                                        || self.client.has_registered_window_streams())
+                                {
+                                    self.enqueue_client_media_caps();
+                                    self.pending_codec_pref_sync = false;
+                                } else {
+                                    self.pending_codec_pref_sync = true;
+                                }
+                            }
+                        }
+                        continue;
                     }
                     match pref {
                         CodecSelectionPref::Manual(codec) => {
@@ -559,13 +602,8 @@ impl SessionLoopState<'_> {
                     self.pending_update_tx
                         .push_back((is_update_trigger, payload));
                 } else {
-                    while self.pending_display_tx.len() >= COMMAND_CHANNEL_CAP {
-                        if let Some(mut evicted) = self.pending_display_tx.pop_front() {
-                            use zeroize::Zeroize;
-                            evicted.zeroize();
-                        }
-                    }
-                    self.pending_display_tx.push_back(payload);
+                    self.pending_display_tx
+                        .push_normal_bounded(payload, COMMAND_CHANNEL_CAP);
                 }
             }
         }

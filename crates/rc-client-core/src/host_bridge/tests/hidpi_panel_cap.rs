@@ -250,6 +250,7 @@ fn supersampled_2k_panel_caps_hevc_upgrade_and_fallback_while_preserving_hidpi_m
             supports_app_audio: false,
             supports_window_notifications: false,
             supports_window_file_drop: false,
+            codec_choice_v1: Default::default(),
         },
     );
     let hevc_msgs = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
@@ -363,6 +364,7 @@ fn switch_display_back_to_main_uses_target_display_native_panel_not_stale_second
             supports_app_audio: false,
             supports_window_notifications: false,
             supports_window_file_drop: false,
+            codec_choice_v1: Default::default(),
         },
     );
     let _ = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
@@ -483,6 +485,7 @@ fn compute_ceiling_key_isolates_supersampled_2k_from_4k_panel_sharing_5k_backing
             supports_app_audio: false,
             supports_window_notifications: false,
             supports_window_file_drop: false,
+            codec_choice_v1: Default::default(),
         },
     );
     let hevc_msgs = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
@@ -567,6 +570,7 @@ fn control_plane_messages_reuse_pinned_panel_snapshot_without_redundant_ffi_quer
             supports_app_audio: false,
             supports_window_notifications: false,
             supports_window_file_drop: false,
+            codec_choice_v1: Default::default(),
         },
     );
     let _ = flush_and_drain_display_ctrl(&mut ctx, &out_rx);

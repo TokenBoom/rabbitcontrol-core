@@ -19,11 +19,23 @@
 #![deny(missing_docs)]
 #![deny(unsafe_code)]
 
+pub mod codec_evidence;
 pub mod controller;
 pub mod host;
 pub mod window;
 
-pub use controller::{CodecDecodeFailure, ControllerDiagSnapshot, ControllerPipeline};
+pub use codec_evidence::{
+    classify_backend_acceleration, platform_codec_evidence_snapshot,
+    platform_codec_evidence_snapshot_with_caps, platform_hardware_cache_fingerprint,
+    prepare_platform_forced_reprobe, select_decoder_for_attempt, select_encoder_for_attempt,
+    CodecAccelerationEvidence, CodecAttemptMode, CodecAttemptPolicy, CodecDirection, CodecEvidence,
+    CodecEvidenceSnapshot, CodecRestrictionReason, CodecSupportState, CreatedDecoder,
+    CreatedEncoder,
+};
+
+pub use controller::{
+    CodecDecodeFailure, ControllerDiagSnapshot, ControllerPipeline, DecodedIdrEvent,
+};
 pub use host::{
     HostComputeBweSnapshot, HostPipeline, HostPipelineDiagSnapshot, HostPipelineOptions,
 };
@@ -337,9 +349,71 @@ pub trait PlatformMediaProvider: Send + Sync {
     ) -> Result<(Box<dyn Encoder>, &'static str)> {
         self.create_encoder(cfg)
     }
+
+    /// 返回当前主适配器与图形驱动版本指纹 `(gpu_id, driver_version)`，用于驱动升级后自动失效缓存。
+    ///
+    /// **性能契约**：实现必须轻量、O(1) 非阻塞（例如读取轻量级适配器描述符/进程内缓存），严禁在此执行重量级 GPU 编解码探测或阻塞 I/O。
+    fn hardware_cache_fingerprint(&self) -> Option<(String, String)> {
+        None
+    }
+
+    /// 返回双方向编解码能力依据快照（冷路径入口；默认由既有 `encode_capabilities`/`decode_capabilities` 保守推导）。
+    fn codec_evidence_snapshot(&self) -> CodecEvidenceSnapshot {
+        let enc = self.encode_capabilities();
+        let dec = self.decode_capabilities();
+        self.codec_evidence_snapshot_with_caps(&enc, &dec)
+    }
+
+    /// 复用已探测好的编解码能力清单生成依据快照（默认零重探推导；已适配平台可覆写返回更精细依据）。
+    fn codec_evidence_snapshot_with_caps(
+        &self,
+        encode_caps: &[CodecCapability],
+        decode_caps: &[CodecCapability],
+    ) -> CodecEvidenceSnapshot {
+        CodecEvidenceSnapshot::from_legacy_caps(encode_caps, decode_caps, 0)
+    }
+
+    /// 按会话级尝试策略创建编码器并返回结构化加速证据（默认转发 [`Self::create_encoder`]）。
+    fn create_encoder_for_attempt(
+        &self,
+        cfg: &PipelineConfig,
+        policy: &CodecAttemptPolicy,
+    ) -> Result<CreatedEncoder> {
+        let (encoder, label) = self.create_encoder(cfg)?;
+        let acceleration = classify_backend_acceleration(label, None);
+        codec_evidence::ensure_hardware_policy_satisfied(label, acceleration, policy, false)?;
+        Ok(CreatedEncoder {
+            encoder,
+            label,
+            acceleration,
+        })
+    }
+
+    /// 按会话级尝试策略创建解码器并返回结构化加速证据（默认转发 [`Self::create_decoder`]）。
+    fn create_decoder_for_attempt(
+        &self,
+        cfg: &PipelineConfig,
+        policy: &CodecAttemptPolicy,
+    ) -> Result<CreatedDecoder> {
+        let (decoder, label) = self.create_decoder(cfg)?;
+        let acceleration = classify_backend_acceleration(label, None);
+        codec_evidence::ensure_hardware_policy_satisfied(label, acceleration, policy, true)?;
+        Ok(CreatedDecoder {
+            decoder,
+            label,
+            acceleration,
+        })
+    }
+
+    /// 用户显式发起强制重检前清理平台层进程内探针快照（默认空操作）。
+    fn prepare_forced_reprobe(&self) {}
 }
 
 static PLATFORM_MEDIA_PROVIDER: OnceLock<Arc<dyn PlatformMediaProvider>> = OnceLock::new();
+
+pub(crate) fn platform_provider() -> Option<&'static Arc<dyn PlatformMediaProvider>> {
+    PLATFORM_MEDIA_PROVIDER.get()
+}
 
 /// 注册当前进程的平台硬件媒体提供者（仅首次调用生效）。
 pub fn register_platform_provider(provider: Arc<dyn PlatformMediaProvider>) -> bool {

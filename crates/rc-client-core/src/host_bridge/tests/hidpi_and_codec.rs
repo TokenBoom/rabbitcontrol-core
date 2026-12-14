@@ -229,6 +229,7 @@ fn client_media_caps_and_fps_change_adapt_hidpi_physical_resolution_within_codec
         supports_app_audio: false,
         supports_window_notifications: false,
         supports_window_file_drop: false,
+        codec_choice_v1: Default::default(),
     })
     .expect("encode ClientMediaCaps");
     client
@@ -418,6 +419,7 @@ fn hidpi_set_privacy_mode_mouse_mode_and_media_resume_rescale_on_hevc_fallback()
                     supports_app_audio: false,
                     supports_window_notifications: false,
                     supports_window_file_drop: false,
+                    codec_choice_v1: Default::default(),
                 },
             );
             let msgs = recv_display_ctrl_until(out_rx, Duration::from_secs(2), |m| {
@@ -726,6 +728,7 @@ fn hidpi_codec_decode_failed_rescales_hevc_to_h264_budget() {
             supports_app_audio: false,
             supports_window_notifications: false,
             supports_window_file_drop: false,
+            codec_choice_v1: Default::default(),
         },
     );
     let expected_hevc_90 = compute_hidpi_stream_target(
@@ -903,6 +906,7 @@ fn host_bridge_client_media_caps_and_codec_decode_failed_generation_handling() {
             supports_app_audio: false,
             supports_window_notifications: false,
             supports_window_file_drop: false,
+            codec_choice_v1: Default::default(),
         },
     );
     let caps_after_client = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
@@ -1039,6 +1043,7 @@ fn hidpi_120fps_clamps_to_negotiated_codec_hard_dimensions_only() {
             supports_app_audio: false,
             supports_window_notifications: false,
             supports_window_file_drop: false,
+            codec_choice_v1: Default::default(),
         },
     );
 
@@ -1317,6 +1322,7 @@ fn t1_120hz_fps_clamp_hevc_native_hidpi_hard_dim_cap_and_h264_first_connect_guar
                 supports_app_audio: false,
                 supports_window_notifications: false,
                 supports_window_file_drop: false,
+                codec_choice_v1: Default::default(),
             })
             .expect("encode h264-only ClientMediaCaps");
         ctx.dispatch_display_ctrl_msg(h264_only_caps);
@@ -1386,6 +1392,7 @@ fn deferred_initial_pipeline_builds_once_on_client_media_caps_and_falls_back_on_
         supports_app_audio: false,
         supports_window_notifications: false,
         supports_window_file_drop: false,
+        codec_choice_v1: Default::default(),
     })
     .expect("encode ClientMediaCaps");
     ctx.dispatch_display_ctrl_msg(hevc_caps);

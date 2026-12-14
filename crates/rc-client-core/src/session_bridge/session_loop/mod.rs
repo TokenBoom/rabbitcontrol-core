@@ -23,10 +23,13 @@ use crate::switchable_transport::{
 };
 
 use super::adapters::{
-    encode_audio_ctrl_muted, ActiveRelayInterrupt, LayerLease, RelayInterruptSlotGuard,
-    RendererHandle,
+    encode_audio_ctrl_muted, ActiveDecoderInfoShared, ActiveDecoderInfoSlot, ActiveRelayInterrupt,
+    LayerLease, RelayInterruptSlotGuard, RendererHandle,
 };
 use super::classify::classify_stop_reason_end;
+use super::codec_choice_client::{
+    is_codec_choice_v1_locally_enabled, ClientCodecChoiceState, CodecChoiceSnapshot,
+};
 use super::connect::{
     build_initial_pipeline_config, clamp_meta_field, compute_controller_meta_mode,
     establish_session, reanchorable_clocks, BgP2pUpgradeRx, ConnectEnv, EstablishedSession,
@@ -49,6 +52,7 @@ use super::types::{
 };
 use super::window_mode::{SessionWindowModeState, WindowBridgeShared};
 
+mod codec_choice_client_ops;
 mod commands;
 mod hud_health;
 mod path_switch;
@@ -79,6 +83,7 @@ pub(in crate::session_bridge) struct SessionThreadArgs<'a> {
     pub(in crate::session_bridge) external_network_gen: Arc<AtomicU64>,
     pub(in crate::session_bridge) window_shared: Arc<WindowBridgeShared>,
     pub(in crate::session_bridge) lock_state_sync: LockStateSyncShared,
+    pub(in crate::session_bridge) codec_choice_snapshot: Arc<Mutex<Option<CodecChoiceSnapshot>>>,
 }
 
 /// 单拍驱动循环控制流指令（精确对应主 `while` 循环中的继续 / `continue` / `break` / 早退 `return Err`）。
@@ -125,6 +130,14 @@ pub(in crate::session_bridge) struct SessionLoopState<'a> {
     pub(super) want_real_pipeline: Arc<AtomicBool>,
     pub(super) real_pipeline_built: Arc<AtomicBool>,
     pub(super) is_hw_decoder_slot: Arc<AtomicBool>,
+    pub(super) active_decoder_info: ActiveDecoderInfoSlot,
+    pub(super) last_decoder_info_rev: u64,
+    pub(super) manual_decoder_bypass_cache: Arc<AtomicBool>,
+    pub(super) codec_choice_snapshot_slot: Arc<Mutex<Option<CodecChoiceSnapshot>>>,
+    pub(super) codec_choice: ClientCodecChoiceState,
+    pub(super) last_published_codec_snapshot: Option<CodecChoiceSnapshot>,
+    pub(super) host_legacy_supported_codecs: Vec<String>,
+    pub(super) client_codec_breaker: codec_selector::CodecCircuitBreaker,
 
     pub(super) client: ClientSession,
     pub(super) negotiated: SessionParams,
@@ -300,6 +313,8 @@ pub(in crate::session_bridge) fn run_session_thread(
     let want_real_pipeline = Arc::new(AtomicBool::new(!args.cfg.tools_only));
     let real_pipeline_built = Arc::new(AtomicBool::new(false));
     let is_hw_decoder_slot = Arc::new(AtomicBool::new(false));
+    let active_decoder_info: ActiveDecoderInfoSlot = Arc::new(ActiveDecoderInfoShared::new());
+    let manual_decoder_bypass_cache = Arc::new(AtomicBool::new(false));
 
     let connect_env = ConnectEnv {
         cfg: &args.cfg,
@@ -326,6 +341,8 @@ pub(in crate::session_bridge) fn run_session_thread(
         want_real_pipeline: Arc::clone(&want_real_pipeline),
         real_pipeline_built: Arc::clone(&real_pipeline_built),
         is_hw_decoder_slot: Arc::clone(&is_hw_decoder_slot),
+        active_decoder_info: Arc::clone(&active_decoder_info),
+        manual_decoder_bypass_cache: Arc::clone(&manual_decoder_bypass_cache),
     };
 
     let established = match establish_session(&connect_env) {
@@ -334,7 +351,7 @@ pub(in crate::session_bridge) fn run_session_thread(
     };
     drop(connect_env);
 
-    let mut state = SessionLoopState::from_established_with_clock64(
+    let mut state = SessionLoopState::from_established_with_clock64_and_codec_slots(
         args,
         established,
         t0,
@@ -353,6 +370,8 @@ pub(in crate::session_bridge) fn run_session_thread(
         want_real_pipeline,
         real_pipeline_built,
         is_hw_decoder_slot,
+        active_decoder_info,
+        manual_decoder_bypass_cache,
     );
 
     let _activity =
@@ -459,6 +478,53 @@ impl<'a> SessionLoopState<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::session_bridge) fn from_established_with_clock64(
         args: SessionThreadArgs<'a>,
+        est: EstablishedSession,
+        t0: Instant,
+        clock_anchor: Arc<Mutex<Instant>>,
+        clock64_reader: SessionClock64,
+        initial_controller_meta: ControllerMeta,
+        last_sent_controller_mode: u8,
+        live_watch_only: Arc<AtomicBool>,
+        pending_control: Arc<Mutex<VecDeque<Vec<u8>>>>,
+        backend_label: Arc<Mutex<String>>,
+        renderer_handle: Arc<Mutex<Option<RendererHandle>>>,
+        renderer_pending_resize: Arc<Mutex<Arc<AtomicU64>>>,
+        is_signaling_session: bool,
+        streaming_started: Arc<AtomicBool>,
+        clipboard_enabled_flag: Arc<AtomicBool>,
+        want_real_pipeline: Arc<AtomicBool>,
+        real_pipeline_built: Arc<AtomicBool>,
+        is_hw_decoder_slot: Arc<AtomicBool>,
+    ) -> Self {
+        let active_decoder_info: ActiveDecoderInfoSlot = Arc::new(ActiveDecoderInfoShared::new());
+        let manual_decoder_bypass_cache = Arc::new(AtomicBool::new(false));
+        Self::from_established_with_clock64_and_codec_slots(
+            args,
+            est,
+            t0,
+            clock_anchor,
+            clock64_reader,
+            initial_controller_meta,
+            last_sent_controller_mode,
+            live_watch_only,
+            pending_control,
+            backend_label,
+            renderer_handle,
+            renderer_pending_resize,
+            is_signaling_session,
+            streaming_started,
+            clipboard_enabled_flag,
+            want_real_pipeline,
+            real_pipeline_built,
+            is_hw_decoder_slot,
+            active_decoder_info,
+            manual_decoder_bypass_cache,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::session_bridge) fn from_established_with_clock64_and_codec_slots(
+        args: SessionThreadArgs<'a>,
         mut est: EstablishedSession,
         t0: Instant,
         clock_anchor: Arc<Mutex<Instant>>,
@@ -476,6 +542,8 @@ impl<'a> SessionLoopState<'a> {
         want_real_pipeline: Arc<AtomicBool>,
         real_pipeline_built: Arc<AtomicBool>,
         is_hw_decoder_slot: Arc<AtomicBool>,
+        active_decoder_info: ActiveDecoderInfoSlot,
+        manual_decoder_bypass_cache: Arc<AtomicBool>,
     ) -> Self {
         est.client
             .set_peer_idle_timeout_us(ClientSession::PEER_IDLE_TIMEOUT_US);
@@ -631,6 +699,16 @@ impl<'a> SessionLoopState<'a> {
             .is_some()
             .then_some(est.grant_obtained_at);
 
+        let initial_decode_evidence =
+            codec_selector::cached_or_platform_codec_evidence(use_hw_decode).decode;
+        let (init_dec_rev, init_dec_backend, init_dec_accel) = active_decoder_info.snapshot();
+        let codec_choice = ClientCodecChoiceState::new(
+            is_codec_choice_v1_locally_enabled(),
+            est.client.conn_epoch(),
+            initial_decode_evidence,
+            init_dec_backend,
+            init_dec_accel,
+        );
         let initial_window_mode = SessionWindowModeState::new(live_wo);
         let mut this = Self {
             cfg: args.cfg,
@@ -666,6 +744,14 @@ impl<'a> SessionLoopState<'a> {
             want_real_pipeline,
             real_pipeline_built,
             is_hw_decoder_slot,
+            active_decoder_info,
+            last_decoder_info_rev: init_dec_rev,
+            manual_decoder_bypass_cache,
+            codec_choice_snapshot_slot: args.codec_choice_snapshot,
+            codec_choice,
+            last_published_codec_snapshot: None,
+            host_legacy_supported_codecs: Vec::new(),
+            client_codec_breaker: codec_selector::CodecCircuitBreaker::new(),
             client: est.client,
             negotiated: est.negotiated,
             transport_label: est.transport_label,

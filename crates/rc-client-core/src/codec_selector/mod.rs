@@ -12,6 +12,7 @@
 #![deny(missing_docs)]
 
 mod cache;
+mod manual;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -24,11 +25,19 @@ use crate::display_ctrl::HIGH_REFRESH_FPS_THRESHOLD;
 #[cfg(test)]
 pub(crate) use cache::sweep_stale_tmp_files_at;
 pub use cache::{
-    cached_or_platform_decode_caps, cached_or_platform_encode_caps,
-    cached_or_platform_refinement_caps, caps_have_hardware_hevc, default_hardware_caps_cache_path,
-    default_hardware_caps_revision, load_hardware_caps_cache, save_hardware_caps_cache,
-    trigger_default_hardware_caps_probe, HardwareCapsCacheEntry, HardwareCapsCacheKey,
-    HardwareCapsStore, HARDWARE_CAPS_CACHE_SCHEMA_VERSION, MAX_HARDWARE_CAPS_CACHE_BYTES,
+    cached_or_platform_codec_evidence, cached_or_platform_decode_caps,
+    cached_or_platform_encode_caps, cached_or_platform_refinement_caps, caps_have_hardware_hevc,
+    default_hardware_caps_cache_path, default_hardware_caps_revision,
+    is_default_hardware_caps_probe_in_flight, load_hardware_caps_cache,
+    reload_default_hardware_caps_from_disk, save_hardware_caps_cache,
+    trigger_default_hardware_caps_probe, trigger_forced_default_hardware_caps_probe,
+    FullHardwareProbeResult, HardwareCapsCacheEntry, HardwareCapsCacheKey, HardwareCapsStore,
+    HARDWARE_CAPS_CACHE_SCHEMA_VERSION, MAX_HARDWARE_CAPS_CACHE_BYTES,
+};
+pub use manual::{
+    build_manual_candidate_ladder, confirmed_manual_max_dimensions, evaluate_all_manual_codecs,
+    evaluate_manual_codec, fallback_evidence_for_direction, ManualCodecContext,
+    ManualCodecDecision,
 };
 
 /// 弱网带宽阈值（8 Mbps）：低于该值或处于中继链路时偏向压缩率更高的 `AV1(SCC) > HEVC > H264`。
@@ -260,6 +269,12 @@ impl CodecCircuitBreaker {
     pub fn reset_on_manual_or_res_change(&mut self) {
         self.tripped.clear();
         self.reasons.clear();
+    }
+
+    /// 局部清除单个 `(codec, tier)` 的熔断记录（不影响其他格式或分辨率档位）。
+    pub fn clear_entry(&mut self, codec: Codec, tier: ResolutionTier) {
+        self.tripped.remove(&(codec, tier));
+        self.reasons.remove(&(codec, tier));
     }
 
     /// 当前被熔断的条目数量（诊断与测试用）。
@@ -634,6 +649,47 @@ impl HostCodecNegotiator {
     pub fn set_manual_pref(&mut self, codec: Codec) {
         self.client_pref = CodecSelectionPref::Manual(codec);
         self.breaker.reset_on_manual_or_res_change();
+    }
+
+    /// 切回自动模式并保留既有熔断记录（不清空故障保护）。
+    pub fn set_pref_auto_preserving_breaker(&mut self) {
+        if matches!(self.client_pref, CodecSelectionPref::Manual(_)) {
+            self.client_pref = CodecSelectionPref::Auto;
+        }
+    }
+
+    /// 针对单个 `(codec, tier)` 记录熔断故障（不影响其他格式或分辨率档位）。
+    pub fn trip_breaker_for(
+        &mut self,
+        codec: Codec,
+        tier: ResolutionTier,
+        reason: impl Into<String>,
+    ) {
+        self.breaker.trip(codec, tier, reason);
+    }
+
+    /// 仅清除单个 `(codec, tier)` 的熔断记录（单次手动尝试成功后局部复位）。
+    pub fn clear_breaker_for(&mut self, codec: Codec, tier: ResolutionTier) {
+        self.breaker.clear_entry(codec, tier);
+    }
+
+    /// 在 `codec_choice_v1` 确认/激活阶段同步对端旧能力表、细化能力与扩展协议位，
+    /// 不清空已有非空 `client_decode_caps`，也不触发自动选型重算。
+    pub fn sync_client_caps_metadata(
+        &mut self,
+        decode_caps: Vec<CodecCapability>,
+        refinement_caps: Option<RefinementCapability>,
+        pref: CodecSelectionPref,
+        supports_ext_codec_flags: bool,
+    ) {
+        if !decode_caps.is_empty() {
+            self.client_decode_caps = Some(decode_caps);
+        }
+        if refinement_caps.is_some() {
+            self.client_refinement_caps = refinement_caps;
+        }
+        self.client_pref = pref;
+        self.client_supports_ext_codec_flags = supports_ext_codec_flags;
     }
 
     /// 对端是否已确认支持 32B 媒体头扩展 codec 位（`HeaderFlags::CODEC_EXT` / `bit5`）。

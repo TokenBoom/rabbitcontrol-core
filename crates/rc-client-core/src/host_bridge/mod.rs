@@ -19,6 +19,7 @@
 
 mod approver;
 mod audio_bwe;
+mod codec_choice_state;
 pub mod compute_bwe;
 mod desktop_unlock;
 mod handle;

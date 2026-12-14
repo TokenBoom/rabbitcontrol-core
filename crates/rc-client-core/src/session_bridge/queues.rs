@@ -190,9 +190,90 @@ impl BoundedInputQueue {
 /// 离场自动擦除敏感字节帧的队列包装（用于携带 `TerminalUnlockRequest` 的显示控制发送队列）。
 pub(in crate::session_bridge) struct ZeroizingByteQueue(VecDeque<Vec<u8>>);
 
+fn is_codec_choice_protected_payload(payload: &[u8]) -> bool {
+    match crate::display_ctrl::decode_display_ctrl(payload) {
+        Some(
+            crate::display_ctrl::DisplayControlMsg::CodecChoice { .. }
+            | crate::display_ctrl::DisplayControlMsg::CodecChoiceFailure { .. },
+        ) => true,
+        Some(crate::display_ctrl::DisplayControlMsg::ClientMediaCaps {
+            codec_choice_v1, ..
+        }) => codec_choice_v1.as_valid().is_some(),
+        _ => false,
+    }
+}
+
+fn is_legacy_codec_op_payload(payload: &[u8]) -> bool {
+    match crate::display_ctrl::decode_display_ctrl(payload) {
+        Some(
+            crate::display_ctrl::DisplayControlMsg::SetCodec { .. }
+            | crate::display_ctrl::DisplayControlMsg::CodecDecodeFailed { .. },
+        ) => true,
+        Some(crate::display_ctrl::DisplayControlMsg::ClientMediaCaps {
+            codec_choice_v1, ..
+        }) => codec_choice_v1.as_valid().is_none_or(|c| !c.activate),
+        _ => false,
+    }
+}
+
 impl ZeroizingByteQueue {
     pub(in crate::session_bridge) fn new() -> Self {
         Self(VecDeque::new())
+    }
+
+    /// 断线/重连/恢复边界彻底擦除并清空旧连接遗留帧（N01）。
+    pub(in crate::session_bridge) fn clear_zeroizing(&mut self) {
+        use zeroize::Zeroize;
+        for mut item in self.0.drain(..) {
+            item.zeroize();
+        }
+    }
+
+    /// 有界追加普通显示控制帧：满载时优先淘汰最旧的非 `codec_choice_v1` 边界帧，绝不挤掉 `activate=true` 或 `CodecChoice*`。
+    pub(in crate::session_bridge) fn push_normal_bounded(&mut self, payload: Vec<u8>, cap: usize) {
+        use zeroize::Zeroize;
+        while self.0.len() >= cap {
+            if let Some(pos) = self
+                .0
+                .iter()
+                .position(|p| !is_codec_choice_protected_payload(p))
+            {
+                if let Some(mut evicted) = self.0.remove(pos) {
+                    evicted.zeroize();
+                }
+            } else {
+                // 全为受保护的 v1 控制帧：丢弃新入普通帧以保护激活边界与切换序。
+                let mut dropped = payload;
+                dropped.zeroize();
+                return;
+            }
+        }
+        self.0.push_back(payload);
+    }
+
+    /// 在推入 `ClientMediaCaps(activate=true)` 前清除尚未发出的旧协议编解码控制帧，确保严格 FIFO 边界（N01）。
+    pub(in crate::session_bridge) fn cancel_unsent_legacy_codec_ops(&mut self) {
+        use zeroize::Zeroize;
+        let mut kept = VecDeque::with_capacity(self.0.len());
+        for mut item in self.0.drain(..) {
+            if is_legacy_codec_op_payload(&item) {
+                item.zeroize();
+            } else {
+                kept.push_back(item);
+            }
+        }
+        self.0 = kept;
+    }
+
+    /// 仅在尚未排入 `activate=true` / `CodecChoice*` 时将旧版 `CodecDecodeFailed` 置于队首（严禁超车 `activate=true`）。
+    pub(in crate::session_bridge) fn push_priority_legacy_decode_fail(&mut self, payload: Vec<u8>) {
+        if self.0.iter().any(|p| is_codec_choice_protected_payload(p)) {
+            let mut dropped = payload;
+            use zeroize::Zeroize;
+            dropped.zeroize();
+            return;
+        }
+        self.0.push_front(payload);
     }
 }
 

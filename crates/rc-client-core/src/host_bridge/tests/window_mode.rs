@@ -455,6 +455,7 @@ fn host_window_caps_and_login_window_ban() {
         supports_app_audio: true,
         supports_window_notifications: true,
         supports_window_file_drop: true,
+        codec_choice_v1: Default::default(),
     })
     .unwrap();
     ctx.dispatch_display_ctrl_msg(caps_payload);
@@ -530,6 +531,7 @@ fn host_watch_only_blocks_window_writes_and_revokes_drop() {
         supports_app_audio: true,
         supports_window_notifications: true,
         supports_window_file_drop: true,
+        codec_choice_v1: Default::default(),
     })
     .unwrap();
     ctx.dispatch_display_ctrl_msg(caps_payload);

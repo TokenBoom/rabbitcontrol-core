@@ -323,6 +323,8 @@ pub struct ClientSession {
     pending_fast_probe_since_us: Option<u64>,
     pending_clipboard_tx: Option<String>,
     pending_set_bitrate_probe: Option<u32>,
+    /// 是否对当前及后续重建的 `ControllerPipeline` 启用 `codec_choice_v1` 可恢复运行时解码错误处理。
+    recoverable_decode_errors: bool,
 }
 
 impl Drop for ClientSession {
@@ -609,6 +611,7 @@ impl ClientSession {
             pending_fast_probe_since_us: None,
             pending_clipboard_tx: None,
             pending_set_bitrate_probe: None,
+            recoverable_decode_errors: false,
         }
     }
 
@@ -722,6 +725,52 @@ impl ClientSession {
     /// 取出控制端管线最近一次待上报的编解码热切/解码失败事件（供上层发送 `CodecDecodeFailed` 触发被控端熔断降级）。
     pub fn take_decode_failure(&mut self) -> Option<rc_pipeline::CodecDecodeFailure> {
         self.pipeline.as_mut().and_then(|p| p.take_decode_failure())
+    }
+
+    /// 启停 `codec_choice_v1` 可恢复运行时解码错误处理（开启后可恢复 `Error::Decoder` 停用解码器并上报而非杀会话）。
+    pub fn set_recoverable_decode_errors(&mut self, enabled: bool) {
+        self.recoverable_decode_errors = enabled;
+        if let Some(p) = self.pipeline.as_mut() {
+            p.set_recoverable_decode_errors(enabled);
+        }
+    }
+
+    /// 读取当前桌面解码管线的本地无锁连接纪元（无管线时返回 `0`）。
+    pub fn conn_epoch(&self) -> u64 {
+        self.pipeline.as_ref().map_or(0, |p| p.conn_epoch())
+    }
+
+    /// 推进桌面解码管线的本地连接纪元（用于 `Resumed` / `Rebuilt` 后隔离旧纪元回报与旧 IDR）。
+    pub fn advance_conn_epoch(&mut self) -> u64 {
+        self.pipeline.as_mut().map_or(0, |p| p.advance_conn_epoch())
+    }
+
+    /// 安装同格式重试许可 `(codec, start_seq)`；若 `start_seq` 对应帧已提前经 UDP 抵达或被淘汰，
+    /// 经由 `IdrController` 统一索取关键帧（单次发包 + 自动退避重传，不制造双发 IDR 风暴）。
+    pub fn install_codec_retry_permit(&mut self, codec: rc_encode::Codec, start_seq: u64) -> bool {
+        let early_arrived = self
+            .pipeline
+            .as_mut()
+            .is_some_and(|p| p.install_codec_retry_permit(codec, start_seq));
+        if early_arrived && self.state == SessionState::Streaming && !self.media_paused {
+            self.idr
+                .request(IdrReason::DecoderNeedKeyframe, (self.clock)());
+        }
+        early_arrived
+    }
+
+    /// 清除桌面解码管线当前待消费的同格式重试许可。
+    pub fn clear_codec_retry_permit(&mut self) {
+        if let Some(p) = self.pipeline.as_mut() {
+            p.clear_codec_retry_permit();
+        }
+    }
+
+    /// 取出全部已在本地真实解码上屏确认的桌面 IDR 事件（带 `conn_epoch` 与 `codec`）。
+    pub fn drain_decoded_desktop_idrs(&mut self) -> Vec<rc_pipeline::DecodedIdrEvent> {
+        self.pipeline
+            .as_mut()
+            .map_or_else(Vec::new, |p| p.drain_decoded_desktop_idrs())
     }
 
     /// 一拍：

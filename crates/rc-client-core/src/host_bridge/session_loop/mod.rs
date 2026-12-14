@@ -1,4 +1,5 @@
 mod bwe_ops;
+mod codec_choice_ops;
 mod detached;
 mod display_ctrl_features;
 mod display_ctrl_media;
@@ -31,9 +32,8 @@ use super::audio_bwe::{HostAudioManager, RelayBitrateController};
 use super::compute_bwe::{ComputeBweController, HostResolutionPolicy};
 use super::desktop_unlock::DesktopUnlockDriver;
 use super::media_aux::{
-    build_hardware_display_presets, compute_host_display_bounds, encode_host_display_caps,
-    AdaptiveCapsMeta, HostDisplayModeSession, HostHardwareCleanupGuard, MidSessionWakeDriver,
-    WakeGuardReleaser,
+    compute_host_display_bounds, AdaptiveCapsMeta, HostDisplayModeSession,
+    HostHardwareCleanupGuard, MidSessionWakeDriver, WakeGuardReleaser,
 };
 use super::pipeline_factory::HostClockAnchor;
 use super::queues::{
@@ -216,6 +216,7 @@ pub(super) struct SessionLoopCtx<'a> {
     pub(super) adaptive_caps: AdaptiveCapsMeta,
     pub(super) host_encode_caps: Vec<rc_pipeline::CodecCapability>,
     pub(super) codec_negotiator: HostCodecNegotiator,
+    pub(super) codec_choice: super::codec_choice_state::HostCodecChoiceState,
     pub(super) host_refinement_supported: bool,
     pub(super) still_refine: crate::still_refine::HostStillRefineController,
     pub(super) still_loss_window_at: Instant,
@@ -350,8 +351,14 @@ impl<'a> SessionLoopCtx<'a> {
         let last_hw_caps_rev = codec_selector::default_hardware_caps_revision();
         let host_encode_caps =
             codec_selector::cached_or_platform_encode_caps(hardware_media_active);
-
+        let host_encode_evidence =
+            codec_selector::cached_or_platform_codec_evidence(hardware_media_active).encode;
         let codec_negotiator = HostCodecNegotiator::new(host_encode_caps.clone());
+        let codec_choice = super::codec_choice_state::HostCodecChoiceState::new(
+            super::codec_choice_state::is_codec_choice_v1_locally_enabled(),
+            host_encode_evidence,
+            Some(host.next_desktop_frame_seq_bound()),
+        );
         let host_refinement_supported =
             codec_selector::cached_or_platform_refinement_caps(hardware_media_active).supported;
         let init_stream_dims = host
@@ -520,6 +527,7 @@ impl<'a> SessionLoopCtx<'a> {
             adaptive_caps: AdaptiveCapsMeta::default(),
             host_encode_caps,
             codec_negotiator,
+            codec_choice,
             host_refinement_supported,
             still_refine,
             still_loss_window_at: Instant::now(),
@@ -581,29 +589,7 @@ impl<'a> SessionLoopCtx<'a> {
             self.pending_display_tx.set_terminal_lock(term_lock_payload);
         }
         if !self.host.is_initial_pipeline_pending() {
-            let presets = build_hardware_display_presets(
-                self.prefer_hardware,
-                self.hardware_video_active,
-                self.original_native_res,
-            );
-            let capture_backend = self.current_capture_backend();
-            if let Some(payload) = encode_host_display_caps(
-                self.host,
-                self.original_native_res.unwrap_or(self.session_native_res),
-                self.session_native_res,
-                self.session_max_res,
-                self.session_display_hidpi,
-                presets,
-                self.host_hevc_available(),
-                &self.codec_negotiator,
-                self.hardware_media_active,
-                self.still_refine.stream_epoch(),
-                &self.adaptive_caps,
-                capture_backend,
-                self.window_mode.capabilities(),
-            ) {
-                self.pending_display_tx.set_caps(payload);
-            }
+            self.push_session_display_caps();
         }
         if self.hw_display_ops_active {
             if let Some(disp_payload) = self.encode_displays_state(self.active_display_id) {
@@ -693,6 +679,7 @@ impl<'a> SessionLoopCtx<'a> {
         }
         stall_guard.mark_switch();
         self.update_still_refine_on_tick(&r);
+        self.poll_recoverable_desktop_encode_error();
         self.check_encode_overload_fallback();
         self.poll_compute_bwe();
         self.poll_relay_bitrate();
@@ -719,14 +706,18 @@ impl<'a> SessionLoopCtx<'a> {
         // 2.6) 若后台硬件能力探测在会话进行中完成，单次无锁原子比对触发热刷新并重推 Capabilities。
         self.poll_hardware_caps_refresh();
 
+        // 2.7) 若延迟首建宽限期到期，在出站冲刷前建流，确保失败时的 Unavailable 快照能在同拍刷出。
+        self.poll_deferred_initial_pipeline();
+
         // 3) & 4) 工具复用通道出站节流泵、静止补帧与系统音频泵。
         let audio_busy = self.flush_outgoing_tools_and_media(&mut tools_busy);
-
-        self.poll_deferred_initial_pipeline();
         stall_guard.mark_tools_out();
         if !self.host.is_media_paused()
             && !self.host.is_initial_pipeline_pending()
             && !self.host.has_pipeline()
+            && !self
+                .codec_choice
+                .should_wait_unavailable_flush(self.pending_display_tx.has_pending_caps())
         {
             stall_guard.set_exit("pipeline_lost");
             self.drive_err = Some("硬件视频管线热重建失败且无法恢复，会话已终止".to_string());

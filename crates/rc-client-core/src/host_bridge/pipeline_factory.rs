@@ -77,6 +77,8 @@ pub(super) struct HostClockAnchor {
     pub(super) origin: Arc<Mutex<ClockOrigin>>,
     /// 指示下一次管线工厂构造必须放弃旧纪元零点并重新锚定（供 `Bye(Refresh)` 与 `DetachOutcome::Replaced` 跨纪元复位）。
     pub(super) reanchor_next_build: Arc<AtomicBool>,
+    /// 本会话最近一次成功构造的桌面编码器加速证据（无锁 `AtomicU8`：0=Unverified, 1=VerifiedHardware, 2=DeclaredHardware, 3=Software）。
+    pub(super) live_encoder_accel: Arc<std::sync::atomic::AtomicU8>,
     #[cfg(test)]
     pub(super) test_host_clock: Option<Arc<dyn Fn() -> Option<u64> + Send + Sync>>,
 }
@@ -86,14 +88,35 @@ impl HostClockAnchor {
         Self {
             origin: Arc::new(Mutex::new(ClockOrigin::Pending(Instant::now()))),
             reanchor_next_build: Arc::new(AtomicBool::new(false)),
+            live_encoder_accel: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             #[cfg(test)]
             test_host_clock: None,
+        }
+    }
+
+    pub(super) fn set_live_encoder_accel(&self, accel: rc_pipeline::CodecAccelerationEvidence) {
+        let code = match accel {
+            rc_pipeline::CodecAccelerationEvidence::Unverified => 0,
+            rc_pipeline::CodecAccelerationEvidence::VerifiedHardware => 1,
+            rc_pipeline::CodecAccelerationEvidence::DeclaredHardware => 2,
+            rc_pipeline::CodecAccelerationEvidence::Software => 3,
+        };
+        self.live_encoder_accel.store(code, Ordering::Release);
+    }
+
+    pub(super) fn live_encoder_accel(&self) -> rc_pipeline::CodecAccelerationEvidence {
+        match self.live_encoder_accel.load(Ordering::Acquire) {
+            1 => rc_pipeline::CodecAccelerationEvidence::VerifiedHardware,
+            2 => rc_pipeline::CodecAccelerationEvidence::DeclaredHardware,
+            3 => rc_pipeline::CodecAccelerationEvidence::Software,
+            _ => rc_pipeline::CodecAccelerationEvidence::Unverified,
         }
     }
 
     pub(super) fn reset_pending(&self) {
         *self.origin.lock().unwrap_or_else(|e| e.into_inner()) =
             ClockOrigin::Pending(Instant::now());
+        self.set_live_encoder_accel(rc_pipeline::CodecAccelerationEvidence::Unverified);
     }
 
     fn read_host_clock_us(&self) -> Option<u64> {
@@ -536,6 +559,10 @@ where
                 }
                 match final_try {
                     Ok((p, l, origin_us)) => {
+                        let enc_part = l.split_once('+').map(|(_, e)| e.trim()).unwrap_or(l.trim());
+                        clock_anchor.set_live_encoder_accel(
+                            rc_pipeline::classify_backend_acceleration(enc_part, None),
+                        );
                         *backend_label.lock().unwrap_or_else(|e| e.into_inner()) = l;
                         *clock_anchor
                             .origin
@@ -585,6 +612,9 @@ where
                         updates.push(HostUpdate::from_ui_error(message, ui_error));
 
                         hardware_video_active.store(false, Ordering::Release);
+                        clock_anchor.set_live_encoder_accel(
+                            rc_pipeline::CodecAccelerationEvidence::Software,
+                        );
                         *backend_label.lock().unwrap_or_else(|e| e.into_inner()) =
                             "fake(降级)".to_string();
                         let existing_fake = clock_anchor.fake_anchor_from_origin(&existing_origin);
@@ -600,6 +630,7 @@ where
                 }
             }
             hardware_video_active.store(false, Ordering::Release);
+            clock_anchor.set_live_encoder_accel(rc_pipeline::CodecAccelerationEvidence::Software);
             *backend_label.lock().unwrap_or_else(|e| e.into_inner()) = "fake".to_string();
             let existing_fake = clock_anchor.fake_anchor_from_origin(&existing_origin);
             let (p, anchor) = fake_stack_anchored(pcfg, existing_fake)?;
@@ -885,9 +916,17 @@ pub(super) fn build_transport_host_session(
         Arc::clone(&backend_label),
         Arc::clone(&hardware_video_active),
         Arc::clone(&wake_guard),
-        updates,
+        Arc::clone(&updates),
     );
     host.set_pipeline_factory_for(factory);
+    let attempt_factory = make_host_pipeline_factory_for_attempt(
+        prefer_hardware,
+        clock_anchor.clone(),
+        Arc::clone(&backend_label),
+        Arc::clone(&hardware_video_active),
+        Arc::clone(&wake_guard),
+    );
+    host.set_pipeline_factory_for_attempt(attempt_factory);
     if clipboard_enabled {
         if let Some(cb) = create_clipboard_backend(prefer_hardware) {
             host.enable_clipboard(cb);
@@ -913,6 +952,107 @@ fn build_injector(prefer_hardware: bool) -> Box<dyn rc_input::InputInjector> {
         }
     }
     Box::new(rc_input::NoopInjector)
+}
+
+fn real_host_stack_for_attempt(
+    hw_cfg: &PipelineConfig,
+    existing_origin_us: Option<u64>,
+    policy: &rc_pipeline::CodecAttemptPolicy,
+) -> rc_types::Result<(
+    rc_pipeline::HostPipeline,
+    String,
+    u64,
+    rc_pipeline::CodecAccelerationEvidence,
+)> {
+    let created = rc_pipeline::select_encoder_for_attempt(hw_cfg, policy)?;
+    let origin_us = match existing_origin_us {
+        Some(o) => o,
+        None => rc_pipeline::host_clock_us()
+            .ok_or_else(|| rc_types::Error::InvalidConfig("平台未注册低延迟主机时钟".into()))?,
+    };
+    let mut pcfg = hw_cfg.clone();
+    pcfg.clock_origin_us = Some(origin_us);
+    let (capture, cl) = rc_pipeline::select_hardware_capture_labeled(&pcfg)?;
+    if created.label == "fake" || cl == "fake" {
+        return Err(rc_types::Error::InvalidConfig(format!(
+            "real 后端要求真实硬件采集与编码，实际 {cl}+{}",
+            created.label
+        )));
+    }
+    let cap_name = capture.backend_name();
+    let effective_cl = if cap_name != "unknown" { cap_name } else { cl };
+    let pipeline =
+        rc_pipeline::HostPipeline::with_backends_paced(pcfg, capture, created.encoder, false)?;
+    Ok((
+        pipeline,
+        format!("{effective_cl}+{}", created.label),
+        origin_us,
+        created.acceleration,
+    ))
+}
+
+/// 构造按次尝试策略的受控管线工厂（绝不落入 Fake；编码错误仅重试可恢复采集/超时而非盲目降帧 5 次）。
+pub(super) fn make_host_pipeline_factory_for_attempt(
+    prefer_hardware: bool,
+    clock_anchor: HostClockAnchor,
+    backend_label: Arc<Mutex<String>>,
+    hardware_video_active: Arc<AtomicBool>,
+    wake_guard: SharedWakeGuard,
+) -> rc_session::PipelineFactoryForAttempt {
+    Box::new(
+        move |pcfg: &PipelineConfig,
+              policy: &rc_pipeline::CodecAttemptPolicy|
+              -> rc_types::Result<rc_pipeline::HostPipeline> {
+            let force_reanchor = clock_anchor.reanchor_next_build.load(Ordering::Acquire);
+            let existing_origin = if force_reanchor {
+                ClockOrigin::Pending(Instant::now())
+            } else {
+                clock_anchor
+                    .origin
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            };
+            if prefer_hardware || policy.require_hardware {
+                if let Ok(Some(guard)) = crate::platform::wake_display_if_asleep() {
+                    replace_wake_guard(&wake_guard, Some(guard));
+                }
+                let mut hw_cfg = pcfg.clone();
+                hw_cfg.prefer_hardware = true;
+                let existing_host_us = match existing_origin {
+                    ClockOrigin::HostClock(o) => Some(o),
+                    _ => None,
+                };
+                let (p, l, origin_us, accel) =
+                    real_host_stack_for_attempt(&hw_cfg, existing_host_us, policy)?;
+                *backend_label.lock().unwrap_or_else(|e| e.into_inner()) = l;
+                clock_anchor.set_live_encoder_accel(accel);
+                *clock_anchor
+                    .origin
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = ClockOrigin::HostClock(origin_us);
+                hardware_video_active.store(true, Ordering::Release);
+                if force_reanchor {
+                    clock_anchor
+                        .reanchor_next_build
+                        .store(false, Ordering::Release);
+                }
+                return Ok(p);
+            }
+            hardware_video_active.store(false, Ordering::Release);
+            clock_anchor.set_live_encoder_accel(rc_pipeline::CodecAccelerationEvidence::Software);
+            *backend_label.lock().unwrap_or_else(|e| e.into_inner()) = "fake".to_string();
+            let existing_fake = clock_anchor.fake_anchor_from_origin(&existing_origin);
+            let (p, anchor) = fake_stack_anchored(pcfg, existing_fake)?;
+            clock_anchor.set_fake_origin_unless_host_clock(anchor, force_reanchor);
+            if force_reanchor {
+                clock_anchor
+                    .reanchor_next_build
+                    .store(false, Ordering::Release);
+            }
+            Ok(p)
+        },
+    )
 }
 
 fn real_host_stack(

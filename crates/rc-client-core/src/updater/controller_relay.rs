@@ -85,6 +85,7 @@ impl RelayAckGate {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum ControllerRelayEvent {
     Outbound(DisplayControlMsg),
     LocalProgress(UpdateProgress),

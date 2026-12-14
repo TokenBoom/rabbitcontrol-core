@@ -82,6 +82,7 @@ fn handle_display_ctrl_msg_supports_custom_presets_and_wallpaper_validation() {
             supports_window_notifications: false,
             supports_window_file_drop: false,
             supports_window_virtual_display: None,
+            codec_choice_v1: Default::default(),
         },
         &mut hud_w,
         &mut hud_h,
@@ -153,6 +154,7 @@ fn handle_display_ctrl_msg_supports_custom_presets_and_wallpaper_validation() {
             supports_window_notifications: false,
             supports_window_file_drop: false,
             supports_window_virtual_display: None,
+            codec_choice_v1: Default::default(),
         },
         &mut hud_w,
         &mut hud_h,
@@ -731,6 +733,7 @@ fn desktop_upgrade_failure_keeps_media_paused_and_skips_media_resumed() {
             decode_error_logged: &mut decode_error_logged,
             pending_display_tx: &mut pending_display_tx,
             update_tx: &update_tx,
+            codec_choice: None,
         },
         |_pcfg| {
             Err(rc_types::Error::InvalidConfig(
@@ -790,6 +793,7 @@ fn desktop_upgrade_failure_keeps_media_paused_and_skips_media_resumed() {
             decode_error_logged: &mut decode_error_logged,
             pending_display_tx: &mut pending_display_tx,
             update_tx: &update_tx,
+            codec_choice: None,
         },
         |pcfg| build_controller_pipeline(pcfg, false, true, Instant::now(), None),
     );
@@ -865,6 +869,7 @@ fn desktop_upgrade_replays_cached_stage_rect_on_new_renderer() {
             decode_error_logged: &mut decode_error_logged,
             pending_display_tx: &mut pending_display_tx,
             update_tx: &update_tx,
+            codec_choice: None,
         },
         move |pcfg| {
             let dec = rc_decode::FakeDecoder::new(rc_decode::FakeDecoderConfig {
@@ -1038,6 +1043,7 @@ fn desktop_upgrade_emits_still_refine_disabled_config_when_off() {
             decode_error_logged: &mut decode_error_logged,
             pending_display_tx: &mut pending_display_tx,
             update_tx: &update_tx,
+            codec_choice: None,
         },
         |pcfg| build_controller_pipeline(pcfg, false, true, Instant::now(), None),
     );
@@ -1112,6 +1118,7 @@ fn handle_display_ctrl_msg_advisory_uses_client_decode_caps_not_host_decode_caps
             supports_window_notifications: false,
             supports_window_file_drop: false,
             supports_window_virtual_display: None,
+            codec_choice_v1: Default::default(),
         },
         &mut hud_w,
         &mut hud_h,
@@ -1291,6 +1298,7 @@ fn session_loop_cursor_shape_update_caches_and_respects_mouse_modes() {
         external_network_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         window_shared: Arc::new(crate::session_bridge::window_mode::WindowBridgeShared::new()),
         lock_state_sync: Default::default(),
+        codec_choice_snapshot: Default::default(),
     };
 
     let est = EstablishedSession {
@@ -1662,6 +1670,7 @@ fn desktop_upgrade_with_sw_decode_keeps_real_backends_and_reports_sw_caps() {
         decode_error_logged: &mut decode_error_logged,
         pending_display_tx: &mut pending_display_tx,
         update_tx: &update_tx,
+        codec_choice: None,
     };
 
     let upgraded = try_resume_or_upgrade_desktop(ctx, |pcfg| {
@@ -1740,6 +1749,7 @@ fn display_config_forwards_capture_backend_and_encoder_hardware() {
             supports_window_notifications: false,
             supports_window_file_drop: false,
             supports_window_virtual_display: None,
+            codec_choice_v1: Default::default(),
         },
         &mut hud_w,
         &mut hud_h,
@@ -1793,6 +1803,7 @@ fn display_config_forwards_capture_backend_and_encoder_hardware() {
             supports_window_notifications: false,
             supports_window_file_drop: false,
             supports_window_virtual_display: None,
+            codec_choice_v1: Default::default(),
         },
         &mut hud_w,
         &mut hud_h,
