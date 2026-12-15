@@ -350,6 +350,9 @@ pub struct HostSession {
 
 impl Drop for HostSession {
     fn drop(&mut self) {
+        if self.state == SessionState::Streaming {
+            let _ = self.cfg.injector.release_all_held();
+        }
         // A8：会话被销毁时撤销任何在途审批（无在途请求时为幂等 no-op）。
         self.cfg.approver.cancel();
         zeroize::Zeroize::zeroize(&mut self.cfg.auth);

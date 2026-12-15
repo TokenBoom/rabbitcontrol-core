@@ -496,6 +496,13 @@ pub trait InputInjector: Send {
     ) -> Result<Option<KeyboardLockState>> {
         Ok(None)
     }
+    /// 可选：释放由本注入器当前保持在按下状态的全部瞬时按键、修饰键与鼠标按钮（绝不改动 CapsLock 锁存态）。
+    ///
+    /// 被控端在网络闪断进入 `Detached`、正常/异常停机或注入器退出时调用，防止客户端失联导致远端卡键/卡拖拽；
+    /// 实现必须幂等且不 panic，默认返回 `Ok(())` 保持全部既有平台实现零改动兼容。
+    fn release_all_held(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// 批内是否含关键事件：按下/抬起（`MouseButton` / `Key`）、滚轮（`MouseWheel` / `MouseWheelPixel`）

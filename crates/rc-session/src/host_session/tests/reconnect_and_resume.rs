@@ -935,3 +935,79 @@ fn bw_probe_datagrams_counted_separately_from_media() {
     );
     assert!(summary.datagrams_sent > 0, "媒体数据报照常计数");
 }
+
+#[test]
+fn host_releases_held_inputs_on_detached_and_close_and_abrupt_drop() {
+    struct ReleaseCountingInjector {
+        releases: std::sync::Arc<AtomicU64>,
+    }
+    impl InputInjector for ReleaseCountingInjector {
+        fn inject(&mut self, _events: &[InputEvent]) -> Result<()> {
+            Ok(())
+        }
+        fn set_screen_size(&mut self, _w: u32, _h: u32) {}
+        fn release_all_held(&mut self) -> Result<()> {
+            self.releases.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+
+    // 1) Streaming -> Detached (on_disconnected) 释放一次；后续 Detached -> Closed 不重复释放。
+    let releases = std::sync::Arc::new(AtomicU64::new(0));
+    let (mut host, _handle) = handshaken(
+        Box::new(ReleaseCountingInjector {
+            releases: releases.clone(),
+        }),
+        caps(),
+    );
+    assert_eq!(releases.load(Ordering::Acquire), 0);
+    host.on_disconnected(1000);
+    assert_eq!(host.state(), SessionState::Detached);
+    assert_eq!(
+        releases.load(Ordering::Acquire),
+        1,
+        "网络闪断进 Detached 必须立刻释放被控端残留按压态"
+    );
+    // 幂等重入 on_disconnected 不得重复触发释放。
+    host.on_disconnected(1100);
+    assert_eq!(releases.load(Ordering::Acquire), 1);
+    let _ = host.close(ByeReason::Normal).expect("close from detached");
+    assert_eq!(
+        releases.load(Ordering::Acquire),
+        1,
+        "已从 Detached 释放后关闭不再重复释放"
+    );
+
+    // 2) Streaming -> close(Normal) 释放一次。
+    let releases_close = std::sync::Arc::new(AtomicU64::new(0));
+    let (mut host2, _handle2) = handshaken(
+        Box::new(ReleaseCountingInjector {
+            releases: releases_close.clone(),
+        }),
+        caps(),
+    );
+    let _ = host2
+        .close(ByeReason::Normal)
+        .expect("close from streaming");
+    assert_eq!(
+        releases_close.load(Ordering::Acquire),
+        1,
+        "推流态正常关闭必须释放被控端残留按压态"
+    );
+
+    // 3) Streaming -> 未调用 close 直接 Drop 仍兜底释放一次。
+    let releases_drop = std::sync::Arc::new(AtomicU64::new(0));
+    {
+        let (_host3, _handle3) = handshaken(
+            Box::new(ReleaseCountingInjector {
+                releases: releases_drop.clone(),
+            }),
+            caps(),
+        );
+    }
+    assert_eq!(
+        releases_drop.load(Ordering::Acquire),
+        1,
+        "推流态异常 Drop 必须兜底释放被控端残留按压态"
+    );
+}

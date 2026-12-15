@@ -182,6 +182,8 @@ impl HostSession {
         if self.state != SessionState::Streaming {
             return; // 幂等：重复 Disconnected 不续期窗口（R1）
         }
+        // 网络闪断进 Detached 时立刻释放被控端已按下的键鼠，防止重连等待期及恢复后永久卡键/卡拖拽。
+        let _ = self.cfg.injector.release_all_held();
         self.cfg.approver.cancel();
         self.pending_auth = None;
         self.detached_candidate_deadline_us = None;
@@ -626,6 +628,7 @@ impl HostSession {
             );
         }
         if self.state == SessionState::Streaming {
+            let _ = self.cfg.injector.release_all_held();
             self.cancel_pipelines_tx_backpressure_hold();
         }
         if self.pipeline_alive || self.has_active_window_streams() {
@@ -746,6 +749,10 @@ impl HostSession {
     pub(super) fn stop_with(&mut self, reason: StopReason, send_bye: Option<ByeReason>) {
         if self.state == SessionState::Closed {
             return;
+        }
+        if self.state == SessionState::Streaming {
+            // 仍在推流控制期停机时释放被控端按住的键鼠；Detached 路径已在 `on_disconnected` 幂等释放。
+            let _ = self.cfg.injector.release_all_held();
         }
         self.cfg.approver.cancel();
         self.pending_auth = None;
