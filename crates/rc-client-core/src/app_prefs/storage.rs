@@ -8,10 +8,11 @@ use super::defaults::{
     default_privacy_preset, default_terminal_font_source,
 };
 use super::{
-    is_valid_bitrate_preset, is_valid_keep_awake_mode, is_valid_terminal_font_source,
-    sanitize_font_label, AppPrefs, DEFAULT_BITRATE_BPS, DEFAULT_FPS, DEFAULT_TERMINAL_FONT_SIZE,
-    MAX_BITRATE_BPS, MAX_FPS, MAX_PRIVACY_IMAGE_BYTES, MAX_TERMINAL_FONT_SIZE, MAX_WALLPAPER_BYTES,
-    MIN_BITRATE_BPS, MIN_FPS, MIN_RESOLUTION_HEIGHT, MIN_RESOLUTION_WIDTH, MIN_TERMINAL_FONT_SIZE,
+    default_still_refinement_for_bitrate, is_valid_bitrate_preset, is_valid_keep_awake_mode,
+    is_valid_terminal_font_source, sanitize_font_label, AppPrefs, DEFAULT_BITRATE_BPS, DEFAULT_FPS,
+    DEFAULT_TERMINAL_FONT_SIZE, MAX_BITRATE_BPS, MAX_FPS, MAX_PRIVACY_IMAGE_BYTES,
+    MAX_TERMINAL_FONT_SIZE, MAX_WALLPAPER_BYTES, MIN_BITRATE_BPS, MIN_FPS, MIN_RESOLUTION_HEIGHT,
+    MIN_RESOLUTION_WIDTH, MIN_TERMINAL_FONT_SIZE,
 };
 
 /// 返回自定义隐私屏保图片保存目录（`<config_dir>/privacy`）。
@@ -233,7 +234,7 @@ pub(crate) fn encode_hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-fn sanitize_prefs(prefs: &mut AppPrefs) {
+fn sanitize_prefs(prefs: &mut AppPrefs, has_still_override_key: bool, has_bitrate_bps_key: bool) {
     if let Some(ref pw) = prefs.custom_host_password {
         if pw.chars().count() > 64 || pw.chars().any(|ch| ch.is_control() || ch == '\0') {
             prefs.custom_host_password = None;
@@ -242,8 +243,29 @@ fn sanitize_prefs(prefs: &mut AppPrefs) {
     if !is_valid_bitrate_preset(&prefs.bitrate_preset) {
         prefs.bitrate_preset = default_bitrate_preset();
     }
-    if !(MIN_BITRATE_BPS..=MAX_BITRATE_BPS).contains(&prefs.bitrate_bps) {
-        prefs.bitrate_bps = DEFAULT_BITRATE_BPS;
+    if !has_bitrate_bps_key || !(MIN_BITRATE_BPS..=MAX_BITRATE_BPS).contains(&prefs.bitrate_bps) {
+        prefs.bitrate_bps =
+            super::bitrate_preset_bps(&prefs.bitrate_preset).unwrap_or(DEFAULT_BITRATE_BPS);
+    }
+    if !has_still_override_key {
+        // 旧版 prefs.json 迁移：旧版默认恒为 true，因此落盘 false 必为用户显式关闭；
+        // 落盘 true 或缺失字段则按新策略随当前码率重算默认开关（不置 user_override）。
+        if !prefs.still_refinement_enabled {
+            prefs.still_refinement_user_override = true;
+        } else {
+            prefs.still_refinement_enabled =
+                default_still_refinement_for_bitrate(prefs.effective_target_bitrate_bps());
+        }
+    } else if !prefs.still_refinement_user_override {
+        let expected = default_still_refinement_for_bitrate(prefs.effective_target_bitrate_bps());
+        // 若新版本带 `stillRefinementUserOverride: false` 但显式落盘 `enabled: false` 且当前码率默认应为 `true`
+        // （如外部/测试直接构造结构体写盘），提升为显式覆盖以维护「override=false 必跟踪码率默认」不变量；
+        // 其余未覆盖场景（含 `30m + enabled=false + override=false`）统一对齐当前码率默认值。
+        if !prefs.still_refinement_enabled && expected {
+            prefs.still_refinement_user_override = true;
+        } else {
+            prefs.still_refinement_enabled = expected;
+        }
     }
     if !(MIN_FPS..=MAX_FPS).contains(&prefs.fps) {
         prefs.fps = DEFAULT_FPS;
@@ -359,10 +381,19 @@ pub fn load_from_path(path: &Path) -> AppPrefs {
     let Ok(bytes) = fs::read(path) else {
         return AppPrefs::default();
     };
-    let Ok(mut prefs) = serde_json::from_slice::<AppPrefs>(&bytes) else {
+    let Ok(raw_val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
         return AppPrefs::default();
     };
-    sanitize_prefs(&mut prefs);
+    let has_still_override_key = raw_val
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("stillRefinementUserOverride"));
+    let has_bitrate_bps_key = raw_val
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("bitrateBps"));
+    let Ok(mut prefs) = serde_json::from_value::<AppPrefs>(raw_val) else {
+        return AppPrefs::default();
+    };
+    sanitize_prefs(&mut prefs, has_still_override_key, has_bitrate_bps_key);
     prefs
 }
 

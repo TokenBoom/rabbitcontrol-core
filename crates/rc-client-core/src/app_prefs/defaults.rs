@@ -10,6 +10,15 @@ pub const DEFAULT_BITRATE_PRESET: &str = "auto";
 /// 默认码率（bps：14 Mbps 上限；配合硬件感知 VBR 轻载桌面自然 0.5–3 Mbps、复杂动态最高 14 Mbps）。
 pub const DEFAULT_BITRATE_BPS: u32 = 14_000_000;
 
+/// 静止画面无损文字锐化默认关闭的码率阈值（bps，30 Mbps；`< 30M` 默认开启，`>= 30M` 默认关闭）。
+pub const STILL_REFINE_DEFAULT_OFF_BITRATE_BPS: u32 = 30_000_000;
+
+/// 按目标码率计算静止画面无损文字锐化的默认开关状态：
+/// `< 30 Mbps`（不含 30 Mbps）返回 `true`，`>= 30 Mbps` 返回 `false`。
+pub const fn default_still_refinement_for_bitrate(bitrate_bps: u32) -> bool {
+    bitrate_bps < STILL_REFINE_DEFAULT_OFF_BITRATE_BPS
+}
+
 /// 默认目标帧率（fps；与苹果端 VideoToolbox 低延迟码控甜点及常见 60Hz 显示器对齐）。
 pub const DEFAULT_FPS: u32 = 60;
 
@@ -248,9 +257,12 @@ pub struct AppPrefs {
     /// 是否启用 UPnP IGD / NAT-PMP 自动端口映射以提升 P2P 直连成功率（默认 `true`）。
     #[serde(default = "default_upnp_enabled")]
     pub upnp_enabled: bool,
-    /// 是否开启静止画面 Tile 级无损文字锐化补帧（默认 `true`）。
+    /// 是否开启静止画面 Tile 级无损文字锐化补帧（默认按码率决定：`< 30 Mbps` 开启，`>= 30 Mbps` 关闭）。
     #[serde(default = "default_still_refinement_enabled")]
     pub still_refinement_enabled: bool,
+    /// 用户是否手动覆盖过「静止画面无损文字锐化」开关（`false` 时随码率切换自动联动，`true` 时始终尊重用户手动选择）。
+    #[serde(default)]
+    pub still_refinement_user_override: bool,
     /// 编解码选型偏好模式（`"auto"` 自动均衡 / `"office_clear"` 办公清晰 / `"ultra_low_latency"` 极致跟手低延迟，默认 `Auto`）。
     #[serde(
         default,
@@ -343,6 +355,10 @@ impl std::fmt::Debug for AppPrefs {
             .field("connection_mode", &self.connection_mode)
             .field("upnp_enabled", &self.upnp_enabled)
             .field("still_refinement_enabled", &self.still_refinement_enabled)
+            .field(
+                "still_refinement_user_override",
+                &self.still_refinement_user_override,
+            )
             .field("codec_selection_pref", &self.codec_selection_pref)
             .field("proxy", &self.proxy)
             .field("allow_wol", &self.allow_wol)
@@ -381,7 +397,7 @@ fn default_upnp_enabled() -> bool {
 }
 
 fn default_still_refinement_enabled() -> bool {
-    true
+    default_still_refinement_for_bitrate(DEFAULT_BITRATE_BPS)
 }
 
 fn serialize_user_codec_pref<S>(pref: &CodecSelectionPref, serializer: S) -> Result<S::Ok, S::Error>
@@ -626,6 +642,7 @@ impl Default for AppPrefs {
             connection_mode: ConnectionMode::Auto,
             upnp_enabled: default_upnp_enabled(),
             still_refinement_enabled: default_still_refinement_enabled(),
+            still_refinement_user_override: false,
             codec_selection_pref: CodecSelectionPref::Auto,
             proxy: crate::proxy::ProxyConfig::default(),
             allow_wol: false,

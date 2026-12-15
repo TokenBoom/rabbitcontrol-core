@@ -23,14 +23,14 @@ use crate::display_ctrl::base64_encode;
 pub use crate::codec_selector::{parse_user_codec_pref, CodecSelectionPref};
 use defaults::CLIENT_LOCK_PBKDF2_ITERS;
 pub use defaults::{
-    normalize_device_window_scheme_key, normalize_window_display_scheme,
-    recommended_auto_bitrate_bps, AppPrefs, ConnectionMode, DeviceSnapshotRecord,
-    DeviceSnapshotView, SavedPortMapRule, DEFAULT_BITRATE_BPS, DEFAULT_BITRATE_PRESET,
-    DEFAULT_ENCRYPT_CONNECTION, DEFAULT_FPS, DEFAULT_TERMINAL_FONT_SIZE, MAX_BITRATE_BPS,
-    MAX_CLIENT_LOCK_PASSWORD_LEN, MAX_DEVICE_WINDOW_DISPLAY_SCHEMES, MAX_FPS,
+    default_still_refinement_for_bitrate, normalize_device_window_scheme_key,
+    normalize_window_display_scheme, recommended_auto_bitrate_bps, AppPrefs, ConnectionMode,
+    DeviceSnapshotRecord, DeviceSnapshotView, SavedPortMapRule, DEFAULT_BITRATE_BPS,
+    DEFAULT_BITRATE_PRESET, DEFAULT_ENCRYPT_CONNECTION, DEFAULT_FPS, DEFAULT_TERMINAL_FONT_SIZE,
+    MAX_BITRATE_BPS, MAX_CLIENT_LOCK_PASSWORD_LEN, MAX_DEVICE_WINDOW_DISPLAY_SCHEMES, MAX_FPS,
     MAX_PRIVACY_IMAGE_BYTES, MAX_TERMINAL_FONT_SIZE, MAX_WALLPAPER_BYTES, MIN_BITRATE_BPS,
     MIN_CLIENT_LOCK_PASSWORD_LEN, MIN_FPS, MIN_RESOLUTION_HEIGHT, MIN_RESOLUTION_WIDTH,
-    MIN_TERMINAL_FONT_SIZE,
+    MIN_TERMINAL_FONT_SIZE, STILL_REFINE_DEFAULT_OFF_BITRATE_BPS,
 };
 pub(crate) use storage::{atomic_write_bytes, config_root_dir, encode_hex_lower};
 pub use storage::{
@@ -217,6 +217,20 @@ pub(super) fn sanitize_font_label(
 }
 
 impl AppPrefs {
+    /// 返回当前偏好对应的有效静态目标码率（bps）：
+    /// - `"auto"` 档位在缺乏远端分辨率上下文时回退 [`DEFAULT_BITRATE_BPS`]（14 Mbps）；
+    /// - 静态档位优先使用合法范围内的 `self.bitrate_bps`（与会话初始码率解析保持一致），
+    ///   越界时回退 [`bitrate_preset_bps`] 或 [`DEFAULT_BITRATE_BPS`]。
+    pub fn effective_target_bitrate_bps(&self) -> u32 {
+        if self.bitrate_preset == "auto" {
+            DEFAULT_BITRATE_BPS
+        } else if (MIN_BITRATE_BPS..=MAX_BITRATE_BPS).contains(&self.bitrate_bps) {
+            self.bitrate_bps
+        } else {
+            bitrate_preset_bps(&self.bitrate_preset).unwrap_or(DEFAULT_BITRATE_BPS)
+        }
+    }
+
     /// 校验并原子应用远控流与 HUD 偏好增量补丁。
     ///
     /// 若任一字段校验失败则返回 `Err` 且保持原对象完全不变：
@@ -283,8 +297,14 @@ impl AppPrefs {
             None => None,
         };
 
+        let bitrate_changed = patch.bitrate_preset.is_some() || patch.bitrate_bps.is_some();
         if let Some(preset) = patch.bitrate_preset {
             self.bitrate_preset = preset;
+            if patch.bitrate_bps.is_none() {
+                if let Some(pbps) = bitrate_preset_bps(&self.bitrate_preset) {
+                    self.bitrate_bps = pbps;
+                }
+            }
         }
         if let Some(bps) = patch.bitrate_bps {
             self.bitrate_bps = bps;
@@ -304,6 +324,10 @@ impl AppPrefs {
         }
         if let Some(enabled) = patch.still_refinement_enabled {
             self.still_refinement_enabled = enabled;
+            self.still_refinement_user_override = true;
+        } else if bitrate_changed && !self.still_refinement_user_override {
+            self.still_refinement_enabled =
+                default_still_refinement_for_bitrate(self.effective_target_bitrate_bps());
         }
         if let Some(pref) = next_codec_pref {
             self.codec_selection_pref = pref;

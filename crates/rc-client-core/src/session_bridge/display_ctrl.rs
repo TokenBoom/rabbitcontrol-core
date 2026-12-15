@@ -92,6 +92,7 @@ pub(in crate::session_bridge) struct DesktopUpgradeCtx<'a> {
     pub(in crate::session_bridge) pending_codec_pref_sync: &'a mut bool,
     pub(in crate::session_bridge) user_pinned_codec: Option<StreamCodec>,
     pub(in crate::session_bridge) still_refinement_enabled: bool,
+    pub(in crate::session_bridge) pending_still_refine_sync: &'a mut bool,
     pub(in crate::session_bridge) prefer_hardware: bool,
     pub(in crate::session_bridge) prefer_hardware_decode: bool,
     pub(in crate::session_bridge) hud_width: u32,
@@ -241,13 +242,14 @@ where
         }
         *ctx.pending_codec_pref_sync = false;
     }
-    if !ctx.still_refinement_enabled {
+    if !ctx.still_refinement_enabled || *ctx.pending_still_refine_sync {
         if let Some(payload) =
             display_ctrl::encode_display_ctrl(&DisplayControlMsg::StillRefineConfig {
-                enabled: false,
+                enabled: ctx.still_refinement_enabled,
             })
         {
             ctx.pending_display_tx.push_back(payload);
+            *ctx.pending_still_refine_sync = false;
         }
     }
     *ctx.stream_started_at = Instant::now();

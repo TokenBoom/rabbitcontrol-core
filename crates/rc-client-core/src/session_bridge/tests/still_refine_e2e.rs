@@ -482,3 +482,239 @@ fn ui_session_config_still_refinement_disabled_emits_off_config_and_drops_patche
         .is_empty());
     assert_eq!(state.still_receiver.metrics().drop_stale_count, 1);
 }
+
+#[test]
+fn still_refinement_resumed_reconnect_and_disconnect_before_flush_replays_config() {
+    let StillLoopHarness {
+        cmd_rx, mut state, ..
+    } = make_test_session_loop(256, 128, true);
+    state.pending_display_tx.clear();
+
+    // 1) 在 Streaming 态入队 StillRefineConfig(false) 但尚未发出即触发断线清理 → 必须置位 pending_still_refine_sync，
+    //    在 Resumed 重连恢复后自动补发 StillRefineConfig(false)。
+    cmd_rx.push_drop_oldest(SessionCommand::SetStillRefinementEnabled { enabled: false });
+    state.process_ui_commands();
+    assert!(!state.still_refinement_enabled);
+    assert!(!state.pending_still_refine_sync);
+
+    state.reset_codec_choice_on_disconnect();
+    assert!(state.pending_display_tx.is_empty());
+    assert!(
+        state.pending_still_refine_sync,
+        "disconnect clearing queued StillRefineConfig must arm pending_still_refine_sync"
+    );
+
+    state.handle_reconnect_restored(rc_session::ReconnectOutcome::Resumed);
+    assert!(!state.pending_still_refine_sync);
+    let replayed_false = state.pending_display_tx.iter().any(|raw| {
+        matches!(
+            display_ctrl::decode_display_ctrl(raw),
+            Some(DisplayControlMsg::StillRefineConfig { enabled: false })
+        )
+    });
+    assert!(
+        replayed_false,
+        "Resumed reconnect must replay StillRefineConfig(false) lost during disconnect"
+    );
+
+    // 2) 非 Streaming 态（Reconnecting）期间切换 false -> true → 置位 pending_still_refine_sync，
+    //    在 Resumed 重连恢复后必须补发 StillRefineConfig(true)。
+    state.pending_display_tx.clear();
+    state.client.on_disconnected(10_000);
+    assert_eq!(state.client.state(), rc_session::SessionState::Reconnecting);
+    cmd_rx.push_drop_oldest(SessionCommand::SetStillRefinementEnabled { enabled: true });
+    state.process_ui_commands();
+    assert!(state.still_refinement_enabled);
+    assert!(state.pending_still_refine_sync);
+    assert!(
+        state.pending_display_tx.is_empty(),
+        "Reconnecting must not enqueue StillRefineConfig directly into transient display queue"
+    );
+
+    state.handle_reconnect_restored(rc_session::ReconnectOutcome::Resumed);
+    assert!(!state.pending_still_refine_sync);
+    let replayed_true = state.pending_display_tx.iter().any(|raw| {
+        matches!(
+            display_ctrl::decode_display_ctrl(raw),
+            Some(DisplayControlMsg::StillRefineConfig { enabled: true })
+        )
+    });
+    assert!(
+        replayed_true,
+        "Resumed reconnect must replay StillRefineConfig(true) toggled while reconnecting"
+    );
+
+    // 3) 即使 pending_still_refine_sync 为 false（模拟已 pop 进旧传输缓冲但在断线前丢失在途），
+    //    Resumed 重连恢复也必须幂等补发一次当前权威 StillRefineConfig。
+    state.pending_display_tx.clear();
+    state.still_refinement_enabled = false;
+    state.pending_still_refine_sync = false;
+    state.handle_reconnect_restored(rc_session::ReconnectOutcome::Resumed);
+    let resynced_false = state.pending_display_tx.iter().any(|raw| {
+        matches!(
+            display_ctrl::decode_display_ctrl(raw),
+            Some(DisplayControlMsg::StillRefineConfig { enabled: false })
+        )
+    });
+    assert!(
+        resynced_false,
+        "Resumed reconnect must idempotently resync StillRefineConfig to cover in-flight transport drop"
+    );
+
+    // 4) Resumed + pending_desktop_upgrade=true + still_refinement_enabled=true + pending_still_refine_sync=false：
+    //    桌面升级分支必须在 SetMediaPaused(false) 之前补发一次 StillRefineConfig(true)，且不重复发送。
+    let StillLoopHarness { mut state, .. } = make_test_session_loop(256, 128, false);
+    state.pending_display_tx.clear();
+    state.client.set_media_paused(true);
+    state
+        .real_pipeline_built
+        .store(false, std::sync::atomic::Ordering::Release);
+    state.pending_desktop_upgrade = true;
+    state.still_refinement_enabled = true;
+    state.pending_still_refine_sync = false;
+    state.handle_reconnect_restored(rc_session::ReconnectOutcome::Resumed);
+    assert!(!state.pending_still_refine_sync);
+    assert!(!state.client.is_media_paused());
+    let upgrade_msgs: Vec<DisplayControlMsg> = state
+        .pending_display_tx
+        .iter()
+        .filter_map(|raw| display_ctrl::decode_display_ctrl(raw))
+        .collect();
+    let cfg_count = upgrade_msgs
+        .iter()
+        .filter(|m| matches!(m, DisplayControlMsg::StillRefineConfig { enabled: true }))
+        .count();
+    assert_eq!(
+        cfg_count, 1,
+        "Resumed + desktop upgrade must emit StillRefineConfig(true) exactly once: {upgrade_msgs:?}"
+    );
+    let cfg_idx = upgrade_msgs
+        .iter()
+        .position(|m| matches!(m, DisplayControlMsg::StillRefineConfig { enabled: true }))
+        .unwrap();
+    let resume_idx = upgrade_msgs
+        .iter()
+        .position(|m| matches!(m, DisplayControlMsg::SetMediaPaused { paused: false }))
+        .unwrap();
+    assert!(
+        cfg_idx < resume_idx,
+        "StillRefineConfig(true) must precede SetMediaPaused(false): {upgrade_msgs:?}"
+    );
+}
+
+#[test]
+fn desktop_upgrade_flushes_pending_still_refine_true_and_preserves_flag_on_failure() {
+    let StillLoopHarness { mut state, .. } = make_test_session_loop(256, 128, false);
+    state.pending_display_tx.clear();
+    state.client.set_media_paused(true);
+    state
+        .real_pipeline_built
+        .store(false, std::sync::atomic::Ordering::Release);
+    state.still_refinement_enabled = true;
+    state.pending_still_refine_sync = true;
+
+    // 1) 建管线失败时，pending_still_refine_sync 必须保留，不得提前清空。
+    let failed = crate::session_bridge::display_ctrl::try_resume_or_upgrade_desktop(
+        crate::session_bridge::display_ctrl::DesktopUpgradeCtx {
+            client: &mut state.client,
+            real_pipeline_built: &state.real_pipeline_built,
+            want_real_pipeline: &state.want_real_pipeline,
+            is_hw_decoder_slot: &state.is_hw_decoder_slot,
+            backend: &mut state.backend,
+            backend_label: &state.backend_label,
+            renderer_handle: &state.renderer_handle,
+            renderer_pending_resize: &state.renderer_pending_resize,
+            layer_lease: &state.layer_lease,
+            active_backend_suffix: state.active_backend_suffix,
+            is_hardware_decoder: &mut state.is_hardware_decoder,
+            client_supports_hevc: &mut state.client_supports_hevc,
+            client_supports_av1: &mut state.client_supports_av1,
+            client_decode_caps: &mut state.client_decode_caps,
+            client_refinement_caps: &mut state.client_refinement_caps,
+            desired_codec_pref: state.desired_codec_pref,
+            pending_codec_pref_sync: &mut state.pending_codec_pref_sync,
+            user_pinned_codec: state.user_pinned_codec,
+            still_refinement_enabled: state.still_refinement_enabled,
+            pending_still_refine_sync: &mut state.pending_still_refine_sync,
+            prefer_hardware: false,
+            prefer_hardware_decode: true,
+            hud_width: state.hud_width,
+            hud_height: state.hud_height,
+            current_fps: state.current_fps,
+            negotiated: state.negotiated,
+            last_stage_rect: state.last_stage_rect,
+            stream_started_at: &mut state.stream_started_at,
+            first_frame_logged: &mut state.first_frame_logged,
+            decode_error_logged: &mut state.decode_error_logged,
+            pending_display_tx: &mut state.pending_display_tx,
+            update_tx: &state.update_tx,
+            codec_choice: None,
+        },
+        |_pcfg| Err(rc_types::Error::InvalidConfig("fail".into())),
+    );
+    assert!(!failed);
+    assert!(
+        state.pending_still_refine_sync,
+        "failed desktop upgrade must not clear pending_still_refine_sync"
+    );
+
+    // 2) 后续升级成功时，即使 still_refinement_enabled == true 也必须补发 StillRefineConfig(true) 并清标志。
+    let ok = crate::session_bridge::display_ctrl::try_resume_or_upgrade_desktop(
+        crate::session_bridge::display_ctrl::DesktopUpgradeCtx {
+            client: &mut state.client,
+            real_pipeline_built: &state.real_pipeline_built,
+            want_real_pipeline: &state.want_real_pipeline,
+            is_hw_decoder_slot: &state.is_hw_decoder_slot,
+            backend: &mut state.backend,
+            backend_label: &state.backend_label,
+            renderer_handle: &state.renderer_handle,
+            renderer_pending_resize: &state.renderer_pending_resize,
+            layer_lease: &state.layer_lease,
+            active_backend_suffix: state.active_backend_suffix,
+            is_hardware_decoder: &mut state.is_hardware_decoder,
+            client_supports_hevc: &mut state.client_supports_hevc,
+            client_supports_av1: &mut state.client_supports_av1,
+            client_decode_caps: &mut state.client_decode_caps,
+            client_refinement_caps: &mut state.client_refinement_caps,
+            desired_codec_pref: state.desired_codec_pref,
+            pending_codec_pref_sync: &mut state.pending_codec_pref_sync,
+            user_pinned_codec: state.user_pinned_codec,
+            still_refinement_enabled: state.still_refinement_enabled,
+            pending_still_refine_sync: &mut state.pending_still_refine_sync,
+            prefer_hardware: false,
+            prefer_hardware_decode: true,
+            hud_width: state.hud_width,
+            hud_height: state.hud_height,
+            current_fps: state.current_fps,
+            negotiated: state.negotiated,
+            last_stage_rect: state.last_stage_rect,
+            stream_started_at: &mut state.stream_started_at,
+            first_frame_logged: &mut state.first_frame_logged,
+            decode_error_logged: &mut state.decode_error_logged,
+            pending_display_tx: &mut state.pending_display_tx,
+            update_tx: &state.update_tx,
+            codec_choice: None,
+        },
+        |pcfg| {
+            crate::session_bridge::adapters::build_controller_pipeline(
+                pcfg,
+                false,
+                true,
+                std::time::Instant::now(),
+                None,
+            )
+        },
+    );
+    assert!(ok);
+    assert!(!state.pending_still_refine_sync);
+    let sent_true = state.pending_display_tx.iter().any(|raw| {
+        matches!(
+            display_ctrl::decode_display_ctrl(raw),
+            Some(DisplayControlMsg::StillRefineConfig { enabled: true })
+        )
+    });
+    assert!(
+        sent_true,
+        "desktop upgrade with pending_still_refine_sync=true must emit StillRefineConfig(true)"
+    );
+}

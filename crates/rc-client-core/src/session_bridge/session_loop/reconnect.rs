@@ -246,6 +246,9 @@ impl SessionLoopState<'_> {
                         .push_back(buf);
                 }
             }
+            // Resumed 替换了底层传输，可能丢失旧传输缓冲中在途的 StillRefineConfig；
+            // 在 `run_desktop_upgrade` 之前统一置位，保证无论是否触发桌面升级都幂等补发且仅发一次。
+            self.pending_still_refine_sync = true;
         }
         // Rebuilt 与 Resumed 均替换了底层传输，统一复位 HUD 与路径监控增量丢包窗口。
         self.hud_loss_window.reset();
@@ -319,6 +322,7 @@ impl SessionLoopState<'_> {
                     self.pending_display_tx.push_back(payload);
                 }
             }
+            self.pending_still_refine_sync = false;
             self.replay_desired_stream_params();
         } else {
             if self.pending_codec_pref_sync
@@ -329,6 +333,16 @@ impl SessionLoopState<'_> {
                 self.pending_codec_pref_sync = false;
                 if self.client.is_media_paused() {
                     self.window_mode.sent_paused_window_caps = true;
+                }
+            }
+            if !upgraded_after_reconnect && self.pending_still_refine_sync {
+                if let Some(payload) =
+                    display_ctrl::encode_display_ctrl(&DisplayControlMsg::StillRefineConfig {
+                        enabled: self.still_refinement_enabled,
+                    })
+                {
+                    self.pending_display_tx.push_back(payload);
+                    self.pending_still_refine_sync = false;
                 }
             }
             if !self.client.is_media_paused() && self.pending_stream_params_sync {

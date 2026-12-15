@@ -99,6 +99,7 @@ impl SessionLoopState<'_> {
                 pending_codec_pref_sync: &mut self.pending_codec_pref_sync,
                 user_pinned_codec: self.user_pinned_codec,
                 still_refinement_enabled: self.still_refinement_enabled,
+                pending_still_refine_sync: &mut self.pending_still_refine_sync,
                 prefer_hardware: prefer_hw,
                 prefer_hardware_decode: prefer_hw_decode,
                 hud_width: self.hud_width,
@@ -471,12 +472,15 @@ impl SessionLoopState<'_> {
                             &mut self.pending_still_clear,
                         );
                     }
-                    if let Some(payload) =
-                        display_ctrl::encode_display_ctrl(&DisplayControlMsg::StillRefineConfig {
-                            enabled,
-                        })
-                    {
-                        self.pending_display_tx.push_back(payload);
+                    if self.client.state() == SessionState::Streaming {
+                        if let Some(payload) = display_ctrl::encode_display_ctrl(
+                            &DisplayControlMsg::StillRefineConfig { enabled },
+                        ) {
+                            self.pending_display_tx.push_back(payload);
+                            self.pending_still_refine_sync = false;
+                        }
+                    } else {
+                        self.pending_still_refine_sync = true;
                     }
                 }
                 SessionCommand::RequestIdr => {

@@ -912,3 +912,233 @@ fn per_device_window_display_scheme_roundtrips_normalizes_and_bounds() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn still_refinement_bitrate_threshold_policy_and_user_override() {
+    assert_eq!(STILL_REFINE_DEFAULT_OFF_BITRATE_BPS, 30_000_000);
+    assert!(default_still_refinement_for_bitrate(29_999_999));
+    assert!(default_still_refinement_for_bitrate(14_000_000));
+    assert!(!default_still_refinement_for_bitrate(30_000_000));
+    assert!(!default_still_refinement_for_bitrate(60_000_000));
+    assert!(!default_still_refinement_for_bitrate(150_000_000));
+
+    let mut prefs = AppPrefs::default();
+    assert!(prefs.still_refinement_enabled);
+    assert!(!prefs.still_refinement_user_override);
+    assert_eq!(prefs.effective_target_bitrate_bps(), DEFAULT_BITRATE_BPS);
+
+    // 1) 未手动覆盖时：切到 >= 30M 自动关闭，切回 < 30M 自动恢复开启，始终保持 user_override == false。
+    prefs
+        .apply_stream_patch(StreamPrefsPatch {
+            bitrate_preset: Some("30m".to_string()),
+            bitrate_bps: Some(30_000_000),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!prefs.still_refinement_enabled);
+    assert!(!prefs.still_refinement_user_override);
+
+    prefs
+        .apply_stream_patch(StreamPrefsPatch {
+            bitrate_preset: Some("14m".to_string()),
+            bitrate_bps: Some(14_000_000),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(prefs.still_refinement_enabled);
+    assert!(!prefs.still_refinement_user_override);
+
+    prefs
+        .apply_stream_patch(StreamPrefsPatch {
+            bitrate_preset: Some("60m".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(prefs.bitrate_bps, 60_000_000);
+    assert_eq!(prefs.effective_target_bitrate_bps(), 60_000_000);
+    assert!(!prefs.still_refinement_enabled);
+    assert!(!prefs.still_refinement_user_override);
+
+    // 仅 patch bitrate_bps（静态档位下）也必须实时同步 effective_target_bitrate_bps 与阈值开关。
+    prefs
+        .apply_stream_patch(StreamPrefsPatch {
+            bitrate_bps: Some(14_000_000),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(prefs.effective_target_bitrate_bps(), 14_000_000);
+    assert!(prefs.still_refinement_enabled);
+    assert!(!prefs.still_refinement_user_override);
+
+    prefs
+        .apply_stream_patch(StreamPrefsPatch {
+            bitrate_bps: Some(30_000_000),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(prefs.effective_target_bitrate_bps(), 30_000_000);
+    assert!(!prefs.still_refinement_enabled);
+    assert!(!prefs.still_refinement_user_override);
+
+    // 切回 "auto"（即使未显式重传 bitrate_bps）按默认 14M 恢复开启。
+    prefs
+        .apply_stream_patch(StreamPrefsPatch {
+            bitrate_preset: Some("auto".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(prefs.effective_target_bitrate_bps(), DEFAULT_BITRATE_BPS);
+    assert!(prefs.still_refinement_enabled);
+    assert!(!prefs.still_refinement_user_override);
+
+    // 2) 用户显式开启后，切到 >= 30M 必须保留开启状态（不静默覆盖用户选择）。
+    prefs
+        .apply_stream_patch(StreamPrefsPatch {
+            still_refinement_enabled: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(prefs.still_refinement_enabled);
+    assert!(prefs.still_refinement_user_override);
+
+    prefs
+        .apply_stream_patch(StreamPrefsPatch {
+            bitrate_preset: Some("30m".to_string()),
+            bitrate_bps: Some(30_000_000),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(prefs.still_refinement_enabled);
+    assert!(prefs.still_refinement_user_override);
+
+    // 3) 用户显式关闭后，切回 < 30M 必须保留关闭状态。
+    prefs
+        .apply_stream_patch(StreamPrefsPatch {
+            still_refinement_enabled: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!prefs.still_refinement_enabled);
+    assert!(prefs.still_refinement_user_override);
+
+    prefs
+        .apply_stream_patch(StreamPrefsPatch {
+            bitrate_preset: Some("8m".to_string()),
+            bitrate_bps: Some(8_000_000),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!prefs.still_refinement_enabled);
+    assert!(prefs.still_refinement_user_override);
+}
+
+#[test]
+fn still_refinement_legacy_migration_and_new_format_restart_persistence() {
+    let dir = temp_test_dir("still-refinement-migration");
+    fs::create_dir_all(&dir).unwrap();
+
+    // Case 1: 旧版 30m 且 stillRefinementEnabled: true（缺 override 键）→ 自动迁移为 false 且 override=false。
+    let p1 = dir.join("legacy-30m-true.json");
+    fs::write(
+        &p1,
+        r#"{"bitratePreset":"30m","bitrateBps":30000000,"stillRefinementEnabled":true}"#,
+    )
+    .unwrap();
+    let loaded1 = load_from_path(&p1);
+    assert!(!loaded1.still_refinement_enabled);
+    assert!(!loaded1.still_refinement_user_override);
+
+    // 关键回归（Blocker #1）：新格式保存 30m + enabled=false + override=false 后重启重载，
+    // 绝不能误标为 user_override=true；后续切回 14m 仍须自动恢复开启。
+    save_to_path(&p1, &loaded1).unwrap();
+    let mut reloaded1 = load_from_path(&p1);
+    assert!(!reloaded1.still_refinement_enabled);
+    assert!(!reloaded1.still_refinement_user_override);
+    reloaded1
+        .apply_stream_patch(StreamPrefsPatch {
+            bitrate_preset: Some("14m".to_string()),
+            bitrate_bps: Some(14_000_000),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(reloaded1.still_refinement_enabled);
+    assert!(!reloaded1.still_refinement_user_override);
+
+    // Case 2: 旧版 30m 且缺失 stillRefinementEnabled / bitrateBps → 回填 bitrate_bps=30M、自动关闭且 override=false。
+    let p2 = dir.join("legacy-30m-missing.json");
+    fs::write(&p2, r#"{"bitratePreset":"30m"}"#).unwrap();
+    let loaded2 = load_from_path(&p2);
+    assert_eq!(loaded2.bitrate_bps, 30_000_000);
+    assert!(!loaded2.still_refinement_enabled);
+    assert!(!loaded2.still_refinement_user_override);
+
+    // Case 3: 旧版 14m 且用户显式关闭（stillRefinementEnabled: false，缺 override 键）→ 标记 override=true 并保持 false。
+    let p3 = dir.join("legacy-14m-false.json");
+    fs::write(
+        &p3,
+        r#"{"bitratePreset":"14m","bitrateBps":14000000,"stillRefinementEnabled":false}"#,
+    )
+    .unwrap();
+    let mut loaded3 = load_from_path(&p3);
+    assert!(!loaded3.still_refinement_enabled);
+    assert!(loaded3.still_refinement_user_override);
+    loaded3
+        .apply_stream_patch(StreamPrefsPatch {
+            bitrate_preset: Some("8m".to_string()),
+            bitrate_bps: Some(8_000_000),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!loaded3.still_refinement_enabled);
+
+    // Case 4: 旧版 30m 且用户显式关闭（stillRefinementEnabled: false，缺 override 键）→ 标记 override=true，切 14m 不自动重开。
+    let p4 = dir.join("legacy-30m-false.json");
+    fs::write(
+        &p4,
+        r#"{"bitratePreset":"30m","bitrateBps":30000000,"stillRefinementEnabled":false}"#,
+    )
+    .unwrap();
+    let mut loaded4 = load_from_path(&p4);
+    assert!(!loaded4.still_refinement_enabled);
+    assert!(loaded4.still_refinement_user_override);
+    loaded4
+        .apply_stream_patch(StreamPrefsPatch {
+            bitrate_preset: Some("14m".to_string()),
+            bitrate_bps: Some(14_000_000),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!loaded4.still_refinement_enabled);
+
+    // Case 5: 新格式 30m 且用户显式开启（override=true）→ 重载保持开启。
+    let p5 = dir.join("new-30m-override-true.json");
+    fs::write(
+        &p5,
+        r#"{"bitratePreset":"30m","bitrateBps":30000000,"stillRefinementEnabled":true,"stillRefinementUserOverride":true}"#,
+    )
+    .unwrap();
+    let loaded5 = load_from_path(&p5);
+    assert!(loaded5.still_refinement_enabled);
+    assert!(loaded5.still_refinement_user_override);
+
+    // Case 6: 新格式 <30M 带 override=false 但 enabled=false → 提升 override=true，后续 <30M 码率变更不回弹。
+    let p6 = dir.join("new-14m-false-override-false.json");
+    fs::write(
+        &p6,
+        r#"{"bitratePreset":"14m","bitrateBps":14000000,"stillRefinementEnabled":false,"stillRefinementUserOverride":false}"#,
+    )
+    .unwrap();
+    let mut loaded6 = load_from_path(&p6);
+    assert!(!loaded6.still_refinement_enabled);
+    assert!(loaded6.still_refinement_user_override);
+    loaded6
+        .apply_stream_patch(StreamPrefsPatch {
+            bitrate_preset: Some("8m".to_string()),
+            bitrate_bps: Some(8_000_000),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!loaded6.still_refinement_enabled);
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -205,8 +205,20 @@ impl SessionLoopState<'_> {
         actions_busy || dirty
     }
 
+    fn mark_pending_still_refine_if_queued(&mut self) {
+        if self.pending_display_tx.iter().any(|raw| {
+            matches!(
+                display_ctrl::decode_display_ctrl(raw),
+                Some(DisplayControlMsg::StillRefineConfig { .. })
+            )
+        }) {
+            self.pending_still_refine_sync = true;
+        }
+    }
+
     /// 进入 `Reconnecting` / 离流态时清理全部未发显示控制帧并复位连接级协商（N01 / N02）。
-    pub(super) fn reset_codec_choice_on_disconnect(&mut self) {
+    pub(in crate::session_bridge) fn reset_codec_choice_on_disconnect(&mut self) {
+        self.mark_pending_still_refine_if_queued();
         self.pending_display_tx.clear_zeroizing();
         self.client.set_recoverable_decode_errors(false);
         self.client.clear_codec_retry_permit();
@@ -218,6 +230,7 @@ impl SessionLoopState<'_> {
 
     /// 重连恢复（`Resumed` 或 `Rebuilt`）后统一推进连接纪元、清空旧队并重新对齐协商（N01 / N02）。
     pub(super) fn reset_codec_choice_on_reconnect_restored(&mut self, is_rebuilt: bool) {
+        self.mark_pending_still_refine_if_queued();
         self.pending_display_tx.clear_zeroizing();
         let next_epoch = self.client.advance_conn_epoch();
         self.client.set_recoverable_decode_errors(false);

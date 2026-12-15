@@ -196,6 +196,7 @@ pub(in crate::session_bridge) struct SessionLoopState<'a> {
     pub(super) pending_unrecovered_decode_failure: Option<(rc_encode::Codec, u64, String)>,
     pub(super) legacy_hevc_requested: bool,
     pub(super) still_refinement_enabled: bool,
+    pub(super) pending_still_refine_sync: bool,
     pub(super) pending_still_clear: bool,
     pub(super) still_receiver: crate::still_refine::StillRefineReceiver,
 
@@ -803,6 +804,7 @@ impl<'a> SessionLoopState<'a> {
             pending_unrecovered_decode_failure: None,
             legacy_hevc_requested: false,
             still_refinement_enabled: initial_still_refinement_enabled,
+            pending_still_refine_sync: false,
             pending_still_clear: false,
             still_receiver,
             hud_width: est.negotiated.width,
