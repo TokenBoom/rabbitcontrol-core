@@ -2,14 +2,13 @@
 
 use rc_encode::Codec;
 use rc_pipeline::{
-    CodecAttemptPolicy, CodecCapability, CodecRestrictionReason, RefinementCapability,
+    CodecAccelerationEvidence, CodecCapability, CodecRestrictionReason, RefinementCapability,
 };
-use rc_session::StreamRebuildCandidate;
 use rc_types::Resolution;
 
 use crate::codec_selector::{
     confirmed_manual_max_dimensions, evaluate_manual_codec, fallback_evidence_for_direction,
-    CodecSelectionPref, ManualCodecContext, ResolutionTier, StreamTarget,
+    CodecSelectionPref, ManualCodecContext, ResolutionTier,
 };
 use crate::display_ctrl::{
     ClientCodecChoiceExt, CodecChoiceExtField, CodecChoiceMode, CodecOpOutcome,
@@ -32,7 +31,7 @@ pub(in crate::host_bridge) enum RebuildResPolicy {
 }
 
 /// 固定分辨率模式下，按目标格式已确认硬上限（或 H.264 4096×2304 保守上限）等比缩放，防止 5K 回退 H.264 误判超限。
-fn clamp_fixed_res_for_codec(
+pub(super) fn clamp_fixed_res_for_codec(
     base_res: Resolution,
     codec: Codec,
     confirmed_dims: Option<(u32, u32)>,
@@ -116,7 +115,7 @@ impl SessionLoopCtx<'_> {
     }
 
     /// 构造 `ManualCodecContext`（仅看被控端编码与控制端解码依据）。
-    fn build_manual_ctx<'a>(
+    pub(super) fn build_manual_ctx<'a>(
         &'a self,
         physical_w: u32,
         physical_h: u32,
@@ -140,60 +139,6 @@ impl SessionLoopCtx<'_> {
         }
     }
 
-    /// 按每个候选自身的实际目标分辨率单独评估合法性，防止 5K HEVC/AV1 尺寸误杀回退候选 H.264。
-    fn collect_valid_candidates(
-        &self,
-        ordered_codecs: &[Codec],
-        res_policy: RebuildResPolicy,
-        fps: u32,
-        excluded: &[Codec],
-        primary_manual: Option<(Codec, u64)>,
-        fallback_client_ev: &[rc_pipeline::CodecEvidence],
-    ) -> Vec<StreamRebuildCandidate> {
-        let require_hw = self.prefer_hardware && self.hardware_video_active;
-        let mut out = Vec::with_capacity(3);
-        let mut seen = Vec::with_capacity(3);
-        for &c in ordered_codecs {
-            if excluded.contains(&c) || seen.contains(&c) {
-                continue;
-            }
-            let is_primary = primary_manual.is_some_and(|(req, _)| req == c);
-            let res = match res_policy {
-                RebuildResPolicy::Exact(base) => {
-                    if is_primary {
-                        base.to_even()
-                    } else {
-                        let confirmed = confirmed_manual_max_dimensions(
-                            self.codec_choice.host_encode_evidence(),
-                            self.codec_choice.client_decode_evidence(),
-                            c,
-                        );
-                        clamp_fixed_res_for_codec(base, c, confirmed)
-                    }
-                }
-                RebuildResPolicy::AutoHiDpi { native, max, panel } => {
-                    self.compute_session_hidpi_target_with_panel(panel, native, Some(max), fps, c)
-                }
-            };
-            let ctx = self.build_manual_ctx(res.width, res.height, fallback_client_ev);
-            if !evaluate_manual_codec(&ctx, c).allowed {
-                continue;
-            }
-            seen.push(c);
-            let policy = match primary_manual {
-                Some((req, req_id)) if req == c => CodecAttemptPolicy::manual(require_hw, req_id),
-                _ => CodecAttemptPolicy::auto(require_hw),
-            };
-            out.push(StreamRebuildCandidate {
-                codec: c,
-                resolution: res,
-                fps,
-                policy,
-            });
-        }
-        out
-    }
-
     /// 为非 `CodecChoice` 的桌面重建入口（隐私幕布、鼠标模式、切屏、SetStream、BWE、Resume、后台刷新）提供
     /// 保留 `manual_lock`、传递 `CodecAttemptPolicy` 并同步 `attempt_start_seq` 的统一重建方法。
     pub(in crate::host_bridge) fn rebuild_desktop_v1_aware(
@@ -213,9 +158,9 @@ impl SessionLoopCtx<'_> {
         let ordered = [
             target_codec,
             prev_codec,
-            Codec::H264,
-            Codec::Hevc,
             Codec::Av1,
+            Codec::Hevc,
+            Codec::H264,
         ];
         let fallback_ev =
             fallback_evidence_for_direction(rc_pipeline::CodecDirection::Decode, &[], 0);
@@ -226,6 +171,8 @@ impl SessionLoopCtx<'_> {
             &[],
             primary_manual,
             &fallback_ev,
+            false,
+            true,
         );
         if candidates.is_empty() {
             return Err(rc_types::Error::Encoder(
@@ -235,10 +182,15 @@ impl SessionLoopCtx<'_> {
         let outcome =
             self.host
                 .reconfigure_stream_with_candidates(&candidates, force, resume_if_paused)?;
+        let first_req_hw = candidates
+            .first()
+            .is_some_and(|c| c.policy.require_hardware);
+        let fell_back_to_sw = first_req_hw && !outcome.actual_require_hardware;
         for &failed in &outcome.failed_codecs {
             let tier = candidates
                 .iter()
-                .find(|c| c.codec == failed)
+                .find(|c| c.codec == failed && c.policy.require_hardware)
+                .or_else(|| candidates.iter().find(|c| c.codec == failed))
                 .map(|c| ResolutionTier::from_dimensions(c.resolution.width, c.resolution.height))
                 .unwrap_or_else(|| {
                     ResolutionTier::from_dimensions(outcome.params.width, outcome.params.height)
@@ -250,9 +202,12 @@ impl SessionLoopCtx<'_> {
             }
         }
         if outcome.tried_count > 0 {
-            if outcome.actual_codec != target_codec {
+            if outcome.actual_codec != target_codec || fell_back_to_sw {
                 if outcome.actual_codec != prev_codec {
                     self.codec_negotiator.bump_generation();
+                }
+                if fell_back_to_sw {
+                    self.codec_choice.clear_manual_lock();
                 }
                 self.codec_choice.commit_runtime_recovery(
                     outcome.actual_codec,
@@ -301,6 +256,8 @@ impl SessionLoopCtx<'_> {
         supports_ext_codec_flags: bool,
         codec_choice_v1: CodecChoiceExtField<ClientCodecChoiceExt>,
     ) {
+        let was_v1_activated = self.codec_choice.is_v1_activated();
+        let prev_decode_rev = self.codec_choice.acked_decode_rev();
         match self.codec_choice.on_client_ext(&codec_choice_v1) {
             ClientExtAction::Legacy => {
                 self.handle_client_media_caps(
@@ -334,7 +291,8 @@ impl SessionLoopCtx<'_> {
                 self.push_session_display_caps();
             }
             ClientExtAction::Activated => {
-                // 切换边界一次生效：剥离防抖队列中遗留的旧自动 codec，开启运行期桌面编码非中止恢复，不重算选型。
+                // 切换边界生效：剥离防抖队列中遗留的旧自动 codec，开启运行期桌面编码非中止恢复；
+                // 首次激活或客户端解码证据修订号推进时，自动按 AV1 > HEVC > H.264 选定最优硬编/硬解格式（无硬件时 H.264 软兜底）。
                 self.clear_deferred_set_stream_codec();
                 self.host.set_capture_recoverable_encode_errors(true);
                 let effective_pref = match self.codec_choice.manual_lock() {
@@ -354,6 +312,10 @@ impl SessionLoopCtx<'_> {
                     self.codec_negotiator.client_refinement_caps(),
                     effective_pref,
                 );
+                let rev_advanced = self.codec_choice.acked_decode_rev() > prev_decode_rev;
+                if !was_v1_activated || rev_advanced || self.host.is_initial_pipeline_pending() {
+                    self.reconcile_v1_auto_codec_selection();
+                }
                 self.push_session_display_caps();
             }
         }
@@ -465,9 +427,9 @@ impl SessionLoopCtx<'_> {
                 let ordered = [
                     target_codec,
                     prev_codec,
-                    Codec::H264,
-                    Codec::Hevc,
                     Codec::Av1,
+                    Codec::Hevc,
+                    Codec::H264,
                 ];
                 let cands = self.collect_valid_candidates(
                     &ordered,
@@ -476,36 +438,22 @@ impl SessionLoopCtx<'_> {
                     &[],
                     Some((target_codec, request_id)),
                     &fallback_ev,
+                    false,
+                    true,
                 );
                 (Some(target_codec), cands)
             }
             CodecChoiceMode::Auto => {
                 self.codec_negotiator.set_pref_auto_preserving_breaker();
-                let target = StreamTarget {
-                    width: base_res.width,
-                    height: base_res.height,
-                    fps: target_fps,
-                };
-                let net = self.current_net_hint();
-                let plan = self.codec_negotiator.recompute_plan(target, net);
-                let mut ordered = vec![plan.codec];
-                for fb in plan.fallback_ladder {
-                    if !ordered.contains(&fb) {
-                        ordered.push(fb);
-                    }
-                }
-                for fb in [Codec::H264, Codec::Hevc, Codec::Av1] {
-                    if !ordered.contains(&fb) {
-                        ordered.push(fb);
-                    }
-                }
                 let cands = self.collect_valid_candidates(
-                    &ordered,
+                    &[Codec::Av1, Codec::Hevc, Codec::H264],
                     res_policy,
                     target_fps,
                     &[],
                     None,
                     &fallback_ev,
+                    true,
+                    true,
                 );
                 (None, cands)
             }
@@ -532,10 +480,15 @@ impl SessionLoopCtx<'_> {
             self.clear_deferred_set_stream_codec();
         }
 
-        // 同格式幂等快速路径（当前管线存活且无需变更参数，只提交模式并回执）。
+        // 同格式幂等快速路径（当前管线存活且无需变更参数，也非从软编升回硬编，只提交模式并回执）。
+        let upgrading_from_sw = candidates
+            .first()
+            .is_some_and(|c| c.policy.require_hardware)
+            && self.current_live_encoder_evidence().1 == CodecAccelerationEvidence::Software;
         let same_running = self.host.has_pipeline()
             && !initial_pending
             && !self.host.is_media_paused()
+            && !upgrading_from_sw
             && candidates.first().is_some_and(|c| {
                 c.codec == prev_codec
                     && c.resolution.to_even().width == cur.width
@@ -557,23 +510,30 @@ impl SessionLoopCtx<'_> {
             return;
         }
 
-        // 清空上一轮尝试排除集，准备本次真实重建。
+        // 清空上一轮尝试排除集，准备本次真实重建（若从软编升回硬编，强制重建避免底层同分辨率短路）。
         self.codec_choice.clear_attempt_excluded();
         self.heartbeat_watchdog();
-        let rebuild = self
-            .host
-            .reconfigure_stream_with_candidates(&candidates, false, false);
+        let rebuild =
+            self.host
+                .reconfigure_stream_with_candidates(&candidates, upgrading_from_sw, false);
         self.heartbeat_watchdog();
 
         match rebuild {
             Ok(outcome) => {
                 self.sync_after_initial_pipeline_build(initial_pending);
+                let first_req_hw = candidates
+                    .first()
+                    .is_some_and(|c| c.policy.require_hardware);
+                let fell_back_to_sw = first_req_hw && !outcome.actual_require_hardware;
                 for &failed in &outcome.failed_codecs {
-                    self.codec_choice.add_attempt_excluded(failed);
+                    if failed != outcome.actual_codec {
+                        self.codec_choice.add_attempt_excluded(failed);
+                    }
                     // 用失败候选自身尝试的分辨率计算熔断档位，而非用回退后低分档位误伤。
                     let tier = candidates
                         .iter()
-                        .find(|c| c.codec == failed)
+                        .find(|c| c.codec == failed && c.policy.require_hardware)
+                        .or_else(|| candidates.iter().find(|c| c.codec == failed))
                         .map(|c| {
                             ResolutionTier::from_dimensions(c.resolution.width, c.resolution.height)
                         })
@@ -592,10 +552,11 @@ impl SessionLoopCtx<'_> {
                 if outcome.tried_count > 0 && outcome.actual_codec == Codec::Hevc {
                     self.hevc_runtime_failed = false;
                 }
-                let matched_target = match requested_codec {
-                    Some(req) => outcome.actual_codec == req,
-                    None => outcome.failed_codecs.is_empty(),
-                };
+                let matched_target = !fell_back_to_sw
+                    && match requested_codec {
+                        Some(req) => outcome.actual_codec == req,
+                        None => outcome.failed_codecs.is_empty(),
+                    };
                 // 仅在真正构建并成功启用该编码器时才清除对应档位熔断（暂停态 tried_count==0 不得误清）。
                 if matched_target && outcome.tried_count > 0 {
                     let tier = ResolutionTier::from_dimensions(
@@ -615,6 +576,9 @@ impl SessionLoopCtx<'_> {
                 };
                 if outcome.actual_codec != prev_codec {
                     self.codec_negotiator.bump_generation();
+                }
+                if fell_back_to_sw {
+                    self.codec_choice.clear_manual_lock();
                 }
                 let new_start_seq = (outcome.tried_count > 0).then_some(outcome.start_seq);
                 self.codec_choice.commit_op_result(
@@ -713,12 +677,14 @@ impl SessionLoopCtx<'_> {
             RebuildResPolicy::Exact(base_res)
         };
         let candidates = self.collect_valid_candidates(
-            &[Codec::H264, Codec::Hevc, Codec::Av1],
+            &[Codec::Av1, Codec::Hevc, Codec::H264],
             res_policy,
             cur.fps,
             &excluded,
             None,
             &fallback_ev,
+            true,
+            true,
         );
 
         if candidates.is_empty() {
@@ -742,11 +708,18 @@ impl SessionLoopCtx<'_> {
 
         match res {
             Ok(outcome) => {
+                let first_req_hw = candidates
+                    .first()
+                    .is_some_and(|c| c.policy.require_hardware);
+                let fell_back_to_sw = first_req_hw && !outcome.actual_require_hardware;
                 for &f in &outcome.failed_codecs {
-                    self.codec_choice.add_attempt_excluded(f);
+                    if f != outcome.actual_codec {
+                        self.codec_choice.add_attempt_excluded(f);
+                    }
                     let f_tier = candidates
                         .iter()
-                        .find(|c| c.codec == f)
+                        .find(|c| c.codec == f && c.policy.require_hardware)
+                        .or_else(|| candidates.iter().find(|c| c.codec == f))
                         .map(|c| {
                             ResolutionTier::from_dimensions(c.resolution.width, c.resolution.height)
                         })
@@ -762,6 +735,9 @@ impl SessionLoopCtx<'_> {
                 }
                 if outcome.actual_codec != failed_codec {
                     self.codec_negotiator.bump_generation();
+                }
+                if fell_back_to_sw {
+                    self.codec_choice.clear_manual_lock();
                 }
                 self.codec_choice.commit_runtime_recovery(
                     outcome.actual_codec,

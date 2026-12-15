@@ -93,6 +93,8 @@ pub struct StreamRebuildOutcome {
     pub tried_count: usize,
     /// 本次调用中实际初始化失败的格式列表（按尝试顺序）。
     pub failed_codecs: Vec<rc_encode::Codec>,
+    /// 最终存活管线对应候选的 `policy.require_hardware`（用于区分硬编命中与末位 H.264 软编兜底）。
+    pub actual_require_hardware: bool,
 }
 
 /// Detached 期一拍驱动的迁移结果（[`super::HostSession::tick_detached`] 返回值，

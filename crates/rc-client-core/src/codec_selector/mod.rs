@@ -283,15 +283,15 @@ impl CodecCircuitBreaker {
     }
 }
 
+/// 固定硬件编解码自动选型优先级：`AV1 > HEVC > H.264`。
+pub const AUTO_CODEC_PRIORITY: [Codec; 3] = [Codec::Av1, Codec::Hevc, Codec::H264];
+
 #[derive(Debug, Clone)]
 struct CandidatePair {
     codec: Codec,
-    both_hardware: bool,
     max_width: u32,
     max_height: u32,
-    screen_content_tools: bool,
     chroma: ChromaSubsampling,
-    worst_latency: LatencyTier,
 }
 
 const fn latency_rank(tier: LatencyTier) -> u8 {
@@ -302,11 +302,11 @@ const fn latency_rank(tier: LatencyTier) -> u8 {
     }
 }
 
-const fn worst_latency_tier(a: LatencyTier, b: LatencyTier) -> LatencyTier {
-    if latency_rank(a) <= latency_rank(b) {
-        a
-    } else {
-        b
+const fn codec_priority_rank(codec: Codec) -> u8 {
+    match codec {
+        Codec::Av1 => 3,
+        Codec::Hevc => 2,
+        Codec::H264 => 1,
     }
 }
 
@@ -374,115 +374,44 @@ pub(crate) fn negotiate_codec_max_dimensions(
     }
 }
 
-fn compression_rank(c: &CandidatePair) -> u8 {
-    match c.codec {
-        Codec::Av1 if c.screen_content_tools => 4,
-        Codec::Av1 => 3,
-        Codec::Hevc => 2,
-        Codec::H264 => 1,
-    }
-}
-
-fn codec_fallback_rank(codec: Codec) -> u8 {
-    match codec {
-        Codec::Hevc => 3,
-        Codec::Av1 => 2,
-        Codec::H264 => 1,
-    }
-}
-
-fn score_candidate(
-    c: &CandidatePair,
-    target: StreamTarget,
-    net: NetworkHint,
-    pref: CodecSelectionPref,
-) -> (u8, u8, u8, u8, u8, u8, u8) {
-    let is_high_refresh = target.fps >= HIGH_REFRESH_FPS_THRESHOLD;
+fn candidate_sort_key(c: &CandidatePair, pref: CodecSelectionPref) -> (u8, u8) {
     let manual_hit = match pref {
         CodecSelectionPref::Manual(pinned) if pinned == c.codec => 1u8,
         _ => 0u8,
     };
-    let hw = u8::from(c.both_hardware);
-    let lat = latency_rank(c.worst_latency);
-    let gen = codec_fallback_rank(c.codec);
-    let comp = compression_rank(c);
-
-    if is_high_refresh {
-        // 高刷模式（>= 90fps）：不再基于静态 750M/500M 像素率上限拒绝 HEVC/AV1，
-        // 严格按 `hardware_accel > latency_tier > generation (HEVC/AV1 > H.264)` 排序。
-        let pref_tie = match pref {
-            CodecSelectionPref::OfficeClear => comp,
-            CodecSelectionPref::UltraLowLatency => lat,
-            CodecSelectionPref::Auto | CodecSelectionPref::Manual(_) => {
-                if net.is_constrained() {
-                    comp
-                } else {
-                    gen
-                }
-            }
-        };
-        return (manual_hit, hw, lat, gen, pref_tie, comp, 0);
-    }
-
-    // 非高刷模式（< 90fps）：按用户偏好模式 → 链路/带宽策略 → 现代编码器优先。
-    let mode_score = match pref {
-        CodecSelectionPref::OfficeClear => comp,
-        CodecSelectionPref::UltraLowLatency => lat,
-        CodecSelectionPref::Auto | CodecSelectionPref::Manual(_) => 0,
-    };
-    let (net_primary, net_secondary) = if net.is_constrained() {
-        (comp, lat)
-    } else if net.is_lan {
-        (lat, gen)
-    } else {
-        (lat, comp)
-    };
-    (
-        manual_hit,
-        hw,
-        mode_score,
-        net_primary,
-        net_secondary,
-        gen,
-        comp,
-    )
+    (manual_hit, codec_priority_rank(c.codec))
 }
 
 /// 确定性跨平台编解码自动选型纯函数。
 ///
-/// 过滤流水线：
-/// 1. 双端交集（`host_enc ∩ client_dec`）；
-/// 2. 硬件加速优先（存在双端 `hardware == true` 候选时剔除软编/软解）；
-/// 3. 会话级熔断剔除（跳过当前分辨率档位已被 [`CodecCircuitBreaker`] 熔断的编解码器）；
-/// 4. 分辨率上限过滤（剔除 `max_width < target.width || max_height < target.height` 的编解码器，例如 5K 自动排除 H.264）；
-///
-/// 优先级打分：① 高刷甜点达标性 → ② 用户偏好模式 → ③ 链路/带宽策略 → ④ `H.264` 兜底。
+/// 过滤与排序流水线（彻底移除性能打分与网络/延迟逆转逻辑）：
+/// 1. 双端硬件交集（仅保留被控端硬编 `hardware == true` 且控制端硬解 `hardware == true` 的格式）；
+/// 2. 会话级熔断剔除（跳过当前分辨率档位已被 [`CodecCircuitBreaker`] 熔断的编解码器）；
+/// 3. 分辨率上限过滤（剔除 `max_width < target.width || max_height < target.height` 的编解码器，例如 5K 自动排除 H.264）；
+/// 4. 严格按 `AV1 > HEVC > H.264` 顺序选出首位可用硬编/硬解格式（仅当所有格式均无双端硬件支持或均已熔断时，兜底返回 `H.264` 软编/软解）。
 pub fn select_codec_plan(
     host_enc: &[CodecCapability],
     client_dec: &[CodecCapability],
     target: StreamTarget,
-    net: NetworkHint,
+    _net: NetworkHint,
     pref: CodecSelectionPref,
     breaker: &CodecCircuitBreaker,
 ) -> CodecPlan {
     let tier = target.resolution_tier();
     let is_high_refresh = target.fps >= HIGH_REFRESH_FPS_THRESHOLD;
 
-    // 1) 双端交集（逐 codec 取各自最优能力项）
+    // 1) 双端严格硬件交集（按 AV1 > HEVC > H.264 固定序遍历，只接受双端均 hardware == true 的项）
     let mut candidates = Vec::with_capacity(3);
-    for codec in [Codec::Av1, Codec::Hevc, Codec::H264] {
+    for codec in AUTO_CODEC_PRIORITY {
         if let (Some(h), Some(c)) = (
-            best_cap_for_codec(host_enc, codec),
-            best_cap_for_codec(client_dec, codec),
+            best_cap_for_codec(host_enc, codec).filter(|cap| cap.hardware),
+            best_cap_for_codec(client_dec, codec).filter(|cap| cap.hardware),
         ) {
             candidates.push(CandidatePair {
                 codec,
-                both_hardware: h.hardware && c.hardware,
                 max_width: h.max_width.min(c.max_width),
                 max_height: h.max_height.min(c.max_height),
-                screen_content_tools: h.screen_content_tools,
                 chroma: h.chroma,
-                worst_latency: worst_latency_tier(h.latency_tier, c.latency_tier),
             });
         }
     }
@@ -496,19 +425,17 @@ pub fn select_codec_plan(
         };
     }
 
-    // 记录熔断剔除前本应排名第一的候选（应用硬加优先后），用于准确生成 `CircuitBreakerFallback` 诊断原因
-    let pre_breaker_has_hw = candidates.iter().any(|c| c.both_hardware);
+    // 记录熔断剔除前本应排名第一的硬编/硬解候选，用于准确生成 `CircuitBreakerFallback` 诊断原因
     let pre_breaker_top = candidates
         .iter()
-        .filter(|c| !pre_breaker_has_hw || c.both_hardware)
         .filter(|c| {
             (target.width == 0 || c.max_width >= target.width)
                 && (target.height == 0 || c.max_height >= target.height)
         })
-        .max_by_key(|c| score_candidate(c, target, net, pref))
+        .max_by_key(|c| candidate_sort_key(c, pref))
         .map(|c| c.codec);
 
-    // 2) 熔断剔除（先剔除已熔断项，再在未熔断候选中执行硬加优先，避免全硬加熔断时误删可用软编/软解）
+    // 2) 熔断剔除
     let tripped_any = candidates.iter().any(|c| breaker.is_tripped(c.codec, tier));
     candidates.retain(|c| !breaker.is_tripped(c.codec, tier));
 
@@ -525,12 +452,7 @@ pub fn select_codec_plan(
         };
     }
 
-    // 3) 硬件加速优先：仅在未熔断候选中存在双端硬加时剔除软编/软解
-    if candidates.iter().any(|c| c.both_hardware) {
-        candidates.retain(|c| c.both_hardware);
-    }
-
-    // 4) 分辨率上限过滤（若全部被排除，严格保留最大分辨率容积降序兜底，不被普通打分覆盖）
+    // 3) 分辨率上限过滤（若全部超限，按最大分辨率容积降序并在平局时严格保持 AV1 > HEVC > H.264）
     let mut res_filtered: Vec<CandidatePair> = candidates
         .iter()
         .filter(|c| {
@@ -540,15 +462,13 @@ pub fn select_codec_plan(
         .cloned()
         .collect();
     let ranked = if !res_filtered.is_empty() {
-        res_filtered.sort_by(|a, b| {
-            score_candidate(b, target, net, pref).cmp(&score_candidate(a, target, net, pref))
-        });
+        res_filtered.sort_by_key(|a| std::cmp::Reverse(candidate_sort_key(a, pref)));
         res_filtered
     } else {
         candidates.sort_by_key(|c| {
             std::cmp::Reverse((
                 u64::from(c.max_width).saturating_mul(u64::from(c.max_height)),
-                score_candidate(c, target, net, pref),
+                candidate_sort_key(c, pref),
             ))
         });
         candidates
@@ -567,16 +487,6 @@ pub fn select_codec_plan(
         && pre_breaker_top.is_some_and(|top| top != winner.codec && breaker.is_tripped(top, tier))
     {
         CodecSelectReason::CircuitBreakerFallback
-    } else if is_high_refresh && (winner.both_hardware || winner.codec != Codec::H264) {
-        CodecSelectReason::HighRefreshSweetSpot
-    } else if matches!(pref, CodecSelectionPref::OfficeClear) {
-        CodecSelectReason::OfficeClarityPreferred
-    } else if matches!(pref, CodecSelectionPref::UltraLowLatency) {
-        CodecSelectReason::UltraLowLatencyPreferred
-    } else if net.is_constrained() {
-        CodecSelectReason::ConstrainedNetworkEfficiency
-    } else if net.is_lan {
-        CodecSelectReason::LanHighBandwidthLowLatency
     } else if winner.codec == Codec::H264 {
         CodecSelectReason::H264SafeFallback
     } else {

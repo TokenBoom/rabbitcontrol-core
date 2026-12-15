@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use rc_encode::Codec;
 use rc_pipeline::{
-    CodecAccelerationEvidence, CodecCapability, CodecDecodeFailure, CodecDirection, CodecEvidence,
+    CodecAccelerationEvidence, CodecCapability, CodecDecodeFailure, CodecEvidence,
     CodecRestrictionReason, CodecSupportState, DecodedIdrEvent,
 };
 use serde::{Deserialize, Serialize};
@@ -28,7 +28,11 @@ use crate::display_ctrl::{
     CODEC_CHOICE_PROTOCOL_VERSION,
 };
 
-/// 菜单固定展示顺序：AV1 / HEVC / H.264。
+use super::codec_choice_legacy::{
+    synthesize_fallback_host_encode_evidence, synthesize_legacy_host_encode_caps,
+};
+
+/// 菜单基准优先级顺序：AV1 > HEVC > H.264。
 pub const CANONICAL_CODEC_ORDER: [Codec; 3] = [Codec::Av1, Codec::Hevc, Codec::H264];
 
 /// 用户选择在等待 v1 激活期间的有界排队超时。
@@ -126,7 +130,7 @@ pub struct CodecChoiceSnapshot {
     pub switch_state: CodecChoiceUiState,
     /// 最近一次受限/回退/拒绝原因。
     pub last_reason: CodecRestrictionReason,
-    /// 固定三项（AV1 / HEVC / H.264）的菜单能力列表。
+    /// 编解码菜单能力列表（可用项在前、不支持硬编或硬解的不可用项沉底，组内严格按 AV1 > HEVC > H.264 排序）。
     pub options: Vec<CodecOptionStatus>,
 }
 
@@ -537,6 +541,7 @@ impl ClientCodecChoiceState {
     ) -> ClientCodecActions {
         let mut actions = ClientCodecActions::default();
         if !self.enabled {
+            self.peer_legacy_confirmed = true;
             self.apply_legacy_capabilities(reported_codec, encoder_hardware, now, &mut actions);
             return actions;
         }
@@ -605,8 +610,9 @@ impl ClientCodecChoiceState {
         };
         if self.host_acceleration != next_accel {
             self.host_acceleration = next_accel;
-            actions.snapshot_dirty = true;
         }
+        // 旧对端首包或能力列表更新时始终标脏，由 publish_codec_choice_snapshot 做全量相等去重。
+        actions.snapshot_dirty = true;
     }
 
     fn handle_valid_host_ext(
@@ -985,9 +991,10 @@ impl ClientCodecChoiceState {
             host_supports_ext_codec_flags,
             host_legacy_supported,
         );
+        let legacy_peer = !self.enabled || self.peer_legacy_confirmed;
         let fallback_host_evidence = if self.host_encode_evidence.is_empty() {
             synthesize_fallback_host_encode_evidence(
-                self.peer_legacy_confirmed,
+                legacy_peer,
                 host_supports_hevc,
                 host_supports_ext_codec_flags,
                 host_legacy_supported,
@@ -1011,7 +1018,7 @@ impl ClientCodecChoiceState {
             host_legacy_encode_caps: &legacy_host_caps,
             client_legacy_decode_caps,
             supports_ext_codec_flags: host_supports_ext_codec_flags || self.is_v1_active(),
-            peer_v1_active: self.is_v1_active() || !self.peer_legacy_confirmed,
+            peer_v1_active: self.is_v1_active() || !legacy_peer,
             physical_width,
             physical_height,
             breaker,
@@ -1020,6 +1027,9 @@ impl ClientCodecChoiceState {
     }
 
     /// 构造推送给前端与 `SessionHandle::codec_choice_snapshot()` 的最新完整诊断快照。
+    ///
+    /// `options` 按「支持双端硬编/硬解的可用项在前，不支持硬编或硬解的禁用项沉底」稳定排序，
+    /// 两组内部严格保持 `AV1 > HEVC > H.264` 顺序。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn build_snapshot(
         &self,
@@ -1056,6 +1066,8 @@ impl ClientCodecChoiceState {
                 reason: d.reason,
             });
         }
+        // 稳定分区：可用项在前（AV1 > HEVC > H.264），不可用项移到末尾（组内保持 AV1 > HEVC > H.264）。
+        options.sort_by_key(|o| !o.selectable);
 
         CodecChoiceSnapshot {
             v1_active: self.is_v1_active(),
@@ -1073,119 +1085,6 @@ impl ClientCodecChoiceState {
             options,
         }
     }
-}
-
-fn synthesize_legacy_host_encode_caps(
-    host_supports_hevc: bool,
-    host_supports_ext_codec_flags: bool,
-    host_legacy_supported: &[String],
-) -> Vec<CodecCapability> {
-    let mut caps = Vec::new();
-    let has_in_list = |target: StreamCodec| {
-        host_legacy_supported
-            .iter()
-            .any(|s| StreamCodec::parse_lossy(s) == Some(target))
-    };
-    caps.push(CodecCapability {
-        codec: Codec::H264,
-        hardware: true,
-        max_width: 4096,
-        max_height: 2160,
-        max_pixel_rate: 4096 * 2160 * 60,
-        screen_content_tools: false,
-        chroma: rc_pipeline::ChromaSubsampling::Yuv420,
-        latency_tier: rc_pipeline::LatencyTier::Low,
-    });
-    if host_supports_hevc || has_in_list(StreamCodec::Hevc) {
-        caps.push(CodecCapability {
-            codec: Codec::Hevc,
-            hardware: true,
-            max_width: 4096,
-            max_height: 2160,
-            max_pixel_rate: 4096 * 2160 * 60,
-            screen_content_tools: false,
-            chroma: rc_pipeline::ChromaSubsampling::Yuv420,
-            latency_tier: rc_pipeline::LatencyTier::Low,
-        });
-    }
-    if host_supports_ext_codec_flags && has_in_list(StreamCodec::Av1) {
-        caps.push(CodecCapability {
-            codec: Codec::Av1,
-            hardware: true,
-            max_width: 4096,
-            max_height: 2160,
-            max_pixel_rate: 4096 * 2160 * 60,
-            screen_content_tools: false,
-            chroma: rc_pipeline::ChromaSubsampling::Yuv420,
-            latency_tier: rc_pipeline::LatencyTier::Low,
-        });
-    }
-    caps
-}
-
-fn synthesize_fallback_host_encode_evidence(
-    peer_legacy_confirmed: bool,
-    host_supports_hevc: bool,
-    host_supports_ext_codec_flags: bool,
-    host_legacy_supported: &[String],
-) -> Vec<CodecEvidence> {
-    let has_in_list = |target: StreamCodec| {
-        host_legacy_supported
-            .iter()
-            .any(|s| StreamCodec::parse_lossy(s) == Some(target))
-    };
-    CANONICAL_CODEC_ORDER
-        .into_iter()
-        .map(|codec| {
-            if !peer_legacy_confirmed {
-                return CodecEvidence {
-                    direction: CodecDirection::Encode,
-                    codec,
-                    support: CodecSupportState::Probing,
-                    has_candidate: true,
-                    acceleration: CodecAccelerationEvidence::Unverified,
-                    max_width: None,
-                    max_height: None,
-                    reason: CodecRestrictionReason::Probing,
-                    revision: 0,
-                };
-            }
-            let supported = match codec {
-                Codec::H264 => true,
-                Codec::Hevc => host_supports_hevc || has_in_list(StreamCodec::Hevc),
-                Codec::Av1 => host_supports_ext_codec_flags && has_in_list(StreamCodec::Av1),
-            };
-            if supported {
-                CodecEvidence {
-                    direction: CodecDirection::Encode,
-                    codec,
-                    support: CodecSupportState::Supported,
-                    has_candidate: true,
-                    acceleration: CodecAccelerationEvidence::DeclaredHardware,
-                    max_width: None,
-                    max_height: None,
-                    reason: CodecRestrictionReason::None,
-                    revision: 0,
-                }
-            } else {
-                CodecEvidence {
-                    direction: CodecDirection::Encode,
-                    codec,
-                    support: CodecSupportState::Unsupported,
-                    has_candidate: false,
-                    acceleration: CodecAccelerationEvidence::Unverified,
-                    max_width: None,
-                    max_height: None,
-                    reason: if codec == Codec::Av1 && !host_supports_ext_codec_flags {
-                        CodecRestrictionReason::ProtocolUnsupported
-                    } else {
-                        CodecRestrictionReason::PeerLegacy
-                    },
-                    revision: 0,
-                }
-            }
-        })
-        .collect()
 }
 
 #[cfg(test)]

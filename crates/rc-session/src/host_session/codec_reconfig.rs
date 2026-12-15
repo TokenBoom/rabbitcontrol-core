@@ -149,6 +149,7 @@ impl HostSession {
                 start_seq: self.next_desktop_frame_seq_bound(),
                 tried_count: 0,
                 failed_codecs: Vec::new(),
+                actual_require_hardware: first.policy.require_hardware,
             });
         }
 
@@ -180,6 +181,7 @@ impl HostSession {
                 start_seq: self.next_desktop_frame_seq_bound(),
                 tried_count: 0,
                 failed_codecs: Vec::new(),
+                actual_require_hardware: first.policy.require_hardware,
             });
         }
 
@@ -226,7 +228,7 @@ impl HostSession {
                 }
             };
 
-        let mut seen: Vec<(rc_encode::Codec, rc_types::Resolution, u32)> = Vec::new();
+        let mut seen: Vec<(rc_encode::Codec, rc_types::Resolution, u32, bool)> = Vec::new();
         let mut failed_codecs: Vec<rc_encode::Codec> = Vec::new();
         let mut tried_count = 0usize;
         let mut last_err: Option<Error> = None;
@@ -234,7 +236,7 @@ impl HostSession {
         for cand in candidates {
             let res = cand.resolution.to_even();
             let fps = cand.fps.clamp(1, max_fps);
-            let key = (cand.codec, res, fps);
+            let key = (cand.codec, res, fps, cand.policy.require_hardware);
             if seen.contains(&key) {
                 continue;
             }
@@ -354,6 +356,7 @@ impl HostSession {
                         start_seq,
                         tried_count,
                         failed_codecs,
+                        actual_require_hardware: cand.policy.require_hardware,
                     });
                 }
                 Err(err) => {

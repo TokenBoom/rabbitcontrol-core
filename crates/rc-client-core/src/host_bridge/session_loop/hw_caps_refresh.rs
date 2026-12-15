@@ -81,6 +81,13 @@ impl SessionLoopCtx<'_> {
     /// 严格遵守 30 分钟 `compute_ceiling_memory`（夹紧起步且绝不擦除记忆）、保留既有熔断与
     /// `hevc_runtime_failed` 保护，并清理滞留的 `deferred_set_stream.codec` 避免旧请求回滚。
     pub(in crate::host_bridge) fn reconcile_after_host_caps_refresh(&mut self) {
+        if self.codec_choice.is_v1_activated() {
+            // v1 激活态统一走硬件证据驱动的 AV1 > HEVC > H.264 自动选型收口，
+            // 既遵守 30 分钟算力上限记忆，也能把探测中暂落的 H.264 软编升回硬编，避免双数据源分裂。
+            self.reconcile_v1_auto_codec_selection();
+            self.push_session_display_caps();
+            return;
+        }
         if self.codec_negotiator.has_client_media_caps()
             && !self.codec_negotiator.is_manual_pref()
             && self.codec_choice.manual_lock().is_none()
@@ -146,77 +153,59 @@ impl SessionLoopCtx<'_> {
                     };
 
                     self.heartbeat_watchdog();
-                    let reconfig_res = if self.codec_choice.is_v1_activated() {
-                        self.rebuild_desktop_v1_aware(
-                            plan.codec,
-                            super::codec_choice_ops::RebuildResPolicy::Exact(target_res),
-                            target_fps,
-                            false,
-                            false,
-                            rc_pipeline::CodecRestrictionReason::EncoderInitFailed,
-                        )
-                    } else {
-                        self.host.reconfigure_stream_with_codec(
-                            target_res.width,
-                            target_res.height,
-                            Some(target_fps),
-                            Some(self.session_max_res),
-                            Some(plan.codec),
-                        )
-                    };
-                    let reconfig_ok = match reconfig_res {
+                    let reconfig_ok = match self.host.reconfigure_stream_with_codec(
+                        target_res.width,
+                        target_res.height,
+                        Some(target_fps),
+                        Some(self.session_max_res),
+                        Some(plan.codec),
+                    ) {
                         Ok(_) => true,
                         Err(err) => {
                             eprintln!(
                                 "[rc-ui-host] 能力探测完成后热切换编解码器 ({:?}) 失败（保持当前管线）: {err}",
                                 plan.codec
                             );
-                            self.commit_v1_unavailable_if_pipeline_lost(
-                                plan.codec,
-                                rc_pipeline::CodecRestrictionReason::EncoderInitFailed,
-                            );
                             false
                         }
                     };
                     self.heartbeat_watchdog();
                     let actual_codec = self.host.active_codec();
-                    if !self.codec_choice.is_v1_activated() {
-                        if plan.codec != rc_encode::Codec::H264 && actual_codec != plan.codec {
-                            let _ = self.codec_negotiator.on_encode_failure(
-                                plan.codec,
-                                "hw caps refresh encoder init failed",
+                    if plan.codec != rc_encode::Codec::H264 && actual_codec != plan.codec {
+                        let _ = self.codec_negotiator.on_encode_failure(
+                            plan.codec,
+                            "hw caps refresh encoder init failed",
+                            actual_codec,
+                            target,
+                            net_hint,
+                        );
+                        if plan.codec == rc_encode::Codec::Hevc {
+                            self.hevc_runtime_failed = true;
+                        }
+                        if self.auto_hidpi_active {
+                            let fb_res = self.compute_session_hidpi_target(
+                                self.session_native_res,
+                                Some(self.session_max_res),
+                                cur.fps,
                                 actual_codec,
-                                target,
-                                net_hint,
                             );
-                            if plan.codec == rc_encode::Codec::Hevc {
-                                self.hevc_runtime_failed = true;
-                            }
-                            if self.auto_hidpi_active {
-                                let fb_res = self.compute_session_hidpi_target(
-                                    self.session_native_res,
-                                    Some(self.session_max_res),
-                                    cur.fps,
-                                    actual_codec,
-                                );
-                                if let Some(n) = self.host.negotiated() {
-                                    if (fb_res.width, fb_res.height) != (n.width, n.height) {
-                                        self.heartbeat_watchdog();
-                                        let _ = self.host.reconfigure_stream_with_codec(
-                                            fb_res.width,
-                                            fb_res.height,
-                                            Some(cur.fps),
-                                            Some(self.session_max_res),
-                                            Some(actual_codec),
-                                        );
-                                        self.heartbeat_watchdog();
-                                    }
+                            if let Some(n) = self.host.negotiated() {
+                                if (fb_res.width, fb_res.height) != (n.width, n.height) {
+                                    self.heartbeat_watchdog();
+                                    let _ = self.host.reconfigure_stream_with_codec(
+                                        fb_res.width,
+                                        fb_res.height,
+                                        Some(cur.fps),
+                                        Some(self.session_max_res),
+                                        Some(actual_codec),
+                                    );
+                                    self.heartbeat_watchdog();
                                 }
                             }
                         }
-                        if self.host.active_codec() != prev_codec {
-                            self.codec_negotiator.bump_generation();
-                        }
+                    }
+                    if self.host.active_codec() != prev_codec {
+                        self.codec_negotiator.bump_generation();
                     }
                     // 自动后台能力刷新不擦除 30 分钟算力上限记忆（与用户手动切 codec 区分）。
                     if let Some(adaptive_meta) = ceiling_adaptive {

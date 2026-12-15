@@ -1,6 +1,6 @@
 use super::*;
 use crate::display_ctrl::{CodecOpResult, StreamCodec};
-use rc_pipeline::RefinementCapability;
+use rc_pipeline::{CodecDirection, RefinementCapability};
 use rc_types::FrameSeq;
 
 fn make_evidence(
@@ -914,4 +914,210 @@ fn t23_non_codec_rebuild_after_historical_fallback_does_not_retrigger_recovery_a
     assert!(st.peer_ever_v1(), "Resumed 必须保留 peer_ever_v1");
     st.on_connection_reset(3, true);
     assert!(!st.peer_ever_v1(), "Rebuilt 必须清除 peer_ever_v1");
+}
+
+#[test]
+fn snapshot_options_partition_selectable_first_and_sink_unsupported_in_av1_hevc_h264_order() {
+    // 场景 1：被控端无 AV1 硬编（仅 HEVC + H.264 硬编），控制端全硬解 -> [HEVC(可选), H.264(可选), AV1(禁用沉底)]
+    let mut st = ClientCodecChoiceState::new(
+        true,
+        1,
+        all_hw_decode_evidence(),
+        Some("videotoolbox".to_string()),
+        CodecAccelerationEvidence::VerifiedHardware,
+    );
+    let mut ext = make_host_ext(77, true, 1, 1);
+    ext.encode_evidence = vec![
+        make_evidence(
+            CodecDirection::Encode,
+            Codec::Av1,
+            CodecSupportState::Unsupported,
+            false,
+            CodecAccelerationEvidence::Unverified,
+            CodecRestrictionReason::NoImplementation,
+        ),
+        make_evidence(
+            CodecDirection::Encode,
+            Codec::Hevc,
+            CodecSupportState::Supported,
+            true,
+            CodecAccelerationEvidence::VerifiedHardware,
+            CodecRestrictionReason::None,
+        ),
+        make_evidence(
+            CodecDirection::Encode,
+            Codec::H264,
+            CodecSupportState::Supported,
+            true,
+            CodecAccelerationEvidence::VerifiedHardware,
+            CodecRestrictionReason::None,
+        ),
+    ];
+    let _ = st.on_host_capabilities(
+        &CodecChoiceExtField::valid(ext),
+        Some(StreamCodec::Hevc),
+        Some(true),
+        Instant::now(),
+        &[],
+        &RefinementCapability::default(),
+        crate::codec_selector::CodecSelectionPref::Auto,
+    );
+    let snap = st.build_snapshot(
+        false,
+        true,
+        true,
+        &[],
+        &[],
+        1920,
+        1080,
+        &CodecCircuitBreaker::new(),
+    );
+    let order: Vec<(StreamCodec, bool)> = snap
+        .options
+        .iter()
+        .map(|o| (o.codec, o.selectable))
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            (StreamCodec::Hevc, true),
+            (StreamCodec::H264, true),
+            (StreamCodec::Av1, false),
+        ]
+    );
+
+    // 场景 2：仅 H.264 满足双端硬编+硬解（AV1/HEVC 在控制端仅软解）-> [H.264(可选), AV1(禁用沉底), HEVC(禁用沉底)]
+    let decode_only_h264_hw = vec![
+        make_evidence(
+            CodecDirection::Decode,
+            Codec::Av1,
+            CodecSupportState::Supported,
+            true,
+            CodecAccelerationEvidence::Software,
+            CodecRestrictionReason::None,
+        ),
+        make_evidence(
+            CodecDirection::Decode,
+            Codec::Hevc,
+            CodecSupportState::Supported,
+            true,
+            CodecAccelerationEvidence::Software,
+            CodecRestrictionReason::None,
+        ),
+        make_evidence(
+            CodecDirection::Decode,
+            Codec::H264,
+            CodecSupportState::Supported,
+            true,
+            CodecAccelerationEvidence::VerifiedHardware,
+            CodecRestrictionReason::None,
+        ),
+    ];
+    let mut st2 = ClientCodecChoiceState::new(
+        true,
+        1,
+        decode_only_h264_hw,
+        Some("mediafoundation".to_string()),
+        CodecAccelerationEvidence::VerifiedHardware,
+    );
+    let ext2 = make_host_ext(88, true, 1, 1);
+    let _ = st2.on_host_capabilities(
+        &CodecChoiceExtField::valid(ext2),
+        Some(StreamCodec::H264),
+        Some(true),
+        Instant::now(),
+        &[],
+        &RefinementCapability::default(),
+        crate::codec_selector::CodecSelectionPref::Auto,
+    );
+    let snap2 = st2.build_snapshot(
+        false,
+        true,
+        true,
+        &[],
+        &[],
+        1920,
+        1080,
+        &CodecCircuitBreaker::new(),
+    );
+    let order2: Vec<(StreamCodec, bool)> = snap2
+        .options
+        .iter()
+        .map(|o| (o.codec, o.selectable))
+        .collect();
+    assert_eq!(
+        order2,
+        vec![
+            (StreamCodec::H264, true),
+            (StreamCodec::Av1, false),
+            (StreamCodec::Hevc, false),
+        ]
+    );
+}
+
+#[test]
+fn disabled_v1_rollback_switch_marks_legacy_and_keeps_hw_codecs_selectable() {
+    let mut st = ClientCodecChoiceState::new(
+        false,
+        1,
+        all_hw_decode_evidence(),
+        Some("videotoolbox".to_string()),
+        CodecAccelerationEvidence::VerifiedHardware,
+    );
+    let _ = st.on_host_capabilities(
+        &CodecChoiceExtField::Absent,
+        Some(StreamCodec::Hevc),
+        Some(true),
+        Instant::now(),
+        &[],
+        &RefinementCapability::default(),
+        crate::codec_selector::CodecSelectionPref::Auto,
+    );
+    let legacy_supported = vec!["hevc".to_string(), "h264".to_string()];
+    let client_legacy_caps = vec![
+        CodecCapability {
+            codec: Codec::Hevc,
+            hardware: true,
+            max_width: 4096,
+            max_height: 2160,
+            max_pixel_rate: 750_000_000,
+            screen_content_tools: false,
+            chroma: rc_pipeline::ChromaSubsampling::Yuv420,
+            latency_tier: rc_pipeline::LatencyTier::UltraLow,
+        },
+        CodecCapability {
+            codec: Codec::H264,
+            hardware: true,
+            max_width: 4096,
+            max_height: 2160,
+            max_pixel_rate: 280_000_000,
+            screen_content_tools: false,
+            chroma: rc_pipeline::ChromaSubsampling::Yuv420,
+            latency_tier: rc_pipeline::LatencyTier::UltraLow,
+        },
+    ];
+    let snap = st.build_snapshot(
+        false,
+        true,
+        false,
+        &legacy_supported,
+        &client_legacy_caps,
+        1920,
+        1080,
+        &CodecCircuitBreaker::new(),
+    );
+    let order: Vec<(StreamCodec, bool)> = snap
+        .options
+        .iter()
+        .map(|o| (o.codec, o.selectable))
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            (StreamCodec::Hevc, true),
+            (StreamCodec::H264, true),
+            (StreamCodec::Av1, false),
+        ],
+        "本地关闭 v1 撤回开关后不得把所有选项永久锁死在 Probing，应按旧对端能力正常可用并沉底不支持项"
+    );
 }

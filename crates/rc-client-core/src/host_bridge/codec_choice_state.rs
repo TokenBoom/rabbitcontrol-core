@@ -157,6 +157,10 @@ impl HostCodecChoiceState {
         self.enabled && self.v1_activated
     }
 
+    pub(super) const fn acked_decode_rev(&self) -> u64 {
+        self.acked_decode_rev
+    }
+
     #[cfg(test)]
     pub(super) const fn scope(&self) -> u64 {
         self.scope
@@ -164,6 +168,12 @@ impl HostCodecChoiceState {
 
     pub(super) const fn manual_lock(&self) -> Option<Codec> {
         self.manual_lock
+    }
+
+    /// 硬件编码初始化失败退入软件兜底时解除已失效的手动格式锁定（允许后续探测刷新升回硬编）。
+    pub(super) fn clear_manual_lock(&mut self) {
+        self.active_mode = CodecChoiceMode::Auto;
+        self.manual_lock = None;
     }
 
     pub(super) fn host_encode_evidence(&self) -> &[CodecEvidence] {
@@ -325,9 +335,10 @@ impl HostCodecChoiceState {
         host.accepted_desktop_seq_contains(frame_seq)
     }
 
-    /// 非 `CodecChoice` 触发的桌面重建完成后，同步更新尝试区间起始帧序号。
+    /// 非 `CodecChoice` 触发的桌面重建完成后，同步更新尝试区间起始帧序号并递增 `state_rev`。
     pub(super) fn sync_attempt_start_seq(&mut self, start_seq: u64) {
         self.attempt_start_seq = Some(start_seq);
+        self.state_rev = self.state_rev.saturating_add(1);
     }
 
     /// 记录一次 `CodecChoice` 操作结果，并同步更新 `manual_lock` / `active_stream_req_id` / `state_rev`。

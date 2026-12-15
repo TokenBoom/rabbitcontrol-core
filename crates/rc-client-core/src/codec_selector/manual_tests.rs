@@ -536,3 +536,129 @@ fn t10_self_timeout_and_panicking_probes_trip_breaker_without_storm() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn strict_hw_gate_rejects_software_unknown_and_orders_ladder_av1_hevc_h264() {
+    let host_ev = vec![
+        // AV1: 被控端仅软编，控制端硬解 -> 严禁选中
+        CodecEvidence::supported(
+            CodecDirection::Encode,
+            Codec::Av1,
+            CodecAccelerationEvidence::Software,
+            1,
+        ),
+        // HEVC: 双端硬编+硬解（即使旧端带 LowPerformance 标签，也不再产出 LowPerformance 提示）
+        CodecEvidence::supported(
+            CodecDirection::Encode,
+            Codec::Hevc,
+            CodecAccelerationEvidence::VerifiedHardware,
+            1,
+        )
+        .with_reason(CodecRestrictionReason::LowPerformance),
+        // H.264: 被控端硬编，控制端软解 -> 严禁选中
+        CodecEvidence::supported(
+            CodecDirection::Encode,
+            Codec::H264,
+            CodecAccelerationEvidence::VerifiedHardware,
+            1,
+        ),
+    ];
+    let client_ev = vec![
+        CodecEvidence::supported(
+            CodecDirection::Decode,
+            Codec::Av1,
+            CodecAccelerationEvidence::VerifiedHardware,
+            1,
+        ),
+        CodecEvidence::supported(
+            CodecDirection::Decode,
+            Codec::Hevc,
+            CodecAccelerationEvidence::DeclaredHardware,
+            1,
+        ),
+        CodecEvidence::supported(
+            CodecDirection::Decode,
+            Codec::H264,
+            CodecAccelerationEvidence::Software,
+            1,
+        ),
+    ];
+    let breaker = CodecCircuitBreaker::new();
+    let ctx = ManualCodecContext {
+        host_encode_evidence: &host_ev,
+        client_decode_evidence: &client_ev,
+        host_legacy_encode_caps: &[],
+        client_legacy_decode_caps: &[],
+        supports_ext_codec_flags: true,
+        peer_v1_active: true,
+        physical_width: 1920,
+        physical_height: 1080,
+        breaker: &breaker,
+    };
+
+    let av1 = evaluate_manual_codec(&ctx, Codec::Av1);
+    assert!(!av1.allowed, "被控端仅软编时必须禁止选中");
+    assert_eq!(av1.reason, CodecRestrictionReason::NoImplementation);
+
+    let hevc = evaluate_manual_codec(&ctx, Codec::Hevc);
+    assert!(hevc.allowed, "双端硬编+硬解必须允许选中");
+    assert!(hevc.recommended);
+    assert_eq!(
+        hevc.reason,
+        CodecRestrictionReason::None,
+        "移除性能测试后不得再输出 LowPerformance"
+    );
+
+    let h264 = evaluate_manual_codec(&ctx, Codec::H264);
+    assert!(!h264.allowed, "控制端仅软解时必须禁止选中");
+    assert_eq!(h264.reason, CodecRestrictionReason::NoImplementation);
+
+    // 三项全双端硬件时，build_manual_candidate_ladder 的回退顺序必须严格遵循 AV1 > HEVC > H.264
+    let all_hw_enc = vec![
+        CodecEvidence::supported(
+            CodecDirection::Encode,
+            Codec::Av1,
+            CodecAccelerationEvidence::VerifiedHardware,
+            1,
+        ),
+        CodecEvidence::supported(
+            CodecDirection::Encode,
+            Codec::Hevc,
+            CodecAccelerationEvidence::VerifiedHardware,
+            1,
+        ),
+        CodecEvidence::supported(
+            CodecDirection::Encode,
+            Codec::H264,
+            CodecAccelerationEvidence::VerifiedHardware,
+            1,
+        ),
+    ];
+    let all_hw_dec = vec![
+        CodecEvidence::supported(
+            CodecDirection::Decode,
+            Codec::Av1,
+            CodecAccelerationEvidence::VerifiedHardware,
+            1,
+        ),
+        CodecEvidence::supported(
+            CodecDirection::Decode,
+            Codec::Hevc,
+            CodecAccelerationEvidence::VerifiedHardware,
+            1,
+        ),
+        CodecEvidence::supported(
+            CodecDirection::Decode,
+            Codec::H264,
+            CodecAccelerationEvidence::VerifiedHardware,
+            1,
+        ),
+    ];
+    let all_hw_ctx = ManualCodecContext {
+        host_encode_evidence: &all_hw_enc,
+        client_decode_evidence: &all_hw_dec,
+        ..ctx
+    };
+    let ladder = build_manual_candidate_ladder(&all_hw_ctx, Codec::Hevc, None, &[]);
+    assert_eq!(ladder, vec![Codec::Hevc, Codec::Av1, Codec::H264]);
+}

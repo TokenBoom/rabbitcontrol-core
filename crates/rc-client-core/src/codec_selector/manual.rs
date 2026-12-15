@@ -1,10 +1,10 @@
 //! 硬件编解码手动选择纯函数裁决器与候选梯队构造器。
 //!
-//! 严格按以下顺序裁决（不将性能评分偏低等同于硬件不支持）：
+//! 严格按以下顺序裁决（严格要求双端均支持硬件编解码，不支持硬编或硬解一律禁止选中）：
 //! 1. 协议约束（如 AV1 扩展标志位）；
-//! 2. 当前角色的真实实现与物理硬上限约束（被控端仅看编码，控制端仅看解码）；
-//! 3. 候选证据（`Supported` / `Unknown` / `Probing` 只要有可调用候选即允许尝试）；
-//! 4. 性能评分与会话熔断仅作为自动推荐依据或用户提示，不永久阻断手动尝试。
+//! 2. 旧对端能力表约束；
+//! 3. 双端硬件实现约束（被控端必须硬编 `VerifiedHardware | DeclaredHardware`，控制端必须硬解 `VerifiedHardware | DeclaredHardware`；软件/未知/不支持均禁止选中）；
+//! 4. 双端已确认硬件物理尺寸上限约束。
 
 use rc_encode::Codec;
 use rc_pipeline::{
@@ -135,6 +135,43 @@ fn exceeds_confirmed_ceiling(ev: &CodecEvidence, width: u32, height: u32) -> boo
     false
 }
 
+/// 判断单侧编解码证据是否明确具备硬件加速能力（排除软件实现、未确认、探测中与不支持）。
+pub const fn is_hardware_evidence(ev: &CodecEvidence) -> bool {
+    matches!(ev.support, CodecSupportState::Supported)
+        && ev.has_candidate
+        && matches!(
+            ev.acceleration,
+            CodecAccelerationEvidence::VerifiedHardware
+                | CodecAccelerationEvidence::DeclaredHardware
+        )
+}
+
+fn non_hardware_restriction_reason(ev: &CodecEvidence) -> CodecRestrictionReason {
+    if ev.reason != CodecRestrictionReason::None
+        && ev.reason != CodecRestrictionReason::LowPerformance
+    {
+        return ev.reason;
+    }
+    match ev.support {
+        CodecSupportState::Probing => CodecRestrictionReason::Probing,
+        CodecSupportState::Unsupported => CodecRestrictionReason::NoImplementation,
+        CodecSupportState::Supported => {
+            if !ev.has_candidate || ev.acceleration == CodecAccelerationEvidence::Software {
+                CodecRestrictionReason::NoImplementation
+            } else {
+                CodecRestrictionReason::UnknownCapability
+            }
+        }
+        CodecSupportState::Unknown => {
+            if !ev.has_candidate {
+                CodecRestrictionReason::NoImplementation
+            } else {
+                CodecRestrictionReason::UnknownCapability
+            }
+        }
+    }
+}
+
 /// 裁决单个编码格式的手动可用性、推荐状态与有限受限原因。
 pub fn evaluate_manual_codec(ctx: &ManualCodecContext<'_>, codec: Codec) -> ManualCodecDecision {
     let enc = find_evidence(ctx.host_encode_evidence, CodecDirection::Encode, codec);
@@ -145,15 +182,6 @@ pub fn evaluate_manual_codec(ctx: &ManualCodecContext<'_>, codec: Codec) -> Manu
         ResolutionTier::Fhd1080
     };
     let breaker_tripped = ctx.breaker.is_tripped(codec, tier);
-
-    let legacy_enc_hw = ctx
-        .host_legacy_encode_caps
-        .iter()
-        .any(|c| c.codec == codec && c.hardware);
-    let legacy_dec_hw = ctx
-        .client_legacy_decode_caps
-        .iter()
-        .any(|c| c.codec == codec && c.hardware);
 
     let base = ManualCodecDecision {
         codec,
@@ -190,28 +218,29 @@ pub fn evaluate_manual_codec(ctx: &ManualCodecContext<'_>, codec: Codec) -> Manu
         }
     }
 
-    // 3. 角色专属真实实现与候选存在性检查（仅看 Host 编码 + Client 解码）
-    if enc.support == CodecSupportState::Unsupported || !enc.has_candidate {
-        let reason = if enc.reason != CodecRestrictionReason::None {
-            enc.reason
-        } else if enc.support == CodecSupportState::Unsupported {
-            CodecRestrictionReason::NoImplementation
-        } else if enc.support == CodecSupportState::Probing {
-            CodecRestrictionReason::Probing
-        } else {
-            CodecRestrictionReason::UnknownCapability
-        };
-        return ManualCodecDecision { reason, ..base };
-    }
-    if dec.support == CodecSupportState::Unsupported || !dec.has_candidate {
-        let reason = if dec.reason != CodecRestrictionReason::None {
-            dec.reason
-        } else if dec.support == CodecSupportState::Unsupported {
-            CodecRestrictionReason::NoImplementation
-        } else if dec.support == CodecSupportState::Probing {
-            CodecRestrictionReason::Probing
-        } else {
-            CodecRestrictionReason::UnknownCapability
+    // 3. 严格双端硬件编解码检查：被控端必须支持硬编，控制端必须支持硬解；软件/未知/探测中/不支持一律禁止选中。
+    let enc_hw = is_hardware_evidence(&enc);
+    let dec_hw = is_hardware_evidence(&dec);
+    if !enc_hw || !dec_hw {
+        let reason = match (enc_hw, dec_hw) {
+            (false, true) => non_hardware_restriction_reason(&enc),
+            (true, false) => non_hardware_restriction_reason(&dec),
+            (false, false) => {
+                let enc_reason = non_hardware_restriction_reason(&enc);
+                let dec_reason = non_hardware_restriction_reason(&dec);
+                if enc_reason == CodecRestrictionReason::Probing
+                    || dec_reason == CodecRestrictionReason::Probing
+                {
+                    CodecRestrictionReason::Probing
+                } else if enc_reason == CodecRestrictionReason::NoImplementation
+                    || dec_reason == CodecRestrictionReason::NoImplementation
+                {
+                    CodecRestrictionReason::NoImplementation
+                } else {
+                    enc_reason
+                }
+            }
+            (true, true) => unreachable!(),
         };
         return ManualCodecDecision { reason, ..base };
     }
@@ -226,40 +255,23 @@ pub fn evaluate_manual_codec(ctx: &ManualCodecContext<'_>, codec: Codec) -> Manu
         };
     }
 
-    // 5. 允许手动尝试！计算自动推荐与风险提示原因（绝不因低分/探测中/历史熔断禁止手动选择）
-    let mut advisory = CodecRestrictionReason::None;
-    if breaker_tripped {
-        advisory = CodecRestrictionReason::RuntimeFailed;
-    } else if enc.support == CodecSupportState::Probing || dec.support == CodecSupportState::Probing
-    {
-        advisory = CodecRestrictionReason::Probing;
-    } else if enc.reason == CodecRestrictionReason::LowPerformance
-        || dec.reason == CodecRestrictionReason::LowPerformance
-    {
-        advisory = CodecRestrictionReason::LowPerformance;
-    } else if enc.support == CodecSupportState::Unknown || dec.support == CodecSupportState::Unknown
-    {
-        advisory = CodecRestrictionReason::UnknownCapability;
-    }
-
-    let recommended = !breaker_tripped
-        && enc.support == CodecSupportState::Supported
-        && dec.support == CodecSupportState::Supported
-        && enc.reason != CodecRestrictionReason::LowPerformance
-        && dec.reason != CodecRestrictionReason::LowPerformance
-        && legacy_enc_hw
-        && legacy_dec_hw;
+    // 5. 双端硬编+硬解且尺寸合法：允许选中（历史熔断仅作提示，不阻断手动重试；不再输出 LowPerformance）。
+    let advisory = if breaker_tripped {
+        CodecRestrictionReason::RuntimeFailed
+    } else {
+        CodecRestrictionReason::None
+    };
 
     ManualCodecDecision {
         allowed: true,
-        recommended,
+        recommended: !breaker_tripped,
         reason: advisory,
         can_retry: true,
         ..base
     }
 }
 
-/// 固定顺序（AV1、HEVC、H.264）产出三项手动裁决结果，保证全平台菜单展示一致。
+/// 固定优先级顺序（AV1 > HEVC > H.264）产出三项手动裁决结果，保证全平台基准序一致。
 pub fn evaluate_all_manual_codecs(ctx: &ManualCodecContext<'_>) -> [ManualCodecDecision; 3] {
     [
         evaluate_manual_codec(ctx, Codec::Av1),
@@ -268,10 +280,11 @@ pub fn evaluate_all_manual_codecs(ctx: &ManualCodecContext<'_>) -> [ManualCodecD
     ]
 }
 
-/// 构造本次手动切换的有序、去重、合法候选梯队：`[目标, 上一套可用配置(若仍合法), 其余合法格式...]`。
+/// 构造本次手动切换的有序、去重、合法硬件候选梯队：`[目标, 上一套可用配置(若仍合法), AV1, HEVC, H.264]`。
 ///
 /// 严格约束：
-/// - 仅包含通过 [`evaluate_manual_codec`] 校验的格式，绝不包含已知不可解码或无实现的格式；
+/// - 仅包含通过 [`evaluate_manual_codec`] 双端硬件校验的格式，绝不包含已知不支持硬编或硬解的格式；
+/// - 其余候选按 `AV1 > HEVC > H.264` 顺序排列；
 /// - 调用方可传入 `excluded` 列表（例如本次操作内已失败的格式）以防回环重试。
 pub fn build_manual_candidate_ladder(
     ctx: &ManualCodecContext<'_>,
@@ -292,8 +305,7 @@ pub fn build_manual_candidate_ladder(
     if let Some(prev) = previous_working {
         try_push(prev);
     }
-    // 兜底顺序按通用兼容性优先：H.264 → HEVC → AV1（不硬编码无条件 AV1→HEVC→H264）
-    for fallback in [Codec::H264, Codec::Hevc, Codec::Av1] {
+    for fallback in [Codec::Av1, Codec::Hevc, Codec::H264] {
         try_push(fallback);
     }
     out

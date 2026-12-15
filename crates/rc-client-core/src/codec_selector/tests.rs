@@ -97,6 +97,7 @@ fn asymmetric_m3_plus_selects_hevc_for_120fps_and_av1_for_60fps_office() {
     let breaker = CodecCircuitBreaker::new();
 
     // 1) 2560x1600@120fps（491.5M px/s）：超过 AV1 400M 预算但落入 HEVC 600M 甜点 -> 选 HEVC
+    // 1) 2560x1600@120fps 高刷 + 双方均支持 AV1/HEVC/H264 硬编硬解 -> 严格按 AV1 > HEVC > H.264 选 AV1
     let high_refresh = select_codec_plan(
         &host,
         &client,
@@ -113,11 +114,11 @@ fn asymmetric_m3_plus_selects_hevc_for_120fps_and_av1_for_60fps_office() {
         CodecSelectionPref::Auto,
         &breaker,
     );
-    assert_eq!(high_refresh.codec, Codec::Hevc);
-    assert_eq!(high_refresh.reason, CodecSelectReason::HighRefreshSweetSpot);
-    assert!(!high_refresh.fallback_ladder.is_empty());
+    assert_eq!(high_refresh.codec, Codec::Av1);
+    assert_eq!(high_refresh.reason, CodecSelectReason::AutoBalanced);
+    assert_eq!(high_refresh.fallback_ladder, vec![Codec::Hevc, Codec::H264]);
 
-    // 2) 2560x1440@60fps 办公文字清晰模式 -> 选 AV1(SCC) 并推荐静帧细化
+    // 2) 2560x1440@60fps 办公文字清晰模式 -> 同样选 AV1 且保留推荐静帧细化（画质模式与编解码顺序解耦）
     let office = select_codec_plan(
         &host,
         &client,
@@ -135,7 +136,7 @@ fn asymmetric_m3_plus_selects_hevc_for_120fps_and_av1_for_60fps_office() {
         &breaker,
     );
     assert_eq!(office.codec, Codec::Av1);
-    assert_eq!(office.reason, CodecSelectReason::OfficeClarityPreferred);
+    assert_eq!(office.reason, CodecSelectReason::AutoBalanced);
     assert!(office.refinement_recommended);
     assert_eq!(office.fallback_ladder, vec![Codec::Hevc, Codec::H264]);
 }
@@ -165,10 +166,7 @@ fn relay_and_weak_network_prefer_av1_scc_over_hevc_and_h264() {
         &breaker,
     );
     assert_eq!(relay_plan.codec, Codec::Av1);
-    assert_eq!(
-        relay_plan.reason,
-        CodecSelectReason::ConstrainedNetworkEfficiency
-    );
+    assert_eq!(relay_plan.reason, CodecSelectReason::AutoBalanced);
     assert_eq!(relay_plan.fallback_ladder, vec![Codec::Hevc, Codec::H264]);
 
     // 弱网（< 8 Mbps）且不含 AV1 时优先 HEVC > H264
@@ -215,8 +213,8 @@ fn resolution_5k_excludes_h264_exceeding_max_dimensions() {
         !plan_5k.fallback_ladder.contains(&Codec::H264),
         "5K 超出 H.264 4096×2304 上限，必须从候选与梯队中自动排除"
     );
-    assert_eq!(plan_5k.codec, Codec::Hevc);
-    assert_eq!(plan_5k.fallback_ladder, vec![Codec::Av1]);
+    assert_eq!(plan_5k.codec, Codec::Av1);
+    assert_eq!(plan_5k.fallback_ladder, vec![Codec::Hevc]);
 }
 
 #[test]
@@ -607,8 +605,8 @@ fn select_codec_plan_edge_cases_sw_after_hw_trip_8k_area_fallback_and_legacy_no_
     );
     assert_eq!(
         plan.codec,
-        Codec::Hevc,
-        "全部硬加熔断后必须能回退到未熔断的软件 HEVC"
+        Codec::H264,
+        "全部双端硬编/硬解候选熔断后必须统一兜底到 H.264 软编/软解，绝不选软件 HEVC"
     );
     assert_eq!(plan.reason, CodecSelectReason::CircuitBreakerFallback);
 
@@ -778,7 +776,7 @@ fn codec_selection_pref_wire_serde_preserved_and_negotiator_has_no_storm() {
     assert_eq!(p_office_1.codec, p_office_2.codec);
     assert_eq!(neg.codec_generation(), gen_before);
 
-    // 切换到 UltraLowLatency：选择低延迟编码器且不建议静帧细化
+    // 切换到 UltraLowLatency：仅关闭静帧细化，编解码顺序仍严格保持 AV1 > HEVC > H.264
     let p_ull = neg.on_client_media_caps(
         macos_m3_client_decode_caps(),
         None,
@@ -788,7 +786,7 @@ fn codec_selection_pref_wire_serde_preserved_and_negotiator_has_no_storm() {
         net,
     );
     assert!(!p_ull.refinement_recommended);
-    assert_ne!(p_ull.codec, Codec::Av1);
+    assert_eq!(p_ull.codec, Codec::Av1);
 
     // AV1 熔断后再次切回 OfficeClear：尊重熔断器回退到 HEVC，绝不重新选回已失败的 AV1 形成振荡风暴
     let _ = neg.on_encode_failure(Codec::Av1, "av1 failed", Codec::Hevc, target, net);

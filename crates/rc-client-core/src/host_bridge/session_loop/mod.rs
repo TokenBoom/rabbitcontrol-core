@@ -1,4 +1,5 @@
 mod bwe_ops;
+mod codec_choice_auto;
 mod codec_choice_ops;
 mod detached;
 mod display_ctrl_features;

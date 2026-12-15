@@ -21,6 +21,7 @@ mod adapters;
 mod classify;
 mod clipboard_gate;
 mod codec_choice_client;
+mod codec_choice_legacy;
 mod connect;
 mod diagnostics;
 mod display_ctrl;
