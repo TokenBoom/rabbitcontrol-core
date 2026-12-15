@@ -571,7 +571,11 @@ impl HostSession {
             ControlMessage::IdrRequest { reason } => {
                 const STATIC_WATCHDOG_SUPPRESS_US: u32 = 450_000;
                 const IN_FLIGHT_IDR_DEFER_MAX_US: u32 = 350_000;
-                self.idr_requests_received_total += 1;
+                let ridx = (reason as usize).min(2);
+                self.idr_requests_received_total =
+                    self.idr_requests_received_total.saturating_add(1);
+                self.idr_requests_received_by_reason[ridx] =
+                    self.idr_requests_received_by_reason[ridx].saturating_add(1);
                 let current_tx_dropped = self
                     .transport
                     .as_ref()
@@ -595,29 +599,56 @@ impl HostSession {
                     if idr_draining_in_pacer {
                         // 上一张巨型 IDR 仍在 Pacer 中积极排空：暂存请求待排空后再触发，
                         // 防止两张 300–400KB IDR 在 512 KiB Pacer 中迎头相撞引发 pacer_df 雪崩与 0fps。
+                        let rank = |r: crate::proto::IdrReason| -> u8 {
+                            match r {
+                                crate::proto::IdrReason::WatchdogStall => 0,
+                                crate::proto::IdrReason::DecoderNeedKeyframe => 1,
+                                crate::proto::IdrReason::ReconnectRecovery => 2,
+                            }
+                        };
                         self.deferred_idr_request = true;
+                        match self.deferred_idr_reason {
+                            Some(cur) if rank(cur) >= rank(reason) => {}
+                            _ => self.deferred_idr_reason = Some(reason),
+                        }
                     } else {
-                        self.idr_requests_forwarded_total += 1;
+                        let already_pending_watchdog = reason
+                            == crate::proto::IdrReason::WatchdogStall
+                            && self.pipeline.as_ref().is_some_and(|p| {
+                                !p.is_pre_encoded_passthrough() && p.is_idr_pending()
+                            });
+                        self.idr_requests_forwarded_total =
+                            self.idr_requests_forwarded_total.saturating_add(1);
+                        self.idr_requests_forwarded_by_reason[ridx] =
+                            self.idr_requests_forwarded_by_reason[ridx].saturating_add(1);
+                        if !already_pending_watchdog {
+                            self.idr_requests_armed_total =
+                                self.idr_requests_armed_total.saturating_add(1);
+                        }
                         if let Some(p) = self.pipeline.as_mut() {
                             p.request_idr();
                         }
                     }
-                } else if let Some(last_seq) = self.last_sent_frame_seq {
-                    // 静屏合法抑制：回发最近一次已发出帧序号的 `IdrAck`，让已完整收到该帧且未断链的控制端
-                    // 立即关闭 `WatchdogStall` 循环（消除静屏期每 150ms 重试风暴与恢复运动瞬间的多张无谓 IDR）；
-                    // 若控制端实际丢了该尾帧（`completed(last_seq)` 为空），控制端会自动进入 `AwaitFrame` 继续重试。
-                    let mut ack_buf = Vec::new();
-                    ControlMessage::IdrAck {
-                        frame_seq: last_seq,
-                    }
-                    .encode(&mut ack_buf);
-                    if let Some(t) = self.transport.as_mut() {
-                        match t.send_reliable(&ack_buf) {
-                            Ok(()) => self.pending_idr_ack = None,
-                            Err(e) if e.is_would_block() => {
-                                self.pending_idr_ack = Some(last_seq);
+                } else {
+                    self.idr_requests_suppressed_static_total =
+                        self.idr_requests_suppressed_static_total.saturating_add(1);
+                    if let Some(last_seq) = self.last_sent_frame_seq {
+                        // 静屏合法抑制：回发最近一次已发出帧序号的 `IdrAck`，让已完整收到该帧且未断链的控制端
+                        // 立即关闭 `WatchdogStall` 循环（消除静屏期每 150ms 重试风暴与恢复运动瞬间的多张无谓 IDR）；
+                        // 若控制端实际丢了该尾帧（`completed(last_seq)` 为空），控制端会自动进入 `AwaitFrame` 继续重试。
+                        let mut ack_buf = Vec::new();
+                        ControlMessage::IdrAck {
+                            frame_seq: last_seq,
+                        }
+                        .encode(&mut ack_buf);
+                        if let Some(t) = self.transport.as_mut() {
+                            match t.send_reliable(&ack_buf) {
+                                Ok(()) => self.pending_idr_ack = None,
+                                Err(e) if e.is_would_block() => {
+                                    self.pending_idr_ack = Some(last_seq);
+                                }
+                                Err(_) => {}
                             }
-                            Err(_) => {}
                         }
                     }
                 }

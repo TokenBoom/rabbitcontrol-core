@@ -96,6 +96,7 @@ impl HostSession {
         self.desktop_applied_bitrate_bps = None;
         self.last_idr_sent_at = None;
         self.deferred_idr_request = false;
+        self.deferred_idr_reason = None;
     }
 
     /// 按显式有序候选列表执行桌面管线受控重建（零隐式 `AV1→HEVC→H264` 二次梯队）。
@@ -297,6 +298,7 @@ impl HostSession {
                     }
                     self.last_applied_pacing_bps = pacing_bps;
                     self.deferred_idr_request = false;
+                    self.deferred_idr_reason = None;
                     self.last_idr_sent_at = None;
 
                     // 延迟首次建流从 Pending 切入真实主机时钟零点时，无条件重锚刷新基准、看门狗与剪贴板纪元，

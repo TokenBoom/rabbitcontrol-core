@@ -142,11 +142,11 @@ impl SessionLoopCtx<'_> {
                 .still_window_sent_dgrams
                 .saturating_add(r.datagrams_sent as u64);
         }
-        let cur_idr_requests = self.host.idr_requests_forwarded();
+        let cur_idr_requests = self.host.idr_requests_armed();
         if cur_idr_requests != self.still_last_idr_requests {
             self.still_last_idr_requests = cur_idr_requests;
-            // 仅在真正下发编码管线生成关键帧时抢占清空待发静止补帧并暂停 500ms
-            //（静屏合法抑制的 500ms `WatchdogStall` 探活不递增此计数，杜绝误打断静止补帧）。
+            // 仅在真正将管线首次武装为待编关键帧时抢占清空待发静止补帧并暂停 500ms
+            //（静屏合法抑制与已在途重复 `WatchdogStall` 不递增此计数，杜绝误打断静止补帧）。
             self.still_refine.on_input_event_at(now_ms);
             self.still_snapshot_retry_after = None;
             self.still_idr_pause_until = Some(Instant::now() + Duration::from_millis(500));

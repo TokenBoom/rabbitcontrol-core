@@ -174,6 +174,10 @@ pub struct ClientSession {
     /// 忽略的条数（先到的生效；对端行为异常可观测）。
     bye_conflicts_dropped: u64,
     idr_requests_total: u64,
+    /// 按原因分桶的已实际发出 `IdrRequest` 条数（下标 = `IdrReason as usize`）。
+    idr_requests_by_reason: [u64; 3],
+    /// 历次重建/重置旧 `IdrController` 累计的重试次数（保证 `idr_retries()` 单调不减）。
+    prev_idr_retries: u64,
     datagrams_pushed_total: usize,
     // ── T18：观测（报告 SessionObservations 的数据源）──
     /// 已发出的关键批序号（下一批的号；与 host 的 InputAck 计数同口径，
@@ -229,6 +233,9 @@ pub struct ClientSession {
     watchdog: StallWatchdog,
     /// T16：IdrRequest 去抖 / IdrAck 关联确认 / 超时复核。
     idr: IdrController,
+    /// 已由对端 `IdrAck(seq)` 静态抑制确认一致的尾帧 `(seq, confirmed_at_us)`：
+    /// 在无新帧、无残帧、无本地输入且未满 2 s 重探窗口前，跳过对同一尾帧的 500 ms 重复探测。
+    confirmed_static_tail: Option<(rc_types::FrameSeq, u32)>,
     // ── T17：断线重连（Reconnecting / 指数退避 / 强制 IDR / 饱和刷新重建）──
     /// 重连要复用的端点（真网络构造时留存，坑 7：endpoint 被 drop 则
     /// 连接上下文全失；`with_parts` 模式为 None，测试经 connect 工厂注入）。
@@ -537,6 +544,8 @@ impl ClientSession {
             input_capture_errors_total: 0,
             bye_conflicts_dropped: 0,
             idr_requests_total: 0,
+            idr_requests_by_reason: [0; 3],
+            prev_idr_retries: 0,
             key_batch_seq_next: 0,
             pending_input_acks: std::collections::VecDeque::new(),
             input_one_way_samples: Vec::new(),
@@ -562,6 +571,7 @@ impl ClientSession {
             tracker: DeliveryTracker::new(),
             watchdog: StallWatchdog::new(DEFAULT_STALL_US),
             idr: IdrController::new(IdrControllerConfig::default()),
+            confirmed_static_tail: None,
             retained_endpoint: None,
             reconnect: ReconnectConfig::default(),
             backoff: Backoff::new(

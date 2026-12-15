@@ -86,6 +86,7 @@ impl ClientSession {
                     let len = shard.bytes.len();
                     *sent_bytes += len;
                     self.input_bytes_total += u64::try_from(len).unwrap_or(u64::MAX);
+                    self.confirmed_static_tail = None;
                     if let Some(wid) = shard.target_window_after {
                         self.last_sent_target_window = wid;
                     }
@@ -254,12 +255,18 @@ impl ClientSession {
             let _ = self.flush_pending_urgent_tx_counting(&mut sent);
             if !self.pending_urgent_tx.is_empty() {
                 // 待发分片尚未排空：本拍跳过 self.input.poll(now)，让新输入继续在 InputBatcher 中合并保序。
+                if sent > 0 {
+                    self.confirmed_static_tail = None;
+                }
                 return sent;
             }
         }
 
         let batch = self.input.poll(now);
         if batch.is_empty() {
+            if sent > 0 {
+                self.confirmed_static_tail = None;
+            }
             return sent;
         }
 
@@ -308,6 +315,10 @@ impl ClientSession {
                     break;
                 }
             }
+        }
+        if sent > 0 {
+            // 本地已向远端发出新键鼠输入：立即撤销静屏退避，保持 500 ms 快速响应画面停滞。
+            self.confirmed_static_tail = None;
         }
         sent
     }
@@ -701,22 +712,32 @@ impl ClientSession {
             // T16（0x04）：IdrAck → IdrController 关联确认（帧先到或静屏尾帧确认一致时立即
             // 闭环；否则转等该 IDR 帧完整到达）。
             ControlMessage::IdrAck { frame_seq } => {
-                // 仅当无在途残帧、解码管线未等关键帧、且最近收齐的尾帧恰好是该非 IDR `frame_seq` 时
-                // 才按静屏尾帧一致直接闭环（真恢复 IDR 仍须等本地解码完成后由 `last_completed_idr` 闭环）。
-                let static_tail_completed = self.tracker.in_flight() == 0
-                    && !self
-                        .pipeline
-                        .as_ref()
-                        .is_some_and(rc_pipeline::ControllerPipeline::is_waiting_for_keyframe)
+                // 仅当控制端确实完整收到过 `frame_seq` 本身、无在途残帧、解码管线未等关键帧、
+                // 且其后若有抢跑新帧均严格连续无空洞时，才按静屏尾帧一致闭环；
+                // 若 `frame_seq` 本身是 IDR，则额外要求已在本地完成解码（`has_decoded_idr`），
+                // 防止真恢复 IDR 尚未解完或全帧丢失被后续 P 帧误闭环。
+                let ack_seq = FrameSeq(frame_seq);
+                let allow_seq_fallback = self.window_streams.is_empty();
+                let static_tail_completed = !self
+                    .pipeline
+                    .as_ref()
+                    .is_some_and(rc_pipeline::ControllerPipeline::is_waiting_for_keyframe)
+                    && self
+                        .tracker
+                        .verify_contiguous_tail_from(ack_seq, allow_seq_fallback)
+                        .is_some_and(|ack_is_idr| !ack_is_idr || self.idr.has_decoded_idr(ack_seq));
+                let now_us = (self.clock)();
+                let confirmed_static =
+                    self.idr
+                        .on_ack_with_delivery(ack_seq, now_us, static_tail_completed);
+                if confirmed_static
                     && self
                         .tracker
                         .last_complete()
-                        .is_some_and(|f| f.seq == FrameSeq(frame_seq) && !f.is_idr);
-                self.idr.on_ack_with_delivery(
-                    FrameSeq(frame_seq),
-                    (self.clock)(),
-                    static_tail_completed,
-                );
+                        .is_some_and(|f| f.seq == ack_seq)
+                {
+                    self.confirmed_static_tail = Some((ack_seq, now_us));
+                }
                 Ok(ControlFlow::Handled)
             }
             // T18（0x0A）：InputAck → 输入单向延迟采样。换算：host 注入完成

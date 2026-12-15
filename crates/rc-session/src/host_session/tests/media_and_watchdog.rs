@@ -1400,3 +1400,105 @@ fn fallback_from_5k_hevc_to_h264_clamps_resolution_and_updates_negotiated() {
     drop(calls);
     host.close(ByeReason::Normal).expect("close");
 }
+
+#[test]
+fn host_dedups_pending_watchdog_idr_forwarding_and_tracks_reason_buckets() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct GatedCapture {
+        inner: Box<dyn CaptureBackend>,
+        emit: Arc<AtomicBool>,
+        clock: SessionClock,
+    }
+
+    impl CaptureBackend for GatedCapture {
+        fn next_frame(&mut self, timeout: Duration) -> Result<Option<rc_capture::CapturedFrame>> {
+            if !self.emit.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            let mut frame = self.inner.next_frame(timeout)?;
+            if let Some(ref mut f) = frame {
+                f.timestamp = rc_types::Timestamp((self.clock)());
+            }
+            Ok(frame)
+        }
+        fn poll_invalidation(&mut self) -> Option<rc_capture::InvalidationReason> {
+            self.inner.poll_invalidation()
+        }
+        fn rebuild(&mut self) -> Result<()> {
+            self.inner.rebuild()
+        }
+        fn display_info(&self) -> DisplayInfo {
+            self.inner.display_info()
+        }
+    }
+
+    let (now, clock) = mutable_clock();
+    let emit = Arc::new(AtomicBool::new(true));
+    let (inj, _) = RecordingInjector::new();
+    let mut mock = MockTransport::new();
+    mock.deliver_reliable(&hello_msg(caps(), proto::AuthMethod::None));
+    let mut handle = mock.clone();
+    let capture = GatedCapture {
+        inner: fake_capture(FakeContent::Dynamic),
+        emit: Arc::clone(&emit),
+        clock: Arc::clone(&clock),
+    };
+    let mut host = HostSession::with_parts(
+        host_cfg(Box::new(inj)),
+        Box::new(mock),
+        Box::new(capture),
+        fake_encoder(),
+        clock,
+    )
+    .expect("with_parts");
+    host.handshake().expect("handshake");
+
+    // 产出首帧 IDR 与 1 帧 P 帧，随后静屏。
+    drive_until_datagram(&mut host, &handle, 400);
+    drive_until_datagram(&mut host, &handle, 400);
+    emit.store(false, Ordering::Release);
+
+    // 1) 在 < 450ms 内连续收到 3 次 WatchdogStall（模拟对端 10Hz 重试）：
+    //    全部计入 rx/fwd[Watchdog]（保持既有转发契约），但仅首次武装递增 idr_requests_armed（防重复打断补丁）。
+    for t in [100_000u64, 200_000, 300_000] {
+        *now.lock().unwrap() = t;
+        handle.deliver_reliable(&ControlMessage::IdrRequest {
+            reason: proto::IdrReason::WatchdogStall,
+        });
+        host.tick(Duration::ZERO).expect("tick pending watchdog");
+    }
+    assert_eq!(host.idr_requests_received(), 3);
+    assert_eq!(host.idr_requests_received_by_reason(), [0, 3, 0]);
+    assert_eq!(host.idr_requests_forwarded(), 3);
+    assert_eq!(host.idr_requests_forwarded_by_reason(), [0, 3, 0]);
+    assert_eq!(host.idr_requests_armed(), 1);
+    assert_eq!(host.idr_requests_suppressed_static(), 0);
+
+    // 2) 放行 1 帧消费 pending IDR，再静屏 >= 450ms 收到 WatchdogStall：计入 suppressed_static。
+    emit.store(true, Ordering::Release);
+    drive_until_datagram(&mut host, &handle, 400);
+    emit.store(false, Ordering::Release);
+    *now.lock().unwrap() = 800_000;
+    handle.deliver_reliable(&ControlMessage::IdrRequest {
+        reason: proto::IdrReason::WatchdogStall,
+    });
+    host.tick(Duration::ZERO).expect("tick suppressed watchdog");
+    assert_eq!(host.idr_requests_received(), 4);
+    assert_eq!(host.idr_requests_received_by_reason(), [0, 4, 0]);
+    assert_eq!(host.idr_requests_forwarded(), 3);
+    assert_eq!(host.idr_requests_armed(), 1);
+    assert_eq!(host.idr_requests_suppressed_static(), 1);
+
+    // 3) 收到 DecoderNeedKeyframe：独立计入 d 桶且立即武装转发。
+    *now.lock().unwrap() = 810_000;
+    handle.deliver_reliable(&ControlMessage::IdrRequest {
+        reason: proto::IdrReason::DecoderNeedKeyframe,
+    });
+    host.tick(Duration::ZERO).expect("tick decoder keyframe");
+    assert_eq!(host.idr_requests_received_by_reason(), [1, 4, 0]);
+    assert_eq!(host.idr_requests_forwarded_by_reason(), [1, 3, 0]);
+    assert_eq!(host.idr_requests_armed(), 2);
+
+    host.close(ByeReason::Normal).expect("close");
+}

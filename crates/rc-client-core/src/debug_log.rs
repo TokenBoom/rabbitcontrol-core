@@ -421,8 +421,14 @@ pub struct HostDebugSample {
     pub tx: TransportTxDiag,
     /// 累计收到 `IdrRequest` 条数。
     pub idr_req_rx: u64,
+    /// 按原因分桶的累计收到 `IdrRequest`（`[Decoder, Watchdog, Reconnect]`）。
+    pub idr_req_rx_by_reason: [u64; 3],
     /// 累计实际转发编码器的 `IdrRequest` 条数。
     pub idr_req_fwd: u64,
+    /// 按原因分桶的累计实际转发 `IdrRequest`（`[Decoder, Watchdog, Reconnect]`）。
+    pub idr_req_fwd_by_reason: [u64; 3],
+    /// 累计静屏合法抑制的 `WatchdogStall` 条数。
+    pub idr_req_suppressed: u64,
     /// 当前目标编码码率（bps）。
     pub bitrate_bps: u32,
     /// 自适应 FEC 是否生效。
@@ -446,7 +452,10 @@ pub struct HostDebugTracker {
     prev_pipe: Option<HostPipelineDiagSnapshot>,
     prev_tx: Option<TransportTxDiag>,
     prev_idr_req_rx: u64,
+    prev_idr_req_rx_by_reason: [u64; 3],
     prev_idr_req_fwd: u64,
+    prev_idr_req_fwd_by_reason: [u64; 3],
+    prev_idr_req_suppressed: u64,
     window_pacer_q_max: usize,
 }
 
@@ -462,7 +471,10 @@ impl HostDebugTracker {
         self.prev_pipe = None;
         self.prev_tx = None;
         self.prev_idr_req_rx = 0;
+        self.prev_idr_req_rx_by_reason = [0; 3];
         self.prev_idr_req_fwd = 0;
+        self.prev_idr_req_fwd_by_reason = [0; 3];
+        self.prev_idr_req_suppressed = 0;
         self.window_pacer_q_max = 0;
     }
 
@@ -494,7 +506,10 @@ impl HostDebugTracker {
             self.prev_pipe = Some(sample.pipe);
             self.prev_tx = Some(sample.tx);
             self.prev_idr_req_rx = sample.idr_req_rx;
+            self.prev_idr_req_rx_by_reason = sample.idr_req_rx_by_reason;
             self.prev_idr_req_fwd = sample.idr_req_fwd;
+            self.prev_idr_req_fwd_by_reason = sample.idr_req_fwd_by_reason;
+            self.prev_idr_req_suppressed = sample.idr_req_suppressed;
             return None;
         };
 
@@ -552,16 +567,44 @@ impl HostDebugTracker {
         let d_quic_sent = counter_delta(sample.tx.quic_sent_packets, pt.quic_sent_packets);
         let d_quic_lost = counter_delta(sample.tx.quic_lost_packets, pt.quic_lost_packets);
         let d_idr_rx = counter_delta(sample.idr_req_rx, self.prev_idr_req_rx);
+        let d_idr_rx_d = counter_delta(
+            sample.idr_req_rx_by_reason[0],
+            self.prev_idr_req_rx_by_reason[0],
+        );
+        let d_idr_rx_w = counter_delta(
+            sample.idr_req_rx_by_reason[1],
+            self.prev_idr_req_rx_by_reason[1],
+        );
+        let d_idr_rx_r = counter_delta(
+            sample.idr_req_rx_by_reason[2],
+            self.prev_idr_req_rx_by_reason[2],
+        );
         let d_idr_fwd = counter_delta(sample.idr_req_fwd, self.prev_idr_req_fwd);
+        let d_idr_fwd_d = counter_delta(
+            sample.idr_req_fwd_by_reason[0],
+            self.prev_idr_req_fwd_by_reason[0],
+        );
+        let d_idr_fwd_w = counter_delta(
+            sample.idr_req_fwd_by_reason[1],
+            self.prev_idr_req_fwd_by_reason[1],
+        );
+        let d_idr_fwd_r = counter_delta(
+            sample.idr_req_fwd_by_reason[2],
+            self.prev_idr_req_fwd_by_reason[2],
+        );
+        let d_idr_sup = counter_delta(sample.idr_req_suppressed, self.prev_idr_req_suppressed);
 
         self.prev_pipe = Some(sample.pipe);
         self.prev_tx = Some(sample.tx);
         self.prev_idr_req_rx = sample.idr_req_rx;
+        self.prev_idr_req_rx_by_reason = sample.idr_req_rx_by_reason;
         self.prev_idr_req_fwd = sample.idr_req_fwd;
+        self.prev_idr_req_fwd_by_reason = sample.idr_req_fwd_by_reason;
+        self.prev_idr_req_suppressed = sample.idr_req_suppressed;
 
         let enc_mbps = (d_enc_bytes as f64) * 8.0 / (dt_ms as f64 * 1000.0);
         let line = format!(
-            "{} [1S HOST] dt={}ms path={} res={}x{}@{} sck_cb={} sck_nc={} sck_ed={} sck_ovw={} sck_deliv={} cap_ovw={} tx_bp={} sch_rep={} sch_stale={} sch_bud={} enc_in={} enc_rej={} enc_ok={} enc_post={} enc_err={} inflight={} enc_mbps={:.2} enc_max_kb={:.1} idr_s={} idr_rx={}/{} pacer_df={} pacer_dp={} pq_max_kb={:.1} q_bp={} q_tx={}/{} cwnd_kb={} rtt={:.1}ms br={}k pace={}k fec={}({:.2}%)",
+            "{} [1S HOST] dt={}ms path={} res={}x{}@{} sck_cb={} sck_nc={} sck_ed={} sck_ovw={} sck_deliv={} cap_ovw={} tx_bp={} sch_rep={} sch_stale={} sch_bud={} enc_in={} enc_rej={} enc_ok={} enc_post={} enc_err={} inflight={} enc_mbps={:.2} enc_max_kb={:.1} idr_s={} idr_rx={}/{}(d={}/{},w={}/{},r={}/{},sup={}) pacer_df={} pacer_dp={} pq_max_kb={:.1} q_bp={} q_tx={}/{} cwnd_kb={} rtt={:.1}ms br={}k pace={}k fec={}({:.2}%)",
             format_wall_clock_now(),
             dt_ms,
             sample.path_label,
@@ -589,6 +632,13 @@ impl HostDebugTracker {
             d_idr_sent,
             d_idr_rx,
             d_idr_fwd,
+            d_idr_rx_d,
+            d_idr_fwd_d,
+            d_idr_rx_w,
+            d_idr_fwd_w,
+            d_idr_rx_r,
+            d_idr_fwd_r,
+            d_idr_sup,
             d_pacer_df,
             d_pacer_dp,
             pacer_q_max as f64 / 1024.0,
@@ -616,6 +666,12 @@ pub struct ClientDebugSample<'a> {
     pub rx: TransportRxDiag,
     /// 累计发出的 `IdrRequest` 条数。
     pub idr_req_sent: u64,
+    /// 按原因分桶的累计发出 `IdrRequest`（`[Decoder, Watchdog, Reconnect]`）。
+    pub idr_req_by_reason: [u64; 3],
+    /// 累计 `IdrController` 重试次数。
+    pub idr_retries: u64,
+    /// 累计停滞看门狗触发次数。
+    pub watchdog_fires: u64,
     /// 当前 HUD FPS 读数。
     pub hud_fps: f32,
     /// 当前 HUD 接收码率（kbps）。
@@ -645,6 +701,9 @@ pub struct ClientDebugTracker {
     prev_pipe: Option<ControllerDiagSnapshot>,
     prev_rx: Option<TransportRxDiag>,
     prev_idr_req_sent: u64,
+    prev_idr_req_by_reason: [u64; 3],
+    prev_idr_retries: u64,
+    prev_watchdog_fires: u64,
 }
 
 impl ClientDebugTracker {
@@ -659,6 +718,9 @@ impl ClientDebugTracker {
         self.prev_pipe = None;
         self.prev_rx = None;
         self.prev_idr_req_sent = 0;
+        self.prev_idr_req_by_reason = [0; 3];
+        self.prev_idr_retries = 0;
+        self.prev_watchdog_fires = 0;
     }
 
     /// 检查是否到达 1 秒输出窗口；未开启或未到期时立即返回 `false`。
@@ -678,6 +740,9 @@ impl ClientDebugTracker {
             self.prev_pipe = Some(sample.pipe);
             self.prev_rx = Some(sample.rx);
             self.prev_idr_req_sent = sample.idr_req_sent;
+            self.prev_idr_req_by_reason = sample.idr_req_by_reason;
+            self.prev_idr_retries = sample.idr_retries;
+            self.prev_watchdog_fires = sample.watchdog_fires;
             return None;
         };
 
@@ -693,6 +758,14 @@ impl ClientDebugTracker {
         let d_late_ev = counter_delta(sample.pipe.late_evicted_pkts, pp.late_evicted_pkts);
         let d_idr_rx = counter_delta(sample.pipe.idr_delivered, pp.idr_delivered);
         let d_idr_req = counter_delta(sample.idr_req_sent, self.prev_idr_req_sent);
+        let d_idr_req_d =
+            counter_delta(sample.idr_req_by_reason[0], self.prev_idr_req_by_reason[0]);
+        let d_idr_req_w =
+            counter_delta(sample.idr_req_by_reason[1], self.prev_idr_req_by_reason[1]);
+        let d_idr_req_r =
+            counter_delta(sample.idr_req_by_reason[2], self.prev_idr_req_by_reason[2]);
+        let d_idr_ret = counter_delta(sample.idr_retries, self.prev_idr_retries);
+        let d_wd = counter_delta(sample.watchdog_fires, self.prev_watchdog_fires);
         let d_chain_drop = counter_delta(
             sample.pipe.chain_broken_dropped_p,
             pp.chain_broken_dropped_p,
@@ -717,10 +790,13 @@ impl ClientDebugTracker {
         self.prev_pipe = Some(sample.pipe);
         self.prev_rx = Some(sample.rx);
         self.prev_idr_req_sent = sample.idr_req_sent;
+        self.prev_idr_req_by_reason = sample.idr_req_by_reason;
+        self.prev_idr_retries = sample.idr_retries;
+        self.prev_watchdog_fires = sample.watchdog_fires;
 
         let rx_mbps = (d_bytes as f64) * 8.0 / (dt_ms as f64 * 1000.0);
         let line = format!(
-            "{} [1S CLIENT] dt={}ms path={} res={}x{}@{} hud_fps={:.0} disp={} m_pres={} m_sup={} m_nodraw={} rx_mbps={:.2} hud_mbps={:.2} arr={} nk_part={} nk_hole={}({}f) hud_loss={:.2}% fec={} ev_cap={} ev_stale={} late_ev={} broken_ms={} broken_p={} q_drop={} idr_req={} idr_rx={} err={} rtt={:.1}ms frm={:.1}ms bwe={}k",
+            "{} [1S CLIENT] dt={}ms path={} res={}x{}@{} hud_fps={:.0} disp={} m_pres={} m_sup={} m_nodraw={} rx_mbps={:.2} hud_mbps={:.2} arr={} nk_part={} nk_hole={}({}f) hud_loss={:.2}% fec={} ev_cap={} ev_stale={} late_ev={} broken_ms={} broken_p={} q_drop={} idr_req={}(d={},w={},r={},ret={},wd={}) idr_rx={} err={} rtt={:.1}ms frm={:.1}ms bwe={}k",
             format_wall_clock_now(),
             dt_ms,
             sample.path_label,
@@ -747,6 +823,11 @@ impl ClientDebugTracker {
             d_chain_drop,
             d_q_drop,
             d_idr_req,
+            d_idr_req_d,
+            d_idr_req_w,
+            d_idr_req_r,
+            d_idr_ret,
+            d_wd,
             d_idr_rx,
             d_err,
             sample.rtt_ms,

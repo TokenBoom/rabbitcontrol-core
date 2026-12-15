@@ -132,6 +132,7 @@ impl HostSession {
         self.desktop_applied_bitrate_bps = None;
         self.pending_initial_pipeline = false;
         self.deferred_idr_request = false;
+        self.deferred_idr_reason = None;
         self.last_idr_sent_at = None;
         if self.pipeline.is_some() {
             let used_shared = self
@@ -285,6 +286,7 @@ impl HostSession {
         }
         self.last_applied_pacing_bps = pacing_bps;
         self.deferred_idr_request = false;
+        self.deferred_idr_reason = None;
         self.last_idr_sent_at = None;
         let was_initial_pending = self.pending_initial_pipeline && self.pipeline.is_none();
         let now = (self.clock)();
@@ -644,6 +646,7 @@ impl HostSession {
         }
         self.last_applied_pacing_bps = pacing_bps;
         self.deferred_idr_request = false;
+        self.deferred_idr_reason = None;
         self.last_idr_sent_at = None;
 
         // 延迟首次建流从 Pending 时钟切入真实主机时钟零点时，无条件重锚刷新基准与失活看门狗，

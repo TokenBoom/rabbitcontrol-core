@@ -14,7 +14,7 @@ use super::{
 use crate::auth::{ClientAuthAction, ClientAuthenticator};
 use crate::proto::{self, AuthStatus, ByeReason, ControlMessage, Hello, IdrReason};
 use crate::reconnect::{Backoff, ReconnectConfig, ReconnectStats};
-use crate::watchdog::{DeliveryTracker, IdrController, IdrControllerConfig};
+use crate::watchdog::DeliveryTracker;
 use crate::{SessionState, StopReason};
 
 /// run 循环的常规 poll 预算（坑 2：网络等待不饿死管线）。
@@ -397,7 +397,7 @@ impl ClientSession {
                     // 由下拍 tick 优先补发，严禁误杀会话（Blocker-3）。
                     self.clear_pending_critical_controls();
                     self.clear_input_backpressure();
-                    self.idr = IdrController::new(IdrControllerConfig::default());
+                    self.reset_idr_controller();
                     match self.send_idr_request(IdrReason::ReconnectRecovery) {
                         Ok(()) => {}
                         Err(e) if e.is_would_block() => {
@@ -416,6 +416,7 @@ impl ClientSession {
                     } else {
                         u32::try_from(now_us).unwrap_or(u32::MAX)
                     };
+                    self.confirmed_static_tail = None;
                     self.watchdog.arm(media_now);
                     self.state = SessionState::Streaming;
                     self.reconnect_phase = ReconnectPhase::Idle;
@@ -575,12 +576,13 @@ impl ClientSession {
                         self.bw_probe_started = false;
                         self.manual_bitrate_cap = None;
                         self.tracker = DeliveryTracker::new(); // FrameSeq 重启，旧水位作废
-                        self.idr = IdrController::new(IdrControllerConfig::default());
+                        self.reset_idr_controller();
                         let media_now = if self.clock64.is_some() {
                             (self.clock)()
                         } else {
                             u32::try_from(now_us).unwrap_or(u32::MAX)
                         };
+                        self.confirmed_static_tail = None;
                         self.watchdog.arm(media_now);
                         self.refresh_pending = false;
                         self.backoff.reset();

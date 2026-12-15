@@ -201,6 +201,7 @@ impl HostSession {
         self.last_applied_tail_drop_non_idr = None;
         self.last_idr_sent_at = None;
         self.deferred_idr_request = false;
+        self.deferred_idr_reason = None;
         self.bw_probe_pacing_boost = false;
         self.stream_b_target_window = 0;
         self.pending_window_idr_acks.clear();
@@ -571,6 +572,7 @@ impl HostSession {
             self.last_applied_tail_drop_non_idr = None;
             self.last_idr_sent_at = None;
             self.deferred_idr_request = false;
+            self.deferred_idr_reason = None;
             self.bw_probe_pacing_boost = false;
         } else {
             // H1：未命中（含密码启用时的 resume 拒绝）绝不在全新 Hello 通过鉴权
@@ -652,6 +654,7 @@ impl HostSession {
         self.last_applied_tail_drop_non_idr = None;
         self.last_idr_sent_at = None;
         self.deferred_idr_request = false;
+        self.deferred_idr_reason = None;
         self.bw_probe_pacing_boost = false;
         self.stream_b_target_window = 0;
         self.pending_window_idr_acks.clear();
@@ -788,6 +791,7 @@ impl HostSession {
         self.last_applied_tail_drop_non_idr = None;
         self.last_idr_sent_at = None;
         self.deferred_idr_request = false;
+        self.deferred_idr_reason = None;
         self.bw_probe_pacing_boost = false;
         self.closed_reason = Some(reason);
         self.state = SessionState::Closed;

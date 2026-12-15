@@ -1160,3 +1160,109 @@ fn client_on_transport_path_switched_clears_stale_probe_rtt_window() {
 
     client.close(ByeReason::Normal).expect("close");
 }
+
+#[test]
+fn client_static_tail_ack_backs_off_reprobe_to_2s_and_closes_raced_p_frame() {
+    let (clock, now) = mutable_clock();
+    let mut mock = MockTransport::new();
+    mock.deliver_reliable(&welcome_msg(7, req(), proto::AuthStatus::Ok));
+    let mut handle = mock.clone();
+    let mut client = ClientSession::with_parts(
+        cfg(vec![]),
+        Box::new(mock),
+        fake_decoder(0),
+        fake_renderer(),
+        clock,
+    )
+    .expect("with_parts");
+    client.handshake().expect("handshake");
+
+    // 1) 送入首帧 IDR(1) 与 P(2)，携带连续 wire_seq（0 -> 1）。
+    let push_frame = |handle: &mut MockTransport, seq: u64, kind: FrameKind, ws: u16, ts: u32| {
+        let mut flags = rc_proto::HeaderFlags::empty();
+        flags.set(rc_proto::HeaderFlags::HAS_WIRE_SEQ);
+        let dgs = rc_proto::split_frame_with_wire_seq_and_stream(
+            FrameSeq(seq),
+            kind,
+            flags,
+            rc_proto::DESKTOP_STREAM_ID,
+            Timestamp(ts),
+            Timestamp(ts),
+            0,
+            Some(ws),
+            &[0xAB; 64],
+            MAX_PAYLOAD,
+        );
+        for d in dgs {
+            handle.deliver(NetEvent::Datagram(d));
+        }
+    };
+    *now.lock().unwrap() = 10_000;
+    push_frame(&mut handle, 1, FrameKind::Idr, 0, 10_000);
+    push_frame(&mut handle, 2, FrameKind::P, 1, 10_000);
+    client
+        .tick(Duration::ZERO, std::time::Instant::now())
+        .expect("tick initial frames");
+    assert_eq!(client.idr_requests_sent(), 0);
+
+    // 2) 静屏 > 500ms：首轮准时触发 WatchdogStall。
+    *now.lock().unwrap() = 520_000;
+    client
+        .tick(Duration::ZERO, std::time::Instant::now())
+        .expect("tick first watchdog");
+    assert_eq!(client.idr_requests_sent(), 1);
+    assert_eq!(client.idr_requests_sent_by_reason(), [0, 1, 0]);
+
+    // 3) 对端静屏抑制回发 IdrAck(2)：闭环并进入 2 s 同尾帧退避。
+    *now.lock().unwrap() = 530_000;
+    handle.deliver_reliable(&ControlMessage::IdrAck { frame_seq: 2 });
+    client
+        .tick(Duration::ZERO, std::time::Instant::now())
+        .expect("tick static tail ack");
+    assert_eq!(client.idr_acks_received(), 1);
+
+    // 4) 在确认后 < 2 s 内（1.05s / 1.60s / 2.40s）即使跨过多个 500ms 窗口，不再对同一尾帧 2 重复发请求。
+    for t in [1_050_000u32, 1_600_000, 2_400_000] {
+        *now.lock().unwrap() = t;
+        client
+            .tick(Duration::ZERO, std::time::Instant::now())
+            .expect("tick inside 2s backoff");
+    }
+    assert_eq!(
+        client.idr_requests_sent(),
+        1,
+        "同尾帧静屏确认后 2 s 内不得重复触发 WatchdogStall"
+    );
+
+    // 5) 满 2 s 后（>= 2_530_000）恢复一次尾帧重探（绝不无限锁存）。
+    *now.lock().unwrap() = 2_950_000;
+    client
+        .tick(Duration::ZERO, std::time::Instant::now())
+        .expect("tick after 2s backoff");
+    assert_eq!(client.idr_requests_sent(), 2);
+
+    // 6) 在 IdrAck(2) 抵达之前，光标新 P 帧(3, wire_seq=2) 抢先抵达，随后 IdrAck(2) 抵达：
+    //    verify_contiguous_tail_from(2) 放行闭环，不会误进 AwaitFrame(2) 超时重发！
+    *now.lock().unwrap() = 2_960_000;
+    push_frame(&mut handle, 3, FrameKind::P, 2, 2_960_000);
+    client
+        .tick(Duration::ZERO, std::time::Instant::now())
+        .expect("tick raced p3");
+    *now.lock().unwrap() = 2_970_000;
+    handle.deliver_reliable(&ControlMessage::IdrAck { frame_seq: 2 });
+    client
+        .tick(Duration::ZERO, std::time::Instant::now())
+        .expect("tick late static ack2");
+    assert_eq!(client.idr_acks_received(), 2);
+    *now.lock().unwrap() = 3_200_000;
+    client
+        .tick(Duration::ZERO, std::time::Instant::now())
+        .expect("tick no retry after raced ack2");
+    assert_eq!(
+        client.idr_requests_sent(),
+        2,
+        "抢跑连续 P 帧 + 静屏尾帧 IdrAck(2) 必须直接闭环，绝不超时重发"
+    );
+
+    client.close(ByeReason::Normal).expect("close");
+}

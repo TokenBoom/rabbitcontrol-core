@@ -738,6 +738,7 @@ impl HostSession {
         self.desktop_applied_bitrate_bps = None;
         self.last_idr_sent_at = None;
         self.deferred_idr_request = false;
+        self.deferred_idr_reason = None;
         // H6：新会话落成重置剪贴板纪元态（避免跨纪元时钟归零卡死节流窗口）。
         self.reset_clipboard_epoch();
         self.clear_pending_critical_controls();

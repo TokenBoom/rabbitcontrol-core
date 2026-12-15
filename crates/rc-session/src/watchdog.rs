@@ -81,6 +81,8 @@ struct Partial {
     received: u16,
     /// 是否 IDR。
     is_idr: bool,
+    /// 本流单调 `wire_seq`（旧端不带标志位时为 `None`）。
+    wire_seq: Option<u16>,
     /// 首个分片到达时刻（注入时钟；gc 判超时用）。
     first_seen_us: u32,
     /// 按 packet_idx 标记已到分片（同一 (seq, idx) 重复到达幂等）。
@@ -106,8 +108,12 @@ pub struct DeliveryTracker {
     highest_retired: Option<u64>,
     /// 完成历史（环形，容量 COMPLETED_HISTORY，新的在尾）。
     completed: VecDeque<DeliveredFrame>,
+    /// 与 `completed` 严格一一对应的 `wire_seq` 历史（用于静屏交错与健康连续帧精确校验）。
+    completed_wire_seqs: VecDeque<Option<u16>>,
     /// 最近一次完整帧。
     last_complete: Option<DeliveredFrame>,
+    /// 最近一次完整帧的 `wire_seq`（若头部携带）。
+    last_complete_wire_seq: Option<u16>,
 }
 
 impl DeliveryTracker {
@@ -117,7 +123,9 @@ impl DeliveryTracker {
             partials: BTreeMap::new(),
             highest_retired: None,
             completed: VecDeque::new(),
+            completed_wire_seqs: VecDeque::new(),
             last_complete: None,
+            last_complete_wire_seq: None,
         }
     }
 
@@ -162,6 +170,7 @@ impl DeliveryTracker {
                 packet_cnt: h.packet_cnt,
                 received: 0,
                 is_idr: h.is_idr(),
+                wire_seq: h.flags.has_wire_seq().then_some(h.wire_seq),
                 first_seen_us: now_us,
                 seen: vec![false; usize::from(h.packet_cnt)],
             };
@@ -175,6 +184,9 @@ impl DeliveryTracker {
                 // controller.rs 场景 B 的语义）：按「未到达」处理。
                 return Ok(());
             };
+            if partial.wire_seq.is_none() && h.flags.has_wire_seq() {
+                partial.wire_seq = Some(h.wire_seq);
+            }
             Self::mark_seen(partial, idx)?;
             partial.received >= partial.packet_cnt
         };
@@ -183,7 +195,7 @@ impl DeliveryTracker {
                 .partials
                 .remove(&seq)
                 .expect("complete implies present");
-            self.record_delivered_frame(FrameSeq(seq), partial.is_idr, now_us);
+            self.record_delivered_frame(FrameSeq(seq), partial.is_idr, now_us, partial.wire_seq);
         }
         Ok(())
     }
@@ -194,25 +206,34 @@ impl DeliveryTracker {
         if self.highest_retired.is_some_and(|r| seq.0 <= r) {
             return false;
         }
-        let effective_idr = self
+        let (effective_idr, wire_seq) = self
             .partials
             .remove(&seq.0)
-            .map_or(is_idr, |p| p.is_idr || is_idr);
-        self.record_delivered_frame(seq, effective_idr, now_us);
+            .map_or((is_idr, None), |p| (p.is_idr || is_idr, p.wire_seq));
+        self.record_delivered_frame(seq, effective_idr, now_us, wire_seq);
         true
     }
 
-    fn record_delivered_frame(&mut self, seq: FrameSeq, is_idr: bool, now_us: u32) {
+    fn record_delivered_frame(
+        &mut self,
+        seq: FrameSeq,
+        is_idr: bool,
+        now_us: u32,
+        wire_seq: Option<u16>,
+    ) {
         let frame = DeliveredFrame {
             seq,
             is_idr,
             at_us: now_us,
         };
         self.completed.push_back(frame);
+        self.completed_wire_seqs.push_back(wire_seq);
         if self.completed.len() > COMPLETED_HISTORY {
             self.completed.pop_front();
+            self.completed_wire_seqs.pop_front();
         }
         self.last_complete = Some(frame);
+        self.last_complete_wire_seq = wire_seq;
         self.retire(seq.0);
     }
 
@@ -261,6 +282,46 @@ impl DeliveryTracker {
     /// 最近一次完整帧（任意类型）。看门狗的数据源。
     pub fn last_complete(&self) -> Option<DeliveredFrame> {
         self.last_complete
+    }
+
+    /// 最近一次完整帧的 `wire_seq`（若头部携带 `FLAG_HAS_WIRE_SEQ`）。
+    pub(crate) fn last_complete_wire_seq(&self) -> Option<u16> {
+        self.last_complete_wire_seq
+    }
+
+    /// 检验是否已完整收到 `ack_seq` 本身，且若其后已有更新帧抢先抵达（如静屏尾帧 `IdrAck(N)` 晚于
+    /// 光标新 P 帧 `N+1` 抵达），中间所有帧严格连续无空洞、无在途残帧、无淘汰缺口。
+    ///
+    /// 返回 `Some(ack_frame.is_idr)` 表示连续尾帧校验通过；`None` 表示未收到 `ack_seq` 或存在缺口。
+    pub(crate) fn verify_contiguous_tail_from(
+        &self,
+        ack_seq: FrameSeq,
+        allow_seq_fallback: bool,
+    ) -> Option<bool> {
+        if !self.partials.is_empty() {
+            return None;
+        }
+        let last = self.last_complete?;
+        if !self.retired_through(last.seq) {
+            return None;
+        }
+        let pos = self.completed.iter().rposition(|f| f.seq == ack_seq)?;
+        let ack_is_idr = self.completed[pos].is_idr;
+        for i in pos..self.completed.len().saturating_sub(1) {
+            let a = self.completed[i];
+            let b = self.completed[i + 1];
+            let a_ws = self.completed_wire_seqs.get(i).copied().flatten();
+            let b_ws = self.completed_wire_seqs.get(i + 1).copied().flatten();
+            let contiguous = match (a_ws, b_ws) {
+                (Some(aws), Some(bws)) => bws == aws.wrapping_add(1) && b.seq > a.seq,
+                _ if allow_seq_fallback => b.seq.0 == a.seq.0.wrapping_add(1),
+                _ => false,
+            };
+            if !contiguous {
+                return None;
+            }
+        }
+        Some(ack_is_idr)
     }
 
     /// 查询指定 seq 是否已完整到达（ack 后到时的关联确认）。已滚出环形
@@ -497,6 +558,13 @@ pub struct IdrController {
     /// 仅用于尚未被传输受理的首次自动请求，记录已呈现帧及其管线代次。
     /// 旧 ACK 无法确认这个请求。实际发送、其他请求或重试均作废撤回资格。
     unsent_watchdog_baseline: Option<(FrameSeq, u32)>,
+    /// 首次自动 `WatchdogStall` 发出前处于健康连续态时记录的 `(frame_seq, wire_seq)` 基线：
+    /// 若 `InFlight` 期间紧邻下一帧完整抵达（无丢帧、无残帧、无断链），冻结 100 ms 重试风暴，
+    /// 同时保留 `InFlight` 等待已发出请求对应的 `IdrAck` 正常到达闭环（防丢 ACK 且防 10 Hz 风暴）。
+    watchdog_healthy_base: Option<(FrameSeq, Option<u16>)>,
+    /// 已通过紧邻连续健康 P 帧证实链路未丢帧，冻结当前 `WatchdogStall` `InFlight` 态的定时重发
+    /// （遇高优先级升级立即解除；超 1 s 无任何 `IdrAck` 则静默回 `Idle` 防卡死）。
+    watchdog_retries_suppressed: bool,
     /// 计数。
     stats: IdrStats,
 }
@@ -514,6 +582,8 @@ impl IdrController {
             last_completed_idr: None,
             watchdog_unaccepted: false,
             unsent_watchdog_baseline: None,
+            watchdog_healthy_base: None,
+            watchdog_retries_suppressed: false,
             stats: IdrStats::default(),
         }
     }
@@ -541,6 +611,8 @@ impl IdrController {
                 {
                     self.reason = Some(reason);
                     self.escalated_resend = true;
+                    self.watchdog_healthy_base = None;
+                    self.watchdog_retries_suppressed = false;
                 }
             }
             IdrState::AwaitFrame { .. } => {
@@ -550,6 +622,8 @@ impl IdrController {
                     .is_none_or(|cur| idr_reason_priority(reason) > idr_reason_priority(cur))
                 {
                     self.reason = Some(reason);
+                    self.watchdog_healthy_base = None;
+                    self.watchdog_retries_suppressed = false;
                 }
             }
         }
@@ -565,16 +639,18 @@ impl IdrController {
     /// 携带本地完整交付状态处理 `IdrAck`：
     /// - 常规路径：仅当 `last_completed_idr` 匹配 `frame_seq` 时提前闭环；
     /// - 静屏看门狗抑制路径：若当前原因仅为 `WatchdogStall` 且控制端已完整收到 `frame_seq`
-    ///   （`static_tail_completed == true`，且管线无残帧、无断链），立即闭环停止无谓 150ms 重试。
+    ///   （`static_tail_completed == true`，且管线无残帧、无断链、后续新帧连续无缺口），立即闭环停止无谓重试。
+    ///
+    /// 返回 `true` 表示本次通过 `static_watchdog_confirmed` 静屏尾帧一致闭环（供会话层推进健康静屏退避）。
     pub fn on_ack_with_delivery(
         &mut self,
         frame_seq: FrameSeq,
         now_us: u32,
         static_tail_completed: bool,
-    ) {
+    ) -> bool {
         // 当前请求还未进入传输队列，此时收到的确认一定属于别的轮次。
         if self.watchdog_unaccepted {
-            return;
+            return false;
         }
         match self.state {
             IdrState::InFlight { attempt, sent_at } => {
@@ -586,7 +662,10 @@ impl IdrController {
                 if idr_already_arrived || static_watchdog_confirmed {
                     // 帧先到（IDR 数据报早于 ack 抵达）或静屏尾帧已被双方确认一致：立即闭环。
                     self.close_loop();
+                    return static_watchdog_confirmed && !idr_already_arrived;
                 } else {
+                    self.watchdog_healthy_base = None;
+                    self.watchdog_retries_suppressed = false;
                     self.state = IdrState::AwaitFrame {
                         seq: frame_seq,
                         since: now_us,
@@ -597,6 +676,67 @@ impl IdrController {
             }
             // 重复 ack（同 seq）或过期 ack（别的轮次）：幂等忽略。
             IdrState::AwaitFrame { .. } | IdrState::Idle => {}
+        }
+        false
+    }
+
+    /// 供会话层校验“若 `ack_seq` 本身是 IDR，是否已在本地解码完成”（防真恢复 IDR 数据报未解完就被提前闭环）。
+    pub(crate) fn has_decoded_idr(&self, seq: FrameSeq) -> bool {
+        self.last_completed_idr.is_some_and(|f| f.seq == seq)
+    }
+
+    /// 在首次 `WatchdogStall` 转入 `InFlight` 且当前确认无残帧/无断链时登记连续基线。
+    pub(crate) fn arm_watchdog_healthy_base(&mut self, base: Option<(FrameSeq, Option<u16>)>) {
+        if matches!(self.state, IdrState::InFlight { .. })
+            && self.reason == Some(IdrReason::WatchdogStall)
+            && !self.escalated_resend
+        {
+            self.watchdog_healthy_base = base;
+        } else {
+            self.watchdog_healthy_base = None;
+        }
+    }
+
+    /// 当在途 `WatchdogStall`（未进入 `AwaitFrame`、未被升级为高优先级原因）期间，
+    /// 紧邻基线的下一帧完整抵达且 `wire_seq` 严格连续（无任何丢帧/断链/残帧）时，
+    /// 冻结 100 ms 定时重试（消除静屏期等待 `IdrAck` 期间的 10 Hz 请求风暴），
+    /// 同时保留 `InFlight` 正常接收该已发请求对应的 `IdrAck` 完成闭环。
+    ///
+    /// 若新帧已跳过基线（存在丢帧空洞），立即清空 `watchdog_healthy_base` 保持正常超时重试。
+    pub(crate) fn suppress_watchdog_retries_on_contiguous_frame(
+        &mut self,
+        frame: DeliveredFrame,
+        wire_seq: Option<u16>,
+        allow_seq_fallback: bool,
+    ) -> bool {
+        let Some((base_seq, base_ws)) = self.watchdog_healthy_base else {
+            return false;
+        };
+        if !matches!(self.state, IdrState::InFlight { .. })
+            || self.reason != Some(IdrReason::WatchdogStall)
+            || self.escalated_resend
+            || frame.is_idr
+        {
+            self.watchdog_healthy_base = None;
+            return false;
+        }
+        if frame.seq <= base_seq {
+            return false;
+        }
+        let contiguous = match (base_ws, wire_seq) {
+            (Some(bws), Some(cws)) => cws == bws.wrapping_add(1),
+            _ if allow_seq_fallback => frame.seq.0 == base_seq.0.wrapping_add(1),
+            _ => false,
+        };
+        if contiguous {
+            self.watchdog_healthy_base = None;
+            self.watchdog_retries_suppressed = true;
+            true
+        } else {
+            // 帧已推进但不连续（说明中间发生丢帧）：立刻撤销健康基线，继续等待真恢复 IDR。
+            self.watchdog_healthy_base = None;
+            self.watchdog_retries_suppressed = false;
+            false
         }
     }
 
@@ -699,6 +839,8 @@ impl IdrController {
         self.swallowed = None;
         self.reason = None;
         self.escalated_resend = false;
+        self.watchdog_healthy_base = None;
+        self.watchdog_retries_suppressed = false;
         self.finish_unsent_watchdog();
         true
     }
@@ -714,12 +856,26 @@ impl IdrController {
             IdrState::InFlight { sent_at, attempt } => {
                 if self.escalated_resend {
                     self.escalated_resend = false;
+                    self.watchdog_retries_suppressed = false;
                     let reason = self.reason.expect("in-flight implies reason");
                     self.stats.retries += 1;
                     return self.send(reason, now_us, attempt.saturating_add(1));
                 }
-                // 等 ack 超时 = rtt + margin（严格大于）；重发再受地板约束。
                 let elapsed = now_us.wrapping_sub(sent_at);
+                if self.watchdog_retries_suppressed {
+                    // 紧邻健康 P 帧已到达，仅静候已发出请求对应的 `IdrAck`；超 1 s 无回执则静默回 `Idle` 防卡死。
+                    const SUPPRESSED_INFLIGHT_EXPIRE_US: u32 = 1_000_000;
+                    if elapsed > SUPPRESSED_INFLIGHT_EXPIRE_US {
+                        self.state = IdrState::Idle;
+                        self.swallowed = None;
+                        self.reason = None;
+                        self.watchdog_healthy_base = None;
+                        self.watchdog_retries_suppressed = false;
+                        self.finish_unsent_watchdog();
+                    }
+                    return None;
+                }
+                // 等 ack 超时 = rtt + margin（严格大于）；重发再受地板约束。
                 let ack_timeout = rtt_us.saturating_add(self.cfg.ack_margin_us);
                 if elapsed > ack_timeout && elapsed >= self.cfg.min_retry_interval_us {
                     let reason = self.reason.expect("in-flight implies reason");
@@ -761,6 +917,10 @@ impl IdrController {
     /// 唯一发送路径：转入 InFlight 并计数。
     fn send(&mut self, reason: IdrReason, now_us: u32, attempt: u8) -> Option<SendIdrRequest> {
         self.unsent_watchdog_baseline = None;
+        if reason != IdrReason::WatchdogStall {
+            self.watchdog_healthy_base = None;
+            self.watchdog_retries_suppressed = false;
+        }
         self.stats.requests_sent += 1;
         self.stats.requests_by_reason[reason as usize] += 1;
         self.reason = Some(reason);
@@ -777,6 +937,8 @@ impl IdrController {
         self.swallowed = None;
         self.reason = None;
         self.escalated_resend = false;
+        self.watchdog_healthy_base = None;
+        self.watchdog_retries_suppressed = false;
         self.finish_unsent_watchdog();
         self.stats.resolved_by_idr += 1;
     }

@@ -157,8 +157,16 @@ pub struct HostSession {
     key_batches_total: u64,
     /// 收到的 IdrRequest 条数（client 侧请求强度的观测点）。
     idr_requests_received_total: u64,
+    /// 按原因分桶的收到 IdrRequest 条数（下标 = `IdrReason as usize`：0=Decoder, 1=Watchdog, 2=Reconnect）。
+    idr_requests_received_by_reason: [u64; 3],
     /// 实际下发至编码管线生成关键帧的 IdrRequest 条数（不含静屏合法抑制的 `WatchdogStall` 探活）。
     idr_requests_forwarded_total: u64,
+    /// 按原因分桶的实际转发 IdrRequest 条数（下标 = `IdrReason as usize`）。
+    idr_requests_forwarded_by_reason: [u64; 3],
+    /// 实际把编码管线从「无待编 IDR」首次武装为待编 IDR 的次数（排除已在途 `is_idr_pending()` 的重复 `WatchdogStall`）。
+    idr_requests_armed_total: u64,
+    /// 静屏合法抑制的 `WatchdogStall` 探活计数（回发尾帧 `IdrAck`、未触发编码器 IDR）。
+    idr_requests_suppressed_static_total: u64,
     /// 调度器在途队列深度峰值（铁律 1：≤2 打 stderr 摘要）。
     in_flight_peak: u32,
     // ── T17：断线重连（Detached / 保持窗口 / 饱和守卫）──
@@ -300,6 +308,8 @@ pub struct HostSession {
     last_idr_sent_at: Option<u32>,
     /// 当 Pacer 仍有上一张在途大 IDR 尚未排空时收到重复 `IdrRequest`，先暂存合并待排空后再触发。
     deferred_idr_request: bool,
+    /// 与 `deferred_idr_request` 配对的最高优先级暂存原因（用于排空转发时准确归入分桶计数）。
+    deferred_idr_reason: Option<crate::proto::IdrReason>,
     // ── 单应用无缝窗口模式多流引擎（全屏与全部窗口流共享连接级全局序号与唤醒）──
     /// 连接级全局单调 `frame_seq` 分配器（全屏 `layer_id == 0` 与全部窗口流 `1..=255` 统一共享）。
     shared_frame_seq: Arc<AtomicU64>,
@@ -447,7 +457,11 @@ impl HostSession {
             sent_unresolved: 0,
             key_batches_total: 0,
             idr_requests_received_total: 0,
+            idr_requests_received_by_reason: [0; 3],
             idr_requests_forwarded_total: 0,
+            idr_requests_forwarded_by_reason: [0; 3],
+            idr_requests_armed_total: 0,
+            idr_requests_suppressed_static_total: 0,
             in_flight_peak: 0,
             reconnect: ReconnectConfig::default(),
             resume_window: ResumeWindow::new(DEFAULT_RESUME_TTL),
@@ -508,6 +522,7 @@ impl HostSession {
             last_applied_tail_drop_non_idr: None,
             last_idr_sent_at: None,
             deferred_idr_request: false,
+            deferred_idr_reason: None,
             shared_frame_seq: Arc::new(AtomicU64::new(0)),
             shared_wake: Arc::new((Mutex::new(0u64), Condvar::new())),
             last_shared_wake_gen: 0,
@@ -719,10 +734,22 @@ impl HostSession {
                     });
                     if self.deferred_idr_request && queued_idr_bytes == 0 {
                         self.deferred_idr_request = false;
+                        let deferred_reason = self
+                            .deferred_idr_reason
+                            .take()
+                            .unwrap_or(crate::proto::IdrReason::DecoderNeedKeyframe);
                         if let Some(p) = self.pipeline.as_mut() {
+                            let was_pending = p.is_idr_pending();
                             p.request_idr();
                             self.idr_requests_forwarded_total =
                                 self.idr_requests_forwarded_total.saturating_add(1);
+                            let ridx = (deferred_reason as usize).min(2);
+                            self.idr_requests_forwarded_by_reason[ridx] =
+                                self.idr_requests_forwarded_by_reason[ridx].saturating_add(1);
+                            if !was_pending || p.is_pre_encoded_passthrough() {
+                                self.idr_requests_armed_total =
+                                    self.idr_requests_armed_total.saturating_add(1);
+                            }
                         }
                     }
                     let (tx_congested, tx_idr_backpressure) = self
@@ -868,6 +895,7 @@ impl HostSession {
                             if !idr_seqs.is_empty() {
                                 self.last_idr_sent_at = Some((self.clock)());
                                 self.deferred_idr_request = false;
+                                self.deferred_idr_reason = None;
                             }
                             for seq in &idr_seqs {
                                 let mut buf = Vec::new();
@@ -1085,6 +1113,26 @@ impl HostSession {
         self.idr_requests_forwarded_total
     }
 
+    /// 按原因分桶的收到 `IdrRequest` 条数（`[DecoderNeedKeyframe, WatchdogStall, ReconnectRecovery]`）。
+    pub fn idr_requests_received_by_reason(&self) -> [u64; 3] {
+        self.idr_requests_received_by_reason
+    }
+
+    /// 按原因分桶的实际转发 `IdrRequest` 条数（`[DecoderNeedKeyframe, WatchdogStall, ReconnectRecovery]`）。
+    pub fn idr_requests_forwarded_by_reason(&self) -> [u64; 3] {
+        self.idr_requests_forwarded_by_reason
+    }
+
+    /// 累计实际将编码管线首次武装为待编 IDR 的次数（排除非透传模式下已在途 `is_idr_pending()` 的重复 `WatchdogStall`）。
+    pub fn idr_requests_armed(&self) -> u64 {
+        self.idr_requests_armed_total
+    }
+
+    /// 累计被静屏抑制（未触发编码器 IDR）的 `WatchdogStall` 探活条数。
+    pub fn idr_requests_suppressed_static(&self) -> u64 {
+        self.idr_requests_suppressed_static_total
+    }
+
     /// T18：调度器在途队列深度峰值（铁律 1：恒 ≤ 2）。
     pub fn in_flight_peak(&self) -> u32 {
         self.in_flight_peak
@@ -1269,10 +1317,17 @@ impl HostSession {
             });
             if queued_idr_bytes > 0 {
                 self.deferred_idr_request = true;
+                if self.deferred_idr_reason != Some(crate::proto::IdrReason::DecoderNeedKeyframe) {
+                    self.deferred_idr_reason = Some(crate::proto::IdrReason::ReconnectRecovery);
+                }
             } else if let Some(p) = self.pipeline.as_mut() {
                 p.request_idr();
                 self.idr_requests_forwarded_total =
                     self.idr_requests_forwarded_total.saturating_add(1);
+                self.idr_requests_armed_total = self.idr_requests_armed_total.saturating_add(1);
+                let ridx = (crate::proto::IdrReason::ReconnectRecovery as usize).min(2);
+                self.idr_requests_forwarded_by_reason[ridx] =
+                    self.idr_requests_forwarded_by_reason[ridx].saturating_add(1);
             }
         }
         self.schedule_window_idrs_on_path_switch();

@@ -104,7 +104,10 @@ fn host_tracker_computes_exact_deltas_and_handles_reset() {
         pipe: HostPipelineDiagSnapshot::default(),
         tx: TransportTxDiag::default(),
         idr_req_rx: 0,
+        idr_req_rx_by_reason: [0; 3],
         idr_req_fwd: 0,
+        idr_req_fwd_by_reason: [0; 3],
+        idr_req_suppressed: 0,
         bitrate_bps: 30_000_000,
         fec_active: false,
         fec_smoothed_loss: 0.0,
@@ -126,6 +129,11 @@ fn host_tracker_computes_exact_deltas_and_handles_reset() {
     s0.tx.pacer_dropped_frames = 1;
     s0.tx.pacer_dropped_packets = 28;
     s0.tx.quic_backpressure_waits = 7;
+    s0.idr_req_rx = 5;
+    s0.idr_req_rx_by_reason = [1, 3, 1];
+    s0.idr_req_fwd = 3;
+    s0.idr_req_fwd_by_reason = [1, 1, 1];
+    s0.idr_req_suppressed = 2;
     tracker.observe_tx_queued_bytes(98_304);
 
     let line = tracker
@@ -137,6 +145,10 @@ fn host_tracker_computes_exact_deltas_and_handles_reset() {
     assert!(line.contains("tx_bp=10"), "{line}");
     assert!(line.contains("enc_in=103"), "{line}");
     assert!(line.contains("enc_max_kb=200.0"), "{line}");
+    assert!(
+        line.contains("idr_rx=5/3(d=1/1,w=3/1,r=1/1,sup=2)"),
+        "{line}"
+    );
     assert!(line.contains("pacer_df=1 pacer_dp=28"), "{line}");
     assert!(line.contains("pq_max_kb=96.0"), "{line}");
     assert!(line.contains("q_bp=7"), "{line}");
@@ -157,6 +169,9 @@ fn client_tracker_separates_partial_nacks_from_wire_holes() {
         pipe: ControllerDiagSnapshot::default(),
         rx: TransportRxDiag::default(),
         idr_req_sent: 0,
+        idr_req_by_reason: [0; 3],
+        idr_retries: 0,
+        watchdog_fires: 0,
         hud_fps: 120.0,
         hud_bitrate_kbps: 15_000,
         hud_loss_rate: 0.0,
@@ -179,6 +194,10 @@ fn client_tracker_separates_partial_nacks_from_wire_holes() {
     s.pipe.displayed = 84;
     s.pipe.render.presented_drawables = 80;
     s.pipe.render.superseded_frames = 4;
+    s.idr_req_sent = 4;
+    s.idr_req_by_reason = [1, 2, 1];
+    s.idr_retries = 1;
+    s.watchdog_fires = 2;
 
     let line = tracker
         .record_sample(t0 + Duration::from_secs(1), s)
@@ -186,6 +205,7 @@ fn client_tracker_separates_partial_nacks_from_wire_holes() {
     assert!(line.contains("nk_part=3 nk_hole=40(2f)"), "{line}");
     assert!(line.contains("broken_ms=185 broken_p=18"), "{line}");
     assert!(line.contains("disp=84 m_pres=80 m_sup=4"), "{line}");
+    assert!(line.contains("idr_req=4(d=1,w=2,r=1,ret=1,wd=2)"), "{line}");
     // Drain async writer so the enqueued line never leaks into subsequent tests' temp dirs.
     let _ = wait_for_file_contains(
         &env.dir.join(CLIENT_DEBUG_LOG_FILE),

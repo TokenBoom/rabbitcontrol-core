@@ -90,6 +90,7 @@ impl ClientSession {
         let after = self.tracker.last_complete();
         if after.map(|f| (f.seq, f.at_us)) != before {
             self.watchdog.on_frame_complete(now);
+            self.confirmed_static_tail = None;
         } else if new_delivered != prev_delivered {
             if let Some(seq) = new_delivered {
                 if self
@@ -97,8 +98,12 @@ impl ClientSession {
                     .mark_delivered_external(seq, new_delivered_idr, now)
                 {
                     self.watchdog.on_frame_complete(now);
+                    self.confirmed_static_tail = None;
                 }
             }
+        }
+        if self.tracker.in_flight() > 0 {
+            self.confirmed_static_tail = None;
         }
         for (seq, at_us) in pipeline.drain_decoded_idrs() {
             self.idr.on_frame_complete(crate::watchdog::DeliveredFrame {
@@ -153,6 +158,7 @@ impl ClientSession {
                         .mark_delivered_external(seq, new_delivered_idr, now)
                     {
                         self.watchdog.on_frame_complete(now);
+                        self.confirmed_static_tail = None;
                     }
                 }
             }
@@ -166,6 +172,7 @@ impl ClientSession {
             let fec_recovered = pipeline.drain_fec_recovered_headers();
             let decoder_need_keyframe = pipeline.take_keyframe_request();
             if decoder_need_keyframe {
+                self.confirmed_static_tail = None;
                 self.idr.request(IdrReason::DecoderNeedKeyframe, now);
             }
             if !fec_recovered.is_empty() {
@@ -178,21 +185,74 @@ impl ClientSession {
                     }
                 }
             }
-            let auto_watchdog_baseline = if self.watchdog.poll(now) {
-                // 只有自动触发时才查询已呈现帧的轨迹，正常收帧不做额外查表。
-                let baseline = self.unsent_watchdog_arm_baseline(decoder_need_keyframe);
-                self.idr.request(IdrReason::WatchdogStall, now);
-                baseline
+            let (auto_watchdog_baseline, healthy_watchdog_base) = if self.watchdog.poll(now) {
+                const STATIC_TAIL_REPROBE_US: u32 = 2_000_000;
+                let waiting_kf = self
+                    .pipeline
+                    .as_ref()
+                    .is_some_and(rc_pipeline::ControllerPipeline::is_waiting_for_keyframe);
+                let skip_confirmed_static = self.confirmed_static_tail.is_some_and(|(seq, at)| {
+                    !decoder_need_keyframe
+                        && !waiting_kf
+                        && self.idr.is_completely_idle()
+                        && self.tracker.in_flight() == 0
+                        && self
+                            .tracker
+                            .last_complete()
+                            .is_some_and(|f| f.seq == seq && self.tracker.retired_through(seq))
+                        && now.wrapping_sub(at) < STATIC_TAIL_REPROBE_US
+                });
+                if skip_confirmed_static {
+                    (None, None)
+                } else {
+                    self.confirmed_static_tail = None;
+                    // 只有自动触发时才查询已呈现帧的轨迹，正常收帧不做额外查表。
+                    let baseline = self.unsent_watchdog_arm_baseline(decoder_need_keyframe);
+                    let healthy_base = if !decoder_need_keyframe
+                        && self.idr.is_completely_idle()
+                        && self.tracker.in_flight() == 0
+                        && !waiting_kf
+                    {
+                        self.tracker
+                            .last_complete()
+                            .filter(|f| self.tracker.retired_through(f.seq))
+                            .map(|f| (f.seq, self.tracker.last_complete_wire_seq()))
+                    } else {
+                        None
+                    };
+                    self.idr.request(IdrReason::WatchdogStall, now);
+                    (baseline, healthy_base)
+                }
             } else {
-                None
+                (None, None)
             };
             if self.pending_idr_request == Some(IdrReason::WatchdogStall) {
                 self.maybe_retract_unsent_watchdog(decoder_need_keyframe);
+            }
+            if !decoder_need_keyframe
+                && self.tracker.in_flight() == 0
+                && !self
+                    .pipeline
+                    .as_ref()
+                    .is_some_and(rc_pipeline::ControllerPipeline::is_waiting_for_keyframe)
+            {
+                if let Some(last) = self.tracker.last_complete() {
+                    if self.tracker.retired_through(last.seq) {
+                        let _ = self.idr.suppress_watchdog_retries_on_contiguous_frame(
+                            last,
+                            self.tracker.last_complete_wire_seq(),
+                            self.window_streams.is_empty(),
+                        );
+                    }
+                }
             }
             if let Some(pipeline) = self.pipeline.as_mut() {
                 pipeline.set_transport_rtt_us(rtt_us);
             }
             if let Some(req) = self.idr.poll(now, rtt_us) {
+                if req.reason == IdrReason::WatchdogStall && req.attempt == 1 {
+                    self.idr.arm_watchdog_healthy_base(healthy_watchdog_base);
+                }
                 match self.send_idr_request(req.reason) {
                     Ok(()) => {
                         self.pending_idr_request = None;
@@ -250,6 +310,7 @@ impl ClientSession {
                 )))
             }
         }
+        self.confirmed_static_tail = None;
         self.idr.request(reason, (self.clock)());
         Ok(())
     }
@@ -265,6 +326,7 @@ impl ClientSession {
                 )))
             }
         }
+        self.confirmed_static_tail = None;
         self.idr.clear_unsent_watchdog_baseline();
         match self.send_idr_request(IdrReason::ReconnectRecovery) {
             Ok(()) => {
@@ -306,9 +368,11 @@ impl ClientSession {
     pub fn set_media_paused(&mut self, paused: bool) {
         self.media_paused = paused;
         if paused {
+            self.confirmed_static_tail = None;
             self.idr.clear_unsent_watchdog_baseline();
         } else {
-            self.idr = IdrController::new(IdrControllerConfig::default());
+            self.confirmed_static_tail = None;
+            self.reset_idr_controller();
             self.watchdog.arm((self.clock)());
         }
     }
@@ -359,7 +423,8 @@ impl ClientSession {
         self.pipeline_generation += 1;
         self.last_displayed = 0;
         self.tracker = DeliveryTracker::new();
-        self.idr = IdrController::new(IdrControllerConfig::default());
+        self.confirmed_static_tail = None;
+        self.reset_idr_controller();
         self.watchdog.arm((self.clock)());
         Ok(())
     }
@@ -411,6 +476,7 @@ impl ClientSession {
         } else {
             u32::try_from(now_us).unwrap_or(u32::MAX)
         };
+        self.confirmed_static_tail = None;
         self.idr.clear_unsent_watchdog_baseline();
         self.watchdog.arm(media_now);
     }
@@ -794,13 +860,34 @@ impl ClientSession {
             self.idr.finish_unsent_watchdog();
         }
         result?;
-        self.idr_requests_total += 1;
+        self.idr_requests_total = self.idr_requests_total.saturating_add(1);
+        let ridx = (reason as usize).min(2);
+        self.idr_requests_by_reason[ridx] = self.idr_requests_by_reason[ridx].saturating_add(1);
         Ok(())
+    }
+
+    /// 重建 `IdrController` 并累加旧控制器重试计数，确保诊断指标单调不减。
+    pub(super) fn reset_idr_controller(&mut self) {
+        self.prev_idr_retries = self
+            .prev_idr_retries
+            .saturating_add(self.idr.stats().retries);
+        self.idr = IdrController::new(IdrControllerConfig::default());
     }
 
     /// 累计发出的 IdrRequest 条数（含重发）。
     pub fn idr_requests_sent(&self) -> u64 {
         self.idr_requests_total
+    }
+
+    /// 按原因分桶的已实际发出 `IdrRequest` 条数（`[DecoderNeedKeyframe, WatchdogStall, ReconnectRecovery]`）。
+    pub fn idr_requests_sent_by_reason(&self) -> [u64; 3] {
+        self.idr_requests_by_reason
+    }
+
+    /// 累计超时/抢占重发 `IdrRequest` 次数（跨管线重建单调不减）。
+    pub fn idr_retries(&self) -> u64 {
+        self.prev_idr_retries
+            .saturating_add(self.idr.stats().retries)
     }
 
     /// 有效消费的 IdrAck 条数（重复/过期 ack 不计；IdrController 同口径）。

@@ -401,6 +401,7 @@ impl ClientSession {
         self.pipeline_generation += 1;
         // T16（W1）：进入 Streaming 即锚定看门狗基线——首帧迟到（如首个
         // IDR 被丢）同样能触发恢复，不等首帧到达才武装。
+        self.confirmed_static_tail = None;
         self.watchdog.arm((self.clock)());
         self.tool_rx.clear();
         self.audio_ctrl_rx = None;

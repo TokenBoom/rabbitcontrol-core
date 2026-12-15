@@ -420,3 +420,173 @@ fn tracker_rejects_oversized_packet_cnt_without_allocating() {
     }
     assert_eq!(t.in_flight(), 0);
 }
+
+fn packet_with_wire_seq(seq: u64, kind: FrameKind, wire_seq: u16) -> Vec<u8> {
+    let mut flags = rc_proto::HeaderFlags::empty();
+    flags.set(rc_proto::HeaderFlags::HAS_WIRE_SEQ);
+    if kind == FrameKind::Idr {
+        flags.set(rc_proto::HeaderFlags::IDR);
+    }
+    let h = rc_proto::MediaHeader {
+        frame_seq: FrameSeq(seq),
+        capture_ts: Timestamp(100),
+        encode_done_ts: Timestamp(200),
+        packet_idx: 0,
+        packet_cnt: 1,
+        fec_group: 0,
+        flags,
+        layer_id: 0,
+        payload_len: 4,
+        wire_seq,
+    };
+    let mut hdr = [0u8; rc_proto::HEADER_LEN];
+    h.write(&mut hdr);
+    let mut buf = Vec::with_capacity(rc_proto::HEADER_LEN + 4);
+    buf.extend_from_slice(&hdr);
+    buf.extend_from_slice(&[0u8; 4]);
+    buf
+}
+
+/// 1.1：静屏尾帧 `IdrAck(N)` 晚于抢跑新 P 帧抵达时，凭 `completed(N)` + `wire_seq` 严格连续闭环
+/// （含多窗口下 `frame_seq` 跳号与 `u16::MAX -> 0` 回绕）；若 `ack_seq` 未收齐（如真 IDR 全丢）或
+/// 后续 `wire_seq` 跳号，必须严格拒绝，绝不误吞恢复。
+#[test]
+fn tracker_verify_contiguous_tail_handles_raced_p_and_rejects_missing_idr_or_gap() {
+    let mut t = DeliveryTracker::new();
+    t.observe(&packet_with_wire_seq(10, FrameKind::Idr, 65_535), 1_000)
+        .expect("idr 10");
+    t.observe(&packet_with_wire_seq(11, FrameKind::P, 0), 2_000)
+        .expect("p 11");
+    // 多窗口流占用了 seq=12，全屏下一帧为 seq=13，但全屏流 wire_seq 严格连续（0 -> 1）。
+    t.observe(&packet_with_wire_seq(13, FrameKind::P, 1), 3_000)
+        .expect("p 13");
+
+    assert_eq!(
+        t.verify_contiguous_tail_from(FrameSeq(11), false),
+        Some(false),
+        "已收齐 11 且抢跑帧 13 的 wire_seq 连续（0->1），即使 frame_seq 跨窗跳号也应通过"
+    );
+    assert_eq!(
+        t.verify_contiguous_tail_from(FrameSeq(10), false),
+        Some(true),
+        "已收齐首帧 IDR 10 且后续 wire_seq(65535->0->1) 连续应返回 Some(true)"
+    );
+    assert_eq!(
+        t.verify_contiguous_tail_from(FrameSeq(12), false),
+        None,
+        "从未收齐的 12（模拟真恢复 IDR 全丢而后续 P 帧到达）绝不可误通过"
+    );
+
+    // 注入一次整帧全丢（wire_seq 1 -> 3 跳空洞）：必须立即拒绝。
+    t.observe(&packet_with_wire_seq(15, FrameKind::P, 3), 4_000)
+        .expect("p 15 with gap");
+    assert_eq!(
+        t.verify_contiguous_tail_from(FrameSeq(13), false),
+        None,
+        "wire_seq 存在空洞时必须拒绝静屏尾帧闭环"
+    );
+}
+
+/// 1.2：在途 `WatchdogStall` 遇 `wire_seq` 严格连续的紧邻健康 P 帧冻结 100 ms 重试风暴，
+/// 同时保留 `InFlight` 正常消费随后抵达的 `IdrAck` 完成闭环（且超 1 s 无回执静默回 `Idle`）；
+/// 遇跳号丢帧、`AwaitFrame` 态或已升级 `DecoderNeedKeyframe` 时绝不冻结重试。
+#[test]
+fn idr_controller_suppresses_inflight_watchdog_retries_only_on_strictly_contiguous_p() {
+    // 场景 A：多窗口 frame_seq 跳号但 wire_seq 严格连续（10 -> 11）→ 冻结 10Hz 重试并允许后续 ACK 正常闭环。
+    let mut c = IdrController::new(IdrControllerConfig::default());
+    c.request(IdrReason::WatchdogStall, 0);
+    assert!(c.poll(0, 0).is_some());
+    c.arm_watchdog_healthy_base(Some((FrameSeq(20), Some(10))));
+    assert!(c.suppress_watchdog_retries_on_contiguous_frame(
+        DeliveredFrame {
+            seq: FrameSeq(23),
+            is_idr: false,
+            at_us: 20_000,
+        },
+        Some(11),
+        false,
+    ));
+    assert!(
+        c.poll(200_000, 0).is_none(),
+        "连续健康 P 帧到达后不得继续 10Hz 重发"
+    );
+    assert!(
+        c.poll(900_000, 0).is_none(),
+        "静候已发请求 ACK 期间不产生额外重试"
+    );
+    assert_eq!(c.stats().retries, 0);
+    // 随后对端对已发请求的尾帧 ACK 抵达：正常计入 acks_received 并闭环。
+    assert!(c.on_ack_with_delivery(FrameSeq(23), 910_000, true));
+    assert_eq!(c.stats().acks_received, 1);
+    assert!(!c.is_active());
+
+    // 场景 A2：若超 1 s 始终未收到任何 ACK，静默回 Idle 防永久挂死；且中途升级 DecoderNeedKeyframe 立即抢占重发。
+    let mut c_exp = IdrController::new(IdrControllerConfig::default());
+    c_exp.request(IdrReason::WatchdogStall, 0);
+    assert!(c_exp.poll(0, 0).is_some());
+    c_exp.arm_watchdog_healthy_base(Some((FrameSeq(20), Some(10))));
+    assert!(c_exp.suppress_watchdog_retries_on_contiguous_frame(
+        DeliveredFrame {
+            seq: FrameSeq(21),
+            is_idr: false,
+            at_us: 20_000,
+        },
+        Some(11),
+        false,
+    ));
+    assert!(c_exp.poll(1_000_001, 0).is_none());
+    assert!(!c_exp.is_active(), "超 1 s 无回执必须静默回 Idle 防卡死");
+
+    let mut c_esc = IdrController::new(IdrControllerConfig::default());
+    c_esc.request(IdrReason::WatchdogStall, 0);
+    assert!(c_esc.poll(0, 0).is_some());
+    c_esc.arm_watchdog_healthy_base(Some((FrameSeq(20), Some(10))));
+    assert!(c_esc.suppress_watchdog_retries_on_contiguous_frame(
+        DeliveredFrame {
+            seq: FrameSeq(21),
+            is_idr: false,
+            at_us: 20_000,
+        },
+        Some(11),
+        false,
+    ));
+    c_esc.request(IdrReason::DecoderNeedKeyframe, 30_000);
+    let escalated = c_esc
+        .poll(30_000, 0)
+        .expect("高优先级 DecoderNeedKeyframe 必须立刻打破重试冻结并抢占发送");
+    assert_eq!(escalated.reason, IdrReason::DecoderNeedKeyframe);
+
+    // 场景 B：wire_seq 跳 +2（中间整帧丢失）→ 拒绝冻结并撤销基线，继续按地板重试。
+    let mut c2 = IdrController::new(IdrControllerConfig::default());
+    c2.request(IdrReason::WatchdogStall, 0);
+    assert!(c2.poll(0, 0).is_some());
+    c2.arm_watchdog_healthy_base(Some((FrameSeq(20), Some(10))));
+    assert!(!c2.suppress_watchdog_retries_on_contiguous_frame(
+        DeliveredFrame {
+            seq: FrameSeq(22),
+            is_idr: false,
+            at_us: 20_000,
+        },
+        Some(12),
+        false,
+    ));
+    assert!(c2.is_active(), "跳号丢帧必须保持在途恢复");
+    assert!(c2.poll(100_000, 0).is_some(), "超时后必须继续重发 IDR 请求");
+
+    // 场景 C：已进入 AwaitFrame（说明对端已 ACK 目标帧但本端缺失）→ 绝不冻结重试。
+    let mut c3 = IdrController::new(IdrControllerConfig::default());
+    c3.request(IdrReason::WatchdogStall, 0);
+    assert!(c3.poll(0, 0).is_some());
+    c3.arm_watchdog_healthy_base(Some((FrameSeq(20), Some(10))));
+    assert!(!c3.on_ack_with_delivery(FrameSeq(21), 10_000, false));
+    assert!(!c3.suppress_watchdog_retries_on_contiguous_frame(
+        DeliveredFrame {
+            seq: FrameSeq(21),
+            is_idr: false,
+            at_us: 20_000,
+        },
+        Some(11),
+        false,
+    ));
+    assert!(c3.is_active());
+}
