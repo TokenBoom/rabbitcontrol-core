@@ -253,6 +253,14 @@ pub trait WindowPlatformHooks: Send + Sync {
         Some(false)
     }
 
+    /// 在后台查询线程刷新窗口模式虚拟显示器支持态（默认复用 [`Self::supports_window_virtual_display`]）。
+    ///
+    /// 由 `rc-win-platform-ops` 后台线程在 `WindowListAppsReq` 等低频查询时调用，零阻塞 60fps 媒体主循环；
+    /// 平台实现（如 Windows `rc-vdd-win`）可在此绕过负缓存探测最新驱动状态，同时保留主循环快查缓存。
+    fn refresh_window_virtual_display_support(&self) -> Option<bool> {
+        self.supports_window_virtual_display()
+    }
+
     /// 聚合返回当前宿主的完整窗口模式能力摘要（默认由上述 7 个能力查询方法拼装）。
     fn capabilities(&self) -> WindowModeCapabilities {
         WindowModeCapabilities {

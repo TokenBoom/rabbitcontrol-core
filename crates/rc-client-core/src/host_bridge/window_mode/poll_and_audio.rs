@@ -256,9 +256,33 @@ impl SessionLoopCtx<'_> {
         }
         for resp in drained {
             match resp {
-                PlatformOpsResp::ListApps { generation, result } => {
+                PlatformOpsResp::ListApps {
+                    generation,
+                    vd_cap_epoch,
+                    result,
+                    probed_virtual_display,
+                } => {
                     if generation != current_gen || !active_and_writable {
                         continue;
+                    }
+                    if let Some(probed_vd) = probed_virtual_display {
+                        let downgrade_blocked_by_active_vd =
+                            self.window_mode.window_virtual_display_id.is_some()
+                                && probed_vd != Some(true);
+                        if vd_cap_epoch == self.window_mode.vd_cap_epoch
+                            && self.window_mode.is_enabled()
+                            && !downgrade_blocked_by_active_vd
+                            && self
+                                .window_mode
+                                .effective_caps
+                                .supports_window_virtual_display
+                                != probed_vd
+                        {
+                            self.window_mode
+                                .effective_caps
+                                .supports_window_virtual_display = probed_vd;
+                            self.push_session_display_caps();
+                        }
                     }
                     let apps = match result {
                         Ok(list) => {

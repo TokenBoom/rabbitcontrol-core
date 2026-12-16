@@ -30,6 +30,7 @@ mod window_clock_and_hidpi;
 mod window_content_inset;
 mod window_mode;
 mod window_stream_recovery;
+mod window_vd_refresh;
 
 pub(super) use std::collections::VecDeque;
 pub(super) use std::net::{Ipv4Addr, SocketAddr};

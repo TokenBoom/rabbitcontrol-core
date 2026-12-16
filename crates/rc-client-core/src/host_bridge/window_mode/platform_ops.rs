@@ -27,6 +27,7 @@ const PLATFORM_OPS_RESP_CAP: usize = 16;
 pub(super) enum PlatformOpsReq {
     ListApps {
         generation: u64,
+        vd_cap_epoch: u64,
     },
     GetAppIcons {
         generation: u64,
@@ -50,7 +51,7 @@ impl PlatformOpsReq {
     #[inline]
     fn generation(&self) -> u64 {
         match self {
-            Self::ListApps { generation }
+            Self::ListApps { generation, .. }
             | Self::GetAppIcons { generation, .. }
             | Self::CaptureLiveWindowIcon { generation, .. }
             | Self::MigrateAppToVirtualDisplay { generation, .. } => *generation,
@@ -62,7 +63,10 @@ impl PlatformOpsReq {
 pub(super) enum PlatformOpsResp {
     ListApps {
         generation: u64,
+        vd_cap_epoch: u64,
         result: Result<Vec<RemoteAppInfo>, String>,
+        /// `Some(cap)` 表示后台探测成功；`None` 表示探测异常或已过期跳过对账、保留原值。
+        probed_virtual_display: Option<Option<bool>>,
     },
     GetAppIcons {
         generation: u64,
@@ -115,7 +119,10 @@ impl WindowPlatformOpsWorker {
                         continue;
                     }
                     let resp = match req {
-                        PlatformOpsReq::ListApps { generation } => {
+                        PlatformOpsReq::ListApps {
+                            generation,
+                            vd_cap_epoch,
+                        } => {
                             let result = match catch_unwind(AssertUnwindSafe(|| hooks.list_apps()))
                             {
                                 Ok(res) => res,
@@ -124,7 +131,28 @@ impl WindowPlatformOpsWorker {
                                     Err("window platform hooks list_apps panicked".to_string())
                                 }
                             };
-                            PlatformOpsResp::ListApps { generation, result }
+                            let probed_virtual_display =
+                                if generation != current_gen.load(Ordering::Acquire) {
+                                    None
+                                } else {
+                                    match catch_unwind(AssertUnwindSafe(|| {
+                                        hooks.refresh_window_virtual_display_support()
+                                    })) {
+                                        Ok(cap) => Some(cap),
+                                        Err(_) => {
+                                            eprintln!(
+                                                "[rc-ui-host] 后台刷新虚拟屏能力位触发 panic，已拦截隔离"
+                                            );
+                                            None
+                                        }
+                                    }
+                                };
+                            PlatformOpsResp::ListApps {
+                                generation,
+                                vd_cap_epoch,
+                                result,
+                                probed_virtual_display,
+                            }
                         }
                         PlatformOpsReq::GetAppIcons {
                             generation,

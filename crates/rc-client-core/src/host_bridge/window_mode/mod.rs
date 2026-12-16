@@ -193,6 +193,8 @@ pub(in crate::host_bridge) struct HostWindowModeState {
 
     pub(super) display_scheme: WindowDisplaySchemeMode,
     pub(super) window_virtual_display_id: Option<u32>,
+    /// 主线程单调虚拟屏能力纪元：建屏成功或会话重置时递增，屏蔽早先在途 `ListApps` 滞后探测倒退覆盖。
+    pub(super) vd_cap_epoch: u64,
     pub(super) pending_vd_destroy: Option<(u32, Instant)>,
     pub(super) vd_rescue_not_before: Option<Instant>,
     pub(super) migrated_to_virtual_display: bool,
@@ -280,6 +282,7 @@ impl HostWindowModeState {
             sent_live_icon_hashes: HashMap::new(),
             display_scheme: WindowDisplaySchemeMode::PhysicalScreen,
             window_virtual_display_id: None,
+            vd_cap_epoch: 0,
             pending_vd_destroy: None,
             vd_rescue_not_before: None,
             migrated_to_virtual_display: false,
@@ -382,6 +385,12 @@ impl HostWindowModeState {
     #[inline]
     pub(super) fn current_platform_ops_gen(&self) -> u64 {
         self.platform_ops_gen.load(Ordering::Acquire)
+    }
+
+    /// 递增虚拟屏能力纪元，使早先在途 `ListApps` 滞后探测跳过能力位覆写（仍放行应用列表本身）。
+    #[inline]
+    pub(super) fn bump_vd_cap_epoch(&mut self) {
+        self.vd_cap_epoch = self.vd_cap_epoch.wrapping_add(1);
     }
 
     /// 递进后台只读平台查询代次并清空在途动态图标与虚拟屏迁窗去重表，使任何在途陈旧结果在回流时被丢弃。
@@ -837,6 +846,7 @@ impl HostWindowModeState {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.bump_platform_ops_gen();
+        self.bump_vd_cap_epoch();
         self.last_reconciled_system_mute_target = false;
         self.watch_only_flag.store(watch_only, Ordering::Release);
         self.user_interacted_flag.store(false, Ordering::Release);

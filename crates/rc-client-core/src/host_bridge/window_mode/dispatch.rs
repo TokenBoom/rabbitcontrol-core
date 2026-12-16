@@ -159,9 +159,13 @@ impl SessionLoopCtx<'_> {
             return;
         }
         let generation = self.window_mode.current_platform_ops_gen();
+        let vd_cap_epoch = self.window_mode.vd_cap_epoch;
         let submitted = self
             .window_mode
-            .submit_platform_op(PlatformOpsReq::ListApps { generation });
+            .submit_platform_op(PlatformOpsReq::ListApps {
+                generation,
+                vd_cap_epoch,
+            });
         if !submitted {
             self.emit_window_ctrl(&DisplayControlMsg::WindowListAppsResp { apps: Vec::new() });
         }
@@ -265,6 +269,7 @@ impl SessionLoopCtx<'_> {
         let effective_scheme = if display_scheme == WindowDisplaySchemeMode::VirtualDisplay {
             match self.ensure_window_virtual_display() {
                 Ok(_) => {
+                    self.reconcile_virtual_display_supported_after_ensure();
                     self.window_mode.display_scheme = WindowDisplaySchemeMode::VirtualDisplay;
                     WindowDisplaySchemeMode::VirtualDisplay
                 }
@@ -911,6 +916,7 @@ impl SessionLoopCtx<'_> {
         } else if scheme == WindowDisplaySchemeMode::VirtualDisplay {
             match self.ensure_window_virtual_display() {
                 Ok(vdid) => {
+                    self.reconcile_virtual_display_supported_after_ensure();
                     self.window_mode.display_scheme = WindowDisplaySchemeMode::VirtualDisplay;
                     let mut migrated_ok_apps = std::collections::HashSet::new();
                     if let Some(hooks) = self.window_mode.hooks.as_ref().map(Arc::clone) {
@@ -960,6 +966,24 @@ impl SessionLoopCtx<'_> {
                 stream_id,
                 frame_seq,
             });
+        }
+    }
+
+    /// 成功创建或复用隔离虚拟屏后，递增能力纪元封死早先在途 `ListApps` 滞后覆盖；
+    /// 若会话权威能力位尚滞留为非 `Some(true)` 则立即同步并推送。
+    fn reconcile_virtual_display_supported_after_ensure(&mut self) {
+        self.window_mode.bump_vd_cap_epoch();
+        if self.window_mode.is_enabled()
+            && self
+                .window_mode
+                .effective_caps
+                .supports_window_virtual_display
+                != Some(true)
+        {
+            self.window_mode
+                .effective_caps
+                .supports_window_virtual_display = Some(true);
+            self.push_session_display_caps();
         }
     }
 
