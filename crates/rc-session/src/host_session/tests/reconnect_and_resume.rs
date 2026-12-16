@@ -1011,3 +1011,64 @@ fn host_releases_held_inputs_on_detached_and_close_and_abrupt_drop() {
         "推流态异常 Drop 必须兜底释放被控端残留按压态"
     );
 }
+
+#[test]
+fn host_releases_held_inputs_on_watch_only_transition_once() {
+    struct ReleaseCountingInjector {
+        releases: std::sync::Arc<AtomicU64>,
+    }
+    impl InputInjector for ReleaseCountingInjector {
+        fn inject(&mut self, _events: &[InputEvent]) -> Result<()> {
+            Ok(())
+        }
+        fn set_screen_size(&mut self, _w: u32, _h: u32) {}
+        fn release_all_held(&mut self) -> Result<()> {
+            self.releases.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+
+    let releases = std::sync::Arc::new(AtomicU64::new(0));
+    let (mut host, mut handle) = handshaken(
+        Box::new(ReleaseCountingInjector {
+            releases: releases.clone(),
+        }),
+        caps(),
+    );
+    assert_eq!(releases.load(Ordering::Acquire), 0);
+
+    let watch_meta = crate::ControllerMeta {
+        device_id: "d1".to_string(),
+        device_name: "win".to_string(),
+        os: "windows".to_string(),
+        mode: crate::proto::CONTROLLER_MODE_WATCH_ONLY,
+    };
+    let ctrl_meta = crate::ControllerMeta {
+        mode: crate::proto::CONTROLLER_MODE_REMOTE_CONTROL,
+        ..watch_meta.clone()
+    };
+
+    // 1) 控制态 -> 观看态：触发一次 release_all_held。
+    handle.deliver_reliable(&ControlMessage::ControllerMeta(watch_meta.clone()));
+    host.tick(Duration::from_millis(0)).expect("tick watch");
+    assert_eq!(
+        releases.load(Ordering::Acquire),
+        1,
+        "Streaming 下首次切入 WATCH_ONLY 必须释放被控端按压态"
+    );
+
+    // 2) 重复 WATCH_ONLY：幂等不重复触发。
+    handle.deliver_reliable(&ControlMessage::ControllerMeta(watch_meta.clone()));
+    host.tick(Duration::from_millis(0))
+        .expect("tick repeat watch");
+    assert_eq!(releases.load(Ordering::Acquire), 1);
+
+    // 3) 恢复控制态不触发释放；再次切入观看态再触发一次。
+    handle.deliver_reliable(&ControlMessage::ControllerMeta(ctrl_meta));
+    host.tick(Duration::from_millis(0)).expect("tick control");
+    assert_eq!(releases.load(Ordering::Acquire), 1);
+
+    handle.deliver_reliable(&ControlMessage::ControllerMeta(watch_meta));
+    host.tick(Duration::from_millis(0)).expect("tick watch 2");
+    assert_eq!(releases.load(Ordering::Acquire), 2);
+}

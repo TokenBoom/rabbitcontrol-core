@@ -773,6 +773,9 @@ impl HostSession {
                 self.controller_meta_gen = self.controller_meta_gen.wrapping_add(1);
                 if now_watch_only {
                     self.pending_clipboard_tx = None;
+                    if !was_watch_only && matches!(self.state, SessionState::Streaming) {
+                        let _ = self.cfg.injector.release_all_held();
+                    }
                 }
                 if was_watch_only && !now_watch_only {
                     // 离开只读观看态时重置剪贴板基线，防止观看期间本机复制内容在切换瞬间意外外发。
