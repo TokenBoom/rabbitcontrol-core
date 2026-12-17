@@ -652,9 +652,22 @@ fn host_fec_loss_hysteresis_zero_overhead_and_deadband() {
     );
 
     // 2) 升至 0.4% 无线稳态微丢包：平滑越过 0.20% 后主动开启轻度 FEC，随后发出 PARITY 包。
+    // 注：本测试注入 `zero_clock()`，洁净静屏节流在首帧到达前不会凭墙钟触发采样，需等待
+    // 首帧唤醒退出洁净静屏并激活 FEC 后再编码下一帧发出 PARITY（有界最多 25 拍 ≈ 125ms）。
     loss_bits.store(0.004f32.to_bits(), Ordering::Relaxed);
-    for _ in 0..10 {
+    for _ in 0..25 {
         host.tick(Duration::ZERO).expect("tick 0.4%");
+        if host.fec_active()
+            && host.pipeline().fec_loss_rate() >= 0.002
+            && handle.datagrams_sent().iter().any(|d| {
+                rc_pipeline::host::datagram_header(d)
+                    .expect("hdr")
+                    .flags
+                    .is_parity()
+            })
+        {
+            break;
+        }
         host.pipeline().wait_event(Duration::from_millis(5));
     }
     assert!(host.fec_active(), "0.4% 无线微丢包必须激活轻度 FEC");
