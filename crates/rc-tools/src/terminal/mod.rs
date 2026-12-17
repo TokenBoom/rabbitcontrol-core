@@ -12,6 +12,8 @@ mod session;
 mod wire;
 
 #[cfg(test)]
+mod provider_tests;
+#[cfg(test)]
 mod tests;
 
 pub use client::TerminalClientEngine;

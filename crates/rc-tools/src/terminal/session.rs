@@ -1,22 +1,13 @@
-#[cfg(any(unix, test))]
 use std::collections::VecDeque;
-#[cfg(unix)]
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-#[cfg(unix)]
-use crate::pty_unix::PtyProcess;
+use crate::pty::PtyHandle;
 
-#[cfg(unix)]
-use super::wire::TerminalSessionInfo;
-#[cfg(any(unix, test))]
-use super::wire::MAX_TERMINAL_SCROLLBACK_BYTES;
+use super::wire::{TerminalSessionInfo, MAX_TERMINAL_SCROLLBACK_BYTES};
 
-#[cfg(unix)]
 pub(super) const EXIT_DRAIN_GRACE: Duration = Duration::from_millis(250);
-#[cfg(unix)]
 pub(super) const BACKGROUND_DRAIN_CHUNK_BYTES: usize = 64 * 1024;
 
-#[cfg(any(unix, test))]
 pub(super) fn append_scrollback(scrollback: &mut VecDeque<u8>, data: &[u8]) {
     if data.is_empty() {
         return;
@@ -56,9 +47,8 @@ pub(super) fn append_scrollback(scrollback: &mut VecDeque<u8>, data: &[u8]) {
     }
 }
 
-#[cfg(unix)]
 pub(super) struct HostPtySession {
-    pub(super) pty: PtyProcess,
+    pub(super) pty: PtyHandle,
     pub(super) name: String,
     pub(super) title: String,
     pub(super) cwd: String,
@@ -70,7 +60,6 @@ pub(super) struct HostPtySession {
     pub(super) pending_exit: Option<(i32, Instant)>,
 }
 
-#[cfg(unix)]
 impl HostPtySession {
     pub(super) fn info(&self, term_id: u32) -> TerminalSessionInfo {
         TerminalSessionInfo {
@@ -86,7 +75,6 @@ impl HostPtySession {
     }
 }
 
-#[cfg(unix)]
 pub(super) fn current_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

@@ -20,6 +20,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::file_transfer::default_home_dir;
+use crate::pty::{PtySession, PtyWriteError};
+pub use crate::pty::{PTY_OUTPUT_BUFFER_CAP, PTY_PENDING_WRITE_CAP};
 
 /// 串行化 `openpty` 与 `FD_CLOEXEC` 设置，防止并发 `fork`/`exec` 泄漏未设 `CLOEXEC` 的 PTY 描述符。
 static OPENPTY_LOCK: Mutex<()> = Mutex::new(());
@@ -57,13 +59,6 @@ fn relocate_if_stdio_fd(fd: RawFd) -> Result<RawFd, io::Error> {
     }
     Ok(new_fd)
 }
-
-/// 后台读取缓冲上限（128 KiB），超出时丢弃最旧字节以防内存无界增长。
-pub const PTY_OUTPUT_BUFFER_CAP: usize = 128 * 1024;
-
-/// 单个 PTY 非阻塞待写队列上限（4 MiB，按需增长并在刷空后回收内存），
-/// 既可完整容纳 ≥1 MiB 大段粘贴突刺，又防止 `Ctrl+S` 挂起终端时阻塞或内存无界增长。
-pub const PTY_PENDING_WRITE_CAP: usize = 4 * 1024 * 1024;
 
 /// 待写队列排空后触发容量回收的阈值（64 KiB），避免单次大粘贴后长期占用峰值堆内存。
 const PTY_PENDING_WRITE_SHRINK_THRESHOLD: usize = 64 * 1024;
@@ -330,19 +325,22 @@ impl PtyProcess {
     /// 自动暂存至最多 [`PTY_PENDING_WRITE_CAP`]（4 MiB）有界队列，永不阻塞调用方；
     /// 若剩余空间不足则原子拒绝并返回 `Err`，绝不截断 UTF-8 或 ANSI 转义序列。
     pub fn write_input(&mut self, data: &[u8]) -> Result<(), String> {
+        self.write_input_typed(data).map_err(|err| err.to_string())
+    }
+
+    /// 结构化错误版非阻塞输入写入（区分临时缓冲满反压与致命底层 I/O 错误）。
+    pub(crate) fn write_input_typed(&mut self, data: &[u8]) -> Result<(), PtyWriteError> {
         if data.is_empty() {
             return Ok(());
         }
         if !self.pending_write.is_empty() {
-            self.try_flush()?;
+            self.try_flush().map_err(PtyWriteError::Io)?;
         }
 
         if !self.pending_write.is_empty() {
             let avail = PTY_PENDING_WRITE_CAP.saturating_sub(self.pending_write.len());
             if data.len() > avail {
-                return Err(format!(
-                    "pty pending write buffer full ({PTY_PENDING_WRITE_CAP} bytes)"
-                ));
+                return Err(PtyWriteError::BufferFull);
             }
             self.pending_write.extend(data);
             return Ok(());
@@ -351,9 +349,7 @@ impl PtyProcess {
         // 先做上限预检，确保即使 `libc::write` 在写入部分字节后遇 `WouldBlock`，
         // 剩余未写字节也必然能完整装入 `pending_write`，绝不发生半截写入截断 UTF-8 / ANSI 序列。
         if data.len() > PTY_PENDING_WRITE_CAP {
-            return Err(format!(
-                "pty pending write buffer full ({PTY_PENDING_WRITE_CAP} bytes)"
-            ));
+            return Err(PtyWriteError::BufferFull);
         }
 
         let mut offset = 0usize;
@@ -370,7 +366,7 @@ impl PtyProcess {
                 if err.kind() == io::ErrorKind::WouldBlock {
                     break;
                 }
-                return Err(format!("pty write failed: {err}"));
+                return Err(PtyWriteError::Io(format!("pty write failed: {err}")));
             }
             if n == 0 {
                 break;
@@ -382,9 +378,7 @@ impl PtyProcess {
             let remaining = &data[offset..];
             let avail = PTY_PENDING_WRITE_CAP.saturating_sub(self.pending_write.len());
             if remaining.len() > avail {
-                return Err(format!(
-                    "pty pending write buffer full ({PTY_PENDING_WRITE_CAP} bytes)"
-                ));
+                return Err(PtyWriteError::BufferFull);
             }
             self.pending_write.extend(remaining);
         }
@@ -475,6 +469,48 @@ impl PtyProcess {
         let bytes: Vec<u8> = g.iter().copied().collect();
         drop(g);
         bytes.windows(needle.len()).any(|w| w == needle)
+    }
+}
+
+impl PtySession for PtyProcess {
+    fn title(&self) -> &str {
+        PtyProcess::title(self)
+    }
+
+    fn cwd(&self) -> &str {
+        PtyProcess::cwd(self)
+    }
+
+    fn pending_write_len(&self) -> usize {
+        PtyProcess::pending_write_len(self)
+    }
+
+    fn has_exited(&self) -> bool {
+        PtyProcess::has_exited(self)
+    }
+
+    fn try_flush_count(&mut self) -> Result<usize, String> {
+        PtyProcess::try_flush_count(self)
+    }
+
+    fn write_input(&mut self, data: &[u8]) -> Result<(), PtyWriteError> {
+        PtyProcess::write_input_typed(self, data)
+    }
+
+    fn resize(&mut self, cols: u16, rows: u16) -> Result<(), String> {
+        PtyProcess::resize(self, cols, rows)
+    }
+
+    fn try_read_output_up_to(&mut self, max_bytes: usize) -> Vec<u8> {
+        PtyProcess::try_read_output_up_to(self, max_bytes)
+    }
+
+    fn try_wait(&mut self) -> Option<i32> {
+        PtyProcess::try_wait(self)
+    }
+
+    fn is_reader_eof(&self) -> bool {
+        PtyProcess::is_reader_eof(self)
     }
 }
 

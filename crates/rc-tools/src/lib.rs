@@ -16,6 +16,7 @@
 pub mod file_transfer;
 pub mod fonts;
 pub mod portmap;
+pub mod pty;
 #[cfg(unix)]
 pub mod pty_unix;
 pub mod terminal;
@@ -35,8 +36,12 @@ pub use portmap::{
     PortMapClientEngine, PortMapHostEngine, PortMapRuleSnapshot, PortMapStatus, PortMapWireMsg,
     HOST_CONNECT_TIMEOUT, MAX_HOST_PROXY_CONNS, MAX_PORTMAP_WIRE_FRAME_BYTES, PORTMAP_CHUNK_SIZE,
 };
+pub use pty::{
+    is_pty_supported, register_pty_provider, PtyProvider, PtySession, PtyWriteError,
+    PTY_OUTPUT_BUFFER_CAP, PTY_PENDING_WRITE_CAP,
+};
 #[cfg(unix)]
-pub use pty_unix::{PtyProcess, PTY_OUTPUT_BUFFER_CAP, PTY_PENDING_WRITE_CAP};
+pub use pty_unix::PtyProcess;
 pub use terminal::{
     validate_terminal_name, TerminalClientEngine, TerminalEvent, TerminalHostEngine,
     TerminalSessionInfo, TerminalWireMsg, MAX_CONCURRENT_TERMINALS, MAX_TERMINAL_NAME_CHARS,
