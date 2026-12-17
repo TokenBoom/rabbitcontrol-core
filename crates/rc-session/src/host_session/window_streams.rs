@@ -341,6 +341,8 @@ pub(super) struct HostWindowStream {
     pub(super) last_idr_sent_at: Option<u32>,
     pub(super) last_frame_sent_at: Option<u32>,
     pub(super) last_frame_sent_tx_dropped: u64,
+    /// 窗口流刚向发送队列提交过数据报、尚未观测到队列排空归零（确保刚发大 IDR 后实时刷新背压与留存态）。
+    pub(super) tx_drain_pending: bool,
     pub(super) deferred_idr_request: bool,
     pub(super) staggered_idr_at_us: Option<u32>,
 }
@@ -603,8 +605,9 @@ impl HostSession {
             encoder,
             cfg.pace_capture,
             Arc::clone(&self.shared_frame_seq),
-            Some(Arc::clone(&self.shared_wake)),
+            None,
         )?;
+        pipeline.attach_shared_wake(Arc::clone(&self.shared_wake));
         pipeline.set_clock(Arc::clone(&self.clock));
         pipeline.request_idr();
         pipeline.set_fec_loss_rate(if self.fec_active {
@@ -629,6 +632,7 @@ impl HostSession {
             last_idr_sent_at: None,
             last_frame_sent_at: None,
             last_frame_sent_tx_dropped: 0,
+            tx_drain_pending: false,
             deferred_idr_request: false,
             staggered_idr_at_us: None,
         };
@@ -900,7 +904,8 @@ impl HostSession {
     /// - 单窗采集不可恢复失效（如 `WindowClosed`）仅拆除该单窗流并上报，绝不终止会话。
     pub(super) fn tick_window_streams(
         &mut self,
-        effective_payload: usize,
+        any_window_needs_work: bool,
+        effective_payload: &mut Option<usize>,
         effective_fec_loss: f32,
         pacing_bps: u64,
         report: &mut HostTickReport,
@@ -908,202 +913,253 @@ impl HostSession {
         if self.window_streams.is_empty() {
             return;
         }
-        const WINDOW_TCP_HARD_BYTES: usize = 512 * 1024;
-        // 与 Pacer::max_queued_bytes 软上限保持同公式并取 75%（<24Mbps 为 48 KiB，>=24Mbps 至少 144 KiB），
-        // 取 `current_bitrate_bps` 与 `pacing_bps` 的较小值（避免 36 Mbps 洁净地板在低码率下放宽到 144 KiB），
-        // 在队列接近 Pacer 软上限前暂停窗口非 IDR 编码，保住 DPB 且零级联 IDR。
-        let target_bps = u64::from(self.current_bitrate_bps());
-        let budget_rate_bps = match (target_bps, pacing_bps) {
-            (0, p) => p,
-            (t, 0) => t,
-            (t, p) => t.min(p),
-        };
-        let pacer_soft_cap = if budget_rate_bps == 0 {
-            384 * 1024
-        } else {
-            let min_bytes = if budget_rate_bps >= 24_000_000 {
-                192 * 1024
-            } else {
-                64 * 1024
-            };
-            (u128::from(budget_rate_bps).saturating_mul(40) / 8_000)
-                .clamp(min_bytes as u128, (384 * 1024) as u128) as usize
-        };
-        let window_quic_soft_threshold = (pacer_soft_cap.saturating_mul(3)) / 4;
-        let stream_backpressure_threshold =
-            ((pacing_bps / 8).saturating_mul(12) / 1000).clamp(16 * 1024, 96 * 1024) as usize;
-
-        let mut stream_ids: Vec<u8> = self.window_streams.keys().copied().collect();
-        stream_ids.sort_unstable();
         let now_u32 = (self.clock)();
-        let mut failed_streams: Vec<u8> = Vec::new();
         let mut bitrate_dirty = false;
         let mut area_changed = false;
 
-        for stream_id in stream_ids {
-            let bp = classify_window_tx_backpressure(
-                self.transport.as_deref(),
-                stream_id,
-                stream_backpressure_threshold,
-                window_quic_soft_threshold,
-                WINDOW_TCP_HARD_BYTES,
-            );
-            let tick_res = {
-                let Some(ws) = self.window_streams.get_mut(&stream_id) else {
-                    continue;
-                };
-                if let Some(target_at) = ws.staggered_idr_at_us {
-                    if now_u32.wrapping_sub(target_at) < 0x8000_0000 {
-                        ws.staggered_idr_at_us = None;
-                        if bp.stream_idr_bytes > 0 {
-                            ws.deferred_idr_request = true;
-                        } else {
-                            ws.pipeline.request_idr();
-                            self.idr_requests_forwarded_total =
-                                self.idr_requests_forwarded_total.saturating_add(1);
-                        }
-                    }
-                }
-                let idr_cooldown_elapsed = ws.last_idr_sent_at.is_none_or(|sent_at| {
-                    now_u32.wrapping_sub(sent_at) >= WINDOW_IN_FLIGHT_IDR_DEFER_MAX_US
-                });
-                if ws.deferred_idr_request && bp.deferred_idr_ready && idr_cooldown_elapsed {
-                    ws.deferred_idr_request = false;
-                    ws.pipeline.request_idr();
-                    self.idr_requests_forwarded_total =
-                        self.idr_requests_forwarded_total.saturating_add(1);
-                }
-                ws.pipeline.set_max_packet_payload(effective_payload);
-                ws.pipeline.set_fec_loss_rate(effective_fec_loss);
-                ws.pipeline
-                    .set_tx_queue_backpressure(bp.tx_congested, bp.idr_backpressure);
-                let res = ws.pipeline.tick(now_u32);
-                if let Some((res_gen, live_res)) = ws.pipeline.live_capture_resolution_with_gen() {
-                    if res_gen != ws.last_synced_capture_res_gen {
-                        ws.last_synced_capture_res_gen = res_gen;
-                        let next_w = live_res.width.max(1);
-                        let next_h = live_res.height.max(1);
-                        if ws.width != next_w || ws.height != next_h {
-                            ws.width = next_w;
-                            ws.height = next_h;
-                            area_changed = true;
-                        }
-                    }
-                }
-                res
+        if any_window_needs_work {
+            const WINDOW_TCP_HARD_BYTES: usize = 512 * 1024;
+            // 与 Pacer::max_queued_bytes 软上限保持同公式并取 75%（<24Mbps 为 48 KiB，>=24Mbps 至少 144 KiB），
+            // 取 `current_bitrate_bps` 与 `pacing_bps` 的较小值（避免 36 Mbps 洁净地板在低码率下放宽到 144 KiB），
+            // 在队列接近 Pacer 软上限前暂停窗口非 IDR 编码，保住 DPB 且零级联 IDR。
+            let target_bps = u64::from(self.current_bitrate_bps());
+            let budget_rate_bps = match (target_bps, pacing_bps) {
+                (0, p) => p,
+                (t, 0) => t,
+                (t, p) => t.min(p),
             };
+            let pacer_soft_cap = if budget_rate_bps == 0 {
+                384 * 1024
+            } else {
+                let min_bytes = if budget_rate_bps >= 24_000_000 {
+                    192 * 1024
+                } else {
+                    64 * 1024
+                };
+                (u128::from(budget_rate_bps).saturating_mul(40) / 8_000)
+                    .clamp(min_bytes as u128, (384 * 1024) as u128) as usize
+            };
+            let window_quic_soft_threshold = (pacer_soft_cap.saturating_mul(3)) / 4;
+            let stream_backpressure_threshold =
+                ((pacing_bps / 8).saturating_mul(12) / 1000).clamp(16 * 1024, 96 * 1024) as usize;
+            let window_payload =
+                *effective_payload.get_or_insert_with(|| self.effective_max_packet_payload());
 
-            match tick_res {
-                Ok(Some(datagrams)) => {
-                    report.busy = true;
-                    if datagrams.is_empty() {
+            let mut stream_ids = std::mem::take(&mut self.window_stream_ids_scratch);
+            stream_ids.clear();
+            stream_ids.extend(self.window_streams.keys().copied());
+            stream_ids.sort_unstable();
+            let mut failed_streams: Vec<u8> = Vec::new();
+
+            for &stream_id in &stream_ids {
+                let needs_work = self.window_streams.get(&stream_id).is_some_and(|ws| {
+                    ws.pipeline.needs_tick()
+                        || ws.tx_drain_pending
+                        || ws.deferred_idr_request
+                        || ws.staggered_idr_at_us.is_some()
+                        || ws
+                            .pipeline
+                            .live_capture_resolution_with_gen()
+                            .is_some_and(|(res_gen, _)| res_gen != ws.last_synced_capture_res_gen)
+                });
+                if !needs_work {
+                    continue;
+                }
+                let bp = classify_window_tx_backpressure(
+                    self.transport.as_deref(),
+                    stream_id,
+                    stream_backpressure_threshold,
+                    window_quic_soft_threshold,
+                    WINDOW_TCP_HARD_BYTES,
+                );
+                let tick_res = {
+                    let Some(ws) = self.window_streams.get_mut(&stream_id) else {
                         continue;
-                    }
-                    // 整帧原子分组发送（C-P0-4）：杜绝跨帧/跨窗分片交错入队。
-                    let mut iter = datagrams.into_iter().peekable();
-                    while let Some(first) = iter.next() {
-                        let first_hdr = rc_proto::MediaHeader::parse(&first).ok();
-                        let cur_seq = first_hdr.map(|h| h.frame_seq.0);
-                        let mut is_idr = first_hdr.is_some_and(|h| h.is_idr());
-                        let mut frame_chunk = vec![first];
-                        while let Some(next) = iter.peek() {
-                            let next_hdr = rc_proto::MediaHeader::parse(next).ok();
-                            if next_hdr.map(|h| h.frame_seq.0) == cur_seq {
-                                is_idr |= next_hdr.is_some_and(|h| h.is_idr());
-                                frame_chunk.push(iter.next().expect("peeked"));
+                    };
+                    if let Some(target_at) = ws.staggered_idr_at_us {
+                        if now_u32.wrapping_sub(target_at) < 0x8000_0000 {
+                            ws.staggered_idr_at_us = None;
+                            if bp.stream_idr_bytes > 0 {
+                                ws.deferred_idr_request = true;
                             } else {
-                                break;
+                                ws.pipeline.request_idr();
+                                self.idr_requests_forwarded_total =
+                                    self.idr_requests_forwarded_total.saturating_add(1);
                             }
                         }
-                        let chunk_len = frame_chunk.len();
-                        let sent = self.send_datagrams_owned_best_effort(frame_chunk);
-                        report.datagrams_sent += sent;
-                        if sent == chunk_len {
-                            let tx_dropped = self
-                                .transport
-                                .as_ref()
-                                .map_or(0, |t| t.tx_dropped_datagrams());
-                            if let Some(ws) = self.window_streams.get_mut(&stream_id) {
-                                let was_active = !ws.is_idle
-                                    && WindowBitrateAllocator::is_window_active(
-                                        ws.last_active_us.map(u64::from),
-                                        u64::from(now_u32),
-                                    );
-                                ws.last_active_us = Some(now_u32);
-                                ws.is_idle = false;
-                                if !was_active {
-                                    bitrate_dirty = true;
+                    }
+                    let idr_cooldown_elapsed = ws.last_idr_sent_at.is_none_or(|sent_at| {
+                        now_u32.wrapping_sub(sent_at) >= WINDOW_IN_FLIGHT_IDR_DEFER_MAX_US
+                    });
+                    if ws.deferred_idr_request && bp.deferred_idr_ready && idr_cooldown_elapsed {
+                        ws.deferred_idr_request = false;
+                        ws.pipeline.request_idr();
+                        self.idr_requests_forwarded_total =
+                            self.idr_requests_forwarded_total.saturating_add(1);
+                    }
+                    ws.pipeline.set_max_packet_payload(window_payload);
+                    ws.pipeline.set_fec_loss_rate(effective_fec_loss);
+                    ws.pipeline
+                        .set_tx_queue_backpressure(bp.tx_congested, bp.idr_backpressure);
+                    let res = ws.pipeline.tick(now_u32);
+                    if let Some((res_gen, live_res)) =
+                        ws.pipeline.live_capture_resolution_with_gen()
+                    {
+                        if res_gen != ws.last_synced_capture_res_gen {
+                            ws.last_synced_capture_res_gen = res_gen;
+                            let next_w = live_res.width.max(1);
+                            let next_h = live_res.height.max(1);
+                            if ws.width != next_w || ws.height != next_h {
+                                ws.width = next_w;
+                                ws.height = next_h;
+                                area_changed = true;
+                            }
+                        }
+                    }
+                    res
+                };
+
+                match tick_res {
+                    Ok(Some(datagrams)) => {
+                        report.busy = true;
+                        if datagrams.is_empty() {
+                            if bp.stream_idr_bytes == 0 && !bp.tx_congested {
+                                if let Some(ws) = self.window_streams.get_mut(&stream_id) {
+                                    ws.tx_drain_pending = false;
                                 }
-                                ws.last_frame_sent_at = Some(now_u32);
-                                ws.last_frame_sent_tx_dropped = tx_dropped;
-                                if let Some(seq) = cur_seq {
-                                    ws.last_sent_frame_seq = Some(
-                                        ws.last_sent_frame_seq.map_or(seq, |prev| prev.max(seq)),
-                                    );
-                                    if is_idr {
-                                        ws.last_idr_frame_seq = Some(seq);
-                                        ws.last_idr_sent_at = Some(now_u32);
-                                        ws.deferred_idr_request = false;
-                                        self.pending_window_idr_acks.push((stream_id, seq));
+                            }
+                            continue;
+                        }
+                        // 整帧原子分组发送（C-P0-4）：杜绝跨帧/跨窗分片交错入队。
+                        let mut iter = datagrams.into_iter().peekable();
+                        while let Some(first) = iter.next() {
+                            let first_hdr = rc_proto::MediaHeader::parse(&first).ok();
+                            let cur_seq = first_hdr.map(|h| h.frame_seq.0);
+                            let mut is_idr = first_hdr.is_some_and(|h| h.is_idr());
+                            let mut frame_chunk = vec![first];
+                            while let Some(next) = iter.peek() {
+                                let next_hdr = rc_proto::MediaHeader::parse(next).ok();
+                                if next_hdr.map(|h| h.frame_seq.0) == cur_seq {
+                                    is_idr |= next_hdr.is_some_and(|h| h.is_idr());
+                                    frame_chunk.push(iter.next().expect("peeked"));
+                                } else {
+                                    break;
+                                }
+                            }
+                            let chunk_len = frame_chunk.len();
+                            let sent = self.send_datagrams_owned_best_effort(frame_chunk);
+                            report.datagrams_sent += sent;
+                            if sent > 0 {
+                                if let Some(ws) = self.window_streams.get_mut(&stream_id) {
+                                    ws.tx_drain_pending = true;
+                                }
+                            }
+                            if sent == chunk_len {
+                                let tx_dropped = self
+                                    .transport
+                                    .as_ref()
+                                    .map_or(0, |t| t.tx_dropped_datagrams());
+                                if let Some(ws) = self.window_streams.get_mut(&stream_id) {
+                                    let was_active = !ws.is_idle
+                                        && WindowBitrateAllocator::is_window_active(
+                                            ws.last_active_us.map(u64::from),
+                                            u64::from(now_u32),
+                                        );
+                                    ws.last_active_us = Some(now_u32);
+                                    ws.is_idle = false;
+                                    if !was_active {
+                                        bitrate_dirty = true;
+                                    }
+                                    ws.last_frame_sent_at = Some(now_u32);
+                                    ws.last_frame_sent_tx_dropped = tx_dropped;
+                                    if let Some(seq) = cur_seq {
+                                        ws.last_sent_frame_seq = Some(
+                                            ws.last_sent_frame_seq
+                                                .map_or(seq, |prev| prev.max(seq)),
+                                        );
+                                        if is_idr {
+                                            ws.last_idr_frame_seq = Some(seq);
+                                            ws.last_idr_sent_at = Some(now_u32);
+                                            ws.deferred_idr_request = false;
+                                            self.pending_window_idr_acks.push((stream_id, seq));
+                                        }
+                                    }
+                                }
+                            } else {
+                                // 编码器 DPB 已因本帧推进但传输层发送失败/放弃（sent < chunk_len）：
+                                // 若队内仍有在途 IDR、队列余量不足或刚发过 IDR 未满冷却期，先挂起
+                                // `deferred_idr_request` 待队列空出余量且冷却到期后再触发，防止跨窗 IDR 级联风暴。
+                                let queue_busy_for_idr = self.transport.as_ref().is_some_and(|t| {
+                                    if let Some(snap) = t.tx_queue_snapshot_for_stream(stream_id) {
+                                        snap.stream_idr_bytes > 0
+                                            || snap.global_idr_bytes > 0
+                                            || (t.has_live_rtt()
+                                                && snap.global_bytes >= window_quic_soft_threshold)
+                                            || (t.is_reliable_media()
+                                                && snap.global_bytes >= WINDOW_TCP_HARD_BYTES)
+                                    } else {
+                                        t.tx_queued_idr_bytes_for_stream(stream_id) > 0
+                                            || t.tx_queued_idr_bytes() > 0
+                                            || (t.has_live_rtt()
+                                                && t.tx_queued_bytes()
+                                                    >= window_quic_soft_threshold)
+                                            || (t.is_reliable_media()
+                                                && t.tx_queued_bytes() >= WINDOW_TCP_HARD_BYTES)
+                                    }
+                                });
+                                if let Some(ws) = self.window_streams.get_mut(&stream_id) {
+                                    let in_cooldown = ws.last_idr_sent_at.is_some_and(|sent_at| {
+                                        now_u32.wrapping_sub(sent_at)
+                                            < WINDOW_IN_FLIGHT_IDR_DEFER_MAX_US
+                                    });
+                                    if queue_busy_for_idr || in_cooldown {
+                                        ws.deferred_idr_request = true;
+                                    } else {
+                                        ws.pipeline.request_idr();
+                                        self.idr_requests_forwarded_total =
+                                            self.idr_requests_forwarded_total.saturating_add(1);
                                     }
                                 }
                             }
-                        } else {
-                            // 编码器 DPB 已因本帧推进但传输层发送失败/放弃（sent < chunk_len）：
-                            // 若队内仍有在途 IDR、队列余量不足或刚发过 IDR 未满冷却期，先挂起
-                            // `deferred_idr_request` 待队列空出余量且冷却到期后再触发，防止跨窗 IDR 级联风暴。
-                            let queue_busy_for_idr = self.transport.as_ref().is_some_and(|t| {
-                                t.tx_queued_idr_bytes_for_stream(stream_id) > 0
-                                    || t.tx_queued_idr_bytes() > 0
-                                    || (t.has_live_rtt()
-                                        && t.tx_queued_bytes() >= window_quic_soft_threshold)
-                                    || (t.is_reliable_media()
-                                        && t.tx_queued_bytes() >= WINDOW_TCP_HARD_BYTES)
-                            });
+                        }
+                    }
+                    Ok(None) => {
+                        if bp.stream_idr_bytes == 0 && !bp.tx_congested {
                             if let Some(ws) = self.window_streams.get_mut(&stream_id) {
-                                let in_cooldown = ws.last_idr_sent_at.is_some_and(|sent_at| {
-                                    now_u32.wrapping_sub(sent_at)
-                                        < WINDOW_IN_FLIGHT_IDR_DEFER_MAX_US
-                                });
-                                if queue_busy_for_idr || in_cooldown {
-                                    ws.deferred_idr_request = true;
-                                } else {
-                                    ws.pipeline.request_idr();
-                                    self.idr_requests_forwarded_total =
-                                        self.idr_requests_forwarded_total.saturating_add(1);
-                                }
+                                ws.tx_drain_pending = false;
                             }
                         }
                     }
-                }
-                Ok(None) => {}
-                Err(_err) => {
-                    failed_streams.push(stream_id);
+                    Err(_err) => {
+                        failed_streams.push(stream_id);
+                    }
                 }
             }
-        }
+            stream_ids.clear();
+            self.window_stream_ids_scratch = stream_ids;
 
-        for stream_id in failed_streams {
-            if let Some(ws) = self.window_streams.remove(&stream_id) {
-                let reason = ws.pipeline.capture_invalidation();
-                reap_window_pipeline_async(ws.pipeline);
-                if let Some(t) = self.transport.as_ref() {
-                    t.reset_layer(stream_id);
+            for stream_id in failed_streams {
+                if let Some(ws) = self.window_streams.remove(&stream_id) {
+                    let reason = ws.pipeline.capture_invalidation();
+                    reap_window_pipeline_async(ws.pipeline);
+                    if let Some(t) = self.transport.as_ref() {
+                        t.reset_layer(stream_id);
+                    }
+                    if self.focused_window_stream == Some(stream_id) {
+                        self.focused_window_stream = self
+                            .window_streams
+                            .values()
+                            .find(|w| !w.is_floating_popover)
+                            .map(|w| w.stream_id);
+                    }
+                    self.closed_window_streams.push(ClosedWindowStream {
+                        stream_id,
+                        window_id: ws.window_id,
+                        reason,
+                    });
+                    bitrate_dirty = true;
+                    report.busy = true;
                 }
-                if self.focused_window_stream == Some(stream_id) {
-                    self.focused_window_stream = self
-                        .window_streams
-                        .values()
-                        .find(|w| !w.is_floating_popover)
-                        .map(|w| w.stream_id);
-                }
-                self.closed_window_streams.push(ClosedWindowStream {
-                    stream_id,
-                    window_id: ws.window_id,
-                    reason,
-                });
-                bitrate_dirty = true;
-                report.busy = true;
             }
         }
 

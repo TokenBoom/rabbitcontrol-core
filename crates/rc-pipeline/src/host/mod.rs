@@ -442,10 +442,13 @@ impl HostPipeline {
         self.shared_frame_seq.is_some()
     }
 
-    /// 附加连接级共享唤醒信号（若与当前内部 `wake` 相同则无操作；供工厂构造后的全屏流挂载）。
+    /// 附加连接级共享唤醒信号（若与当前内部 `wake` 相同则无操作；供工厂构造后的全屏流与窗口流挂载）。
     pub fn attach_shared_wake(&mut self, wake: SharedWake) {
         if !Arc::ptr_eq(&self.wake, &wake) {
-            let _ = self.external_wake.set(wake);
+            let _ = self.external_wake.set(Arc::clone(&wake));
+            if self.has_pending_work() {
+                signal_wake(&wake);
+            }
         }
     }
 
@@ -1041,6 +1044,21 @@ impl HostPipeline {
             .lock()
             .map(|g| *g != self.last_wake_gen)
             .unwrap_or(false)
+    }
+
+    /// 本拍是否需要调用 [`Self::tick`]（及先行的发送队列背压分类）。
+    ///
+    /// 覆盖全部可能需要本拍推进的状态：新采集/编码完成、在途编码、待清除的背压/IDR 留存标志、
+    /// 交接邮箱中的留存帧/控制事件/待结算背压丢弃、到期的采集重建退避与待上报可恢复编码错误。
+    /// 全部为 `false` 时，本拍 `tick()` 必然无工作可做且无状态需要清除，调用方可安全跳过队列查询与 `tick()`。
+    pub fn needs_tick(&self) -> bool {
+        self.has_pending_work()
+            || self.has_pending_encodes()
+            || self.tx_queue_congested
+            || self.tx_idr_backpressure
+            || self.cap_mailbox.has_pending_or_held()
+            || self.rebuild_retry_at.is_some_and(|at| Instant::now() >= at)
+            || self.recoverable_encode_error.is_some()
     }
 
     /// 当前采集失效/挂起原因（正常采集时为 `None`，挂起/重建退避期为 `Some(reason)`）。

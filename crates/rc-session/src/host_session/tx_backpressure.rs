@@ -124,6 +124,47 @@ pub(super) fn classify_window_tx_backpressure(
         };
     };
 
+    if let Some(snap) = t.tx_queue_snapshot_for_stream(stream_id) {
+        if snap.stream_idr_bytes > 0 {
+            return WindowBackpressureState {
+                stream_idr_bytes: snap.stream_idr_bytes,
+                tx_congested: true,
+                idr_backpressure: true,
+                deferred_idr_ready: false,
+            };
+        }
+        if t.has_live_rtt() {
+            let own_congested = snap.stream_bytes >= stream_backpressure_threshold;
+            let (global_congested, foreign_idr) = classify_global_pair(
+                snap.global_bytes,
+                snap.global_idr_bytes,
+                window_quic_soft_threshold,
+            );
+            return WindowBackpressureState {
+                stream_idr_bytes: 0,
+                tx_congested: own_congested || global_congested,
+                idr_backpressure: !own_congested && foreign_idr,
+                deferred_idr_ready: snap.global_idr_bytes == 0
+                    && snap.global_bytes < window_quic_soft_threshold,
+            };
+        }
+        if t.is_reliable_media() {
+            let queue_has_idr_headroom = snap.global_bytes < window_tcp_hard_bytes;
+            return WindowBackpressureState {
+                stream_idr_bytes: 0,
+                tx_congested: !queue_has_idr_headroom,
+                idr_backpressure: false,
+                deferred_idr_ready: snap.global_idr_bytes == 0 && queue_has_idr_headroom,
+            };
+        }
+        return WindowBackpressureState {
+            stream_idr_bytes: 0,
+            tx_congested: false,
+            idr_backpressure: false,
+            deferred_idr_ready: snap.global_idr_bytes == 0,
+        };
+    }
+
     let stream_idr_bytes = t.tx_queued_idr_bytes_for_stream(stream_id);
     if stream_idr_bytes > 0 {
         return WindowBackpressureState {

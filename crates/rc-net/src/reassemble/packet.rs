@@ -38,6 +38,27 @@ impl<'a> ParsedDatagram<'a> {
     }
 }
 
+/// 槽位存储载体：兼容裸负载存储与零拷贝移交完整数据报（带前向偏移）。
+#[derive(Debug, Clone)]
+pub(super) struct SlotBuf {
+    pub(super) buf: Vec<u8>,
+    /// 有效负载在 `buf` 中的起始偏移：
+    /// - `0`：仅存裸负载（借用路径非 FEC，或超容量回退）；
+    /// - `HEADER_LEN` (32)：`buf` 持有完整数据报（32B 包头 + 负载）。
+    pub(super) payload_offset: usize,
+}
+
+impl SlotBuf {
+    #[inline]
+    pub(super) fn payload_slice(&self) -> &[u8] {
+        if self.buf.len() >= self.payload_offset {
+            &self.buf[self.payload_offset..]
+        } else {
+            &[]
+        }
+    }
+}
+
 /// 分片入槽输入载体：兼容既有纯负载借用路径与已校验完整数据报独占路径。
 pub(super) enum SlotPayload<'a> {
     /// 仅包含负载字节的借用切片。
@@ -67,24 +88,30 @@ impl<'a> SlotPayload<'a> {
         }
     }
 
-    /// 将输入载荷转为槽位存储字节。
+    /// 将输入载荷转为槽位存储载体。
     ///
-    /// 仅在目标帧冻结的 `stores_wire == true`、非冗余包、`packet_cnt > 1`、
-    /// 独占 `Vec` 紧凑无冗余容量（`len == capacity`）且前 32 字节与 `header.write`
-    /// 重建结果逐字节相等时直接移交原 `Vec`；其余所有情形一律回退 [`encode_slot_bytes`]。
-    pub(super) fn into_slot_bytes(self, header: &MediaHeader, stores_wire: bool) -> Vec<u8> {
+    /// - 对非冗余、多分片、紧凑（`len == capacity`）且长度 `>= HEADER_LEN` 的独占 `Vec<u8>`：
+    ///   - `stores_wire == true`（FEC 开启）：仅当前 32 字节与 `header.write` 规范重建逐字节相等时
+    ///     直接移交原 `Vec`（`payload_offset = HEADER_LEN`），供零拷贝 XOR 恢复；
+    ///   - `stores_wire == false`（FEC 关闭）：永不参与 XOR 恢复，直接移交原 `Vec`
+    ///     （`payload_offset = HEADER_LEN`），省去非 FEC 路径的 `payload.to_vec()` 分配与复制；
+    /// - 其余所有情形一律回退 [`encode_slot_buf`]，严格保证 `stores_wire == true` 时
+    ///   `payload_offset = HEADER_LEN`、`stores_wire == false` 时 `payload_offset = 0`。
+    pub(super) fn into_slot_buf(self, header: &MediaHeader, stores_wire: bool) -> SlotBuf {
         match self {
-            Self::Borrowed(payload) => encode_slot_bytes(header, payload, stores_wire),
+            Self::Borrowed(payload) => encode_slot_buf(header, payload, stores_wire),
             Self::Wire(wire) => {
-                if stores_wire
-                    && !header.flags.is_parity()
+                let compact_multi = !header.flags.is_parity()
                     && header.packet_cnt > 1
                     && wire.len() == wire.capacity()
-                    && header_matches_canonical(header, &wire)
-                {
-                    wire
+                    && wire.len() >= HEADER_LEN;
+                if compact_multi && (!stores_wire || header_matches_canonical(header, &wire)) {
+                    SlotBuf {
+                        buf: wire,
+                        payload_offset: HEADER_LEN,
+                    }
                 } else {
-                    encode_slot_bytes(header, &wire[HEADER_LEN..], stores_wire)
+                    encode_slot_buf(header, &wire[HEADER_LEN..], stores_wire)
                 }
             }
         }
@@ -101,23 +128,29 @@ fn header_matches_canonical(header: &MediaHeader, wire: &[u8]) -> bool {
     wire[..HEADER_LEN] == canonical
 }
 
-/// 按槽位存储模式编码单分片缓冲：`stores_wire == true` 时拼接 32B 包头 + 负载，否则仅拷负载。
-fn encode_slot_bytes(header: &MediaHeader, payload: &[u8], stores_wire: bool) -> Vec<u8> {
+/// 按槽位存储模式编码单分片缓冲：`stores_wire == true` 时拼接规范 32B 包头 + 负载，否则仅拷负载。
+fn encode_slot_buf(header: &MediaHeader, payload: &[u8], stores_wire: bool) -> SlotBuf {
     if !stores_wire {
-        return payload.to_vec();
+        return SlotBuf {
+            buf: payload.to_vec(),
+            payload_offset: 0,
+        };
     }
     let mut wire = Vec::with_capacity(HEADER_LEN + payload.len());
     let mut head = [0u8; HEADER_LEN];
     header.write(&mut head);
     wire.extend_from_slice(&head);
     wire.extend_from_slice(payload);
-    wire
+    SlotBuf {
+        buf: wire,
+        payload_offset: HEADER_LEN,
+    }
 }
 
 impl FrameAssembler {
     /// 投入一个已校验媒体数据报（与 [`Self::push_evicting`] 语义完全等价）。
     ///
-    /// 当输入为独占缓冲且首次占用多包帧 `stores_wire == true` 的合格槽位时直接移动底层
+    /// 当输入为独占紧凑缓冲且首次占用多包帧（无论是否开启 FEC）的合格槽位时直接移动底层
     /// `Vec<u8>`，省去一次存槽分配与复制；其余路径均与 [`Self::push_evicting`] 共用同一实现。
     pub fn push_parsed_evicting(
         &mut self,

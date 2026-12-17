@@ -33,6 +33,7 @@ use crate::fec_adapter::{
 
 mod packet;
 pub use packet::ParsedDatagram;
+use packet::SlotBuf;
 use packet::SlotPayload;
 
 /// **默认并发帧数 = 2**（对应架构文档 Q3）。不要改成 8 或更大。
@@ -94,8 +95,9 @@ struct PartialFrame {
     codec: Codec,
     /// 所属媒体流标识（`0` = 全屏，`1..=255` = 窗口流），供 FEC 恢复按层隔离校验。
     layer_id: u8,
-    /// 创建期冻结的槽位存储格式：`true` 时 `slots[idx]` 存完整数据报（32B `MediaHeader` + `payload`），
-    /// 供同帧 XOR FEC 直接切片复用；`false` 时仅存 `payload`。
+    /// 创建期冻结的 FEC 槽位保护标志：`true` 时 `slots[idx]` 存规范 32B `MediaHeader` + `payload`
+    /// （`payload_offset = HEADER_LEN`），供同帧 XOR FEC 直接切片复用；`false` 时绝不参与 XOR FEC，
+    /// 槽位按 `SlotBuf::payload_offset` 存裸负载（`0`）或零拷贝含头缓冲（`HEADER_LEN`）。
     /// 即使运行期通过 `set_fec_enabled` 动态切换，已在途帧的槽位格式也绝不混杂损坏。
     stores_wire: bool,
     capture_ts: Timestamp,
@@ -103,7 +105,7 @@ struct PartialFrame {
     /// 总分片数（来自包头，同一帧的所有分片一致）
     packet_cnt: u16,
     /// 按 `packet_idx` 索引的槽位；`None` = 该分片未到
-    slots: Vec<Option<Vec<u8>>>,
+    slots: Vec<Option<SlotBuf>>,
     /// 已收到的所有不重复分片负载总字节数（仅槽位 `None -> Some` 时累加，不含 32B 包头）
     total_bytes: usize,
     /// 已收到的分片数
@@ -126,7 +128,7 @@ impl PartialFrame {
         let idx = header.packet_idx as usize;
         let payload_len = payload.payload_slice().len();
         let mut slots = vec![None; cnt];
-        slots[idx] = Some(payload.into_slot_bytes(header, stores_wire));
+        slots[idx] = Some(payload.into_slot_buf(header, stores_wire));
         let contiguous_prefix = if idx == 0 { 1 } else { 0 };
         Self {
             kind: kind_of(header),
@@ -159,7 +161,7 @@ impl PartialFrame {
         }
         let payload_len = payload.payload_slice().len();
         let had_gap = self.highest_idx_seen > self.contiguous_prefix;
-        self.slots[idx] = Some(payload.into_slot_bytes(header, self.stores_wire));
+        self.slots[idx] = Some(payload.into_slot_buf(header, self.stores_wire));
         self.total_bytes = self.total_bytes.saturating_add(payload_len);
         self.received += 1;
         self.last_seen_us = now_us;
@@ -789,7 +791,11 @@ impl FrameAssembler {
                     recover_subgroup_wire(start_idx, stride, chunk_len, parity, |g_idx| {
                         f.slots
                             .get(g_idx)
-                            .and_then(|slot| slot.as_deref())
+                            .and_then(|slot| slot.as_ref())
+                            .map(|slot| {
+                                debug_assert_eq!(slot.payload_offset, HEADER_LEN);
+                                slot.buf.as_slice()
+                            })
                             .filter(|wire| wire.len() >= HEADER_LEN && wire[24..26] == group_le)
                     })
                 } else if chunk_len == 1 {
@@ -1125,16 +1131,8 @@ impl FrameAssembler {
     fn build_frame(&self, seq: u64, f: PartialFrame) -> AssembledFrame {
         let mut data = Vec::with_capacity(f.total_bytes);
         // N5：按 packet_idx 顺序拼接，与到达顺序无关。
-        if f.stores_wire {
-            for bytes in f.slots.into_iter().flatten() {
-                if bytes.len() >= HEADER_LEN {
-                    data.extend_from_slice(&bytes[HEADER_LEN..]);
-                }
-            }
-        } else {
-            for bytes in f.slots.into_iter().flatten() {
-                data.extend_from_slice(&bytes);
-            }
+        for slot in f.slots.into_iter().flatten() {
+            data.extend_from_slice(slot.payload_slice());
         }
         AssembledFrame {
             seq: FrameSeq(seq),

@@ -165,8 +165,14 @@ fn check_red_slot(asm: &mut FrameAssembler, seq: u64, idx: usize, pkts: [Vec<u8>
     assert!(d.is_none() && ev.is_empty());
     let f = asm.frames.get(&seq).expect("frame in flight");
     let slot = f.slots[idx].as_ref().expect("slot populated");
-    assert!(f.stores_wire && slot.as_slice() == exp.as_slice());
-    assert_eq!(slot.as_ptr(), in_ptr, "G1 红例：合格槽应直接移交输入 Vec");
+    assert!(
+        f.stores_wire && slot.payload_offset == HEADER_LEN && slot.buf.as_slice() == exp.as_slice()
+    );
+    assert_eq!(
+        slot.buf.as_ptr(),
+        in_ptr,
+        "G1 红例：合格槽应直接移交输入 Vec"
+    );
     let (d, ev) = push_one(asm, Cow::Owned(tail));
     assert!(ev.is_empty() && d.expect("assembled").data == raw);
 }
@@ -286,8 +292,10 @@ fn p1_3_over_capacity_vec_falls_back_without_retaining_excess() {
     let f = p.o.frames.get(&5).expect("f5");
     for (i, ptr, cap) in meta {
         let s = f.slots[i].as_ref().expect("slot");
-        assert!(s.as_ptr() != ptr && s.capacity() < cap && s.capacity() <= pkts[i].len());
-        assert_eq!(s.as_slice(), pkts[i].as_slice());
+        assert!(
+            s.buf.as_ptr() != ptr && s.buf.capacity() < cap && s.buf.capacity() <= pkts[i].len()
+        );
+        assert_eq!(s.buf.as_slice(), pkts[i].as_slice());
     }
     let (d, ev) = p.ok("overcap_2", pkts[2].clone());
     assert!(ev.is_empty() && d.expect("f5").data == raw);
@@ -311,7 +319,11 @@ fn p1_3_non_canonical_reserved_bytes_restored_when_no_wire_seq() {
     let f = p.o.frames.get(&7).expect("f7");
     for (idx, canon) in [(0, &c0), (1, &c1)] {
         let s = f.slots[idx].as_ref().unwrap();
-        assert!(s[30..32] == [0, 0] && s.as_slice() == canon.as_slice());
+        assert!(
+            s.payload_offset == HEADER_LEN
+                && s.buf[30..32] == [0, 0]
+                && s.buf.as_slice() == canon.as_slice()
+        );
     }
     p.none("nc_par", par);
     let (rec, ev) = p.fec("nc_fec", g);
@@ -324,25 +336,133 @@ fn p1_3_mid_frame_fec_toggle_both_directions_respects_stores_wire() {
     p.gc(0);
     let (pa, pb) = (data(51, 300), data(52, 300));
     let a = mk(1, FrameKind::P, 10, &pa, 100);
-    let b = mk(2, FrameKind::P, 30, &pb, 100);
     // 正向：建帧 fec=true -> 帧中切 false。
     p.none("a0", a[0].clone());
     p.set_fec(false);
     p.none("a1", a[1].clone());
     let fa = p.o.frames.get(&1).expect("f1");
-    assert!(fa.stores_wire && fa.slots[1].as_ref().unwrap().as_slice() == a[1].as_slice());
+    assert!(fa.stores_wire && fa.slots[1].as_ref().unwrap().buf.as_slice() == a[1].as_slice());
     assert_eq!(p.ok("a2", a[2].clone()).0.expect("f1").data, pa);
-    // 反向：建帧 fec=false -> 帧中切 true，按建帧 stores_wire=false 不得移交含头 Vec。
-    p.none("b0", b[0].clone());
+    // 反向：建帧 fec=false -> 帧中切 true：按建帧 stores_wire=false 允许零拷贝移交紧凑含头 Vec（以 payload_offset=32 切片），
+    // 且使用与数据分片同 `fec_group` 的真实 PARITY 验证绝不参与 XOR FEC 恢复。
+    let mut fec = fec_sender();
+    let (w_b, g_b) = fec_wrap(&mut fec, 2, FrameKind::P, 30, &pb);
+    p.none("b0", w_b[0].clone());
     p.set_fec(true);
-    let b1 = b[1].clone();
+    let b1 = w_b[1].clone();
     let ptr = b1.as_ptr();
     assert_eq!(b1.capacity(), b1.len());
     p.none("b1", b1);
     let fb = p.o.frames.get(&2).expect("f2");
     let s = fb.slots[1].as_ref().unwrap();
-    assert!(!fb.stores_wire && s.as_ptr() != ptr && s.as_slice() == &b[1][HEADER_LEN..]);
-    assert_eq!(p.ok("b2", b[2].clone()).0.expect("f2").data, pb);
+    assert!(
+        !fb.stores_wire
+            && s.buf.as_ptr() == ptr
+            && s.payload_offset == HEADER_LEN
+            && s.payload_slice() == &w_b[1][HEADER_LEN..]
+    );
+    p.none("b_par", w_b[3].clone());
+    assert!(p.fec("b_no_fec_on_non_wire", g_b).0.is_none());
+    assert_eq!(p.ok("b2", w_b[2].clone()).0.expect("f2").data, pb);
+}
+
+#[test]
+fn p1_3_red_fec_disabled_slot_transfers_owned_vec_without_copy() {
+    let mut asm = FrameAssembler::new(MAX_F);
+    asm.set_fec_enabled(false);
+    asm.gc(100);
+
+    // 1) 新建帧与后续分片：紧凑独占 Vec 直接零拷贝移交入槽，payload_offset == HEADER_LEN。
+    let raw = data(77, 600);
+    let [p0, p1, p2]: [Vec<u8>; 3] = mk(10, FrameKind::P, 1_000, &raw, 200).try_into().unwrap();
+    let (ptr0, ptr1) = (p0.as_ptr(), p1.as_ptr());
+    assert_eq!((p0.capacity(), p1.capacity()), (p0.len(), p1.len()));
+    assert!(push_one(&mut asm, Cow::Owned(p0)).0.is_none());
+    assert!(push_one(&mut asm, Cow::Owned(p1)).0.is_none());
+    let f = asm.frames.get(&10).expect("f10");
+    assert!(!f.stores_wire);
+    let s0 = f.slots[0].as_ref().expect("slot 0");
+    let s1 = f.slots[1].as_ref().expect("slot 1");
+    assert_eq!(s0.buf.as_ptr(), ptr0);
+    assert_eq!(s1.buf.as_ptr(), ptr1);
+    assert_eq!(
+        (s0.payload_offset, s1.payload_offset),
+        (HEADER_LEN, HEADER_LEN)
+    );
+    assert_eq!(s0.payload_slice(), &raw[..200]);
+    assert_eq!(s1.payload_slice(), &raw[200..400]);
+    let (done, ev) = push_one(&mut asm, Cow::Owned(p2));
+    assert!(ev.is_empty() && done.expect("f10 assembled").data == raw);
+
+    // 2) 超容量 Vec 在 fec=false 下仍必须回退紧凑拷贝（payload_offset == 0），不保留冗余容量。
+    let raw2 = data(78, 400);
+    let pkts2 = mk(11, FrameKind::P, 2_000, &raw2, 200);
+    let mut big = Vec::with_capacity(pkts2[0].len() + 4096);
+    big.extend_from_slice(&pkts2[0]);
+    let big_ptr = big.as_ptr();
+    assert!(push_one(&mut asm, Cow::Owned(big)).0.is_none());
+    let f11 = asm.frames.get(&11).expect("f11");
+    let s11 = f11.slots[0].as_ref().expect("slot 0");
+    assert_ne!(s11.buf.as_ptr(), big_ptr);
+    assert_eq!(s11.payload_offset, 0);
+    assert_eq!(s11.buf.len(), 200);
+    assert_eq!(s11.payload_slice(), &raw2[..200]);
+    assert_eq!(
+        push_one(&mut asm, Cow::Owned(pkts2[1].clone()))
+            .0
+            .unwrap()
+            .data,
+        raw2
+    );
+
+    // 3) 乱序 + 非规范保留字节在 fec=false 下仍直接零拷贝移交并完整还原负载。
+    let raw3 = data(79, 400);
+    let [p3_0, mut p3_1]: [Vec<u8>; 2] =
+        mk(12, FrameKind::P, 3_000, &raw3, 200).try_into().unwrap();
+    p3_1[30..32].copy_from_slice(&[0xCA, 0xFE]);
+    let ptr3_1 = p3_1.as_ptr();
+    assert!(push_one(&mut asm, Cow::Owned(p3_1)).0.is_none());
+    let f12 = asm.frames.get(&12).expect("f12");
+    let s12 = f12.slots[1].as_ref().expect("slot 1");
+    assert_eq!(s12.buf.as_ptr(), ptr3_1);
+    assert_eq!(s12.payload_offset, HEADER_LEN);
+    assert_eq!(push_one(&mut asm, Cow::Owned(p3_0)).0.unwrap().data, raw3);
+
+    // 4) 空载荷多分片（wire.len() == HEADER_LEN == 32 && packet_cnt == 2）：紧凑零拷贝与超容回退均无越界且精确拼帧。
+    let payload_tail = [0x5Au8; 64];
+    let base_hdr = MediaHeader::parse(&mk(13, FrameKind::P, 4_000, &payload_tail, 64)[0]).unwrap();
+    let mut h0 = base_hdr;
+    h0.packet_idx = 0;
+    h0.packet_cnt = 2;
+    h0.payload_len = 0;
+    let mut empty_h0 = [0u8; HEADER_LEN];
+    h0.write(&mut empty_h0);
+    let p_empty = empty_h0.to_vec();
+    let p_empty_ptr = p_empty.as_ptr();
+    assert_eq!(p_empty.len(), HEADER_LEN);
+    assert_eq!(p_empty.capacity(), HEADER_LEN);
+
+    let mut tail_wire = Vec::with_capacity(HEADER_LEN + payload_tail.len() + 2048);
+    let mut h1 = base_hdr;
+    h1.packet_idx = 1;
+    h1.packet_cnt = 2;
+    h1.payload_len = payload_tail.len() as u16;
+    let mut h1_bytes = [0u8; HEADER_LEN];
+    h1.write(&mut h1_bytes);
+    tail_wire.extend_from_slice(&h1_bytes);
+    tail_wire.extend_from_slice(&payload_tail);
+
+    assert!(push_one(&mut asm, Cow::Owned(p_empty)).0.is_none());
+    let f13 = asm.frames.get(&13).expect("f13");
+    let s13 = f13.slots[0].as_ref().expect("slot 0");
+    assert_eq!(s13.buf.as_ptr(), p_empty_ptr);
+    assert_eq!(s13.payload_offset, HEADER_LEN);
+    assert!(s13.payload_slice().is_empty());
+    assert_eq!(f13.total_bytes, 0);
+    let assembled13 = push_one(&mut asm, Cow::Owned(tail_wire))
+        .0
+        .expect("f13 done");
+    assert_eq!(assembled13.data, payload_tail);
 }
 
 #[test]

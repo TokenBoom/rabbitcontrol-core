@@ -185,8 +185,19 @@ fn legacy_none_not_fabricated_by_cancellable_or_switchable() {
     let w = wrap_cancel(Box::new(LegacyNoneTransport), true);
     let (sw, _) = new_sw(Box::new(LegacyNoneTransport), Role::Host);
     let (r_c, r_s) = (w.tx_queued_bytes_and_idr(), sw.tx_queued_bytes_and_idr());
+    assert_eq!(
+        [
+            w.tx_queue_snapshot_for_stream(1),
+            sw.tx_queue_snapshot_for_stream(1)
+        ],
+        [None, None]
+    );
     let nested = wrap_cancel(Box::new(sw), true);
     let r_n = (&nested as &dyn Transport).tx_queued_bytes_and_idr();
+    assert_eq!(
+        (&nested as &dyn Transport).tx_queue_snapshot_for_stream(1),
+        None
+    );
     assert_eq!([r_c, r_s, r_n], [None, None, None]);
 }
 
@@ -232,19 +243,33 @@ fn p2p_quic_and_held_forward_real_quic_empty_snapshot() {
     let host = th.join().expect("join").expect("p2p host");
 
     let inner = host.transport.tx_queued_bytes_and_idr();
+    let inner_stream = host.transport.tx_queue_snapshot_for_stream(2);
     let p2p = host.tx_queued_bytes_and_idr();
+    let p2p_stream = host.tx_queue_snapshot_for_stream(2);
     let guard = acquire_local_udp_port_for_p2p(None);
     assert!(!guard.is_holding());
     let held = P2pHeldTransport::new(host, guard);
     let held_s = held.tx_queued_bytes_and_idr();
+    let held_stream = held.tx_queue_snapshot_for_stream(2);
     let (sw, _) = new_sw(Box::new(held), Role::Host);
-    let full_s = wrap_cancel(Box::new(sw), true).tx_queued_bytes_and_idr();
+    let wrapped = wrap_cancel(Box::new(sw), true);
+    let full_s = wrapped.tx_queued_bytes_and_idr();
+    let full_stream = wrapped.tx_queue_snapshot_for_stream(2);
     drop(client);
 
     assert_eq!(inner, Some((0, 0)), "real inner QuicTransport baseline");
     assert_eq!(
+        inner_stream,
+        Some(rc_net::StreamTxQueueSnapshot::default()),
+        "real inner QuicTransport stream snapshot baseline"
+    );
+    assert_eq!(
         [p2p, held_s, full_s],
         [inner, inner, inner],
         "inner={inner:?}; p2p={p2p:?}, held={held_s:?}, full={full_s:?}"
+    );
+    assert_eq!(
+        [p2p_stream, held_stream, full_stream],
+        [inner_stream, inner_stream, inner_stream]
     );
 }

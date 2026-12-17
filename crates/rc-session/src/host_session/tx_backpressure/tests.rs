@@ -196,3 +196,115 @@ fn window_empty_and_below_threshold_ticks() {
         }
     }
 }
+
+/// 验证单锁流级快照 `tx_queue_snapshot_for_stream -> Some(snap)` 在三种传输模式下
+/// 与旧多 getter 分支 100% 逐位等价，且零调用任何旧独立 getter。
+#[test]
+fn stream_snapshot_matches_legacy_across_all_transport_modes() {
+    struct DualTx {
+        live_rtt: bool,
+        reliable: bool,
+        snap: Option<rc_net::StreamTxQueueSnapshot>,
+        raw: rc_net::StreamTxQueueSnapshot,
+        snap_calls: Cell<usize>,
+        legacy_calls: Cell<usize>,
+    }
+
+    impl Transport for DualTx {
+        fn send_datagram(&mut self, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn send_reliable(&mut self, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn poll(&mut self, _: Duration) -> Result<Vec<NetEvent>> {
+            Ok(Vec::new())
+        }
+        fn stats(&self) -> NetStats {
+            NetStats::default()
+        }
+        fn has_live_rtt(&self) -> bool {
+            self.live_rtt
+        }
+        fn is_reliable_media(&self) -> bool {
+            self.reliable
+        }
+        fn tx_queue_snapshot_for_stream(&self, _id: u8) -> Option<rc_net::StreamTxQueueSnapshot> {
+            self.snap_calls.set(self.snap_calls.get() + 1);
+            self.snap
+        }
+        fn tx_queued_bytes_and_idr(&self) -> Option<(usize, usize)> {
+            self.legacy_calls.set(self.legacy_calls.get() + 1);
+            Some((self.raw.global_bytes, self.raw.global_idr_bytes))
+        }
+        fn tx_queued_bytes(&self) -> usize {
+            self.legacy_calls.set(self.legacy_calls.get() + 1);
+            self.raw.global_bytes
+        }
+        fn tx_queued_idr_bytes(&self) -> usize {
+            self.legacy_calls.set(self.legacy_calls.get() + 1);
+            self.raw.global_idr_bytes
+        }
+        fn tx_queued_bytes_for_stream(&self, _id: u8) -> usize {
+            self.legacy_calls.set(self.legacy_calls.get() + 1);
+            self.raw.stream_bytes
+        }
+        fn tx_queued_idr_bytes_for_stream(&self, _id: u8) -> usize {
+            self.legacy_calls.set(self.legacy_calls.get() + 1);
+            self.raw.stream_idr_bytes
+        }
+    }
+
+    let stream_th = THRESHOLDS[0];
+    let global_th = THRESHOLDS[1];
+    let cases = [
+        (0, 0, 0, 0),
+        (4_096, 4_096, 4_096, 4_096),
+        (stream_th - 1, 0, global_th - 1, 0),
+        (stream_th, 0, global_th - 1, 0),
+        (stream_th - 1, 0, global_th + 1024, IDR),
+        (stream_th, 0, global_th + 1024, IDR),
+        (0, 0, global_th + 1024, 0),
+        (0, 0, TCP_HARD - 1, 0),
+        (0, 0, TCP_HARD - 1, IDR),
+        (0, 0, TCP_HARD, 0),
+        (0, 0, TCP_HARD, IDR),
+    ];
+
+    for (live_rtt, reliable) in [(true, false), (false, true), (false, false)] {
+        for (sb, si, gb, gi) in cases {
+            let raw = rc_net::StreamTxQueueSnapshot {
+                stream_bytes: sb,
+                stream_idr_bytes: si,
+                global_bytes: gb,
+                global_idr_bytes: gi,
+            };
+            let fast = DualTx {
+                live_rtt,
+                reliable,
+                snap: Some(raw),
+                raw,
+                snap_calls: Cell::new(0),
+                legacy_calls: Cell::new(0),
+            };
+            let legacy = DualTx {
+                live_rtt,
+                reliable,
+                snap: None,
+                raw,
+                snap_calls: Cell::new(0),
+                legacy_calls: Cell::new(0),
+            };
+            let got_fast =
+                classify_window_tx_backpressure(Some(&fast), 3, stream_th, global_th, TCP_HARD);
+            let got_legacy =
+                classify_window_tx_backpressure(Some(&legacy), 3, stream_th, global_th, TCP_HARD);
+            assert_eq!(
+                got_fast, got_legacy,
+                "mismatch for live_rtt={live_rtt} reliable={reliable} raw={raw:?}"
+            );
+            assert_eq!(fast.snap_calls.get(), 1);
+            assert_eq!(fast.legacy_calls.get(), 0);
+        }
+    }
+}

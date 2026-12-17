@@ -957,6 +957,11 @@ impl Transport for QuicTransport {
         Some((p.queued_bytes(), p.queued_idr_bytes()))
     }
 
+    fn tx_queue_snapshot_for_stream(&self, layer_id: u8) -> Option<crate::StreamTxQueueSnapshot> {
+        let p = self.shared.pacer.lock().expect("pacer");
+        Some(p.queue_snapshot_for_stream(layer_id))
+    }
+
     fn tx_queued_bytes_for_stream(&self, layer_id: u8) -> usize {
         self.shared
             .pacer

@@ -445,6 +445,14 @@ impl CapMailbox {
         self.overwritten_frames.load(Ordering::Relaxed)
     }
 
+    /// 交接邮箱中是否存在尚未消费的控制事件、单槽待消费/留存帧或待结算的单次 IDR 背压丢弃记录。
+    pub(super) fn has_pending_or_held(&self) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        !guard.ctrl.is_empty()
+            || guard.latest_frame.is_some()
+            || guard.pending_idr_bp_evicted_ts.is_some()
+    }
+
     /// 现有单元测试复用的无留存出队薄封装（直接覆盖生产 [`Self::pop_next_with_policy`]）。
     #[cfg(test)]
     pub(super) fn pop_next(&self) -> (Option<CapMsg>, bool) {

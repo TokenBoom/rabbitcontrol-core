@@ -97,6 +97,19 @@ impl NetConfig {
     }
 }
 
+/// 单次同步锁下取得的指定流与全局发送队列积压字节快照（供多窗口背压分类单锁读取）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StreamTxQueueSnapshot {
+    /// 指定流（`layer_id`）当前排队总字节数（含本流 IDR）。
+    pub stream_bytes: usize,
+    /// 指定流（`layer_id`）当前排队在途 IDR 字节数。
+    pub stream_idr_bytes: usize,
+    /// 全局发送队列当前排队总字节数（含全部流）。
+    pub global_bytes: usize,
+    /// 全局发送队列当前排队在途 IDR 总字节数（含全部流）。
+    pub global_idr_bytes: usize,
+}
+
 /// 传输层统一接口（契约 §7.3，签名不可自创）。
 ///
 /// 实现见 [`quic::QuicTransport`]。所有方法都是**同步**的：本项目的管线
@@ -162,6 +175,14 @@ pub trait Transport: Send {
     /// 不具备原子联合读取能力时返回 `None`，严禁先后调用 [`Self::tx_queued_bytes`] 与
     /// [`Self::tx_queued_idr_bytes`] 伪造一致性。
     fn tx_queued_bytes_and_idr(&self) -> Option<(usize, usize)> {
+        None
+    }
+
+    /// 原子读取指定流（`layer_id`）与全局发送队列积压字节快照（默认 `None`）。
+    ///
+    /// 仅当实现能在单次同步锁下同时取得本流与全局一致字节数时才返回 `Some`；
+    /// 不具备单锁联合读取能力时返回 `None`，严禁分多次调用独立 getter 伪造一致性。
+    fn tx_queue_snapshot_for_stream(&self, _layer_id: u8) -> Option<StreamTxQueueSnapshot> {
         None
     }
 

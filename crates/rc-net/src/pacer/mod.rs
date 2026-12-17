@@ -877,6 +877,22 @@ impl Pacer {
         }
     }
 
+    /// 在单次只读访问中同时返回指定流（`layer_id`）与全局排队字节快照，供会话层单锁完成背压分类。
+    pub fn queue_snapshot_for_stream(&self, layer_id: u8) -> crate::StreamTxQueueSnapshot {
+        let (stream_bytes, stream_idr_bytes) = if layer_id == 0 {
+            (self.layer0_queued_bytes, self.layer0_idr_bytes)
+        } else {
+            self.window_stream(layer_id)
+                .map_or((0, 0), |s| (s.queued_bytes, s.queued_idr_bytes))
+        };
+        crate::StreamTxQueueSnapshot {
+            stream_bytes,
+            stream_idr_bytes,
+            global_bytes: self.queued_bytes,
+            global_idr_bytes: self.queued_idr_bytes,
+        }
+    }
+
     /// 队列是否为空。
     pub fn is_empty(&self) -> bool {
         self.queue.is_empty()

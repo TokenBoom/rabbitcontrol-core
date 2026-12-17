@@ -134,6 +134,7 @@ impl HostSession {
         self.deferred_idr_request = false;
         self.deferred_idr_reason = None;
         self.last_idr_sent_at = None;
+        self.desktop_tx_drain_pending = false;
         if self.pipeline.is_some() {
             let used_shared = self
                 .pipeline
@@ -170,6 +171,7 @@ impl HostSession {
         if self.pipeline_alive {
             if let Some(p) = self.pipeline.as_mut() {
                 self.media_paused = false;
+                self.last_fec_sample_us = None;
                 p.request_idr();
                 if !self.window_streams.is_empty() {
                     let now_u32 = (self.clock)();
@@ -285,9 +287,11 @@ impl HostSession {
             t.set_pacing_rate(pacing_bps);
         }
         self.last_applied_pacing_bps = pacing_bps;
+        self.last_fec_sample_us = None;
         self.deferred_idr_request = false;
         self.deferred_idr_reason = None;
         self.last_idr_sent_at = None;
+        self.desktop_tx_drain_pending = false;
         let was_initial_pending = self.pending_initial_pipeline && self.pipeline.is_none();
         let now = (self.clock)();
         let now_u64 = self.now_us_u64();
@@ -648,6 +652,7 @@ impl HostSession {
         self.deferred_idr_request = false;
         self.deferred_idr_reason = None;
         self.last_idr_sent_at = None;
+        self.desktop_tx_drain_pending = false;
 
         // 延迟首次建流从 Pending 时钟切入真实主机时钟零点时，无条件重锚刷新基准与失活看门狗，
         // 防止 `now < pending_base` 触发 71.58 分钟回绕误判；常规热切换保留既有回绕守卫。
@@ -656,6 +661,7 @@ impl HostSession {
         if was_initial_pending {
             let jumped_back = self.refresh_base_us.is_some_and(|base| now < base);
             self.refresh_base_us = Some(now);
+            self.last_fec_sample_us = None;
             if self.last_client_rx_us.is_some() {
                 self.last_client_rx_us = Some(now_u64);
             }

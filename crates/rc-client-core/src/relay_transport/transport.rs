@@ -165,6 +165,14 @@ impl Transport for E2eeRelayTransport {
         self.inner.tx_queued_bytes()
     }
 
+    fn tx_queued_bytes_and_idr(&self) -> Option<(usize, usize)> {
+        self.inner.tx_queued_bytes_and_idr()
+    }
+
+    fn tx_queue_snapshot_for_stream(&self, layer_id: u8) -> Option<rc_net::StreamTxQueueSnapshot> {
+        self.inner.tx_queue_snapshot_for_stream(layer_id)
+    }
+
     fn tx_queued_bytes_for_stream(&self, layer_id: u8) -> usize {
         self.inner.tx_queued_bytes_for_stream(layer_id)
     }

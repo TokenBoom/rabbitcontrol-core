@@ -734,6 +734,11 @@ impl HostSession {
         self.fec_smoothed_loss = 0.0;
         self.last_tx_loss_rate = 0.0;
         self.fec_active = false;
+        self.desktop_tx_drain_pending = false;
+        self.last_fec_sample_us = None;
+        if self.window_streams.is_empty() {
+            self.may_have_foreign_queued_media = false;
+        }
         self.last_applied_pacing_bps = 0;
         self.desktop_applied_bitrate_bps = None;
         self.last_idr_sent_at = None;

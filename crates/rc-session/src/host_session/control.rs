@@ -130,6 +130,7 @@ impl HostSession {
                 // 只计数（rebind 已保证连接存活，N9）。
                 NetEvent::PathChanged => {
                     self.rstats.path_changes += 1;
+                    self.last_fec_sample_us = None;
                 }
                 // host 不收媒体数据报（方向错误）：忽略计数，不缓存（S4/S7）。
                 NetEvent::Datagram(_) => {

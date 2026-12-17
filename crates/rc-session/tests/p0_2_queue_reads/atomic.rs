@@ -272,9 +272,9 @@ fn run_idle((name, pause, open_n, close_all): (&str, bool, usize, bool)) -> RunR
     let d = |i| e[i] - b[i];
     let act = [dg, d(0), d(1), d(2), d(3), d(4)];
     let desk = !pause;
-    let mut exp = QueueCounts::expected_b5(TICKS, desk, &wins);
-    (exp.q_bytes, exp.q_idr_bytes) = (TICKS * u64::from(desk), 0);
-    let (ea, (sb, si, ot)) = (TICKS * wins.len() as u64, got.sums());
+    let exp = QueueCounts::expected_b5(TICKS, desk, &wins);
+    // P1-4 + P1-1：全静屏桌面与静止窗口均零队列查询，因此原子联合读计数 `ea` 为 0。
+    let (ea, (sb, si, ot)) = (0u64, got.sums());
     let ok = got.diag == 0 && got.other_diag == 0 && act == [0; 6] && got == exp && ga == ea;
     let (wn, tot, qb, qi) = (wins.len(), ot + ga, got.q_bytes, got.q_idr_bytes);
     let (gd, od, ec, fw) = (got.diag, got.other_diag, act[3], act[4]);
@@ -348,8 +348,13 @@ fn run_backlog((name, desktop, hold): (&str, bool, bool)) -> RunRes {
     }
     for &sid in &wins {
         let wr = [rc(sid, 0), rc(sid, 1), rc(sid, 2)];
-        if wr != [0, 0, 1] && !(sid == io && wr[0] == 0 && wr[1] == 0 && wr[2] <= 1) {
-            errs.push(format!("win({sid})_r={wr:?}"));
+        if sid == tgt {
+            if wr != [0, 0, 1] {
+                errs.push(format!("active win({sid})_r={wr:?}"));
+            }
+        } else if wr != [0, 0, 0] {
+            // P1-4：静止未产出帧且无延迟 IDR 的窗口必须零队列查询。
+            errs.push(format!("idle win({sid})_r={wr:?}"));
         }
     }
     if sd1 != ex1 || (desktop && dd1 != ex1) {

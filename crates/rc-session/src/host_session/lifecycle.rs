@@ -202,6 +202,8 @@ impl HostSession {
         self.last_applied_pacing_bps = 0;
         self.last_applied_tail_drop_non_idr = None;
         self.last_idr_sent_at = None;
+        self.desktop_tx_drain_pending = false;
+        self.last_fec_sample_us = None;
         self.deferred_idr_request = false;
         self.deferred_idr_reason = None;
         self.bw_probe_pacing_boost = false;
@@ -212,8 +214,12 @@ impl HostSession {
             ws.last_frame_sent_at = None;
             ws.last_frame_sent_tx_dropped = 0;
             ws.last_idr_sent_at = None;
+            ws.tx_drain_pending = false;
             ws.deferred_idr_request = false;
             ws.staggered_idr_at_us = None;
+        }
+        if self.window_streams.is_empty() {
+            self.may_have_foreign_queued_media = false;
         }
         self.state = SessionState::Detached;
     }
@@ -246,6 +252,8 @@ impl HostSession {
         self.last_frame_sent_at = None;
         self.last_frame_sent_tx_dropped = 0;
         self.last_idr_sent_at = None;
+        self.desktop_tx_drain_pending = false;
+        self.last_fec_sample_us = None;
     }
 
     /// Detached 期单个候选连接的握手/鉴权超时预算（微秒，H2）。
@@ -547,8 +555,12 @@ impl HostSession {
                 ws.last_frame_sent_at = None;
                 ws.last_frame_sent_tx_dropped = 0;
                 ws.last_idr_sent_at = None;
+                ws.tx_drain_pending = false;
                 ws.deferred_idr_request = false;
                 ws.staggered_idr_at_us = None;
+            }
+            if self.window_streams.is_empty() {
+                self.may_have_foreign_queued_media = false;
             }
             self.schedule_window_idrs_on_path_switch();
             self.stream_b_target_window = 0;
@@ -573,6 +585,8 @@ impl HostSession {
             self.last_applied_pacing_bps = 0;
             self.last_applied_tail_drop_non_idr = None;
             self.last_idr_sent_at = None;
+            self.desktop_tx_drain_pending = false;
+            self.last_fec_sample_us = None;
             self.deferred_idr_request = false;
             self.deferred_idr_reason = None;
             self.bw_probe_pacing_boost = false;
@@ -656,6 +670,8 @@ impl HostSession {
         self.last_applied_pacing_bps = 0;
         self.last_applied_tail_drop_non_idr = None;
         self.last_idr_sent_at = None;
+        self.desktop_tx_drain_pending = false;
+        self.last_fec_sample_us = None;
         self.deferred_idr_request = false;
         self.deferred_idr_reason = None;
         self.bw_probe_pacing_boost = false;
@@ -665,8 +681,12 @@ impl HostSession {
             ws.last_frame_sent_at = None;
             ws.last_frame_sent_tx_dropped = 0;
             ws.last_idr_sent_at = None;
+            ws.tx_drain_pending = false;
             ws.deferred_idr_request = false;
             ws.staggered_idr_at_us = None;
+        }
+        if self.window_streams.is_empty() {
+            self.may_have_foreign_queued_media = false;
         }
         self.state = SessionState::Detached;
         Ok(true)
@@ -797,6 +817,8 @@ impl HostSession {
         self.last_applied_pacing_bps = 0;
         self.last_applied_tail_drop_non_idr = None;
         self.last_idr_sent_at = None;
+        self.desktop_tx_drain_pending = false;
+        self.last_fec_sample_us = None;
         self.deferred_idr_request = false;
         self.deferred_idr_reason = None;
         self.bw_probe_pacing_boost = false;

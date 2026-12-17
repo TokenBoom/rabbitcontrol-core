@@ -359,6 +359,10 @@ impl Transport for P2pHeldTransport {
         self.conn.tx_queued_bytes_and_idr()
     }
 
+    fn tx_queue_snapshot_for_stream(&self, layer_id: u8) -> Option<rc_net::StreamTxQueueSnapshot> {
+        self.conn.tx_queue_snapshot_for_stream(layer_id)
+    }
+
     fn tx_queued_bytes_for_stream(&self, layer_id: u8) -> usize {
         self.conn.tx_queued_bytes_for_stream(layer_id)
     }

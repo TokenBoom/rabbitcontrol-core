@@ -95,6 +95,7 @@ impl HostSession {
         self.pending_initial_pipeline = false;
         self.desktop_applied_bitrate_bps = None;
         self.last_idr_sent_at = None;
+        self.desktop_tx_drain_pending = false;
         self.deferred_idr_request = false;
         self.deferred_idr_reason = None;
     }
@@ -297,6 +298,8 @@ impl HostSession {
                         t.set_pacing_rate(pacing_bps);
                     }
                     self.last_applied_pacing_bps = pacing_bps;
+                    self.desktop_tx_drain_pending = false;
+                    self.last_fec_sample_us = None;
                     self.deferred_idr_request = false;
                     self.deferred_idr_reason = None;
                     self.last_idr_sent_at = None;

@@ -331,6 +331,14 @@ impl Transport for TcpP2pConnection {
         self.transport.tx_queued_bytes()
     }
 
+    fn tx_queued_bytes_and_idr(&self) -> Option<(usize, usize)> {
+        self.transport.tx_queued_bytes_and_idr()
+    }
+
+    fn tx_queue_snapshot_for_stream(&self, layer_id: u8) -> Option<rc_net::StreamTxQueueSnapshot> {
+        self.transport.tx_queue_snapshot_for_stream(layer_id)
+    }
+
     fn tx_queued_bytes_for_stream(&self, layer_id: u8) -> usize {
         self.transport.tx_queued_bytes_for_stream(layer_id)
     }

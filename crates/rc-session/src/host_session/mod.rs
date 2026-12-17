@@ -300,6 +300,10 @@ pub struct HostSession {
     last_tx_loss_rate: f32,
     /// 自适应 XOR FEC 死区滞回状态（`true` 时允许发冗余包，`<= 0.05%` 退出，`>= 0.20%` 开启）。
     fec_active: bool,
+    /// 桌面流刚向发送队列提交过数据报、尚未观测到队列排空归零（防刚发大 IDR 后静屏漏置 `tx_queue_congested` / `tx_idr_backpressure`）。
+    desktop_tx_drain_pending: bool,
+    /// 最近一次调用 [`Self::update_fec_loss_rate`] 采样底层丢包率时的会话时钟（微秒，供洁净静屏稳态 50ms 节流）。
+    last_fec_sample_us: Option<u32>,
     /// 最近一次已下发给传输层 Pacer 的平滑发送速率（bps），避免每拍重复加锁刷新。
     last_applied_pacing_bps: u64,
     /// 最近一次已同步给传输层的非 IDR 尾丢弃模式（`Some(true)` = 预编码透传模式开启），避免每拍重复加锁。
@@ -332,6 +336,8 @@ pub struct HostSession {
     closed_window_streams: Vec<ClosedWindowStream>,
     /// 上一次窗口码率周期性重平衡的会话钟时刻（u32 回绕微秒）。
     last_window_rebalance_us: Option<u32>,
+    /// 窗口流拍次排序复用缓冲（避免每拍堆分配 `Vec<u8>`）。
+    window_stream_ids_scratch: Vec<u8>,
     /// 平台注入的单应用窗口输入与 Unicode 文本处理器。
     window_input_handler: Option<Box<dyn WindowInputHandler>>,
     /// Stream B 是否允许解码 `0x07 TargetWindow`（由能力协商或未显式设定时的处理器注入开启）。
@@ -521,6 +527,8 @@ impl HostSession {
             fec_smoothed_loss: 0.0,
             last_tx_loss_rate: 0.0,
             fec_active: false,
+            desktop_tx_drain_pending: false,
+            last_fec_sample_us: None,
             last_applied_pacing_bps: 0,
             last_applied_tail_drop_non_idr: None,
             last_idr_sent_at: None,
@@ -536,6 +544,7 @@ impl HostSession {
             pending_window_idr_acks: Vec::new(),
             closed_window_streams: Vec::new(),
             last_window_rebalance_us: None,
+            window_stream_ids_scratch: Vec::new(),
             window_input_handler: None,
             allow_stream_b_window_events: false,
             allow_stream_b_unicode_text: false,
@@ -709,8 +718,66 @@ impl HostSession {
         }
         if !poll_outcome.dirty && poll_outcome.bye.is_none() && !poll_outcome.disconnected {
             if self.has_active_media() {
-                let effective_fec_loss = self.update_fec_loss_rate();
-                let effective_payload = self.effective_max_packet_payload();
+                const IDLE_FEC_SAMPLE_INTERVAL_US: u32 = 50_000;
+                let is_passthrough = !self.media_paused
+                    && self
+                        .pipeline
+                        .as_ref()
+                        .is_some_and(HostPipeline::is_pre_encoded_passthrough);
+                if !self.media_paused && self.last_applied_tail_drop_non_idr != Some(is_passthrough)
+                {
+                    if let Some(t) = self.transport.as_mut() {
+                        t.set_tail_drop_non_idr(is_passthrough);
+                    }
+                    self.last_applied_tail_drop_non_idr = Some(is_passthrough);
+                }
+
+                let needs_foreign_media_clear = !is_passthrough
+                    && self.may_have_foreign_queued_media
+                    && self.window_streams.is_empty()
+                    && self.transport.as_ref().is_some_and(|t| t.has_live_rtt());
+                let desktop_needs_work = !self.media_paused
+                    && self.pipeline.is_some()
+                    && (self.deferred_idr_request
+                        || self.desktop_tx_drain_pending
+                        || needs_foreign_media_clear
+                        || self.pipeline.as_ref().is_some_and(HostPipeline::needs_tick));
+                let any_window_needs_work = self.window_streams.values().any(|ws| {
+                    ws.pipeline.needs_tick()
+                        || ws.tx_drain_pending
+                        || ws.deferred_idr_request
+                        || ws.staggered_idr_at_us.is_some()
+                        || ws
+                            .pipeline
+                            .live_capture_resolution_with_gen()
+                            .is_some_and(|(res_gen, _)| res_gen != ws.last_synced_capture_res_gen)
+                });
+                let any_media_needs_work = desktop_needs_work || any_window_needs_work;
+
+                let fec_now_us = (self.clock)();
+                let clean_idle = !any_media_needs_work
+                    && !self.fec_active
+                    && self.fec_smoothed_loss == 0.0
+                    && self.last_tx_loss_rate == 0.0;
+                let effective_fec_loss = if !clean_idle
+                    || self.last_fec_sample_us.is_none_or(|last| {
+                        fec_now_us.wrapping_sub(last) >= IDLE_FEC_SAMPLE_INTERVAL_US
+                    }) {
+                    let loss = self.update_fec_loss_rate();
+                    self.last_fec_sample_us = Some(fec_now_us);
+                    if let Some(p) = self.pipeline.as_ref() {
+                        p.set_fec_loss_rate(loss);
+                    }
+                    for ws in self.window_streams.values() {
+                        ws.pipeline.set_fec_loss_rate(loss);
+                    }
+                    loss
+                } else {
+                    0.0
+                };
+
+                let mut effective_payload: Option<usize> =
+                    any_media_needs_work.then(|| self.effective_max_packet_payload());
                 let pacing_bps = compute_pacing_rate_bps_for_loss(
                     self.current_bitrate_bps(),
                     self.fec_smoothed_loss,
@@ -721,17 +788,7 @@ impl HostSession {
                     }
                     self.last_applied_pacing_bps = pacing_bps;
                 }
-                if !self.media_paused {
-                    let is_passthrough = self
-                        .pipeline
-                        .as_ref()
-                        .is_some_and(HostPipeline::is_pre_encoded_passthrough);
-                    if self.last_applied_tail_drop_non_idr != Some(is_passthrough) {
-                        if let Some(t) = self.transport.as_mut() {
-                            t.set_tail_drop_non_idr(is_passthrough);
-                        }
-                        self.last_applied_tail_drop_non_idr = Some(is_passthrough);
-                    }
+                if desktop_needs_work {
                     let queued_idr_bytes = self.transport.as_ref().map_or(0, |t| {
                         t.tx_queued_idr_bytes_for_stream(rc_proto::DESKTOP_STREAM_ID)
                     });
@@ -761,9 +818,11 @@ impl HostSession {
                             pacing_bps,
                             queued_idr_bytes,
                         );
+                    let desktop_payload = *effective_payload
+                        .get_or_insert_with(|| self.effective_max_packet_payload());
                     let (produced, desktop_uses_shared_seq) = match self.pipeline.as_mut() {
                         Some(p) => {
-                            p.set_max_packet_payload(effective_payload);
+                            p.set_max_packet_payload(desktop_payload);
                             p.set_fec_loss_rate(effective_fec_loss);
                             p.set_tx_queue_backpressure(tx_congested, tx_idr_backpressure);
                             (p.tick((self.clock)())?, p.uses_shared_frame_seq())
@@ -886,6 +945,7 @@ impl HostSession {
                             self.desktop_batch_seq = batch_max_seq;
                         }
                         if report.datagrams_sent > 0 {
+                            self.desktop_tx_drain_pending = true;
                             self.last_frame_sent_at = Some((self.clock)());
                             self.last_frame_sent_tx_dropped =
                                 latest_tx_dropped.unwrap_or_else(|| {
@@ -927,11 +987,17 @@ impl HostSession {
                                 self.deferred_idr_request = true;
                             }
                         }
+                        if report.datagrams_sent == 0 && queued_idr_bytes == 0 && !tx_congested {
+                            self.desktop_tx_drain_pending = false;
+                        }
+                    } else if queued_idr_bytes == 0 && !tx_congested {
+                        self.desktop_tx_drain_pending = false;
                     }
                 }
                 // 旁路多窗口流同拍单线程整帧原子发包与隔离背压（C-P0-4）。
                 self.tick_window_streams(
-                    effective_payload,
+                    any_window_needs_work,
+                    &mut effective_payload,
                     effective_fec_loss,
                     pacing_bps,
                     &mut report,
@@ -1282,8 +1348,13 @@ impl HostSession {
             return 0.0;
         }
 
+        const LOSS_ZERO_FLOOR: f32 = 1e-6;
         self.fec_smoothed_loss =
             LOSS_EMA_ALPHA * sample + (1.0 - LOSS_EMA_ALPHA) * self.fec_smoothed_loss;
+        // 消除 IEEE-754 f32 次正规数不动点（0.75 * 2^-148 永远舍入回自身），确保无丢包后可干净归零恢复洁净静屏节流。
+        if sample == 0.0 && self.fec_smoothed_loss < LOSS_ZERO_FLOOR {
+            self.fec_smoothed_loss = 0.0;
+        }
         if self.fec_active {
             if self.fec_smoothed_loss <= FEC_DISABLE_THRESHOLD {
                 self.fec_active = false;
@@ -1314,6 +1385,7 @@ impl HostSession {
         if self.state != SessionState::Streaming {
             return;
         }
+        self.last_fec_sample_us = None;
         if !self.media_paused {
             let queued_idr_bytes = self.transport.as_ref().map_or(0, |t| {
                 t.tx_queued_idr_bytes_for_stream(rc_proto::DESKTOP_STREAM_ID)
