@@ -100,12 +100,26 @@ pub struct SessionInputHandle {
     pub(in crate::session_bridge) watch_only: Arc<AtomicBool>,
     pub(in crate::session_bridge) running: Arc<AtomicBool>,
     pub(in crate::session_bridge) scroll_state: Arc<ScrollDispatchState>,
+    pub(in crate::session_bridge) clipboard_sync_requested: Arc<AtomicBool>,
 }
 
 impl SessionInputHandle {
     /// 查询会话是否仍在运行。
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::Acquire)
+    }
+
+    /// 请求会话线程立即唤醒本机剪贴板后端并执行一次无节流同步检查（供粘贴快捷键前无锁触发）。
+    ///
+    /// 仅设置原子标志并经 `input_tx.wake_transport()` 唤醒会话线程，绝不阻塞、不走 `cmd_tx` 有界队列；
+    /// `watch_only` 态或会话已结束时静默忽略。
+    pub fn sync_clipboard_now(&self) {
+        if !self.is_running() || self.watch_only.load(Ordering::Acquire) {
+            return;
+        }
+        if !self.clipboard_sync_requested.swap(true, Ordering::AcqRel) {
+            self.input_tx.wake_transport();
+        }
     }
 
     /// 经会话级 `WheelAccumulator` 与 `SUPPORTS_PIXEL_SCROLL` 协商能力分发 DOM / UI 输入事件。
@@ -232,6 +246,7 @@ pub struct SessionHandle {
     pub(in crate::session_bridge) external_network_gen: Arc<AtomicU64>,
     pub(in crate::session_bridge) window_shared: Arc<WindowBridgeShared>,
     pub(in crate::session_bridge) lock_state_sync: LockStateSyncShared,
+    pub(in crate::session_bridge) clipboard_sync_requested: Arc<AtomicBool>,
     pub(in crate::session_bridge) codec_choice_snapshot: Arc<Mutex<Option<CodecChoiceSnapshot>>>,
     pub(in crate::session_bridge) session_exited: Option<Arc<WorkerExitSignal>>,
     pub(in crate::session_bridge) thread: Option<JoinHandle<()>>,
@@ -291,6 +306,7 @@ impl SessionHandle {
         let scroll_state = Arc::new(ScrollDispatchState::new());
         let window_shared = Arc::new(WindowBridgeShared::new());
         let lock_state_sync = LockStateSyncShared::new();
+        let clipboard_sync_requested = Arc::new(AtomicBool::new(false));
         let codec_choice_snapshot: Arc<Mutex<Option<CodecChoiceSnapshot>>> =
             Arc::new(Mutex::new(None));
         cfg.encrypt_connection = true;
@@ -317,6 +333,7 @@ impl SessionHandle {
         let t_external_network_gen = Arc::clone(&external_network_gen);
         let t_window_shared = Arc::clone(&window_shared);
         let t_lock_state_sync = lock_state_sync.clone();
+        let t_clipboard_sync_requested = Arc::clone(&clipboard_sync_requested);
         let t_codec_choice_snapshot = Arc::clone(&codec_choice_snapshot);
         let session_exited = Arc::new(WorkerExitSignal::new());
         let t_session_exited = Arc::clone(&session_exited);
@@ -331,6 +348,7 @@ impl SessionHandle {
                 let mut file_worker = file_worker;
                 let window_shared_cleanup = Arc::clone(&t_window_shared);
                 let lock_state_cleanup = t_lock_state_sync.clone();
+                let clipboard_sync_cleanup = Arc::clone(&t_clipboard_sync_requested);
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     run_session_thread(SessionThreadArgs {
                         cfg,
@@ -354,6 +372,7 @@ impl SessionHandle {
                         external_network_gen: t_external_network_gen,
                         window_shared: t_window_shared,
                         lock_state_sync: t_lock_state_sync,
+                        clipboard_sync_requested: t_clipboard_sync_requested,
                         codec_choice_snapshot: t_codec_choice_snapshot,
                     })
                 }));
@@ -367,6 +386,7 @@ impl SessionHandle {
                 t_running.store(false, Ordering::Release);
                 lock_state_cleanup.clear_pending();
                 lock_state_cleanup.clear_host_state();
+                clipboard_sync_cleanup.store(false, Ordering::Release);
                 file_worker.shutdown();
                 window_shared_cleanup.window_drop.shutdown();
                 {
@@ -435,6 +455,7 @@ impl SessionHandle {
             external_network_gen,
             window_shared,
             lock_state_sync,
+            clipboard_sync_requested,
             codec_choice_snapshot,
             session_exited: Some(session_exited),
             thread: Some(handle),
@@ -639,14 +660,34 @@ impl SessionHandle {
 
     /// 动态切换当前会话的只读观看模式标记（供 `set_session_watch_only` 同步控制输入通道与采集器）。
     pub fn set_watch_only(&self, enabled: bool) {
+        if !enabled {
+            // 退出只读观看态前先清理并发期间可能残留的剪贴板触发标志，杜绝重锚拍误唤醒。
+            self.clipboard_sync_requested
+                .store(false, Ordering::Release);
+        }
         self.watch_only.store(enabled, Ordering::Release);
         if enabled {
             self.lock_state_sync.clear_pending();
+            self.clipboard_sync_requested
+                .store(false, Ordering::Release);
             self.scroll_state.reset_accumulator();
             self.window_shared.window_input_tx.clear();
             self.window_shared
                 .window_drop
                 .set_permissions_allowed(false);
+        }
+    }
+
+    /// 请求会话线程立即唤醒本机剪贴板后端并执行一次无节流同步检查（供窗口获焦 / 粘贴快捷键前调用）。
+    ///
+    /// - 仅置无锁 `AtomicBool` 标志并经 `input_tx.wake_transport()` 唤醒会话线程，绝不阻塞、不走 `cmd_tx` 有界队列；
+    /// - 只读观看模式（`watch_only`）或会话未运行时静默忽略。
+    pub fn sync_clipboard_now(&self) {
+        if !self.is_running() || self.watch_only.load(Ordering::Acquire) {
+            return;
+        }
+        if !self.clipboard_sync_requested.swap(true, Ordering::AcqRel) {
+            self.input_tx.wake_transport();
         }
     }
 
@@ -796,6 +837,7 @@ impl SessionHandle {
             watch_only: Arc::clone(&self.watch_only),
             running: Arc::clone(&self.running),
             scroll_state: Arc::clone(&self.scroll_state),
+            clipboard_sync_requested: Arc::clone(&self.clipboard_sync_requested),
         }
     }
 

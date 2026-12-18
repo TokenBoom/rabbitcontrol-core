@@ -162,6 +162,7 @@ fn make_test_session_loop(
         external_network_gen: Arc::new(AtomicU64::new(0)),
         window_shared: Arc::clone(&window_shared),
         lock_state_sync: Default::default(),
+        clipboard_sync_requested: Default::default(),
         codec_choice_snapshot: Default::default(),
     };
 

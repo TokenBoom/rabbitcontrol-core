@@ -177,6 +177,7 @@ fn make_test_session_loop(
         external_network_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         window_shared: Arc::new(crate::session_bridge::window_mode::WindowBridgeShared::new()),
         lock_state_sync: Default::default(),
+        clipboard_sync_requested: Default::default(),
         codec_choice_snapshot: Default::default(),
     };
 

@@ -1030,6 +1030,7 @@ fn relay_to_tcp_p2p_to_udp_p2p_lossless_hot_switch_and_notify_network_changed() 
         external_network_gen: Arc::clone(&ext_net_gen),
         window_shared: Arc::new(crate::session_bridge::window_mode::WindowBridgeShared::new()),
         lock_state_sync: Default::default(),
+        clipboard_sync_requested: Default::default(),
         codec_choice_snapshot: Default::default(),
     };
     let est = EstablishedSession {
@@ -1114,6 +1115,7 @@ fn relay_to_tcp_p2p_to_udp_p2p_lossless_hot_switch_and_notify_network_changed() 
         external_network_gen: Arc::clone(&ext_net_gen),
         window_shared: Arc::new(crate::session_bridge::window_mode::WindowBridgeShared::new()),
         lock_state_sync: Default::default(),
+        clipboard_sync_requested: Default::default(),
         codec_choice_snapshot: Default::default(),
         session_exited: None,
         thread: None,

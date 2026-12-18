@@ -55,6 +55,11 @@ pub fn create_system_clipboard() -> Result<Box<dyn ClipboardBackend>> {
 /// + localhost RTT ≈1ms，稳态开销远低于 200ms，窗口只用来压突发。
 pub const CLIPBOARD_MIN_NOTIFY_INTERVAL_US: u64 = 100_000;
 
+/// 获焦或粘贴快捷键触发短时快速轮询窗口期间的子轮询间隔（5ms）。
+///
+/// 窗口到期或捕获到一次非回声本机变更后立即自动退回 `min_poll_interval_us` 稳态（#42）。
+pub const CLIPBOARD_FAST_POLL_SUBINTERVAL_US: u64 = 5_000;
+
 /// 本机剪贴板后端抽象（host/client 对称使用）。
 ///
 /// 实现不得读系统时钟（铁律 4）；macOS 无官方剪贴板变更通知 API，变更检测
@@ -93,6 +98,11 @@ pub trait ClipboardBackend: Send {
     fn take_external_invalidation(&mut self) -> bool {
         false
     }
+
+    /// 可选：非阻塞通知异步剪贴板后端尽快刷新一次本机剪贴板快照（供窗口获焦或粘贴前调用）。
+    ///
+    /// 实现严禁阻塞调用线程或持锁执行系统剪贴板 FFI；同步后端保持默认空实现即可。
+    fn request_immediate_poll(&mut self) {}
 }
 
 /// 剪贴板同步引擎配置。
@@ -160,6 +170,8 @@ pub struct ClipboardChannel {
     min_poll_interval_us: u64,
     /// 最近一次放行执行 `backend.change_count()` 的会话时刻（微秒）；`None` 表示未轮询或已重置纪元。
     last_poll_us: Option<u64>,
+    /// 短时快速轮询加速窗口 `(start_us, duration_us)`：在获焦或粘贴前临时放宽轮询节流至 5ms。
+    fast_poll_window: Option<(u64, u64)>,
     stats: ClipboardStats,
 }
 
@@ -174,6 +186,7 @@ impl ClipboardChannel {
             last_sent_us: None,
             min_poll_interval_us: 0,
             last_poll_us: None,
+            fast_poll_window: None,
             stats: ClipboardStats::default(),
         }
     }
@@ -186,6 +199,21 @@ impl ClipboardChannel {
     /// 返回当前配置的 `change_count()` 最小轮询间隔（微秒）。
     pub fn min_poll_interval_us(&self) -> u64 {
         self.min_poll_interval_us
+    }
+
+    /// 清除当前轮询节流时间戳并可选开启短时快速轮询窗口（`boost_duration_us == 0` 时仅立即放行下一次轮询；
+    /// 若已有更长的未过期快速窗口，则单调保留更晚的截止时间而不截断）。
+    ///
+    /// 仅影响 `change_count()` 轮询频率，绝不修改 CB6 基线 `last_count`、CB5 回声基准 `last_written`、
+    /// 挂起槽 `pending` 或 CB4 节流时间戳 `last_sent_us`。
+    pub fn trigger_immediate_poll(&mut self, now_us: u64, boost_duration_us: u64) {
+        self.last_poll_us = None;
+        let existing_remaining = match self.fast_poll_window {
+            Some((start, dur)) if now_us >= start && now_us - start < dur => dur - (now_us - start),
+            _ => 0,
+        };
+        let merged_dur = existing_remaining.max(boost_duration_us);
+        self.fast_poll_window = (merged_dur > 0).then_some((now_us, merged_dur));
     }
 
     /// 判断 `now_us` 相对上次外发是否已过节流窗口（首次发送或时钟回绕/重锚时恒为 `true`）。
@@ -214,10 +242,21 @@ impl ClipboardChannel {
         backend: &mut dyn ClipboardBackend,
         now_us: u64,
     ) -> Result<ClipboardAction> {
-        let should_poll_backend = if self.min_poll_interval_us > 0 && self.last_count.is_some() {
+        let effective_poll_interval_us = match self.fast_poll_window {
+            Some((start, dur)) if now_us >= start && now_us - start < dur => self
+                .min_poll_interval_us
+                .min(CLIPBOARD_FAST_POLL_SUBINTERVAL_US),
+            Some(_) => {
+                self.fast_poll_window = None;
+                self.min_poll_interval_us
+            }
+            None => self.min_poll_interval_us,
+        };
+
+        let should_poll_backend = if effective_poll_interval_us > 0 && self.last_count.is_some() {
             match self.last_poll_us {
                 // `now_us < last` 视为 32 位时钟回绕或重锚，立即放行防止节流卡死。
-                Some(last) if now_us >= last && now_us - last < self.min_poll_interval_us => false,
+                Some(last) if now_us >= last && now_us - last < effective_poll_interval_us => false,
                 _ => true,
             }
         } else {
@@ -241,6 +280,7 @@ impl ClipboardChannel {
 
                 match maybe_text {
                     None => {
+                        self.fast_poll_window = None;
                         self.last_written = None;
                         self.stats.non_text_dropped += 1;
                     }
@@ -248,11 +288,13 @@ impl ClipboardChannel {
                         if self.last_written.as_deref() == Some(text.as_str()) {
                             self.stats.echo_suppressed += 1;
                         } else if text.len() > self.cfg.max_text_bytes {
+                            self.fast_poll_window = None;
                             self.last_written = None;
                             self.stats.oversize_dropped += 1;
                         } else {
-                            // 本机出现了与 last_written 不同的新文本，清除旧回声基准，
+                            // 本机出现了与 last_written 不同的新文本，清除旧回声基准并结束短时加速窗口，
                             // 以免后续对端再次发送旧值时被误判为重复而跳过写入。
+                            self.fast_poll_window = None;
                             self.last_written = None;
                             if self.window_elapsed(now_us) {
                                 if self.pending.take().is_some() {
@@ -322,6 +364,7 @@ impl ClipboardChannel {
         self.pending = None;
         self.last_sent_us = None;
         self.last_poll_us = None;
+        self.fast_poll_window = None;
     }
 
     /// 返回当前统计快照。

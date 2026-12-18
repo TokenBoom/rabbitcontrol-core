@@ -42,6 +42,8 @@ impl SessionLoopState<'_> {
         }
         if self.client.state() != SessionState::Streaming {
             self.lock_state_sync.clear_host_state();
+            self.clipboard_sync_requested
+                .store(false, Ordering::Release);
             if self.client.state() == SessionState::Reconnecting {
                 self.streaming_started.store(false, Ordering::Release);
                 self.window_mode.clear_pending_window_inputs();
@@ -72,11 +74,12 @@ impl SessionLoopState<'_> {
         if self.pending_pacing_disable {
             self.sync_renderer_pacing_disabled();
         }
-        // 在 `client.tick()` 泵出 Stream B 键鼠事件之前优先冲刷待发 `SetLockState`，
-        // 杜绝获焦后首字或首按 CapsLock 在 Stream B 上抢跑覆盖锁定态对齐。
+        // 在 `client.tick()` 泵出 Stream B 键鼠事件之前优先冲刷待发 `SetLockState` 与剪贴板立即同步，
+        // 杜绝获焦后首字/CapsLock 抢跑及 `Cmd/Ctrl+V` 在 Stream B 上抢跑于 Stream A `ClipboardNotify`。
         let pre_tick_lock_sent = self.flush_pending_lock_state_sync();
+        let pre_tick_clipboard_triggered = self.flush_pending_clipboard_sync();
 
-        let budget = if self.last_busy || pre_tick_lock_sent {
+        let budget = if self.last_busy || pre_tick_lock_sent || pre_tick_clipboard_triggered {
             RUN_POLL_BUDGET
         } else {
             RUN_IDLE_POLL_BUDGET
@@ -99,6 +102,8 @@ impl SessionLoopState<'_> {
         if let Some(stop) = tick_report.closed {
             self.streaming_started.store(false, Ordering::Release);
             self.lock_state_sync.clear_host_state();
+            self.clipboard_sync_requested
+                .store(false, Ordering::Release);
             self.pending_control
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -109,6 +114,8 @@ impl SessionLoopState<'_> {
         if self.client.state() != SessionState::Streaming {
             self.streaming_started.store(false, Ordering::Release);
             self.lock_state_sync.clear_host_state();
+            self.clipboard_sync_requested
+                .store(false, Ordering::Release);
             self.window_mode.clear_pending_window_inputs();
             self.reset_codec_choice_on_disconnect();
             self.pending_control
@@ -147,6 +154,7 @@ impl SessionLoopState<'_> {
         let (tools_busy, decode_failure_busy) = self.pump_tools_and_display_ctrl();
         let codec_choice_busy = self.poll_codec_choice_per_tick();
         self.last_busy = pre_tick_lock_sent
+            || pre_tick_clipboard_triggered
             || tick_report.busy
             || window_busy
             || tools_busy

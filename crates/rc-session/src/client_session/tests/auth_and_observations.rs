@@ -581,6 +581,107 @@ fn client_reset_clipboard_epoch_on_rebuild_allows_sync_after_clock_reset() {
     client.close(ByeReason::Normal).expect("close");
 }
 
+/// `ClientSession::trigger_clipboard_sync_now` 必须调用后端 `request_immediate_poll()`、
+/// 绕过 50ms 轮询节流立即发送 `ClipboardNotify`，且在 `watch_only` 态严格空操作。
+#[test]
+fn client_trigger_clipboard_sync_now_nudges_backend_and_respects_watch_only() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct NudgeClipboard {
+        inner: crate::testkit::SharedFakeClipboard,
+        nudges: Arc<AtomicUsize>,
+    }
+
+    impl crate::clipboard::ClipboardBackend for NudgeClipboard {
+        fn change_count(&mut self) -> Result<u64> {
+            self.inner.change_count()
+        }
+        fn read_text(&mut self) -> Result<Option<String>> {
+            self.inner.read_text()
+        }
+        fn write_text(&mut self, text: &str) -> Result<()> {
+            self.inner.write_text(text)
+        }
+        fn request_immediate_poll(&mut self) {
+            self.nudges.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    let now_us = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let now_reader = Arc::clone(&now_us);
+    let (mut client, handle) = handshaken(vec![]);
+    client.set_clock64(Arc::new(move || now_reader.load(Ordering::Acquire)));
+
+    // 未启用剪贴板时为严格空操作
+    client
+        .trigger_clipboard_sync_now()
+        .expect("disabled clipboard noop");
+    assert_eq!(client.clipboard_stats().sent, 0);
+
+    let inner = crate::testkit::SharedFakeClipboard::new();
+    let ctrl = inner.clone();
+    // 预置既有剪贴板内容以验证首拍前 trigger 仍严守 CB6 基线
+    ctrl.simulate_local_copy(Some("pre-existing-before-baseline"));
+    let nudges = Arc::new(AtomicUsize::new(0));
+    client.enable_clipboard(Box::new(NudgeClipboard {
+        inner,
+        nudges: Arc::clone(&nudges),
+    }));
+    client.set_clipboard_min_poll_interval_us(50_000);
+
+    // t=0 首拍前直接 trigger：仅建 CB6 基线，绝不外发连接前既有内容
+    client
+        .trigger_clipboard_sync_now()
+        .expect("pre-baseline sync now");
+    assert_eq!(nudges.load(Ordering::Acquire), 1);
+    assert_eq!(client.clipboard_stats().sent, 0);
+    // t=60ms 建立完基线并耗尽前一次快速窗口（> 120ms 到 t=200ms），回到 50ms 稳态
+    now_us.store(200_000, Ordering::Release);
+    client.pump_clipboard(200_000).expect("steady poll");
+
+    // t=205ms（< 50ms 节流内）：本机复制后正常 pump 被节流，trigger_clipboard_sync_now 立发
+    now_us.store(205_000, Ordering::Release);
+    ctrl.simulate_local_copy(Some("urgent-paste"));
+    client.pump_clipboard(205_000).expect("throttled");
+    assert_eq!(client.clipboard_stats().sent, 0);
+
+    client.trigger_clipboard_sync_now().expect("sync now");
+    assert_eq!(nudges.load(Ordering::Acquire), 2);
+    assert_eq!(client.clipboard_stats().sent, 1);
+    let sent_msgs = handle.reliable_decoded();
+    assert!(sent_msgs.iter().any(|msg| matches!(
+        msg,
+        ControlMessage::ClipboardNotify { text } if text == "urgent-paste"
+    )));
+
+    // watch_only 态严禁唤醒后端或外发
+    client.set_controller_meta(Some(proto::ControllerMeta {
+        device_id: "c1".into(),
+        device_name: "Mac".into(),
+        os: "macos".into(),
+        mode: proto::CONTROLLER_MODE_WATCH_ONLY,
+    }));
+    now_us.store(400_000, Ordering::Release);
+    ctrl.simulate_local_copy(Some("watch-only-secret"));
+    client
+        .trigger_clipboard_sync_now()
+        .expect("watch_only noop");
+    assert_eq!(nudges.load(Ordering::Acquire), 2);
+    assert_eq!(client.clipboard_stats().sent, 1);
+
+    // 切回控制态并关闭会话后（非 Streaming 态）严禁唤醒后端或外发
+    client.set_controller_meta(None);
+    client.close(ByeReason::Normal).expect("close");
+    now_us.store(600_000, Ordering::Release);
+    ctrl.simulate_local_copy(Some("after-close-secret"));
+    client
+        .trigger_clipboard_sync_now()
+        .expect("non-streaming noop");
+    assert_eq!(nudges.load(Ordering::Acquire), 2);
+    assert_eq!(client.clipboard_stats().sent, 1);
+}
+
 #[test]
 fn trailing_tool_channel_in_welcome_poll_batch_is_preserved() {
     let mock = MockTransport::new();

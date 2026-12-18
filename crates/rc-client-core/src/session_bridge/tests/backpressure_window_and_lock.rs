@@ -128,6 +128,7 @@ fn make_session_loop_with_mock() -> (
         external_network_gen: Arc::new(AtomicU64::new(0)),
         window_shared: Arc::clone(&window_shared),
         lock_state_sync: Default::default(),
+        clipboard_sync_requested: Default::default(),
         codec_choice_snapshot: Default::default(),
     };
 
@@ -555,6 +556,7 @@ fn lock_state_sync_shared_field_merge_under_rollback_and_watch_only_clearing() {
         external_network_gen: Arc::new(AtomicU64::new(0)),
         window_shared: Arc::new(WindowBridgeShared::new()),
         lock_state_sync: shared.clone(),
+        clipboard_sync_requested: Default::default(),
         codec_choice_snapshot: Default::default(),
         session_exited: None,
         thread: None,
@@ -744,6 +746,7 @@ fn session_loop_flushes_set_lock_state_before_stream_b_with_rollback_flood_and_l
         external_network_gen: Arc::new(AtomicU64::new(0)),
         window_shared: Arc::clone(&window_shared),
         lock_state_sync: Default::default(),
+        clipboard_sync_requested: Default::default(),
         codec_choice_snapshot: Default::default(),
     };
     let est = EstablishedSession {

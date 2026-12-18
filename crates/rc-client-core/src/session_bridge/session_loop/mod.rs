@@ -81,6 +81,7 @@ pub(in crate::session_bridge) struct SessionThreadArgs<'a> {
     pub(in crate::session_bridge) external_network_gen: Arc<AtomicU64>,
     pub(in crate::session_bridge) window_shared: Arc<WindowBridgeShared>,
     pub(in crate::session_bridge) lock_state_sync: LockStateSyncShared,
+    pub(in crate::session_bridge) clipboard_sync_requested: Arc<AtomicBool>,
     pub(in crate::session_bridge) codec_choice_snapshot: Arc<Mutex<Option<CodecChoiceSnapshot>>>,
 }
 
@@ -117,6 +118,7 @@ pub(in crate::session_bridge) struct SessionLoopState<'a> {
     pub(super) still_refine_metrics: Arc<Mutex<crate::still_refine::StillRefineMetrics>>,
     pub(super) scroll_state: Arc<ScrollDispatchState>,
     pub(super) lock_state_sync: LockStateSyncShared,
+    pub(super) clipboard_sync_requested: Arc<AtomicBool>,
 
     pub(super) pending_control: Arc<Mutex<VecDeque<Vec<u8>>>>,
     pub(super) streaming_started: Arc<AtomicBool>,
@@ -553,6 +555,8 @@ impl<'a> SessionLoopState<'a> {
             .update_peer_capability(est.client.peer_supports_pixel_scroll());
         args.input_rx
             .set_wake_handle(est.client.transport_wake_handle());
+        args.clipboard_sync_requested
+            .store(false, Ordering::Release);
         streaming_started.store(true, Ordering::Release);
 
         let backend = backend_label
@@ -762,6 +766,7 @@ impl<'a> SessionLoopState<'a> {
             still_refine_metrics: args.still_refine_metrics,
             scroll_state: args.scroll_state,
             lock_state_sync: args.lock_state_sync,
+            clipboard_sync_requested: args.clipboard_sync_requested,
             pending_control,
             streaming_started,
             backend_label,
@@ -1056,12 +1061,16 @@ impl<'a> SessionLoopState<'a> {
         if self.client.session_id() != self.epoch_sid {
             self.epoch_sid = self.client.session_id();
             *self.clock_anchor.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+            self.clipboard_sync_requested
+                .store(false, Ordering::Release);
             self.client.reset_clipboard_epoch();
             self.client.reset_activity_clock((self.clock64_reader)());
         }
     }
 
     fn shutdown(mut self, allow_lock_on_disconnect: bool) -> SessionEnd {
+        self.clipboard_sync_requested
+            .store(false, Ordering::Release);
         self.shutdown_window_mode();
         if let Some(ref mut player) = self.audio_player {
             player.stop();

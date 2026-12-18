@@ -34,6 +34,8 @@ impl SessionLoopState<'_> {
                 if prev_mode == rc_session::proto::CONTROLLER_MODE_WATCH_ONLY
                     && desired_mode != rc_session::proto::CONTROLLER_MODE_WATCH_ONLY
                 {
+                    self.clipboard_sync_requested
+                        .store(false, Ordering::Release);
                     self.client.reset_clipboard_epoch();
                 }
                 let _ = self.client.send_controller_meta(ControllerMeta {
@@ -258,8 +260,13 @@ impl SessionLoopState<'_> {
                 }
                 SessionCommand::SetClipboardEnabled { enabled } => {
                     let prev = self.clipboard_enabled_flag.swap(enabled, Ordering::AcqRel);
-                    if enabled && !prev {
-                        // 重新开启时重置基线，避免把暂停期间复制的内容突发外发。
+                    if !enabled {
+                        self.clipboard_sync_requested
+                            .store(false, Ordering::Release);
+                    } else if !prev {
+                        // 重新开启时清空禁用期残留触发标志并重置基线，避免暂停期复制在重锚拍突发外发。
+                        self.clipboard_sync_requested
+                            .store(false, Ordering::Release);
                         self.client.reset_clipboard_epoch();
                     }
                 }
@@ -619,5 +626,23 @@ impl SessionLoopState<'_> {
                 }
             }
         }
+    }
+
+    /// 冲刷一次由 UI 获焦 / 粘贴快捷键触发的无锁立即剪贴板同步请求。
+    ///
+    /// 先无条件 `swap(false, AcqRel)` 清空标志，防止在非 `Streaming` / `watch_only` /
+    /// 剪贴板禁用态下残留脏 `true` 并在后续状态恢复时误触发。
+    pub(in crate::session_bridge) fn flush_pending_clipboard_sync(&mut self) -> bool {
+        if !self.clipboard_sync_requested.swap(false, Ordering::AcqRel) {
+            return false;
+        }
+        if self.client.state() != SessionState::Streaming
+            || self.live_watch_only.load(Ordering::Acquire)
+            || !self.clipboard_enabled_flag.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let _ = self.client.trigger_clipboard_sync_now();
+        true
     }
 }

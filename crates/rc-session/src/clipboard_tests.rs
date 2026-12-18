@@ -524,3 +524,255 @@ fn min_poll_interval_allows_immediate_poll_on_wraparound_and_reset_epoch() {
     );
     assert_eq!(calls.load(Ordering::Acquire), 4);
 }
+
+/// 获焦/粘贴前 `trigger_immediate_poll` 必须立即绕过 50ms 节流、窗口内按 5ms 子间隔轮询，
+/// 并在捕获到非回声变更或窗口到期/时钟回绕后自动退回 50ms 稳态，且不破坏 CB6 基线。
+#[test]
+fn trigger_immediate_poll_bypasses_throttle_and_reverts_after_change_or_expiry() {
+    let mut ch = ClipboardChannel::new(ClipboardConfig::default());
+    ch.set_min_poll_interval_us(50_000);
+    let (mut cb, calls) = CountingClipboard::new();
+
+    // t=0 首拍建立基线
+    assert_eq!(ch.pump_local(&mut cb, 0).unwrap(), ClipboardAction::Idle);
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+
+    // t=10_000 仍在 50ms 节流内，正常跳过
+    assert_eq!(
+        ch.pump_local(&mut cb, 10_000).unwrap(),
+        ClipboardAction::Idle
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+
+    // t=12_000 触发即时同步（120ms 快速窗口）→ 立即放行轮询
+    ch.trigger_immediate_poll(12_000, 120_000);
+    assert_eq!(
+        ch.pump_local(&mut cb, 12_000).unwrap(),
+        ClipboardAction::Idle
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 2);
+
+    // t=15_000（距上次 3ms < 5ms）：快速窗口内同样按 5ms 子间隔节流
+    assert_eq!(
+        ch.pump_local(&mut cb, 15_000).unwrap(),
+        ClipboardAction::Idle
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 2);
+
+    // t=17_000（距上次 5ms >= 5ms）：快速窗口内放行并捕获异步工作线程新写入的复制内容
+    cb.simulate_local_copy(Some("pasted-fast"));
+    assert_eq!(
+        ch.pump_local(&mut cb, 17_000).unwrap(),
+        ClipboardAction::SendToPeer("pasted-fast".to_string())
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 3);
+
+    // 已捕获非回声变更后快速窗口立即关闭，退回 50ms 稳态（+10ms 被节流，+50ms 放行）
+    cb.simulate_local_copy(Some("steady-later"));
+    assert_eq!(
+        ch.pump_local(&mut cb, 27_000).unwrap(),
+        ClipboardAction::Idle
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 3);
+    assert_eq!(
+        ch.pump_local(&mut cb, 67_000).unwrap(),
+        ClipboardAction::Idle,
+        "距上次发送 50ms < 100ms，进入 pending"
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 4);
+    assert_eq!(
+        ch.pump_local(&mut cb, 117_000).unwrap(),
+        ClipboardAction::SendToPeer("steady-later".to_string())
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 5);
+
+    // boost_duration_us == 0 仅放行单次且不开启 5ms 加速窗口
+    ch.trigger_immediate_poll(120_000, 0);
+    assert_eq!(
+        ch.pump_local(&mut cb, 120_000).unwrap(),
+        ClipboardAction::Idle
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 6);
+    assert_eq!(
+        ch.pump_local(&mut cb, 126_000).unwrap(),
+        ClipboardAction::Idle
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 6);
+
+    // 窗口到期后自动恢复 50ms 稳态
+    ch.trigger_immediate_poll(200_000, 20_000);
+    assert_eq!(
+        ch.pump_local(&mut cb, 200_000).unwrap(),
+        ClipboardAction::Idle
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 7);
+    assert_eq!(
+        ch.pump_local(&mut cb, 205_000).unwrap(),
+        ClipboardAction::Idle
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 8);
+    // 220_000 到期（220_000 - 200_000 == 20_000）→ 退回 50ms，距上次 205_000 仅 15ms 不轮询
+    assert_eq!(
+        ch.pump_local(&mut cb, 220_000).unwrap(),
+        ClipboardAction::Idle
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 8);
+    assert_eq!(
+        ch.pump_local(&mut cb, 255_000).unwrap(),
+        ClipboardAction::Idle
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 9);
+
+    // 单调合并不截断：先开 120ms 窗口，5ms 后再触发 boost=0 / 较短 20ms，不得缩短截止时间
+    ch.trigger_immediate_poll(300_000, 120_000);
+    assert_eq!(
+        ch.pump_local(&mut cb, 300_000).unwrap(),
+        ClipboardAction::Idle
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 10);
+    ch.trigger_immediate_poll(305_000, 0);
+    assert_eq!(
+        ch.pump_local(&mut cb, 305_000).unwrap(),
+        ClipboardAction::Idle
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 11);
+    ch.trigger_immediate_poll(310_000, 20_000);
+    assert_eq!(
+        ch.pump_local(&mut cb, 310_000).unwrap(),
+        ClipboardAction::Idle
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 12);
+    // 原窗口截止 420_000，因此在 410_000（距上次 100ms）后仍处于快速窗口，415_000（+5ms）仍放行
+    assert_eq!(
+        ch.pump_local(&mut cb, 410_000).unwrap(),
+        ClipboardAction::Idle
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 13);
+    assert_eq!(
+        ch.pump_local(&mut cb, 415_000).unwrap(),
+        ClipboardAction::Idle
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 14);
+
+    // 时钟回绕（now_us < start）自动清除快速窗口并退回 50ms 稳态
+    ch.trigger_immediate_poll(500_000, 120_000);
+    assert_eq!(
+        ch.pump_local(&mut cb, 500_000).unwrap(),
+        ClipboardAction::Idle
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 15);
+    // 回绕到 100_000（< 500_000）：触发单次轮询并清掉 fast_poll_window
+    assert_eq!(
+        ch.pump_local(&mut cb, 100_000).unwrap(),
+        ClipboardAction::Idle
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 16);
+    // 再过 5ms（105_000）应按 50ms 节流，不再轮询
+    assert_eq!(
+        ch.pump_local(&mut cb, 105_000).unwrap(),
+        ClipboardAction::Idle
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 16);
+}
+
+/// CB6 回归：在首拍基线建立前调用 `trigger_immediate_poll`，绝不得泄露连接前既有剪贴板，
+/// 且基线建立后快速窗口仍保持有效，便于捕获随后的真实复制。
+#[test]
+fn trigger_immediate_poll_before_baseline_preserves_cb6() {
+    let mut ch = ClipboardChannel::new(ClipboardConfig::default());
+    ch.set_min_poll_interval_us(50_000);
+    let (mut cb, calls) = CountingClipboard::new();
+    cb.simulate_local_copy(Some("pre-existing-secret"));
+
+    ch.trigger_immediate_poll(1_000, 120_000);
+    assert_eq!(
+        ch.pump_local(&mut cb, 1_000).unwrap(),
+        ClipboardAction::Idle,
+        "首拍只记录 CB6 基线，绝不外发连接前既有内容"
+    );
+    assert_eq!(ch.stats().sent, 0);
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+
+    // 5ms 后真正产生的新复制在快速窗口内立刻外发
+    cb.simulate_local_copy(Some("fresh-copy-after-connect"));
+    assert_eq!(
+        ch.pump_local(&mut cb, 6_000).unwrap(),
+        ClipboardAction::SendToPeer("fresh-copy-after-connect".to_string())
+    );
+    assert_eq!(ch.stats().sent, 1);
+    assert_eq!(calls.load(Ordering::Acquire), 2);
+}
+
+/// P1-5 回归：`read_text()` 瞬态错误或本端写入回声（`echo_suppressed`）不得提前关闭 `fast_poll_window`。
+#[test]
+fn fast_poll_window_survives_read_error_and_echo_suppression() {
+    struct FlakyReadClipboard {
+        inner: FakeClipboard,
+        fail_next_read: bool,
+        change_calls: usize,
+    }
+
+    impl ClipboardBackend for FlakyReadClipboard {
+        fn change_count(&mut self) -> Result<u64> {
+            self.change_calls += 1;
+            self.inner.change_count()
+        }
+        fn read_text(&mut self) -> Result<Option<String>> {
+            if self.fail_next_read {
+                self.fail_next_read = false;
+                return Err(Error::Io(std::io::Error::other("transient read fail")));
+            }
+            self.inner.read_text()
+        }
+        fn write_text(&mut self, text: &str) -> Result<()> {
+            self.inner.write_text(text)
+        }
+    }
+
+    let mut ch = ClipboardChannel::new(ClipboardConfig::default());
+    ch.set_min_poll_interval_us(50_000);
+    let mut cb = FlakyReadClipboard {
+        inner: FakeClipboard::new(),
+        fail_next_read: false,
+        change_calls: 0,
+    };
+
+    // 基线
+    assert_eq!(ch.pump_local(&mut cb, 0).unwrap(), ClipboardAction::Idle);
+    assert_eq!(cb.change_calls, 1);
+
+    // 1) 回声抑制不得提前清除快速窗口
+    assert_eq!(
+        ch.on_peer_text(&mut cb, "from-peer").unwrap(),
+        ClipboardAction::WrittenLocal("from-peer".to_string())
+    );
+    ch.trigger_immediate_poll(10_000, 120_000);
+    assert_eq!(
+        ch.pump_local(&mut cb, 10_000).unwrap(),
+        ClipboardAction::Idle
+    );
+    assert_eq!(ch.stats().echo_suppressed, 1);
+    assert_eq!(cb.change_calls, 2);
+
+    // 仅过 5ms 应仍处于快速窗口内，可立刻捕获随后的真实本机复制
+    cb.inner.simulate_local_copy(Some("real-local-1"));
+    cb.fail_next_read = true;
+    // 2) read_text() 报错时同样不得清除快速窗口
+    assert!(ch.pump_local(&mut cb, 15_000).is_err());
+    assert_eq!(cb.change_calls, 3);
+
+    // 再过 5ms 仍在快速窗口内，成功读取并发送
+    assert_eq!(
+        ch.pump_local(&mut cb, 20_000).unwrap(),
+        ClipboardAction::SendToPeer("real-local-1".to_string())
+    );
+    assert_eq!(ch.stats().sent, 1);
+    assert_eq!(cb.change_calls, 4);
+
+    // 发送成功后窗口已关闭，+10ms 被 50ms 稳态节流
+    assert_eq!(
+        ch.pump_local(&mut cb, 30_000).unwrap(),
+        ClipboardAction::Idle
+    );
+    assert_eq!(cb.change_calls, 4);
+}

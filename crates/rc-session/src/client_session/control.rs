@@ -17,6 +17,8 @@ const PENDING_ACK_CAP: usize = 8192;
 const MAX_PENDING_TOOL_MESSAGES: usize = 2048;
 /// 音频帧接收队列有界容量上限（低延迟优先，满时丢弃最旧帧）。
 const MAX_PENDING_AUDIO_FRAMES: usize = 32;
+/// 获焦或粘贴快捷键触发的短时快速剪贴板轮询窗口时长（120ms）。
+const CLIPBOARD_IMMEDIATE_BOOST_US: u64 = 120_000;
 
 impl ClientSession {
     /// 记录一条已成功发出的含关键事件分片（与 host 侧 `key_batches_total` 100% 逐片对齐）。
@@ -495,6 +497,23 @@ impl ClientSession {
     /// 是否已启用剪贴板同步（供报告 JSON `session.clipboard.enabled` 使用）。
     pub fn clipboard_enabled(&self) -> bool {
         self.clipboard.is_some()
+    }
+
+    /// 立即唤醒异步剪贴板后端、绕过当前 `min_poll_interval_us` 节流并执行一次本机剪贴板泵送。
+    ///
+    /// 仅在 [`SessionState::Streaming`] 且非只读观看态（`!is_watch_only()`）下生效；
+    /// 绝不重置 CB6 基线、CB5 回声基准或 CB4 突发节流窗口。
+    pub fn trigger_clipboard_sync_now(&mut self) -> Result<()> {
+        if self.state != SessionState::Streaming || self.is_watch_only() || self.clipboard.is_none()
+        {
+            return Ok(());
+        }
+        let now_us = self.now_us_u64();
+        if let Some((channel, backend)) = self.clipboard.as_mut() {
+            backend.request_immediate_poll();
+            channel.trigger_immediate_poll(now_us, CLIPBOARD_IMMEDIATE_BOOST_US);
+        }
+        self.pump_clipboard(now_us)
     }
 
     /// 剪贴板本机侧泵（`now_us` = 本端单调会话钟微秒）：

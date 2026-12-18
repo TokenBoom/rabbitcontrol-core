@@ -29,6 +29,8 @@ impl SessionLoopState<'_> {
             self.in_reconnecting = true;
             self.streaming_started.store(false, Ordering::Release);
             self.lock_state_sync.clear_host_state();
+            self.clipboard_sync_requested
+                .store(false, Ordering::Release);
             self.window_mode.clear_pending_window_inputs();
             self.reset_codec_choice_on_disconnect();
             self.pending_control
@@ -96,6 +98,8 @@ impl SessionLoopState<'_> {
         self.in_reconnecting = false;
         self.last_emitted_reconnect_attempt = 0;
         self.streaming_started.store(true, Ordering::Release);
+        self.clipboard_sync_requested
+            .store(false, Ordering::Release);
         refresh_after_reconnect_outcome(&mut self.client, &self.input_rx, &self.scroll_state);
         self.on_window_mode_reconnect(outcome);
         let is_rebuilt = matches!(outcome, ReconnectOutcome::Rebuilt);

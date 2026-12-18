@@ -284,4 +284,15 @@ impl ClipboardBackend for ToggleableClipboardBackend {
         let inner_flag = self.inner.take_external_invalidation();
         own_flag || inner_flag
     }
+
+    fn request_immediate_poll(&mut self) {
+        if self.is_active()
+            && self
+                .outbound_gate
+                .as_ref()
+                .is_none_or(|gate| gate.is_allowed())
+        {
+            self.inner.request_immediate_poll();
+        }
+    }
 }

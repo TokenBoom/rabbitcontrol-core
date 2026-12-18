@@ -69,6 +69,7 @@ fn detach_and_abort_returns_within_bounded_max_wait_for_stuck_thread() {
         external_network_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         window_shared: Arc::new(crate::session_bridge::window_mode::WindowBridgeShared::new()),
         lock_state_sync: Default::default(),
+        clipboard_sync_requested: Default::default(),
         codec_choice_snapshot: Default::default(),
         session_exited: None,
         thread: Some(stuck_thread),
@@ -311,6 +312,7 @@ fn detach_and_abort_waits_graceful_window_before_triggering_force_disconnect() {
         external_network_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         window_shared: Arc::new(crate::session_bridge::window_mode::WindowBridgeShared::new()),
         lock_state_sync: Default::default(),
+        clipboard_sync_requested: Default::default(),
         codec_choice_snapshot: Default::default(),
         session_exited: None,
         thread: Some(graceful_thread),
@@ -384,6 +386,7 @@ fn detach_and_abort_waits_graceful_window_before_triggering_force_disconnect() {
         external_network_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         window_shared: Arc::new(crate::session_bridge::window_mode::WindowBridgeShared::new()),
         lock_state_sync: Default::default(),
+        clipboard_sync_requested: Default::default(),
         codec_choice_snapshot: Default::default(),
         session_exited: None,
         thread: Some(force_thread),
@@ -995,6 +998,7 @@ fn session_loop_auth_phase_isolation_bitrate_cache_rebuilt_replay_path_switch_an
         external_network_gen: Arc::new(AtomicU64::new(0)),
         window_shared: Arc::new(crate::session_bridge::window_mode::WindowBridgeShared::new()),
         lock_state_sync: Default::default(),
+        clipboard_sync_requested: Default::default(),
         codec_choice_snapshot: Default::default(),
     };
 
@@ -1364,6 +1368,7 @@ fn session_command_request_idr_sends_idr_when_streaming_and_ignores_otherwise() 
         external_network_gen: Arc::new(AtomicU64::new(0)),
         window_shared: Arc::new(crate::session_bridge::window_mode::WindowBridgeShared::new()),
         lock_state_sync: Default::default(),
+        clipboard_sync_requested: Default::default(),
         codec_choice_snapshot: Default::default(),
     };
 
@@ -1566,6 +1571,7 @@ fn capabilities_adaptive_overload_converges_existing_fps_without_synthesizing_ph
         external_network_gen: Arc::new(AtomicU64::new(0)),
         window_shared: Arc::new(crate::session_bridge::window_mode::WindowBridgeShared::new()),
         lock_state_sync: Default::default(),
+        clipboard_sync_requested: Default::default(),
         codec_choice_snapshot: Default::default(),
     };
     let est = EstablishedSession {
@@ -1840,6 +1846,7 @@ fn t8_controller_reconnect_does_not_replay_stale_higher_fps_or_physical_resoluti
         external_network_gen: Arc::new(AtomicU64::new(0)),
         window_shared: Arc::new(crate::session_bridge::window_mode::WindowBridgeShared::new()),
         lock_state_sync: Default::default(),
+        clipboard_sync_requested: Default::default(),
         codec_choice_snapshot: Default::default(),
     };
     let est = EstablishedSession {
@@ -2172,6 +2179,7 @@ fn codec_selection_pref_initial_runtime_set_and_reconnect_replay() {
         external_network_gen: Arc::new(AtomicU64::new(0)),
         window_shared: Arc::new(crate::session_bridge::window_mode::WindowBridgeShared::new()),
         lock_state_sync: Default::default(),
+        clipboard_sync_requested: Default::default(),
         codec_choice_snapshot: Default::default(),
     };
     let est = EstablishedSession {
