@@ -97,17 +97,15 @@ impl HostSession {
         self.pending_initial_pipeline
     }
 
-    /// 在 [`SessionState::Streaming`] 且首条媒体管线尚未建立（`pending_initial_pipeline`）或
-    /// 纯工具暂停且无活跃管线（`media_paused && pipeline.is_none()`）时，将无头自动虚拟屏或
-    /// 恢复后的真实显示器边界同步写入 `cfg.caps` 与 `negotiated`，避免后续首建流仍沿用握手前
-    /// 旧尺寸或占位分辨率。
+    /// 在 [`SessionState::Streaming`] 且当前无存活桌面管线（`pipeline.is_none()`，包括首建待定、
+    /// 纯工具暂停、或中途物理屏消失拆管线待无头虚拟屏恢复）时，将无头自动虚拟屏或恢复后的真实显示器
+    /// 边界同步写入 `cfg.caps` 与 `negotiated`，避免后续建流仍沿用握手前旧尺寸或占位分辨率。
     ///
     /// 若会话非 `Streaming`、已有存活桌面管线、或入参退化（宽/高 < 2 或 `max_fps == 0`），
     /// 不做任何修改并返回 `false`。
     pub fn sync_pending_stream_bounds(&mut self, width: u32, height: u32, max_fps: u32) -> bool {
         if self.state != SessionState::Streaming
             || self.pipeline.is_some()
-            || (!self.pending_initial_pipeline && !self.media_paused)
             || width < 2
             || height < 2
             || max_fps == 0
@@ -326,7 +324,7 @@ impl HostSession {
         let was_initial_pending = self.pending_initial_pipeline && self.pipeline.is_none();
         let now = (self.clock)();
         let now_u64 = self.now_us_u64();
-        if was_initial_pending {
+        if was_initial_pending || self.pending_epoch_first_pipeline {
             let jumped_back = self.refresh_base_us.is_some_and(|base| now < base);
             self.refresh_base_us = Some(now);
             if self.last_client_rx_us.is_some() {
@@ -353,6 +351,7 @@ impl HostSession {
         self.pipeline = Some(pipeline);
         self.pipeline_alive = true;
         self.pending_initial_pipeline = false;
+        self.pending_epoch_first_pipeline = false;
         self.pipeline_generation = self.pipeline_generation.saturating_add(1);
         self.media_paused = false;
         self.desktop_applied_bitrate_bps = Some(desktop_bitrate);
@@ -521,8 +520,9 @@ impl HostSession {
 
         // 先按 S6 红线拆除旧管线并释放句柄（确保旧 SCStream / VTEncoder 完全释放），
         // 但保留 tool_rx / audio_ctrl_rx / audio_rx 以免中断并行的工具与音频流；
-        // 延迟首次建流态尚无旧管线，直接跳过拆除并保持 frame_seq_offset 从 0 起步。
-        if self.pipeline.is_some() {
+        // 延迟首次建流态或先前已拆除管线时跳过拆除。
+        let had_live_pipeline = self.pipeline.is_some();
+        if had_live_pipeline {
             let used_shared = self
                 .pipeline
                 .as_ref()
@@ -646,7 +646,7 @@ impl HostSession {
                 match recovered {
                     Some(p) => p,
                     None => {
-                        if was_initial_pending {
+                        if was_initial_pending || !had_live_pipeline {
                             self.pending_initial_pipeline = false;
                         } else {
                             try_restore_prev(self, Some(last_tried), last_tried_res);
@@ -689,7 +689,7 @@ impl HostSession {
         // 防止 `now < pending_base` 触发 71.58 分钟回绕误判；常规热切换保留既有回绕守卫。
         let now = (self.clock)();
         let now_u64 = self.now_us_u64();
-        if was_initial_pending {
+        if was_initial_pending || self.pending_epoch_first_pipeline {
             let jumped_back = self.refresh_base_us.is_some_and(|base| now < base);
             self.refresh_base_us = Some(now);
             self.last_fec_sample_us = None;
@@ -723,6 +723,7 @@ impl HostSession {
         self.pipeline = Some(pipeline);
         self.pipeline_alive = true;
         self.pending_initial_pipeline = false;
+        self.pending_epoch_first_pipeline = false;
         self.pipeline_generation = self.pipeline_generation.saturating_add(1);
         self.negotiated = Some(new_params);
         self.desktop_applied_bitrate_bps = Some(desktop_bitrate);

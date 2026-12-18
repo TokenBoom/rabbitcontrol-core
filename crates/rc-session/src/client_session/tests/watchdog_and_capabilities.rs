@@ -1174,7 +1174,8 @@ fn client_static_tail_ack_backs_off_reprobe_to_2s_and_closes_raced_p_frame() {
         fake_renderer(),
         clock,
     )
-    .expect("with_parts");
+    .expect("with_parts")
+    .with_healthy_idle_stall_us(crate::watchdog::DEFAULT_STALL_US);
     client.handshake().expect("handshake");
 
     // 1) 送入首帧 IDR(1) 与 P(2)，携带连续 wire_seq（0 -> 1）。
@@ -1264,5 +1265,226 @@ fn client_static_tail_ack_backs_off_reprobe_to_2s_and_closes_raced_p_frame() {
         "抢跑连续 P 帧 + 静屏尾帧 IdrAck(2) 必须直接闭环，绝不超时重发"
     );
 
+    client.close(ByeReason::Normal).expect("close");
+}
+
+#[test]
+fn client_healthy_low_fps_blinking_cursor_emits_zero_watchdog_idr_and_static_probes_at_2s() {
+    let (clock, now) = mutable_clock();
+    let mut mock = MockTransport::new();
+    mock.deliver_reliable(&welcome_msg(7, req(), proto::AuthStatus::Ok));
+    let mut handle = mock.clone();
+    let mut client = ClientSession::with_parts(
+        cfg(vec![]),
+        Box::new(mock),
+        fake_decoder(0),
+        fake_renderer(),
+        clock,
+    )
+    .expect("with_parts");
+    client.handshake().expect("handshake");
+
+    let push_frame = |handle: &mut MockTransport, seq: u64, kind: FrameKind, ws: u16, ts: u32| {
+        let mut flags = rc_proto::HeaderFlags::empty();
+        flags.set(rc_proto::HeaderFlags::HAS_WIRE_SEQ);
+        let dgs = rc_proto::split_frame_with_wire_seq_and_stream(
+            FrameSeq(seq),
+            kind,
+            flags,
+            rc_proto::DESKTOP_STREAM_ID,
+            Timestamp(ts),
+            Timestamp(ts),
+            0,
+            Some(ws),
+            &[0xAB; 64],
+            MAX_PAYLOAD,
+        );
+        for d in dgs {
+            handle.deliver(NetEvent::Datagram(d));
+        }
+    };
+
+    // 1) 首帧 IDR(1) 到达后，模拟 550ms 闪烁光标持续 10 秒（18 帧，每帧间隔 >500ms 且 <2s）。
+    let mut t = 10_000u32;
+    *now.lock().unwrap() = t;
+    push_frame(&mut handle, 1, FrameKind::Idr, 0, t);
+    client
+        .tick(Duration::ZERO, std::time::Instant::now())
+        .expect("tick idr");
+    for i in 1..=18u64 {
+        *now.lock().unwrap() = t + 520_000;
+        client
+            .tick(Duration::ZERO, std::time::Instant::now())
+            .expect("tick 520ms gap");
+        t += 550_000;
+        *now.lock().unwrap() = t;
+        push_frame(&mut handle, 1 + i, FrameKind::P, i as u16, t);
+        client
+            .tick(Duration::ZERO, std::time::Instant::now())
+            .expect("tick cursor blink frame");
+    }
+    assert_eq!(
+        client.watchdog_fires(),
+        0,
+        "健康 550ms 闪烁光标低帧流不得触发 WatchdogStall"
+    );
+    assert_eq!(client.idr_requests_sent(), 0);
+
+    // 2) 进入完全静屏：2.0s 内不触发；满 2.0s 准时巡检一次；收到 IdrAck 后再满 2.0s 仍准时巡检（无 4s 拍频）。
+    *now.lock().unwrap() = t + 1_900_000;
+    client
+        .tick(Duration::ZERO, std::time::Instant::now())
+        .expect("tick 1.9s static");
+    assert_eq!(client.idr_requests_sent(), 0);
+
+    let fire1 = t + 2_010_000;
+    *now.lock().unwrap() = fire1;
+    client
+        .tick(Duration::ZERO, std::time::Instant::now())
+        .expect("tick 2.01s static");
+    assert_eq!(client.idr_requests_sent(), 1);
+
+    *now.lock().unwrap() = fire1 + 20_000;
+    handle.deliver_reliable(&ControlMessage::IdrAck { frame_seq: 19 });
+    client
+        .tick(Duration::ZERO, std::time::Instant::now())
+        .expect("tick ack1");
+
+    *now.lock().unwrap() = fire1 + 2_010_000;
+    client
+        .tick(Duration::ZERO, std::time::Instant::now())
+        .expect("tick 2nd 2s static probe");
+    assert_eq!(
+        client.idr_requests_sent(),
+        2,
+        "纯静屏应保持 2s 周期巡检，不因 IdrAck 晚到 1 RTT 出现 4s 拍频跳过"
+    );
+    client.close(ByeReason::Normal).expect("close");
+}
+
+#[test]
+fn client_idle_click_does_not_spike_watchdog_immediately_and_recovers_at_500ms_despite_stale_ack() {
+    use rc_input::{InputEvent, MouseButton};
+
+    let (clock, now) = mutable_clock();
+    let clock64_val = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let c64 = {
+        let v = Arc::clone(&clock64_val);
+        Arc::new(move || v.load(std::sync::atomic::Ordering::Acquire))
+    };
+    let set_time = |us: u64| {
+        *now.lock().unwrap() = us as u32;
+        clock64_val.store(us, std::sync::atomic::Ordering::Release);
+    };
+
+    let pending_input = Arc::new(std::sync::Mutex::new(Vec::<InputEvent>::new()));
+    struct QueueInputCapture(Arc<std::sync::Mutex<Vec<InputEvent>>>);
+    impl rc_input::InputCapture for QueueInputCapture {
+        fn next_events(&mut self, _timeout: Duration) -> rc_types::Result<Vec<InputEvent>> {
+            Ok(std::mem::take(&mut *self.0.lock().unwrap()))
+        }
+    }
+
+    let mut mock = MockTransport::new();
+    mock.deliver_reliable(&welcome_msg(7, req(), proto::AuthStatus::Ok));
+    let mut handle = mock.clone();
+    let mut c = ClientSessionConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        req(),
+        7,
+        Box::new(QueueInputCapture(Arc::clone(&pending_input))),
+    );
+    c.input_window = Duration::ZERO;
+    let mut client =
+        ClientSession::with_parts(c, Box::new(mock), fake_decoder(0), fake_renderer(), clock)
+            .expect("with_parts")
+            .with_clock64(c64);
+    client.handshake().expect("handshake");
+
+    let push_frame = |handle: &mut MockTransport, seq: u64, kind: FrameKind, ws: u16, ts: u32| {
+        let mut flags = rc_proto::HeaderFlags::empty();
+        flags.set(rc_proto::HeaderFlags::HAS_WIRE_SEQ);
+        let dgs = rc_proto::split_frame_with_wire_seq_and_stream(
+            FrameSeq(seq),
+            kind,
+            flags,
+            rc_proto::DESKTOP_STREAM_ID,
+            Timestamp(ts),
+            Timestamp(ts),
+            0,
+            Some(ws),
+            &[0xAB; 64],
+            MAX_PAYLOAD,
+        );
+        for d in dgs {
+            handle.deliver(NetEvent::Datagram(d));
+        }
+    };
+
+    let base_inst = std::time::Instant::now();
+    set_time(10_000);
+    push_frame(&mut handle, 1, FrameKind::Idr, 0, 10_000);
+    client.tick(Duration::ZERO, base_inst).expect("tick idr");
+
+    // 1) 静屏 1.2s（已超过 500ms 且距 2s 静态周期尚有 800ms）后用户突然点击：
+    //    点击瞬间（1.210s）和 480ms 内（1.690s）绝不得立刻误触看门狗！
+    set_time(1_210_000);
+    pending_input.lock().unwrap().push(InputEvent::MouseButton {
+        button: MouseButton::Left,
+        pressed: true,
+    });
+    client
+        .tick(Duration::ZERO, base_inst + Duration::from_millis(1_200))
+        .expect("tick click");
+    assert_eq!(
+        client.idr_requests_sent(),
+        0,
+        "1.2s 静屏后点击瞬间绝不能立即误触发 WatchdogStall"
+    );
+
+    // 2) 点击前在途的旧静屏 IdrAck(1) 迟到：不得写入 confirmed_static_tail 吞掉 500ms 恢复！
+    set_time(1_220_000);
+    handle.deliver_reliable(&ControlMessage::IdrAck { frame_seq: 1 });
+    client
+        .tick(Duration::ZERO, base_inst + Duration::from_millis(1_210))
+        .expect("tick stale ack");
+    assert_eq!(client.idr_requests_sent(), 0);
+
+    set_time(1_690_000);
+    client
+        .tick(Duration::ZERO, base_inst + Duration::from_millis(1_680))
+        .expect("tick 480ms post-click");
+    assert_eq!(client.idr_requests_sent(), 0);
+
+    // 3) 点击后满 500ms（1.720s，仍早于 2s 静态周期）无响应新帧：必须准时触发 500ms WatchdogStall 恢复！
+    set_time(1_720_000);
+    client
+        .tick(Duration::ZERO, base_inst + Duration::from_millis(1_710))
+        .expect("tick 510ms post-click");
+    assert_eq!(
+        client.idr_requests_sent(),
+        1,
+        "用户输入超过 500ms 无画面回应必须准时触发 WatchdogStall，绝不被点击前旧 IdrAck 吞掉"
+    );
+
+    // 4) 模拟被控端因静态抑制回发 IdrAck(2)（声称已发出丢在网上的尾帧 2）：
+    //    Client 进入 AwaitFrame(2)，超时后必须将 WatchdogStall 升级为 DecoderNeedKeyframe 穿透静态抑制打破活锁！
+    set_time(1_730_000);
+    handle.deliver_reliable(&ControlMessage::IdrAck { frame_seq: 2 });
+    client
+        .tick(Duration::ZERO, base_inst + Duration::from_millis(1_720))
+        .expect("tick suppressed ack for missing tail");
+    assert_eq!(client.idr_requests_sent(), 1);
+
+    set_time(2_100_000);
+    client
+        .tick(Duration::ZERO, base_inst + Duration::from_millis(2_090))
+        .expect("tick await_frame timeout escalation");
+    assert_eq!(client.idr_requests_sent(), 2);
+    assert_eq!(
+        client.idr_requests_sent_by_reason(),
+        [1, 1, 0],
+        "AwaitFrame 超时必须从 WatchdogStall 升级为 DecoderNeedKeyframe，彻底打破静态抑制活锁"
+    );
     client.close(ByeReason::Normal).expect("close");
 }

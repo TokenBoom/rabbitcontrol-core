@@ -109,6 +109,16 @@ pub trait Encoder: Send {
         0
     }
 
+    /// 异步流水线编码器底层硬件/槽位支持的最大在途帧数上限。
+    ///
+    /// - `None`（默认）：沿用 `HostPipeline` 按帧率计算的默认上限（`<120fps → 2`，`120..=240fps → 3`，`>240fps → 4`），
+    ///   适用于自身按帧率动态分配在途容量的后端（如 macOS `rc-encode-vt`）；
+    /// - `Some(n)`：`HostPipeline` 的调度器与编码循环在途上限均向下钳制为 `min(fps_cap, n.max(1))`，
+    ///   防止高刷场景下向固定 2 槽硬件编码器提交第 3 帧触发静默 `"in-flight queue full"` 丢帧。
+    fn max_in_flight(&self) -> Option<usize> {
+        None
+    }
+
     /// 编码器存在挂起的配置更新（如码率/QP 切换）需要短暂排空在途帧至 `in_flight == 0` 再落盘时返回 `true`。
     ///
     /// 异步编码循环仅在 `in_flight > 0` 时尊重该信号暂停提交新帧（约 1 帧间隔即排空），

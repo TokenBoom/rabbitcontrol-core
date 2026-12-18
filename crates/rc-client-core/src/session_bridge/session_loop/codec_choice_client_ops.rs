@@ -259,6 +259,15 @@ impl SessionLoopState<'_> {
             && self.client.has_clock64_pair()
     }
 
+    /// 当前会话随 `ClientMediaCaps` 上报的初始鼠标模式（观看模式下恒为 `None`）。
+    pub(super) fn effective_initial_mouse_mode(&self) -> Option<String> {
+        if self.live_watch_only.load(Ordering::Acquire) {
+            None
+        } else {
+            self.desired_mouse_mode.clone()
+        }
+    }
+
     /// 供 `enqueue_client_media_caps` 构造带 `codec_choice_v1`（若已有合法 `scope`）的 `ClientMediaCaps`。
     pub(super) fn build_current_client_media_caps(
         &self,
@@ -267,12 +276,13 @@ impl SessionLoopState<'_> {
         let ext = self
             .codec_choice
             .current_client_ext(self.codec_choice.is_v1_active());
-        super::super::display_ctrl::build_client_media_caps_msg_with_v1_and_wrap(
+        super::super::display_ctrl::build_client_media_caps_msg_full(
             &self.client_decode_caps,
             &self.client_refinement_caps,
             pref,
             ext,
             self.client_supports_clock_wrap(),
+            self.effective_initial_mouse_mode(),
         )
     }
 }

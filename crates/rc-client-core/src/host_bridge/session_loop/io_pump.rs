@@ -623,6 +623,8 @@ impl SessionLoopCtx<'_> {
                 (res, still_asleep)
             });
         }
+
+        self.poll_mid_session_no_display_fallback(capture_suspended, now_screen);
     }
 
     /// 智能鼠标模式下非阻塞消费后台探测线程产出的光标可见性与形状快照；

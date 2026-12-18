@@ -171,6 +171,16 @@ impl SessionLoopCtx<'_> {
                         }
                     };
                     self.heartbeat_watchdog();
+                    if !reconfig_ok
+                        && !self.host.has_pipeline()
+                        && !matches!(
+                            self.try_recover_pipeline_failure_as_headless(false),
+                            super::headless_display::HeadlessFailureRecovery::NotApplicable
+                        )
+                    {
+                        self.push_session_display_caps();
+                        return;
+                    }
                     let actual_codec = self.host.active_codec();
                     if plan.codec != rc_encode::Codec::H264 && actual_codec != plan.codec {
                         let _ = self.codec_negotiator.on_encode_failure(

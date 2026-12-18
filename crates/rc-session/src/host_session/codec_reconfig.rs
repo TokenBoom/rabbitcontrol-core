@@ -308,7 +308,7 @@ impl HostSession {
                     // 防止 `now < pending_base` 触发 71.58 分钟回绕误判导致立即 `Bye(Refresh)`。
                     let now = (self.clock)();
                     let now_u64 = self.now_us_u64();
-                    if was_initial_pending {
+                    if was_initial_pending || self.pending_epoch_first_pipeline {
                         let jumped_back = self.refresh_base_us.is_some_and(|base| now < base);
                         self.refresh_base_us = Some(now);
                         if self.last_client_rx_us.is_some() {
@@ -342,6 +342,7 @@ impl HostSession {
                     self.pipeline = Some(pipeline);
                     self.pipeline_alive = true;
                     self.pending_initial_pipeline = false;
+                    self.pending_epoch_first_pipeline = false;
                     self.media_paused = false;
                     self.pipeline_generation = self.pipeline_generation.saturating_add(1);
                     self.active_codec = cand.codec;

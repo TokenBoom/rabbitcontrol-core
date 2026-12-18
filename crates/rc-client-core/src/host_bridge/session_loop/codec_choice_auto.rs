@@ -146,6 +146,8 @@ impl SessionLoopCtx<'_> {
         };
         let prev_codec = self.host.active_codec();
         let initial_pending = self.host.is_initial_pipeline_pending();
+        let is_first_pipeline =
+            initial_pending || self.host.pipeline_generation() == self.epoch_start_pipeline_gen;
         let max_fps = self.host.caps().fps.max(1);
         let base_fps = cur.fps.clamp(1, max_fps);
         let base_res = Resolution::new(cur.width, cur.height);
@@ -248,7 +250,7 @@ impl SessionLoopCtx<'_> {
 
         match rebuild {
             Ok(outcome) => {
-                self.sync_after_initial_pipeline_build(initial_pending);
+                self.sync_after_initial_pipeline_build(is_first_pipeline);
                 for &failed in &outcome.failed_codecs {
                     if failed != outcome.actual_codec {
                         self.codec_choice.add_attempt_excluded(failed);

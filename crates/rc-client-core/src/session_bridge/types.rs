@@ -185,6 +185,12 @@ pub struct UiSessionConfig {
     /// 可选多会话出站剪贴板单消费者焦点门控（`None` 时沿用原有单会话行为，100% 向后兼容）。
     #[serde(skip)]
     pub clipboard_outbound_gate: Option<Arc<ClipboardOutboundGate>>,
+    /// 可选初始鼠标模式（仅非默认模式 `"remote"` / `"local"`；`None` 或 `"smart"` 表示默认智能模式）。
+    ///
+    /// 非观看模式下随首包 `ClientMediaCaps` 上报给被控端，让被控端在首次构建视频管线前一次性应用
+    /// `shows_cursor`，避免建连后立即再发 `SetMouseMode` 触发二次编码器冷启动。
+    #[serde(default)]
+    pub initial_mouse_mode: Option<String>,
 }
 
 impl Default for UiSessionConfig {
@@ -219,6 +225,7 @@ impl Default for UiSessionConfig {
             self_device_name: None,
             self_os: None,
             clipboard_outbound_gate: None,
+            initial_mouse_mode: None,
         }
     }
 }
@@ -301,6 +308,7 @@ impl fmt::Debug for UiSessionConfig {
                 "has_clipboard_outbound_gate",
                 &self.clipboard_outbound_gate.is_some(),
             )
+            .field("initial_mouse_mode", &self.initial_mouse_mode)
             .finish()
     }
 }

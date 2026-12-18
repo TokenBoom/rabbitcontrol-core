@@ -139,6 +139,8 @@ impl SessionLoopCtx<'_> {
         self.epoch_reanchored_in_detached = false;
         self.detached_caps_calibrated = false;
         self.detached_window_inputs_released = false;
+        self.capture_suspended_no_display_since = None;
+        self.capture_suspended_no_display_last_probe = None;
         self.host.reset_clipboard_epoch();
         self.last_busy = true;
         self.pending_display_tx.clear();
@@ -254,6 +256,9 @@ impl SessionLoopCtx<'_> {
         self.epoch_reanchored_in_detached = false;
         self.detached_caps_calibrated = false;
         self.detached_window_inputs_released = false;
+        self.explicit_mouse_mode_received = false;
+        self.capture_suspended_no_display_since = None;
+        self.capture_suspended_no_display_last_probe = None;
         self.session_started_at = Instant::now();
         if !factory_consumed_reanchor {
             if let Some(anchor) = self.clock_anchor {
@@ -395,8 +400,13 @@ impl SessionLoopCtx<'_> {
                     None,
                 );
                 self.heartbeat_watchdog();
+                if !self.host.has_pipeline() {
+                    let _ = self.try_recover_pipeline_failure_as_headless(false);
+                }
             }
         }
+        self.epoch_pipeline_built_at_start = self.host.has_pipeline();
+        self.epoch_start_pipeline_gen = self.host.pipeline_generation();
         let encode_ev =
             crate::codec_selector::cached_or_platform_codec_evidence(self.hardware_media_active)
                 .encode;

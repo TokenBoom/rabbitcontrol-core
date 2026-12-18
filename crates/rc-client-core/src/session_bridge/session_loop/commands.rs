@@ -78,6 +78,7 @@ impl SessionLoopState<'_> {
         let t0 = self.t0;
         let had_real_pipeline = self.real_pipeline_built.load(Ordering::Acquire);
         let pre_upgrade_hw_caps_rev = crate::codec_selector::default_hardware_caps_revision();
+        let initial_mouse_mode = self.effective_initial_mouse_mode();
         let upgraded = try_resume_or_upgrade_desktop(
             DesktopUpgradeCtx {
                 client: &mut self.client,
@@ -113,6 +114,7 @@ impl SessionLoopState<'_> {
                 pending_display_tx: &mut self.pending_display_tx,
                 update_tx: &self.update_tx,
                 codec_choice: Some(&mut self.codec_choice),
+                initial_mouse_mode,
             },
             |upgrade_pcfg| {
                 build_controller_pipeline_with_policy(
@@ -574,6 +576,12 @@ impl SessionLoopState<'_> {
                     self.awaiting_host_relay_finish = false;
                     self.update_relay.cancel_active_relay();
                     self.pending_update_tx.clear();
+                }
+                DisplayControlMsg::SetMouseMode { mode } => {
+                    if !self.live_watch_only.load(Ordering::Acquire) {
+                        self.desired_mouse_mode =
+                            display_ctrl::sanitize_initial_mouse_mode(mode).map(str::to_string);
+                    }
                 }
                 other
                     if self.live_watch_only.load(Ordering::Acquire)

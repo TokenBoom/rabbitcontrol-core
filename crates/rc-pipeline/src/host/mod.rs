@@ -295,6 +295,10 @@ impl HostPipeline {
             // 预编码透传编码线程仅做包体转发（无硬件编码耗时），放宽在途预算至 4 避免
             // 线程调度抖动误触发 DropReason::Budget 撕裂 60s 长 GOP。
             max_in_flight = max_in_flight.max(4);
+        } else if let Some(enc_cap) = encoder.max_in_flight() {
+            // 尊重异步硬件编码器自身在途槽位上限（如 Windows NVENC/AMF/VPL 的 2 槽），
+            // 避免高刷模式下调度器与编码循环提交超出槽位的并发帧触发静默丢帧。
+            max_in_flight = max_in_flight.min(enc_cap.max(1));
         }
         let sched_cfg = SchedulerConfig {
             // 铁律 1（Q3）：<120fps（含 60/90fps）严格维持在途上限 2；120..=240fps / >240fps 适度放宽到 3 / 4，

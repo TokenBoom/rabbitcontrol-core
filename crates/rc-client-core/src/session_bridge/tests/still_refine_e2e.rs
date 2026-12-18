@@ -650,6 +650,7 @@ fn desktop_upgrade_flushes_pending_still_refine_true_and_preserves_flag_on_failu
             pending_display_tx: &mut state.pending_display_tx,
             update_tx: &state.update_tx,
             codec_choice: None,
+            initial_mouse_mode: None,
         },
         |_pcfg| Err(rc_types::Error::InvalidConfig("fail".into())),
     );
@@ -695,6 +696,7 @@ fn desktop_upgrade_flushes_pending_still_refine_true_and_preserves_flag_on_failu
             pending_display_tx: &mut state.pending_display_tx,
             update_tx: &state.update_tx,
             codec_choice: None,
+            initial_mouse_mode: None,
         },
         |pcfg| {
             crate::session_bridge::adapters::build_controller_pipeline(

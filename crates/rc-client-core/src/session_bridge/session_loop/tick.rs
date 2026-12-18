@@ -781,6 +781,8 @@ impl SessionLoopState<'_> {
                     let pref = self.effective_codec_pref();
                     let wrap_safe = self.client_supports_clock_wrap();
                     self.codec_choice.set_supports_clock_wrap(wrap_safe);
+                    self.codec_choice
+                        .set_initial_mouse_mode(self.effective_initial_mouse_mode());
                     let actions = self.codec_choice.on_host_capabilities(
                         &ext_field,
                         reported_codec,

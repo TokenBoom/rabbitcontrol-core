@@ -339,7 +339,7 @@ pub(super) struct HostWindowStream {
     pub(super) last_sent_frame_seq: Option<u64>,
     pub(super) last_idr_frame_seq: Option<u64>,
     pub(super) last_idr_sent_at: Option<u32>,
-    pub(super) last_frame_sent_at: Option<u32>,
+    pub(super) last_frame_sent_at: Option<u64>,
     pub(super) last_frame_sent_tx_dropped: u64,
     /// 窗口流刚向发送队列提交过数据报、尚未观测到队列排空归零（确保刚发大 IDR 后实时刷新背压与留存态）。
     pub(super) tx_drain_pending: bool,
@@ -734,6 +734,8 @@ impl HostSession {
     ///   [`Self::drain_window_idr_acks`] 产出精确 `(stream_id, frame_seq)` 供回发 `WindowIdrAck`）。
     pub fn request_window_idr(&mut self, stream_id: u8, reason: u8) -> Option<u64> {
         let now_us = (self.clock)();
+        let now_u64 = self.now_us_u64();
+        let clock64_enabled = self.clock64.is_some();
         let current_tx_dropped = self
             .transport
             .as_ref()
@@ -746,7 +748,12 @@ impl HostSession {
         let ws = self.window_streams.get_mut(&stream_id)?;
         let suppress_static = reason == IdrReason::WatchdogStall as u8
             && ws.last_frame_sent_at.is_some_and(|last_sent| {
-                now_us.wrapping_sub(last_sent) >= WINDOW_STATIC_WATCHDOG_SUPPRESS_US
+                let elapsed = if clock64_enabled {
+                    now_u64.saturating_sub(last_sent)
+                } else {
+                    u64::from((now_u64 as u32).wrapping_sub(last_sent as u32))
+                };
+                elapsed >= u64::from(WINDOW_STATIC_WATCHDOG_SUPPRESS_US)
                     && current_tx_dropped == ws.last_frame_sent_tx_dropped
             });
         if suppress_static {
@@ -1059,6 +1066,7 @@ impl HostSession {
                                     .transport
                                     .as_ref()
                                     .map_or(0, |t| t.tx_dropped_datagrams());
+                                let now_u64 = self.now_us_u64();
                                 if let Some(ws) = self.window_streams.get_mut(&stream_id) {
                                     let was_active = !ws.is_idle
                                         && WindowBitrateAllocator::is_window_active(
@@ -1070,7 +1078,7 @@ impl HostSession {
                                     if !was_active {
                                         bitrate_dirty = true;
                                     }
-                                    ws.last_frame_sent_at = Some(now_u32);
+                                    ws.last_frame_sent_at = Some(now_u64);
                                     ws.last_frame_sent_tx_dropped = tx_dropped;
                                     if let Some(seq) = cur_seq {
                                         ws.last_sent_frame_seq = Some(

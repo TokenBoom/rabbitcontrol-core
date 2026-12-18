@@ -589,6 +589,25 @@ where
                             return Err(err);
                         }
 
+                        // 1.5) 首连/热重建瞬间物理屏链路消失（0 活动输出）且当前平台具备无头虚拟屏能力：
+                        //      绝不静默降级 `fake(降级)` 或推送误导性错误，直接返回 `Err` 交由外层
+                        //      `SessionLoopCtx::try_recover_pipeline_failure_as_headless()` 接入无头自动挂屏状态机。
+                        //      （macOS 缺屏幕录制权限时 `CGGetOnlineDisplayList` 仍非空，不受影响。）
+                        if matches!(
+                            err,
+                            rc_types::Error::Capture { .. } | rc_types::Error::InvalidConfig(_)
+                        ) && crate::platform::list_displays().is_empty()
+                            && !matches!(
+                                crate::platform::virtual_display_capability(),
+                                crate::platform::VirtualDisplayCapability::Unsupported
+                            )
+                        {
+                            eprintln!(
+                                "[rc-ui-host] 硬件管线初始化时当前无任何活动显示输出，转交无头自动虚拟屏状态机：{err}"
+                            );
+                            return Err(err);
+                        }
+
                         let ui_error = crate::ui_error::classify_host_pipeline_init_error(
                             &err,
                             hw_cfg.codec,

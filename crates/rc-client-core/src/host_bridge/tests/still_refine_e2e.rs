@@ -273,6 +273,7 @@ fn host_loop_still_refine_zero_motion_overhead_dwell_and_fake_renderer_apply() {
             supports_window_file_drop: false,
             codec_choice_v1: Default::default(),
             supports_clock_wrap: false,
+            initial_mouse_mode: None,
         },
     );
     let ack_caps = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
@@ -391,6 +392,7 @@ fn host_loop_disabled_still_refine_or_active_input_never_snapshots() {
             supports_window_file_drop: false,
             codec_choice_v1: Default::default(),
             supports_clock_wrap: false,
+            initial_mouse_mode: None,
         },
     );
     // 等待 Capabilities 回执且首帧已产出，再关闭运行期开关并用 MouseModeState 往返作为确定性 FIFO 栅栏。

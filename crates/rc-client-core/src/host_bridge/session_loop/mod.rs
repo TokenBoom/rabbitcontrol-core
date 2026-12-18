@@ -176,6 +176,12 @@ pub(super) struct SessionLoopCtx<'a> {
     pub(super) virtual_display_hidpi: HashMap<u32, bool>,
     pub(super) shows_cursor: bool,
     pub(super) mouse_mode: HostMouseMode,
+    /// 当前会话纪元内是否已收到控制端显式下发的 `SetMouseMode`（收到后禁止迟到的 `ClientMediaCaps.initial_mouse_mode` 覆盖）。
+    pub(super) explicit_mouse_mode_received: bool,
+    /// 当前会话纪元进入事件循环时是否已存在活跃桌面管线（用于区分“首建前”与“运行期暂停/掉屏后”）。
+    pub(super) epoch_pipeline_built_at_start: bool,
+    /// 当前会话纪元进入事件循环时的 `HostSession::pipeline_generation()` 基线。
+    pub(super) epoch_start_pipeline_gen: u64,
     pub(super) last_cursor_poll_at: Instant,
     pub(super) last_seen_cursor_gen: u64,
     pub(super) last_cursor_visible: Option<bool>,
@@ -243,6 +249,8 @@ pub(super) struct SessionLoopCtx<'a> {
     pub(super) last_reported_screen_state: Option<(bool, bool, bool, bool)>,
     pub(super) last_screen_state_check: Instant,
     pub(super) mid_session_wake: MidSessionWakeDriver,
+    pub(super) capture_suspended_no_display_since: Option<Instant>,
+    pub(super) capture_suspended_no_display_last_probe: Option<Instant>,
     pub(super) last_controller_meta_gen: u64,
     pub(super) active_controller_connected_at_ms: u64,
 
@@ -453,6 +461,8 @@ impl<'a> SessionLoopCtx<'a> {
             current_tool_perms.allow_file_transfer,
             initial_watch_only,
         );
+        let epoch_pipeline_built_at_start = host.has_pipeline();
+        let epoch_start_pipeline_gen = host.pipeline_generation();
         let mut ctx = Self {
             host,
             clock,
@@ -496,6 +506,9 @@ impl<'a> SessionLoopCtx<'a> {
             virtual_display_hidpi: HashMap::new(),
             shows_cursor: false,
             mouse_mode: HostMouseMode::Smart,
+            explicit_mouse_mode_received: false,
+            epoch_pipeline_built_at_start,
+            epoch_start_pipeline_gen,
             last_cursor_poll_at: Instant::now() - Duration::from_millis(50),
             last_seen_cursor_gen: 0,
             last_cursor_visible: None,
@@ -559,6 +572,8 @@ impl<'a> SessionLoopCtx<'a> {
             last_reported_screen_state: None,
             last_screen_state_check: Instant::now(),
             mid_session_wake: MidSessionWakeDriver::new(),
+            capture_suspended_no_display_since: None,
+            capture_suspended_no_display_last_probe: None,
             last_controller_meta_gen,
             active_controller_connected_at_ms,
             terminal_lock_gate,

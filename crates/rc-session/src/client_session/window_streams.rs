@@ -539,6 +539,13 @@ impl ClientSession {
                     let len = shard.bytes.len();
                     sent_bytes += len;
                     self.input_bytes_total += u64::try_from(len).unwrap_or(u64::MAX);
+                    let targets_desktop = shard
+                        .target_window_after
+                        .unwrap_or(self.last_sent_target_window)
+                        == 0;
+                    if targets_desktop {
+                        self.note_desktop_input_sent();
+                    }
                     if let Some(wid) = shard.target_window_after {
                         self.last_sent_target_window = wid;
                     }

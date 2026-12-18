@@ -221,6 +221,8 @@ pub(in crate::session_bridge) struct ClientCodecChoiceState {
     recovery_in_flight_until: Option<Instant>,
     /// 本端当前会话是否声明支持 32-bit 媒体时钟连续回绕（随 `ClientMediaCaps` 回显/激活一并保持一致）。
     supports_clock_wrap: bool,
+    /// 本端期望的非默认初始鼠标模式（`"remote"` / `"local"`；随 `ClientMediaCaps` 回显/激活透传）。
+    initial_mouse_mode: Option<String>,
 }
 
 impl ClientCodecChoiceState {
@@ -266,11 +268,19 @@ impl ClientCodecChoiceState {
             last_reported_failure: None,
             recovery_in_flight_until: None,
             supports_clock_wrap: false,
+            initial_mouse_mode: None,
         }
     }
 
     pub(super) fn set_supports_clock_wrap(&mut self, supports: bool) {
         self.supports_clock_wrap = supports;
+    }
+
+    pub(super) fn set_initial_mouse_mode(&mut self, mode: Option<String>) {
+        self.initial_mouse_mode = mode
+            .as_deref()
+            .and_then(crate::display_ctrl::sanitize_initial_mouse_mode)
+            .map(str::to_string);
     }
 
     pub(in crate::session_bridge) const fn is_v1_active(&self) -> bool {
@@ -651,12 +661,13 @@ impl ClientCodecChoiceState {
                 }
             }
             self.decode_caps_rev = self.decode_caps_rev.max(1);
-            let echo_msg = super::display_ctrl::build_client_media_caps_msg_with_v1_and_wrap(
+            let echo_msg = super::display_ctrl::build_client_media_caps_msg_full(
                 decode_caps,
                 refinement_caps,
                 legacy_pref,
                 self.current_client_ext(false),
                 self.supports_clock_wrap,
+                self.initial_mouse_mode.clone(),
             );
             actions.outbound.push((false, echo_msg));
             actions.snapshot_dirty = true;
@@ -693,12 +704,13 @@ impl ClientCodecChoiceState {
         {
             self.phase = NegotiationPhase::Activated;
             actions.v1_just_activated = true;
-            let activate_msg = super::display_ctrl::build_client_media_caps_msg_with_v1_and_wrap(
+            let activate_msg = super::display_ctrl::build_client_media_caps_msg_full(
                 decode_caps,
                 refinement_caps,
                 legacy_pref,
                 self.current_client_ext(true),
                 self.supports_clock_wrap,
+                self.initial_mouse_mode.clone(),
             );
             actions.outbound.push((true, activate_msg));
         }

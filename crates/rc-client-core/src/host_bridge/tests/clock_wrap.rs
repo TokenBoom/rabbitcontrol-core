@@ -51,6 +51,7 @@ fn host_bridge_negotiates_clock_wrap_safe_for_desktop_tools_only_and_legacy() {
         supports_window_file_drop: false,
         codec_choice_v1: Default::default(),
         supports_clock_wrap: false,
+        initial_mouse_mode: None,
     })
     .unwrap();
     ctx.dispatch_display_ctrl_msg(legacy_caps);
@@ -70,6 +71,7 @@ fn host_bridge_negotiates_clock_wrap_safe_for_desktop_tools_only_and_legacy() {
         supports_window_file_drop: false,
         codec_choice_v1: Default::default(),
         supports_clock_wrap: true,
+        initial_mouse_mode: None,
     })
     .unwrap();
     ctx.dispatch_display_ctrl_msg(new_caps);

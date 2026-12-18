@@ -225,13 +225,23 @@ impl SessionLoopCtx<'_> {
         Ok(outcome.params)
     }
 
-    /// 当 v1 辅助重建彻底失败且桌面管线已丢失（非暂停态）时，提交 `Unavailable` 并推终态快照，
-    /// 确保控制端在断连前收到明确终态提示。
+    /// 当 v1 辅助重建彻底失败且桌面管线已丢失（非暂停态）时，优先检查是否因 0 活动输出触发无头自动挂屏；
+    /// 仅在非无头恢复场景下提交 `Unavailable` 并推终态快照，确保控制端在断连前收到明确终态提示。
     pub(in crate::host_bridge) fn commit_v1_unavailable_if_pipeline_lost(
         &mut self,
         failed_codec: Codec,
         reason: CodecRestrictionReason,
     ) {
+        if !self.host.has_pipeline()
+            && !self.host.is_media_paused()
+            && !matches!(
+                self.try_recover_pipeline_failure_as_headless(false),
+                super::headless_display::HeadlessFailureRecovery::NotApplicable
+            )
+        {
+            self.push_session_display_caps();
+            return;
+        }
         if self.codec_choice.is_v1_activated()
             && !self.host.has_pipeline()
             && !self.host.is_media_paused()
@@ -255,11 +265,13 @@ impl SessionLoopCtx<'_> {
         pref: CodecSelectionPref,
         supports_ext_codec_flags: bool,
         codec_choice_v1: CodecChoiceExtField<ClientCodecChoiceExt>,
+        initial_mouse_mode: Option<String>,
     ) {
         let was_v1_activated = self.codec_choice.is_v1_activated();
         let prev_decode_rev = self.codec_choice.acked_decode_rev();
         match self.codec_choice.on_client_ext(&codec_choice_v1) {
             ClientExtAction::Legacy => {
+                self.apply_initial_mouse_mode_if_pending(initial_mouse_mode.as_deref());
                 self.handle_client_media_caps(
                     decode_caps,
                     refinement_caps,
@@ -271,6 +283,7 @@ impl SessionLoopCtx<'_> {
                 // v1 已激活后忽略旧版无扩展/坏扩展/错 scope 报文，绝不退回旧自动覆盖。
             }
             ClientExtAction::SendAckOnly => {
+                self.apply_initial_mouse_mode_if_pending(initial_mouse_mode.as_deref());
                 let effective_pref = match self.codec_choice.manual_lock() {
                     Some(locked) => CodecSelectionPref::Manual(locked),
                     None => match pref {
@@ -291,6 +304,7 @@ impl SessionLoopCtx<'_> {
                 self.push_session_display_caps();
             }
             ClientExtAction::Activated => {
+                self.apply_initial_mouse_mode_if_pending(initial_mouse_mode.as_deref());
                 // 切换边界生效：剥离防抖队列中遗留的旧自动 codec，开启运行期桌面编码非中止恢复；
                 // 首次激活或客户端解码证据修订号推进时，自动按 AV1 > HEVC > H.264 选定最优硬编/硬解格式（无硬件时 H.264 软兜底）。
                 self.clear_deferred_set_stream_codec();
@@ -624,6 +638,24 @@ impl SessionLoopCtx<'_> {
                 self.push_session_display_caps();
             }
             Err(_) => {
+                if !self.host.has_pipeline()
+                    && !matches!(
+                        self.try_recover_pipeline_failure_as_headless(false),
+                        super::headless_display::HeadlessFailureRecovery::NotApplicable
+                    )
+                {
+                    self.codec_choice.commit_op_result(
+                        request_id,
+                        mode,
+                        requested_codec,
+                        prev_codec,
+                        CodecOpOutcome::Rejected,
+                        CodecRestrictionReason::InvalidRequest,
+                        None,
+                    );
+                    self.push_session_display_caps();
+                    return;
+                }
                 for cand in &candidates {
                     self.codec_choice.add_attempt_excluded(cand.codec);
                 }
@@ -777,13 +809,7 @@ impl SessionLoopCtx<'_> {
                 self.push_session_display_caps();
             }
             Err(_) => {
-                self.codec_choice.commit_runtime_recovery(
-                    failed_codec,
-                    CodecOpOutcome::Unavailable,
-                    reason,
-                    None,
-                );
-                self.push_session_display_caps();
+                self.commit_v1_unavailable_if_pipeline_lost(failed_codec, reason);
             }
         }
     }

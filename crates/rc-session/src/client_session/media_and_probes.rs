@@ -24,6 +24,28 @@ pub(super) const FAST_PROBE_ID_BASE: u32 = 0x8000_0000;
 
 impl ClientSession {
     /// 处理单条 `NetEvent::Datagram`（探测块或媒体数据报）。
+    /// 收到完整桌面新帧时清除 `first_unanswered_input_tx_us`：
+    /// 屏蔽同拍已入队旧帧与物理上不可能为点击响应的 `< RTT/2` 在途旧帧，防止提前抹掉 500ms 点击恢复计时。
+    #[inline]
+    fn maybe_clear_unanswered_input_on_frame(&mut self) {
+        if self.desktop_input_sent_this_tick {
+            return;
+        }
+        let Some(t_in) = self.first_unanswered_input_tx_us else {
+            return;
+        };
+        let has_live_rtt = self.transport.as_ref().is_some_and(|t| t.has_live_rtt());
+        let rtt_us = u64::from(effective_idr_rtt_us(
+            self.probe.latest_rtt_us(),
+            self.net_stats_cache.rtt_us,
+            has_live_rtt,
+        ));
+        let min_reply_us = (rtt_us / 2).min(250_000);
+        if self.elapsed_since_us(t_in, self.now_us_u64()) >= min_reply_us {
+            self.first_unanswered_input_tx_us = None;
+        }
+    }
+
     pub(super) fn handle_datagram_event(
         &mut self,
         data: Vec<u8>,
@@ -88,9 +110,11 @@ impl ClientSession {
         report.datagrams_pushed += 1;
         report.busy = true;
         let after = self.tracker.last_complete();
+        let mut frame_completed = false;
         if after.map(|f| (f.seq, f.at_us)) != before {
             self.watchdog.on_frame_complete(now);
             self.confirmed_static_tail = None;
+            frame_completed = true;
         } else if new_delivered != prev_delivered {
             if let Some(seq) = new_delivered {
                 if self
@@ -99,6 +123,7 @@ impl ClientSession {
                 {
                     self.watchdog.on_frame_complete(now);
                     self.confirmed_static_tail = None;
+                    frame_completed = true;
                 }
             }
         }
@@ -113,6 +138,9 @@ impl ClientSession {
             });
         }
         let fec_recovered = pipeline.drain_fec_recovered_headers();
+        if frame_completed {
+            self.maybe_clear_unanswered_input_on_frame();
+        }
         if !fec_recovered.is_empty() {
             self.fec_recovered_total = self
                 .fec_recovered_total
@@ -151,6 +179,7 @@ impl ClientSession {
             }
             let new_delivered = pipeline.highest_delivered_seq();
             let new_delivered_idr = pipeline.highest_delivered_is_idr();
+            let mut fec_frame_completed = false;
             if new_delivered != prev_delivered {
                 if let Some(seq) = new_delivered {
                     if self
@@ -159,6 +188,7 @@ impl ClientSession {
                     {
                         self.watchdog.on_frame_complete(now);
                         self.confirmed_static_tail = None;
+                        fec_frame_completed = true;
                     }
                 }
             }
@@ -171,6 +201,9 @@ impl ClientSession {
             }
             let fec_recovered = pipeline.drain_fec_recovered_headers();
             let decoder_need_keyframe = pipeline.take_keyframe_request();
+            if fec_frame_completed {
+                self.maybe_clear_unanswered_input_on_frame();
+            }
             if decoder_need_keyframe {
                 self.confirmed_static_tail = None;
                 self.idr.request(IdrReason::DecoderNeedKeyframe, now);
@@ -185,47 +218,62 @@ impl ClientSession {
                     }
                 }
             }
-            let (auto_watchdog_baseline, healthy_watchdog_base) = if self.watchdog.poll(now) {
-                const STATIC_TAIL_REPROBE_US: u32 = 2_000_000;
-                let waiting_kf = self
-                    .pipeline
-                    .as_ref()
-                    .is_some_and(rc_pipeline::ControllerPipeline::is_waiting_for_keyframe);
-                let skip_confirmed_static = self.confirmed_static_tail.is_some_and(|(seq, at)| {
-                    !decoder_need_keyframe
-                        && !waiting_kf
-                        && self.idr.is_completely_idle()
-                        && self.tracker.in_flight() == 0
-                        && self
-                            .tracker
-                            .last_complete()
-                            .is_some_and(|f| f.seq == seq && self.tracker.retired_through(seq))
-                        && now.wrapping_sub(at) < STATIC_TAIL_REPROBE_US
-                });
-                if skip_confirmed_static {
-                    (None, None)
-                } else {
-                    self.confirmed_static_tail = None;
-                    // 只有自动触发时才查询已呈现帧的轨迹，正常收帧不做额外查表。
-                    let baseline = self.unsent_watchdog_arm_baseline(decoder_need_keyframe);
-                    let healthy_base = if !decoder_need_keyframe
-                        && self.idr.is_completely_idle()
-                        && self.tracker.in_flight() == 0
-                        && !waiting_kf
-                    {
-                        self.tracker
-                            .last_complete()
-                            .filter(|f| self.tracker.retired_through(f.seq))
-                            .map(|f| (f.seq, self.tracker.last_complete_wire_seq()))
-                    } else {
-                        None
-                    };
-                    self.idr.request(IdrReason::WatchdogStall, now);
-                    (baseline, healthy_base)
-                }
+            const STATIC_TAIL_REPROBE_US: u32 = 2_000_000;
+            let waiting_kf = self
+                .pipeline
+                .as_ref()
+                .is_some_and(rc_pipeline::ControllerPipeline::is_waiting_for_keyframe);
+            let healthy_chain = !decoder_need_keyframe
+                && !waiting_kf
+                && self.idr.is_completely_idle()
+                && self.tracker.in_flight() == 0
+                && self
+                    .tracker
+                    .last_complete()
+                    .is_some_and(|f| self.tracker.retired_through(f.seq));
+            let now_u64 = self.now_us_u64();
+            let input_awaiting_overdue = self.first_unanswered_input_tx_us.is_some_and(|t_in| {
+                self.elapsed_since_us(t_in, now_u64) >= u64::from(crate::watchdog::DEFAULT_STALL_US)
+            });
+            let eff_stall_us = if healthy_chain && !input_awaiting_overdue {
+                self.healthy_idle_stall_us
+                    .max(crate::watchdog::DEFAULT_STALL_US)
             } else {
-                (None, None)
+                crate::watchdog::DEFAULT_STALL_US
             };
+            let (auto_watchdog_baseline, healthy_watchdog_base) =
+                if self.watchdog.poll_with_threshold(now, eff_stall_us) {
+                    if input_awaiting_overdue {
+                        self.first_unanswered_input_tx_us = None;
+                    }
+                    let skip_confirmed_static = !input_awaiting_overdue
+                        && eff_stall_us < STATIC_TAIL_REPROBE_US
+                        && self.confirmed_static_tail.is_some_and(|(seq, at)| {
+                            healthy_chain
+                                && self.tracker.last_complete().is_some_and(|f| {
+                                    f.seq == seq && self.tracker.retired_through(seq)
+                                })
+                                && now.wrapping_sub(at) < STATIC_TAIL_REPROBE_US
+                        });
+                    if skip_confirmed_static {
+                        (None, None)
+                    } else {
+                        self.confirmed_static_tail = None;
+                        // 只有自动触发时才查询已呈现帧的轨迹，正常收帧不做额外查表。
+                        let baseline = self.unsent_watchdog_arm_baseline(decoder_need_keyframe);
+                        let healthy_base = if healthy_chain {
+                            self.tracker
+                                .last_complete()
+                                .map(|f| (f.seq, self.tracker.last_complete_wire_seq()))
+                        } else {
+                            None
+                        };
+                        self.idr.request(IdrReason::WatchdogStall, now);
+                        (baseline, healthy_base)
+                    }
+                } else {
+                    (None, None)
+                };
             if self.pending_idr_request == Some(IdrReason::WatchdogStall) {
                 self.maybe_retract_unsent_watchdog(decoder_need_keyframe);
             }
@@ -327,6 +375,7 @@ impl ClientSession {
             }
         }
         self.confirmed_static_tail = None;
+        self.first_unanswered_input_tx_us = None;
         self.idr.clear_unsent_watchdog_baseline();
         match self.send_idr_request(IdrReason::ReconnectRecovery) {
             Ok(()) => {
@@ -369,9 +418,11 @@ impl ClientSession {
         self.media_paused = paused;
         if paused {
             self.confirmed_static_tail = None;
+            self.first_unanswered_input_tx_us = None;
             self.idr.clear_unsent_watchdog_baseline();
         } else {
             self.confirmed_static_tail = None;
+            self.first_unanswered_input_tx_us = None;
             self.reset_idr_controller();
             self.watchdog.arm((self.clock)());
         }
@@ -424,6 +475,7 @@ impl ClientSession {
         self.last_displayed = 0;
         self.tracker = DeliveryTracker::new();
         self.confirmed_static_tail = None;
+        self.first_unanswered_input_tx_us = None;
         self.reset_idr_controller();
         self.watchdog.arm((self.clock)());
         Ok(())
@@ -477,6 +529,7 @@ impl ClientSession {
             u32::try_from(now_us).unwrap_or(u32::MAX)
         };
         self.confirmed_static_tail = None;
+        self.first_unanswered_input_tx_us = None;
         self.idr.clear_unsent_watchdog_baseline();
         self.watchdog.arm(media_now);
     }

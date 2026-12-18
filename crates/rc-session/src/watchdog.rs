@@ -411,12 +411,18 @@ impl StallWatchdog {
 
     /// 每拍驱动：距最近完整帧（或 arm 基线）超过阈值（严格大于，对齐
     /// rc-net 重组层的 gc 语义）返回 true。触发后**自锚定**（基线推进到
-    /// 触发时刻）：同一段停滞每 500ms 至多报一次，直到下一帧到达重新武装。
+    /// 触发时刻）：同一段停滞每阈值间隔至多报一次，直到下一帧到达重新武装。
     pub fn poll(&mut self, now_us: u32) -> bool {
+        self.poll_with_threshold(now_us, self.stall_after_us)
+    }
+
+    /// 同 [`Self::poll`]，允许调用方按链路健康度传入当拍有效阈值（例如健康连续低帧/静屏态用
+    /// `2_000ms`，异常或未回应输入超时态用 `500ms`），不改变构造默认阈值。
+    pub fn poll_with_threshold(&mut self, now_us: u32, stall_after_us: u32) -> bool {
         if !self.armed {
             return false;
         }
-        if now_us.wrapping_sub(self.baseline_us) > self.stall_after_us {
+        if now_us.wrapping_sub(self.baseline_us) > stall_after_us {
             self.baseline_us = now_us;
             self.fires += 1;
             true
@@ -899,7 +905,12 @@ impl IdrController {
                 let since_elapsed = now_us.wrapping_sub(since);
                 let sent_elapsed = now_us.wrapping_sub(sent_at);
                 if since_elapsed > frame_timeout && sent_elapsed >= self.cfg.min_retry_interval_us {
-                    let reason = self.reason.expect("in-flight implies reason");
+                    // `IdrAck(seq)` 已由对端亲口证实该帧已发，但本端超时仍未收齐（如静屏尾帧或 IDR 整帧丢包）：
+                    // 将 `WatchdogStall` 升级为 `DecoderNeedKeyframe`，穿透被控端 450ms 静态抑制避免无限活锁。
+                    let reason = match self.reason.expect("in-flight implies reason") {
+                        IdrReason::WatchdogStall => IdrReason::DecoderNeedKeyframe,
+                        other => other,
+                    };
                     self.stats.retries += 1;
                     self.send(reason, now_us, attempt.saturating_add(1))
                 } else {

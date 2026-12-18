@@ -1121,3 +1121,86 @@ fn disabled_v1_rollback_switch_marks_legacy_and_keeps_hw_codecs_selectable() {
         "本地关闭 v1 撤回开关后不得把所有选项永久锁死在 Probing，应按旧对端能力正常可用并沉底不支持项"
     );
 }
+
+#[test]
+fn t24_initial_mouse_mode_propagates_to_v1_echo_and_activate_caps() {
+    let now = Instant::now();
+    let mut st = ClientCodecChoiceState::new(
+        true,
+        1,
+        all_hw_decode_evidence(),
+        Some("videotoolbox".to_string()),
+        CodecAccelerationEvidence::VerifiedHardware,
+    );
+    st.set_initial_mouse_mode(Some("remote".to_string()));
+    let refine = RefinementCapability::default();
+
+    // 1) Host 下发 scope=91, ready=false -> Client 发 Echo，携带 initial_mouse_mode=Some("remote")
+    let echo_actions = st.on_host_capabilities(
+        &CodecChoiceExtField::valid(make_host_ext(91, false, 0, 1)),
+        Some(StreamCodec::H264),
+        Some(true),
+        now,
+        &[],
+        &refine,
+        crate::codec_selector::CodecSelectionPref::Auto,
+    );
+    assert!(
+        echo_actions.outbound.iter().any(|(act, msg)| !act
+            && matches!(
+                msg,
+                DisplayControlMsg::ClientMediaCaps {
+                    initial_mouse_mode: Some(m),
+                    ..
+                } if m == "remote"
+            )),
+        "v1 Echo 报文必须携带 initial_mouse_mode=Some(\"remote\"): {:?}",
+        echo_actions.outbound
+    );
+
+    // 2) Host 回执 ready=true, acked_decode_rev=1 -> Client 发 Activate，继续携带 Some("remote")
+    let act_actions = st.on_host_capabilities(
+        &CodecChoiceExtField::valid(make_host_ext(91, true, 1, 2)),
+        Some(StreamCodec::H264),
+        Some(true),
+        now,
+        &[],
+        &refine,
+        crate::codec_selector::CodecSelectionPref::Auto,
+    );
+    assert!(
+        act_actions.outbound.iter().any(|(act, msg)| *act
+            && matches!(
+                msg,
+                DisplayControlMsg::ClientMediaCaps {
+                    initial_mouse_mode: Some(m),
+                    ..
+                } if m == "remote"
+            )),
+        "v1 Activate 报文必须携带 initial_mouse_mode=Some(\"remote\"): {:?}",
+        act_actions.outbound
+    );
+
+    // 3) 归一化：设置默认 "smart" 必须落回 None
+    st.set_initial_mouse_mode(Some("smart".to_string()));
+    let next_echo = st.on_host_capabilities(
+        &CodecChoiceExtField::valid(make_host_ext(92, false, 0, 1)),
+        Some(StreamCodec::H264),
+        Some(true),
+        now,
+        &[],
+        &refine,
+        crate::codec_selector::CodecSelectionPref::Auto,
+    );
+    assert!(
+        next_echo.outbound.iter().any(|(_, msg)| matches!(
+            msg,
+            DisplayControlMsg::ClientMediaCaps {
+                initial_mouse_mode: None,
+                ..
+            }
+        )),
+        "\"smart\" 应归一化为 None: {:?}",
+        next_echo.outbound
+    );
+}

@@ -417,6 +417,7 @@ impl ClientSession {
                         u32::try_from(now_us).unwrap_or(u32::MAX)
                     };
                     self.confirmed_static_tail = None;
+                    self.first_unanswered_input_tx_us = None;
                     self.watchdog.arm(media_now);
                     self.state = SessionState::Streaming;
                     self.reconnect_phase = ReconnectPhase::Idle;
@@ -583,6 +584,7 @@ impl ClientSession {
                             u32::try_from(now_us).unwrap_or(u32::MAX)
                         };
                         self.confirmed_static_tail = None;
+                        self.first_unanswered_input_tx_us = None;
                         self.watchdog.arm(media_now);
                         self.refresh_pending = false;
                         self.backoff.reset();

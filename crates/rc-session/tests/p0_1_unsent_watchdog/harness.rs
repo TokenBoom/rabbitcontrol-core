@@ -368,7 +368,8 @@ fn run_with_old_ack(
         ClientSession::with_parts(ccfg, client_t, dec, Box::new(ren), Arc::clone(&c32))
             .expect("client")
             .with_clock64(Arc::clone(&c64))
-            .with_probe_clock64(Arc::clone(&c64)),
+            .with_probe_clock64(Arc::clone(&c64))
+            .with_healthy_idle_stall_us(rc_session::watchdog::DEFAULT_STALL_US),
     );
     assert_eq!(host.handshake().expect("host hs"), params);
     assert_eq!(client.handshake().expect("client hs"), params);

@@ -34,6 +34,13 @@ mod window_streams;
 
 pub use window_streams::{ClientWindowStreamStats, WindowEncodedFrame, WindowFrameSink};
 
+/// 健康连续低帧/静屏态默认看门狗阈值（微秒）：2 s。
+///
+/// 正常无丢包、无残帧、已收首帧且无未回应用户输入时，允许低频刷新（如 550ms 闪烁光标、1s 系统时钟、
+/// 2–5 fps 静态桌面微动）安静运行而不每秒误发 `WatchdogStall`；若首帧未到、存在残帧/空洞、解码器
+/// 等关键帧或用户输入超过 500ms 无画面回应，立刻回落 500ms 快检。
+pub const DEFAULT_HEALTHY_IDLE_STALL_US: u32 = 2_000_000;
+
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 #[cfg(test)]
@@ -231,6 +238,12 @@ pub struct ClientSession {
     tracker: DeliveryTracker,
     /// T16：停滞看门狗（>500ms 无完整帧触发恢复）。
     watchdog: StallWatchdog,
+    /// 健康连续低帧/静屏态的看门狗阈值（微秒，默认 [`DEFAULT_HEALTHY_IDLE_STALL_US`] = 2 s）。
+    healthy_idle_stall_us: u32,
+    /// 最近一段尚未获完整新帧回应的首条用户输入发送时刻（`now_us_u64()` 口径）。
+    first_unanswered_input_tx_us: Option<u64>,
+    /// 本拍是否刚向全屏桌面发出了新的键鼠/文本输入（防同拍先发输入后读出队列旧帧把新点击计时清掉）。
+    desktop_input_sent_this_tick: bool,
     /// T16：IdrRequest 去抖 / IdrAck 关联确认 / 超时复核。
     idr: IdrController,
     /// 已由对端 `IdrAck(seq)` 静态抑制确认一致的尾帧 `(seq, confirmed_at_us)`：
@@ -570,6 +583,9 @@ impl ClientSession {
             fec_recovered_total: 0,
             tracker: DeliveryTracker::new(),
             watchdog: StallWatchdog::new(DEFAULT_STALL_US),
+            healthy_idle_stall_us: DEFAULT_HEALTHY_IDLE_STALL_US,
+            first_unanswered_input_tx_us: None,
+            desktop_input_sent_this_tick: false,
             idr: IdrController::new(IdrControllerConfig::default()),
             confirmed_static_tail: None,
             retained_endpoint: None,
@@ -656,6 +672,26 @@ impl ClientSession {
     /// 是否已同时注入 64 位控制面时钟与跨端探测时钟（消除 71.58 分钟 `u32` 饱和的前提）。
     pub fn has_clock64_pair(&self) -> bool {
         self.clock64.is_some() && self.probe_clock64.is_some()
+    }
+
+    /// 覆盖健康连续低帧/静屏态的看门狗阈值（微秒；小于 `DEFAULT_STALL_US` 时自动钳制为 `500ms`）。
+    pub fn with_healthy_idle_stall_us(mut self, stall_us: u32) -> Self {
+        self.healthy_idle_stall_us = stall_us.max(DEFAULT_STALL_US);
+        self
+    }
+
+    /// 运行期调整健康连续低帧/静屏态的看门狗阈值（微秒）。
+    pub fn set_healthy_idle_stall_us(&mut self, stall_us: u32) {
+        self.healthy_idle_stall_us = stall_us.max(DEFAULT_STALL_US);
+    }
+
+    #[inline]
+    pub(super) fn elapsed_since_us(&self, earlier: u64, now_u64: u64) -> u64 {
+        if self.clock64.is_some() {
+            now_u64.saturating_sub(earlier)
+        } else {
+            u64::from((now_u64 as u32).wrapping_sub(earlier as u32))
+        }
     }
 
     #[inline]
@@ -936,6 +972,9 @@ impl ClientSession {
                 first_err.get_or_insert(e);
             }
         }
+        // 本拍媒体收帧与看门狗结算完毕后清除，既保护 tick() 之前紧邻调用的
+        // send_stream_b_events_for_window(0, ...) 同拍防误清，也不跨拍残留。
+        self.desktop_input_sent_this_tick = false;
 
         // 上屏增量（本拍新上屏帧数）。
         let displayed = self

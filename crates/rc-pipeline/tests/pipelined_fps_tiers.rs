@@ -85,6 +85,7 @@ struct GatedPipelinedEncoder {
     max_in_flight: Arc<AtomicUsize>,
     in_flight_now: Arc<AtomicUsize>,
     submitted_count: Arc<AtomicUsize>,
+    cap_override: Option<usize>,
 }
 
 impl Encoder for GatedPipelinedEncoder {
@@ -174,9 +175,21 @@ impl Encoder for GatedPipelinedEncoder {
     fn in_flight_count(&self) -> usize {
         self.queue.len()
     }
+
+    fn max_in_flight(&self) -> Option<usize> {
+        self.cap_override
+    }
 }
 
 fn measure_tier_in_flight(fps: u32, burst_frames: usize) -> usize {
+    measure_tier_in_flight_with_cap(fps, burst_frames, None)
+}
+
+fn measure_tier_in_flight_with_cap(
+    fps: u32,
+    burst_frames: usize,
+    cap_override: Option<usize>,
+) -> usize {
     let res = Resolution::new(64, 64);
     let max_in_flight = Arc::new(AtomicUsize::new(0));
     let in_flight_now = Arc::new(AtomicUsize::new(0));
@@ -215,6 +228,7 @@ fn measure_tier_in_flight(fps: u32, burst_frames: usize) -> usize {
         max_in_flight: Arc::clone(&max_in_flight),
         in_flight_now,
         submitted_count: Arc::clone(&submitted_count),
+        cap_override,
     };
     let mut pipe = HostPipeline::with_backends_paced(
         PipelineConfig {
@@ -257,6 +271,14 @@ fn measure_tier_in_flight(fps: u32, burst_frames: usize) -> usize {
     }
     pipe.shutdown();
     let _ = pipe.tick(now_us).expect("final drain");
+    assert!(
+        !pipe.has_pending_encodes(),
+        "drain 完成后编码器不应遗留在途帧（无死锁）"
+    );
+    assert!(
+        pipe.diag_snapshot().enc_done_ok >= 1,
+        "drain 完成后应至少正常产出 1 帧编码结果"
+    );
 
     max_in_flight.load(Ordering::SeqCst)
 }
@@ -319,6 +341,7 @@ fn host_pipeline_120fps_slow_encoder_avoids_budget_drops_with_3_in_flight() {
         max_in_flight: Arc::clone(&max_in_flight),
         in_flight_now: Arc::clone(&in_flight_now),
         submitted_count: Arc::clone(&submitted_count),
+        cap_override: None,
     };
 
     let mut pipe = HostPipeline::with_backends_paced(
@@ -570,4 +593,18 @@ fn out_of_order_error_callback_preserves_healthy_front_reference_frame() {
         emitted_seqs.contains(&0),
         "后提交帧 seq=1 报错后，队首健康 IDR seq=0 必须完整发出，实际发出: {emitted_seqs:?}"
     );
+}
+
+#[test]
+fn encoder_max_in_flight_clamps_high_fps_tier_without_deadlock() {
+    // 165fps 默认 3 槽、380fps 默认 4 槽，2 槽硬件编码器（如 Windows NVENC/AMF/VPL）声明 Some(2) 时严格钳制在 2；
+    assert_eq!(measure_tier_in_flight_with_cap(165, 6, Some(2)), 2);
+    assert_eq!(measure_tier_in_flight_with_cap(380, 6, Some(2)), 2);
+    // 声明大于 fps 档位上限的 cap（如 60fps 档位配 Some(4)）时不得抬高默认档位（<= 2）；
+    assert!(measure_tier_in_flight_with_cap(60, 6, Some(4)) <= 2);
+    // 声明 Some(1) 与 Some(0)（自动下限 1）时均严格钳制在 1 且零死锁。
+    assert_eq!(measure_tier_in_flight_with_cap(165, 4, Some(1)), 1);
+    assert_eq!(measure_tier_in_flight_with_cap(60, 4, Some(0)), 1);
+    // 默认 None（如 macOS rc-encode-vt）继续保留高刷 3 槽流水线，零性能退化。
+    assert_eq!(measure_tier_in_flight_with_cap(165, 6, None), 3);
 }

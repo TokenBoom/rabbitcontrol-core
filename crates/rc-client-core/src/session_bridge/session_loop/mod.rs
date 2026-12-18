@@ -231,6 +231,9 @@ pub(in crate::session_bridge) struct SessionLoopState<'a> {
     pub(super) desired_stream_fps: Option<u32>,
     pub(super) pending_stream_params_sync: bool,
     pub(super) mouse_mode: String,
+    /// 控制端期望的非默认鼠标模式（仅 `"remote"` / `"local"`），独立于被控端回传的 `mouse_mode`，
+    /// 供首次协商、纯工具升级桌面、v1 回显/激活及 `Rebuilt` 重连时随 `ClientMediaCaps` 一并上报。
+    pub(super) desired_mouse_mode: Option<String>,
     pub(super) cursor_shape_cache: HashMap<u64, (Arc<rc_render::CursorShape>, u16)>,
     pub(super) cursor_shape_order: VecDeque<u64>,
     pub(super) ui_sent_cursor_shape_ids: VecDeque<u64>,
@@ -622,6 +625,12 @@ impl<'a> SessionLoopState<'a> {
         let client_supports_clock_wrap =
             rc_pipeline::platform_supports_client_clock_wrap(args.cfg.prefer_hardware)
                 && est.client.has_clock64_pair();
+        let initial_desired_mouse_mode = args
+            .cfg
+            .initial_mouse_mode
+            .as_deref()
+            .and_then(display_ctrl::sanitize_initial_mouse_mode)
+            .map(str::to_string);
         if args.cfg.tools_only {
             est.client.set_media_paused(true);
             if let Some(payload) =
@@ -641,13 +650,19 @@ impl<'a> SessionLoopState<'a> {
                 }
             }
         } else {
+            let initial_mouse_for_caps = if live_wo {
+                None
+            } else {
+                initial_desired_mouse_mode.clone()
+            };
             if let Some(payload) = display_ctrl::encode_display_ctrl(
-                &super::display_ctrl::build_client_media_caps_msg_with_v1_and_wrap(
+                &super::display_ctrl::build_client_media_caps_msg_full(
                     &client_decode_caps,
                     &client_refinement_caps,
                     desired_codec_pref,
                     Default::default(),
                     client_supports_clock_wrap,
+                    initial_mouse_for_caps,
                 ),
             ) {
                 pending_display_tx.push_back(payload);
@@ -851,6 +866,7 @@ impl<'a> SessionLoopState<'a> {
             desired_stream_fps: None,
             pending_stream_params_sync: false,
             mouse_mode: "smart".to_string(),
+            desired_mouse_mode: initial_desired_mouse_mode,
             cursor_shape_cache: HashMap::new(),
             cursor_shape_order: VecDeque::new(),
             ui_sent_cursor_shape_ids: VecDeque::new(),

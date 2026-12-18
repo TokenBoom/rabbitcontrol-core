@@ -697,9 +697,11 @@ impl HostSession {
             self.pipeline_generation = self.pipeline_generation.saturating_add(1);
             self.pipeline_alive = true;
             self.pending_initial_pipeline = false;
+            self.pending_epoch_first_pipeline = false;
         } else {
             self.pipeline_alive = false;
             self.pending_initial_pipeline = true;
+            self.pending_epoch_first_pipeline = true;
         }
         self.bye_sent = false;
         // 新客户端落成全新会话时清零回绕协商态，须由新客户端通过带内能力重新确认。

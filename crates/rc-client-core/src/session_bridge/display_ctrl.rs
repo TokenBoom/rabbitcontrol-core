@@ -107,6 +107,7 @@ pub(in crate::session_bridge) struct DesktopUpgradeCtx<'a> {
     pub(in crate::session_bridge) update_tx: &'a BoundedUpdateQueue,
     pub(in crate::session_bridge) codec_choice:
         Option<&'a mut super::codec_choice_client::ClientCodecChoiceState>,
+    pub(in crate::session_bridge) initial_mouse_mode: Option<String>,
 }
 
 /// 执行纯工具态到桌面控屏的原地热升级（或从暂停恢复媒体推流）。
@@ -213,15 +214,14 @@ where
         let supports_clock_wrap =
             rc_pipeline::platform_supports_client_clock_wrap(ctx.prefer_hardware)
                 && ctx.client.has_clock64_pair();
-        if let Some(payload) =
-            display_ctrl::encode_display_ctrl(&build_client_media_caps_msg_with_v1_and_wrap(
-                ctx.client_decode_caps,
-                ctx.client_refinement_caps,
-                pref,
-                v1_ext,
-                supports_clock_wrap,
-            ))
-        {
+        if let Some(payload) = display_ctrl::encode_display_ctrl(&build_client_media_caps_msg_full(
+            ctx.client_decode_caps,
+            ctx.client_refinement_caps,
+            pref,
+            v1_ext,
+            supports_clock_wrap,
+            ctx.initial_mouse_mode.clone(),
+        )) {
             ctx.pending_display_tx.push_back(payload);
         }
         *ctx.pending_codec_pref_sync = false;
@@ -237,15 +237,14 @@ where
         let supports_clock_wrap =
             rc_pipeline::platform_supports_client_clock_wrap(ctx.prefer_hardware)
                 && ctx.client.has_clock64_pair();
-        if let Some(payload) =
-            display_ctrl::encode_display_ctrl(&build_client_media_caps_msg_with_v1_and_wrap(
-                ctx.client_decode_caps,
-                ctx.client_refinement_caps,
-                pref,
-                v1_ext,
-                supports_clock_wrap,
-            ))
-        {
+        if let Some(payload) = display_ctrl::encode_display_ctrl(&build_client_media_caps_msg_full(
+            ctx.client_decode_caps,
+            ctx.client_refinement_caps,
+            pref,
+            v1_ext,
+            supports_clock_wrap,
+            ctx.initial_mouse_mode.clone(),
+        )) {
             ctx.pending_display_tx.push_back(payload);
         }
         *ctx.pending_codec_pref_sync = false;
@@ -504,6 +503,28 @@ pub(in crate::session_bridge) fn build_client_media_caps_msg_with_v1_and_wrap(
     codec_choice_v1: display_ctrl::CodecChoiceExtField<display_ctrl::ClientCodecChoiceExt>,
     supports_clock_wrap: bool,
 ) -> DisplayControlMsg {
+    build_client_media_caps_msg_full(
+        decode_caps,
+        refinement_caps,
+        pref,
+        codec_choice_v1,
+        supports_clock_wrap,
+        None,
+    )
+}
+
+pub(in crate::session_bridge) fn build_client_media_caps_msg_full(
+    decode_caps: &[rc_pipeline::CodecCapability],
+    refinement_caps: &rc_pipeline::RefinementCapability,
+    pref: CodecSelectionPref,
+    codec_choice_v1: display_ctrl::CodecChoiceExtField<display_ctrl::ClientCodecChoiceExt>,
+    supports_clock_wrap: bool,
+    initial_mouse_mode: Option<String>,
+) -> DisplayControlMsg {
+    let sanitized_mouse_mode = initial_mouse_mode
+        .as_deref()
+        .and_then(display_ctrl::sanitize_initial_mouse_mode)
+        .map(str::to_string);
     DisplayControlMsg::ClientMediaCaps {
         decode_caps: decode_caps.to_vec(),
         refinement_caps: Some(refinement_caps.clone()),
@@ -517,6 +538,7 @@ pub(in crate::session_bridge) fn build_client_media_caps_msg_with_v1_and_wrap(
         supports_window_file_drop: true,
         codec_choice_v1,
         supports_clock_wrap,
+        initial_mouse_mode: sanitized_mouse_mode,
     }
 }
 

@@ -18,6 +18,7 @@ fn client_media_caps_payload(pref: crate::codec_selector::CodecSelectionPref) ->
         supports_window_file_drop: false,
         codec_choice_v1: Default::default(),
         supports_clock_wrap: false,
+        initial_mouse_mode: None,
     })
     .expect("encode ClientMediaCaps")
 }
@@ -146,6 +147,7 @@ fn host_hw_caps_refresh_activates_still_refine_and_preserves_compute_ceiling() {
         supports_window_file_drop: false,
         codec_choice_v1: Default::default(),
         supports_clock_wrap: false,
+        initial_mouse_mode: None,
     })
     .expect("encode ClientMediaCaps with refinement");
     ctx.dispatch_display_ctrl_msg(caps_with_refine);

@@ -73,6 +73,15 @@ impl SessionLoopCtx<'_> {
             Some(fb_plan.codec),
         );
         self.heartbeat_watchdog();
+        if !self.host.has_pipeline()
+            && !matches!(
+                self.try_recover_pipeline_failure_as_headless(false),
+                super::headless_display::HeadlessFailureRecovery::NotApplicable
+            )
+        {
+            self.push_session_display_caps();
+            return;
+        }
         let actual_codec = self.host.active_codec();
         if actual_codec != fb_plan.codec && self.auto_hidpi_active {
             let actual_res = self.compute_session_hidpi_target(
@@ -471,6 +480,16 @@ impl SessionLoopCtx<'_> {
             }
         }
         self.sync_after_initial_pipeline_build(initial_pending);
+        if !self.host.has_pipeline()
+            && !matches!(
+                self.try_recover_pipeline_failure_as_headless(false),
+                super::headless_display::HeadlessFailureRecovery::NotApplicable
+            )
+        {
+            self.push_session_display_caps();
+            self.last_set_stream_at = Some(Instant::now());
+            return;
+        }
         let actual_codec = self.host.active_codec();
         if let Some(req_c) = requested_codec {
             if actual_codec == req_c {
@@ -659,6 +678,16 @@ impl SessionLoopCtx<'_> {
                 };
                 self.heartbeat_watchdog();
                 self.sync_after_initial_pipeline_build(initial_pending);
+                if !reconfig_ok
+                    && !self.host.has_pipeline()
+                    && !matches!(
+                        self.try_recover_pipeline_failure_as_headless(false),
+                        super::headless_display::HeadlessFailureRecovery::NotApplicable
+                    )
+                {
+                    self.push_session_display_caps();
+                    return;
+                }
                 let actual_codec = self.host.active_codec();
                 if actual_codec != plan.codec {
                     let net_hint = self.current_net_hint();
@@ -890,6 +919,15 @@ impl SessionLoopCtx<'_> {
             Some(fallback_plan.codec),
         );
         self.heartbeat_watchdog();
+        if !self.host.has_pipeline()
+            && !matches!(
+                self.try_recover_pipeline_failure_as_headless(false),
+                super::headless_display::HeadlessFailureRecovery::NotApplicable
+            )
+        {
+            self.push_session_display_caps();
+            return;
+        }
         // 若降级目标（如 HEVC）在编码侧同样构造失败并被 HostSession 内部顺延 H.264，
         // 同步记录熔断与 hevc_runtime_failed，并对齐回退编码器分辨率预算。
         let actual_codec = self.host.active_codec();
@@ -995,6 +1033,15 @@ impl SessionLoopCtx<'_> {
             }
             self.heartbeat_watchdog();
             self.sync_after_initial_pipeline_build(initial_pending);
+            if !self.host.has_pipeline()
+                && !matches!(
+                    self.try_recover_pipeline_failure_as_headless(false),
+                    super::headless_display::HeadlessFailureRecovery::NotApplicable
+                )
+            {
+                self.push_session_display_caps();
+                return;
+            }
             let actual_codec = self.host.active_codec();
             if c != rc_encode::Codec::H264 && actual_codec != c {
                 let fail_target = StreamTarget {
@@ -1183,6 +1230,24 @@ impl SessionLoopCtx<'_> {
                 }
                 Err(err) => {
                     eprintln!("[rc-ui-host] 恢复媒体管线失败: {err}");
+                    match self.try_recover_pipeline_failure_as_headless(true) {
+                        super::headless_display::HeadlessFailureRecovery::MountStarted => {
+                            self.push_session_display_caps();
+                            return;
+                        }
+                        super::headless_display::HeadlessFailureRecovery::EnteredWaitingState => {
+                            if let Some(mp) =
+                                display_ctrl::encode_display_ctrl(&DisplayControlMsg::MediaState {
+                                    paused: self.host.is_media_paused(),
+                                })
+                            {
+                                self.pending_display_tx.push_transient(mp);
+                            }
+                            self.push_session_display_caps();
+                            return;
+                        }
+                        super::headless_display::HeadlessFailureRecovery::NotApplicable => {}
+                    }
                     self.commit_v1_unavailable_if_pipeline_lost(
                         prev_codec,
                         rc_pipeline::CodecRestrictionReason::EncoderInitFailed,

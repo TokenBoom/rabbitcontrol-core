@@ -132,8 +132,8 @@ pub struct HostSession {
     last_manual_bitrate_gen: u64,
     /// 最近一次收到对端探针请求码率（`ControlMessage::SetBitrate { reason: Probe }`）。
     last_remote_probe_bitrate: Option<u32>,
-    /// 最近一次实际发出媒体数据报的会话钟时刻（u32 微秒，用于抑制静态桌面 `WatchdogStall` 误触发 IDR）。
-    last_frame_sent_at: Option<u32>,
+    /// 最近一次实际发出媒体数据报的会话钟时刻（`now_us_u64()` 微秒，用于抑制静态桌面 `WatchdogStall` 误触发 IDR，免疫 71.58 分钟 `u32` 回绕）。
+    last_frame_sent_at: Option<u64>,
     /// 最近一次实际发出媒体数据报时传输层累计淘汰的数据报计数。
     last_frame_sent_tx_dropped: u64,
     /// 已发过 Bye（停机路径只发一次）。
@@ -288,6 +288,10 @@ pub struct HostSession {
     defer_initial_pipeline_start: bool,
     /// 当前是否处于「已发 Welcome 进入 Streaming，等待首条能力协商或宽限到期再构建初始管线」状态。
     pending_initial_pipeline: bool,
+    /// 当前会话纪元（含 `DetachOutcome::Replaced` 顶替重建）是否尚未成功启动过首条桌面管线；
+    /// 即使首建失败把 `pending_initial_pipeline` 清零，仍保留到本纪元首次建流成功时才清除，
+    /// 保证跨纪元无头竞态恢复后仍能正确重锚 `refresh_base_us` 与剪贴板纪元（避免误触发 `Bye(Refresh)`）。
+    pending_epoch_first_pipeline: bool,
     /// 最近一次收到对端可靠控制或输入消息（或进入 `Streaming`/`Resumed`/`Replaced` 锚定）的会话钟时刻（微秒）。
     last_client_rx_us: Option<u64>,
     /// 应用层客户端失活看门狗超时阈值（微秒；`0` 表示默认禁用以兼容离线静默测试，
@@ -524,6 +528,7 @@ impl HostSession {
             media_paused: false,
             defer_initial_pipeline_start: false,
             pending_initial_pipeline: false,
+            pending_epoch_first_pipeline: false,
             last_client_rx_us: None,
             client_idle_timeout_us: 0,
             bw_probe_pacing_boost: false,
@@ -606,6 +611,15 @@ impl HostSession {
     #[inline]
     pub fn monotonic_now_us(&self) -> u64 {
         self.now_us_u64()
+    }
+
+    #[inline]
+    pub(super) fn elapsed_since_us(&self, earlier: u64, now_u64: u64) -> u64 {
+        if self.clock64.is_some() {
+            now_u64.saturating_sub(earlier)
+        } else {
+            u64::from((now_u64 as u32).wrapping_sub(earlier as u32))
+        }
     }
 
     #[inline]
@@ -950,7 +964,7 @@ impl HostSession {
                         }
                         if report.datagrams_sent > 0 {
                             self.desktop_tx_drain_pending = true;
-                            self.last_frame_sent_at = Some((self.clock)());
+                            self.last_frame_sent_at = Some(self.now_us_u64());
                             self.last_frame_sent_tx_dropped =
                                 latest_tx_dropped.unwrap_or_else(|| {
                                     self.transport

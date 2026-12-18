@@ -70,6 +70,7 @@ impl SessionLoopCtx<'_> {
                 supports_window_file_drop,
                 codec_choice_v1,
                 supports_clock_wrap,
+                initial_mouse_mode,
                 ..
             }) => {
                 let host_wrap_safe =
@@ -88,6 +89,7 @@ impl SessionLoopCtx<'_> {
                     pref,
                     supports_ext_codec_flags,
                     codec_choice_v1,
+                    initial_mouse_mode,
                 );
             }
             Some(DisplayControlMsg::ClientClockWrapCaps {
@@ -457,6 +459,13 @@ impl SessionLoopCtx<'_> {
                                             rc_pipeline::CodecRestrictionReason::EncoderInitFailed,
                                         );
                                     }
+                                } else if !self.host.has_pipeline()
+                                    && !matches!(
+                                        self.try_recover_pipeline_failure_as_headless(false),
+                                        super::headless_display::HeadlessFailureRecovery::NotApplicable
+                                    )
+                                {
+                                    self.push_session_display_caps();
                                 }
                             } else if self.codec_choice.is_v1_activated() {
                                 hevc_fell_back = self.host.active_codec() != prev_codec;
@@ -560,7 +569,44 @@ impl SessionLoopCtx<'_> {
         }
     }
 
+    /// 在首条桌面管线尚未启动前，一次性应用随 `ClientMediaCaps` 携带的非默认初始鼠标模式。
+    ///
+    /// 严格不变量：
+    /// - `initial_mouse_mode` 为 `None` 或非法/默认 `"smart"` 时不动作且绝不回推 `MouseModeState`
+    ///   （100% 兼容旧版控制端偏好并保护依赖精确消息数的 FIFO 栅栏）；
+    /// - 仅在当前会话纪元首次建流前（`!epoch_pipeline_built_at_start && !has_pipeline() &&
+    ///   pipeline_generation() == epoch_start_pipeline_gen`）、尚未收到显式 `SetMouseMode`、
+    ///   且非观看模式时生效；
+    /// - 与当前鼠标状态一致时静默去重，防止 `tools_only` 升级或 v1 Echo/Activate 重复回推。
+    pub(super) fn apply_initial_mouse_mode_if_pending(&mut self, initial_mouse_mode: Option<&str>) {
+        let Some(raw_mode) = initial_mouse_mode.and_then(display_ctrl::sanitize_initial_mouse_mode)
+        else {
+            return;
+        };
+        let desktop_already_built = self.epoch_pipeline_built_at_start
+            || self.host.has_pipeline()
+            || self.host.pipeline_generation() > self.epoch_start_pipeline_gen;
+        if self.explicit_mouse_mode_received || self.is_watch_only() || desktop_already_built {
+            return;
+        }
+        let next_mode = HostMouseMode::parse(raw_mode);
+        let want_cursor = next_mode == HostMouseMode::Remote;
+        if self.mouse_mode == next_mode && self.shows_cursor == want_cursor {
+            return;
+        }
+        self.mouse_mode = next_mode;
+        self.shows_cursor = want_cursor;
+        self.host
+            .set_capture_options(self.active_display_id, self.shows_cursor);
+        if let Some(p) = display_ctrl::encode_display_ctrl(&DisplayControlMsg::MouseModeState {
+            mode: self.mouse_mode.as_str().to_string(),
+        }) {
+            self.pending_display_tx.push_transient(p);
+        }
+    }
+
     fn handle_set_mouse_mode(&mut self, mode: String) {
+        self.explicit_mouse_mode_received = true;
         let next_mode = HostMouseMode::parse(&mode);
         let prev_mode = self.mouse_mode;
         let want_cursor = next_mode == HostMouseMode::Remote;
@@ -629,6 +675,13 @@ impl SessionLoopCtx<'_> {
                                 rc_pipeline::CodecRestrictionReason::EncoderInitFailed,
                             );
                         }
+                    } else if !self.host.has_pipeline()
+                        && !matches!(
+                            self.try_recover_pipeline_failure_as_headless(false),
+                            super::headless_display::HeadlessFailureRecovery::NotApplicable
+                        )
+                    {
+                        self.push_session_display_caps();
                     }
                 } else if self.codec_choice.is_v1_activated() {
                     hevc_fell_back = self.host.active_codec() != prev_codec;
@@ -783,6 +836,13 @@ impl SessionLoopCtx<'_> {
                         rc_pipeline::CodecRestrictionReason::EncoderInitFailed,
                     );
                 }
+            } else if !self.host.has_pipeline()
+                && !matches!(
+                    self.try_recover_pipeline_failure_as_headless(false),
+                    super::headless_display::HeadlessFailureRecovery::NotApplicable
+                )
+            {
+                self.push_session_display_caps();
             }
             if *emit_virtual_display_error {
                 if let Some(ep) =

@@ -12,6 +12,7 @@
 //! - 防风暴节流：2s 物理屏巡检、5s 驱动能力重探均先做时间判断再查系统状态，锁屏/LoginWindow
 //!   优先读 `sys_probe` 无锁原子快照。
 
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -38,6 +39,10 @@ const HEADLESS_VD_DETACH_TIMEOUT: Duration = Duration::from_millis(600);
 const HEADLESS_PHYSICAL_RECOVERY_INTERVAL: Duration = Duration::from_secs(2);
 /// 无头等待态巡检虚拟屏驱动是否就绪的最小间隔。
 const HEADLESS_CAP_REPROBE_INTERVAL: Duration = Duration::from_secs(5);
+/// 会话中途采集挂起时探测在线显示器列表的节流间隔。
+const CAPTURE_SUSPENDED_NO_DISPLAY_PROBE_INTERVAL: Duration = Duration::from_millis(500);
+/// 会话中途持续 0 活动输出达到该防抖时长后，才拆旧挂起管线转入无头自动虚拟屏（避开模式切换瞬态抖动）。
+const CAPTURE_SUSPENDED_NO_DISPLAY_DEBOUNCE: Duration = Duration::from_millis(1_500);
 /// 无头自动虚拟屏默认逻辑分辨率（1× 稳健起步）。
 const DEFAULT_HEADLESS_WIDTH: u32 = 1920;
 const DEFAULT_HEADLESS_HEIGHT: u32 = 1080;
@@ -57,6 +62,17 @@ pub(super) enum HeadlessFailureKind {
 pub(in crate::host_bridge) struct HeadlessDisplayFailure {
     pub(super) kind: HeadlessFailureKind,
     pub(in crate::host_bridge) message: String,
+}
+
+/// 建流或重建管线失败后，尝试转入无头自动虚拟屏状态机的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HeadlessFailureRecovery {
+    /// 未命中无头条件（仍有屏、不支持虚拟屏、已有存活管线或纯工具暂停且非恢复媒体）。
+    NotApplicable,
+    /// 已启动异步虚拟屏挂载（挂载完成后由 `poll_headless_display` 自动续建管线或恢复媒体）。
+    MountStarted,
+    /// 已进入锁屏待解锁态（`pending_headless_after_unlock`）或无屏诊断等待态（`headless_no_display_error`）。
+    EnteredWaitingState,
 }
 
 /// 同步尝试无头自动挂屏的结果。
@@ -263,6 +279,117 @@ impl SessionLoopCtx<'_> {
             return true;
         }
         false
+    }
+
+    /// 建流/重建管线失败且当前已无活跃桌面管线时，若宿主机此时已无任何活动显示输出且支持无头虚拟屏，
+    /// 统一转入异步无头挂屏 / 锁屏待解锁 / 无屏诊断等待态（覆盖首连 1–2s 竞态与热切掉屏）。
+    pub(super) fn try_recover_pipeline_failure_as_headless(
+        &mut self,
+        resume_media: bool,
+    ) -> HeadlessFailureRecovery {
+        if self.host.state() != rc_session::SessionState::Streaming
+            || !(self.prefer_hardware && self.hardware_video_active && self.hw_display_ops_active)
+            || self.host.has_pipeline()
+            || (!resume_media && self.host.is_media_paused())
+            || self.auto_headless_virtual_display_id.is_some()
+            || self.hw_cleanup.virtual_display_count > 0
+            || !self.list_session_displays().is_empty()
+            || matches!(
+                self.query_virtual_display_capability(),
+                VirtualDisplayCapability::Unsupported
+            )
+        {
+            return HeadlessFailureRecovery::NotApplicable;
+        }
+        if self.trigger_headless_virtual_display_async(resume_media) {
+            self.initial_pipeline_deadline = None;
+            HeadlessFailureRecovery::MountStarted
+        } else if !self.can_start_or_rebuild_desktop_pipeline() {
+            self.initial_pipeline_deadline = None;
+            HeadlessFailureRecovery::EnteredWaitingState
+        } else {
+            HeadlessFailureRecovery::NotApplicable
+        }
+    }
+
+    /// 会话运行期仅在 `capture_suspended == true` 时巡检物理显示器是否已彻底断开（如拔线/关屏导致
+    /// DXGI 0 输出死循环重建）。正常有画面流零系统调用；持续空屏 >= 1.5s 且无物理唤醒在途时，
+    /// 先拆除旧挂起管线再原子转入无头挂屏状态机，并保底避免 `step_streaming` 误杀会话。
+    pub(in crate::host_bridge) fn poll_mid_session_no_display_fallback(
+        &mut self,
+        capture_suspended: bool,
+        now: Instant,
+    ) {
+        if !capture_suspended {
+            self.capture_suspended_no_display_since = None;
+            self.capture_suspended_no_display_last_probe = None;
+            return;
+        }
+        if self.host.state() != rc_session::SessionState::Streaming
+            || !self.host.has_pipeline()
+            || !(self.prefer_hardware && self.hardware_video_active && self.hw_display_ops_active)
+            || self.host.is_media_paused()
+            || self.auto_headless_virtual_display_id.is_some()
+            || self.hw_cleanup.virtual_display_count > 0
+            || !self.can_start_or_rebuild_desktop_pipeline()
+            || self.mid_session_wake.in_flight.load(Ordering::Acquire)
+        {
+            self.capture_suspended_no_display_since = None;
+            return;
+        }
+        // 锁屏 / LoginWindow 下绝不拆旧挂起管线：锁屏期间本来无法挂虚拟屏，保留挂起管线可继续
+        // 驱动 `mid_session_wake` 与 500ms 采集自愈，让用户正常看到锁屏画面解锁；解锁后若仍 0 屏再接管。
+        let (locked, login_window) = self.fast_locked_or_login_window();
+        if locked || login_window {
+            self.capture_suspended_no_display_since = None;
+            return;
+        }
+        if self
+            .capture_suspended_no_display_last_probe
+            .is_some_and(|last| {
+                now.saturating_duration_since(last) < CAPTURE_SUSPENDED_NO_DISPLAY_PROBE_INTERVAL
+            })
+        {
+            return;
+        }
+        self.capture_suspended_no_display_last_probe = Some(now);
+        if !self.list_session_displays().is_empty() {
+            self.capture_suspended_no_display_since = None;
+            return;
+        }
+        let since = *self.capture_suspended_no_display_since.get_or_insert(now);
+        if now.saturating_duration_since(since) < CAPTURE_SUSPENDED_NO_DISPLAY_DEBOUNCE {
+            return;
+        }
+        // 仅在持续 0 屏达到防抖阈值后才查虚拟屏能力，杜绝正常有屏挂起态 4 Hz 驱动/IPC 探测风暴。
+        if matches!(
+            self.query_virtual_display_capability(),
+            VirtualDisplayCapability::Unsupported
+        ) {
+            self.capture_suspended_no_display_since = None;
+            return;
+        }
+
+        // 持续空屏达到防抖阈值：先拆旧挂起管线停止 500ms Rebuild 死循环，再在同一 tick 原子切入无头状态机。
+        self.capture_suspended_no_display_since = None;
+        self.capture_suspended_no_display_last_probe = None;
+        self.heartbeat_watchdog();
+        self.host.drop_desktop_pipeline_unavailable();
+        self.heartbeat_watchdog();
+
+        let entered = self.intercept_deferred_desktop_start_for_headless();
+        if !entered && !self.host.has_pipeline() && self.can_start_or_rebuild_desktop_pipeline() {
+            if !self.list_session_displays().is_empty() {
+                self.recover_from_headless_with_physical_display(false);
+            }
+            if !self.host.has_pipeline() && self.can_start_or_rebuild_desktop_pipeline() {
+                self.enter_headless_no_display_state(
+                    HeadlessFailureKind::Unavailable,
+                    "物理显示器已断开，等待重新接入或虚拟显示器就绪",
+                );
+            }
+        }
+        self.push_session_display_caps();
     }
 
     fn enter_pending_headless_after_unlock(
@@ -713,6 +840,12 @@ impl SessionLoopCtx<'_> {
             self.host.update_caps_fps(max_fps);
         }
         self.still_refine.on_stream_reset(vres.width, vres.height);
+        // 中途物理屏转虚拟屏时清零旧物理屏的算力降档元数据、BWE 状态与音频退避。
+        self.adaptive_caps = super::AdaptiveCapsMeta::default();
+        self.compute_bwe
+            .reset_for_stream_change(super::super::compute_bwe::process_monotonic_ms(), false);
+        self.audio_mgr
+            .reset_backoff_for_display_change(Instant::now());
         self.host.set_injector_screen_bounds(
             resolved.origin_x,
             resolved.origin_y,
@@ -841,6 +974,11 @@ impl SessionLoopCtx<'_> {
             self.session_native_res.width,
             self.session_native_res.height,
         );
+        self.adaptive_caps = super::AdaptiveCapsMeta::default();
+        self.compute_bwe
+            .reset_for_stream_change(super::super::compute_bwe::process_monotonic_ms(), false);
+        self.audio_mgr
+            .reset_backoff_for_display_change(Instant::now());
         self.initial_pipeline_deadline = self
             .host
             .is_initial_pipeline_pending()
@@ -859,13 +997,15 @@ impl SessionLoopCtx<'_> {
     }
 
     fn start_desktop_pipeline_after_headless_recovery(&mut self) {
-        let was_initial_pending = self.host.is_initial_pipeline_pending();
+        let initial_pending_flag = self.host.is_initial_pipeline_pending();
+        let is_first_pipeline = initial_pending_flag
+            || self.host.pipeline_generation() == self.epoch_start_pipeline_gen;
         if self.codec_choice.is_v1_activated() {
             if self.codec_choice.manual_lock().is_none() && !self.codec_negotiator.is_manual_pref()
             {
                 self.reconcile_v1_auto_codec_selection();
             }
-            if !self.host.has_pipeline() {
+            if !self.host.has_pipeline() && self.can_start_or_rebuild_desktop_pipeline() {
                 if let Some(cur) = self.host.negotiated() {
                     let target_codec = self
                         .codec_choice
@@ -897,7 +1037,7 @@ impl SessionLoopCtx<'_> {
                             rc_pipeline::CodecRestrictionReason::EncoderInitFailed,
                         );
                     } else {
-                        self.sync_after_initial_pipeline_build(was_initial_pending);
+                        self.sync_after_initial_pipeline_build(is_first_pipeline);
                     }
                     self.heartbeat_watchdog();
                 }
@@ -933,7 +1073,10 @@ impl SessionLoopCtx<'_> {
             Resolution::new(cur.width, cur.height).to_even()
         };
         self.heartbeat_watchdog();
-        let res = if was_initial_pending {
+        // 注意：仅当 `pending_initial_pipeline` 仍为 true 时调 `start_initial_pipeline`；
+        // 若首连竞态曾失败并清空该标志（`pipeline_generation == 0`），必须走 `force_reconfigure_stream`
+        // 避免 `start_initial_pipeline` 短路返回 Ok 而不建管线。
+        let res = if initial_pending_flag {
             self.host
                 .start_initial_pipeline(
                     target_res.width,
@@ -957,8 +1100,17 @@ impl SessionLoopCtx<'_> {
         self.heartbeat_watchdog();
         if let Err(err) = res {
             eprintln!("[rc-ui-host] 无头恢复后启动桌面管线失败: {err}");
+            if !self.host.has_pipeline()
+                && !matches!(
+                    self.try_recover_pipeline_failure_as_headless(false),
+                    HeadlessFailureRecovery::NotApplicable
+                )
+            {
+                self.push_session_display_caps();
+                return;
+            }
         } else {
-            self.sync_after_initial_pipeline_build(was_initial_pending);
+            self.sync_after_initial_pipeline_build(is_first_pipeline);
             let actual_codec = self.host.active_codec();
             if let Some(plan_c) = planned_codec {
                 if actual_codec != plan_c {

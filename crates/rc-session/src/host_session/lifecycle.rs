@@ -854,6 +854,7 @@ impl HostSession {
     /// 再 tick）会把新提交发给已退出的编码线程，授权帧凭空消失。
     pub(super) fn teardown_pipeline_only(&mut self) {
         self.pending_initial_pipeline = false;
+        self.pending_epoch_first_pipeline = false;
         if !self.pipeline_alive {
             return;
         }

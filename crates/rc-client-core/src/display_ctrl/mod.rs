@@ -438,6 +438,10 @@ pub enum DisplayControlMsg {
         /// 控制端是否支持 32-bit 媒体时钟跨 71.58 分钟连续回绕（旧端缺省为 `false`）。
         #[serde(default)]
         supports_clock_wrap: bool,
+        /// 控制端期望的初始鼠标模式（仅非默认模式 `"remote"` / `"local"`；旧端或缺省省略为 `None`），
+        /// 供被控端在首次构建桌面视频管线前同步 `shows_cursor`，避免首连二次重建编码器。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_mouse_mode: Option<String>,
     },
     /// 控制端 → 被控端：`tools_only`（纯终端/文件/端口转发）会话在不发送 `ClientMediaCaps` 时单独声明 32-bit 时钟回绕支持（旧端自动忽略）。
     ClientClockWrapCaps {
@@ -1150,6 +1154,16 @@ mod advisory;
 pub use advisory::*;
 mod window_msgs;
 pub use window_msgs::*;
+
+/// 规范化随 `ClientMediaCaps` 携带的初始鼠标模式：
+/// 仅放行非默认模式 `"remote"` / `"local"`，其余值（含默认 `"smart"`、空串或未知值）一律归一化为 `None`。
+pub fn sanitize_initial_mouse_mode(raw: &str) -> Option<&'static str> {
+    match raw.trim() {
+        "remote" => Some("remote"),
+        "local" => Some("local"),
+        _ => None,
+    }
+}
 
 /// 将 [`DisplayControlMsg`] 序列化为 JSON 字节；超限（`> MAX_DISPLAY_CTRL_BYTES`）或序列化失败返回 `None`。
 pub fn encode_display_ctrl(msg: &DisplayControlMsg) -> Option<Vec<u8>> {

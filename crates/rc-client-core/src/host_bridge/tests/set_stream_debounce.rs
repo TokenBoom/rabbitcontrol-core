@@ -371,6 +371,7 @@ fn set_stream_cross_control_cleanup_r18_and_error_cooldown() {
             supports_window_file_drop: false,
             codec_choice_v1: Default::default(),
             supports_clock_wrap: false,
+            initial_mouse_mode: None,
         },
     );
     assert!(
@@ -403,6 +404,7 @@ fn set_stream_cross_control_cleanup_r18_and_error_cooldown() {
             supports_window_file_drop: false,
             codec_choice_v1: Default::default(),
             supports_clock_wrap: false,
+            initial_mouse_mode: None,
         },
     );
     assert_eq!(

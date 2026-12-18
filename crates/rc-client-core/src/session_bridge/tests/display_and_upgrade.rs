@@ -768,6 +768,7 @@ fn desktop_upgrade_failure_keeps_media_paused_and_skips_media_resumed() {
             pending_display_tx: &mut pending_display_tx,
             update_tx: &update_tx,
             codec_choice: None,
+            initial_mouse_mode: None,
         },
         |_pcfg| {
             Err(rc_types::Error::InvalidConfig(
@@ -829,6 +830,7 @@ fn desktop_upgrade_failure_keeps_media_paused_and_skips_media_resumed() {
             pending_display_tx: &mut pending_display_tx,
             update_tx: &update_tx,
             codec_choice: None,
+            initial_mouse_mode: None,
         },
         |pcfg| build_controller_pipeline(pcfg, false, true, Instant::now(), None),
     );
@@ -906,6 +908,7 @@ fn desktop_upgrade_replays_cached_stage_rect_on_new_renderer() {
             pending_display_tx: &mut pending_display_tx,
             update_tx: &update_tx,
             codec_choice: None,
+            initial_mouse_mode: None,
         },
         move |pcfg| {
             let dec = rc_decode::FakeDecoder::new(rc_decode::FakeDecoderConfig {
@@ -1081,6 +1084,7 @@ fn desktop_upgrade_emits_still_refine_disabled_config_when_off() {
             pending_display_tx: &mut pending_display_tx,
             update_tx: &update_tx,
             codec_choice: None,
+            initial_mouse_mode: None,
         },
         |pcfg| build_controller_pipeline(pcfg, false, true, Instant::now(), None),
     );
@@ -1710,6 +1714,7 @@ fn desktop_upgrade_with_sw_decode_keeps_real_backends_and_reports_sw_caps() {
         pending_display_tx: &mut pending_display_tx,
         update_tx: &update_tx,
         codec_choice: None,
+        initial_mouse_mode: None,
     };
 
     let upgraded = try_resume_or_upgrade_desktop(ctx, |pcfg| {

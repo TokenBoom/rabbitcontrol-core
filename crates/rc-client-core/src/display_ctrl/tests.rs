@@ -264,6 +264,7 @@ fn encode_decode_roundtrip_and_size_limit() {
         supports_window_file_drop: false,
         codec_choice_v1: Default::default(),
         supports_clock_wrap: false,
+        initial_mouse_mode: None,
     };
     let enc_client_caps = encode_display_ctrl(&client_caps).expect("encode client_media_caps");
     assert_eq!(decode_display_ctrl(&enc_client_caps), Some(client_caps));
@@ -1030,4 +1031,66 @@ fn clock_wrap_caps_json_is_backward_compatible() {
     };
     let enc = encode_display_ctrl(&msg).expect("encode ClientClockWrapCaps");
     assert_eq!(decode_display_ctrl(&enc), Some(msg));
+}
+
+#[test]
+fn initial_mouse_mode_json_roundtrip_and_sanitize() {
+    assert_eq!(sanitize_initial_mouse_mode("remote"), Some("remote"));
+    assert_eq!(sanitize_initial_mouse_mode(" local "), Some("local"));
+    assert_eq!(sanitize_initial_mouse_mode("smart"), None);
+    assert_eq!(sanitize_initial_mouse_mode(""), None);
+    assert_eq!(sanitize_initial_mouse_mode("invalid"), None);
+
+    // 旧版控制端不含 initial_mouse_mode 字段 → 反序列化为 None
+    let legacy =
+        br#"{"kind":"client_media_caps","decode_caps":[],"supports_ext_codec_flags":true}"#;
+    match decode_display_ctrl(legacy) {
+        Some(DisplayControlMsg::ClientMediaCaps {
+            initial_mouse_mode, ..
+        }) => assert_eq!(initial_mouse_mode, None),
+        other => panic!("expected ClientMediaCaps, got {other:?}"),
+    }
+
+    // initial_mouse_mode = None 时线缆省略该字段
+    let msg_none = DisplayControlMsg::ClientMediaCaps {
+        decode_caps: Vec::new(),
+        refinement_caps: None,
+        pref: crate::codec_selector::CodecSelectionPref::Auto,
+        supports_ext_codec_flags: true,
+        supports_window_mode: false,
+        max_window_streams: 0,
+        supports_unicode_text_input: false,
+        supports_app_audio: false,
+        supports_window_notifications: false,
+        supports_window_file_drop: false,
+        codec_choice_v1: Default::default(),
+        supports_clock_wrap: false,
+        initial_mouse_mode: None,
+    };
+    let raw_none = encode_display_ctrl(&msg_none).expect("encode none");
+    assert!(
+        !std::str::from_utf8(&raw_none)
+            .unwrap()
+            .contains("initial_mouse_mode"),
+        "None 时必须省略 initial_mouse_mode 字段以保持零额外字节与旧端兼容"
+    );
+
+    // initial_mouse_mode = Some("remote") 往返无损
+    let msg_remote = DisplayControlMsg::ClientMediaCaps {
+        decode_caps: Vec::new(),
+        refinement_caps: None,
+        pref: crate::codec_selector::CodecSelectionPref::Auto,
+        supports_ext_codec_flags: true,
+        supports_window_mode: false,
+        max_window_streams: 0,
+        supports_unicode_text_input: false,
+        supports_app_audio: false,
+        supports_window_notifications: false,
+        supports_window_file_drop: false,
+        codec_choice_v1: Default::default(),
+        supports_clock_wrap: true,
+        initial_mouse_mode: Some("remote".to_string()),
+    };
+    let raw_remote = encode_display_ctrl(&msg_remote).expect("encode remote");
+    assert_eq!(decode_display_ctrl(&raw_remote), Some(msg_remote));
 }

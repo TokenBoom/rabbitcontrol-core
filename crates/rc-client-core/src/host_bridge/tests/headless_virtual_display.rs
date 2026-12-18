@@ -1220,6 +1220,7 @@ fn headless_deferred_client_media_caps_preserves_hevc_codec_after_async_mount() 
         supports_window_file_drop: false,
         codec_choice_v1: Default::default(),
         supports_clock_wrap: false,
+        initial_mouse_mode: None,
     })
     .unwrap();
     ctx.dispatch_display_ctrl_msg(caps_msg);
@@ -1316,6 +1317,7 @@ fn headless_locked_screen_cold_start_gates_build_and_auto_mounts_after_unlock() 
         supports_window_file_drop: false,
         codec_choice_v1: Default::default(),
         supports_clock_wrap: false,
+        initial_mouse_mode: None,
     })
     .unwrap();
     ctx.dispatch_display_ctrl_msg(caps_msg);
@@ -1468,6 +1470,7 @@ fn headless_v1_client_media_caps_intercepts_before_reconcile_and_recovers_with_h
             decode_evidence,
         }),
         supports_clock_wrap: false,
+        initial_mouse_mode: None,
     })
     .unwrap();
     ctx.dispatch_display_ctrl_msg(caps_msg);
@@ -1487,4 +1490,616 @@ fn headless_v1_client_media_caps_intercepts_before_reconcile_and_recovers_with_h
     assert!(ctx.host.has_pipeline());
     assert!(ctx.hardware_video_active);
     assert_eq!(ctx.host.active_codec(), rc_encode::Codec::Hevc);
+}
+
+#[test]
+fn headless_connect_race_v1_display_vanishes_during_init_mounts_vdd_and_recovers() {
+    use crate::display_ctrl::{
+        ClientCodecChoiceExt, CodecChoiceExtField, CODEC_CHOICE_PROTOCOL_VERSION,
+    };
+
+    let clock_anchor = HostClockAnchor::new_pending();
+    let clock = make_session_clock_for_anchor(&clock_anchor);
+    let platform_mock = make_headless_platform_mock(VirtualDisplayCapability::Ready);
+    // 建连瞬间物理屏仍在列表里（模拟熄屏但 HDMI/EDID 链路尚未彻底断开）。
+    *platform_mock.displays.lock().unwrap() = vec![PlatformDisplayInfo {
+        id: 1,
+        width: 3840,
+        height: 2160,
+        origin_x: 0.0,
+        origin_y: 0.0,
+        is_main: true,
+        is_virtual: false,
+        name: "Physical-HDMI".into(),
+    }];
+
+    let built_log = Arc::new(Mutex::new(Vec::new()));
+    let (mut host, _in_tx, _out_rx) = build_deferred_hidpi_channel_host(
+        Arc::clone(&clock),
+        3840,
+        2160,
+        60,
+        60,
+        Arc::clone(&built_log),
+    );
+    // 工厂回调中模拟：第 1 次建流尝试期间物理屏链路消失（list_displays 变空）并抛出不可恢复采集错误。
+    let mock_for_factory = platform_mock.clone();
+    let clock_for_factory = Arc::clone(&clock);
+    let built_for_factory = Arc::clone(&built_log);
+    host.set_pipeline_factory_for(Box::new(move |pcfg| {
+        let displays_snapshot = mock_for_factory.displays.lock().unwrap().clone();
+        if !displays_snapshot.is_empty() && !displays_snapshot.iter().any(|d| d.is_virtual) {
+            mock_for_factory.displays.lock().unwrap().clear();
+            return Err(rc_types::Error::Capture {
+                recoverable: false,
+                msg: "当前没有任何活动显示输出（显示器可能已关闭或断开连接）".into(),
+            });
+        }
+        if displays_snapshot.is_empty() {
+            return Err(rc_types::Error::Capture {
+                recoverable: false,
+                msg: "当前没有任何活动显示输出（显示器可能已关闭或断开连接）".into(),
+            });
+        }
+        built_for_factory.lock().unwrap().push((
+            pcfg.resolution.width,
+            pcfg.resolution.height,
+            pcfg.codec,
+        ));
+        let (mut p, _anchor) =
+            crate::host_bridge::pipeline_factory::fake_stack_anchored(pcfg, None)?;
+        p.set_clock(Arc::clone(&clock_for_factory));
+        Ok(p)
+    }));
+
+    let updates = Arc::new(BoundedHostUpdateQueue::new(16));
+    let pw_ver = AtomicU64::new(0);
+    let cfg_ver = AtomicU64::new(0);
+    let disc = AtomicBool::new(false);
+    let stop = AtomicBool::new(false);
+    let close_reason = AtomicU8::new(0);
+    let lock_cnt = AtomicU64::new(0);
+    let allow_file = AtomicBool::new(true);
+    let allow_wm = AtomicBool::new(false);
+    let mut owner_terms = PersistentOwnerTerminals::new();
+    let file_dir: SharedFileTransferDir = Arc::new(RwLock::new(None));
+    let wake_guard: SharedWakeGuard = Arc::new(Mutex::new(None));
+
+    let mut ctx = SessionLoopCtx::new(
+        &mut host,
+        &clock,
+        Some(&clock_anchor),
+        &updates,
+        &pw_ver,
+        0,
+        &cfg_ver,
+        0,
+        &disc,
+        &stop,
+        &close_reason,
+        HostTransportKind::Lan,
+        true,
+        true,
+        &lock_cnt,
+        None,
+        &mut owner_terms,
+        wake_guard,
+        file_dir,
+        &allow_file,
+        &allow_wm,
+        None,
+        None,
+        Instant::now(),
+        HostAudioManager::new(false),
+        None,
+        None,
+        None,
+        None,
+        Some(TestHostMediaOverride {
+            native_res: Resolution::new(3840, 2160),
+            max_res: Resolution::new(3840, 2160),
+            auto_hidpi: false,
+            hevc_available: true,
+            encode_caps: rc_pipeline::default_codec_capabilities(true),
+            platform: Some(platform_mock.clone()),
+        }),
+    );
+
+    ctx.codec_choice.update_host_encode_evidence(vec![
+        rc_pipeline::CodecEvidence::supported(
+            rc_pipeline::CodecDirection::Encode,
+            rc_encode::Codec::H264,
+            rc_pipeline::CodecAccelerationEvidence::VerifiedHardware,
+            1,
+        ),
+        rc_pipeline::CodecEvidence::supported(
+            rc_pipeline::CodecDirection::Encode,
+            rc_encode::Codec::Hevc,
+            rc_pipeline::CodecAccelerationEvidence::VerifiedHardware,
+            1,
+        ),
+    ]);
+    let scope = ctx.codec_choice.scope();
+    let caps_msg = crate::display_ctrl::encode_display_ctrl(&DisplayControlMsg::ClientMediaCaps {
+        decode_caps: rc_pipeline::default_codec_capabilities(true),
+        refinement_caps: None,
+        pref: crate::codec_selector::CodecSelectionPref::Auto,
+        supports_ext_codec_flags: true,
+        supports_window_mode: false,
+        max_window_streams: 0,
+        supports_unicode_text_input: false,
+        supports_app_audio: false,
+        supports_window_notifications: false,
+        supports_window_file_drop: false,
+        codec_choice_v1: CodecChoiceExtField::valid(ClientCodecChoiceExt {
+            version: CODEC_CHOICE_PROTOCOL_VERSION,
+            scope,
+            decode_caps_rev: 1,
+            activate: true,
+            decode_evidence: vec![
+                rc_pipeline::CodecEvidence::supported(
+                    rc_pipeline::CodecDirection::Decode,
+                    rc_encode::Codec::H264,
+                    rc_pipeline::CodecAccelerationEvidence::VerifiedHardware,
+                    1,
+                ),
+                rc_pipeline::CodecEvidence::supported(
+                    rc_pipeline::CodecDirection::Decode,
+                    rc_encode::Codec::Hevc,
+                    rc_pipeline::CodecAccelerationEvidence::VerifiedHardware,
+                    1,
+                ),
+            ],
+        }),
+        supports_clock_wrap: false,
+        initial_mouse_mode: None,
+    })
+    .unwrap();
+    ctx.dispatch_display_ctrl_msg(caps_msg);
+
+    // 建流瞬间物理屏消失后：不得提交 Unavailable、不得置可误杀态，必须自动进入异步无头挂屏。
+    assert!(ctx.is_headless_vdd_busy());
+    assert!(!ctx.can_start_or_rebuild_desktop_pipeline());
+    assert!(!ctx.host.has_pipeline());
+    assert!(!ctx.codec_choice.should_wait_unavailable_flush(false));
+
+    // 挂屏完成后自动同步虚拟屏 1920x1080 边界并建立 HEVC 硬件管线，无需重连。
+    assert!(ctx.poll_headless_display());
+    assert!(!ctx.is_headless_vdd_busy());
+    assert!(ctx.auto_headless_virtual_display_id.is_some());
+    assert!(ctx.host.has_pipeline());
+    assert_eq!(ctx.host.active_codec(), rc_encode::Codec::Hevc);
+    let neg = ctx.host.negotiated().unwrap();
+    assert_eq!((neg.width, neg.height), (1920, 1080));
+}
+
+#[test]
+fn headless_mid_session_capture_suspended_debounce_and_vdd_recovery() {
+    let clock_anchor = HostClockAnchor::new_pending();
+    let clock = make_session_clock_for_anchor(&clock_anchor);
+    let built_log = Arc::new(Mutex::new(Vec::new()));
+    let (mut host, _in_tx, _out_rx) = build_deferred_hidpi_channel_host(
+        Arc::clone(&clock),
+        3840,
+        2160,
+        60,
+        60,
+        Arc::clone(&built_log),
+    );
+    host.start_initial_pipeline(3840, 2160, Some(60), None, Some(rc_encode::Codec::Hevc))
+        .expect("start initial pipeline");
+    assert!(host.has_pipeline());
+
+    let platform_mock = make_headless_platform_mock(VirtualDisplayCapability::Ready);
+    *platform_mock.displays.lock().unwrap() = vec![PlatformDisplayInfo {
+        id: 1,
+        width: 3840,
+        height: 2160,
+        origin_x: 0.0,
+        origin_y: 0.0,
+        is_main: true,
+        is_virtual: false,
+        name: "Physical-DP".into(),
+    }];
+
+    let updates = Arc::new(BoundedHostUpdateQueue::new(16));
+    let pw_ver = AtomicU64::new(0);
+    let cfg_ver = AtomicU64::new(0);
+    let disc = AtomicBool::new(false);
+    let stop = AtomicBool::new(false);
+    let close_reason = AtomicU8::new(0);
+    let lock_cnt = AtomicU64::new(0);
+    let allow_file = AtomicBool::new(true);
+    let allow_wm = AtomicBool::new(false);
+    let mut owner_terms = PersistentOwnerTerminals::new();
+    let file_dir: SharedFileTransferDir = Arc::new(RwLock::new(None));
+    let wake_guard: SharedWakeGuard = Arc::new(Mutex::new(None));
+
+    let mut ctx = SessionLoopCtx::new(
+        &mut host,
+        &clock,
+        Some(&clock_anchor),
+        &updates,
+        &pw_ver,
+        0,
+        &cfg_ver,
+        0,
+        &disc,
+        &stop,
+        &close_reason,
+        HostTransportKind::Lan,
+        true,
+        true,
+        &lock_cnt,
+        None,
+        &mut owner_terms,
+        wake_guard,
+        file_dir,
+        &allow_file,
+        &allow_wm,
+        None,
+        None,
+        Instant::now(),
+        HostAudioManager::new(false),
+        None,
+        None,
+        None,
+        None,
+        Some(TestHostMediaOverride {
+            native_res: Resolution::new(3840, 2160),
+            max_res: Resolution::new(3840, 2160),
+            auto_hidpi: false,
+            hevc_available: true,
+            encode_caps: rc_pipeline::default_codec_capabilities(true),
+            platform: Some(platform_mock.clone()),
+        }),
+    );
+
+    let t0 = Instant::now();
+    // 1) 物理屏在线但采集挂起：不拆管线。
+    ctx.poll_mid_session_no_display_fallback(true, t0);
+    assert!(ctx.host.has_pipeline());
+    assert!(!ctx.is_headless_vdd_busy());
+
+    // 2) 物理屏拔除变为 0 输出，但未达 1.5s 防抖阈值：不拆管线。
+    platform_mock.displays.lock().unwrap().clear();
+    let t1 = t0 + Duration::from_millis(600);
+    ctx.poll_mid_session_no_display_fallback(true, t1);
+    assert!(ctx.host.has_pipeline());
+    assert!(!ctx.is_headless_vdd_busy());
+
+    let t2 = t1 + Duration::from_millis(1_000);
+    ctx.poll_mid_session_no_display_fallback(true, t2);
+    assert!(ctx.host.has_pipeline());
+    assert!(!ctx.is_headless_vdd_busy());
+
+    // 3) 持续空屏 >= 1.5s：先拆旧挂起管线并原子切入异步无头挂屏，且绝不触发 step_streaming 误杀条件。
+    let t3 = t1 + Duration::from_millis(1_600);
+    ctx.poll_mid_session_no_display_fallback(true, t3);
+    assert!(!ctx.host.has_pipeline());
+    assert!(ctx.is_headless_vdd_busy());
+    assert!(!ctx.can_start_or_rebuild_desktop_pipeline());
+
+    // 4) 虚拟屏挂载就绪 → 放宽后的 sync_pending_stream_bounds 同步 1920x1080 并拉起新管线。
+    assert!(ctx.poll_headless_display());
+    assert!(ctx.auto_headless_virtual_display_id.is_some());
+    assert!(ctx.host.has_pipeline());
+    let neg = ctx.host.negotiated().unwrap();
+    assert_eq!((neg.width, neg.height), (1920, 1080));
+}
+
+#[test]
+fn headless_mid_session_capture_suspended_unsupported_keeps_existing_pipeline() {
+    let clock_anchor = HostClockAnchor::new_pending();
+    let clock = make_session_clock_for_anchor(&clock_anchor);
+    let built_log = Arc::new(Mutex::new(Vec::new()));
+    let (mut host, _in_tx, _out_rx) = build_deferred_hidpi_channel_host(
+        Arc::clone(&clock),
+        1920,
+        1080,
+        60,
+        60,
+        Arc::clone(&built_log),
+    );
+    host.start_initial_pipeline(1920, 1080, Some(60), None, Some(rc_encode::Codec::H264))
+        .expect("start initial pipeline");
+
+    let platform_mock = make_headless_platform_mock(VirtualDisplayCapability::Unsupported);
+    platform_mock.displays.lock().unwrap().clear();
+
+    let updates = Arc::new(BoundedHostUpdateQueue::new(16));
+    let pw_ver = AtomicU64::new(0);
+    let cfg_ver = AtomicU64::new(0);
+    let disc = AtomicBool::new(false);
+    let stop = AtomicBool::new(false);
+    let close_reason = AtomicU8::new(0);
+    let lock_cnt = AtomicU64::new(0);
+    let allow_file = AtomicBool::new(true);
+    let allow_wm = AtomicBool::new(false);
+    let mut owner_terms = PersistentOwnerTerminals::new();
+    let file_dir: SharedFileTransferDir = Arc::new(RwLock::new(None));
+    let wake_guard: SharedWakeGuard = Arc::new(Mutex::new(None));
+
+    let mut ctx = SessionLoopCtx::new(
+        &mut host,
+        &clock,
+        Some(&clock_anchor),
+        &updates,
+        &pw_ver,
+        0,
+        &cfg_ver,
+        0,
+        &disc,
+        &stop,
+        &close_reason,
+        HostTransportKind::Lan,
+        true,
+        true,
+        &lock_cnt,
+        None,
+        &mut owner_terms,
+        wake_guard,
+        file_dir,
+        &allow_file,
+        &allow_wm,
+        None,
+        None,
+        Instant::now(),
+        HostAudioManager::new(false),
+        None,
+        None,
+        None,
+        None,
+        Some(TestHostMediaOverride {
+            native_res: Resolution::new(1920, 1080),
+            max_res: Resolution::new(1920, 1080),
+            auto_hidpi: false,
+            hevc_available: false,
+            encode_caps: rc_pipeline::default_codec_capabilities(false),
+            platform: Some(platform_mock),
+        }),
+    );
+
+    let t0 = Instant::now();
+    ctx.poll_mid_session_no_display_fallback(true, t0);
+    ctx.poll_mid_session_no_display_fallback(true, t0 + Duration::from_millis(2_000));
+    // 不支持虚拟屏的平台绝不能拆掉旧挂起管线，保留其 500ms 自愈能力。
+    assert!(ctx.host.has_pipeline());
+    assert!(!ctx.is_headless_vdd_busy());
+}
+
+#[test]
+fn headless_mid_session_capture_suspended_locked_screen_preserves_pipeline() {
+    let clock_anchor = HostClockAnchor::new_pending();
+    let clock = make_session_clock_for_anchor(&clock_anchor);
+    let built_log = Arc::new(Mutex::new(Vec::new()));
+    let (mut host, _in_tx, _out_rx) = build_deferred_hidpi_channel_host(
+        Arc::clone(&clock),
+        1920,
+        1080,
+        60,
+        60,
+        Arc::clone(&built_log),
+    );
+    host.start_initial_pipeline(1920, 1080, Some(60), None, Some(rc_encode::Codec::H264))
+        .expect("start initial pipeline");
+
+    let platform_mock = make_headless_platform_mock(VirtualDisplayCapability::Ready);
+    *platform_mock.displays.lock().unwrap() = vec![PlatformDisplayInfo {
+        id: 1,
+        width: 1920,
+        height: 1080,
+        origin_x: 0.0,
+        origin_y: 0.0,
+        is_main: true,
+        is_virtual: false,
+        name: "Physical-HDMI".into(),
+    }];
+
+    let updates = Arc::new(BoundedHostUpdateQueue::new(16));
+    let pw_ver = AtomicU64::new(0);
+    let cfg_ver = AtomicU64::new(0);
+    let disc = AtomicBool::new(false);
+    let stop = AtomicBool::new(false);
+    let close_reason = AtomicU8::new(0);
+    let lock_cnt = AtomicU64::new(0);
+    let allow_file = AtomicBool::new(true);
+    let allow_wm = AtomicBool::new(false);
+    let mut owner_terms = PersistentOwnerTerminals::new();
+    let file_dir: SharedFileTransferDir = Arc::new(RwLock::new(None));
+    let wake_guard: SharedWakeGuard = Arc::new(Mutex::new(None));
+
+    let mut ctx = SessionLoopCtx::new(
+        &mut host,
+        &clock,
+        Some(&clock_anchor),
+        &updates,
+        &pw_ver,
+        0,
+        &cfg_ver,
+        0,
+        &disc,
+        &stop,
+        &close_reason,
+        HostTransportKind::Lan,
+        true,
+        true,
+        &lock_cnt,
+        None,
+        &mut owner_terms,
+        wake_guard,
+        file_dir,
+        &allow_file,
+        &allow_wm,
+        None,
+        None,
+        Instant::now(),
+        HostAudioManager::new(false),
+        None,
+        None,
+        None,
+        None,
+        Some(TestHostMediaOverride {
+            native_res: Resolution::new(1920, 1080),
+            max_res: Resolution::new(1920, 1080),
+            auto_hidpi: false,
+            hevc_available: false,
+            encode_caps: rc_pipeline::default_codec_capabilities(false),
+            platform: Some(platform_mock.clone()),
+        }),
+    );
+
+    // 会话运行中途锁屏且物理屏断电 0 输出：
+    platform_mock.displays.lock().unwrap().clear();
+    platform_mock.screen_locked.store(true, Ordering::Release);
+
+    let t0 = Instant::now();
+    ctx.poll_mid_session_no_display_fallback(true, t0);
+    ctx.poll_mid_session_no_display_fallback(true, t0 + Duration::from_millis(2_500));
+    // 锁屏期间绝不能拆旧挂起管线，确保 mid_session_wake 与锁屏采集自愈继续生效。
+    assert!(ctx.host.has_pipeline());
+    assert!(!ctx.is_headless_vdd_busy());
+    assert!(ctx.pending_headless_after_unlock.is_none());
+
+    // 解锁后若 0 输出持续 >= 1.5s，自然拆管线并进入异步无头挂屏。
+    platform_mock.screen_locked.store(false, Ordering::Release);
+    let t1 = t0 + Duration::from_millis(3_000);
+    ctx.poll_mid_session_no_display_fallback(true, t1);
+    assert!(ctx.host.has_pipeline());
+    ctx.poll_mid_session_no_display_fallback(true, t1 + Duration::from_millis(1_600));
+    assert!(!ctx.host.has_pipeline());
+    assert!(ctx.is_headless_vdd_busy());
+}
+
+#[test]
+fn headless_connect_race_legacy_display_vanishes_during_init_mounts_vdd_and_recovers() {
+    let clock_anchor = HostClockAnchor::new_pending();
+    let clock = make_session_clock_for_anchor(&clock_anchor);
+    let platform_mock = make_headless_platform_mock(VirtualDisplayCapability::Ready);
+    *platform_mock.displays.lock().unwrap() = vec![PlatformDisplayInfo {
+        id: 1,
+        width: 3840,
+        height: 2160,
+        origin_x: 0.0,
+        origin_y: 0.0,
+        is_main: true,
+        is_virtual: false,
+        name: "Physical-HDMI".into(),
+    }];
+
+    let built_log = Arc::new(Mutex::new(Vec::new()));
+    let (mut host, _in_tx, _out_rx) = build_deferred_hidpi_channel_host(
+        Arc::clone(&clock),
+        3840,
+        2160,
+        60,
+        60,
+        Arc::clone(&built_log),
+    );
+    let mock_for_factory = platform_mock.clone();
+    let clock_for_factory = Arc::clone(&clock);
+    host.set_pipeline_factory_for(Box::new(move |pcfg| {
+        let displays_snapshot = mock_for_factory.displays.lock().unwrap().clone();
+        if !displays_snapshot.is_empty() && !displays_snapshot.iter().any(|d| d.is_virtual) {
+            mock_for_factory.displays.lock().unwrap().clear();
+            return Err(rc_types::Error::Capture {
+                recoverable: false,
+                msg: "当前没有任何活动显示输出".into(),
+            });
+        }
+        if displays_snapshot.is_empty() {
+            return Err(rc_types::Error::Capture {
+                recoverable: false,
+                msg: "当前没有任何活动显示输出".into(),
+            });
+        }
+        let (mut p, _anchor) =
+            crate::host_bridge::pipeline_factory::fake_stack_anchored(pcfg, None)?;
+        p.set_clock(Arc::clone(&clock_for_factory));
+        Ok(p)
+    }));
+
+    let updates = Arc::new(BoundedHostUpdateQueue::new(16));
+    let pw_ver = AtomicU64::new(0);
+    let cfg_ver = AtomicU64::new(0);
+    let disc = AtomicBool::new(false);
+    let stop = AtomicBool::new(false);
+    let close_reason = AtomicU8::new(0);
+    let lock_cnt = AtomicU64::new(0);
+    let allow_file = AtomicBool::new(true);
+    let allow_wm = AtomicBool::new(false);
+    let mut owner_terms = PersistentOwnerTerminals::new();
+    let file_dir: SharedFileTransferDir = Arc::new(RwLock::new(None));
+    let wake_guard: SharedWakeGuard = Arc::new(Mutex::new(None));
+
+    let mut ctx = SessionLoopCtx::new(
+        &mut host,
+        &clock,
+        Some(&clock_anchor),
+        &updates,
+        &pw_ver,
+        0,
+        &cfg_ver,
+        0,
+        &disc,
+        &stop,
+        &close_reason,
+        HostTransportKind::Lan,
+        true,
+        true,
+        &lock_cnt,
+        None,
+        &mut owner_terms,
+        wake_guard,
+        file_dir,
+        &allow_file,
+        &allow_wm,
+        None,
+        None,
+        Instant::now(),
+        HostAudioManager::new(false),
+        None,
+        None,
+        None,
+        None,
+        Some(TestHostMediaOverride {
+            native_res: Resolution::new(3840, 2160),
+            max_res: Resolution::new(3840, 2160),
+            auto_hidpi: false,
+            hevc_available: true,
+            encode_caps: rc_pipeline::default_codec_capabilities(true),
+            platform: Some(platform_mock),
+        }),
+    );
+
+    // 旧端（非 v1）ClientMediaCaps 触发首次建流，建流瞬间物理屏消失 → pending_initial_pipeline 清零但 pipeline_generation == 0。
+    let caps_msg = crate::display_ctrl::encode_display_ctrl(&DisplayControlMsg::ClientMediaCaps {
+        decode_caps: rc_pipeline::default_codec_capabilities(true),
+        refinement_caps: None,
+        pref: crate::codec_selector::CodecSelectionPref::Auto,
+        supports_ext_codec_flags: true,
+        supports_window_mode: false,
+        max_window_streams: 0,
+        supports_unicode_text_input: false,
+        supports_app_audio: false,
+        supports_window_notifications: false,
+        supports_window_file_drop: false,
+        codec_choice_v1: crate::display_ctrl::CodecChoiceExtField::Absent,
+        supports_clock_wrap: false,
+        initial_mouse_mode: None,
+    })
+    .unwrap();
+    ctx.dispatch_display_ctrl_msg(caps_msg);
+    assert!(!ctx.codec_choice.is_v1_activated());
+    assert!(ctx.is_headless_vdd_busy());
+    assert!(!ctx.host.has_pipeline());
+    assert_eq!(ctx.host.pipeline_generation(), 0);
+
+    // 虚拟屏就绪后必须通过 force_reconfigure_stream 真正建出首条管线（不得被 start_initial_pipeline 空短路）。
+    assert!(ctx.poll_headless_display());
+    assert!(ctx.auto_headless_virtual_display_id.is_some());
+    assert!(ctx.host.has_pipeline());
+    assert_eq!(ctx.host.pipeline_generation(), 1);
+    let neg = ctx.host.negotiated().unwrap();
+    assert_eq!((neg.width, neg.height), (1920, 1080));
 }

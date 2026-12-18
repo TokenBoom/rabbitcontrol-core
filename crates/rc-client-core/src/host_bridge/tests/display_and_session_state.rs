@@ -248,6 +248,7 @@ fn switch_display_and_virtual_display_preserve_accurate_display_hidpi_and_auto_h
             supports_window_file_drop: false,
             codec_choice_v1: Default::default(),
             supports_clock_wrap: false,
+            initial_mouse_mode: None,
         },
     );
     let _ = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
@@ -697,6 +698,7 @@ fn detach_outcome_replaced_resets_display_and_auto_hidpi_state() {
                 supports_window_file_drop: false,
                 codec_choice_v1: Default::default(),
                 supports_clock_wrap: false,
+                initial_mouse_mode: None,
             })
             .unwrap(),
         )
@@ -1449,6 +1451,7 @@ fn set_stream_hevc_upgrade_syncs_codec_negotiator_manual_pref() {
             supports_window_file_drop: false,
             codec_choice_v1: Default::default(),
             supports_clock_wrap: false,
+            initial_mouse_mode: None,
         },
     );
     let after_caps = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
@@ -1861,6 +1864,7 @@ fn client_media_caps_emits_adaptive_caps_when_ceiling_matches_cur_and_clamped_se
             supports_window_file_drop: false,
             codec_choice_v1: Default::default(),
             supports_clock_wrap: false,
+            initial_mouse_mode: None,
         },
     );
     let caps1 = recv_display_ctrl_until(&out_rx, Duration::from_secs(2), |m| {
@@ -1919,4 +1923,278 @@ fn client_media_caps_emits_adaptive_caps_when_ceiling_matches_cur_and_clamped_se
 
     stop_flag.store(true, Ordering::Release);
     let _ = driver.join();
+}
+
+#[test]
+fn initial_mouse_mode_in_client_media_caps_avoids_double_pipeline_build_and_preserves_legacy_compat(
+) {
+    let make_deferred_host_with_cursor_log =
+        |clock: SessionClock, built_cursors: Arc<Mutex<Vec<bool>>>| {
+            let built_log = Arc::new(Mutex::new(Vec::<(u32, u32, rc_encode::Codec)>::new()));
+            let (mut host, in_tx, out_rx) = build_deferred_hidpi_channel_host(
+                clock,
+                1920,
+                1080,
+                60,
+                60,
+                Arc::clone(&built_log),
+            );
+            host.set_pipeline_factory_for(Box::new(move |pcfg| {
+                built_cursors.lock().unwrap().push(pcfg.shows_cursor);
+                let (p, _) = fake_stack_anchored(pcfg, None)?;
+                Ok(p)
+            }));
+            (host, in_tx, out_rx)
+        };
+
+    // 1) 新控制端首包 ClientMediaCaps 携带 initial_mouse_mode=Some("remote")：
+    //    首建即带 shows_cursor=true，发射 1 次 MouseModeState("remote")；
+    //    后续补发 SetMouseMode("remote") 触发 0 次重建！
+    {
+        let clock: SessionClock = Arc::new(|| 10_000);
+        let built_cursors = Arc::new(Mutex::new(Vec::new()));
+        let (mut host, _in_tx, out_rx) =
+            make_deferred_host_with_cursor_log(Arc::clone(&clock), Arc::clone(&built_cursors));
+        let mut deps = TestSessionLoopDeps::new(Arc::clone(&clock));
+        let mut ctx = deps.make_ctx(
+            &mut host,
+            TestHostMediaOverride {
+                native_res: Resolution::new(1920, 1080),
+                max_res: Resolution::new(1920, 1080),
+                auto_hidpi: false,
+                hevc_available: true,
+                encode_caps: rc_pipeline::default_codec_capabilities(true),
+                platform: None,
+            },
+        );
+        let _ = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
+
+        let caps = display_ctrl::encode_display_ctrl(&DisplayControlMsg::ClientMediaCaps {
+            decode_caps: rc_pipeline::default_codec_capabilities(true),
+            refinement_caps: None,
+            pref: crate::codec_selector::CodecSelectionPref::Auto,
+            supports_ext_codec_flags: true,
+            supports_window_mode: false,
+            max_window_streams: 0,
+            supports_unicode_text_input: false,
+            supports_app_audio: false,
+            supports_window_notifications: false,
+            supports_window_file_drop: false,
+            codec_choice_v1: Default::default(),
+            supports_clock_wrap: false,
+            initial_mouse_mode: Some("remote".to_string()),
+        })
+        .expect("encode ClientMediaCaps");
+        ctx.dispatch_display_ctrl_msg(caps);
+        let msgs = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
+        assert_eq!(
+            *built_cursors.lock().unwrap(),
+            vec![true],
+            "initial_mouse_mode=remote 必须让首次建流直接启用 shows_cursor=true（仅 1 次构建）"
+        );
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                DisplayControlMsg::MouseModeState { mode } if mode == "remote"
+            )),
+            "首次应用 initial_mouse_mode=remote 后必须回推 MouseModeState(remote): {msgs:?}"
+        );
+
+        // 后续控制端再补发同模式 SetMouseMode("remote")：幂等零重建
+        let set_remote = display_ctrl::encode_display_ctrl(&DisplayControlMsg::SetMouseMode {
+            mode: "remote".to_string(),
+        })
+        .expect("encode SetMouseMode");
+        ctx.dispatch_display_ctrl_msg(set_remote);
+        let _ = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
+        assert_eq!(
+            *built_cursors.lock().unwrap(),
+            vec![true],
+            "重复 SetMouseMode(remote) 绝不得触发二次重建"
+        );
+    }
+
+    // 2) 旧控制端 ClientMediaCaps(initial_mouse_mode: None)：
+    //    保持默认 shows_cursor=false 且绝不额外发射 MouseModeState（保护旧端与 FIFO 栅栏）。
+    {
+        let clock: SessionClock = Arc::new(|| 10_000);
+        let built_cursors = Arc::new(Mutex::new(Vec::new()));
+        let (mut host, _in_tx, out_rx) =
+            make_deferred_host_with_cursor_log(Arc::clone(&clock), Arc::clone(&built_cursors));
+        let mut deps = TestSessionLoopDeps::new(Arc::clone(&clock));
+        let mut ctx = deps.make_ctx(
+            &mut host,
+            TestHostMediaOverride {
+                native_res: Resolution::new(1920, 1080),
+                max_res: Resolution::new(1920, 1080),
+                auto_hidpi: false,
+                hevc_available: true,
+                encode_caps: rc_pipeline::default_codec_capabilities(true),
+                platform: None,
+            },
+        );
+        let _ = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
+
+        let caps = display_ctrl::encode_display_ctrl(&DisplayControlMsg::ClientMediaCaps {
+            decode_caps: rc_pipeline::default_codec_capabilities(true),
+            refinement_caps: None,
+            pref: crate::codec_selector::CodecSelectionPref::Auto,
+            supports_ext_codec_flags: true,
+            supports_window_mode: false,
+            max_window_streams: 0,
+            supports_unicode_text_input: false,
+            supports_app_audio: false,
+            supports_window_notifications: false,
+            supports_window_file_drop: false,
+            codec_choice_v1: Default::default(),
+            supports_clock_wrap: false,
+            initial_mouse_mode: None,
+        })
+        .expect("encode legacy ClientMediaCaps");
+        ctx.dispatch_display_ctrl_msg(caps);
+        let msgs = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
+        assert_eq!(*built_cursors.lock().unwrap(), vec![false]);
+        assert!(
+            !msgs
+                .iter()
+                .any(|m| matches!(m, DisplayControlMsg::MouseModeState { .. })),
+            "initial_mouse_mode=None 时绝不得主动发送 MouseModeState: {msgs:?}"
+        );
+    }
+
+    // 3) 显式 SetMouseMode("local") 先到后，迟到的 ClientMediaCaps(initial_mouse_mode=Some("remote"))
+    //    不得覆盖用户显式选择的 "local"。
+    {
+        let clock: SessionClock = Arc::new(|| 10_000);
+        let built_cursors = Arc::new(Mutex::new(Vec::new()));
+        let (mut host, _in_tx, out_rx) =
+            make_deferred_host_with_cursor_log(Arc::clone(&clock), Arc::clone(&built_cursors));
+        let mut deps = TestSessionLoopDeps::new(Arc::clone(&clock));
+        let mut ctx = deps.make_ctx(
+            &mut host,
+            TestHostMediaOverride {
+                native_res: Resolution::new(1920, 1080),
+                max_res: Resolution::new(1920, 1080),
+                auto_hidpi: false,
+                hevc_available: true,
+                encode_caps: rc_pipeline::default_codec_capabilities(true),
+                platform: None,
+            },
+        );
+        let _ = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
+
+        let set_local = display_ctrl::encode_display_ctrl(&DisplayControlMsg::SetMouseMode {
+            mode: "local".to_string(),
+        })
+        .expect("encode SetMouseMode");
+        ctx.dispatch_display_ctrl_msg(set_local);
+        let _ = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
+
+        let late_caps = display_ctrl::encode_display_ctrl(&DisplayControlMsg::ClientMediaCaps {
+            decode_caps: rc_pipeline::default_codec_capabilities(true),
+            refinement_caps: None,
+            pref: crate::codec_selector::CodecSelectionPref::Auto,
+            supports_ext_codec_flags: true,
+            supports_window_mode: false,
+            max_window_streams: 0,
+            supports_unicode_text_input: false,
+            supports_app_audio: false,
+            supports_window_notifications: false,
+            supports_window_file_drop: false,
+            codec_choice_v1: Default::default(),
+            supports_clock_wrap: false,
+            initial_mouse_mode: Some("remote".to_string()),
+        })
+        .expect("encode late ClientMediaCaps");
+        ctx.dispatch_display_ctrl_msg(late_caps);
+        let msgs = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
+        assert_eq!(
+            *built_cursors.lock().unwrap(),
+            vec![false],
+            "显式 SetMouseMode(local) 不得被迟到的 initial_mouse_mode=remote 覆盖"
+        );
+        assert!(
+            !msgs.iter().any(|m| matches!(
+                m,
+                DisplayControlMsg::MouseModeState { mode } if mode == "remote"
+            )),
+            "被显式模式阻断后不得回推 MouseModeState(remote): {msgs:?}"
+        );
+    }
+
+    // 4) 首条管线按默认 smart 构建完成后，运行期暂停媒体（has_pipeline()==false）再收到
+    //    ClientMediaCaps(initial_mouse_mode=Some("remote")) 绝不得中途翻转 smart -> remote！
+    {
+        let clock: SessionClock = Arc::new(|| 10_000);
+        let built_cursors = Arc::new(Mutex::new(Vec::new()));
+        let (mut host, _in_tx, out_rx) =
+            make_deferred_host_with_cursor_log(Arc::clone(&clock), Arc::clone(&built_cursors));
+        let mut deps = TestSessionLoopDeps::new(Arc::clone(&clock));
+        let mut ctx = deps.make_ctx(
+            &mut host,
+            TestHostMediaOverride {
+                native_res: Resolution::new(1920, 1080),
+                max_res: Resolution::new(1920, 1080),
+                auto_hidpi: false,
+                hevc_available: true,
+                encode_caps: rc_pipeline::default_codec_capabilities(true),
+                platform: None,
+            },
+        );
+        let _ = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
+
+        let caps_init = display_ctrl::encode_display_ctrl(&DisplayControlMsg::ClientMediaCaps {
+            decode_caps: rc_pipeline::default_codec_capabilities(true),
+            refinement_caps: None,
+            pref: crate::codec_selector::CodecSelectionPref::Auto,
+            supports_ext_codec_flags: true,
+            supports_window_mode: false,
+            max_window_streams: 0,
+            supports_unicode_text_input: false,
+            supports_app_audio: false,
+            supports_window_notifications: false,
+            supports_window_file_drop: false,
+            codec_choice_v1: Default::default(),
+            supports_clock_wrap: false,
+            initial_mouse_mode: None,
+        })
+        .expect("encode init caps");
+        ctx.dispatch_display_ctrl_msg(caps_init);
+        let _ = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
+        assert_eq!(*built_cursors.lock().unwrap(), vec![false]);
+
+        // 暂停媒体销毁当前管线（has_pipeline() -> false）
+        let pause_msg =
+            display_ctrl::encode_display_ctrl(&DisplayControlMsg::SetMediaPaused { paused: true })
+                .expect("encode pause");
+        ctx.dispatch_display_ctrl_msg(pause_msg);
+        let _ = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
+
+        // 暂停期间再次收到带 initial_mouse_mode=Some("remote") 的 ClientMediaCaps：必须忽略
+        let mid_caps = display_ctrl::encode_display_ctrl(&DisplayControlMsg::ClientMediaCaps {
+            decode_caps: rc_pipeline::default_codec_capabilities(true),
+            refinement_caps: None,
+            pref: crate::codec_selector::CodecSelectionPref::Auto,
+            supports_ext_codec_flags: true,
+            supports_window_mode: false,
+            max_window_streams: 0,
+            supports_unicode_text_input: false,
+            supports_app_audio: false,
+            supports_window_notifications: false,
+            supports_window_file_drop: false,
+            codec_choice_v1: Default::default(),
+            supports_clock_wrap: false,
+            initial_mouse_mode: Some("remote".to_string()),
+        })
+        .expect("encode mid-session caps");
+        ctx.dispatch_display_ctrl_msg(mid_caps);
+        let msgs = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
+        assert!(
+            !msgs.iter().any(|m| matches!(
+                m,
+                DisplayControlMsg::MouseModeState { mode } if mode == "remote"
+            )),
+            "首建完成后运行期暂停再收 ClientMediaCaps 绝不得翻转鼠标模式: {msgs:?}"
+        );
+    }
 }

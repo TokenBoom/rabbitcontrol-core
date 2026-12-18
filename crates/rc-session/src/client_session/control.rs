@@ -86,7 +86,13 @@ impl ClientSession {
                     let len = shard.bytes.len();
                     *sent_bytes += len;
                     self.input_bytes_total += u64::try_from(len).unwrap_or(u64::MAX);
-                    self.confirmed_static_tail = None;
+                    let targets_desktop = shard
+                        .target_window_after
+                        .unwrap_or(self.last_sent_target_window)
+                        == 0;
+                    if targets_desktop {
+                        self.note_desktop_input_sent();
+                    }
                     if let Some(wid) = shard.target_window_after {
                         self.last_sent_target_window = wid;
                     }
@@ -100,9 +106,20 @@ impl ClientSession {
         Ok(())
     }
 
+    /// 记录向全屏桌面（`window_id == 0`）发出了新输入：撤销静屏退避并锚定首个未获回应的输入时刻。
+    #[inline]
+    pub(super) fn note_desktop_input_sent(&mut self) {
+        self.confirmed_static_tail = None;
+        let now_u64 = self.now_us_u64();
+        self.first_unanswered_input_tx_us.get_or_insert(now_u64);
+        self.desktop_input_sent_this_tick = true;
+    }
+
     /// 断连/重建/刷新/停机时清空输入背压队列与批处理器状态。
     pub(super) fn clear_input_backpressure(&mut self) {
         self.pending_urgent_tx.clear();
+        self.first_unanswered_input_tx_us = None;
+        self.desktop_input_sent_this_tick = false;
         self.input = rc_input::InputBatcher::new(self.cfg.input_window);
     }
 
@@ -255,18 +272,14 @@ impl ClientSession {
             let _ = self.flush_pending_urgent_tx_counting(&mut sent);
             if !self.pending_urgent_tx.is_empty() {
                 // 待发分片尚未排空：本拍跳过 self.input.poll(now)，让新输入继续在 InputBatcher 中合并保序。
-                if sent > 0 {
-                    self.confirmed_static_tail = None;
-                }
+                // （桌面目标分片的 `confirmed_static_tail` / `first_unanswered_input_tx_us` 已由
+                // `flush_pending_urgent_tx_counting` 按目标窗口精确处理，不因独立窗口分片误清桌面态。）
                 return sent;
             }
         }
 
         let batch = self.input.poll(now);
         if batch.is_empty() {
-            if sent > 0 {
-                self.confirmed_static_tail = None;
-            }
             return sent;
         }
 
@@ -284,6 +297,7 @@ impl ClientSession {
             return sent;
         };
 
+        let mut desktop_sent = 0usize;
         let mut iter = shards.into_iter();
         while let Some(shard) = iter.next() {
             let res = self
@@ -295,6 +309,7 @@ impl ClientSession {
                 Ok(()) => {
                     let len = shard.bytes.len();
                     sent += len;
+                    desktop_sent += len;
                     self.input_bytes_total += u64::try_from(len).unwrap_or(u64::MAX);
                     if let Some(wid) = shard.target_window_after {
                         self.last_sent_target_window = wid;
@@ -316,9 +331,8 @@ impl ClientSession {
                 }
             }
         }
-        if sent > 0 {
-            // 本地已向远端发出新键鼠输入：立即撤销静屏退避，保持 500 ms 快速响应画面停滞。
-            self.confirmed_static_tail = None;
+        if desktop_sent > 0 {
+            self.note_desktop_input_sent();
         }
         sent
     }
@@ -731,6 +745,7 @@ impl ClientSession {
                     self.idr
                         .on_ack_with_delivery(ack_seq, now_us, static_tail_completed);
                 if confirmed_static
+                    && self.first_unanswered_input_tx_us.is_none()
                     && self
                         .tracker
                         .last_complete()
