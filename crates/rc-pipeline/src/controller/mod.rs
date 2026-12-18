@@ -861,7 +861,7 @@ impl ControllerPipeline {
                     return Ok(false);
                 };
                 let budget = frame_decode_budget_us(&self.cfg, kind);
-                match dec.decode(&payload_all, kind, Timestamp(now_us.saturating_add(budget))) {
+                match dec.decode(&payload_all, kind, Timestamp(now_us.wrapping_add(budget))) {
                     Ok(DecodeOutput::NeedKeyframe) => {
                         self.need_keyframe = true;
                         if let Some(f) = self.trace.get_mut(seq) {
@@ -993,9 +993,9 @@ impl ControllerPipeline {
                             self.idr_burst_cushion_since_us = Some(now_us);
                             (6usize, 8usize)
                         } else if let Some(since_us) = self.idr_burst_cushion_since_us {
-                            let expired = now_us < since_us
-                                || now_us.saturating_sub(since_us)
-                                    >= HIGH_FPS_IDR_BURST_DRAIN_TAIL_US;
+                            let elapsed = now_us.wrapping_sub(since_us);
+                            let expired =
+                                (elapsed as i32) < 0 || elapsed >= HIGH_FPS_IDR_BURST_DRAIN_TAIL_US;
                             if guard.len().saturating_add(cur_in_flight) <= 4 || expired {
                                 self.idr_burst_cushion_since_us = None;
                                 (4usize, 6usize)

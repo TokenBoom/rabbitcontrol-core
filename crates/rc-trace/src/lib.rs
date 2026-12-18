@@ -174,9 +174,9 @@ impl FrameTrace {
     ///
     /// 两者缺一返回 `None`（帧未走完流程）。
     pub fn end_to_end_us(&self) -> Option<u32> {
-        let cap = self.at(Mark::Captured)?.0;
-        let pres = self.at(Mark::Presented)?.0;
-        Some(pres.saturating_sub(cap))
+        let cap = self.at(Mark::Captured)?;
+        let pres = self.at(Mark::Presented)?;
+        Some(pres.wrapping_elapsed_us(cap))
     }
 
     /// 分段延迟。返回 (段名, 微秒)，仅包含两端都有时刻的段。
@@ -197,7 +197,7 @@ impl FrameTrace {
         let mut out = Vec::with_capacity(PAIRS.len());
         for (from, to, name) in PAIRS {
             if let (Some(a), Some(b)) = (self.at(from), self.at(to)) {
-                out.push((name, b.0.saturating_sub(a.0)));
+                out.push((name, b.wrapping_elapsed_us(a)));
             }
         }
         out

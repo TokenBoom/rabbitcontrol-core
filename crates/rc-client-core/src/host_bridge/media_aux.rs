@@ -353,6 +353,7 @@ pub(super) fn encode_host_display_caps(
     window_caps: display_ctrl::WindowModeCapabilities,
     live_encoder_accel: Option<rc_pipeline::CodecAccelerationEvidence>,
     codec_choice_v1: display_ctrl::CodecChoiceExtField<display_ctrl::HostCodecChoiceExt>,
+    prefer_hardware: bool,
 ) -> Option<Vec<u8>> {
     let cur = host.negotiated()?;
     let tier = ResolutionTier::from_dimensions(cur.width, cur.height);
@@ -371,6 +372,8 @@ pub(super) fn encode_host_display_caps(
     let refinement_caps = Some(codec_selector::cached_or_platform_refinement_caps(
         hardware_media_active,
     ));
+    let supports_clock_wrap =
+        rc_pipeline::platform_supports_host_clock_wrap(prefer_hardware) && host.has_clock64_pair();
     let full = DisplayControlMsg::Capabilities {
         current_width: cur.width,
         current_height: cur.height,
@@ -408,6 +411,7 @@ pub(super) fn encode_host_display_caps(
         supports_window_file_drop: window_caps.supports_window_file_drop,
         supports_window_virtual_display: window_caps.supports_window_virtual_display,
         codec_choice_v1: codec_choice_v1.clone(),
+        supports_clock_wrap,
     };
     if let Some(bytes) = display_ctrl::encode_display_ctrl(&full) {
         return Some(bytes);
@@ -450,6 +454,7 @@ pub(super) fn encode_host_display_caps(
         supports_window_file_drop: window_caps.supports_window_file_drop,
         supports_window_virtual_display: window_caps.supports_window_virtual_display,
         codec_choice_v1,
+        supports_clock_wrap,
     })
 }
 

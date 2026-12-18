@@ -270,6 +270,15 @@ impl SessionLoopState<'_> {
             {
                 self.pending_display_tx.push_back(payload);
             }
+            if self.client_supports_clock_wrap() {
+                if let Some(payload) =
+                    display_ctrl::encode_display_ctrl(&DisplayControlMsg::ClientClockWrapCaps {
+                        supports_clock_wrap: true,
+                    })
+                {
+                    self.pending_display_tx.push_back(payload);
+                }
+            }
         }
         // 重连恢复（`Resumed` 丢失在途 QUIC Stream A 分块）或重建（`Rebuilt`）后均需中止进行中的安装包中转，
         // 避免主机接收线程死等丢失分块或控制器卡在 92%；重建时另外重新协商 HEVC。

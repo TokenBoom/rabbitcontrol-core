@@ -653,6 +653,11 @@ impl ClientSession {
         self.now_us_u64()
     }
 
+    /// 是否已同时注入 64 位控制面时钟与跨端探测时钟（消除 71.58 分钟 `u32` 饱和的前提）。
+    pub fn has_clock64_pair(&self) -> bool {
+        self.clock64.is_some() && self.probe_clock64.is_some()
+    }
+
     #[inline]
     pub(super) fn now_us_u64(&self) -> u64 {
         match self.clock64.as_ref() {
@@ -941,7 +946,9 @@ impl ClientSession {
         report.frames_displayed_delta = displayed.saturating_sub(self.last_displayed);
         self.last_displayed = displayed;
         report.busy |= report.frames_displayed_delta > 0;
-        self.datagrams_pushed_total += report.datagrams_pushed;
+        self.datagrams_pushed_total = self
+            .datagrams_pushed_total
+            .saturating_add(report.datagrams_pushed);
 
         // 停机/重连触发（内联完成）。修复卡 B-4：bye 单变量承载两类处置
         //——先到的那条生效（分发臂已把后到的冲突条目忽略计数），不会再

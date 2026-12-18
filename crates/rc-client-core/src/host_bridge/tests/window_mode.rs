@@ -456,6 +456,7 @@ fn host_window_caps_and_login_window_ban() {
         supports_window_notifications: true,
         supports_window_file_drop: true,
         codec_choice_v1: Default::default(),
+        supports_clock_wrap: false,
     })
     .unwrap();
     ctx.dispatch_display_ctrl_msg(caps_payload);
@@ -532,6 +533,7 @@ fn host_watch_only_blocks_window_writes_and_revokes_drop() {
         supports_window_notifications: true,
         supports_window_file_drop: true,
         codec_choice_v1: Default::default(),
+        supports_clock_wrap: false,
     })
     .unwrap();
     ctx.dispatch_display_ctrl_msg(caps_payload);

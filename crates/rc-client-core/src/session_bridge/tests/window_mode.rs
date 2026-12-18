@@ -283,6 +283,7 @@ fn session_window_caps_topology_honest_meta_and_rebuilt_reset() {
         supports_window_file_drop: true,
         supports_window_virtual_display: Some(true),
         codec_choice_v1: Default::default(),
+        supports_clock_wrap: false,
     })
     .unwrap();
     let mut busy = false;

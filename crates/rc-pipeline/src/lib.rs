@@ -407,6 +407,20 @@ pub trait PlatformMediaProvider: Send + Sync {
 
     /// 用户显式发起强制重检前清理平台层进程内探针快照（默认空操作）。
     fn prepare_forced_reprobe(&self) {}
+
+    /// 当前平台被控端媒体后端（采集 / 编码 / 窗口采集）是否已支持 32-bit 时间戳连续回绕。
+    ///
+    /// 默认 `false`（保守沿用 70 分钟 `Bye(Refresh)` 刷新守卫），仅当平台仓完成全部回绕改造后覆写返回 `true`。
+    fn supports_host_clock_wrap(&self) -> bool {
+        false
+    }
+
+    /// 当前平台控制端媒体后端（解码 / 呈现）是否已支持 32-bit 时间戳连续回绕。
+    ///
+    /// 默认 `false`（保守沿用 70 分钟 `Bye(Refresh)` 刷新守卫），仅当平台仓完成全部回绕改造后覆写返回 `true`。
+    fn supports_client_clock_wrap(&self) -> bool {
+        false
+    }
 }
 
 static PLATFORM_MEDIA_PROVIDER: OnceLock<Arc<dyn PlatformMediaProvider>> = OnceLock::new();
@@ -438,6 +452,32 @@ pub fn host_clock_us() -> Option<u64> {
     PLATFORM_MEDIA_PROVIDER
         .get()
         .and_then(|p| p.host_clock_us())
+}
+
+/// 查询当前进程作为被控端运行时是否支持 32-bit 时间戳连续回绕。
+///
+/// - `prefer_hardware == false` 或未注册硬件提供者（使用纯跨平台 Fake 管线）：返回 `true`；
+/// - `prefer_hardware == true` 且已注册硬件提供者：由该平台的 [`PlatformMediaProvider::supports_host_clock_wrap`] 决定。
+pub fn platform_supports_host_clock_wrap(prefer_hardware: bool) -> bool {
+    if !prefer_hardware {
+        return true;
+    }
+    PLATFORM_MEDIA_PROVIDER
+        .get()
+        .is_none_or(|p| p.supports_host_clock_wrap())
+}
+
+/// 查询当前进程作为控制端运行时是否支持 32-bit 时间戳连续回绕。
+///
+/// - `prefer_hardware == false` 或未注册硬件提供者（使用纯跨平台 Fake 管线）：返回 `true`；
+/// - `prefer_hardware == true` 且已注册硬件提供者：由该平台的 [`PlatformMediaProvider::supports_client_clock_wrap`] 决定。
+pub fn platform_supports_client_clock_wrap(prefer_hardware: bool) -> bool {
+    if !prefer_hardware {
+        return true;
+    }
+    PLATFORM_MEDIA_PROVIDER
+        .get()
+        .is_none_or(|p| p.supports_client_clock_wrap())
 }
 
 impl PipelineConfig {

@@ -779,6 +779,8 @@ impl SessionLoopState<'_> {
                 if let Some((ext_field, enc_hw)) = caps_codec_choice_ext.take() {
                     let had_scope = self.codec_choice.scope() != 0;
                     let pref = self.effective_codec_pref();
+                    let wrap_safe = self.client_supports_clock_wrap();
+                    self.codec_choice.set_supports_clock_wrap(wrap_safe);
                     let actions = self.codec_choice.on_host_capabilities(
                         &ext_field,
                         reported_codec,

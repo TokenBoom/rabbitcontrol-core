@@ -69,8 +69,14 @@ impl SessionLoopCtx<'_> {
                 supports_unicode_text_input,
                 supports_window_file_drop,
                 codec_choice_v1,
+                supports_clock_wrap,
                 ..
             }) => {
+                let host_wrap_safe =
+                    rc_pipeline::platform_supports_host_clock_wrap(self.prefer_hardware)
+                        && self.host.has_clock64_pair();
+                self.host
+                    .set_clock_wrap_safe(supports_clock_wrap && host_wrap_safe);
                 self.on_client_window_caps(
                     supports_window_mode,
                     supports_unicode_text_input,
@@ -83,6 +89,15 @@ impl SessionLoopCtx<'_> {
                     supports_ext_codec_flags,
                     codec_choice_v1,
                 );
+            }
+            Some(DisplayControlMsg::ClientClockWrapCaps {
+                supports_clock_wrap,
+            }) => {
+                let host_wrap_safe =
+                    rc_pipeline::platform_supports_host_clock_wrap(self.prefer_hardware)
+                        && self.host.has_clock64_pair();
+                self.host
+                    .set_clock_wrap_safe(supports_clock_wrap && host_wrap_safe);
             }
             Some(DisplayControlMsg::CodecChoice {
                 scope,

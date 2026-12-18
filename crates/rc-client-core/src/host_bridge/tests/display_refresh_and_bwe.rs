@@ -92,6 +92,7 @@ fn t8_display_switch_60hz_main_and_144hz_secondary_converges_fps_and_resets_bwe(
         supports_window_notifications: false,
         supports_window_file_drop: false,
         codec_choice_v1: Default::default(),
+        supports_clock_wrap: false,
     })
     .expect("encode ClientMediaCaps");
     ctx.dispatch_display_ctrl_msg(hevc_caps);
@@ -526,6 +527,7 @@ fn t8_capabilities_backward_compatible_serde_omits_none_and_deserializes_legacy_
         supports_window_file_drop: false,
         supports_window_virtual_display: None,
         codec_choice_v1: Default::default(),
+        supports_clock_wrap: false,
     };
     let encoded_some = display_ctrl::encode_display_ctrl(&with_adaptive).expect("encode Some caps");
     let val_some: serde_json::Value =

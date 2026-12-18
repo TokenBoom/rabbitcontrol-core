@@ -513,6 +513,7 @@ fn m1_lock_unlock_does_not_enable_stream_b_for_non_window_peer() {
             supports_window_notifications: false,
             supports_window_file_drop: false,
             codec_choice_v1: Default::default(),
+            supports_clock_wrap: false,
         })
         .unwrap(),
     );
@@ -551,6 +552,7 @@ fn m1_lock_unlock_does_not_enable_stream_b_for_non_window_peer() {
             supports_window_notifications: true,
             supports_window_file_drop: true,
             codec_choice_v1: Default::default(),
+            supports_clock_wrap: false,
         })
         .unwrap(),
     );

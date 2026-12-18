@@ -35,9 +35,7 @@ use super::connect::{
     establish_session, reanchorable_clocks, BgP2pUpgradeRx, ConnectEnv, EstablishedSession,
 };
 use super::diagnostics::{elapsed_ms_since, stage_name_for_path_kind, NetworkDiagTracker};
-use super::display_ctrl::{
-    build_client_media_caps_msg_with_refinement, sample_hud_with_loss_window_u64, HudLossWindow,
-};
+use super::display_ctrl::{sample_hud_with_loss_window_u64, HudLossWindow};
 use super::handle::ScrollDispatchState;
 use super::queues::{
     BoundedInputQueue, BoundedQueue, BoundedUpdateQueue, LockStateSyncShared, ZeroizingByteQueue,
@@ -621,6 +619,9 @@ impl<'a> SessionLoopState<'a> {
 
         let desired_codec_pref = args.cfg.codec_selection_pref.sanitize_user_pref();
         let mut pending_display_tx = ZeroizingByteQueue::new();
+        let client_supports_clock_wrap =
+            rc_pipeline::platform_supports_client_clock_wrap(args.cfg.prefer_hardware)
+                && est.client.has_clock64_pair();
         if args.cfg.tools_only {
             est.client.set_media_paused(true);
             if let Some(payload) =
@@ -630,14 +631,25 @@ impl<'a> SessionLoopState<'a> {
             {
                 pending_display_tx.push_back(payload);
             }
+            if client_supports_clock_wrap {
+                if let Some(payload) =
+                    display_ctrl::encode_display_ctrl(&DisplayControlMsg::ClientClockWrapCaps {
+                        supports_clock_wrap: true,
+                    })
+                {
+                    pending_display_tx.push_back(payload);
+                }
+            }
         } else {
-            if let Some(payload) =
-                display_ctrl::encode_display_ctrl(&build_client_media_caps_msg_with_refinement(
+            if let Some(payload) = display_ctrl::encode_display_ctrl(
+                &super::display_ctrl::build_client_media_caps_msg_with_v1_and_wrap(
                     &client_decode_caps,
                     &client_refinement_caps,
                     desired_codec_pref,
-                ))
-            {
+                    Default::default(),
+                    client_supports_clock_wrap,
+                ),
+            ) {
                 pending_display_tx.push_back(payload);
             }
             if !args.cfg.still_refinement_enabled {

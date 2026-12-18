@@ -78,6 +78,9 @@ impl FakeRendererConfig {
     }
 }
 
+/// 假渲染器测试观测历史向量上限，避免超长会话降级运行时内存无限增长。
+const MAX_FAKE_HISTORY: usize = 4096;
+
 /// 假渲染器：记录呈现时刻与状态的 [`Renderer`]。
 #[derive(Debug)]
 pub struct FakeRenderer {
@@ -192,7 +195,7 @@ impl FakeRenderer {
         self.present_ts_history.last().copied()
     }
 
-    /// 全部呈现完成时刻（按呈现顺序）。
+    /// 最近呈现完成时刻滑动窗口（按呈现顺序；超过 `MAX_FAKE_HISTORY` 时裁剪最旧一半）。
     pub fn present_ts_history(&self) -> &[Timestamp] {
         &self.present_ts_history
     }
@@ -202,7 +205,7 @@ impl FakeRenderer {
         self.last_frame_size
     }
 
-    /// 累计通过 [`Renderer::apply_still_tile`] 应用的静止无损 Tile 补丁历史。
+    /// 最近通过 [`Renderer::apply_still_tile`] 应用的静止无损 Tile 补丁滑动窗口（上限 `MAX_FAKE_HISTORY`）。
     pub fn still_tiles_applied(&self) -> &[StillTilePatch] {
         &self.still_tiles_applied
     }
@@ -212,7 +215,7 @@ impl FakeRenderer {
         &self.active_still_tiles
     }
 
-    /// 累计通过 [`Renderer::invalidate_still_tiles`] 收到的失效脏区矩形列表。
+    /// 最近通过 [`Renderer::invalidate_still_tiles`] 收到的失效脏区矩形滑动窗口（上限 `MAX_FAKE_HISTORY`）。
     pub fn still_tiles_invalidated(&self) -> &[Rect] {
         &self.still_tiles_invalidated
     }
@@ -225,11 +228,14 @@ impl FakeRenderer {
 
 impl Renderer for FakeRenderer {
     fn present(&mut self, frame: DecodedFrame) -> Result<Timestamp> {
-        // D8：先推进逻辑时钟（模拟 Present 调用耗时），**返回后**打点，
+        // D8：先推进逻辑时钟（模拟 Present 调用耗时，模 2^32 回绕），**返回后**打点，
         // 因此时间戳包含本次呈现自身的耗时；在入口打点会偏小。
-        let done = Timestamp(self.clock_us.saturating_add(self.cfg.present_cost_us));
+        let done = Timestamp(self.clock_us.wrapping_add(self.cfg.present_cost_us));
         self.clock_us = done.0;
         self.presents += 1;
+        if self.present_ts_history.len() >= MAX_FAKE_HISTORY {
+            self.present_ts_history.drain(..MAX_FAKE_HISTORY / 2);
+        }
         self.present_ts_history.push(done);
         self.last_frame_size = Some((frame.width, frame.height));
         Ok(done)
@@ -287,6 +293,9 @@ impl Renderer for FakeRenderer {
                 expected
             )));
         }
+        if self.still_tiles_applied.len() >= MAX_FAKE_HISTORY {
+            self.still_tiles_applied.drain(..MAX_FAKE_HISTORY / 2);
+        }
         self.still_tiles_applied.push(patch.clone());
         self.active_still_tiles
             .retain(|existing| existing.rect != patch.rect);
@@ -296,6 +305,10 @@ impl Renderer for FakeRenderer {
 
     fn invalidate_still_tiles(&mut self, dirty_rects: &[Rect]) {
         self.still_tiles_invalidated.extend_from_slice(dirty_rects);
+        if self.still_tiles_invalidated.len() > MAX_FAKE_HISTORY {
+            let excess = self.still_tiles_invalidated.len() - MAX_FAKE_HISTORY / 2;
+            self.still_tiles_invalidated.drain(..excess);
+        }
         if dirty_rects.is_empty() {
             return;
         }

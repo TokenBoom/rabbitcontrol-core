@@ -178,6 +178,11 @@ impl FakeBackend {
         self.access_lost = true;
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_next_content_ts_for_test(&mut self, ts: u32) {
+        self.next_content_ts = ts;
+    }
+
     /// `rebuild` 的累计调用次数（验证幂等性与重建是否真的发生）。
     pub fn rebuild_count(&self) -> u64 {
         self.rebuilds
@@ -243,7 +248,7 @@ impl CaptureBackend for FakeBackend {
             FakeContent::Static => Ok(None),
             FakeContent::Dynamic => {
                 let ts = self.next_content_ts;
-                self.next_content_ts = ts.saturating_add(self.interval_us);
+                self.next_content_ts = ts.wrapping_add(self.interval_us);
                 self.last_content_ts = Some(ts);
                 Ok(Some(self.emit_frame(ts, false)))
             }
@@ -253,7 +258,7 @@ impl CaptureBackend for FakeBackend {
                     Some(ts) => (ts, true),
                     None => {
                         let ts = self.next_content_ts;
-                        self.next_content_ts = ts.saturating_add(self.interval_us);
+                        self.next_content_ts = ts.wrapping_add(self.interval_us);
                         self.last_content_ts = Some(ts);
                         (ts, false)
                     }

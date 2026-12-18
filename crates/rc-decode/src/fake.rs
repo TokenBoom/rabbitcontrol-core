@@ -80,12 +80,23 @@ impl FakeDecoderConfig {
     }
 }
 
+/// 跨回绕检测的最小回退差值（微秒）：严格高于最大 IDR 解码预算（150ms），
+/// 避免把合法的 IDR→P 预算收缩误判为时钟回绕。
+const WRAP_DROP_THRESHOLD_US: u32 = 250_000;
+
+/// 跨回绕后过渡宽限窗上限（微秒）：覆盖紧随回绕后交错到达的 IDR(50-150ms) / P(6-25ms) 截止时间。
+const WRAP_GRACE_WINDOW_US: u32 = 200_000;
+
 /// 假解码器：按逻辑时钟「进一出一」的 [`Decoder`]。
 #[derive(Debug)]
 pub struct FakeDecoder {
     cfg: FakeDecoderConfig,
     /// 逻辑时钟（微秒）：下一次 decode 调用的时刻。
     clock_us: u32,
+    /// 上一次成功接受调用时的调用方截止时刻，用于检测调用方 32-bit 会话钟跨 `u32::MAX → 0` 回绕。
+    last_deadline_ts: Option<u32>,
+    /// 是否处于刚跨 `u32::MAX → 0` 回绕后的过渡宽限窗内（`[0, WRAP_GRACE_WINDOW_US)`）。
+    in_wrap_grace: bool,
     /// 已接受的输入帧数（含被丢弃与解不出的；超时路径不计入）。
     frames_received: u64,
     /// 成功解出的帧数。
@@ -101,6 +112,8 @@ impl FakeDecoder {
         Ok(FakeDecoder {
             cfg,
             clock_us: 0,
+            last_deadline_ts: None,
+            in_wrap_grace: false,
             frames_received: 0,
             frames_output: 0,
             chain_ok: false,
@@ -158,14 +171,56 @@ impl Decoder for FakeDecoder {
         kind: FrameKind,
         deadline_ts: Timestamp,
     ) -> Result<DecodeOutput> {
-        // deadline：完成时刻 = 调用时刻 + 耗时；超过即超时，不阻塞，
+        // deadline：完成时刻 = 调用时刻 + 耗时（模 2^32 回绕）；超过即超时，不阻塞，
         // 且不改变内部状态（帧未消费、时钟不前进）。
-        let done_ts = Timestamp(self.clock_us.saturating_add(self.cfg.decode_cost_us));
-        if done_ts > deadline_ts {
-            return Err(Error::Timeout(done_ts.saturating_diff(deadline_ts)));
-        }
+        // 1) `Timestamp(u32::MAX)` 视为无限截止哨兵（基准/夹具常用），永不超时且不污染 `last_deadline_ts`；
+        // 2) 调用方 32-bit 会话钟跨 `u32::MAX → 0` 回绕（回退 > 250ms）时同步归零低占空比逻辑钟，
+        //    并在回绕后 `[0, 200ms)` 过渡窗内兼容 IDR(50-150ms)→P(6-25ms) 截止时间交错与窄窗连帧。
+        let (done_ts, update_last_deadline, next_wrap_grace) = if deadline_ts == Timestamp(u32::MAX)
+        {
+            (
+                Timestamp(self.clock_us.wrapping_add(self.cfg.decode_cost_us)),
+                false,
+                self.in_wrap_grace,
+            )
+        } else {
+            let caller_wrapped = self.last_deadline_ts.is_some_and(|prev| {
+                deadline_ts.0 < prev && (prev - deadline_ts.0) > WRAP_DROP_THRESHOLD_US
+            });
+            if (caller_wrapped || self.in_wrap_grace) && deadline_ts.0 < WRAP_GRACE_WINDOW_US {
+                (Timestamp(0), true, true)
+            } else {
+                let base_clock = if caller_wrapped { 0 } else { self.clock_us };
+                let (done_u32, wrapped_add) = base_clock.overflowing_add(self.cfg.decode_cost_us);
+                let timed_out_us = if wrapped_add {
+                    if deadline_ts.0 < base_clock {
+                        (done_u32 > deadline_ts.0).then(|| done_u32 - deadline_ts.0)
+                    } else {
+                        Some(
+                            (u32::MAX - deadline_ts.0)
+                                .saturating_add(1)
+                                .saturating_add(done_u32),
+                        )
+                    }
+                } else if done_u32 > deadline_ts.0 {
+                    Some(done_u32 - deadline_ts.0)
+                } else {
+                    None
+                };
+                if let Some(over_us) = timed_out_us {
+                    return Err(Error::Timeout(std::time::Duration::from_micros(u64::from(
+                        over_us,
+                    ))));
+                }
+                (Timestamp(done_u32), true, false)
+            }
+        };
         // 被接受的调用统一推进逻辑时钟（无论结果是哪种输出）。
         self.clock_us = done_ts.0;
+        if update_last_deadline {
+            self.last_deadline_ts = Some(deadline_ts.0);
+        }
+        self.in_wrap_grace = next_wrap_grace;
         let idx = self.frames_received;
         self.frames_received += 1;
 

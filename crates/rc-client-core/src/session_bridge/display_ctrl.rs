@@ -210,12 +210,16 @@ where
         } else {
             display_ctrl::CodecChoiceExtField::Absent
         };
+        let supports_clock_wrap =
+            rc_pipeline::platform_supports_client_clock_wrap(ctx.prefer_hardware)
+                && ctx.client.has_clock64_pair();
         if let Some(payload) =
-            display_ctrl::encode_display_ctrl(&build_client_media_caps_msg_with_v1(
+            display_ctrl::encode_display_ctrl(&build_client_media_caps_msg_with_v1_and_wrap(
                 ctx.client_decode_caps,
                 ctx.client_refinement_caps,
                 pref,
                 v1_ext,
+                supports_clock_wrap,
             ))
         {
             ctx.pending_display_tx.push_back(payload);
@@ -230,12 +234,16 @@ where
             .codec_choice
             .map(|cc| cc.current_client_ext(cc.is_v1_active()))
             .unwrap_or_default();
+        let supports_clock_wrap =
+            rc_pipeline::platform_supports_client_clock_wrap(ctx.prefer_hardware)
+                && ctx.client.has_clock64_pair();
         if let Some(payload) =
-            display_ctrl::encode_display_ctrl(&build_client_media_caps_msg_with_v1(
+            display_ctrl::encode_display_ctrl(&build_client_media_caps_msg_with_v1_and_wrap(
                 ctx.client_decode_caps,
                 ctx.client_refinement_caps,
                 pref,
                 v1_ext,
+                supports_clock_wrap,
             ))
         {
             ctx.pending_display_tx.push_back(payload);
@@ -451,12 +459,11 @@ fn compute_recent_e2e_p50_ms(client: &ClientSession) -> Option<f64> {
         let Some(presented_local) = frame.at(rc_trace::Mark::Presented) else {
             continue;
         };
-        let Some(captured_local) = client.host_to_local_us(captured_host.0) else {
+        let Some(e2e_us) = client.local_minus_host_us(presented_local.0, captured_host.0) else {
             continue;
         };
-        let presented_u64 = u64::from(presented_local.0);
-        if presented_u64 >= captured_local {
-            samples_ms.push((presented_u64 - captured_local) as f64 / 1000.0);
+        if e2e_us >= 0 {
+            samples_ms.push(f64::from(e2e_us) / 1000.0);
         }
     }
     if samples_ms.is_empty() {
@@ -481,6 +488,22 @@ pub(in crate::session_bridge) fn build_client_media_caps_msg_with_v1(
     pref: CodecSelectionPref,
     codec_choice_v1: display_ctrl::CodecChoiceExtField<display_ctrl::ClientCodecChoiceExt>,
 ) -> DisplayControlMsg {
+    build_client_media_caps_msg_with_v1_and_wrap(
+        decode_caps,
+        refinement_caps,
+        pref,
+        codec_choice_v1,
+        false,
+    )
+}
+
+pub(in crate::session_bridge) fn build_client_media_caps_msg_with_v1_and_wrap(
+    decode_caps: &[rc_pipeline::CodecCapability],
+    refinement_caps: &rc_pipeline::RefinementCapability,
+    pref: CodecSelectionPref,
+    codec_choice_v1: display_ctrl::CodecChoiceExtField<display_ctrl::ClientCodecChoiceExt>,
+    supports_clock_wrap: bool,
+) -> DisplayControlMsg {
     DisplayControlMsg::ClientMediaCaps {
         decode_caps: decode_caps.to_vec(),
         refinement_caps: Some(refinement_caps.clone()),
@@ -493,6 +516,7 @@ pub(in crate::session_bridge) fn build_client_media_caps_msg_with_v1(
         supports_window_notifications: true,
         supports_window_file_drop: true,
         codec_choice_v1,
+        supports_clock_wrap,
     }
 }
 
@@ -762,6 +786,7 @@ pub(in crate::session_bridge) fn handle_display_ctrl_msg(
         | DisplayControlMsg::LockScreen
         | DisplayControlMsg::SetCodec { .. }
         | DisplayControlMsg::ClientMediaCaps { .. }
+        | DisplayControlMsg::ClientClockWrapCaps { .. }
         | DisplayControlMsg::CodecChoice { .. }
         | DisplayControlMsg::CodecChoiceFailure { .. }
         | DisplayControlMsg::CodecDecodeFailed { .. }

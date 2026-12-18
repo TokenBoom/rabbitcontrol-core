@@ -361,7 +361,7 @@ fn reconnect_gate_only_when_attempted() {
 #[test]
 fn convergence_scan_uses_full_one_second_window() {
     // 20 秒空白 + 之后满速 60fps：收敛时刻 ≈ 21s（≤30s）。
-    let timeline = |start_us: u32, end_us: u32| -> Vec<u32> {
+    let timeline = |start_us: u64, end_us: u64| -> Vec<u64> {
         let mut out = Vec::new();
         let mut t = start_us;
         while t <= end_us {
@@ -386,13 +386,13 @@ fn convergence_scan_uses_full_one_second_window() {
 
     // 满速时间线（健康观测）：1 秒整窗口即收敛（1000ms）。
     let obs = healthy_obs();
-    let mut presented: Vec<u32> = obs.frames.iter().filter_map(|f| f.presented_us).collect();
+    let mut presented: Vec<u64> = obs
+        .frames
+        .iter()
+        .filter_map(|f| f.presented_us.map(u64::from))
+        .collect();
     presented.sort_unstable();
-    let (conv, degr) = scan_presented_windows(
-        &presented,
-        u32::try_from(obs.duration_us).unwrap_or(u32::MAX),
-        60,
-    );
+    let (conv, degr) = scan_presented_windows(&presented, obs.duration_us, 60);
     // 60 帧均匀 16.67ms：任意满 1s 窗口都有 ~60 帧 ≥ 54 → 1000ms 收敛。
     assert_eq!(conv, Some(1000), "满速时间线应 1000ms 收敛");
     assert_eq!(degr, None, "满速不退化");
@@ -479,4 +479,114 @@ fn refresh_only_reconnect_stats_passes_gate() {
         json.contains("\"refreshes\":1"),
         "JSON 应包含 refreshes 字段：{json}"
     );
+}
+
+/// 跨 71.58 分钟 `u32::MAX → 0` 回绕（含跨钟偏移 +5s，单端已回绕而另一端未回绕）：
+/// e2e 分位数、四段 breakdown 与收敛窗口必须保持微秒级精确，绝不出现 4294s 尖刺或归零。
+#[test]
+fn report_metrics_and_convergence_handle_u32_clock_wraparound() {
+    let offset_us: i64 = 5_000_000; // host 比 client 早 5s
+    let mut frames = Vec::new();
+    // 构造 120 帧（2 秒 @60fps）横跨 client 与 host 各自的 u32::MAX 回绕边界。
+    let host_start: u64 = u64::from(u32::MAX) - 500_000;
+    for i in 0u64..120 {
+        let cap64 = host_start + i * 16_667;
+        let enc64 = cap64 + 4_000;
+        // client 钟 = host 钟 - offset + 耗时
+        let recv64 = (enc64 as i64 - offset_us + 8_000) as u64;
+        let dec64 = recv64 + 3_000;
+        let pres64 = dec64 + 5_000;
+        frames.push(displayed_frame(
+            i,
+            cap64 as u32,
+            enc64 as u32,
+            recv64 as u32,
+            dec64 as u32,
+            pres64 as u32,
+        ));
+    }
+    let obs = SessionObservations {
+        session_id: 99,
+        duration_us: 2_000_000,
+        frames,
+        total_displayed: Some(120),
+        clock_offset_us: Some(offset_us),
+        rtt_us: Some(16_000),
+        input_one_way_samples_us: vec![4_000],
+        ..SessionObservations::default()
+    };
+    let report = SessionReport::from_observations(&cfg_snapshot(), &obs);
+    assert!(
+        (report.latency_p50_ms - 20.0).abs() < 0.01,
+        "跨回绕 e2e p50 应为 20.0ms，实际 {}",
+        report.latency_p50_ms
+    );
+    assert!(
+        (report.breakdown_ms.encode - 4.0).abs() < 0.01
+            && (report.breakdown_ms.network - 8.0).abs() < 0.01
+            && (report.breakdown_ms.decode - 3.0).abs() < 0.01
+            && (report.breakdown_ms.present - 5.0).abs() < 0.01,
+        "跨回绕分段均值异常: {:?}",
+        report.breakdown_ms
+    );
+
+    // 场景 2：72.5 分钟长会话环缓冲仅剩尾部 50s（raw u32 已回绕到 5s..55s），
+    // 必须按 obs.duration_us 对齐到第 1 圈，绝不折叠回 [0, 30s] 伪造 convergence_ms。
+    let soak_dur: u64 = (1u64 << 32) + 55_000_000;
+    let tail_frames: Vec<FrameObservation> = (0u64..120)
+        .map(|i| {
+            let t = 5_000_000u32 + (i as u32) * 16_667;
+            displayed_frame(i, t, t + 4_000, t + 8_000, t + 11_000, t + 15_000)
+        })
+        .collect();
+    let soak_obs = SessionObservations {
+        session_id: 100,
+        duration_us: soak_dur,
+        frames: tail_frames,
+        total_displayed: Some(260_000),
+        clock_offset_us: Some(0),
+        rtt_us: Some(4_000),
+        ..SessionObservations::default()
+    };
+    let soak_report = SessionReport::from_observations(&cfg_snapshot(), &soak_obs);
+    assert_eq!(
+        soak_report.convergence_ms, None,
+        "72.5 分钟环缓冲尾帧绝不得折叠进 [0, 30s] 伪造 convergence_ms"
+    );
+
+    // 场景 3：24 小时超长会话尾部 2s 帧，scan_presented_windows 必须 O(1) 跳过空白瞬时完成，
+    // 且边界微小乱序（u32::MAX-50 → 100 → u32::MAX-30 → 200）不会把 epoch_offset 双倍跳升。
+    let day_dur: u64 = 86_400_000_000;
+    let jitter_frames = vec![
+        displayed_frame(
+            0,
+            u32::MAX - 50,
+            u32::MAX - 40,
+            u32::MAX - 30,
+            u32::MAX - 20,
+            u32::MAX - 50,
+        ),
+        displayed_frame(1, 100, 110, 120, 130, 100),
+        displayed_frame(
+            2,
+            u32::MAX - 30,
+            u32::MAX - 20,
+            u32::MAX - 10,
+            u32::MAX,
+            u32::MAX - 30,
+        ),
+        displayed_frame(3, 200, 210, 220, 230, 200),
+    ];
+    let day_obs = SessionObservations {
+        session_id: 101,
+        duration_us: day_dur,
+        frames: jitter_frames,
+        total_displayed: Some(5_184_000),
+        clock_offset_us: Some(0),
+        rtt_us: Some(4_000),
+        ..SessionObservations::default()
+    };
+    let day_report = SessionReport::from_observations(&cfg_snapshot(), &day_obs);
+    assert_eq!(day_report.convergence_ms, None);
+    assert_eq!(day_report.degradation_ms, None);
 }

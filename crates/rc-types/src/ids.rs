@@ -43,6 +43,14 @@ impl Timestamp {
         Timestamp(u32::try_from(us).unwrap_or(u32::MAX))
     }
 
+    /// 从会话起点计算模 `2^32` 连续回绕的相对微秒时间戳。
+    ///
+    /// 用于已具备 32-bit 回绕安全语义的媒体帧与追踪路径，避免 71.58 分钟后饱和卡死在 `u32::MAX`。
+    pub fn wrapping_since(start: Instant, now: Instant) -> Self {
+        let us = now.saturating_duration_since(start).as_micros();
+        Timestamp(us as u32)
+    }
+
     /// 转为 `Duration`
     pub const fn as_duration(self) -> Duration {
         Duration::from_micros(self.0 as u64)
@@ -53,6 +61,45 @@ impl Timestamp {
     /// **不要用裸减法**：网络乱序会导致 `later < earlier`。
     pub const fn saturating_diff(self, earlier: Timestamp) -> Duration {
         Duration::from_micros(self.0.saturating_sub(earlier.0) as u64)
+    }
+
+    /// 模 `2^32` 语义下 `self` 相对 `earlier` 的正向经过微秒数。
+    ///
+    /// 正向经过时间在 `[0, i32::MAX]`（约 35.8 分钟）内精确返回（跨 `u32::MAX → 0` 回绕不归零）；
+    /// 若轻微倒退或跨时钟偏移落在负半圆，则钳位为 `0`。
+    #[inline]
+    pub const fn wrapping_elapsed_us(self, earlier: Timestamp) -> u32 {
+        let diff = self.0.wrapping_sub(earlier.0);
+        if (diff as i32) >= 0 {
+            diff
+        } else {
+            0
+        }
+    }
+
+    /// 模 `2^32` 语义下的有符号微秒差（`self - earlier`），适用于跨回绕截止时间比较。
+    #[inline]
+    pub const fn wrapping_diff_us(self, earlier: Timestamp) -> i32 {
+        self.0.wrapping_sub(earlier.0) as i32
+    }
+
+    /// 计算从 `self`（如采集时刻或当前逻辑时刻）到 `deadline_ts` 的正向可用预算（微秒）。
+    ///
+    /// - 正常与跨 `u32::MAX → 0` 回绕区间（模差 ∈ `(0, i32::MAX]`）返回精确剩余微秒；
+    /// - 兼容测试与基准测试常用的无限截止哨兵 `Timestamp(u32::MAX)`（`self.0 <= u32::MAX / 2`
+    ///   且 `deadline_ts == Timestamp(u32::MAX)` 时视为无限制）；
+    /// - 已过期或模差落在负半圆时返回 `0`。
+    #[inline]
+    pub const fn wrapping_budget_us(self, deadline_ts: Timestamp) -> u32 {
+        if deadline_ts.0 == u32::MAX && self.0 <= (u32::MAX / 2) {
+            return u32::MAX - self.0;
+        }
+        let diff = deadline_ts.0.wrapping_sub(self.0);
+        if (diff as i32) > 0 {
+            diff
+        } else {
+            0
+        }
     }
 }
 

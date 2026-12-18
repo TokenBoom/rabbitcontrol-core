@@ -219,6 +219,8 @@ pub(in crate::session_bridge) struct ClientCodecChoiceState {
     recent_decoded_idrs: VecDeque<DecodedIdrEvent>,
     last_reported_failure: Option<(u64, Codec, u64)>,
     recovery_in_flight_until: Option<Instant>,
+    /// 本端当前会话是否声明支持 32-bit 媒体时钟连续回绕（随 `ClientMediaCaps` 回显/激活一并保持一致）。
+    supports_clock_wrap: bool,
 }
 
 impl ClientCodecChoiceState {
@@ -263,7 +265,12 @@ impl ClientCodecChoiceState {
             recent_decoded_idrs: VecDeque::with_capacity(RECENT_DECODED_IDR_CAP),
             last_reported_failure: None,
             recovery_in_flight_until: None,
+            supports_clock_wrap: false,
         }
+    }
+
+    pub(super) fn set_supports_clock_wrap(&mut self, supports: bool) {
+        self.supports_clock_wrap = supports;
     }
 
     pub(in crate::session_bridge) const fn is_v1_active(&self) -> bool {
@@ -644,11 +651,12 @@ impl ClientCodecChoiceState {
                 }
             }
             self.decode_caps_rev = self.decode_caps_rev.max(1);
-            let echo_msg = super::display_ctrl::build_client_media_caps_msg_with_v1(
+            let echo_msg = super::display_ctrl::build_client_media_caps_msg_with_v1_and_wrap(
                 decode_caps,
                 refinement_caps,
                 legacy_pref,
                 self.current_client_ext(false),
+                self.supports_clock_wrap,
             );
             actions.outbound.push((false, echo_msg));
             actions.snapshot_dirty = true;
@@ -685,11 +693,12 @@ impl ClientCodecChoiceState {
         {
             self.phase = NegotiationPhase::Activated;
             actions.v1_just_activated = true;
-            let activate_msg = super::display_ctrl::build_client_media_caps_msg_with_v1(
+            let activate_msg = super::display_ctrl::build_client_media_caps_msg_with_v1_and_wrap(
                 decode_caps,
                 refinement_caps,
                 legacy_pref,
                 self.current_client_ext(true),
+                self.supports_clock_wrap,
             );
             actions.outbound.push((true, activate_msg));
         }

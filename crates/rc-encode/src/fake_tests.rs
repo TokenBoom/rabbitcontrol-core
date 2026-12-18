@@ -195,3 +195,31 @@ fn fake_encoder_rejects_invalid_config_and_frames() {
     enc.set_bitrate(1_000_000).expect("合法码率必须被接受");
     assert_eq!(enc.bitrate_bps(), 1_000_000);
 }
+
+#[test]
+fn fake_encoder_handles_u32_wraparound_and_u32_max_sentinel() {
+    let mut enc = FakeEncoder::with_tuning(EncoderConfig::default(), 5_000, 16).expect("配置合法");
+    let ts_before_wrap = u32::MAX - 2_000;
+    let deadline_after_wrap = Timestamp(ts_before_wrap.wrapping_add(22_000));
+    let out = enc
+        .encode(&cpu_frame(ts_before_wrap, 1), false, deadline_after_wrap)
+        .expect("跨 u32::MAX 回绕的宽裕 deadline 不得假超时");
+    assert_eq!(
+        out.encode_done_ts,
+        Timestamp(ts_before_wrap.wrapping_add(5_000))
+    );
+
+    // 跨回绕但预算不足（仅 3ms < 5ms 耗时）必须准确报 Timeout(2ms)
+    let tight_after_wrap = Timestamp(ts_before_wrap.wrapping_add(3_000));
+    let err = enc
+        .encode(&cpu_frame(ts_before_wrap, 2), false, tight_after_wrap)
+        .expect_err("跨回绕超时必须报错");
+    assert!(
+        matches!(err, Error::Timeout(d) if d == std::time::Duration::from_micros(2_000)),
+        "actual: {err:?}"
+    );
+
+    // 基准/测试常用的 Timestamp(u32::MAX) 无限哨兵不得误判超时
+    enc.encode(&cpu_frame(0, 3), false, Timestamp(u32::MAX))
+        .expect("u32::MAX 无限哨兵必须放行");
+}

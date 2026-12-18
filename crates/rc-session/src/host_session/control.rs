@@ -821,7 +821,7 @@ impl HostSession {
             transport.send_datagram(chunk)?;
             // 发现 10：探测块单独计数——datagrams_sent 的文档语义只计
             // 媒体数据报，混入 BwProbe 块会让摘要的媒体口径失真。
-            self.probe_datagrams_sent_total += 1;
+            self.probe_datagrams_sent_total = self.probe_datagrams_sent_total.saturating_add(1);
         }
         Ok(())
     }

@@ -114,6 +114,7 @@ fn all_window_control_messages_roundtrip_json() {
             supports_window_notifications: true,
             supports_window_file_drop: true,
             codec_choice_v1: Default::default(),
+            supports_clock_wrap: false,
         },
         DisplayControlMsg::WindowListAppsReq,
         DisplayControlMsg::WindowListAppsResp {

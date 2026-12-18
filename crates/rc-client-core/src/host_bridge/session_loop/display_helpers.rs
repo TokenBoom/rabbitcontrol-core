@@ -222,6 +222,7 @@ impl SessionLoopCtx<'_> {
             self.window_mode.capabilities(),
             live_accel_opt,
             codec_choice_v1,
+            self.prefer_hardware,
         ) {
             self.pending_display_tx.set_caps(caps_payload);
         }

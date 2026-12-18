@@ -349,7 +349,7 @@ impl ArrivalTracker {
             .insert(key, TrackedFrame::new(cnt, h.packet_idx, now_us));
         // 上界保护：异常 / 恶意流量不得让跟踪表无限增长（与 N10 同一精神）。
         if self.frames.len() > RECV_TRACK_LIMIT {
-            self.evict_oldest(loss);
+            self.evict_oldest(now_us, loss);
         }
     }
 
@@ -397,7 +397,7 @@ impl ArrivalTracker {
     }
 
     /// 表超上限时的兜底：优先按每流帧序号窗口强制结算最老一批，若跨多流摊薄仍超上限再按到达时间兜底裁剪。
-    fn evict_oldest(&mut self, loss: &mut LossEstimator) {
+    fn evict_oldest(&mut self, now_us: u32, loss: &mut LossEstimator) {
         let mut max_by_layer: HashMap<u8, u64> = HashMap::new();
         for &(layer_id, seq) in self.frames.keys() {
             max_by_layer
@@ -426,9 +426,9 @@ impl ArrivalTracker {
             let mut by_age: Vec<((u8, u64), u32)> = self
                 .frames
                 .iter()
-                .map(|(&k, f)| (k, f.first_seen_us))
+                .map(|(&k, f)| (k, now_us.wrapping_sub(f.first_seen_us)))
                 .collect();
-            by_age.sort_by_key(|&((layer, seq), ts)| (ts, seq, layer));
+            by_age.sort_by_key(|&((layer, seq), age)| (std::cmp::Reverse(age), seq, layer));
             for (key, _) in by_age.into_iter().take(excess) {
                 self.settle_one(key, loss);
             }

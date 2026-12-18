@@ -26,7 +26,7 @@ fn run_release_edge(spec: &ReleaseEdgeSpec) {
     let m_idr = unique_marker(spec.group_tag, spec.offset_tag, 0, 1);
     let m_b = unique_marker(spec.group_tag, spec.offset_tag, 0, 2);
     let real_age_us = spec.t_rel_us.wrapping_sub(T_B_US);
-    let sat_deadline_us = T_B_US.saturating_add(TARGET_LATENCY_22MS_US);
+    let wrap_deadline_us = T_B_US.wrapping_add(TARGET_LATENCY_22MS_US);
     let business_expects_delivery = real_age_us < TARGET_LATENCY_22MS_US;
 
     let mut h = HeldSlotHarness::new(DiffMode::TrustPlatform, T_IDR_US);
@@ -82,7 +82,7 @@ fn run_release_edge(spec: &ReleaseEdgeSpec) {
     h.log_observation(
         spec.tag,
         &format!(
-            "orig_ts={T_B_US} rel_ts={} real_age_us={real_age_us} legacy_sat_deadline_us={sat_deadline_us} \
+            "orig_ts={T_B_US} rel_ts={} real_age_us={real_age_us} wrap_deadline_us={wrap_deadline_us} \
              in_flight_after_rel={in_flight_after_rel} wire={wire_fmt:?} \
              b_trace(cap={b_cap:?},diff={b_diff:?},enc_s={b_enc_s:?},enc_d={b_enc_d:?},\
              sent={b_sent:?},out={b_out:?}) business_expects_delivery={business_expects_delivery} \
@@ -126,7 +126,7 @@ fn run_release_edge(spec: &ReleaseEdgeSpec) {
         assert!(!encoded[1].is_keyframe);
         assert_eq!(encoded[1].capture_ts_us, T_B_US);
         assert_eq!(encoded[1].encoded_at_us, spec.t_rel_us);
-        assert_eq!(encoded[1].deadline_us, sat_deadline_us);
+        assert_eq!(encoded[1].deadline_us, wrap_deadline_us);
         assert_eq!(wire, vec![(m_idr, T_IDR_US, true), (m_b, T_B_US, false)]);
         assert_eq!(b_enc_s, Some(spec.t_rel_us));
         assert_eq!(b_enc_d, Some(spec.t_rel_us));

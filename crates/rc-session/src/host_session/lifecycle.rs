@@ -615,6 +615,11 @@ impl HostSession {
         if self.state == SessionState::Closed {
             return Ok(false); // 已停机（幂等）
         }
+        // 双端均已声明支持 32-bit 媒体时钟连续回绕且本端控制/探测 64 位钟齐备时，
+        // 不再触发 70 分钟 `Bye(Refresh)` 强拆重建。
+        if self.is_clock_wrap_safe_active() {
+            return Ok(false);
+        }
         // 发现 4：u32 会话钟的 wrapping 纪元差（全仓 wrapping 纪律）。
         // 旧判定 `now < base + threshold` 是绝对加法：base 靠近饱和一侧
         // 时和可达 8.4e9 > u32::MAX，第二次刷新数学上不可能触发。改模
@@ -654,6 +659,7 @@ impl HostSession {
         // drop 自己的传输）触发 Disconnected，`tick_detached` 自然回收并
         // 转 accept 新连接。
         self.pending_epoch_reset = true;
+        self.clock_wrap_safe = false;
         self.detached_candidate_deadline_us = None;
         self.detached_resume_failures = 0;
         // 发现 4：基准截断存 u32（会话钟域），配合上面的 wrapping 差。
@@ -884,7 +890,7 @@ impl HostSession {
                             if t.send_datagram(d).is_err() {
                                 break; // 连接已死：剩余按网络丢失（S7）
                             }
-                            self.datagrams_sent_total += 1;
+                            self.datagrams_sent_total = self.datagrams_sent_total.saturating_add(1);
                         }
                     }
                 }
@@ -911,7 +917,7 @@ impl HostSession {
                     if t.send_datagram(d).is_err() {
                         break;
                     }
-                    self.datagrams_sent_total += 1;
+                    self.datagrams_sent_total = self.datagrams_sent_total.saturating_add(1);
                 }
             }
         }
@@ -986,6 +992,23 @@ impl HostSession {
     /// 刷新待决期间不得销毁 `HostSession` 重建，否则新 `Welcome` 将丢失 `CLOCK_EPOCH_RESET` 标志位。
     pub fn is_pending_epoch_reset(&self) -> bool {
         self.pending_epoch_reset
+    }
+
+    /// 是否已同时注入 64 位控制面时钟与跨端探测时钟（消除 71.58 分钟 `u32` 饱和的前提）。
+    pub fn has_clock64_pair(&self) -> bool {
+        self.clock64.is_some() && self.probe_clock64.is_some()
+    }
+
+    /// 设置当前会话是否已双端协商启用 32-bit 媒体时钟连续回绕模式（禁用 70 分钟 `Bye(Refresh)`）。
+    ///
+    /// 即使置为 `true`，实际生效仍受 [`Self::has_clock64_pair`] 硬门禁保护。
+    pub fn set_clock_wrap_safe(&mut self, enabled: bool) {
+        self.clock_wrap_safe = enabled;
+    }
+
+    /// 当前会话是否处于有效的 32-bit 时钟连续回绕模式（双端已协商且 64 位控制/探测钟齐全）。
+    pub fn is_clock_wrap_safe_active(&self) -> bool {
+        self.clock_wrap_safe && self.has_clock64_pair()
     }
 
     /// 设置应用层客户端失活看门狗超时阈值（微秒；默认 `0` 禁用以兼容离线静默单测，

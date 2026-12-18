@@ -296,12 +296,15 @@ impl SessionReport {
 
         // e2e 样本（毫秒，可为负——偏移估计噪声，如实保留）：只在有偏移
         // 样本时计算（无偏移时数字是两钟原点差，垃圾数据不进报告）。
+        // 采用模 2^32 群运算消除单/双端 u32 媒体时钟跨 71.58 分钟回绕时的 4294s 尖刺。
         let mut e2e_ms: Vec<f64> = Vec::new();
         if let Some(off) = offset {
             for f in &displayed {
-                let presented = i64::from(f.presented_us.unwrap_or(0));
-                let captured_local = i64::from(f.captured_us) - off;
-                e2e_ms.push((presented - captured_local) as f64 / 1_000.0);
+                let presented = f.presented_us.unwrap_or(0);
+                let delta_us = presented
+                    .wrapping_sub(f.captured_us)
+                    .wrapping_add(off as u32) as i32;
+                e2e_ms.push(f64::from(delta_us) / 1_000.0);
             }
         }
         let latency_p50_ms = percentile(&mut e2e_ms, 50.0);
@@ -345,14 +348,21 @@ impl SessionReport {
         };
         let enc: Vec<f64> = displayed
             .iter()
-            .map(|f| (f.encode_done_us.saturating_sub(f.captured_us)) as f64 / 1_000.0)
+            .map(|f| {
+                f64::from(
+                    rc_types::Timestamp(f.encode_done_us)
+                        .wrapping_elapsed_us(rc_types::Timestamp(f.captured_us)),
+                ) / 1_000.0
+            })
             .collect();
         let net: Vec<f64> = match offset {
             Some(off) => displayed
                 .iter()
                 .filter_map(|f| {
                     f.received_us.map(|r| {
-                        (i64::from(r) - (i64::from(f.encode_done_us) - off)) as f64 / 1_000.0
+                        let delta_us =
+                            r.wrapping_sub(f.encode_done_us).wrapping_add(off as u32) as i32;
+                        f64::from(delta_us) / 1_000.0
                     })
                 })
                 .collect(),
@@ -360,13 +370,23 @@ impl SessionReport {
         };
         let dec: Vec<f64> = displayed
             .iter()
-            .filter_map(|f| Some(f.decoded_us?.saturating_sub(f.received_us?)))
-            .map(|us| us as f64 / 1_000.0)
+            .filter_map(|f| {
+                Some(
+                    rc_types::Timestamp(f.decoded_us?)
+                        .wrapping_elapsed_us(rc_types::Timestamp(f.received_us?)),
+                )
+            })
+            .map(|us| f64::from(us) / 1_000.0)
             .collect();
         let pre: Vec<f64> = displayed
             .iter()
-            .filter_map(|f| Some(f.presented_us?.saturating_sub(f.decoded_us?)))
-            .map(|us| us as f64 / 1_000.0)
+            .filter_map(|f| {
+                Some(
+                    rc_types::Timestamp(f.presented_us?)
+                        .wrapping_elapsed_us(rc_types::Timestamp(f.decoded_us?)),
+                )
+            })
+            .map(|us| f64::from(us) / 1_000.0)
             .collect();
         let breakdown_ms = BreakdownMs {
             encode: mean(&enc),
@@ -375,14 +395,42 @@ impl SessionReport {
             present: mean(&pre),
         };
 
-        // 收敛 / 退化（记录但不进 Gate）。
-        let mut presented: Vec<u32> = displayed.iter().filter_map(|f| f.presented_us).collect();
+        // 收敛 / 退化（记录但不进 Gate）：
+        // 1) 按帧序用有符号模差 `raw.wrapping_sub(prev) as i32` 展开 u32 回绕（同时免疫跨边界乱序抖动）；
+        // 2) 当长会话（>71.58min）环缓冲淘汰前段帧导致尾帧相对 `obs.duration_us` 落后整圈 `2^32` 时，
+        //    按最接近 `obs.duration_us` 的非负整圈纪元对齐，防止第 72 分钟的残帧折叠回 `[0, 30s]` 伪造 `convergence_ms`。
+        const WRAP_PERIOD: i128 = 1i128 << 32;
+        let mut raw_unwrapped: Vec<i128> = Vec::with_capacity(displayed.len());
+        let mut acc: i128 = 0;
+        let mut prev_raw: Option<u32> = None;
+        for f in &displayed {
+            if let Some(raw) = f.presented_us {
+                if let Some(prev) = prev_raw {
+                    acc += i128::from(raw.wrapping_sub(prev) as i32);
+                } else {
+                    acc = i128::from(raw);
+                }
+                prev_raw = Some(raw);
+                raw_unwrapped.push(acc);
+            }
+        }
+        let epoch_shift: i128 = if let Some(&last_ts) = raw_unwrapped.last() {
+            let dur = i128::from(obs.duration_us);
+            if dur - last_ts > WRAP_PERIOD / 2 {
+                ((dur - last_ts + WRAP_PERIOD / 2) / WRAP_PERIOD) * WRAP_PERIOD
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let mut presented: Vec<u64> = raw_unwrapped
+            .into_iter()
+            .map(|t| (t + epoch_shift).max(0) as u64)
+            .collect();
         presented.sort_unstable();
-        let (convergence_ms, degradation_ms) = scan_presented_windows(
-            &presented,
-            u32::try_from(obs.duration_us).unwrap_or(u32::MAX),
-            cfg.fps,
-        );
+        let (convergence_ms, degradation_ms) =
+            scan_presented_windows(&presented, obs.duration_us, cfg.fps);
 
         // 输入单向延迟 p50。
         let mut input_samples_ms: Vec<f64> = obs
@@ -718,30 +766,46 @@ fn format_f32(v: f32) -> String {
 /// 全程）——依赖方向不允许 rc-session → rc-loopback，故在此复刻并在注释
 /// 注明来源；两处语义必须同步演进。
 fn scan_presented_windows(
-    presented: &[u32],
-    elapsed_us: u32,
+    presented: &[u64],
+    elapsed_us: u64,
     target_fps: u32,
 ) -> (Option<u64>, Option<u64>) {
-    if presented.is_empty() || elapsed_us < WINDOW_LEN_US {
+    let window_len_us = u64::from(WINDOW_LEN_US);
+    let window_step_us = u64::from(WINDOW_STEP_US);
+    let convergence_timeout_us = u64::from(CONVERGENCE_TIMEOUT_US);
+    if presented.is_empty() || elapsed_us < window_len_us {
         return (None, None);
     }
+    let first_presented = presented[0];
+    let last_presented = *presented.last().unwrap_or(&0);
     let converge_at = f64::from(target_fps) * 0.9;
     let degrade_at = f64::from(target_fps) * 0.5;
-    let converge_limit = elapsed_us.min(CONVERGENCE_TIMEOUT_US);
+    let converge_limit = elapsed_us.min(convergence_timeout_us);
     let mut convergence = None;
     let mut degradation = None;
-    let mut end = WINDOW_LEN_US;
+    let mut end = window_len_us;
+    if end < first_presented {
+        // O(1) 跳过首帧之前必然为空（count == 0）的窗口，按步长对齐网格避免长会话空转。
+        let steps = (first_presented - end) / window_step_us;
+        end = end.saturating_add(steps.saturating_mul(window_step_us));
+    }
+    if end > elapsed_us {
+        return (None, None);
+    }
     loop {
-        let start = end - WINDOW_LEN_US;
+        let start = end - window_len_us;
+        if start >= last_presented {
+            break;
+        }
         let count =
             presented.partition_point(|&t| t <= end) - presented.partition_point(|&t| t <= start);
         if count >= WINDOW_MIN_FRAMES {
-            let fps = count as f64 * 1_000_000.0 / f64::from(WINDOW_LEN_US);
+            let fps = count as f64 * 1_000_000.0 / window_len_us as f64;
             if convergence.is_none() && fps >= converge_at && end <= converge_limit {
-                convergence = Some(u64::from(end) / 1_000);
+                convergence = Some(end / 1_000);
             }
             if degradation.is_none() && fps < degrade_at {
-                degradation = Some(u64::from(end) / 1_000);
+                degradation = Some(end / 1_000);
             }
         }
         if end >= elapsed_us
@@ -749,7 +813,7 @@ fn scan_presented_windows(
         {
             break;
         }
-        end = end.saturating_add(WINDOW_STEP_US).min(elapsed_us);
+        end = end.saturating_add(window_step_us).min(elapsed_us);
     }
     (convergence, degradation)
 }

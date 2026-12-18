@@ -156,6 +156,7 @@ fn encode_decode_roundtrip_and_size_limit() {
         supports_window_file_drop: false,
         supports_window_virtual_display: None,
         codec_choice_v1: Default::default(),
+        supports_clock_wrap: false,
     };
     let encoded_caps = encode_display_ctrl(&caps).expect("encode capabilities");
     assert_eq!(decode_display_ctrl(&encoded_caps), Some(caps));
@@ -213,6 +214,7 @@ fn encode_decode_roundtrip_and_size_limit() {
             supports_window_file_drop: false,
             supports_window_virtual_display: None,
             codec_choice_v1: Default::default(),
+            supports_clock_wrap: false,
         }
     );
 
@@ -261,6 +263,7 @@ fn encode_decode_roundtrip_and_size_limit() {
         supports_window_notifications: false,
         supports_window_file_drop: false,
         codec_choice_v1: Default::default(),
+        supports_clock_wrap: false,
     };
     let enc_client_caps = encode_display_ctrl(&client_caps).expect("encode client_media_caps");
     assert_eq!(decode_display_ctrl(&enc_client_caps), Some(client_caps));
@@ -920,6 +923,7 @@ fn capabilities_capture_backend_and_encoder_hardware_serde_compat() {
         supports_window_file_drop: false,
         supports_window_virtual_display: None,
         codec_choice_v1: Default::default(),
+        supports_clock_wrap: false,
     };
     let enc_hw = encode_display_ctrl(&hw_caps).expect("encode hw caps");
     let val_hw: serde_json::Value = serde_json::from_slice(&enc_hw).unwrap();
@@ -995,4 +999,35 @@ fn lock_state_display_ctrl_messages_roundtrip_and_omit_none_fields() {
         decode_display_ctrl(br#"{"kind":"future_unknown_msg"}"#),
         None
     );
+}
+
+#[test]
+fn clock_wrap_caps_json_is_backward_compatible() {
+    // 旧版控制端发送的 ClientMediaCaps 不含 supports_clock_wrap 字段 → 必须反序列化为 false。
+    let legacy_client =
+        br#"{"kind":"client_media_caps","decode_caps":[],"supports_ext_codec_flags":true}"#;
+    match decode_display_ctrl(legacy_client) {
+        Some(DisplayControlMsg::ClientMediaCaps {
+            supports_clock_wrap,
+            ..
+        }) => assert!(!supports_clock_wrap),
+        other => panic!("expected ClientMediaCaps, got {other:?}"),
+    }
+
+    // 旧版被控端发送的 Capabilities 不含 supports_clock_wrap 字段 → 必须反序列化为 false。
+    let legacy_host = br#"{"kind":"capabilities","current_width":1920,"current_height":1080,"current_fps":60,"native_width":1920,"native_height":1080,"max_width":1920,"max_height":1080,"max_fps":60}"#;
+    match decode_display_ctrl(legacy_host) {
+        Some(DisplayControlMsg::Capabilities {
+            supports_clock_wrap,
+            ..
+        }) => assert!(!supports_clock_wrap),
+        other => panic!("expected Capabilities, got {other:?}"),
+    }
+
+    // tools_only 专用 ClientClockWrapCaps 往返无损。
+    let msg = DisplayControlMsg::ClientClockWrapCaps {
+        supports_clock_wrap: true,
+    };
+    let enc = encode_display_ctrl(&msg).expect("encode ClientClockWrapCaps");
+    assert_eq!(decode_display_ctrl(&enc), Some(msg));
 }

@@ -612,3 +612,73 @@ fn trailing_tool_channel_in_welcome_poll_batch_is_preserved() {
     );
     client.close(ByeReason::Normal).expect("close");
 }
+
+#[test]
+fn local_minus_host_us_handles_single_side_wrap_and_large_offset() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let mock = MockTransport::new();
+    let mut handle = mock.clone();
+    let now_u64 = Arc::new(AtomicU64::new(0));
+    let c32 = Arc::clone(&now_u64);
+    let c64 = Arc::clone(&now_u64);
+    let p64 = Arc::clone(&now_u64);
+    let mut client = ClientSession::with_parts(
+        cfg(vec![]),
+        Box::new(mock),
+        fake_decoder(0),
+        fake_renderer(),
+        Arc::new(move || c32.load(Ordering::Acquire) as u32),
+    )
+    .expect("with_parts")
+    .with_clock64(Arc::new(move || c64.load(Ordering::Acquire)))
+    .with_probe_clock64(Arc::new(move || p64.load(Ordering::Acquire)));
+    assert!(client.has_clock64_pair());
+    handle.deliver_reliable(&ControlMessage::Welcome(proto::Welcome {
+        session_id: 7,
+        granted: req(),
+        auth_status: proto::AuthStatus::Ok,
+        host_flags: HostFlags(0),
+    }));
+    client.handshake().expect("handshake");
+
+    // 注入一轮 ProbePing/ProbePong 确立 64-bit 偏移：host 比 client 早 5s（offset = +5_000_000）
+    let t_now = Instant::now();
+    now_u64.store(1_000_000, Ordering::Release);
+    client.pump_probes(1_000_000).expect("anchor ping");
+    now_u64.store(4_000_000, Ordering::Release);
+    client.pump_probes(4_000_000).expect("send ping");
+    // 从已发送 reliable 中取回 ProbePing 的 probe_id
+    let ping_id = handle
+        .reliable_sent()
+        .into_iter()
+        .filter_map(|raw| ControlMessage::decode(&raw).ok())
+        .find_map(|m| match m {
+            ControlMessage::ProbePing { probe_id, .. } => Some(probe_id),
+            _ => None,
+        })
+        .expect("must send ProbePing");
+    // client 在 t2 = 4_010_000 收到 Pong，midpoint = 4_005_000，host t1 = 9_005_000 → offset = +5_000_000
+    now_u64.store(4_010_000, Ordering::Release);
+    handle.deliver_reliable(&ControlMessage::ProbePong {
+        probe_id: ping_id,
+        echoed_clock_us: 4_000_000,
+        responder_clock_us: 9_005_000,
+    });
+    client.tick(Duration::ZERO, t_now).expect("consume pong");
+
+    // 场景 1：host 已回绕至 4_999，client 尚未回绕（位于 u32::MAX - 4_975_000），真实延迟 20_000 µs
+    let host_64: u64 = (1u64 << 32) + 4_999;
+    let client_64: u64 = host_64 - 5_000_000 + 20_000;
+    assert_eq!(
+        client.local_minus_host_us(client_64 as u32, host_64 as u32),
+        Some(20_000)
+    );
+
+    // 场景 2：微小负偏移抖动（-300 µs）如实保留负数而非产生 4294s 垃圾值
+    let client_early_64: u64 = host_64 - 5_000_000 - 300;
+    assert_eq!(
+        client.local_minus_host_us(client_early_64 as u32, host_64 as u32),
+        Some(-300)
+    );
+    client.close(ByeReason::Normal).expect("close");
+}

@@ -287,3 +287,54 @@ fn arrival_tracker_switching_from_window_back_to_fullscreen_never_blinds_layer0(
     );
     assert_eq!(loss.nacks(), 4);
 }
+
+#[test]
+fn arrival_tracker_evict_oldest_prefers_oldest_across_u32_wraparound() {
+    use super::RECV_TRACK_LIMIT;
+    let mut t = ArrivalTracker::new();
+    let mut loss = LossEstimator::new();
+    // 跨多条窗口流铺满 RECV_TRACK_LIMIT 条未凑齐 2-包帧：
+    // 前半批到达于 u32::MAX - 50_000 附近（更老），后半批到达于回绕后的 10_000 附近（更新）。
+    let half = RECV_TRACK_LIMIT / 2;
+    for i in 0..half {
+        let layer = (i % 16) as u8;
+        let seq = (i / 16) as u64 + 1;
+        let ts = (u32::MAX - 50_000).wrapping_add((i as u32) * 10);
+        t.observe(
+            &make_wire_header(layer, seq, seq as u16, 0, 2),
+            ts,
+            &mut loss,
+        );
+    }
+    let rest = RECV_TRACK_LIMIT - half + 1;
+    let mut last_now = 10_000u32;
+    for i in 0..rest {
+        let layer = ((i % 16) + 16) as u8;
+        let seq = (i / 16) as u64 + 1;
+        last_now = 10_000u32.wrapping_add((i as u32) * 10);
+        t.observe(
+            &make_wire_header(layer, seq, seq as u16, 0, 2),
+            last_now,
+            &mut loss,
+        );
+    }
+    // 触发淘汰后：最老的 (layer=0, seq=1, ts=u32::MAX-50_000) 必须被淘汰（再补第 2 片被忽略），
+    // 而回绕后最新的 (layer=16, seq=1, ts=10_000) 必须仍在表中（补第 2 片立刻凑齐并移出表）。
+    assert_eq!(t.tracked_frames(), RECV_TRACK_LIMIT);
+    let arrivals_before = loss.arrivals();
+    t.observe(&make_wire_header(0, 1, 1, 1, 2), last_now, &mut loss);
+    assert_eq!(
+        t.tracked_frames(),
+        RECV_TRACK_LIMIT,
+        "跨回绕前最老帧 (0, 1) 必须已被淘汰"
+    );
+    assert_eq!(loss.arrivals(), arrivals_before);
+
+    t.observe(&make_wire_header(16, 1, 1, 1, 2), last_now, &mut loss);
+    assert_eq!(
+        t.tracked_frames(),
+        RECV_TRACK_LIMIT - 1,
+        "跨回绕后新帧 (16, 1) 必须保留在表内并可正常凑齐"
+    );
+    assert_eq!(loss.arrivals(), arrivals_before + 2);
+}

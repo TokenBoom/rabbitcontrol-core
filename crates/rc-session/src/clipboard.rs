@@ -188,11 +188,11 @@ impl ClipboardChannel {
         self.min_poll_interval_us
     }
 
-    /// 判断 `now_us` 相对上次外发是否已过节流窗口（首次发送恒为 `true`）。
+    /// 判断 `now_us` 相对上次外发是否已过节流窗口（首次发送或时钟回绕/重锚时恒为 `true`）。
     fn window_elapsed(&self, now_us: u64) -> bool {
         match self.last_sent_us {
             None => true,
-            Some(last) => now_us.saturating_sub(last) >= self.cfg.min_notify_interval_us,
+            Some(last) => now_us < last || now_us - last >= self.cfg.min_notify_interval_us,
         }
     }
 

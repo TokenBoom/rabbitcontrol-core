@@ -1219,6 +1219,7 @@ fn headless_deferred_client_media_caps_preserves_hevc_codec_after_async_mount() 
         supports_window_notifications: false,
         supports_window_file_drop: false,
         codec_choice_v1: Default::default(),
+        supports_clock_wrap: false,
     })
     .unwrap();
     ctx.dispatch_display_ctrl_msg(caps_msg);
@@ -1314,6 +1315,7 @@ fn headless_locked_screen_cold_start_gates_build_and_auto_mounts_after_unlock() 
         supports_window_notifications: false,
         supports_window_file_drop: false,
         codec_choice_v1: Default::default(),
+        supports_clock_wrap: false,
     })
     .unwrap();
     ctx.dispatch_display_ctrl_msg(caps_msg);
@@ -1465,6 +1467,7 @@ fn headless_v1_client_media_caps_intercepts_before_reconcile_and_recovers_with_h
             activate: true,
             decode_evidence,
         }),
+        supports_clock_wrap: false,
     })
     .unwrap();
     ctx.dispatch_display_ctrl_msg(caps_msg);

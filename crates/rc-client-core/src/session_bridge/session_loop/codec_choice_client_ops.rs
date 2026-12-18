@@ -249,6 +249,16 @@ impl SessionLoopState<'_> {
         self.publish_codec_choice_snapshot();
     }
 
+    /// 本端当前控制会话是否支持 32-bit 媒体时钟连续回绕。
+    ///
+    /// 始终以 `self.cfg.prefer_hardware`（而非 `use_hw_decode`）查询平台提供者：
+    /// 即便用户关闭硬解或解码器落盘软解，真实平台仍在使用平台解码器与硬件渲染器，
+    /// 严禁绕过 `PlatformMediaProvider::supports_client_clock_wrap()` 误报 `true`。
+    pub(super) fn client_supports_clock_wrap(&self) -> bool {
+        rc_pipeline::platform_supports_client_clock_wrap(self.cfg.prefer_hardware)
+            && self.client.has_clock64_pair()
+    }
+
     /// 供 `enqueue_client_media_caps` 构造带 `codec_choice_v1`（若已有合法 `scope`）的 `ClientMediaCaps`。
     pub(super) fn build_current_client_media_caps(
         &self,
@@ -257,11 +267,12 @@ impl SessionLoopState<'_> {
         let ext = self
             .codec_choice
             .current_client_ext(self.codec_choice.is_v1_active());
-        super::super::display_ctrl::build_client_media_caps_msg_with_v1(
+        super::super::display_ctrl::build_client_media_caps_msg_with_v1_and_wrap(
             &self.client_decode_caps,
             &self.client_refinement_caps,
             pref,
             ext,
+            self.client_supports_clock_wrap(),
         )
     }
 }

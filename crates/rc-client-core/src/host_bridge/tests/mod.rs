@@ -6,6 +6,7 @@ pub(in crate::host_bridge) mod mock;
 mod approver_and_handle;
 mod audio_and_bitrate;
 mod auth_rate_limit;
+mod clock_wrap;
 mod compute_bwe;
 mod controller_tracking;
 mod desktop_unlock;

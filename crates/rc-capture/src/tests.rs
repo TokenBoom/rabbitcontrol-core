@@ -248,3 +248,25 @@ fn fake_backend_reports_display_info() {
     assert!((info.scale - 1.0).abs() < f32::EPSILON);
     assert!(!info.hdr);
 }
+
+#[test]
+fn fake_backend_wraps_timestamp_across_u32_max() {
+    let mut b = backend(FakeContent::Dynamic);
+    let start = u32::MAX - 5_000;
+    b.set_next_content_ts_for_test(start);
+    let f1 = b
+        .next_frame(Duration::from_millis(16))
+        .expect("dynamic")
+        .expect("frame 1");
+    let f2 = b
+        .next_frame(Duration::from_millis(16))
+        .expect("dynamic")
+        .expect("frame 2");
+    assert_eq!(f1.timestamp, Timestamp(start));
+    assert_eq!(
+        f2.timestamp,
+        Timestamp(start.wrapping_add(16_667)),
+        "FakeBackend 跨 u32::MAX 必须模回绕而非饱和到 u32::MAX"
+    );
+    assert_ne!(f2.timestamp, Timestamp(u32::MAX));
+}

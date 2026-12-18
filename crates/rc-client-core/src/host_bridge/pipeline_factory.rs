@@ -1137,9 +1137,7 @@ impl rc_capture::CaptureBackend for WallCapture {
     ) -> rc_types::Result<Option<rc_capture::CapturedFrame>> {
         match self.inner.next_frame(timeout)? {
             Some(mut frame) => {
-                frame.timestamp = rc_types::Timestamp(
-                    u32::try_from(self.anchor.elapsed().as_micros()).unwrap_or(u32::MAX),
-                );
+                frame.timestamp = rc_types::Timestamp(self.anchor.elapsed().as_micros() as u32);
                 Ok(Some(frame))
             }
             None => Ok(None),

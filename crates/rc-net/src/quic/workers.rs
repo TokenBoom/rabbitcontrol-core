@@ -659,7 +659,7 @@ pub(super) fn pacer_worker(shared: Arc<Shared>) {
             // 帧尾包离栈 = 整帧发出：打 Sent 点（rc-trace 语义）。
             if pkt.is_last_non_parity {
                 if let Some(frame_seq) = pkt.frame_seq {
-                    let ts = Timestamp::since(shared.session_start, Instant::now());
+                    let ts = Timestamp::wrapping_since(shared.session_start, Instant::now());
                     shared
                         .trace
                         .lock()

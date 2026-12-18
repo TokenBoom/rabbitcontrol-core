@@ -189,3 +189,119 @@ fn decoder_deadline_timeout() {
         other => panic!("P 帧应解出，实际 {other:?}"),
     }
 }
+
+#[test]
+fn fake_decoder_handles_caller_clock_wraparound_when_internal_clock_lags() {
+    let mut dec = FakeDecoder::new(FakeDecoderConfig {
+        decode_cost_us: 2_000,
+        ..cfg()
+    })
+    .expect("配置合法");
+    // 模拟 71 分钟运行：调用方会话钟临近 u32::MAX，但解码器逻辑钟仅累加少量解码耗时
+    for i in 0..10u64 {
+        let dl = Timestamp((u32::MAX - 200_000).wrapping_add((i as u32) * 16_000));
+        let kind = if i == 0 { FrameKind::Idr } else { FrameKind::P };
+        assert!(matches!(
+            dec.decode(&bitstream(i), kind, dl).expect("回绕前应成功"),
+            DecodeOutput::Frame(_)
+        ));
+    }
+    assert!(dec.clock().0 < 100_000);
+
+    // 调用方会话钟回绕到 499（恰好落在 [0, decode_cost_us) 窄窗内，也不能触发假超时）
+    let edge = dec
+        .decode(&bitstream(10), FrameKind::P, Timestamp(499))
+        .expect("跨 u32::MAX → 0 窄窗回绕不得假超时");
+    assert!(matches!(edge, DecodeOutput::Frame(_)));
+
+    // 紧接着正常推进到 25_000
+    let res = dec
+        .decode(&bitstream(11), FrameKind::P, Timestamp(25_000))
+        .expect("回绕后正常帧不得假超时");
+    assert!(matches!(res, DecodeOutput::Frame(_)));
+
+    // 模拟 40 分钟静屏跨回绕：prev=1_800_000_000 → 下一帧 deadline 落回 25_000_000
+    assert!(matches!(
+        dec.decode(&bitstream(12), FrameKind::P, Timestamp(1_800_000_000))
+            .expect("静屏前正常"),
+        DecodeOutput::Frame(_)
+    ));
+    assert!(matches!(
+        dec.decode(&bitstream(13), FrameKind::P, Timestamp(25_000_000))
+            .expect("长时间静屏跨回绕不得假超时"),
+        DecodeOutput::Frame(_)
+    ));
+}
+
+#[test]
+fn fake_decoder_handles_idr_p_interleave_narrow_burst_and_sentinel() {
+    // 1) 60fps 正常跨回绕：IDR(50ms) 先跨过 u32::MAX 落到 29_999，紧随其后的 P(6ms) 落到 2_666，
+    //    以及窄窗连帧 (499 -> 1_499) 均不得假超时。
+    let mut dec = FakeDecoder::new(FakeDecoderConfig {
+        decode_cost_us: 3_000,
+        ..cfg()
+    })
+    .expect("配置合法");
+    assert!(matches!(
+        dec.decode(&bitstream(0), FrameKind::Idr, Timestamp(u32::MAX - 30_667))
+            .expect("回绕前 IDR"),
+        DecodeOutput::Frame(_)
+    ));
+    assert!(matches!(
+        dec.decode(&bitstream(1), FrameKind::Idr, Timestamp(29_999))
+            .expect("跨回绕 IDR(50ms)"),
+        DecodeOutput::Frame(_)
+    ));
+    assert!(matches!(
+        dec.decode(&bitstream(2), FrameKind::P, Timestamp(2_666))
+            .expect("紧跟 IDR 后的 P(6ms) 不得假超时"),
+        DecodeOutput::Frame(_)
+    ));
+    assert!(matches!(
+        dec.decode(&bitstream(3), FrameKind::P, Timestamp(499))
+            .expect("窄窗帧 1 不得假超时"),
+        DecodeOutput::Frame(_)
+    ));
+    assert!(matches!(
+        dec.decode(&bitstream(4), FrameKind::P, Timestamp(1_499))
+            .expect("窄窗连帧 2 不得假超时"),
+        DecodeOutput::Frame(_)
+    ));
+    assert!(matches!(
+        dec.decode(&bitstream(5), FrameKind::P, Timestamp(250_000))
+            .expect("离开过渡窗后恢复正常计时"),
+        DecodeOutput::Frame(_)
+    ));
+
+    // 2) Timestamp(u32::MAX) 哨兵不得破坏后续真实紧截止的超时契约，且 clock_us 临近 u32::MAX 时不锁死。
+    let mut dec2 = FakeDecoder::new(FakeDecoderConfig {
+        decode_cost_us: 3_000,
+        ..cfg()
+    })
+    .expect("配置合法");
+    dec2.decode(&bitstream(0), FrameKind::Idr, Timestamp(u32::MAX))
+        .expect("无限哨兵首帧成功");
+    let err = dec2
+        .decode(&bitstream(1), FrameKind::P, Timestamp(5_000))
+        .expect_err("哨兵后紧截止 (3000+3000 > 5000) 仍须严格报 Timeout");
+    assert!(matches!(err, Error::Timeout(d) if d == Duration::from_micros(1_000)));
+
+    dec2.clock_us = u32::MAX - 1_000;
+    let wrapped = dec2
+        .decode(&bitstream(2), FrameKind::P, Timestamp(u32::MAX))
+        .expect("clock_us 临近 u32::MAX 时哨兵不得死锁");
+    assert!(matches!(wrapped, DecodeOutput::Frame(_)));
+    assert_eq!(dec2.clock(), Timestamp(1_999));
+
+    // 3) prev 较小（50s）时静屏跨整圈（~71 分钟）回落到 10ms 也能正常恢复。
+    let mut dec3 = FakeDecoder::new(FakeDecoderConfig {
+        decode_cost_us: 3_000,
+        ..cfg()
+    })
+    .expect("配置合法");
+    dec3.decode(&bitstream(0), FrameKind::Idr, Timestamp(50_000_000))
+        .expect("50s 处正常解码");
+    dec3.clock_us = 9_000_000;
+    dec3.decode(&bitstream(1), FrameKind::P, Timestamp(10_000))
+        .expect("50s 处长静屏跨整圈不得假超时");
+}

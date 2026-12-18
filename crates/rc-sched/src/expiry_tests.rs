@@ -391,7 +391,7 @@ fn long_static_age_zero_budget_and_encoder_deadline_contract() {
             sched.on_captured(seq, FrameKind::P, false, capture, u32::MAX),
             Decision::Encode {
                 seq,
-                deadline_us: u32::MAX
+                deadline_us: capture.0.wrapping_add(budget),
             }
         );
         assert!(sched.on_encoded(seq, u32::MAX));

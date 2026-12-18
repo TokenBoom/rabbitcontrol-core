@@ -773,6 +773,15 @@ impl ClientSession {
         self.probe.to_local_us(u64::from(host_us))
     }
 
+    /// 按模 `2^32` 语义计算跨时钟域差值 `local_us - (host_us - offset)`（微秒）。
+    ///
+    /// 即使单端或双端 32-bit 媒体时钟跨 `u32::MAX → 0` 回绕、或 `|offset|` 超过 `2^32`，
+    /// 只要真实延迟绝对值小于 `2^31 µs`（约 35.8 分钟），结果均微秒级精确；无偏移样本返回 `None`（B3）。
+    pub fn local_minus_host_us(&self, local_us: u32, host_us: u32) -> Option<i32> {
+        let off = self.probe.stats().offset_us_median?;
+        Some(local_us.wrapping_sub(host_us).wrapping_add(off as u32) as i32)
+    }
+
     /// 最近一次成功 ProbePong 的瞬时 RTT（微秒；供控制端 Relay 拥塞控制器快速响应 RTT 波动与恢复）。
     pub fn latest_probe_rtt_us(&self) -> Option<u64> {
         self.probe.latest_rtt_us()

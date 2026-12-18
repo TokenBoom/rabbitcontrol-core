@@ -114,7 +114,8 @@ pub enum Decision {
         seq: FrameSeq,
         /// 该帧的截止时间（编码完成必须在此之前，否则调用方应放弃）。
         ///
-        /// VT/MF 按截止时间饱和减去采集时间换算编码预算，故此处仍用饱和加法。
+        /// 按模 `2^32` 回绕加法 `capture_ts.0.wrapping_add(target_latency_us)` 计算；
+        /// 消费端应使用 [`Timestamp::wrapping_budget_us`] 换算编码预算。
         /// 帧龄和过期判定见 [`is_frame_deadline_expired`]。
         deadline_us: u32,
     },
@@ -310,7 +311,7 @@ impl Scheduler {
             };
         }
 
-        let deadline_us = capture_ts.0.saturating_add(self.cfg.target_latency_us);
+        let deadline_us = capture_ts.0.wrapping_add(self.cfg.target_latency_us);
         self.in_flight.push(InFlight { seq, deadline_us });
         self.stats.encoded += 1;
 

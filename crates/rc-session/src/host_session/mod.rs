@@ -197,6 +197,9 @@ pub struct HostSession {
     /// Welcome 随连接丢失时，重试的第二个 Welcome 必须仍带 bit1，否则
     /// 对端 `refresh_pending && !bit1` 强拒死锁）。
     pending_epoch_reset: bool,
+    /// 双端经带内能力协商确认均支持 32-bit 媒体时钟连续回绕时置 `true`，
+    /// 配合 `clock64 + probe_clock64` 齐备时禁用 70 分钟 `Bye(Refresh)` 强拆重建。
+    clock_wrap_safe: bool,
     /// 上次刷新基准时刻（u32 会话钟域）。判定用全仓 wrapping 纪律
     /// `now.wrapping_sub(base) >= threshold`（发现 4：绝对加法
     /// `now < base + threshold` 在 base 靠近饱和一侧时和可越过 u32::MAX，
@@ -482,6 +485,7 @@ impl HostSession {
             pipeline_factory_for_attempt: None,
             capture_recoverable_encode_errors: false,
             pending_epoch_reset: false,
+            clock_wrap_safe: false,
             refresh_base_us: None,
             dirty_candidates_total: 0,
             accept_errors_total: 0,
@@ -1456,7 +1460,7 @@ impl HostSession {
             None => return 0,
         };
         let sent = transport.send_datagrams_owned(datagrams).unwrap_or(0);
-        self.datagrams_sent_total += sent;
+        self.datagrams_sent_total = self.datagrams_sent_total.saturating_add(sent);
         sent
     }
 }

@@ -382,6 +382,7 @@ fn still_tile_refine_renders_expected_rgba8_and_clears_on_disable_and_reset() {
         supports_window_file_drop: false,
         supports_window_virtual_display: None,
         codec_choice_v1: Default::default(),
+        supports_clock_wrap: false,
     })
     .unwrap();
     state.handle_incoming_display_ctrl(&caps_reset, &mut tools_busy);

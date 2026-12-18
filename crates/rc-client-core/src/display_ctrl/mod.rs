@@ -396,6 +396,9 @@ pub enum DisplayControlMsg {
         /// 端到端 `codec_choice_v1` 扩展协商与权威状态快照（旧端省略）。
         #[serde(default, skip_serializing_if = "CodecChoiceExtField::is_omitted")]
         codec_choice_v1: CodecChoiceExtField<HostCodecChoiceExt>,
+        /// 被控端是否支持 32-bit 媒体时钟跨 71.58 分钟连续回绕（双端均声明为 `true` 时禁用 70 分钟 `Bye(Refresh)`；旧端缺省为 `false`）。
+        #[serde(default)]
+        supports_clock_wrap: bool,
     },
     /// 控制端 → 被控端：握手入流后上报本端非对称解码能力、细化能力、选型偏好与扩展包头位支持标志。
     ClientMediaCaps {
@@ -432,6 +435,15 @@ pub enum DisplayControlMsg {
         /// 端到端 `codec_choice_v1` 控制端回显、激活边界与解码依据（旧端省略）。
         #[serde(default, skip_serializing_if = "CodecChoiceExtField::is_omitted")]
         codec_choice_v1: CodecChoiceExtField<ClientCodecChoiceExt>,
+        /// 控制端是否支持 32-bit 媒体时钟跨 71.58 分钟连续回绕（旧端缺省为 `false`）。
+        #[serde(default)]
+        supports_clock_wrap: bool,
+    },
+    /// 控制端 → 被控端：`tools_only`（纯终端/文件/端口转发）会话在不发送 `ClientMediaCaps` 时单独声明 32-bit 时钟回绕支持（旧端自动忽略）。
+    ClientClockWrapCaps {
+        /// 控制端是否支持 32-bit 媒体时钟连续回绕。
+        #[serde(default)]
+        supports_clock_wrap: bool,
     },
     /// 控制端 → 被控端：新版 `codec_choice_v1` 编解码选择请求（仅在双向激活后发送）。
     CodecChoice {

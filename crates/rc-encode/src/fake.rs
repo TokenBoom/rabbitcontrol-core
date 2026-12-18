@@ -128,11 +128,17 @@ impl Encoder for FakeEncoder {
         };
         cpu.validate()?;
 
-        // E5：完成时刻 = 帧时间戳 + 耗时；超过截止即超时，不阻塞。
-        let done_ts = Timestamp(frame.timestamp.0.saturating_add(self.cost_us));
-        if done_ts > deadline_ts {
-            // 错误路径不改变内部状态（帧未入列，IDR 请求保留）。
-            return Err(Error::Timeout(done_ts.saturating_diff(deadline_ts)));
+        // E5：完成时刻 = 帧时间戳 + 耗时（模 2^32 回绕）；超过截止即超时，不阻塞。
+        let done_ts = Timestamp(frame.timestamp.0.wrapping_add(self.cost_us));
+        let is_sentinel = deadline_ts.0 == u32::MAX && frame.timestamp.0 <= (u32::MAX / 2);
+        if !is_sentinel {
+            let overshoot_us = done_ts.wrapping_diff_us(deadline_ts);
+            if overshoot_us > 0 {
+                // 错误路径不改变内部状态（帧未入列，IDR 请求保留）。
+                return Err(Error::Timeout(std::time::Duration::from_micros(
+                    overshoot_us as u64,
+                )));
+            }
         }
 
         // 首帧必须 IDR（解码端无从解 P 帧）；之后按 force_idr / 请求 /

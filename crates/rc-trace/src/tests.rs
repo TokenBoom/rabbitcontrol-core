@@ -441,3 +441,22 @@ fn collector_duplicate_overwrite_self_heals_index_and_duplicate_active() {
         "第 3 个未覆写的重复活跃帧在压缩前也必须可命中"
     );
 }
+
+#[test]
+fn frame_trace_latency_handles_u32_clock_wraparound() {
+    let mut f = FrameTrace::new(FrameSeq(1));
+    f.mark(Mark::Captured, Timestamp(u32::MAX - 4_000));
+    f.mark(Mark::EncodeStart, Timestamp(u32::MAX - 2_000));
+    f.mark(Mark::EncodeDone, Timestamp(1_000));
+    f.mark(Mark::Presented, Timestamp(5_999));
+    assert_eq!(f.end_to_end_us(), Some(10_000));
+    let breakdown = f.latency_breakdown();
+    assert!(breakdown.contains(&("encode", 3_001)));
+    assert!(breakdown.contains(&("total", 10_000)));
+
+    // 轻微逆序仍钳位为 0（不产生 4294s 垃圾值）
+    let mut rev = FrameTrace::new(FrameSeq(2));
+    rev.mark(Mark::Captured, Timestamp(10_000));
+    rev.mark(Mark::Presented, Timestamp(9_500));
+    assert_eq!(rev.end_to_end_us(), Some(0));
+}

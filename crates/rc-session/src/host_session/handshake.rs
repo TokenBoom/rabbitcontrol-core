@@ -702,6 +702,8 @@ impl HostSession {
             self.pending_initial_pipeline = true;
         }
         self.bye_sent = false;
+        // 新客户端落成全新会话时清零回绕协商态，须由新客户端通过带内能力重新确认。
+        self.clock_wrap_safe = false;
         // 发现 4：新会话落成即重锚刷新基准——第二纪元的会话钟由驱动器
         // 归零/重锚后从小值起算，wrapping 纪元差以本会话为零点起算，
         // 下一轮刷新照常在阈值线触发（也消除 Detached 等待期时钟回跳

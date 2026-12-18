@@ -608,6 +608,7 @@ fn t6_native_exact_session_loop_step_down_cooldown_res_scale_240_jump_and_auto_s
         supports_window_notifications: false,
         supports_window_file_drop: false,
         codec_choice_v1: Default::default(),
+        supports_clock_wrap: false,
     })
     .expect("encode ClientMediaCaps");
     ctx.dispatch_display_ctrl_msg(hevc_caps_msg);
@@ -975,6 +976,7 @@ fn t7_twenty_encoder_dropped_frames_do_not_trip_h264_breaker_and_signal_b_preser
         supports_window_notifications: false,
         supports_window_file_drop: false,
         codec_choice_v1: Default::default(),
+        supports_clock_wrap: false,
     })
     .expect("encode ClientMediaCaps");
     ctx.dispatch_display_ctrl_msg(hevc_caps_msg);

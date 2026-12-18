@@ -1,5 +1,6 @@
 mod auth_and_approval;
 mod capabilities_and_busy;
+mod clock_wrap;
 mod handshake_and_streaming;
 mod media_and_watchdog;
 mod passthrough_pacer_drop;

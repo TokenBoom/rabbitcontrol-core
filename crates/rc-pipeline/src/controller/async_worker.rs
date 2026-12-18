@@ -718,7 +718,7 @@ pub(super) fn spawn_decode_worker(
                     let now_us = read_clock(&clock_w, frame.received_ts.0).0;
                     let budget =
                         frame_decode_budget_us_for_resolution(cfg_w.resolution, frame.kind);
-                    let deadline = Timestamp(now_us.saturating_add(budget));
+                    let deadline = Timestamp(now_us.wrapping_add(budget));
                     let recoverable = recoverable_decode_errors_w.load(Ordering::Acquire);
                     last_submitted_meta = (frame.codec, Some(frame.seq), frame.conn_epoch);
 

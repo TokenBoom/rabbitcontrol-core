@@ -74,6 +74,7 @@ fn t09_codec_choice_ext_roundtrip_and_invalid_ext_does_not_break_base_msg() {
         supports_window_file_drop: false,
         supports_window_virtual_display: None,
         codec_choice_v1: CodecChoiceExtField::valid(host_ext.clone()),
+        supports_clock_wrap: false,
     };
 
     let wire = encode_display_ctrl(&msg).expect("encode");

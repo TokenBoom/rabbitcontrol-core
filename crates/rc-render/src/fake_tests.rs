@@ -178,3 +178,39 @@ fn fake_renderer_tracks_still_tile_apply_invalidate_and_clear() {
     };
     assert!(r.apply_still_tile(&bad_tile).is_err());
 }
+
+#[test]
+fn fake_renderer_wraps_clock_and_bounds_history() {
+    let mut r = FakeRenderer::new(FakeRendererConfig {
+        clock_start_us: u32::MAX - 500,
+        present_cost_us: 1_000,
+        ..FakeRendererConfig::default()
+    })
+    .expect("配置合法");
+    let frame = DecodedFrame {
+        texture: FrameTexture::Cpu(CpuFrame {
+            width: 4,
+            height: 4,
+            format: PixelFormat::Bgra8,
+            stride: 16,
+            data: vec![0; 64],
+        }),
+        decode_done_ts: Timestamp(0),
+        width: 4,
+        height: 4,
+    };
+    let ts = r.present(frame.clone()).expect("首帧上屏成功");
+    assert_eq!(
+        ts,
+        Timestamp(499),
+        "时钟应按模 2^32 回绕而非饱和在 u32::MAX"
+    );
+    for _ in 0..5000 {
+        r.present(frame.clone()).expect("长会话连续上屏成功");
+    }
+    assert!(
+        r.present_ts_history().len() <= 4096,
+        "历史记录必须有界，实际 {}",
+        r.present_ts_history().len()
+    );
+}
