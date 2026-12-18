@@ -12,6 +12,7 @@ mod desktop_unlock;
 mod display_and_session_state;
 mod display_refresh_and_bwe;
 mod file_in_queue_bounds;
+mod headless_virtual_display;
 mod hidpi_and_codec;
 mod hidpi_panel_cap;
 mod hw_caps_refresh;

@@ -312,6 +312,14 @@ impl SessionLoopCtx<'_> {
                     self.codec_negotiator.client_refinement_caps(),
                     effective_pref,
                 );
+                if self.host.is_initial_pipeline_pending()
+                    && !self.host.is_media_paused()
+                    && self.needs_headless_intercept_before_desktop_start()
+                    && self.intercept_deferred_desktop_start_for_headless()
+                {
+                    self.push_session_display_caps();
+                    return;
+                }
                 let rev_advanced = self.codec_choice.acked_decode_rev() > prev_decode_rev;
                 if !was_v1_activated || rev_advanced || self.host.is_initial_pipeline_pending() {
                     self.reconcile_v1_auto_codec_selection();
@@ -356,6 +364,24 @@ impl SessionLoopCtx<'_> {
                 return;
             }
             CodecChoiceRequestVerdict::Accept => {}
+        }
+
+        let headless_intercepted = self.host.is_initial_pipeline_pending()
+            && !self.host.is_media_paused()
+            && self.needs_headless_intercept_before_desktop_start()
+            && self.intercept_deferred_desktop_start_for_headless();
+        if headless_intercepted || !self.can_start_or_rebuild_desktop_pipeline() {
+            self.codec_choice.commit_op_result(
+                request_id,
+                mode,
+                codec,
+                self.host.active_codec(),
+                CodecOpOutcome::Rejected,
+                CodecRestrictionReason::InvalidRequest,
+                None,
+            );
+            self.push_session_display_caps();
+            return;
         }
 
         let Some(cur) = self.host.negotiated() else {

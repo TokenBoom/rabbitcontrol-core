@@ -694,12 +694,16 @@ pub(in crate::session_bridge) fn handle_display_ctrl_msg(
             login_window,
             username,
             supports_desktop_unlock,
+            no_display_output,
+            no_display_hint,
         } => Some(SessionUpdate::HostScreenState {
             locked,
             capture_suspended,
             login_window,
             username,
             supports_desktop_unlock,
+            no_display_output,
+            no_display_hint,
         }),
         DisplayControlMsg::MediaState { paused } => Some(SessionUpdate::MediaState { paused }),
         DisplayControlMsg::ToolPermissionsState {

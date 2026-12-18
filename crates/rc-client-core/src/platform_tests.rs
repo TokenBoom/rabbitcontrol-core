@@ -246,6 +246,14 @@ fn device_hardware_info_serde_and_default_hooks() {
     assert!(empty.is_empty());
     assert_eq!(DefaultHooks.device_hardware_info(), empty);
     assert_eq!(device_hardware_info(), empty);
+    assert_eq!(
+        DefaultHooks.virtual_display_capability(),
+        VirtualDisplayCapability::Unsupported
+    );
+    assert_eq!(
+        virtual_display_capability(),
+        VirtualDisplayCapability::Unsupported
+    );
 
     // 缺省字段与 null 值均可安全反序列化
     let from_empty_obj: DeviceHardwareInfo = serde_json::from_str("{}").unwrap();

@@ -134,7 +134,8 @@ impl SessionLoopCtx<'_> {
     /// - 若当前管线已存活、已处于最优格式且未从软编升级至硬编，零重建幂等返回（防止 ComputeBWE 降档被拉回）；
     /// - 重建前清空 `attempt_excluded`，对硬件初始化失败格式按其自身目标分辨率档位精准熔断。
     pub(super) fn reconcile_v1_auto_codec_selection(&mut self) {
-        if self.codec_choice.manual_lock().is_some()
+        if !self.can_start_or_rebuild_desktop_pipeline()
+            || self.codec_choice.manual_lock().is_some()
             || self.codec_negotiator.is_manual_pref()
             || self.host.is_media_paused()
         {

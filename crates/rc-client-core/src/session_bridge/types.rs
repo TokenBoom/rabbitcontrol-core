@@ -612,6 +612,11 @@ pub enum SessionUpdate {
         username: Option<String>,
         /// 被控端当前是否具备远程密码解锁物理桌面的平台能力。
         supports_desktop_unlock: bool,
+        /// 被控端当前是否无任何活动显示输出且无法自动创建虚拟屏。
+        no_display_output: bool,
+        /// `no_display_output == true` 时的可读原因与操作引导文案。
+        #[serde(skip_serializing_if = "Option::is_none")]
+        no_display_hint: Option<String>,
     },
     /// 当收到对端 `ByeReason::SessionSwitching` 时先推送 `SessionSwitching` 通知前端自动短延迟重连。
     SessionSwitching {

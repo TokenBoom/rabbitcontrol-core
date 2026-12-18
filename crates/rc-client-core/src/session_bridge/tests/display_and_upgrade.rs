@@ -270,6 +270,8 @@ fn handle_display_ctrl_msg_emits_host_screen_state_update() {
             login_window: false,
             username: Some("alice".to_string()),
             supports_desktop_unlock: true,
+            no_display_output: false,
+            no_display_hint: None,
         },
         &mut hud_w,
         &mut hud_h,
@@ -284,6 +286,35 @@ fn handle_display_ctrl_msg_emits_host_screen_state_update() {
             login_window: false,
             username: Some("alice".to_string()),
             supports_desktop_unlock: true,
+            no_display_output: false,
+            no_display_hint: None,
+        })
+    );
+    let headless_upd = handle_display_ctrl_msg(
+        DisplayControlMsg::HostScreenState {
+            locked: false,
+            capture_suspended: true,
+            login_window: false,
+            username: None,
+            supports_desktop_unlock: false,
+            no_display_output: true,
+            no_display_hint: Some("无显示输出".to_string()),
+        },
+        &mut hud_w,
+        &mut hud_h,
+        true,
+        &[],
+    );
+    assert_eq!(
+        headless_upd,
+        Some(SessionUpdate::HostScreenState {
+            locked: false,
+            capture_suspended: true,
+            login_window: false,
+            username: None,
+            supports_desktop_unlock: false,
+            no_display_output: true,
+            no_display_hint: Some("无显示输出".to_string()),
         })
     );
     assert_eq!(

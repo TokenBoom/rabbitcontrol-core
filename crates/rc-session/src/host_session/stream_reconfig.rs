@@ -97,6 +97,37 @@ impl HostSession {
         self.pending_initial_pipeline
     }
 
+    /// 在 [`SessionState::Streaming`] 且首条媒体管线尚未建立（`pending_initial_pipeline`）或
+    /// 纯工具暂停且无活跃管线（`media_paused && pipeline.is_none()`）时，将无头自动虚拟屏或
+    /// 恢复后的真实显示器边界同步写入 `cfg.caps` 与 `negotiated`，避免后续首建流仍沿用握手前
+    /// 旧尺寸或占位分辨率。
+    ///
+    /// 若会话非 `Streaming`、已有存活桌面管线、或入参退化（宽/高 < 2 或 `max_fps == 0`），
+    /// 不做任何修改并返回 `false`。
+    pub fn sync_pending_stream_bounds(&mut self, width: u32, height: u32, max_fps: u32) -> bool {
+        if self.state != SessionState::Streaming
+            || self.pipeline.is_some()
+            || (!self.pending_initial_pipeline && !self.media_paused)
+            || width < 2
+            || height < 2
+            || max_fps == 0
+        {
+            return false;
+        }
+        let even_w = width & !1;
+        let even_h = height & !1;
+        let clamped_fps = max_fps.clamp(1, 380);
+        self.cfg.caps.width = even_w;
+        self.cfg.caps.height = even_h;
+        self.cfg.caps.fps = clamped_fps;
+        if let Some(ref mut neg) = self.negotiated {
+            neg.width = even_w;
+            neg.height = even_h;
+            neg.fps = neg.fps.clamp(1, clamped_fps);
+        }
+        true
+    }
+
     /// 在延迟首次建流状态下按最终协商参数一次性启动初始媒体管线；
     /// 若初始管线已启动则返回当前 `negotiated` 参数（幂等）。
     pub fn start_initial_pipeline(

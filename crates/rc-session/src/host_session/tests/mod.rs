@@ -3,6 +3,7 @@ mod capabilities_and_busy;
 mod handshake_and_streaming;
 mod media_and_watchdog;
 mod passthrough_pacer_drop;
+mod pending_stream_bounds;
 mod reconnect_and_resume;
 
 pub(super) use super::handshake::clamp_params_with_aspect;

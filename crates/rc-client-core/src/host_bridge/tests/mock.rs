@@ -24,6 +24,9 @@ pub(in crate::host_bridge) struct TestHostPlatformMock {
         Arc<Mutex<Option<crate::platform::HostCursorSnapshot>>>,
     pub(in crate::host_bridge) host_mute_events: Arc<Mutex<Vec<String>>>,
     pub(in crate::host_bridge) screen_locked: Arc<AtomicBool>,
+    pub(in crate::host_bridge) virtual_display_capability:
+        Arc<Mutex<crate::platform::VirtualDisplayCapability>>,
+    pub(in crate::host_bridge) create_virtual_display_error: Arc<Mutex<Option<String>>>,
     pub(in crate::host_bridge) window_hooks:
         Option<Arc<dyn crate::window_platform::WindowPlatformHooks>>,
     pub(in crate::host_bridge) window_capture_factory:
@@ -61,6 +64,10 @@ impl TestHostPlatformMock {
             cursor_snapshot: Arc::new(Mutex::new(None)),
             host_mute_events: Arc::new(Mutex::new(Vec::new())),
             screen_locked: Arc::new(AtomicBool::new(false)),
+            virtual_display_capability: Arc::new(Mutex::new(
+                crate::platform::VirtualDisplayCapability::Unsupported,
+            )),
+            create_virtual_display_error: Arc::new(Mutex::new(None)),
             window_hooks: None,
             window_capture_factory: None,
         }
@@ -183,22 +190,55 @@ impl TestHostPlatformMock {
         height: u32,
         _hidpi: bool,
     ) -> Result<crate::platform::PlatformDisplayInfo, String> {
+        if let Some(err) = self
+            .create_virtual_display_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return Err(err);
+        }
         let id = self.next_virtual_id.fetch_add(1, Ordering::AcqRel);
+        let mut guard = self.displays.lock().unwrap_or_else(|e| e.into_inner());
+        let headless = guard.is_empty();
         let info = crate::platform::PlatformDisplayInfo {
             id,
             name: format!("Virtual {id}"),
             width,
             height,
-            origin_x: 2000.0,
+            origin_x: if headless { 0.0 } else { 2000.0 },
             origin_y: 0.0,
-            is_main: false,
+            is_main: headless,
             is_virtual: true,
         };
-        self.displays
+        guard.push(info.clone());
+        Ok(info)
+    }
+
+    pub(in crate::host_bridge) fn virtual_display_capability(
+        &self,
+    ) -> crate::platform::VirtualDisplayCapability {
+        self.virtual_display_capability
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(info.clone());
-        Ok(info)
+            .clone()
+    }
+
+    pub(in crate::host_bridge) fn set_virtual_display_capability(
+        &self,
+        cap: crate::platform::VirtualDisplayCapability,
+    ) {
+        *self
+            .virtual_display_capability
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = cap;
+    }
+
+    pub(in crate::host_bridge) fn set_create_virtual_display_error(&self, err: Option<String>) {
+        *self
+            .create_virtual_display_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = err;
     }
 
     pub(in crate::host_bridge) fn destroy_virtual_display(&self, display_id: u32) -> bool {

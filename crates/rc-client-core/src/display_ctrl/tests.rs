@@ -612,6 +612,8 @@ fn host_screen_state_roundtrips_and_unknown_variants_safely_ignored() {
         login_window: false,
         username: Some("yii".to_string()),
         supports_desktop_unlock: true,
+        no_display_output: false,
+        no_display_hint: None,
     };
     let encoded = encode_display_ctrl(&msg).expect("encode host_screen_state");
     let val: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
@@ -621,7 +623,23 @@ fn host_screen_state_roundtrips_and_unknown_variants_safely_ignored() {
     assert_eq!(val["login_window"], false);
     assert_eq!(val["username"], "yii");
     assert_eq!(val["supports_desktop_unlock"], true);
+    assert_eq!(val["no_display_output"], false);
+    assert!(val.get("no_display_hint").is_none());
     assert_eq!(decode_display_ctrl(&encoded), Some(msg));
+
+    // 无显示输出状态及提示文案往返编码一致。
+    let headless_msg = DisplayControlMsg::HostScreenState {
+        locked: false,
+        capture_suspended: true,
+        login_window: false,
+        username: None,
+        supports_desktop_unlock: false,
+        no_display_output: true,
+        no_display_hint: Some("被控端未检测到活动显示输出".to_string()),
+    };
+    let headless_encoded =
+        encode_display_ctrl(&headless_msg).expect("encode headless host_screen_state");
+    assert_eq!(decode_display_ctrl(&headless_encoded), Some(headless_msg));
 
     // Omitted fields default safely for forward/backward compatibility.
     let minimal = br#"{"kind":"host_screen_state"}"#;
@@ -633,6 +651,8 @@ fn host_screen_state_roundtrips_and_unknown_variants_safely_ignored() {
             login_window: false,
             username: None,
             supports_desktop_unlock: false,
+            no_display_output: false,
+            no_display_hint: None,
         })
     );
 

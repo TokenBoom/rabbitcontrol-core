@@ -5,6 +5,8 @@ mod detached;
 mod display_ctrl_features;
 mod display_ctrl_media;
 mod display_helpers;
+pub(in crate::host_bridge) mod headless_bg;
+pub(in crate::host_bridge) mod headless_display;
 mod hw_caps_refresh;
 mod io_pump;
 pub(super) mod stall_guard;
@@ -163,8 +165,14 @@ pub(super) struct SessionLoopCtx<'a> {
     pub(super) controller_tracking: Option<HostControllerTracking>,
     stall_watchdog: Option<SessionStallWatchdog>,
 
+    pub(super) headless_vdd_driver: headless_display::HeadlessVddAsyncDriver,
     pub(super) hw_cleanup: HostHardwareCleanupGuard,
     pub(super) active_display_id: Option<u32>,
+    pub(super) auto_headless_virtual_display_id: Option<u32>,
+    pub(super) headless_no_display_error: Option<headless_display::HeadlessDisplayFailure>,
+    pub(super) pending_headless_after_unlock: Option<bool>,
+    pub(super) last_headless_physical_check: Instant,
+    pub(super) last_headless_cap_reprobe: Instant,
     pub(super) virtual_display_hidpi: HashMap<u32, bool>,
     pub(super) shows_cursor: bool,
     pub(super) mouse_mode: HostMouseMode,
@@ -232,7 +240,7 @@ pub(super) struct SessionLoopCtx<'a> {
     pub(super) base_hevc_supported: bool,
     pub(super) last_hw_caps_rev: u64,
 
-    pub(super) last_reported_screen_state: Option<(bool, bool, bool)>,
+    pub(super) last_reported_screen_state: Option<(bool, bool, bool, bool)>,
     pub(super) last_screen_state_check: Instant,
     pub(super) mid_session_wake: MidSessionWakeDriver,
     pub(super) last_controller_meta_gen: u64,
@@ -477,8 +485,14 @@ impl<'a> SessionLoopCtx<'a> {
             switch_rt,
             controller_tracking,
             stall_watchdog,
+            headless_vdd_driver: headless_display::HeadlessVddAsyncDriver::new(),
             hw_cleanup,
             active_display_id: None,
+            auto_headless_virtual_display_id: None,
+            headless_no_display_error: None,
+            pending_headless_after_unlock: None,
+            last_headless_physical_check: Instant::now(),
+            last_headless_cap_reprobe: Instant::now(),
             virtual_display_hidpi: HashMap::new(),
             shows_cursor: false,
             mouse_mode: HostMouseMode::Smart,
@@ -571,6 +585,12 @@ impl<'a> SessionLoopCtx<'a> {
         };
         #[cfg(test)]
         super::tests::hooks::apply_overrides(&mut ctx, media_override, &mut init_locked);
+        // 延迟建流路径（is_initial_pipeline_pending）不在握手刚结束时同步挂屏，
+        // 统一推迟到确认需要桌面视频时（ClientMediaCaps / 120ms 宽限到期）异步执行，
+        // 避免纯工具（tools_only）误挂虚拟屏与阻塞工具通道首包冲刷。
+        if !ctx.host.is_initial_pipeline_pending() {
+            ctx.ensure_headless_virtual_display_if_needed(false, false);
+        }
         ctx.refresh_main_display_panel_snapshot();
         ctx.init_streaming_outbox(init_locked);
         ctx
@@ -597,17 +617,25 @@ impl<'a> SessionLoopCtx<'a> {
                 self.pending_display_tx.push_transient(disp_payload);
             }
         }
-        let init_screen_state = (initial_screen_locked, self.host.is_capture_suspended());
+        let (no_display_output, _) = self.headless_screen_state_override();
+        let init_screen_state = (
+            initial_screen_locked,
+            self.host.is_capture_suspended() || no_display_output,
+        );
         let login_window = self.prefer_hardware && crate::platform::is_login_window_session();
-        if init_screen_state.0 || init_screen_state.1 || login_window {
+        if init_screen_state.0 || init_screen_state.1 || login_window || no_display_output {
             if let Some(payload) =
                 self.encode_host_screen_state(init_screen_state.0, init_screen_state.1)
             {
                 self.pending_display_tx.set_screen_state(payload);
             }
         }
-        self.last_reported_screen_state =
-            Some((init_screen_state.0, init_screen_state.1, login_window));
+        self.last_reported_screen_state = Some((
+            init_screen_state.0,
+            init_screen_state.1,
+            login_window,
+            no_display_output,
+        ));
         let ver_msg = crate::updater::HostUpdateWorker::build_version_info_msg(
             self.host.authenticated_owner().is_some(),
         );
@@ -699,6 +727,11 @@ impl<'a> SessionLoopCtx<'a> {
         }
         stall_guard.mark_tools_in();
 
+        // 2.4) 无头异步建屏结果消费与无头等待态低频恢复巡检（有物理屏会话首行短路，零开销）。
+        if self.poll_headless_display() {
+            tools_busy = true;
+        }
+
         // 2.5) 接收后台唤醒结果并节流巡检被控端锁屏与采集挂起态（250ms），以及智能鼠标光标形状轮询（40ms）。
         self.poll_screen_state_and_wake();
         self.poll_cursor_shape();
@@ -716,6 +749,7 @@ impl<'a> SessionLoopCtx<'a> {
         if !self.host.is_media_paused()
             && !self.host.is_initial_pipeline_pending()
             && !self.host.has_pipeline()
+            && self.can_start_or_rebuild_desktop_pipeline()
             && !self
                 .codec_choice
                 .should_wait_unavailable_flush(self.pending_display_tx.has_pending_caps())
@@ -738,7 +772,10 @@ impl<'a> SessionLoopCtx<'a> {
 
         self.last_busy = r.busy || tools_busy || audio_busy;
         if !self.last_busy && self.host.state() == SessionState::Streaming {
-            let has_active_media = self.host.has_active_media();
+            let has_active_media = self.host.has_active_media()
+                && (self.host.has_pipeline()
+                    || self.can_start_or_rebuild_desktop_pipeline()
+                    || !self.window_mode.tracked_apps.is_empty());
             let other_pending = !self.pending_display_tx.is_empty()
                 || !self.pending_update_tx.is_empty()
                 || self.window_mode.has_pending_outbound();
@@ -768,6 +805,7 @@ impl<'a> SessionLoopCtx<'a> {
             }
         };
         log_step("finish_enter");
+        self.drain_headless_vdd_async();
 
         // 立刻中止任何在途后台路径升级/复探/TCP P2P 响应器（确保 takeover / ForceDisconnect / Detached <= 50ms 收敛）。
         if let Some(ref sw_rt) = self.switch_rt {

@@ -152,6 +152,25 @@ impl PreallocatedRenderSurface {
     }
 }
 
+/// 平台虚拟显示器后端当前就绪状态（供无头自动挂屏前快速判定，避免盲目触发创建或误报编码失败）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VirtualDisplayCapability {
+    /// 当前平台未声明支持虚拟显示器（或离线单元测试未注册平台钩子）。
+    Unsupported,
+    /// 虚拟显示器后端已就绪，可直接调用 [`create_virtual_display`]。
+    Ready,
+    /// 平台支持虚拟显示器，但前置驱动或系统组件未安装（如 Windows 未安装 Parsec VDD）。
+    DriverNotInstalled {
+        /// 人类可读原因与引导说明。
+        detail: String,
+    },
+    /// 平台支持虚拟显示器，但当前因锁屏、权限或守护服务异常暂时不可用。
+    Unavailable {
+        /// 人类可读原因。
+        detail: String,
+    },
+}
+
 /// 宿主主显示器的单个分辨率预设项。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlatformDisplayMode {
@@ -378,6 +397,13 @@ pub trait ClientPlatformHooks: Send + Sync {
     /// 枚举当前全部在线显示器（含物理屏与本进程创建的虚拟屏）。
     fn list_displays(&self) -> Vec<PlatformDisplayInfo> {
         Vec::new()
+    }
+
+    /// 查询当前平台虚拟显示器后端的就绪状态（供无头自动挂屏前快速判定）。
+    ///
+    /// 默认返回 [`VirtualDisplayCapability::Unsupported`]，以保证不支持虚拟屏的平台与离线单元测试零影响。
+    fn virtual_display_capability(&self) -> VirtualDisplayCapability {
+        VirtualDisplayCapability::Unsupported
     }
 
     /// 创建一个虚拟显示器，返回新显示器的完整描述。
@@ -809,6 +835,14 @@ pub fn list_displays() -> Vec<PlatformDisplayInfo> {
         .get()
         .map(|h| h.list_displays())
         .unwrap_or_default()
+}
+
+/// 查询当前平台虚拟显示器后端的就绪状态（未注册平台钩子时返回 `Unsupported`）。
+pub fn virtual_display_capability() -> VirtualDisplayCapability {
+    PLATFORM_HOOKS
+        .get()
+        .map(|h| h.virtual_display_capability())
+        .unwrap_or(VirtualDisplayCapability::Unsupported)
 }
 
 /// 创建一个新的虚拟显示器。

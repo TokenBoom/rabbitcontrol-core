@@ -253,6 +253,24 @@ impl SessionLoopCtx<'_> {
             });
             return;
         }
+        if let Some(ref failure) = self.headless_no_display_error {
+            self.emit_window_ctrl(&DisplayControlMsg::WindowOpenAppResp {
+                app_id,
+                ok: false,
+                error: Some(failure.message.clone()),
+                windows: Vec::new(),
+            });
+            return;
+        }
+        if self.is_headless_vdd_busy() {
+            self.emit_window_ctrl(&DisplayControlMsg::WindowOpenAppResp {
+                app_id,
+                ok: false,
+                error: Some("正在初始化虚拟显示器，请稍候重试".to_string()),
+                windows: Vec::new(),
+            });
+            return;
+        }
         let Some(hooks) = self.window_mode.hooks.as_ref().map(Arc::clone) else {
             self.emit_window_ctrl(&DisplayControlMsg::WindowOpenAppResp {
                 app_id,
@@ -914,41 +932,53 @@ impl SessionLoopCtx<'_> {
         if rescue_to_main || scheme == WindowDisplaySchemeMode::PhysicalScreen {
             self.rescue_and_schedule_window_vd_destroy();
         } else if scheme == WindowDisplaySchemeMode::VirtualDisplay {
-            match self.ensure_window_virtual_display() {
-                Ok(vdid) => {
-                    self.reconcile_virtual_display_supported_after_ensure();
-                    self.window_mode.display_scheme = WindowDisplaySchemeMode::VirtualDisplay;
-                    let mut migrated_ok_apps = std::collections::HashSet::new();
-                    if let Some(hooks) = self.window_mode.hooks.as_ref().map(Arc::clone) {
-                        for app_id in &self.window_mode.tracked_apps {
-                            if let Ok(moved) =
-                                hooks.move_app_windows_to_virtual_display(app_id, vdid)
-                            {
-                                if moved > 0 {
-                                    self.window_mode.migrated_to_virtual_display = true;
+            if let Some(ref failure) = self.headless_no_display_error {
+                self.window_mode.display_scheme = WindowDisplaySchemeMode::PhysicalScreen;
+                self.emit_window_ctrl(&DisplayControlMsg::VirtualDisplayError {
+                    message: failure.message.clone(),
+                });
+            } else if self.is_headless_vdd_busy() {
+                self.window_mode.display_scheme = WindowDisplaySchemeMode::PhysicalScreen;
+                self.emit_window_ctrl(&DisplayControlMsg::VirtualDisplayError {
+                    message: "正在初始化虚拟显示器，请稍候重试".to_string(),
+                });
+            } else {
+                match self.ensure_window_virtual_display() {
+                    Ok(vdid) => {
+                        self.reconcile_virtual_display_supported_after_ensure();
+                        self.window_mode.display_scheme = WindowDisplaySchemeMode::VirtualDisplay;
+                        let mut migrated_ok_apps = std::collections::HashSet::new();
+                        if let Some(hooks) = self.window_mode.hooks.as_ref().map(Arc::clone) {
+                            for app_id in &self.window_mode.tracked_apps {
+                                if let Ok(moved) =
+                                    hooks.move_app_windows_to_virtual_display(app_id, vdid)
+                                {
+                                    if moved > 0 {
+                                        self.window_mode.migrated_to_virtual_display = true;
+                                    }
+                                    migrated_ok_apps.insert(app_id.clone());
                                 }
-                                migrated_ok_apps.insert(app_id.clone());
                             }
                         }
+                        let existing_wids: Vec<u32> = self
+                            .window_mode
+                            .cached_topology
+                            .iter()
+                            .filter(|w| {
+                                w.state == WindowTopologyState::Normal
+                                    && matches!(w.kind, WindowKind::Main | WindowKind::Secondary)
+                                    && migrated_ok_apps.contains(&w.app_id)
+                            })
+                            .map(|w| w.window_id)
+                            .collect();
+                        for wid in existing_wids {
+                            self.window_mode.record_vd_migrate_attempted(wid);
+                        }
                     }
-                    let existing_wids: Vec<u32> = self
-                        .window_mode
-                        .cached_topology
-                        .iter()
-                        .filter(|w| {
-                            w.state == WindowTopologyState::Normal
-                                && matches!(w.kind, WindowKind::Main | WindowKind::Secondary)
-                                && migrated_ok_apps.contains(&w.app_id)
-                        })
-                        .map(|w| w.window_id)
-                        .collect();
-                    for wid in existing_wids {
-                        self.window_mode.record_vd_migrate_attempted(wid);
+                    Err(message) => {
+                        self.window_mode.display_scheme = WindowDisplaySchemeMode::PhysicalScreen;
+                        self.emit_window_ctrl(&DisplayControlMsg::VirtualDisplayError { message });
                     }
-                }
-                Err(message) => {
-                    self.window_mode.display_scheme = WindowDisplaySchemeMode::PhysicalScreen;
-                    self.emit_window_ctrl(&DisplayControlMsg::VirtualDisplayError { message });
                 }
             }
         }

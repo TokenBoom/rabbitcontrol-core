@@ -233,6 +233,7 @@ pub(in crate::host_bridge) fn apply_overrides(
         }
         ctx.hw_cleanup.prefer_hardware = true;
         ctx.hw_cleanup.test_platform = Some(tp.clone());
+        ctx.headless_vdd_driver.set_test_platform(Some(tp.clone()));
         ctx.display_mode_session.test_platform = Some(tp.clone());
         if tp.refinement_supported && !ctx.host_refinement_supported {
             ctx.host_refinement_supported = true;
@@ -464,6 +465,15 @@ pub(in crate::host_bridge) fn fill_create_virtual_display(
 ) {
     if let Some(ref tp) = ctx.test_state.test_platform {
         *out = Some(tp.create_virtual_display(w, h, hidpi));
+    }
+}
+
+pub(in crate::host_bridge) fn fill_virtual_display_capability(
+    ctx: &SessionLoopCtx<'_>,
+    out: &mut Option<crate::platform::VirtualDisplayCapability>,
+) {
+    if let Some(ref tp) = ctx.test_state.test_platform {
+        *out = Some(tp.virtual_display_capability());
     }
 }
 

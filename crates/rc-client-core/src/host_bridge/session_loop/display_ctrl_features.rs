@@ -268,12 +268,15 @@ impl SessionLoopCtx<'_> {
             && self.prefer_hardware
             && !login_window
             && crate::platform::supports_desktop_unlock();
+        let (no_display_output, no_display_hint) = self.headless_screen_state_override();
         display_ctrl::encode_display_ctrl(&DisplayControlMsg::HostScreenState {
             locked,
-            capture_suspended,
+            capture_suspended: capture_suspended || no_display_output,
             login_window,
             username,
             supports_desktop_unlock,
+            no_display_output,
+            no_display_hint,
         })
     }
 
@@ -302,7 +305,10 @@ impl SessionLoopCtx<'_> {
                     crate::platform::clear_privacy_curtain();
                 }
                 self.hw_cleanup.privacy_active = false;
-                if !self.host.is_media_paused() {
+                if !self.host.is_media_paused()
+                    && !self.host.is_initial_pipeline_pending()
+                    && self.can_start_or_rebuild_desktop_pipeline()
+                {
                     if let Some(cur) = self.host.negotiated() {
                         let prev_codec = self.host.active_codec();
                         self.heartbeat_watchdog();
@@ -374,9 +380,12 @@ impl SessionLoopCtx<'_> {
             match curtain_res {
                 Ok(()) => {
                     self.hw_cleanup.privacy_active = true;
-                    // 重建 SCK 流使 SCContentFilter 立即排除新创建的幕布窗口（纯窗口/暂停桌面态跳过全屏流重建）。
+                    // 重建 SCK 流使 SCContentFilter 立即排除新创建的幕布窗口（纯窗口/暂停桌面/延迟首建待定态跳过全屏流重建）。
                     let mut reconfig_ok = true;
-                    if !self.host.is_media_paused() {
+                    if !self.host.is_media_paused()
+                        && !self.host.is_initial_pipeline_pending()
+                        && self.can_start_or_rebuild_desktop_pipeline()
+                    {
                         if let Some(cur) = self.host.negotiated() {
                             let prev_codec = self.host.active_codec();
                             self.heartbeat_watchdog();
@@ -547,7 +556,11 @@ impl SessionLoopCtx<'_> {
             self.shows_cursor = want_cursor;
             self.host
                 .set_capture_options(self.active_display_id, self.shows_cursor);
-            if let Some(cur) = self.host.negotiated() {
+            if let Some(cur) = (!self.host.is_initial_pipeline_pending()
+                && self.can_start_or_rebuild_desktop_pipeline())
+            .then(|| self.host.negotiated())
+            .flatten()
+            {
                 let prev_codec = self.host.active_codec();
                 self.heartbeat_watchdog();
                 let reconfig_res = if self.codec_choice.is_v1_activated() {
@@ -636,7 +649,7 @@ impl SessionLoopCtx<'_> {
         }
     }
 
-    fn apply_display_switch_tx(&mut self, tx: DisplaySwitchTx) {
+    fn apply_display_switch_tx(&mut self, tx: DisplaySwitchTx) -> bool {
         let prev_active = self.active_display_id;
         let prev_native = self.session_native_res;
         let prev_max = self.session_max_res;
@@ -765,7 +778,7 @@ impl SessionLoopCtx<'_> {
                     self.pending_display_tx.push_transient(ep);
                 }
             }
-            return;
+            return false;
         }
         if reconfig_res.is_err() {
             self.commit_v1_unavailable_if_pipeline_lost(
@@ -808,6 +821,7 @@ impl SessionLoopCtx<'_> {
             self.still_refine.on_stream_reset(n.width, n.height);
         }
         self.push_session_display_caps();
+        true
     }
 
     fn handle_switch_display(&mut self, display_id: u32) {
@@ -816,14 +830,15 @@ impl SessionLoopCtx<'_> {
         }
         let displays = self.list_session_displays();
         if let Some(target) = displays.iter().find(|d| d.id == display_id) {
-            let next_active = if target.is_main {
+            let is_physical_main = target.is_main && !target.is_virtual;
+            let next_active = if is_physical_main {
                 None
             } else {
                 Some(target.id)
             };
             let next_max_fps = self.query_display_max_fps(next_active);
             let disp_res = Resolution::new(target.width, target.height).to_even();
-            let (next_max, next_auto_hidpi, next_display_hidpi) = if target.is_main {
+            let (next_max, next_auto_hidpi, next_display_hidpi) = if is_physical_main {
                 #[allow(unused_mut)]
                 let mut bounds_ov = None;
                 #[cfg(test)]
@@ -889,7 +904,8 @@ impl SessionLoopCtx<'_> {
             } else {
                 None
             };
-            self.apply_display_switch_tx(DisplaySwitchTx {
+            let was_initial_pending = self.host.is_initial_pipeline_pending();
+            let switched = self.apply_display_switch_tx(DisplaySwitchTx {
                 next_active,
                 next_max_fps,
                 disp_res,
@@ -915,6 +931,9 @@ impl SessionLoopCtx<'_> {
                     emit_virtual_display_error: false,
                 },
             });
+            if switched {
+                self.clear_headless_error_after_manual_display_ready(was_initial_pending);
+            }
         }
         if let Some(dp) = self.encode_displays_state(self.active_display_id) {
             self.pending_display_tx.push_transient(dp);
@@ -922,13 +941,18 @@ impl SessionLoopCtx<'_> {
     }
 
     fn handle_create_virtual_display(&mut self, width: u32, height: u32, hidpi: bool) {
-        if !self.hw_display_ops_active {
+        if !self.hw_display_ops_active || self.is_headless_vdd_busy() {
+            let msg = if self.is_headless_vdd_busy() {
+                "正在初始化虚拟显示器，请稍候重试"
+            } else {
+                "当前会话未启用硬件视频管线，无法创建虚拟屏"
+            };
             if let Some(ep) =
                 display_ctrl::encode_display_ctrl(&DisplayControlMsg::VirtualDisplayError {
-                    message: "当前会话未启用硬件视频管线，无法创建虚拟屏".to_string(),
+                    message: msg.to_string(),
                 })
             {
-                self.pending_display_tx.push_transient(ep);
+                self.pending_display_tx.push_response(ep);
             }
             return;
         }
@@ -991,7 +1015,8 @@ impl SessionLoopCtx<'_> {
                 };
                 let next_display_hidpi =
                     hidpi && next_max.width > vres.width && next_max.height > vres.height;
-                self.apply_display_switch_tx(DisplaySwitchTx {
+                let was_initial_pending = self.host.is_initial_pipeline_pending();
+                let switched = self.apply_display_switch_tx(DisplaySwitchTx {
                     next_active: Some(resolved.id),
                     next_max_fps,
                     disp_res: vres,
@@ -1013,6 +1038,9 @@ impl SessionLoopCtx<'_> {
                         emit_virtual_display_error: true,
                     },
                 });
+                if switched {
+                    self.clear_headless_error_after_manual_display_ready(was_initial_pending);
+                }
                 if let Some(dp) = self.encode_displays_state(self.active_display_id) {
                     self.pending_display_tx.push_transient(dp);
                 }
@@ -1030,7 +1058,20 @@ impl SessionLoopCtx<'_> {
     }
 
     fn handle_remove_virtual_display(&mut self, display_id: u32) {
-        let was_active = self.active_display_id == Some(display_id);
+        let pre_displays = self.list_session_displays();
+        if pre_displays.len() <= 1 && pre_displays.iter().any(|d| d.id == display_id) {
+            if let Some(ep) =
+                display_ctrl::encode_display_ctrl(&DisplayControlMsg::VirtualDisplayError {
+                    message: "被控端当前无其他可用显示器，无法移除最后一块虚拟显示屏".to_string(),
+                })
+            {
+                self.pending_display_tx.push_response(ep);
+            }
+            return;
+        }
+        let was_active = self.active_display_id == Some(display_id)
+            || (self.active_display_id.is_none()
+                && self.session_main_display_id == Some(display_id));
         let was_window_vd = self.window_mode.window_virtual_display_id == Some(display_id);
         let was_pending_window_vd = self
             .window_mode
@@ -1086,6 +1127,9 @@ impl SessionLoopCtx<'_> {
             self.window_mode.pending_vd_destroy = None;
         }
         if removed {
+            if self.auto_headless_virtual_display_id == Some(display_id) {
+                self.auto_headless_virtual_display_id = None;
+            }
             self.virtual_display_hidpi.remove(&display_id);
             self.audio_mgr
                 .reset_backoff_for_display_change(Instant::now());
@@ -1093,57 +1137,101 @@ impl SessionLoopCtx<'_> {
                 self.hw_cleanup.virtual_display_count.saturating_sub(1);
         }
         if removed && was_active {
-            let next_max_fps = self.query_display_max_fps(None);
-            #[allow(unused_mut)]
-            let mut rm_ov = None;
-            #[cfg(test)]
-            super::super::tests::hooks::fill_remove_vd_main_bounds(self, &mut rm_ov);
-            let ((main_native, main_max), next_auto_hidpi) = rm_ov.unwrap_or_else(|| {
-                (
-                    compute_host_display_bounds(
-                        self.host,
-                        self.prefer_hardware,
-                        self.hardware_video_active,
+            let remaining = self.list_session_displays();
+            if let Some(rem_vd) = remaining
+                .first()
+                .filter(|_| !remaining.iter().any(|d| !d.is_virtual))
+                .cloned()
+            {
+                let vres = Resolution::new(rem_vd.width, rem_vd.height).to_even();
+                let vd_hi = self
+                    .virtual_display_hidpi
+                    .get(&rem_vd.id)
+                    .copied()
+                    .unwrap_or(false);
+                let next_max = if vd_hi {
+                    Resolution::new(
+                        vres.width
+                            .saturating_mul(2)
+                            .min(display_ctrl::MAX_STREAM_WIDTH),
+                        vres.height
+                            .saturating_mul(2)
+                            .min(display_ctrl::MAX_STREAM_HEIGHT),
+                    )
+                } else {
+                    vres
+                };
+                self.apply_display_switch_tx(DisplaySwitchTx {
+                    next_active: Some(rem_vd.id),
+                    next_max_fps: self.query_display_max_fps(Some(rem_vd.id)),
+                    disp_res: vres,
+                    next_max,
+                    next_auto_hidpi: false,
+                    next_display_hidpi: vd_hi && next_max.width > vres.width,
+                    next_native_panel: None,
+                    main_display_id: MainDisplayIdUpdate::Set(rem_vd.is_main.then_some(rem_vd.id)),
+                    injector_bounds: (
+                        rem_vd.origin_x,
+                        rem_vd.origin_y,
+                        rem_vd.width,
+                        rem_vd.height,
                     ),
-                    self.prefer_hardware && self.hardware_video_active,
-                )
-            });
-            let next_display_hidpi = next_auto_hidpi
-                && main_max.width > main_native.width
-                && main_max.height > main_native.height;
-            let (main_id, main_origin) = self
-                .list_session_displays()
-                .into_iter()
-                .find(|d| d.is_main)
-                .map(|d| (Some(d.id), (d.origin_x, d.origin_y)))
-                .unwrap_or((None, (0.0, 0.0)));
-            // 先写回主屏 ID，确保 main_id == None 时 display_native_resolution_for 不回落查询旧主屏。
-            self.session_main_display_id = main_id;
-            let next_native_panel = if next_auto_hidpi {
-                self.display_native_resolution_for(main_id)
+                    use_main_presets: false,
+                    reset_audio_backoff: false,
+                    heartbeat_after_reconfigure: true,
+                    failure_policy: DisplaySwitchFailurePolicy::NoRollback,
+                });
             } else {
-                None
-            };
-            self.apply_display_switch_tx(DisplaySwitchTx {
-                next_active: None,
-                next_max_fps,
-                disp_res: main_native,
-                next_max: main_max,
-                next_auto_hidpi,
-                next_display_hidpi,
-                next_native_panel,
-                main_display_id: MainDisplayIdUpdate::Keep,
-                injector_bounds: (
-                    main_origin.0,
-                    main_origin.1,
-                    main_native.width,
-                    main_native.height,
-                ),
-                use_main_presets: true,
-                reset_audio_backoff: false,
-                heartbeat_after_reconfigure: true,
-                failure_policy: DisplaySwitchFailurePolicy::NoRollback,
-            });
+                let next_max_fps = self.query_display_max_fps(None);
+                #[allow(unused_mut)]
+                let mut rm_ov = None;
+                #[cfg(test)]
+                super::super::tests::hooks::fill_remove_vd_main_bounds(self, &mut rm_ov);
+                let ((main_native, main_max), next_auto_hidpi) = rm_ov.unwrap_or_else(|| {
+                    (
+                        compute_host_display_bounds(
+                            self.host,
+                            self.prefer_hardware,
+                            self.hardware_video_active,
+                        ),
+                        self.prefer_hardware && self.hardware_video_active,
+                    )
+                });
+                let next_display_hidpi = next_auto_hidpi
+                    && main_max.width > main_native.width
+                    && main_max.height > main_native.height;
+                let (main_id, main_origin) = remaining
+                    .into_iter()
+                    .find(|d| d.is_main)
+                    .map(|d| (Some(d.id), (d.origin_x, d.origin_y)))
+                    .unwrap_or((None, (0.0, 0.0)));
+                self.session_main_display_id = main_id;
+                let next_native_panel = if next_auto_hidpi {
+                    self.display_native_resolution_for(main_id)
+                } else {
+                    None
+                };
+                self.apply_display_switch_tx(DisplaySwitchTx {
+                    next_active: None,
+                    next_max_fps,
+                    disp_res: main_native,
+                    next_max: main_max,
+                    next_auto_hidpi,
+                    next_display_hidpi,
+                    next_native_panel,
+                    main_display_id: MainDisplayIdUpdate::Keep,
+                    injector_bounds: (
+                        main_origin.0,
+                        main_origin.1,
+                        main_native.width,
+                        main_native.height,
+                    ),
+                    use_main_presets: true,
+                    reset_audio_backoff: false,
+                    heartbeat_after_reconfigure: true,
+                    failure_policy: DisplaySwitchFailurePolicy::NoRollback,
+                });
+            }
         }
         if let Some(dp) = self.encode_displays_state(self.active_display_id) {
             self.pending_display_tx.push_transient(dp);

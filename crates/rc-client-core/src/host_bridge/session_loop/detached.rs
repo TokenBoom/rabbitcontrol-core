@@ -181,6 +181,7 @@ impl SessionLoopCtx<'_> {
                 self.pending_display_tx.push_transient(dp);
             }
         }
+        self.replay_headless_state_if_needed();
         if self.update_worker.has_active_or_pending_relay() {
             self.pending_update_tx.clear();
             self.update_worker
@@ -191,7 +192,11 @@ impl SessionLoopCtx<'_> {
         );
         self.pending_update_tx
             .enqueue(&ver_msg, self.host.authenticated_owner().is_some());
-        let resumed_screen_state = (self.query_screen_locked(), self.host.is_capture_suspended());
+        let (no_display_output, _) = self.headless_screen_state_override();
+        let resumed_screen_state = (
+            self.query_screen_locked(),
+            self.host.is_capture_suspended() || no_display_output,
+        );
         if let Some(ref probe) = self.sys_probe {
             probe.sync_screen_locked(resumed_screen_state.0);
             probe.set_capture_suspended(resumed_screen_state.1);
@@ -206,8 +211,12 @@ impl SessionLoopCtx<'_> {
             self.pending_display_tx.set_screen_state(payload);
         }
         let login_window = self.prefer_hardware && crate::platform::is_login_window_session();
-        self.last_reported_screen_state =
-            Some((resumed_screen_state.0, resumed_screen_state.1, login_window));
+        self.last_reported_screen_state = Some((
+            resumed_screen_state.0,
+            resumed_screen_state.1,
+            login_window,
+            no_display_output,
+        ));
         self.last_screen_state_check = Instant::now();
         self.current_tool_perms = compute_effective_tool_permissions(
             self.host.authenticated_owner().is_some(),
@@ -259,10 +268,19 @@ impl SessionLoopCtx<'_> {
         // `finalize_session` 已基于 `cfg.pipeline` 基线模板在主屏上启动新管线，
         // 仅当旧会话曾启用隐私幕布时需在清理幕布后重建一次 SCK 过滤器。
         let had_privacy_curtain = self.hw_cleanup.privacy_active;
+        let had_virtual_displays =
+            self.hw_cleanup.virtual_display_count > 0 || self.is_headless_vdd_busy();
+        self.drain_headless_vdd_async();
         // 严格有序退场回收：停全部窗口流 → 停应用音频 → 先救窗（+100ms）再毁虚拟屏与恢复整机静音 → 停监控器与拖放引擎。
         self.cleanup_and_reset_window_mode_on_replace();
         self.active_display_id = None;
+        self.auto_headless_virtual_display_id = None;
+        self.headless_no_display_error = None;
+        self.pending_headless_after_unlock = None;
         self.virtual_display_hidpi.clear();
+        if had_virtual_displays {
+            self.wait_until_virtual_displays_detached();
+        }
         self.shows_cursor = false;
         self.mouse_mode = HostMouseMode::Smart;
         self.last_cursor_visible = None;
@@ -351,19 +369,28 @@ impl SessionLoopCtx<'_> {
             && self.session_max_res.height > self.session_native_res.height;
         #[cfg(test)]
         super::super::tests::hooks::apply_detached_media_override(self);
+        if !self.host.is_initial_pipeline_pending() {
+            self.ensure_headless_virtual_display_if_needed(false, false);
+        }
         self.refresh_main_display_panel_snapshot();
-        self.initial_pipeline_deadline = self
+        self.initial_pipeline_deadline = (self.host.is_initial_pipeline_pending()
+            && self.can_start_or_rebuild_desktop_pipeline())
+        .then(|| Instant::now() + super::super::types::DEFERRED_INITIAL_PIPELINE_GRACE);
+        let effective_max_fps = self.host.caps().fps.max(1);
+        let exceeds_main_fps = self
             .host
-            .is_initial_pipeline_pending()
-            .then(|| Instant::now() + super::super::types::DEFERRED_INITIAL_PIPELINE_GRACE);
-        let exceeds_main_fps = self.host.negotiated().is_some_and(|c| c.fps > main_max_fps);
-        if (had_privacy_curtain || exceeds_main_fps) && !self.host.is_initial_pipeline_pending() {
+            .negotiated()
+            .is_some_and(|c| c.fps > effective_max_fps);
+        if (had_privacy_curtain || exceeds_main_fps)
+            && !self.host.is_initial_pipeline_pending()
+            && self.can_start_or_rebuild_desktop_pipeline()
+        {
             if let Some(cur) = self.host.negotiated() {
                 self.heartbeat_watchdog();
                 let _ = self.host.force_reconfigure_stream(
                     cur.width,
                     cur.height,
-                    Some(cur.fps.min(main_max_fps)),
+                    Some(cur.fps.min(effective_max_fps)),
                     Some(self.session_max_res),
                     None,
                 );
@@ -398,7 +425,11 @@ impl SessionLoopCtx<'_> {
         } else {
             None
         };
-        let replaced_screen_state = (self.query_screen_locked(), self.host.is_capture_suspended());
+        let (no_display_output, _) = self.headless_screen_state_override();
+        let replaced_screen_state = (
+            self.query_screen_locked(),
+            self.host.is_capture_suspended() || no_display_output,
+        );
         if let Some(ref probe) = self.sys_probe {
             probe.sync_screen_locked(replaced_screen_state.0);
             probe.set_capture_suspended(replaced_screen_state.1);
@@ -410,6 +441,14 @@ impl SessionLoopCtx<'_> {
         {
             self.pending_display_tx.set_screen_state(payload);
         }
+        let replaced_login_window =
+            self.prefer_hardware && crate::platform::is_login_window_session();
+        self.last_reported_screen_state = Some((
+            replaced_screen_state.0,
+            replaced_screen_state.1,
+            replaced_login_window,
+            no_display_output,
+        ));
         if let Some(payload) = display_ctrl::encode_display_ctrl(&DisplayControlMsg::PrivacyState {
             mode: "off".to_string(),
             preset: "preset-1".to_string(),
@@ -432,12 +471,6 @@ impl SessionLoopCtx<'_> {
         {
             self.pending_display_tx.push_transient(payload);
         }
-        let login_window = self.prefer_hardware && crate::platform::is_login_window_session();
-        self.last_reported_screen_state = Some((
-            replaced_screen_state.0,
-            replaced_screen_state.1,
-            login_window,
-        ));
         self.last_screen_state_check = Instant::now();
         self.terminal_lock_gate = TerminalLockGate::new(replaced_screen_state.0);
         self.terminal_verify_driver = TerminalVerifyDriver::new();

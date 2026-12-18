@@ -65,6 +65,7 @@ impl SessionLoopCtx<'_> {
     /// 仅做一次无锁原子读；暂停态或首次建流宽限期跳过消费，待恢复桌面后再自然触发。
     pub(in crate::host_bridge) fn poll_hardware_caps_refresh(&mut self) {
         if !self.hardware_media_active
+            || !self.can_start_or_rebuild_desktop_pipeline()
             || self.host.is_initial_pipeline_pending()
             || self.host.is_media_paused()
         {

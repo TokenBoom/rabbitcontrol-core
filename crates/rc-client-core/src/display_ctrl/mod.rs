@@ -724,6 +724,12 @@ pub enum DisplayControlMsg {
         /// 被控端当前是否具备通过密码直接解锁物理桌面的平台能力（如 macOS 已授辅助功能权限）。
         #[serde(default)]
         supports_desktop_unlock: bool,
+        /// 被控端当前是否无任何活动显示输出且无法自动创建虚拟屏（显示器断电/断开且未装驱动等）。
+        #[serde(default)]
+        no_display_output: bool,
+        /// `no_display_output == true` 时附带的可读原因与操作引导文案。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        no_display_hint: Option<String>,
     },
     /// 控制端 → 被控端：请求暂停或恢复视频采集与编码（用于纯工具模式省电与降带宽）。
     SetMediaPaused {

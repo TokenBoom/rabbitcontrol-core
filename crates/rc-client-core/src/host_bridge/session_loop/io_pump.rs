@@ -495,7 +495,8 @@ impl SessionLoopCtx<'_> {
                         self.handle_set_privacy_mode(cfg.mode, cfg.preset, cfg.custom_image_base64);
                     }
                 }
-                let capture_suspended = self.host.is_capture_suspended();
+                let (no_display_output, _) = self.headless_screen_state_override();
+                let capture_suspended = self.host.is_capture_suspended() || no_display_output;
                 let login_window =
                     self.prefer_hardware && crate::platform::is_login_window_session();
                 if let Some(ref probe) = self.sys_probe {
@@ -506,8 +507,10 @@ impl SessionLoopCtx<'_> {
                 if let Some(payload) = self.encode_host_screen_state(false, capture_suspended) {
                     self.pending_display_tx.set_screen_state(payload);
                 }
-                self.last_reported_screen_state = Some((false, capture_suspended, login_window));
+                self.last_reported_screen_state =
+                    Some((false, capture_suspended, login_window, no_display_output));
                 self.last_screen_state_check = Instant::now();
+                let _ = self.on_desktop_unlocked_check_headless();
             }
         }
 
@@ -576,14 +579,22 @@ impl SessionLoopCtx<'_> {
             };
             (locked, login_win, asleep)
         };
+        let (no_display_output, _) = self.headless_screen_state_override();
+        let effective_suspended = capture_suspended || no_display_output;
         self.reconcile_window_mode_screen_lock(screen_locked);
-        let cur_state = (screen_locked, capture_suspended, login_window);
+        let cur_state = (
+            screen_locked,
+            effective_suspended,
+            login_window,
+            no_display_output,
+        );
         let should_emit = match self.last_reported_screen_state {
-            None => screen_locked || capture_suspended || login_window,
+            None => screen_locked || effective_suspended || login_window || no_display_output,
             Some(prev) => prev != cur_state,
         };
         if should_emit {
-            if let Some(payload) = self.encode_host_screen_state(screen_locked, capture_suspended) {
+            if let Some(payload) = self.encode_host_screen_state(screen_locked, effective_suspended)
+            {
                 self.pending_display_tx.set_screen_state(payload);
             }
         }

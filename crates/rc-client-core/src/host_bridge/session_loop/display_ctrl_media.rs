@@ -158,6 +158,10 @@ impl SessionLoopCtx<'_> {
     }
 
     pub(in crate::host_bridge) fn poll_deferred_set_stream_at(&mut self, now: Instant) -> bool {
+        if !self.can_start_or_rebuild_desktop_pipeline() {
+            self.deferred_set_stream = None;
+            return false;
+        }
         if self.deferred_set_stream.is_none() {
             return false;
         }
@@ -202,8 +206,20 @@ impl SessionLoopCtx<'_> {
         codec: Option<String>,
         now: Instant,
     ) {
+        if !self.can_start_or_rebuild_desktop_pipeline() {
+            self.deferred_set_stream = None;
+            self.push_session_display_caps();
+            return;
+        }
         if self.host.is_initial_pipeline_pending() {
             self.deferred_set_stream = None;
+            if !self.host.is_media_paused()
+                && self.needs_headless_intercept_before_desktop_start()
+                && self.intercept_deferred_desktop_start_for_headless()
+            {
+                self.push_session_display_caps();
+                return;
+            }
             self.apply_set_stream_now(width, height, fps, codec);
             return;
         }
@@ -531,6 +547,29 @@ impl SessionLoopCtx<'_> {
         self.sync_hw_caps_snapshot_if_updated();
         self.still_refine
             .on_client_media_caps(refinement_caps.as_ref(), pref);
+        if !self.can_start_or_rebuild_desktop_pipeline() {
+            self.codec_negotiator.sync_client_caps_metadata(
+                decode_caps,
+                refinement_caps,
+                pref,
+                supports_ext_codec_flags,
+            );
+            self.push_session_display_caps();
+            return;
+        }
+        if self.host.is_initial_pipeline_pending()
+            && self.needs_headless_intercept_before_desktop_start()
+            && self.intercept_deferred_desktop_start_for_headless()
+        {
+            self.codec_negotiator.sync_client_caps_metadata(
+                decode_caps,
+                refinement_caps,
+                pref,
+                supports_ext_codec_flags,
+            );
+            self.push_session_display_caps();
+            return;
+        }
         if let Some(cur) = self.host.negotiated() {
             let prev_codec = self.host.active_codec();
             let prev_dims = (cur.width, cur.height);
@@ -729,6 +768,10 @@ impl SessionLoopCtx<'_> {
             self.initial_pipeline_deadline = None;
             return;
         }
+        if !self.can_start_or_rebuild_desktop_pipeline() {
+            self.initial_pipeline_deadline = None;
+            return;
+        }
         let Some(deadline) = self.initial_pipeline_deadline else {
             return;
         };
@@ -736,6 +779,12 @@ impl SessionLoopCtx<'_> {
             return;
         }
         self.initial_pipeline_deadline = None;
+        if !self.host.is_media_paused()
+            && self.needs_headless_intercept_before_desktop_start()
+            && self.intercept_deferred_desktop_start_for_headless()
+        {
+            return;
+        }
         let Some(cur) = self.host.negotiated() else {
             return;
         };
@@ -785,7 +834,7 @@ impl SessionLoopCtx<'_> {
         generation: u64,
         reason: String,
     ) {
-        if self.codec_choice.is_v1_activated() {
+        if self.codec_choice.is_v1_activated() || !self.can_start_or_rebuild_desktop_pipeline() {
             return;
         }
         let (Some(failed_codec), Some(cur)) = (
@@ -889,7 +938,15 @@ impl SessionLoopCtx<'_> {
     }
 
     pub(super) fn handle_set_codec(&mut self, codec: String) {
-        if self.codec_choice.is_v1_activated() {
+        if self.codec_choice.is_v1_activated() || !self.can_start_or_rebuild_desktop_pipeline() {
+            self.push_session_display_caps();
+            return;
+        }
+        if self.host.is_initial_pipeline_pending()
+            && !self.host.is_media_paused()
+            && self.needs_headless_intercept_before_desktop_start()
+            && self.intercept_deferred_desktop_start_for_headless()
+        {
             self.push_session_display_caps();
             return;
         }
@@ -996,6 +1053,7 @@ impl SessionLoopCtx<'_> {
         let was_paused = self.host.is_media_paused();
         let was_initial_pending = self.host.is_initial_pipeline_pending();
         if paused {
+            self.cancel_headless_vdd_async();
             self.deferred_set_stream = None;
             self.still_refine.on_input_event();
             self.host.pause_media();
@@ -1013,6 +1071,20 @@ impl SessionLoopCtx<'_> {
                 self.pending_display_tx.push_transient(mp);
             }
         } else {
+            // 纯工具切回桌面时若当前仍无活动显示输出，走非阻塞异步无头建屏（不卡活跃终端/文件传输）。
+            if self.trigger_headless_virtual_display_async(true) {
+                return;
+            }
+            if !self.can_start_or_rebuild_desktop_pipeline() {
+                if let Some(mp) =
+                    display_ctrl::encode_display_ctrl(&DisplayControlMsg::MediaState {
+                        paused: true,
+                    })
+                {
+                    self.pending_display_tx.push_transient(mp);
+                }
+                return;
+            }
             let prev_codec = self.host.active_codec();
             let was_first_desktop_build =
                 was_initial_pending || (was_paused && !self.host.has_pipeline());
@@ -1061,8 +1133,11 @@ impl SessionLoopCtx<'_> {
                             self.pending_display_tx.push_transient(dp);
                         }
                     }
-                    let screen_state =
-                        (self.query_screen_locked(), self.host.is_capture_suspended());
+                    let (no_display_output, _) = self.headless_screen_state_override();
+                    let screen_state = (
+                        self.query_screen_locked(),
+                        self.host.is_capture_suspended() || no_display_output,
+                    );
                     if let Some(ref probe) = self.sys_probe {
                         probe.sync_screen_locked(screen_state.0);
                         probe.set_capture_suspended(screen_state.1);
@@ -1074,8 +1149,12 @@ impl SessionLoopCtx<'_> {
                     }
                     let login_window =
                         self.prefer_hardware && crate::platform::is_login_window_session();
-                    self.last_reported_screen_state =
-                        Some((screen_state.0, screen_state.1, login_window));
+                    self.last_reported_screen_state = Some((
+                        screen_state.0,
+                        screen_state.1,
+                        login_window,
+                        no_display_output,
+                    ));
                     self.last_screen_state_check = Instant::now();
                     self.sync_window_audio_and_mute();
                     self.audio_mgr.resume(&mut self.audio_silence_gate);
