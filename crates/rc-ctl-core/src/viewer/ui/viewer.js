@@ -12,6 +12,7 @@
   const statusTransport = document.getElementById("statusTransport");
   const statusFps = document.getElementById("statusFps");
   const stageWrap = document.getElementById("stageWrap");
+  const headlessBanner = document.getElementById("headlessBanner");
 
   const btnPause = document.getElementById("btnPause");
   const btnResume = document.getElementById("btnResume");
@@ -104,6 +105,15 @@
     btnRelease.hidden = !isTakeover;
     btnUnlock.hidden = isObserve || !snap.host_locked;
 
+    if (headlessBanner) {
+      if (snap.no_display_output) {
+        headlessBanner.textContent = snap.no_display_hint || "远端主机当前无显示器输出";
+        headlessBanner.hidden = false;
+      } else {
+        headlessBanner.hidden = true;
+      }
+    }
+
     if (snap.unlock_state !== "pending_user_input") {
       unlockDismissed = false;
     }
@@ -114,7 +124,11 @@
     } else if (snap.unlock_state === "verified") {
       unlockModal.hidden = true;
     } else if (snap.unlock_state && typeof snap.unlock_state === "object" && snap.unlock_state.failed) {
-      unlockErr.textContent = snap.unlock_state.failed;
+      let errText = snap.unlock_state.failed;
+      if (snap.unlock_retry_after_secs && snap.unlock_retry_after_secs > 0 && !String(errText).includes(String(snap.unlock_retry_after_secs))) {
+        errText = errText + "（请等待 " + snap.unlock_retry_after_secs + " 秒后重试）";
+      }
+      unlockErr.textContent = errText;
       unlockErr.hidden = false;
     }
 

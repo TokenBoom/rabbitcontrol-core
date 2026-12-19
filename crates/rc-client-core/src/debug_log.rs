@@ -39,7 +39,7 @@ static DEBUG_LOG_DIR_OVERRIDE: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new
 static WRITER_TX: OnceLock<SyncSender<(PathBuf, String)>> = OnceLock::new();
 
 /// P2P 建连、打洞、升级与回退的结构化根因分类码。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum P2pFailCause {
     /// 成功建立或完成目标阶段。
     Ok,

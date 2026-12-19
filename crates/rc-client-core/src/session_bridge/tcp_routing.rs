@@ -17,10 +17,11 @@ use crate::net_iface::{
 };
 use crate::p2p::P2pRole;
 use crate::relay_transport::SessionMtlsBundle;
-use crate::signal_client::{ConnectGrant, SignalClientHandle};
+use crate::signal_client::ConnectGrant;
 use crate::tcp_p2p::{self, TcpP2pCandidates, DEFAULT_TCP_MTLS_TIMEOUT, DEFAULT_TCP_PUNCH_TIMEOUT};
 
 use super::routing::TcpP2pDialResult;
+use super::signaling_proxy::SessionSignalingProxy;
 
 fn next_tcp_punch_nonce(is_track_b: bool) -> String {
     let mut bytes = [0u8; 8];
@@ -32,7 +33,7 @@ fn next_tcp_punch_nonce(is_track_b: bool) -> String {
 #[allow(clippy::too_many_arguments)]
 fn dial_tcp_p2p_client_with_probe(
     grant: &ConnectGrant,
-    sig: &SignalClientHandle,
+    sig: &dyn SessionSignalingProxy,
     bundle: &SessionMtlsBundle,
     outbound_iface: Option<&LocalInterface>,
     default_route_kind: Option<InterfaceKind>,
@@ -52,37 +53,21 @@ fn dial_tcp_p2p_client_with_probe(
     }
 
     let pub_addrs = probe.observed_tcp_addrs();
-    let lan_families =
-        crate::signal_client::UdpAddressFamilies::for_outbound_interface(outbound_iface);
-    let lan_tcp_addrs = sig.current_lan_addrs_for_port_families(probe.local_tcp_port, lan_families);
+    let lan_tcp_addrs = sig.local_lan_addrs_for_tcp_port(probe.local_tcp_port, outbound_iface);
 
-    let conn_gen = sig.signal_conn_gen();
     let attempt_nonce = next_tcp_punch_nonce(outbound_iface.is_some());
-    sig.send_tcp_punch_offer_with_nonce(
-        &grant.target_id,
-        &grant.session_id,
-        pub_addrs.clone(),
-        lan_tcp_addrs,
-        Some(&attempt_nonce),
-    )
-    .map_err(|e| (format!("发送 tcp_punch_offer 失败: {e}"), None))?;
-
     let coord_budget = TCP_COORD_TIMEOUT.min(rem_before_coord);
     let coord = sig
-        .wait_tcp_punch_coord_with_nonce(
+        .exchange_tcp_punch_coord(
+            &grant.target_id,
             &grant.session_id,
+            pub_addrs.clone(),
+            lan_tcp_addrs,
             Some(&attempt_nonce),
-            Some(conn_gen),
             coord_budget,
             cancel,
         )
-        .ok_or_else(|| {
-            if cancel.load(Ordering::Acquire) {
-                ("TCP P2P 协调已取消".to_string(), None)
-            } else {
-                ("等待服务端 tcp_punch_coord 超时".to_string(), None)
-            }
-        })?;
+        .map_err(|e| (e, None))?;
 
     let rem_for_punch = overall_deadline.saturating_duration_since(Instant::now());
     if rem_for_punch.is_zero() {
@@ -149,7 +134,7 @@ fn dial_tcp_p2p_client_with_probe(
 #[allow(clippy::too_many_arguments)]
 fn dial_tcp_p2p_client_once(
     grant: &ConnectGrant,
-    sig: &SignalClientHandle,
+    sig: &dyn SessionSignalingProxy,
     bundle: &SessionMtlsBundle,
     outbound_iface: Option<&LocalInterface>,
     default_route_kind: Option<InterfaceKind>,
@@ -237,7 +222,7 @@ where
 }
 
 fn probe_first_reachable_physical_tcp(
-    sig: &SignalClientHandle,
+    sig: &dyn SessionSignalingProxy,
     candidates: &[LocalInterface],
     probe_deadline: Instant,
     cancel: &AtomicBool,
@@ -394,7 +379,7 @@ where
 
 /// 按网卡策略执行 TCP P2P 外网探测选口（复用调用方已获取的接口快照，避免重复 `discover_interfaces()`）。
 pub(crate) fn probe_tcp_p2p_with_physical_policy_with_snapshot(
-    sig: &SignalClientHandle,
+    sig: &dyn SessionSignalingProxy,
     iface_snap: &InterfaceSnapshot,
     self_nat_type: Option<crate::nat::NatType>,
     proxy_active: bool,
@@ -413,7 +398,7 @@ pub(crate) fn probe_tcp_p2p_with_physical_policy_with_snapshot(
 
 /// 按实时接口快照与网卡策略执行 TCP P2P 外网探测选口（取消/超时或 `proxy_active == true` 时不调用 `discover_interfaces()`）。
 pub(crate) fn probe_tcp_p2p_with_physical_policy(
-    sig: &SignalClientHandle,
+    sig: &dyn SessionSignalingProxy,
     self_nat_type: Option<crate::nat::NatType>,
     proxy_active: bool,
     total_timeout: Duration,
@@ -450,7 +435,7 @@ pub(crate) fn probe_tcp_p2p_with_physical_policy(
 /// 控制端 Tier 2b TCP P2P 直连拨号（强制双向 mTLS，支持默认路由与物理网卡旁路 Track B 兜底）。
 pub(in crate::session_bridge) fn dial_tcp_p2p_client(
     grant: &ConnectGrant,
-    signal_client: Option<&SignalClientHandle>,
+    signaling: Option<&dyn SessionSignalingProxy>,
     peer_bundle: Option<&SessionMtlsBundle>,
     cancel: Arc<AtomicBool>,
     punch_timeout: Option<Duration>,
@@ -458,20 +443,24 @@ pub(in crate::session_bridge) fn dial_tcp_p2p_client(
     if cancel.load(Ordering::Acquire) {
         return Err(("TCP P2P 已取消".to_string(), None));
     }
-    if signal_client.is_none() {
+    let Some(sig) = signaling else {
         return Err(("缺少信令客户端，跳过 TCP P2P".to_string(), None));
-    }
+    };
     if peer_bundle.is_none() {
         return Err(("缺少 mTLS 设备证书，跳过 TCP P2P".to_string(), None));
     }
     if grant.target_id.trim().is_empty() || grant.session_id.trim().is_empty() {
         return Err(("缺少会话或目标设备标识，跳过 TCP P2P".to_string(), None));
     }
-    let iface_snap = discover_interfaces();
+    let iface_snap = if sig.is_proxy_active() {
+        InterfaceSnapshot::default()
+    } else {
+        discover_interfaces()
+    };
     dial_tcp_p2p_client_with_snapshot(
         grant,
         &iface_snap,
-        signal_client,
+        Some(sig),
         peer_bundle,
         cancel,
         punch_timeout,
@@ -481,7 +470,7 @@ pub(in crate::session_bridge) fn dial_tcp_p2p_client(
 pub(in crate::session_bridge) fn dial_tcp_p2p_client_with_snapshot(
     grant: &ConnectGrant,
     iface_snap: &InterfaceSnapshot,
-    signal_client: Option<&SignalClientHandle>,
+    signaling: Option<&dyn SessionSignalingProxy>,
     peer_bundle: Option<&SessionMtlsBundle>,
     cancel: Arc<AtomicBool>,
     punch_timeout: Option<Duration>,
@@ -493,7 +482,7 @@ pub(in crate::session_bridge) fn dial_tcp_p2p_client_with_snapshot(
     if cancel.load(Ordering::Acquire) {
         return Err(("TCP P2P 已取消".to_string(), None));
     }
-    let Some(sig) = signal_client else {
+    let Some(sig) = signaling else {
         return Err(("缺少信令客户端，跳过 TCP P2P".to_string(), None));
     };
     let Some(bundle) = peer_bundle else {
@@ -506,7 +495,11 @@ pub(in crate::session_bridge) fn dial_tcp_p2p_client_with_snapshot(
     let timeout = punch_timeout.unwrap_or(DEFAULT_TCP_PUNCH_TIMEOUT);
     let overall_deadline =
         Instant::now() + (timeout + Duration::from_secs(6)).min(TCP_P2P_OVERALL_CAP);
-    let bypass_candidates = physical_bypass_candidates(iface_snap, Some(grant.self_nat_type));
+    let bypass_candidates = if sig.is_proxy_active() {
+        Vec::new()
+    } else {
+        physical_bypass_candidates(iface_snap, Some(grant.self_nat_type))
+    };
     let is_fake_tun = iface_snap.default_route_kind == Some(InterfaceKind::ProxyFakeTun);
 
     // Fake-IP TUN 场景下默认路由会由本地代理栈 0ms 假建连（rcpt_bad 假阳性）并破坏源端口复用：

@@ -122,7 +122,7 @@ impl UdpAddressFamilies {
 /// - `families.supports_v6()` 时保留可用 IPv6 候选（含 GUA `2000::/3` 与 ULA `fc00::/7`，仍严格过滤 `fe80::/10` / 组播 / 非回环模式 `::1`）；
 /// - 顺序固定为「IPv4 LAN → GUA IPv6 → ULA IPv6」，并按双栈均衡配额截断至 `MAX_LAN_ADDRS (16)`，
 ///   既避免大量 IPv6 临时地址挤掉 IPv4 / Overlay VPN 候选，也避免触发服务端 `MAX_LAN_ADDRS` 拒收。
-pub(super) fn effective_lan_addrs(
+pub(crate) fn effective_lan_addrs(
     lan_addrs: &[String],
     local_udp_port: u16,
     families: UdpAddressFamilies,

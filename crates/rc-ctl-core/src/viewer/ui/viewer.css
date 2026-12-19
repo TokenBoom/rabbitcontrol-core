@@ -207,8 +207,22 @@ html, body {
   gap: 8px;
 }
 
+.modal-actions-reverse {
+  flex-direction: row-reverse;
+  justify-content: flex-start;
+}
+
 .modal-err {
   margin: 8px 0 0 0;
   color: #f87171;
   font-size: 12px;
+}
+
+.headless-banner {
+  padding: 6px 14px;
+  background: rgba(245, 158, 11, 0.16);
+  border-bottom: 1px solid rgba(245, 158, 11, 0.35);
+  color: #fbbf24;
+  font-size: 12px;
+  flex-shrink: 0;
 }

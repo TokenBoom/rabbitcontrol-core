@@ -30,18 +30,46 @@ pub fn run_cli(
     transport: Arc<dyn LocalIpcTransport>,
 ) -> ExitCode {
     let cli = Cli::parse();
+    ExitCode::from(run_parsed_cli(cli, hooks, transport))
+}
+
+/// 解析显式参数迭代器并执行 CLI，返回语义化退出码（供自动化测试复用）。
+pub fn run_cli_from<I, T>(
+    args: I,
+    hooks: Arc<dyn CtlPlatformHooks>,
+    transport: Arc<dyn LocalIpcTransport>,
+) -> u8
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    match Cli::try_parse_from(args) {
+        Ok(cli) => run_parsed_cli(cli, hooks, transport),
+        Err(_) => CtlErrorCode::InvalidArgs.exit_code(),
+    }
+}
+
+fn run_parsed_cli(
+    cli: Cli,
+    hooks: Arc<dyn CtlPlatformHooks>,
+    transport: Arc<dyn LocalIpcTransport>,
+) -> u8 {
     let config_dir = cli
         .config_dir
-        .or_else(|| std::env::var_os("RCCTL_CONFIG_DIR").map(PathBuf::from))
+        .or_else(|| {
+            std::env::var_os("RCCTL_CONFIG_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
         .unwrap_or_else(|| hooks.default_config_dir());
     let resp = execute_command(cli.command, &config_dir, hooks, transport);
     match resp {
-        CliOutcome::SilentOk => ExitCode::SUCCESS,
+        CliOutcome::SilentOk => 0,
         CliOutcome::Json(r) => {
             if let Ok(line) = serde_json::to_string(&r) {
                 println!("{line}");
             }
-            ExitCode::from(r.exit_code)
+            r.exit_code
         }
     }
 }
@@ -80,6 +108,9 @@ fn execute_command(
             credential,
             password_env,
             password_stdin,
+            unlock_credential,
+            unlock_password_env,
+            unlock_password_stdin,
         } => {
             let res = handle_setup(
                 config_dir,
@@ -90,7 +121,17 @@ fn execute_command(
                 credential,
                 password_env,
                 password_stdin,
+                unlock_credential,
+                unlock_password_env,
+                unlock_password_stdin,
             );
+            CliOutcome::Json(match res {
+                Ok(v) => IpcResponse::ok(v),
+                Err(e) => IpcResponse::err(e),
+            })
+        }
+        Command::Remove { alias } => {
+            let res = handle_remove_device(config_dir, hooks.as_ref(), alias);
             CliOutcome::Json(match res {
                 Ok(v) => IpcResponse::ok(v),
                 Err(e) => IpcResponse::err(e),
@@ -139,6 +180,9 @@ fn handle_setup(
     credential: String,
     password_env: Option<String>,
     password_stdin: bool,
+    unlock_credential: String,
+    unlock_password_env: Option<String>,
+    unlock_password_stdin: bool,
 ) -> Result<serde_json::Value, CtlError> {
     validate_alias(&alias)?;
     if target.trim().is_empty() {
@@ -156,25 +200,7 @@ fn handle_setup(
 
     let cred = match credential.as_str() {
         "account" => CredentialSource::AccountOrNone,
-        "keyring" => {
-            if password_stdin {
-                let mut pw = read_bounded_stdin(4096)?;
-                let trimmed = pw.trim_end_matches(['\r', '\n']).to_string();
-                pw.zeroize();
-                if trimmed.is_empty() {
-                    return Err(CtlError::new(
-                        CtlErrorCode::InvalidArgs,
-                        "从 stdin 读取的密码为空",
-                    ));
-                }
-                let set_res =
-                    hooks.credential_set(&alias, CredentialSlot::AccessPassword, &trimmed);
-                let mut clean = trimmed;
-                clean.zeroize();
-                set_res?;
-            }
-            CredentialSource::Keyring
-        }
+        "keyring" => CredentialSource::Keyring,
         "env" => {
             let env_var = password_env
                 .map(|s| s.trim().to_string())
@@ -196,13 +222,62 @@ fn handle_setup(
         }
     };
 
+    let unlock_cred = match unlock_credential.as_str() {
+        "prompt" => CredentialSource::Prompt,
+        "keyring" => CredentialSource::Keyring,
+        "env" => {
+            let env_var = unlock_password_env
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CtlError::new(
+                        CtlErrorCode::InvalidArgs,
+                        "--unlock-credential env 必须指定非空 --unlock-password-env <VAR_NAME>",
+                    )
+                })?;
+            CredentialSource::EnvVar { env_var }
+        }
+        other => {
+            return Err(CtlError::new(
+                CtlErrorCode::InvalidArgs,
+                format!("未知 unlock-credential 类型: {other}（支持 prompt/keyring/env）"),
+            ));
+        }
+    };
+
+    // 全部参数校验通过后再读取 stdin 并写入系统凭据库，杜绝非法参数残留脏凭据。
+    if matches!(cred, CredentialSource::Keyring) && password_stdin {
+        let mut pw = read_bounded_stdin(4096)?;
+        let trimmed = zeroize::Zeroizing::new(pw.trim_end_matches(['\r', '\n']).to_string());
+        pw.zeroize();
+        if trimmed.is_empty() {
+            return Err(CtlError::new(
+                CtlErrorCode::InvalidArgs,
+                "从 stdin 读取的密码为空",
+            ));
+        }
+        hooks.credential_set(&alias, CredentialSlot::AccessPassword, &trimmed)?;
+    }
+    if matches!(unlock_cred, CredentialSource::Keyring) && unlock_password_stdin {
+        let mut pw = read_bounded_stdin(4096)?;
+        let trimmed = zeroize::Zeroizing::new(pw.trim_end_matches(['\r', '\n']).to_string());
+        pw.zeroize();
+        if trimmed.is_empty() {
+            return Err(CtlError::new(
+                CtlErrorCode::InvalidArgs,
+                "从 stdin 读取的锁屏解锁密码为空",
+            ));
+        }
+        hooks.credential_set(&alias, CredentialSlot::UnlockPassword, &trimmed)?;
+    }
+
     let mut book = DeviceBook::load(config_dir)?;
     book.upsert(DeviceBookEntry {
         alias: alias.clone(),
         target: target.clone(),
         default_mode: mode.clone(),
         access_credential: cred,
-        unlock_credential: CredentialSource::Prompt,
+        unlock_credential: unlock_cred,
     })?;
     book.save(config_dir)?;
     Ok(serde_json::json!({
@@ -210,6 +285,30 @@ fn handle_setup(
         "alias": alias,
         "target": target,
         "mode": mode,
+        "unlock_credential": unlock_credential,
+    }))
+}
+
+fn handle_remove_device(
+    config_dir: &Path,
+    hooks: &dyn CtlPlatformHooks,
+    alias: String,
+) -> Result<serde_json::Value, CtlError> {
+    validate_alias(&alias)?;
+    let mut book = DeviceBook::load(config_dir)?;
+    let removed = book.remove(&alias);
+    if !removed {
+        return Err(CtlError::new(
+            CtlErrorCode::InvalidArgs,
+            format!("设备簿中不存在别名: {alias}"),
+        ));
+    }
+    book.save(config_dir)?;
+    let _ = hooks.credential_delete(&alias, CredentialSlot::AccessPassword);
+    let _ = hooks.credential_delete(&alias, CredentialSlot::UnlockPassword);
+    Ok(serde_json::json!({
+        "removed": true,
+        "alias": alias,
     }))
 }
 
@@ -543,7 +642,11 @@ fn build_daemon_request(cmd: Command) -> Result<DaemonRequest, CtlError> {
             }
         }
         Command::UnlockRequest { session_id } => Ok(DaemonRequest::UnlockRequest { session_id }),
-        Command::Setup { .. } | Command::Daemon { .. } | Command::Skill { .. } => unreachable!(),
+        Command::UnlockCancel { session_id } => Ok(DaemonRequest::UnlockCancel { session_id }),
+        Command::Setup { .. }
+        | Command::Remove { .. }
+        | Command::Daemon { .. }
+        | Command::Skill { .. } => unreachable!(),
     }
 }
 

@@ -70,7 +70,7 @@ pub struct ConnectOptions {
     /// 目标正在被他人控制时是否强制抢占接管（默认 `false`）。
     #[serde(default)]
     pub takeover: bool,
-    /// 是否优先启用真实硬件解码（默认 `true`；离线测试可设 `false`）。
+    /// 是否优先启用硬件视频解码（默认 `true`；`--no-hw` 设为 `false` 时走真实软件解码器而非 `FakeDecoder`）。
     #[serde(default = "default_true")]
     pub prefer_hardware: bool,
     /// 仅在本地交互网页授权时传入的临时密码（内存自动清零，CLI 参数严禁接收明文密码）。
@@ -425,26 +425,13 @@ impl MultiSessionPool {
             })),
         };
 
-        let cfg = UiSessionConfig {
-            connect_addr: grant_target.connect_addr,
-            password: password.map(|z| z.to_string()),
-            watch_only: !allow_control,
-            prefer_hardware: opts.prefer_hardware,
-            prefer_hardware_decode: opts.prefer_hardware,
-            clipboard_enabled: allow_control,
-            audio_enabled: false,
-            still_refinement_enabled: true,
-            codec_selection_pref: CodecSelectionPref::UltraLowLatency,
-            relay_grant: grant_target.relay_grant,
-            mtls_config: Some(grant_target.mtls_config),
-            owner_grant: grant_target.owner_grant,
-            owner_signer: grant_target.owner_signer,
-            lan_direct_addrs: grant_target.lan_direct_addrs,
-            target_device_id: Some(resolved_target.clone()),
-            self_device_id: grant_target.self_device_id,
-            self_device_name: grant_target.self_device_name,
-            ..UiSessionConfig::default()
-        };
+        let cfg = build_ui_session_config(
+            grant_target,
+            password.map(|z| z.to_string()),
+            allow_control,
+            opts.prefer_hardware,
+            resolved_target.clone(),
+        );
 
         let handle = match SessionHandle::try_spawn_with_overrides(cfg, None, Some(overrides)) {
             Ok(h) => h,
@@ -474,7 +461,11 @@ impl MultiSessionPool {
                 host_locked: false,
                 host_login_window: false,
                 supports_desktop_unlock: false,
+                no_display_output: false,
+                no_display_hint: None,
                 unlock_state: UnlockState::Idle,
+                unlock_invalid_password: false,
+                unlock_retry_after_secs: None,
                 agent_cursor_norm: None,
                 last_error: None,
                 last_idr_req_at: None,
@@ -484,6 +475,10 @@ impl MultiSessionPool {
             Condvar::new(),
         ));
 
+        let unlock_credential = book_entry
+            .as_ref()
+            .map(|e| e.unlock_credential.clone())
+            .unwrap_or(CredentialSource::Prompt);
         let pump_stop = Arc::new(AtomicBool::new(false));
         let managed = Arc::new(ManagedSession {
             session_id: sid.clone(),
@@ -497,7 +492,9 @@ impl MultiSessionPool {
             clipboard,
             udp_port_lease_id: Mutex::new(udp_lease),
             files_ls_lock: Mutex::new(()),
+            unlock_op_lock: Mutex::new(()),
             hooks: Arc::clone(&self.hooks),
+            unlock_credential,
             state,
             pump_stop,
             pump_thread: Mutex::new(None),
@@ -533,6 +530,16 @@ impl MultiSessionPool {
             sessions.insert(sid, managed);
         }
         Ok(snap)
+    }
+
+    /// 判断目标在本地设备簿中是否配置为交互式输入访问密码（`CredentialSource::Prompt`）。
+    #[must_use]
+    pub fn needs_prompt_password(&self, target: &str) -> bool {
+        let Ok(book) = DeviceBook::load(&self.config_dir) else {
+            return false;
+        };
+        book.resolve(target)
+            .is_some_and(|e| matches!(e.access_credential, CredentialSource::Prompt))
     }
 
     fn resolve_access_password(
@@ -595,6 +602,39 @@ impl MultiSessionPool {
             s.shutdown();
         }
         self.touch();
+    }
+}
+
+/// 构造无头会话池传给 `SessionHandle` 的 [`UiSessionConfig`]。
+///
+/// 保持 `prefer_hardware: true` 以确保进入真实平台媒体栈（而非落回无法解码真实码流的 `FakeDecoder`），
+/// 同时通过 `prefer_hardware_decode` 精确控制 `--no-hw`（`false` 时请求平台软件解码器）。
+pub fn build_ui_session_config(
+    grant_target: ResolvedConnectTarget,
+    password: Option<String>,
+    allow_control: bool,
+    prefer_hardware_decode: bool,
+    resolved_target: String,
+) -> UiSessionConfig {
+    UiSessionConfig {
+        connect_addr: grant_target.connect_addr,
+        password,
+        watch_only: !allow_control,
+        prefer_hardware: true,
+        prefer_hardware_decode,
+        clipboard_enabled: allow_control,
+        audio_enabled: false,
+        still_refinement_enabled: true,
+        codec_selection_pref: CodecSelectionPref::UltraLowLatency,
+        relay_grant: grant_target.relay_grant,
+        mtls_config: Some(grant_target.mtls_config),
+        owner_grant: grant_target.owner_grant,
+        owner_signer: grant_target.owner_signer,
+        lan_direct_addrs: grant_target.lan_direct_addrs,
+        target_device_id: Some(resolved_target),
+        self_device_id: grant_target.self_device_id,
+        self_device_name: grant_target.self_device_name,
+        ..UiSessionConfig::default()
     }
 }
 

@@ -713,6 +713,7 @@ pub(in crate::session_bridge) fn dial_p2p_dual_track_client(
     punch_timeout: Duration,
     signal_client: Option<&SignalClientHandle>,
     budget_override: Option<Arc<SharedPunchRateBudget>>,
+    proxy_active: bool,
 ) -> P2pDialResult {
     dial_p2p_dual_track(DualTrackUdpDialConfig {
         role: P2pRole::Client,
@@ -724,7 +725,7 @@ pub(in crate::session_bridge) fn dial_p2p_dual_track_client(
         quic_timeout: p2p::DEFAULT_QUIC_HANDSHAKE_TIMEOUT,
         signal_client,
         budget_override,
-        proxy_active: false,
+        proxy_active,
         pre_probed_track_b: PreProbedTrackB::NotProbed,
     })
 }

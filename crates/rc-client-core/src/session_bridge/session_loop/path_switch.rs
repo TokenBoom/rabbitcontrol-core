@@ -586,7 +586,7 @@ impl SessionLoopState<'_> {
         let init_addr = grant.relay_addr.clone();
         let init_tok = grant.relay_token.clone();
         let peer_b = prepare_peer_mtls_bundle(&self.cfg, grant);
-        let sig_opt = self.cfg.signal_client.clone();
+        let sig_opt = self.cfg.effective_signaling_proxy();
         let target_id_opt = self
             .cfg
             .target_device_id
@@ -688,6 +688,7 @@ impl SessionLoopState<'_> {
             self.cfg.target_device_id.clone().unwrap_or_default()
         };
         let sc_opt = self.cfg.signal_client.clone();
+        let sig_proxy_opt = self.cfg.effective_signaling_proxy();
         let encrypt_c = true;
         let proxy_active = self.proxy_active_runtime;
         let peer_bundle = prepare_peer_mtls_bundle(&self.cfg, grant);
@@ -702,7 +703,9 @@ impl SessionLoopState<'_> {
         let _ = thread::Builder::new()
             .name("rc-runtime-p2p-reprobe".to_string())
             .spawn(move || {
-                let signal_proxy_active = sc_opt.as_ref().is_some_and(|sc| sc.is_proxy_active());
+                let signal_proxy_active = sig_proxy_opt
+                    .as_ref()
+                    .is_some_and(|sig| sig.is_proxy_active());
                 let sc_snap = sc_opt
                     .as_ref()
                     .map(|sc| sc.snapshot_p2p_reprobe_info_with_iface());
@@ -804,9 +807,9 @@ impl SessionLoopState<'_> {
                 let mut tcp_outbound_iface: Option<LocalInterface> = None;
 
                 if want_tcp_probe && !disc_c.load(Ordering::Acquire) {
-                    if let Some(ref sc) = sc_opt {
+                    if let Some(ref sig) = sig_proxy_opt {
                         if let Ok(sel) = probe_tcp_p2p_with_physical_policy_with_snapshot(
-                            sc,
+                            sig.as_ref(),
                             &reprobe_iface_snap,
                             Some(self_nat_type),
                             effective_proxy_active,
@@ -826,13 +829,9 @@ impl SessionLoopState<'_> {
                                     self_tcp_addrs.push(pub_s);
                                 }
                             }
-                            let lan_families =
-                                crate::signal_client::UdpAddressFamilies::for_outbound_interface(
-                                    tcp_outbound_iface.as_ref(),
-                                );
-                            for lan in sc.current_lan_addrs_for_port_families(
+                            for lan in sig.local_lan_addrs_for_tcp_port(
                                 outcome.local_tcp_port,
-                                lan_families,
+                                tcp_outbound_iface.as_ref(),
                             ) {
                                 if !self_tcp_addrs.contains(&lan) {
                                     self_tcp_addrs.push(lan);

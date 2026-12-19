@@ -167,6 +167,46 @@ impl SignalClientHandle {
         }
     }
 
+    /// 原子执行「记录信令代际号 → 发送 `tcp_punch_offer` → 等待匹配 `(session_id, nonce)` 的 `tcp_punch_coord`」。
+    ///
+    /// 适用于控制端 Tier 2b TCP P2P 直连与后台服务/Agent 跨进程 IPC 代理单步调用，
+    /// 避免拆分两步时在 IPC 往返间隙丢失协调帧或因连接重连引发代际号错配。
+    #[allow(clippy::too_many_arguments)]
+    pub fn exchange_tcp_punch_coord(
+        &self,
+        target_id: &str,
+        session_id: &str,
+        public_tcp_addrs: Vec<String>,
+        lan_tcp_addrs: Vec<String>,
+        nonce: Option<&str>,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<TcpPunchCoordIncoming, String> {
+        if cancel.load(Ordering::Acquire) || self.shared.stop_flag.load(Ordering::Acquire) {
+            return Err("TCP P2P 协调已取消".to_string());
+        }
+        if timeout.is_zero() {
+            return Err("等待服务端 tcp_punch_coord 超时".to_string());
+        }
+        let conn_gen = self.signal_conn_gen();
+        self.send_tcp_punch_offer_with_nonce(
+            target_id,
+            session_id,
+            public_tcp_addrs,
+            lan_tcp_addrs,
+            nonce,
+        )
+        .map_err(|e| format!("发送 tcp_punch_offer 失败: {e}"))?;
+        self.wait_tcp_punch_coord_with_nonce(session_id, nonce, Some(conn_gen), timeout, cancel)
+            .ok_or_else(|| {
+                if cancel.load(Ordering::Acquire) {
+                    "TCP P2P 协调已取消".to_string()
+                } else {
+                    "等待服务端 tcp_punch_coord 超时".to_string()
+                }
+            })
+    }
+
     /// 非阻塞弹出指定 `session_id` 对应的未过期入站 `tcp_punch_request`（超出 `ttl` 或 20s 缓存上限则丢弃）。
     pub fn pop_tcp_punch_request_for_session(
         &self,

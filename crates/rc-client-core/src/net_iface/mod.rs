@@ -353,7 +353,7 @@ impl NetworkInterface {
 }
 
 /// 用于出向 UDP 套接字绑定（如物理网卡旁路 Track B）的轻量网卡句柄。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LocalInterface {
     /// 接口名称（Linux / Android `SO_BINDTODEVICE` 及日志标识使用）。
     pub name: String,

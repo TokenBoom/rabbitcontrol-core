@@ -398,7 +398,7 @@ pub struct TcpPunchRequestIncoming {
 }
 
 /// 服务端下发的双端匹配成功的 TCP P2P 打洞协调消息（含共享 HMAC 密钥与起跑延时）。
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TcpPunchCoordIncoming {
     /// 关联的会话标识。
     pub session_id: String,
@@ -417,6 +417,7 @@ pub struct TcpPunchCoordIncoming {
     /// 本轮打洞尝试的可选唯一标识（由服务端回显，与发起方 `nonce` 精确配对）。
     pub nonce: Option<String>,
     /// 本端收到该协调消息的本地单调时间戳（用于 TTL 过期清理）。
+    #[serde(skip, default = "Instant::now")]
     pub received_at: Instant,
 }
 

@@ -16,6 +16,8 @@ use crate::display_ctrl::{
 use crate::hud::HudSnapshot;
 use crate::relay_transport::SessionMtlsBundle;
 use crate::signal_client::{ConnectGrant, SignalClientHandle};
+
+use super::signaling_proxy::SessionSignalingProxy;
 use crate::ui_error::UiError;
 
 use super::clipboard_gate::ClipboardOutboundGate;
@@ -170,6 +172,9 @@ pub struct UiSessionConfig {
     /// 可选信令客户端句柄（供运行期 `P2P -> Relay` 降级在初始 60s `relay_token` 过期后向服务端申请新 `RelayReady`）。
     #[serde(skip)]
     pub signal_client: Option<Arc<SignalClientHandle>>,
+    /// 可选跨进程信令代理（后台服务/Agent 代理模式下 `signal_client == None` 时，用于 Tier 2b TCP P2P、运行期 Relay 续签与 `connect_cancel`）。
+    #[serde(skip)]
+    pub signaling_proxy: Option<Arc<dyn SessionSignalingProxy>>,
     /// 可选目标 9 位设备码（配合 `signal_client` 发起运行期 `request_relay`）。
     #[serde(skip)]
     pub target_device_id: Option<String>,
@@ -220,6 +225,7 @@ impl Default for UiSessionConfig {
             lan_direct_addr: None,
             lan_direct_addrs: Vec::new(),
             signal_client: None,
+            signaling_proxy: None,
             target_device_id: None,
             self_device_id: None,
             self_device_name: None,
@@ -237,6 +243,20 @@ impl UiSessionConfig {
         let mut cloned = self.clone();
         cloned.encrypt_connection = true;
         cloned
+    }
+
+    /// 是否具备可用信令通道（进程内 `signal_client` 或跨进程 `signaling_proxy` 任一存在）。
+    pub fn has_signaling_channel(&self) -> bool {
+        self.signal_client.is_some() || self.signaling_proxy.is_some()
+    }
+
+    /// 返回当前生效的信令代理（优先直连进程内 `signal_client`，否则回退到跨进程 `signaling_proxy`）。
+    pub(crate) fn effective_signaling_proxy(&self) -> Option<Arc<dyn SessionSignalingProxy>> {
+        if let Some(ref sc) = self.signal_client {
+            Some(Arc::clone(sc) as Arc<dyn SessionSignalingProxy>)
+        } else {
+            self.signaling_proxy.clone()
+        }
     }
 }
 
@@ -300,6 +320,7 @@ impl fmt::Debug for UiSessionConfig {
             .field("lan_direct_addr", &self.lan_direct_addr)
             .field("lan_direct_addrs", &self.lan_direct_addrs)
             .field("has_signal_client", &self.signal_client.is_some())
+            .field("has_signaling_proxy", &self.signaling_proxy.is_some())
             .field("target_device_id", &self.target_device_id)
             .field("self_device_id", &self.self_device_id)
             .field("self_device_name", &self.self_device_name)
@@ -549,6 +570,9 @@ pub enum SessionUpdate {
         /// 被控端当前生效视频编码器是否使用硬件加速（`true` = 硬编、`false` = 软编；旧版被控端未上报时为 `None`）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         encoder_hardware: Option<bool>,
+        /// 被控端静帧无损细化能力声明（含是否支持与是否具备真 RGB 采集；旧版被控端未上报时为 `None`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refinement_caps: Option<rc_pipeline::RefinementCapability>,
     },
     /// 被控端推送的当前桌面壁纸缩略图（`data:image/jpeg;base64,...` / `data:image/png;base64,...`）。
     Wallpaper {

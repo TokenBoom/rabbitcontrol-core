@@ -192,14 +192,47 @@ impl DaemonRuntime {
                 open_viewer,
                 prefer_hardware,
             } => {
-                let snap = self.pool.connect(ConnectOptions {
-                    target,
-                    mode,
+                let connect_res = self.pool.connect(ConnectOptions {
+                    target: target.clone(),
+                    mode: mode.clone(),
                     takeover,
                     prefer_hardware,
                     interactive_password: None,
                     explicit_mtls: None,
-                })?;
+                });
+                let snap = match connect_res {
+                    Ok(snap) => snap,
+                    Err(err)
+                        if err.code == CtlErrorCode::AuthRequired
+                            && self.pool.needs_prompt_password(&target) =>
+                    {
+                        if open_viewer && self.pool.hooks().has_local_gui() {
+                            let auth_url = self.viewer.issue_auth_prompt_url(
+                                target,
+                                mode,
+                                takeover,
+                                prefer_hardware,
+                            );
+                            match self.pool.hooks().open_browser(&auth_url) {
+                                Ok(()) => {
+                                    return Ok(serde_json::json!({
+                                        "auth_required": true,
+                                        "viewer_opened": true,
+                                        "message": "已在本地浏览器打开安全访问密码输入页，请用户在浏览器提交后通过 rcctl sessions 获取会话 ID",
+                                    }));
+                                }
+                                Err(_) => {
+                                    return Err(CtlError::new(
+                                        CtlErrorCode::AuthRequired,
+                                        "设备需要用户输入访问密码，但无法自动拉起本机默认浏览器",
+                                    ));
+                                }
+                            }
+                        }
+                        return Err(err);
+                    }
+                    Err(err) => return Err(err),
+                };
                 let mut viewer_opened = false;
                 let mut viewer_note: Option<String> = None;
                 if open_viewer {
@@ -451,6 +484,11 @@ impl DaemonRuntime {
             DaemonRequest::UnlockRequest { session_id } => {
                 let sess = self.pool.get_session(&session_id)?;
                 let snap = sess.request_unlock()?;
+                Ok(serde_json::json!({ "session": snap }))
+            }
+            DaemonRequest::UnlockCancel { session_id } => {
+                let sess = self.pool.get_session(&session_id)?;
+                let snap = sess.agent_cancel_unlock()?;
                 Ok(serde_json::json!({ "session": snap }))
             }
         }

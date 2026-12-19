@@ -22,6 +22,7 @@ use super::super::routing::{
     punch_timeout_for_mode, race_lan_and_p2p_with, DirectTierRaceError, DirectTierWinner,
     LAN_DIRECT_HANDSHAKE_TIMEOUT, P2P_DIRECT_HANDSHAKE_TIMEOUT,
 };
+use super::super::signaling_proxy::SessionSignalingProxy;
 use super::super::types::{ConnectPhase, SessionEnd, SessionUpdate};
 use super::relay_first::connect_relay_first_race;
 use super::{
@@ -51,11 +52,8 @@ fn resolve_proxy_active_for_relay(relay_addr: &str) -> Result<bool, SessionEnd> 
     }
 }
 
-fn notify_connect_cancel_once(
-    signal_client: Option<&crate::signal_client::SignalClientHandle>,
-    grant: &ConnectGrant,
-) {
-    let Some(sc) = signal_client else {
+fn notify_connect_cancel_once(signaling: Option<&dyn SessionSignalingProxy>, grant: &ConnectGrant) {
+    let Some(sc) = signaling else {
         return;
     };
     let sid = grant.session_id.trim();
@@ -76,7 +74,8 @@ pub(super) fn connect_signaling_session(
 ) -> Result<EstablishedSession, Result<SessionEnd, SessionEnd>> {
     let res = connect_signaling_session_inner(env, grant);
     if res.is_err() {
-        notify_connect_cancel_once(env.cfg.signal_client.as_deref(), grant);
+        let signaling = env.cfg.effective_signaling_proxy();
+        notify_connect_cancel_once(signaling.as_deref(), grant);
     }
     res
 }
@@ -160,7 +159,7 @@ fn connect_signaling_session_inner(
         let udp_blocked = grant.self_nat_type == NatType::UdpBlocked
             || grant.peer_nat_type == NatType::UdpBlocked;
         let has_udp_p2p = !udp_blocked && !p2p::parse_candidate_addrs(&p2p_candidates).is_empty();
-        let can_try_tcp_p2p = cfg.signal_client.is_some()
+        let can_try_tcp_p2p = cfg.has_signaling_channel()
             && peer_bundle.is_some()
             && !grant.target_id.trim().is_empty()
             && !grant.session_id.trim().is_empty();
@@ -396,6 +395,10 @@ fn connect_direct_tier_blocking(
     let effective_mode = env.effective_mode;
     let p2p_punch_timeout = punch_timeout_for_mode(effective_mode);
     let signal_client = cfg.signal_client.as_deref();
+    let signaling_proxy = cfg.effective_signaling_proxy();
+    let signaling_proxy_active = signaling_proxy
+        .as_deref()
+        .is_some_and(SessionSignalingProxy::is_proxy_active);
 
     let direct_t0 = Instant::now();
     let direct_winner: Option<DirectTierWinner> = if !udp_blocked && has_lan && has_udp_p2p {
@@ -413,6 +416,7 @@ fn connect_direct_tier_blocking(
                     p2p_punch_timeout,
                     signal_client,
                     None,
+                    signaling_proxy_active,
                 )
             },
         ) {
@@ -487,6 +491,7 @@ fn connect_direct_tier_blocking(
             p2p_punch_timeout,
             signal_client,
             None,
+            signaling_proxy_active,
         ) {
             Ok((transport, peer_cert_fingerprint)) => {
                 diag.record_stage("udp_p2p", "ok", elapsed_ms_since(direct_t0), None);
@@ -594,6 +599,7 @@ fn connect_direct_tier_blocking(
                         p2p_punch_timeout,
                         signal_client,
                         None,
+                        signaling_proxy_active,
                     ) {
                         Ok((transport, peer_cert_fingerprint)) => {
                             let p2p_path = SelectedRelayPath {
@@ -662,7 +668,7 @@ fn connect_direct_tier_blocking(
         let tcp_t0 = Instant::now();
         match dial_tcp_p2p_client(
             grant,
-            signal_client,
+            signaling_proxy.as_deref(),
             peer_bundle,
             Arc::clone(&env.disconnect_flag),
             None,

@@ -22,6 +22,7 @@ use super::super::routing::{
     race_lan_and_p2p_with, DirectTierRaceError, DirectTierWinner, LAN_DIRECT_HANDSHAKE_TIMEOUT,
     P2P_DIRECT_HANDSHAKE_TIMEOUT,
 };
+use super::super::signaling_proxy::SessionSignalingProxy;
 use super::super::types::{NetworkStageTiming, SessionEnd};
 use super::{
     dial_relay_transport, BgP2pUpgradeMsg, BgP2pUpgradeRx, ConnectEnv, ReadySignalingSession,
@@ -138,6 +139,7 @@ pub(super) fn connect_relay_first_race(
         cfg.connect_addr,
         grant,
         cfg.signal_client.clone(),
+        cfg.effective_signaling_proxy(),
         peer_bundle,
         lan_addrs,
         p2p_candidates,
@@ -261,6 +263,7 @@ fn spawn_direct_race_thread(
     connect_addr: SocketAddr,
     grant: &ConnectGrant,
     signal_client: Option<Arc<SignalClientHandle>>,
+    signaling_proxy: Option<Arc<dyn SessionSignalingProxy>>,
     peer_bundle: Option<&SessionMtlsBundle>,
     lan_addrs: &[SocketAddr],
     p2p_candidates: &P2pCandidates,
@@ -308,6 +311,9 @@ fn spawn_direct_race_thread(
             );
             let lan_kind = TransportPathKind::MtlsLan;
             let lan_label = "UDP LAN";
+            let signaling_proxy_active = signaling_proxy
+                .as_deref()
+                .is_some_and(SessionSignalingProxy::is_proxy_active);
 
             let mut accumulated_reasons: Vec<String> = Vec::new();
             let mut stages: Vec<NetworkStageTiming> = Vec::new();
@@ -358,6 +364,7 @@ fn spawn_direct_race_thread(
                                 bg_udp_punch_timeout,
                                 signal_client.as_deref(),
                                 None,
+                                signaling_proxy_active,
                             )
                         },
                     ) {
@@ -421,6 +428,7 @@ fn spawn_direct_race_thread(
                         bg_udp_punch_timeout,
                         signal_client.as_deref(),
                         None,
+                        signaling_proxy_active,
                     ) {
                         Ok((transport, peer_cert_fingerprint)) => Ok(PendingDirectTransport {
                             transport,
@@ -565,7 +573,7 @@ fn spawn_direct_race_thread(
                 let tcp_t0 = Instant::now();
                 match dial_tcp_p2p_client(
                     &grant_c,
-                    signal_client.as_deref(),
+                    signaling_proxy.as_deref(),
                     peer_bundle_c.as_ref(),
                     Arc::clone(&direct_cancel),
                     None,

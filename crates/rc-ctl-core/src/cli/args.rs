@@ -67,8 +67,22 @@ pub enum Command {
         #[arg(long)]
         password_env: Option<String>,
         /// 当 `--credential keyring` 时从 stdin 读取密码写入系统凭据库（防进入 shell 历史）。
-        #[arg(long)]
+        #[arg(long, conflicts_with = "unlock_password_stdin")]
         password_stdin: bool,
+        /// 锁屏解锁凭据来源（`prompt` / `keyring` / `env`，默认 `prompt`）。
+        #[arg(long, default_value = "prompt")]
+        unlock_credential: String,
+        /// 当 `--unlock-credential env` 时指定环境变量名（仅保存变量名，不保存密码值）。
+        #[arg(long)]
+        unlock_password_env: Option<String>,
+        /// 当 `--unlock-credential keyring` 时从 stdin 读取锁屏解锁密码写入系统凭据库。
+        #[arg(long, conflicts_with = "password_stdin")]
+        unlock_password_stdin: bool,
+    },
+    /// 从本地设备簿删除指定别名并清理关联的系统凭据槽位。
+    Remove {
+        /// 设备别名。
+        alias: String,
     },
     /// 自检本机守护状态、本机图形会话、解码器与桌面协同状态。
     Doctor,
@@ -367,6 +381,11 @@ pub enum Command {
     },
     /// 请求用户在本地监看页安全输入远端锁屏密码（密码绝不经由 Agent）。
     UnlockRequest {
+        /// 会话 ID。
+        session_id: String,
+    },
+    /// 取消进行中的远端锁屏解锁请求或验证。
+    UnlockCancel {
         /// 会话 ID。
         session_id: String,
     },

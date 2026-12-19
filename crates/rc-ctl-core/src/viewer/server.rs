@@ -20,6 +20,7 @@ use rc_input::{InputEvent, MouseButton};
 use crate::ipc::constant_time_eq;
 use crate::pool::{BroadcastVideoFrame, MultiSessionPool};
 
+use super::auth_prompt::{handle_auth_get, handle_auth_post, AuthPromptSpec, AuthPromptStore};
 use super::http::{
     extract_cookie, extract_query_param, is_safe_session_id, parse_http_request,
     session_cookie_name, validate_ws_upgrade_headers, write_http_response, HttpParseError,
@@ -59,6 +60,7 @@ pub struct LocalViewerServer {
     port: u16,
     pool: Arc<MultiSessionPool>,
     state: Arc<Mutex<ViewerState>>,
+    auth_prompts: Arc<Mutex<AuthPromptStore>>,
     active_ws_count: Arc<AtomicUsize>,
     active_conns: Arc<AtomicUsize>,
     active_handlers: Arc<(Mutex<usize>, Condvar)>,
@@ -87,6 +89,7 @@ impl LocalViewerServer {
             port,
             pool: Arc::clone(&pool),
             state: Arc::clone(&state),
+            auth_prompts: Arc::new(Mutex::new(AuthPromptStore::default())),
             active_ws_count,
             active_conns,
             active_handlers,
@@ -165,10 +168,36 @@ impl LocalViewerServer {
         format!("http://127.0.0.1:{}/launch/{nonce}", self.port)
     }
 
+    /// 为 `--credential prompt` 设备签发 120 秒一次性本地浏览器访问密码输入 URL。
+    #[must_use]
+    pub fn issue_auth_prompt_url(
+        &self,
+        target: String,
+        mode: Option<String>,
+        takeover: bool,
+        prefer_hardware: bool,
+    ) -> String {
+        let id = self
+            .auth_prompts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .create(AuthPromptSpec {
+                target,
+                mode,
+                takeover,
+                prefer_hardware,
+            });
+        format!("http://127.0.0.1:{}/auth/{id}", self.port)
+    }
+
     /// 优雅停止本地监看服务、卸载视频广播回调并等待活跃连接线程退出（上限 2 秒）。
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::Release);
         self.pool.set_video_broadcast_sink(None);
+        self.auth_prompts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         let subs: Vec<VideoQueue> = {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             g.auth.clear();
@@ -308,6 +337,38 @@ impl LocalViewerServer {
                 "text/plain; charset=utf-8",
                 &[],
                 b"invalid Host header",
+            );
+            return;
+        }
+        if let Some(prompt_id) = req.path.strip_prefix("/auth/") {
+            if req.method == "GET" {
+                handle_auth_get(&self.auth_prompts, self.port, &mut writer, prompt_id);
+                return;
+            }
+            if req.method == "POST" {
+                handle_auth_post(
+                    &self.auth_prompts,
+                    &self.pool,
+                    self.port,
+                    &mut reader,
+                    &mut writer,
+                    prompt_id,
+                    &req,
+                    |sid| {
+                        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let nonce = g.auth.issue_nonce(sid);
+                        format!("/launch/{nonce}")
+                    },
+                );
+                return;
+            }
+            let _ = write_http_response(
+                &mut writer,
+                self.port,
+                "405 Method Not Allowed",
+                "text/plain; charset=utf-8",
+                &[],
+                b"method not allowed",
             );
             return;
         }

@@ -36,27 +36,49 @@ pub(super) fn run_session_event_pump(session: Arc<ManagedSession>) {
                     locked,
                     login_window,
                     supports_desktop_unlock,
+                    no_display_output,
+                    no_display_hint,
                     ..
                 } => {
                     g.host_locked = locked;
                     g.host_login_window = login_window;
                     g.supports_desktop_unlock = supports_desktop_unlock;
+                    g.no_display_output = no_display_output;
+                    g.no_display_hint = no_display_hint;
                     if !locked && matches!(g.unlock_state, UnlockState::Verifying) {
                         g.unlock_state = UnlockState::Verified;
+                        g.unlock_invalid_password = false;
+                        g.unlock_retry_after_secs = None;
                     }
                 }
                 SessionUpdate::DesktopUnlockResult {
                     ok,
                     already_unlocked,
+                    invalid_password,
+                    retry_after_secs,
                     error,
                     ..
                 } => {
                     if ok || already_unlocked {
                         g.unlock_state = UnlockState::Verified;
                         g.host_locked = false;
-                    } else {
-                        g.unlock_state =
-                            UnlockState::Failed(error.unwrap_or_else(|| "解锁失败".to_string()));
+                        g.unlock_invalid_password = false;
+                        g.unlock_retry_after_secs = None;
+                    } else if matches!(g.unlock_state, UnlockState::Verifying) {
+                        g.unlock_invalid_password = invalid_password;
+                        g.unlock_retry_after_secs =
+                            (retry_after_secs > 0).then_some(retry_after_secs);
+                        let mut msg = error.unwrap_or_else(|| {
+                            if invalid_password {
+                                "密码错误，请重试".to_string()
+                            } else {
+                                "解锁失败".to_string()
+                            }
+                        });
+                        if retry_after_secs > 0 && !msg.contains(&retry_after_secs.to_string()) {
+                            msg.push_str(&format!("（请等待 {retry_after_secs} 秒后重试）"));
+                        }
+                        g.unlock_state = UnlockState::Failed(msg);
                     }
                 }
                 SessionUpdate::Reconnecting { reason, .. } => {

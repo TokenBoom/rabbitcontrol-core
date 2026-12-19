@@ -33,7 +33,7 @@ const PROBE_POLL_SLICE: Duration = Duration::from_millis(50);
 const PROBE_NONCE_BYTES: usize = 8;
 
 /// TCP 外网地址探测成功结果。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TcpProbeOutcome {
     /// 本端绑定 `SO_REUSEADDR` / Unix `SO_REUSEPORT` 套接字由 OS 分配的本地 TCP 端口。
     pub local_tcp_port: u16,
@@ -60,7 +60,7 @@ impl TcpProbeOutcome {
 }
 
 /// TCP 外网地址探测失败错误（携带结构化 [`P2pFailCause`]）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TcpProbeError {
     /// 结构化根因分类码。
     pub cause: P2pFailCause,

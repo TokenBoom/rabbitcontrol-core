@@ -10,15 +10,17 @@ use rc_client_core::display_ctrl::{DisplayControlMsg, DisplayDescriptor};
 use rc_client_core::session_bridge::{SessionHandle, SessionInputHandle};
 use rc_tools::{ConflictPolicy, FileEntry, TransferItem};
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::arbiter::{ControlArbiter, ControlState};
 use crate::clipboard::{AgentClipboardSlot, ClipboardPullResult};
 use crate::error::{CtlError, CtlErrorCode};
 use crate::frame_sink::{HeadlessFrameSink, ScreenshotCapture, DEFAULT_MAX_EDGE};
-use crate::hooks::CtlPlatformHooks;
+use crate::hooks::{CredentialSlot, CtlPlatformHooks};
 use crate::input_engine::{HeldInputLeaseTracker, IdempotencyCache};
 use crate::observation::{ObservationRecord, ObservationStore, PixelRect};
+
+use super::device_book::CredentialSource;
 
 /// 会话生命周期阶段（对外 JSON 展示）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,8 +104,20 @@ pub struct SessionStatusSnapshot {
     pub host_login_window: bool,
     /// 被控端是否支持远程桌面解锁。
     pub supports_desktop_unlock: bool,
+    /// 被控端是否处于无显示器输出状态（无头主机 / 显示器休眠）。
+    #[serde(default)]
+    pub no_display_output: bool,
+    /// 无显示器输出时的友好提示文案。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_display_hint: Option<String>,
     /// 解锁流程状态。
     pub unlock_state: UnlockState,
+    /// 最近一次解锁失败是否为密码错误。
+    #[serde(default)]
+    pub unlock_invalid_password: bool,
+    /// 被控端限流要求等待的重试秒数（如有）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unlock_retry_after_secs: Option<u32>,
     /// 持有的按键扫描码列表。
     pub held_key_codes: Vec<u16>,
     /// 最近 Agent 光标归一化位置 `[norm_x, norm_y]`（供监看页叠加提示光标，不污染截图）。
@@ -144,7 +158,11 @@ pub(super) struct SessionMutableState {
     pub(super) host_locked: bool,
     pub(super) host_login_window: bool,
     pub(super) supports_desktop_unlock: bool,
+    pub(super) no_display_output: bool,
+    pub(super) no_display_hint: Option<String>,
     pub(super) unlock_state: UnlockState,
+    pub(super) unlock_invalid_password: bool,
+    pub(super) unlock_retry_after_secs: Option<u32>,
     pub(super) agent_cursor_norm: Option<[u16; 2]>,
     pub(super) last_error: Option<String>,
     pub(super) last_idr_req_at: Option<Instant>,
@@ -176,8 +194,13 @@ pub struct ManagedSession {
     pub(super) udp_port_lease_id: Mutex<Option<u64>>,
     /// 串行化并发 `files_ls` 请求，防止远端目录回包跨请求串扰。
     pub(super) files_ls_lock: Mutex<()>,
+    /// 串行化解锁提交与取消操作（严格在锁外读取系统凭据库，锁偏序固定为 `unlock_op_lock -> state.0`），
+    /// 彻底杜绝并发提交/取消导致的 `[DesktopUnlockCancel, DesktopUnlockRequest]` 线缆乱序。
+    pub(super) unlock_op_lock: Mutex<()>,
     /// 平台钩子（供泵线程在 `Ended` 时自动归还 UDP 端口租约）。
     pub(super) hooks: Arc<dyn CtlPlatformHooks>,
+    /// 该设备在设备簿中配置的锁屏解锁凭据来源（默认 `Prompt`）。
+    pub(super) unlock_credential: CredentialSource,
     /// 状态锁 + 条件变量（唤醒 `files ls` / `unlock` / `shutdown` 等待者）。
     pub(super) state: Arc<(Mutex<SessionMutableState>, Condvar)>,
     /// 后台事件泵停止信号。
@@ -253,7 +276,11 @@ impl ManagedSession {
             host_locked: g.host_locked,
             host_login_window: g.host_login_window,
             supports_desktop_unlock: g.supports_desktop_unlock,
+            no_display_output: g.no_display_output,
+            no_display_hint: g.no_display_hint.clone(),
             unlock_state: g.unlock_state.clone(),
+            unlock_invalid_password: g.unlock_invalid_password,
+            unlock_retry_after_secs: g.unlock_retry_after_secs,
             held_key_codes: g.held.held_key_codes(),
             agent_cursor_norm: g.agent_cursor_norm,
             last_error: g.last_error.clone(),
@@ -274,9 +301,7 @@ impl ManagedSession {
         self.handle.request_idr();
     }
 
-    /// 校验控制面写操作前提（不要求已有视频帧，避免锁屏/切屏死锁）。
-    pub(super) fn ensure_control_plane_ready(&self) -> Result<u64, CtlError> {
-        let g = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+    fn check_control_plane_locked(g: &SessionMutableState) -> Result<u64, CtlError> {
         match g.lifecycle {
             SessionLifecycle::Ready => {}
             SessionLifecycle::Connecting => {
@@ -302,6 +327,12 @@ impl ManagedSession {
             }
         }
         g.arbiter.check_agent_write()
+    }
+
+    /// 校验控制面写操作前提（不要求已有视频帧，避免锁屏/切屏死锁）。
+    pub(super) fn ensure_control_plane_ready(&self) -> Result<u64, CtlError> {
+        let g = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        Self::check_control_plane_locked(&g)
     }
 
     /// 校验坐标/画面依赖类写操作前提（控制面就绪 ∧ 当前纪元已解码首帧，兼容铁律 2 静屏零编码）。
@@ -593,17 +624,96 @@ impl ManagedSession {
     }
 
     /// Agent 发起远端锁屏解锁请求（不依赖已有视频帧，避免锁屏无帧死锁；密码永不经由 Agent）。
+    ///
+    /// - 若已处于 `UnlockState::Verifying`，幂等早退（绝不倒退状态、不重读凭据、不重发请求）；
+    /// - 若设备簿显式配置了 `unlock_credential`（系统凭据库 `UnlockPassword` 槽位或环境变量），
+    ///   则在所有锁之外读取至 `Zeroizing<String>`，再按 `unlock_op_lock -> state.0` 偏序原子复检
+    ///   控制面权限、`host_locked` 与 `Verifying` 防重入，通过后在 `state.0` 锁外非阻塞投递
+    ///   `submit_desktop_unlock`；否则置 `PendingUserInput` 由用户在本地监看页安全输入。
     pub fn request_unlock(&self) -> Result<SessionStatusSnapshot, CtlError> {
-        let _gen = self.ensure_control_plane_ready()?;
-        let (lock, cv) = &*self.state;
-        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if !g.host_locked {
-            g.unlock_state = UnlockState::Verified;
-        } else {
-            g.unlock_state = UnlockState::PendingUserInput;
+        let early_return = {
+            let (lock, cv) = &*self.state;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _gen = Self::check_control_plane_locked(&g)?;
+            if !g.host_locked {
+                g.unlock_state = UnlockState::Verified;
+                g.unlock_invalid_password = false;
+                g.unlock_retry_after_secs = None;
+                cv.notify_all();
+                true
+            } else {
+                matches!(g.unlock_state, UnlockState::Verifying)
+            }
+        };
+        if early_return {
+            return Ok(self.status_snapshot());
         }
-        cv.notify_all();
-        drop(g);
+
+        // 在所有锁之外解析可选的本机解锁凭据槽（严禁持状态锁或 unlock_op_lock 调用系统凭据库），全程 Zeroizing 保护。
+        let auto_password: Option<Zeroizing<String>> = match &self.unlock_credential {
+            CredentialSource::Keyring => {
+                if let Some(ref alias) = self.alias {
+                    self.hooks
+                        .credential_get(alias, CredentialSlot::UnlockPassword)?
+                        .filter(|s| !s.is_empty())
+                        .map(Zeroizing::new)
+                } else {
+                    None
+                }
+            }
+            CredentialSource::EnvVar { env_var } => std::env::var(env_var)
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(Zeroizing::new),
+            CredentialSource::AccountOrNone | CredentialSource::Prompt => None,
+        };
+
+        // 持 unlock_op_lock 串行化提交/取消操作，单次持 state.0 原子复检并转换状态，杜绝 TOCTOU 与乱序。
+        let _op_guard = self
+            .unlock_op_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let submit_pw: Option<Zeroizing<String>> = {
+            let (lock, cv) = &*self.state;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _gen = Self::check_control_plane_locked(&g)?;
+            if !g.host_locked {
+                g.unlock_state = UnlockState::Verified;
+                g.unlock_invalid_password = false;
+                g.unlock_retry_after_secs = None;
+                cv.notify_all();
+                None
+            } else if matches!(g.unlock_state, UnlockState::Verifying) {
+                None
+            } else if let Some(pw) = auto_password {
+                g.unlock_state = UnlockState::Verifying;
+                g.unlock_invalid_password = false;
+                g.unlock_retry_after_secs = None;
+                cv.notify_all();
+                Some(pw)
+            } else {
+                g.unlock_state = UnlockState::PendingUserInput;
+                g.unlock_invalid_password = false;
+                g.unlock_retry_after_secs = None;
+                cv.notify_all();
+                None
+            }
+        };
+
+        if let Some(mut pw) = submit_pw {
+            let raw = std::mem::take(&mut *pw);
+            if let Err(err) = self.handle.submit_desktop_unlock(raw, None, None) {
+                let msg = format!("提交解锁密码失败: {err}");
+                let (lock, cv) = &*self.state;
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(g.unlock_state, UnlockState::Verifying) {
+                    g.unlock_state = UnlockState::Failed(msg.clone());
+                    cv.notify_all();
+                }
+                return Err(CtlError::new(CtlErrorCode::Internal, msg));
+            }
+        }
+        drop(_op_guard);
         Ok(self.status_snapshot())
     }
 
@@ -612,8 +722,13 @@ impl ManagedSession {
         &self,
         mut password: String,
     ) -> Result<SessionStatusSnapshot, CtlError> {
-        {
-            let mut g = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        let _op_guard = self
+            .unlock_op_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let already_verifying = {
+            let (lock, cv) = &*self.state;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
             if !g.arbiter.is_control_authorized() {
                 password.zeroize();
                 return Err(CtlError::new(
@@ -621,17 +736,32 @@ impl ManagedSession {
                     "仅观看会话不允许提交系统解锁密码",
                 ));
             }
-            g.unlock_state = UnlockState::Verifying;
+            if matches!(g.unlock_state, UnlockState::Verifying) {
+                password.zeroize();
+                true
+            } else {
+                g.unlock_state = UnlockState::Verifying;
+                g.unlock_invalid_password = false;
+                g.unlock_retry_after_secs = None;
+                cv.notify_all();
+                false
+            }
+        };
+        if already_verifying {
+            drop(_op_guard);
+            return Ok(self.status_snapshot());
         }
         if let Err(err) = self.handle.submit_desktop_unlock(password, None, None) {
             let msg = format!("提交解锁密码失败: {err}");
-            self.state
-                .0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .unlock_state = UnlockState::Failed(msg.clone());
+            let (lock, cv) = &*self.state;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(g.unlock_state, UnlockState::Verifying) {
+                g.unlock_state = UnlockState::Failed(msg.clone());
+                cv.notify_all();
+            }
             return Err(CtlError::new(CtlErrorCode::Internal, msg));
         }
+        drop(_op_guard);
         Ok(self.status_snapshot())
     }
 
@@ -723,14 +853,61 @@ impl ManagedSession {
         }
     }
 
-    /// 本地监看页：用户取消锁屏解锁弹窗（`PendingUserInput -> Idle`）。
-    pub fn viewer_cancel_unlock(&self) -> SessionStatusSnapshot {
-        {
-            let mut g = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(g.unlock_state, UnlockState::PendingUserInput) {
+    /// Agent 发起取消锁屏解锁请求（经 `unlock_op_lock -> state.0` 原子校验 `ControlArbiter` 与状态转换，
+    /// 禁止在只读/人工暂停/人工接管态打断人工解锁，且仅在原状态为 `Verifying` 时向远端发取消帧）。
+    pub fn agent_cancel_unlock(&self) -> Result<SessionStatusSnapshot, CtlError> {
+        let _op_guard = self
+            .unlock_op_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let should_cancel_remote = {
+            let (lock, cv) = &*self.state;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _gen = Self::check_control_plane_locked(&g)?;
+            let was_verifying = matches!(g.unlock_state, UnlockState::Verifying);
+            if matches!(
+                g.unlock_state,
+                UnlockState::PendingUserInput | UnlockState::Verifying
+            ) {
                 g.unlock_state = UnlockState::Idle;
+                g.unlock_invalid_password = false;
+                g.unlock_retry_after_secs = None;
+                cv.notify_all();
             }
+            was_verifying
+        };
+        if should_cancel_remote {
+            self.handle.cancel_desktop_unlock();
         }
+        drop(_op_guard);
+        Ok(self.status_snapshot())
+    }
+
+    /// 本地监看页：取消锁屏解锁弹窗或进行中的远程桌面解锁（`PendingUserInput | Verifying -> Idle`）。
+    pub fn viewer_cancel_unlock(&self) -> SessionStatusSnapshot {
+        let _op_guard = self
+            .unlock_op_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let should_cancel_remote = {
+            let (lock, cv) = &*self.state;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let was_verifying = matches!(g.unlock_state, UnlockState::Verifying);
+            if matches!(
+                g.unlock_state,
+                UnlockState::PendingUserInput | UnlockState::Verifying
+            ) {
+                g.unlock_state = UnlockState::Idle;
+                g.unlock_invalid_password = false;
+                g.unlock_retry_after_secs = None;
+                cv.notify_all();
+            }
+            was_verifying
+        };
+        if should_cancel_remote {
+            self.handle.cancel_desktop_unlock();
+        }
+        drop(_op_guard);
         self.status_snapshot()
     }
 

@@ -232,6 +232,11 @@ pub enum DaemonRequest {
         /// 会话 ID。
         session_id: String,
     },
+    /// 取消进行中的远端锁屏解锁弹窗或解锁验证。
+    UnlockCancel {
+        /// 会话 ID。
+        session_id: String,
+    },
 }
 
 fn default_true() -> bool {

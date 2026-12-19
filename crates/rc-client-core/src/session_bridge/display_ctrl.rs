@@ -580,7 +580,7 @@ pub(in crate::session_bridge) fn handle_display_ctrl_msg(
             supported_codecs,
             encode_caps,
             decode_caps: _,
-            refinement_caps: _,
+            refinement_caps,
             supports_ext_codec_flags: _,
             codec_generation: _,
             still_stream_epoch: _,
@@ -661,6 +661,7 @@ pub(in crate::session_bridge) fn handle_display_ctrl_msg(
                 requested_fps,
                 capture_backend,
                 encoder_hardware,
+                refinement_caps,
             })
         }
         DisplayControlMsg::Wallpaper { mime, data_base64 } => {

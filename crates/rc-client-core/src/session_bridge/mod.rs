@@ -31,6 +31,7 @@ mod headless_overrides;
 mod queues;
 mod routing;
 mod session_loop;
+mod signaling_proxy;
 mod tcp_routing;
 mod tools;
 mod types;
@@ -57,6 +58,7 @@ pub use headless_overrides::{
     ClipboardPullRespCallback, CustomClipboardFactory, HeadlessRendererFactory,
     SessionHeadlessOverrides,
 };
+pub use signaling_proxy::SessionSignalingProxy;
 #[allow(unused_imports)]
 pub(crate) use tcp_routing::{
     probe_tcp_p2p_with_physical_policy, probe_tcp_p2p_with_physical_policy_using,
