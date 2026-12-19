@@ -433,6 +433,9 @@ impl SessionLoopState<'_> {
                         if paused {
                             self.pending_desktop_upgrade = false;
                             self.client.set_media_paused(true);
+                            if self.codec_choice.set_media_paused(true) {
+                                self.publish_codec_choice_snapshot();
+                            }
                             try_clear_still_overlay(
                                 &self.renderer_handle,
                                 &mut self.still_receiver,
@@ -449,6 +452,9 @@ impl SessionLoopState<'_> {
                     if paused {
                         self.pending_desktop_upgrade = false;
                         self.client.set_media_paused(true);
+                        if self.codec_choice.set_media_paused(true) {
+                            self.publish_codec_choice_snapshot();
+                        }
                         try_clear_still_overlay(
                             &self.renderer_handle,
                             &mut self.still_receiver,

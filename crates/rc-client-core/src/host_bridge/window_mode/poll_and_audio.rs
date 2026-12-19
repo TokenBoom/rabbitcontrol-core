@@ -396,6 +396,7 @@ impl SessionLoopCtx<'_> {
                 }
             }
         }
+
         busy
     }
 
@@ -907,6 +908,12 @@ impl SessionLoopCtx<'_> {
                     }
                 }
             }
+        }
+
+        // 7) 逐窗错峰原位编码对账：确保 active_codec 变更、后台硬件探测刷新或窗口从最小化恢复后，
+        //    非弹窗窗口流自动收敛至当前最优编码格式（每次最多 1 窗，>= 350ms 节流）。
+        if self.poll_reconcile_window_streams_codec() {
+            busy = true;
         }
 
         busy

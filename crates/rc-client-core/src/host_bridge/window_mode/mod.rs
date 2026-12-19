@@ -12,6 +12,7 @@
 
 #![deny(unsafe_code)]
 
+pub(in crate::host_bridge) mod codec_reconcile;
 mod dispatch;
 mod platform_ops;
 mod poll_and_audio;
@@ -203,6 +204,8 @@ pub(in crate::host_bridge) struct HostWindowModeState {
     pub(super) window_audio_applied_host_mute: bool,
     pub(super) last_reconciled_system_mute_target: bool,
     pub(super) last_tracked_audio_pids: Vec<u32>,
+    /// 上一次执行窗口流原位编码热切的墙钟时刻（用于 `>= 350ms` 逐窗错峰节流，避免 2× GPU 会话峰值）。
+    pub(super) last_codec_reconcile_at: Option<Instant>,
 
     #[cfg(test)]
     pub(in crate::host_bridge) capture_factory:
@@ -290,6 +293,7 @@ impl HostWindowModeState {
             window_audio_applied_host_mute: false,
             last_reconciled_system_mute_target: false,
             last_tracked_audio_pids: Vec::new(),
+            last_codec_reconcile_at: None,
             #[cfg(test)]
             capture_factory: None,
         }
@@ -751,6 +755,7 @@ impl HostWindowModeState {
         self.tracked_apps.clear();
         self.sent_live_icon_hashes.clear();
         self.last_tracked_audio_pids.clear();
+        self.last_codec_reconcile_at = None;
         self.stream_open_retries.clear();
         self.clear_all_content_inset_state();
     }

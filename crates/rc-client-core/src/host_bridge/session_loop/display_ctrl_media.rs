@@ -1132,26 +1132,34 @@ impl SessionLoopCtx<'_> {
                 }
                 return;
             }
+            if self.codec_choice.is_v1_activated() && self.sync_hw_caps_snapshot_if_updated() {
+                self.reconcile_v1_auto_codec_selection();
+            }
             let prev_codec = self.host.active_codec();
             let was_first_desktop_build =
                 was_initial_pending || (was_paused && !self.host.has_pipeline());
             self.heartbeat_watchdog();
-            let resume_res = if self.codec_choice.is_v1_activated() && !self.host.has_pipeline() {
-                if let Some(cur) = self.host.negotiated() {
-                    let target_codec = self.codec_choice.manual_lock().unwrap_or(prev_codec);
-                    self.rebuild_desktop_v1_aware(
-                        target_codec,
-                        super::codec_choice_ops::RebuildResPolicy::Exact(Resolution::new(
-                            cur.width, cur.height,
-                        )),
-                        cur.fps,
-                        true,
-                        true,
-                        rc_pipeline::CodecRestrictionReason::EncoderInitFailed,
-                    )
-                    .map(|_| ())
+            let resume_res = if !self.host.has_pipeline() {
+                if self.codec_choice.is_v1_activated() {
+                    if let Some(cur) = self.host.negotiated() {
+                        let target_codec = self.codec_choice.manual_lock().unwrap_or(prev_codec);
+                        let res_policy = if self.auto_hidpi_active {
+                            super::codec_choice_ops::RebuildResPolicy::AutoHiDpi {
+                                native: self.session_native_res,
+                                max: self.session_max_res,
+                                panel: self.session_native_panel,
+                            }
+                        } else {
+                            super::codec_choice_ops::RebuildResPolicy::Exact(Resolution::new(
+                                cur.width, cur.height,
+                            ))
+                        };
+                        self.resume_desktop_v1_with_ceiling(target_codec, res_policy, cur.fps)
+                    } else {
+                        self.host.resume_media()
+                    }
                 } else {
-                    self.host.resume_media()
+                    self.resume_desktop_legacy_with_ceiling(prev_codec)
                 }
             } else {
                 self.host.resume_media()
@@ -1160,8 +1168,10 @@ impl SessionLoopCtx<'_> {
                 Ok(()) => {
                     self.heartbeat_watchdog();
                     self.sync_after_initial_pipeline_build(was_first_desktop_build);
-                    let fell_back = if self.codec_choice.is_v1_activated() {
-                        self.host.active_codec() != prev_codec
+                    // v1 路径的 adaptive_caps 与 30 分钟算力上限记忆已在 resume_desktop_v1_with_ceiling 精准维护，
+                    // 此处传 clear_cooldown = false 避免外层覆盖刚写入的夹紧元数据或误删新 codec 的算力记忆。
+                    let clear_cooldown = if self.codec_choice.is_v1_activated() {
+                        false
                     } else {
                         self.handle_codec_fallback_hidpi(
                             prev_codec,
@@ -1170,7 +1180,7 @@ impl SessionLoopCtx<'_> {
                             self.session_max_res,
                         )
                     };
-                    self.reset_compute_bwe_for_change(None, fell_back);
+                    self.reset_compute_bwe_for_change(None, clear_cooldown);
                     if let Some(n) = self.host.negotiated() {
                         self.still_refine.on_stream_reset(n.width, n.height);
                     }

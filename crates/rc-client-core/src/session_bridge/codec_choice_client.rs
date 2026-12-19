@@ -223,6 +223,8 @@ pub(in crate::session_bridge) struct ClientCodecChoiceState {
     supports_clock_wrap: bool,
     /// 本端期望的非默认初始鼠标模式（`"remote"` / `"local"`；随 `ClientMediaCaps` 回显/激活透传）。
     initial_mouse_mode: Option<String>,
+    /// 本端主桌面流当前是否处于暂停态（纯工具 / 纯应用窗口模式）；暂停态不等待桌面出画确认，避免误触 8s 超时。
+    media_paused: bool,
 }
 
 impl ClientCodecChoiceState {
@@ -269,7 +271,35 @@ impl ClientCodecChoiceState {
             recovery_in_flight_until: None,
             supports_clock_wrap: false,
             initial_mouse_mode: None,
+            media_paused: false,
         }
+    }
+
+    /// 同步主桌面流暂停态：进入暂停态时立即撤销挂起的桌面出画等待、清理已过期桌面渲染格式与
+    /// `recent_decoded_idrs` / `recovery_in_flight_until`，防止 2s 无效桌面 IDR 探测、8s 误报
+    /// `Fallback / DecodeFailed` 或恢复后被旧 IDR 误确认。
+    pub(super) fn set_media_paused(&mut self, paused: bool) -> bool {
+        let mut dirty = false;
+        if self.media_paused != paused {
+            self.media_paused = paused;
+            self.recent_decoded_idrs.clear();
+        }
+        if paused {
+            self.recovery_in_flight_until = None;
+            self.recent_decoded_idrs.clear();
+            if let Some(pf) = self.pending_frame.take() {
+                self.switch_state = if pf.is_fallback {
+                    CodecChoiceUiState::Fallback
+                } else {
+                    CodecChoiceUiState::Confirmed
+                };
+                dirty = true;
+            }
+            if self.client_rendered_codec.take().is_some() {
+                dirty = true;
+            }
+        }
+        dirty
     }
 
     pub(super) fn set_supports_clock_wrap(&mut self, supports: bool) {
@@ -608,15 +638,21 @@ impl ClientCodecChoiceState {
                 actions.snapshot_dirty = true;
             }
             if matches!(self.switch_state, CodecChoiceUiState::PendingHost) {
-                self.switch_state = CodecChoiceUiState::PendingFrame;
-                self.pending_frame = Some(PendingFrameConfirm {
-                    conn_epoch: self.conn_epoch,
-                    codec: next_codec,
-                    start_seq: None,
-                    is_fallback: false,
-                    started_at: now,
-                    idr_nudged: false,
-                });
+                if self.media_paused {
+                    self.pending_frame = None;
+                    self.recovery_in_flight_until = None;
+                    self.switch_state = CodecChoiceUiState::Confirmed;
+                } else {
+                    self.switch_state = CodecChoiceUiState::PendingFrame;
+                    self.pending_frame = Some(PendingFrameConfirm {
+                        conn_epoch: self.conn_epoch,
+                        codec: next_codec,
+                        start_seq: None,
+                        is_fallback: false,
+                        started_at: now,
+                        idr_nudged: false,
+                    });
+                }
                 actions.snapshot_dirty = true;
             }
         }
@@ -744,11 +780,12 @@ impl ClientCodecChoiceState {
                 if matched_inflight {
                     self.inflight_request = None;
                 }
-                let already_failed_this_stream = host_ext.start_seq.is_some_and(|s| {
-                    self.last_reported_failure.is_some_and(|(sc, fc, fseq)| {
-                        sc == self.scope && fc == op.actual_codec && fseq >= s
-                    })
-                });
+                let already_failed_this_stream = !self.media_paused
+                    && host_ext.start_seq.is_some_and(|s| {
+                        self.last_reported_failure.is_some_and(|(sc, fc, fseq)| {
+                            sc == self.scope && fc == op.actual_codec && fseq >= s
+                        })
+                    });
                 let healthy_same_running = host_ext.start_seq == prev_start_seq
                     && self.client_rendered_codec == Some(op.actual_codec);
 
@@ -758,14 +795,16 @@ impl ClientCodecChoiceState {
                         self.desired_mode = host_ext.active_mode;
                         self.desired_codec = self.host_manual_codec;
                         self.last_reason = op.reason;
-                        if is_fb {
+                        if is_fb && !self.media_paused {
                             self.recovery_in_flight_until = Some(now + RECOVERY_HEALTH_BUDGET);
+                        } else if self.media_paused {
+                            self.recovery_in_flight_until = None;
                         }
                         if already_failed_this_stream {
                             self.pending_frame = None;
                             self.switch_state = CodecChoiceUiState::PendingHost;
                         } else if !will_dispatch_queued_now {
-                            if !healthy_same_running {
+                            if !healthy_same_running && !self.media_paused {
                                 if let Some(s) = host_ext.start_seq {
                                     actions.install_retry_permit = Some((op.actual_codec, s));
                                 }
@@ -798,7 +837,7 @@ impl ClientCodecChoiceState {
                 }
             }
         }
-        if !handled_op && stream_changed {
+        if !handled_op && stream_changed && !self.media_paused {
             if let Some(s) = host_ext.start_seq {
                 if self.matches_recent_decoded_idr(host_ext.active_codec, Some(s)) {
                     self.client_rendered_codec = Some(host_ext.active_codec);
@@ -821,6 +860,16 @@ impl ClientCodecChoiceState {
         is_fallback: bool,
         now: Instant,
     ) {
+        if self.media_paused {
+            self.pending_frame = None;
+            self.recovery_in_flight_until = None;
+            self.switch_state = if is_fallback {
+                CodecChoiceUiState::Fallback
+            } else {
+                CodecChoiceUiState::Confirmed
+            };
+            return;
+        }
         if self.matches_recent_decoded_idr(codec, start_seq) {
             self.client_rendered_codec = Some(codec);
             self.pending_frame = None;
@@ -857,6 +906,9 @@ impl ClientCodecChoiceState {
 
     /// 消费本机真实解码并上屏确认的桌面 IDR 事件：仅匹配 `(conn_epoch, codec, seq >= start_seq)` 时确认出画。
     pub(super) fn on_decoded_desktop_idrs(&mut self, events: &[DecodedIdrEvent]) -> bool {
+        if self.media_paused {
+            return false;
+        }
         let mut dirty = false;
         for &ev in events {
             if ev.conn_epoch != self.conn_epoch {
@@ -903,7 +955,7 @@ impl ClientCodecChoiceState {
         failure: &CodecDecodeFailure,
         now: Instant,
     ) -> Option<DisplayControlMsg> {
-        if !self.is_v1_active() || self.scope == 0 {
+        if self.media_paused || !self.is_v1_active() || self.scope == 0 {
             return None;
         }
         if failure.conn_epoch != 0 && failure.conn_epoch != self.conn_epoch {

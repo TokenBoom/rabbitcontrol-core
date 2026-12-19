@@ -636,6 +636,13 @@ impl HostCodecNegotiator {
         self.client_decode_caps.is_some()
     }
 
+    /// 对端旧版 `decode_caps` 是否声明支持指定格式的硬件解码。
+    pub fn client_supports_hardware_decode(&self, codec: Codec) -> bool {
+        self.client_decode_caps
+            .as_deref()
+            .is_some_and(|caps| caps.iter().any(|c| c.codec == codec && c.hardware))
+    }
+
     /// 当前是否处于用户手动锁定特定编解码器偏好。
     pub fn is_manual_pref(&self) -> bool {
         matches!(self.client_pref, CodecSelectionPref::Manual(_))

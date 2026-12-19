@@ -177,7 +177,9 @@ impl SessionLoopState<'_> {
 
     /// 每拍驱动控制端 `codec_choice_v1`：消费真实解码 IDR、刷新解码器后端与有界计时器。
     pub(super) fn poll_codec_choice_per_tick(&mut self) -> bool {
-        let mut dirty = false;
+        let mut dirty = self
+            .codec_choice
+            .set_media_paused(self.client.is_media_paused());
         let decoded_idrs = self.client.drain_decoded_desktop_idrs();
         if !decoded_idrs.is_empty() && self.codec_choice.on_decoded_desktop_idrs(&decoded_idrs) {
             dirty = true;
@@ -224,6 +226,9 @@ impl SessionLoopState<'_> {
         self.client.clear_codec_retry_permit();
         self.codec_choice
             .on_connection_reset(self.client.conn_epoch(), false);
+        let _ = self
+            .codec_choice
+            .set_media_paused(self.client.is_media_paused());
         self.manual_decoder_bypass_cache
             .store(self.codec_choice.is_manual_locked(), Ordering::Release);
     }
@@ -244,6 +249,9 @@ impl SessionLoopState<'_> {
         let _ = self.codec_choice.update_client_decode_evidence(decode_ev);
         self.codec_choice
             .on_connection_reset(next_epoch, is_rebuilt);
+        let _ = self
+            .codec_choice
+            .set_media_paused(self.client.is_media_paused());
         self.manual_decoder_bypass_cache
             .store(self.codec_choice.is_manual_locked(), Ordering::Release);
         self.publish_codec_choice_snapshot();

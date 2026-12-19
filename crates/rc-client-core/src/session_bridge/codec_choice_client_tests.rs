@@ -1204,3 +1204,220 @@ fn t24_initial_mouse_mode_propagates_to_v1_echo_and_activate_caps() {
         next_echo.outbound
     );
 }
+
+#[test]
+fn t15_media_paused_converges_without_pending_frame_timeout_or_stale_idr_pollution() {
+    let now = Instant::now();
+    let refine = RefinementCapability::default();
+    let breaker = CodecCircuitBreaker::new();
+
+    // 1) 暂停态完成 v1 激活后发起手动切 HEVC：收到 Applied 直接 Confirmed，不装 retry_permit，
+    //    在 +3s / +10s 均不发桌面 RequestIdr、不误报 Fallback/DecodeFailed。
+    let mut st = ClientCodecChoiceState::new(
+        true,
+        1,
+        all_hw_decode_evidence(),
+        Some("videotoolbox".to_string()),
+        CodecAccelerationEvidence::VerifiedHardware,
+    );
+    assert!(!st.set_media_paused(true));
+
+    let _ = st.on_host_capabilities(
+        &CodecChoiceExtField::valid(make_host_ext(101, false, 0, 1)),
+        Some(StreamCodec::H264),
+        Some(true),
+        now,
+        &[],
+        &refine,
+        crate::codec_selector::CodecSelectionPref::Auto,
+    );
+    let _ = st.on_host_capabilities(
+        &CodecChoiceExtField::valid(make_host_ext(101, true, 1, 2)),
+        Some(StreamCodec::H264),
+        Some(true),
+        now,
+        &[],
+        &refine,
+        crate::codec_selector::CodecSelectionPref::Auto,
+    );
+
+    let req = st.on_user_choice(
+        CodecChoiceMode::Manual,
+        Some(StreamCodec::Hevc),
+        now,
+        true,
+        true,
+        &[],
+        &[],
+        1920,
+        1080,
+        &breaker,
+    );
+    assert_eq!(st.switch_state(), CodecChoiceUiState::PendingHost);
+    assert!(matches!(
+        req.outbound.first(),
+        Some((false, DisplayControlMsg::CodecChoice { request_id: 1, .. }))
+    ));
+
+    let mut applied_ext = make_host_ext(101, true, 1, 3);
+    applied_ext.active_mode = CodecChoiceMode::Manual;
+    applied_ext.active_codec = Codec::Hevc;
+    applied_ext.active_stream_req_id = Some(1);
+    applied_ext.start_seq = Some(42);
+    applied_ext.last_op = Some(CodecOpResult {
+        request_id: 1,
+        requested_mode: CodecChoiceMode::Manual,
+        requested_codec: Some(Codec::Hevc),
+        actual_codec: Codec::Hevc,
+        outcome: CodecOpOutcome::Applied,
+        reason: CodecRestrictionReason::None,
+    });
+    let ack = st.on_host_capabilities(
+        &CodecChoiceExtField::valid(applied_ext),
+        Some(StreamCodec::Hevc),
+        Some(true),
+        now,
+        &[],
+        &refine,
+        crate::codec_selector::CodecSelectionPref::Auto,
+    );
+    assert_eq!(st.switch_state(), CodecChoiceUiState::Confirmed);
+    assert!(ack.install_retry_permit.is_none());
+    assert!(!st.is_recovery_in_flight(now));
+
+    let t3 = st.poll_timers(now + Duration::from_secs(3));
+    assert!(!t3.request_idr);
+    assert_eq!(st.switch_state(), CodecChoiceUiState::Confirmed);
+    let t10 = st.poll_timers(now + Duration::from_secs(10));
+    assert!(!t10.request_idr);
+    assert_eq!(st.switch_state(), CodecChoiceUiState::Confirmed);
+
+    // 暂停态屏蔽迟到桌面解码失败与迟到旧桌面 IDR（绝不写入 recent_decoded_idrs）。
+    let late_fail = CodecDecodeFailure {
+        codec: Codec::Hevc,
+        reason: "stale pause failure".to_string(),
+        frame_seq: Some(FrameSeq(50)),
+        conn_epoch: 1,
+        restriction_reason: CodecRestrictionReason::DecodeFailed,
+    };
+    assert!(st.on_pipeline_decode_failure(&late_fail, now).is_none());
+    assert!(!st.on_decoded_desktop_idrs(&[DecodedIdrEvent {
+        conn_epoch: 1,
+        codec: Codec::Av1,
+        seq: FrameSeq(99),
+        decoded_at_us: 0,
+    }]));
+
+    // 2) 恢复桌面后（media_paused=false），切 AV1 必须进入 PendingFrame 等待真正的新 IDR，
+    //    绝不能被暂停期迟到的 seq=99 旧 IDR 误确认。
+    assert!(!st.set_media_paused(false));
+    let _ = st.on_user_choice(
+        CodecChoiceMode::Manual,
+        Some(StreamCodec::Av1),
+        now + Duration::from_secs(11),
+        true,
+        true,
+        &[],
+        &[],
+        1920,
+        1080,
+        &breaker,
+    );
+    let mut av1_ext = make_host_ext(101, true, 1, 4);
+    av1_ext.active_mode = CodecChoiceMode::Manual;
+    av1_ext.active_codec = Codec::Av1;
+    av1_ext.active_stream_req_id = Some(2);
+    av1_ext.start_seq = Some(90);
+    av1_ext.last_op = Some(CodecOpResult {
+        request_id: 2,
+        requested_mode: CodecChoiceMode::Manual,
+        requested_codec: Some(Codec::Av1),
+        actual_codec: Codec::Av1,
+        outcome: CodecOpOutcome::Applied,
+        reason: CodecRestrictionReason::None,
+    });
+    let _ = st.on_host_capabilities(
+        &CodecChoiceExtField::valid(av1_ext),
+        Some(StreamCodec::Av1),
+        Some(true),
+        now + Duration::from_secs(11),
+        &[],
+        &refine,
+        crate::codec_selector::CodecSelectionPref::Auto,
+    );
+    assert_eq!(st.switch_state(), CodecChoiceUiState::PendingFrame);
+
+    // 3) PendingFrame 在途切入暂停态：立刻撤销挂起确认并收敛至 Confirmed，8s 内不误超时。
+    assert!(st.set_media_paused(true));
+    assert_eq!(st.switch_state(), CodecChoiceUiState::Confirmed);
+    let t20 = st.poll_timers(now + Duration::from_secs(21));
+    assert!(!t20.request_idr);
+    assert_eq!(st.switch_state(), CodecChoiceUiState::Confirmed);
+}
+
+#[test]
+fn t16_media_paused_legacy_peer_converges_without_pending_frame() {
+    let now = Instant::now();
+    let refine = RefinementCapability::default();
+    let breaker = CodecCircuitBreaker::new();
+
+    let mut st = ClientCodecChoiceState::new(
+        false,
+        1,
+        all_hw_decode_evidence(),
+        Some("videotoolbox".to_string()),
+        CodecAccelerationEvidence::VerifiedHardware,
+    );
+    assert!(!st.set_media_paused(true));
+
+    let legacy_decode_caps = vec![
+        CodecCapability {
+            codec: Codec::Hevc,
+            hardware: true,
+            max_width: 3840,
+            max_height: 2160,
+            max_pixel_rate: 500_000_000,
+            screen_content_tools: false,
+            chroma: rc_pipeline::ChromaSubsampling::Yuv420,
+            latency_tier: rc_pipeline::LatencyTier::UltraLow,
+        },
+        CodecCapability {
+            codec: Codec::H264,
+            hardware: true,
+            max_width: 3840,
+            max_height: 2160,
+            max_pixel_rate: 500_000_000,
+            screen_content_tools: false,
+            chroma: rc_pipeline::ChromaSubsampling::Yuv420,
+            latency_tier: rc_pipeline::LatencyTier::UltraLow,
+        },
+    ];
+    let _ = st.on_user_choice(
+        CodecChoiceMode::Manual,
+        Some(StreamCodec::Hevc),
+        now,
+        true,
+        true,
+        &["h264".into(), "hevc".into()],
+        &legacy_decode_caps,
+        1920,
+        1080,
+        &breaker,
+    );
+    assert_eq!(st.switch_state(), CodecChoiceUiState::PendingHost);
+
+    let _ = st.on_host_capabilities(
+        &CodecChoiceExtField::Absent,
+        Some(StreamCodec::Hevc),
+        Some(true),
+        now,
+        &[],
+        &refine,
+        crate::codec_selector::CodecSelectionPref::Auto,
+    );
+    assert_eq!(st.switch_state(), CodecChoiceUiState::Confirmed);
+
+    let t10 = st.poll_timers(now + Duration::from_secs(10));
+    assert!(!t10.request_idr);
+    assert_eq!(st.switch_state(), CodecChoiceUiState::Confirmed);
+}

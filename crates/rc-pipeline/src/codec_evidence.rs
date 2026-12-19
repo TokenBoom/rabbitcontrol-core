@@ -472,6 +472,22 @@ pub fn select_encoder_for_attempt(
     Ok(created)
 }
 
+/// 按次尝试策略向已注册平台构造单应用窗口编码器（绝不落入 Fake；若 `require_hardware` 则拒绝软件回退）。
+pub fn select_window_encoder_for_attempt(
+    cfg: &crate::PipelineConfig,
+    policy: &CodecAttemptPolicy,
+) -> rc_types::Result<CreatedEncoder> {
+    let provider = crate::platform_provider().ok_or_else(|| {
+        rc_types::Error::InvalidConfig(format!(
+            "no hardware window encoder provider registered for codec {}",
+            cfg.codec.as_str()
+        ))
+    })?;
+    let created = provider.create_window_encoder_for_attempt(cfg, policy)?;
+    ensure_hardware_policy_satisfied(created.label, created.acceleration, policy, false)?;
+    Ok(created)
+}
+
 /// 按次尝试策略向已注册平台构造解码器（绝不落入 Fake；若 `require_hardware` 则拒绝软件回退）。
 pub fn select_decoder_for_attempt(
     cfg: &crate::PipelineConfig,

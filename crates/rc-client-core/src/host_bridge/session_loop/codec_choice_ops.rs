@@ -115,7 +115,7 @@ impl SessionLoopCtx<'_> {
     }
 
     /// 构造 `ManualCodecContext`（仅看被控端编码与控制端解码依据）。
-    pub(super) fn build_manual_ctx<'a>(
+    pub(in crate::host_bridge) fn build_manual_ctx<'a>(
         &'a self,
         physical_w: u32,
         physical_h: u32,
@@ -507,6 +507,51 @@ impl SessionLoopCtx<'_> {
                 prev_codec,
                 CodecOpOutcome::Rejected,
                 CodecRestrictionReason::NoImplementation,
+                None,
+            );
+            self.push_session_display_caps();
+            return;
+        }
+
+        // 暂停态且无活动桌面管线（如纯窗口模式 / 纯工具模式）：无副作用更新目标编码格式，
+        // 绝不改写 `negotiated` 分辨率/帧率，也绝不拉起桌面采集，且不吞掉待应用的纯帧率 deferred_set_stream。
+        if self.host.is_media_paused() && !self.host.has_pipeline() {
+            let first = candidates[0];
+            let target_codec = first.codec;
+            if self.host.set_paused_active_codec(target_codec) {
+                self.clear_deferred_set_stream_codec();
+                self.codec_choice.clear_attempt_excluded();
+                if target_codec != prev_codec {
+                    self.codec_negotiator.bump_generation();
+                }
+                let matched_target = requested_codec.is_none_or(|req| target_codec == req);
+                let (op_outcome, reason) = if matched_target {
+                    (CodecOpOutcome::Applied, CodecRestrictionReason::None)
+                } else {
+                    (
+                        CodecOpOutcome::Fallback,
+                        CodecRestrictionReason::EncoderInitFailed,
+                    )
+                };
+                self.codec_choice.commit_op_result(
+                    request_id,
+                    mode,
+                    requested_codec,
+                    target_codec,
+                    op_outcome,
+                    reason,
+                    None,
+                );
+                self.push_session_display_caps();
+                return;
+            }
+            self.codec_choice.commit_op_result(
+                request_id,
+                mode,
+                requested_codec,
+                prev_codec,
+                CodecOpOutcome::Rejected,
+                CodecRestrictionReason::InvalidRequest,
                 None,
             );
             self.push_session_display_caps();

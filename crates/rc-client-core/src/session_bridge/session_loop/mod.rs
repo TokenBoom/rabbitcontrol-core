@@ -740,13 +740,14 @@ impl<'a> SessionLoopState<'a> {
         let initial_decode_evidence =
             codec_selector::cached_or_platform_codec_evidence(use_hw_decode).decode;
         let (init_dec_rev, init_dec_backend, init_dec_accel) = active_decoder_info.snapshot();
-        let codec_choice = ClientCodecChoiceState::new(
+        let mut codec_choice = ClientCodecChoiceState::new(
             is_codec_choice_v1_locally_enabled(),
             est.client.conn_epoch(),
             initial_decode_evidence,
             init_dec_backend,
             init_dec_accel,
         );
+        codec_choice.set_media_paused(est.client.is_media_paused());
         let initial_window_mode = SessionWindowModeState::new(live_wo);
         let mut this = Self {
             cfg: args.cfg,

@@ -44,6 +44,17 @@ impl HostSession {
             .map(|(seq, msg)| (seq.0, msg))
     }
 
+    /// 暂停态且尚未启动桌面管线时，无副作用更新目标编码格式。
+    ///
+    /// 仅修改 `active_codec`，绝不改写 `negotiated.{width,height,fps}`，也绝不拉起桌面采集/编码管线。
+    pub fn set_paused_active_codec(&mut self, codec: rc_encode::Codec) -> bool {
+        if self.state != SessionState::Streaming || !self.media_paused || self.pipeline.is_some() {
+            return false;
+        }
+        self.active_codec = codec;
+        true
+    }
+
     /// 读取下一条将分配给主桌面流的帧序号下界（旧管线停机后、新管线发帧前读取即为严格下界）。
     pub fn next_desktop_frame_seq_bound(&self) -> u64 {
         let uses_shared = self

@@ -28,9 +28,9 @@ pub use codec_evidence::{
     classify_backend_acceleration, platform_codec_evidence_snapshot,
     platform_codec_evidence_snapshot_with_caps, platform_hardware_cache_fingerprint,
     prepare_platform_forced_reprobe, select_decoder_for_attempt, select_encoder_for_attempt,
-    CodecAccelerationEvidence, CodecAttemptMode, CodecAttemptPolicy, CodecDirection, CodecEvidence,
-    CodecEvidenceSnapshot, CodecRestrictionReason, CodecSupportState, CreatedDecoder,
-    CreatedEncoder,
+    select_window_encoder_for_attempt, CodecAccelerationEvidence, CodecAttemptMode,
+    CodecAttemptPolicy, CodecDirection, CodecEvidence, CodecEvidenceSnapshot,
+    CodecRestrictionReason, CodecSupportState, CreatedDecoder, CreatedEncoder,
 };
 
 pub use controller::{
@@ -381,6 +381,23 @@ pub trait PlatformMediaProvider: Send + Sync {
         policy: &CodecAttemptPolicy,
     ) -> Result<CreatedEncoder> {
         let (encoder, label) = self.create_encoder(cfg)?;
+        let acceleration = classify_backend_acceleration(label, None);
+        codec_evidence::ensure_hardware_policy_satisfied(label, acceleration, policy, false)?;
+        Ok(CreatedEncoder {
+            encoder,
+            label,
+            acceleration,
+        })
+    }
+
+    /// 按会话级尝试策略为单应用动态窗口流创建编码器并返回结构化加速证据
+    ///（默认转发 [`Self::create_window_encoder`] 并校验硬件准入策略，零破坏既有平台实现）。
+    fn create_window_encoder_for_attempt(
+        &self,
+        cfg: &PipelineConfig,
+        policy: &CodecAttemptPolicy,
+    ) -> Result<CreatedEncoder> {
+        let (encoder, label) = self.create_window_encoder(cfg)?;
         let acceleration = classify_backend_acceleration(label, None);
         codec_evidence::ensure_hardware_policy_satisfied(label, acceleration, policy, false)?;
         Ok(CreatedEncoder {

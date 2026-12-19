@@ -816,7 +816,10 @@ impl SessionLoopState<'_> {
                     self.codec_choice.set_supports_clock_wrap(wrap_safe);
                     self.codec_choice
                         .set_initial_mouse_mode(self.effective_initial_mouse_mode());
-                    let actions = self.codec_choice.on_host_capabilities(
+                    let paused_dirty = self
+                        .codec_choice
+                        .set_media_paused(self.client.is_media_paused());
+                    let mut actions = self.codec_choice.on_host_capabilities(
                         &ext_field,
                         reported_codec,
                         enc_hw,
@@ -825,6 +828,7 @@ impl SessionLoopState<'_> {
                         &self.client_refinement_caps,
                         pref,
                     );
+                    actions.snapshot_dirty |= paused_dirty;
                     if self.apply_codec_choice_actions(actions) {
                         *tools_busy = true;
                     }
@@ -1042,6 +1046,10 @@ impl SessionLoopState<'_> {
     /// 在 `drain_tool_messages()` 更新 `host_codec_generation` 之后再消费控制端管线热切/解码失败事件，
     /// 避免同拍抵达的 UDP 新 codec 帧与 Stream A `Capabilities` 出现代次倒置，并记录未恢复失败态以便晚到 Capabilities 补发。
     fn consume_pipeline_decode_failures(&mut self) -> bool {
+        if self.client.is_media_paused() {
+            while self.client.take_decode_failure().is_some() {}
+            return false;
+        }
         let mut decode_failure_busy = false;
         while let Some(failure) = self.client.take_decode_failure() {
             let ui_err = rc_types::Error::Decoder(format!(

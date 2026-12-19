@@ -116,7 +116,7 @@ pub(in crate::session_bridge) struct DesktopUpgradeCtx<'a> {
 /// 必须保持 `media_paused = true` 并立即返回 `false`——严禁取消暂停、严禁通知被控端恢复推流、
 /// 严禁向 UI 发射 `MediaResumed` / `MediaState(false)`，避免真实码流灌入 64×64 占位解码器。
 pub(in crate::session_bridge) fn try_resume_or_upgrade_desktop<F>(
-    ctx: DesktopUpgradeCtx<'_>,
+    mut ctx: DesktopUpgradeCtx<'_>,
     build_pipeline: F,
 ) -> bool
 where
@@ -204,7 +204,7 @@ where
             .user_pinned_codec
             .map(|c| CodecSelectionPref::Manual(c.into()))
             .unwrap_or_else(|| ctx.desired_codec_pref.sanitize_user_pref());
-        let v1_ext = if let Some(cc) = ctx.codec_choice {
+        let v1_ext = if let Some(cc) = ctx.codec_choice.as_deref_mut() {
             let decode_ev = codec_selector::cached_or_platform_codec_evidence(use_hw_decode).decode;
             let _ = cc.update_client_decode_evidence(decode_ev);
             cc.current_client_ext(cc.is_v1_active())
@@ -232,6 +232,7 @@ where
             .unwrap_or_else(|| ctx.desired_codec_pref.sanitize_user_pref());
         let v1_ext = ctx
             .codec_choice
+            .as_deref()
             .map(|cc| cc.current_client_ext(cc.is_v1_active()))
             .unwrap_or_default();
         let supports_clock_wrap =
@@ -261,6 +262,9 @@ where
     }
     *ctx.stream_started_at = Instant::now();
     ctx.client.set_media_paused(false);
+    if let Some(cc) = ctx.codec_choice.as_deref_mut() {
+        let _ = cc.set_media_paused(false);
+    }
     if let Some(payload) =
         display_ctrl::encode_display_ctrl(&DisplayControlMsg::SetMediaPaused { paused: false })
     {

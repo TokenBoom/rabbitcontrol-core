@@ -900,6 +900,17 @@ impl HostPipeline {
         self.cfg.fps
     }
 
+    /// 读取下一条将发出的线格式 `wire_seq`（供同 `stream_id` 原位替换窗口管线时承接连续序号）。
+    pub fn next_wire_seq(&self) -> u16 {
+        self.next_wire_seq
+    }
+
+    /// 在首次发帧前设置起始线格式 `wire_seq`（同 `stream_id` 原位替换窗口管线时避免控制端
+    /// `ArrivalTracker` 在前 `N` 帧丢包检测失明）。
+    pub fn set_initial_wire_seq(&mut self, seq: u16) {
+        self.next_wire_seq = seq;
+    }
+
     /// 更新传输层待发队列背压状态（供会话层在 `Pacer` 排队超出稳态预算时于编码前让路非 IDR 帧，
     /// 保持 H.264/HEVC 参考链 100% 完整，杜绝编码后 Pacer 淘汰引发的级联 IDR 风暴）。
     ///

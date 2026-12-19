@@ -36,6 +36,7 @@ mod lifecycle;
 mod stream_reconfig;
 mod tx_backpressure;
 mod types;
+mod window_stream_codec;
 mod window_streams;
 
 pub use handshake::{

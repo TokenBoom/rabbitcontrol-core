@@ -23,7 +23,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.94"
+version = "0.2.95"
 edition = "2021"
 rust-version = "1.100"
 license = "AGPL-3.0-only"

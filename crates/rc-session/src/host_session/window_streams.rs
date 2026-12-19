@@ -75,7 +75,7 @@ fn window_pipeline_reaper_tx() -> &'static mpsc::SyncSender<HostPipeline> {
 }
 
 /// 将已移除的窗口管线交由共享有界后台回收线程异步停机释放，避免在媒体主循环同步阻塞 1.5–3s。
-fn reap_window_pipeline_async(pipeline: HostPipeline) {
+pub(super) fn reap_window_pipeline_async(pipeline: HostPipeline) {
     if let Err(err) = window_pipeline_reaper_tx().try_send(pipeline) {
         let mut pipeline = match err {
             mpsc::TrySendError::Full(p) | mpsc::TrySendError::Disconnected(p) => p,
@@ -117,6 +117,8 @@ pub struct WindowStreamConfig {
     pub bitrate_bps: u32,
     /// 视频编解码器（默认 `Codec::H264`；弹窗建议使用 `Codec::H264`）。
     pub codec: rc_encode::Codec,
+    /// 主编码器初始化失败时的显式有序回退梯队（由调用方按双端硬件交集构造，末位通常为 `Codec::H264`；默认空）。
+    pub fallback_codecs: Vec<rc_encode::Codec>,
     /// 是否为浮动弹窗/菜单（在 [`WindowBitrateAllocator`] 中享有 1.5–3 Mbps 保底预算）。
     pub is_floating_popover: bool,
     /// 是否优先硬件编码器。
@@ -134,6 +136,7 @@ impl WindowStreamConfig {
             fps: 60,
             bitrate_bps: 0,
             codec: rc_encode::Codec::H264,
+            fallback_codecs: Vec::new(),
             is_floating_popover: false,
             prefer_hardware: false,
             pace_capture: false,
@@ -334,6 +337,10 @@ pub(super) struct HostWindowStream {
     pub(super) last_synced_capture_res_gen: u64,
     pub(super) is_floating_popover: bool,
     pub(super) current_bitrate_bps: u32,
+    /// 调用方最近一次期望该窗口流使用的目标编码格式（供原位编码对账防死循环）。
+    pub(super) requested_codec: rc_encode::Codec,
+    /// 当前运行中窗口管线实际生效的编码格式。
+    pub(super) actual_codec: rc_encode::Codec,
     pub(super) last_active_us: Option<u32>,
     pub(super) is_idle: bool,
     pub(super) last_sent_frame_seq: Option<u64>,
@@ -449,15 +456,17 @@ impl HostSession {
         self.focused_window_stream
     }
 
-    /// 打开一路新的单应用窗口媒体流（自动选用单应用窗口编码后端），返回分配的 `stream_id`（`1..=255`）。
+    /// 打开一路新的单应用窗口媒体流（自动选用单应用窗口编码后端，真实平台下严格按硬件准入与
+    /// `fallback_codecs` 梯队尝试且绝不静默落入 `FakeEncoder`），返回分配的 `stream_id`（`1..=255`）。
     pub fn open_window_stream(
         &mut self,
         cfg: WindowStreamConfig,
         capture: Box<dyn CaptureBackend>,
     ) -> Result<u8> {
-        let pcfg = self.build_window_pipeline_config(&cfg)?;
-        let encoder = rc_pipeline::select_window_encoder(&pcfg)?;
-        self.open_window_stream_inner(cfg, pcfg, capture, encoder)
+        let mut pcfg = self.build_window_pipeline_config(&cfg)?;
+        let (encoder, actual_codec) =
+            super::window_stream_codec::select_window_stream_encoder(&mut pcfg, &cfg)?;
+        self.open_window_stream_inner(cfg, pcfg, capture, encoder, actual_codec)
     }
 
     /// 打开一路新的单应用窗口媒体流（显式注入编码后端，用于离线确定性测试与定制编码器）。
@@ -468,7 +477,8 @@ impl HostSession {
         encoder: Box<dyn Encoder>,
     ) -> Result<u8> {
         let pcfg = self.build_window_pipeline_config(&cfg)?;
-        self.open_window_stream_inner(cfg, pcfg, capture, encoder)
+        let actual_codec = cfg.codec;
+        self.open_window_stream_inner(cfg, pcfg, capture, encoder, actual_codec)
     }
 
     /// 按当前运行模式将连接总码率 `total_bps` 切分为 `(desktop_bps, window_bps)`，
@@ -595,6 +605,7 @@ impl HostSession {
         pcfg: PipelineConfig,
         capture: Box<dyn CaptureBackend>,
         encoder: Box<dyn Encoder>,
+        actual_codec: rc_encode::Codec,
     ) -> Result<u8> {
         let stream_id = self.alloc_window_stream_id()?;
         let init_bps = pcfg.bitrate_bps;
@@ -625,6 +636,8 @@ impl HostSession {
             last_synced_capture_res_gen: 0,
             is_floating_popover: cfg.is_floating_popover,
             current_bitrate_bps: init_bps,
+            requested_codec: cfg.codec,
+            actual_codec,
             last_active_us: None,
             is_idle: false,
             last_sent_frame_seq: None,

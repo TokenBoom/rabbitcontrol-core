@@ -62,12 +62,13 @@ impl SessionLoopCtx<'_> {
     }
 
     /// 活跃流循环中检查后台硬件能力探测是否刚刚完成：
-    /// 仅做一次无锁原子读；暂停态或首次建流宽限期跳过消费，待恢复桌面后再自然触发。
+    /// 仅做一次无锁原子读；暂停态无桌面管线（如纯窗口/纯工具模式）同样允许刷新能力快照与目标编码格式
+    ///（不拉起桌面采集、不改写 `negotiated` 分辨率），仅在首次建流宽限期或无头恢复受阻时跳过。
     pub(in crate::host_bridge) fn poll_hardware_caps_refresh(&mut self) {
         if !self.hardware_media_active
             || !self.can_start_or_rebuild_desktop_pipeline()
             || self.host.is_initial_pipeline_pending()
-            || self.host.is_media_paused()
+            || (self.host.is_media_paused() && self.host.has_pipeline())
         {
             return;
         }
@@ -89,10 +90,15 @@ impl SessionLoopCtx<'_> {
             self.push_session_display_caps();
             return;
         }
+        if self.codec_choice.is_v1_ready() {
+            // v1 四步握手中间态（SendAckOnly：ready == true 尚未 Activated）：
+            // 严禁落入旧端 recompute_plan 抢先改写 active_codec，仅推送最新能力快照，待 Activated 后走 v1 收口。
+            self.push_session_display_caps();
+            return;
+        }
         if self.codec_negotiator.has_client_media_caps()
             && !self.codec_negotiator.is_manual_pref()
             && self.codec_choice.manual_lock().is_none()
-            && !self.host.is_media_paused()
         {
             if let Some(cur) = self.host.negotiated() {
                 let prev_codec = self.host.active_codec();
@@ -107,6 +113,18 @@ impl SessionLoopCtx<'_> {
                 let plan = self.codec_negotiator.recompute_plan(target, net_hint);
                 let hevc_blocked = plan.codec == rc_encode::Codec::Hevc && self.hevc_runtime_failed;
                 if plan.codec != prev_codec && !hevc_blocked {
+                    // 暂停态且无活动桌面管线（如纯窗口/纯工具模式）：无副作用更新目标编码格式，
+                    // 绝不拉起桌面采集、不改写 negotiated 分辨率，也绝不因未试探编码器误置 hevc_runtime_failed。
+                    if self.host.is_media_paused() {
+                        if !self.host.has_pipeline()
+                            && self.host.set_paused_active_codec(plan.codec)
+                        {
+                            self.clear_deferred_set_stream_codec();
+                            self.codec_negotiator.bump_generation();
+                        }
+                        self.push_session_display_caps();
+                        return;
+                    }
                     self.clear_deferred_set_stream_codec();
                     let unclipped_res = if self.auto_hidpi_active {
                         self.compute_session_hidpi_target(
@@ -241,5 +259,132 @@ impl SessionLoopCtx<'_> {
             }
         }
         self.push_session_display_caps();
+    }
+
+    /// 旧端兼容路径在 `SetMediaPaused(false)` 恢复桌面管线前，按 `prev_codec` 对齐 `auto_hidpi_active`
+    /// 与 30 分钟 `compute_ceiling_memory` 夹紧，防止暂停态热刷新升级 `active_codec` 后退回 1× 分辨率
+    /// 或绕过 30 分钟算力上限，并同步处理 `adaptive_caps` 清理与回退熔断。
+    pub(super) fn resume_desktop_legacy_with_ceiling(
+        &mut self,
+        prev_codec: rc_encode::Codec,
+    ) -> rc_types::Result<()> {
+        let orig_cur = self.host.negotiated();
+        let mut ceiling_adaptive: Option<AdaptiveCapsMeta> = None;
+        let mut target_w_h_fps: Option<(u32, u32, u32)> = None;
+        let mut adjusted_paused_params = false;
+
+        if let Some(cur) = orig_cur {
+            let unclipped_res = if self.auto_hidpi_active {
+                self.compute_session_hidpi_target(
+                    self.session_native_res,
+                    Some(self.session_max_res),
+                    cur.fps,
+                    prev_codec,
+                )
+            } else {
+                Resolution::new(cur.width, cur.height)
+            };
+            let now_ms = process_monotonic_ms();
+            let ceil_key = self.current_compute_ceiling_key(prev_codec);
+            let ceiling_entry = with_compute_ceiling_memory(|mem| mem.get(&ceil_key, now_ms));
+            let (target_res, target_fps, adaptive) = match ceiling_entry {
+                Some(ceil)
+                    if unclipped_res.width > ceil.max_width
+                        || unclipped_res.height > ceil.max_height
+                        || cur.fps > ceil.max_fps =>
+                {
+                    let clamped_w = unclipped_res.width.min(ceil.max_width).max(2) & !1;
+                    let clamped_h = unclipped_res.height.min(ceil.max_height).max(2) & !1;
+                    let clamped_fps = cur.fps.min(ceil.max_fps).max(1);
+                    let reason =
+                        if clamped_w < unclipped_res.width || clamped_h < unclipped_res.height {
+                            ADAPTIVE_REASON_ENCODE_OVERLOAD_RES
+                        } else {
+                            ADAPTIVE_REASON_ENCODE_OVERLOAD_FPS
+                        };
+                    (
+                        Resolution::new(clamped_w, clamped_h),
+                        clamped_fps,
+                        Some(AdaptiveCapsMeta {
+                            adaptive_reason: Some(reason.to_string()),
+                            requested_width: Some(unclipped_res.width),
+                            requested_height: Some(unclipped_res.height),
+                            requested_fps: Some(cur.fps),
+                        }),
+                    )
+                }
+                _ => (unclipped_res, cur.fps, None),
+            };
+            ceiling_adaptive = adaptive;
+            target_w_h_fps = Some((target_res.width, target_res.height, target_fps));
+            if (target_res.width, target_res.height) != (cur.width, cur.height)
+                || target_fps != cur.fps
+            {
+                // 仍处于暂停无管线态：仅更新 negotiated 目标参数，不拉起管线，交由紧随的 resume_media() 一次建流。
+                if self
+                    .host
+                    .reconfigure_stream_with_codec(
+                        target_res.width,
+                        target_res.height,
+                        Some(target_fps),
+                        Some(self.session_max_res),
+                        Some(prev_codec),
+                    )
+                    .is_ok()
+                {
+                    adjusted_paused_params = true;
+                }
+            }
+        }
+
+        if let Err(err) = self.host.resume_media() {
+            if adjusted_paused_params {
+                if let Some(cur) = orig_cur {
+                    let _ = self.host.reconfigure_stream_with_codec(
+                        cur.width,
+                        cur.height,
+                        Some(cur.fps),
+                        Some(self.session_max_res),
+                        Some(prev_codec),
+                    );
+                }
+            }
+            return Err(err);
+        }
+
+        let actual_codec = self.host.active_codec();
+        if actual_codec != prev_codec {
+            if let Some((tw, th, _)) = target_w_h_fps {
+                let tier = crate::codec_selector::ResolutionTier::from_dimensions(tw, th);
+                self.codec_negotiator.trip_breaker_for(
+                    prev_codec,
+                    tier,
+                    "legacy resume desktop encoder init failed",
+                );
+            }
+            self.adaptive_caps = AdaptiveCapsMeta::default();
+            return Ok(());
+        }
+
+        if let Some(meta) = ceiling_adaptive {
+            self.adaptive_caps = meta;
+        } else if self.auto_hidpi_active
+            || self.host.negotiated().is_some_and(|n| {
+                self.adaptive_caps.requested_width.is_some_and(|rw| {
+                    n.width >= rw
+                        && self
+                            .adaptive_caps
+                            .requested_height
+                            .is_none_or(|rh| n.height >= rh)
+                        && self
+                            .adaptive_caps
+                            .requested_fps
+                            .is_none_or(|rf| n.fps >= rf)
+                })
+            })
+        {
+            self.adaptive_caps = AdaptiveCapsMeta::default();
+        }
+        Ok(())
     }
 }

@@ -15,6 +15,7 @@ use crate::codec_selector::{
     confirmed_manual_max_dimensions, evaluate_manual_codec, fallback_evidence_for_direction,
     ResolutionTier,
 };
+use crate::display_ctrl::CodecOpOutcome;
 
 use super::super::compute_bwe::{
     process_monotonic_ms, with_compute_ceiling_memory, ADAPTIVE_REASON_ENCODE_OVERLOAD_FPS,
@@ -126,55 +127,13 @@ impl SessionLoopCtx<'_> {
         out
     }
 
-    /// 在 `codec_choice_v1` 激活、控制端解码证据更新或本机后台硬件探测完成后，统一按
-    /// `AV1 > HEVC > H.264` 选定最优双端硬件格式（无硬件时回落 H.264 软编/软解兜底）。
-    ///
-    /// 纪律：
-    /// - 严格遵守 30 分钟 `compute_ceiling_memory`（夹紧首候选起步，绝不擦除过载记忆）；
-    /// - 若当前管线已存活、已处于最优格式且未从软编升级至硬编，零重建幂等返回（防止 ComputeBWE 降档被拉回）；
-    /// - 重建前清空 `attempt_excluded`，对硬件初始化失败格式按其自身目标分辨率档位精准熔断。
-    pub(super) fn reconcile_v1_auto_codec_selection(&mut self) {
-        if !self.can_start_or_rebuild_desktop_pipeline()
-            || self.codec_choice.manual_lock().is_some()
-            || self.codec_negotiator.is_manual_pref()
-            || self.host.is_media_paused()
-        {
-            return;
-        }
-        let Some(cur) = self.host.negotiated() else {
-            return;
-        };
-        let prev_codec = self.host.active_codec();
-        let initial_pending = self.host.is_initial_pipeline_pending();
-        let is_first_pipeline =
-            initial_pending || self.host.pipeline_generation() == self.epoch_start_pipeline_gen;
-        let max_fps = self.host.caps().fps.max(1);
-        let base_fps = cur.fps.clamp(1, max_fps);
-        let base_res = Resolution::new(cur.width, cur.height);
-        let res_policy = if self.auto_hidpi_active {
-            RebuildResPolicy::AutoHiDpi {
-                native: self.session_native_res,
-                max: self.session_max_res,
-                panel: self.session_native_panel,
-            }
-        } else {
-            RebuildResPolicy::Exact(base_res)
-        };
-        let fallback_ev =
-            fallback_evidence_for_direction(rc_pipeline::CodecDirection::Decode, &[], 0);
-        let now_ms = process_monotonic_ms();
-        let mut candidates = self.collect_valid_candidates(
-            &[Codec::Av1, Codec::Hevc, Codec::H264],
-            res_policy,
-            base_fps,
-            &[],
-            None,
-            &fallback_ev,
-            true,
-            true,
-        );
-        // 先对每个候选应用 30 分钟算力上限记忆夹紧，再按实际夹紧后的有效分辨率档位过滤已熔断项，
-        // 保证「查熔断」与「写熔断」严格使用同一档位，绝不重复试探已熔断的夹紧档位。
+    /// 对有序候选列表逐项应用 30 分钟算力上限记忆夹紧，并按夹紧后的有效分辨率档位过滤已熔断硬件候选。
+    fn apply_compute_ceiling_to_candidates(
+        &self,
+        mut candidates: Vec<StreamRebuildCandidate>,
+        now_ms: u64,
+        filter_tripped_breaker: bool,
+    ) -> (Vec<StreamRebuildCandidate>, Vec<Option<AdaptiveCapsMeta>>) {
         let mut ceiling_adaptive_by_idx: Vec<Option<AdaptiveCapsMeta>> =
             Vec::with_capacity(candidates.len());
         let mut filtered_candidates = Vec::with_capacity(candidates.len());
@@ -208,7 +167,7 @@ impl SessionLoopCtx<'_> {
                 }
                 _ => None,
             };
-            if cand.policy.require_hardware {
+            if filter_tripped_breaker && cand.policy.require_hardware {
                 let effective_tier =
                     ResolutionTier::from_dimensions(cand.resolution.width, cand.resolution.height);
                 if self
@@ -222,11 +181,112 @@ impl SessionLoopCtx<'_> {
             filtered_candidates.push(cand);
             ceiling_adaptive_by_idx.push(adaptive);
         }
-        let candidates = filtered_candidates;
+        (filtered_candidates, ceiling_adaptive_by_idx)
+    }
+
+    /// 在 `codec_choice_v1` 激活、控制端解码证据更新或本机后台硬件探测完成后，统一按
+    /// `AV1 > HEVC > H.264` 选定最优双端硬件格式（无硬件时回落 H.264 软编/软解兜底）。
+    ///
+    /// 纪律：
+    /// - 暂停态且无活动桌面管线（如纯窗口模式 / 纯工具模式）时，仅无副作用更新 `active_codec`
+    ///   并推进 `state_rev`，绝不改写 `negotiated` 分辨率/帧率，也绝不拉起桌面采集管线；
+    /// - 严格遵守 30 分钟 `compute_ceiling_memory`（夹紧首候选起步，绝不擦除过载记忆）；
+    /// - 若当前管线已存活、已处于最优格式且未从软编升级至硬编，零重建幂等返回（防止 ComputeBWE 降档被拉回）；
+    /// - 重建前清空 `attempt_excluded`，对硬件初始化失败格式按其自身目标分辨率档位精准熔断。
+    pub(super) fn reconcile_v1_auto_codec_selection(&mut self) {
+        if !self.can_start_or_rebuild_desktop_pipeline()
+            || self.codec_choice.manual_lock().is_some()
+            || self.codec_negotiator.is_manual_pref()
+        {
+            return;
+        }
+        let is_paused = self.host.is_media_paused();
+        if is_paused && self.host.has_pipeline() {
+            return;
+        }
+        let Some(cur) = self.host.negotiated() else {
+            return;
+        };
+        let prev_codec = self.host.active_codec();
+        let initial_pending = self.host.is_initial_pipeline_pending();
+        let is_first_pipeline =
+            initial_pending || self.host.pipeline_generation() == self.epoch_start_pipeline_gen;
+        let max_fps = self.host.caps().fps.max(1);
+        let base_fps = cur.fps.clamp(1, max_fps);
+        let base_res = Resolution::new(cur.width, cur.height);
+        let res_policy = if self.auto_hidpi_active {
+            RebuildResPolicy::AutoHiDpi {
+                native: self.session_native_res,
+                max: self.session_max_res,
+                panel: self.session_native_panel,
+            }
+        } else {
+            RebuildResPolicy::Exact(base_res)
+        };
+        let fallback_ev =
+            fallback_evidence_for_direction(rc_pipeline::CodecDirection::Decode, &[], 0);
+        let now_ms = process_monotonic_ms();
+        let raw_candidates = self.collect_valid_candidates(
+            &[Codec::Av1, Codec::Hevc, Codec::H264],
+            res_policy,
+            base_fps,
+            &[],
+            None,
+            &fallback_ev,
+            true,
+            true,
+        );
+        // 先对每个候选应用 30 分钟算力上限记忆夹紧，再按实际夹紧后的有效分辨率档位过滤已熔断项，
+        // 保证「查熔断」与「写熔断」严格使用同一档位，绝不重复试探已熔断的夹紧档位。
+        let (candidates, ceiling_adaptive_by_idx) =
+            self.apply_compute_ceiling_to_candidates(raw_candidates, now_ms, true);
         let Some(first) = candidates.first().copied() else {
             return;
         };
-        let ceiling_adaptive = ceiling_adaptive_by_idx.into_iter().next().flatten();
+
+        // 暂停态无桌面管线：仅无副作用更新目标编码格式（绝不改写 negotiated 分辨率，也不拉起桌面采集）。
+        // 若原格式（HEVC/AV1）仅因任一侧处于 Probing（或在硬件活跃时仅剩 tier-2 软兜底且原格式状态 Unknown）
+        // 而暂未入围，必须保持原格式不误降级。
+        if is_paused {
+            if first.codec != prev_codec {
+                if prev_codec != Codec::H264 {
+                    let prev_res = match res_policy {
+                        RebuildResPolicy::Exact(base) => base.to_even(),
+                        RebuildResPolicy::AutoHiDpi { native, max, panel } => self
+                            .compute_session_hidpi_target_with_panel(
+                                panel,
+                                native,
+                                Some(max),
+                                base_fps,
+                                prev_codec,
+                            ),
+                    };
+                    let prev_ctx =
+                        self.build_manual_ctx(prev_res.width, prev_res.height, &fallback_ev);
+                    let prev_decision = evaluate_manual_codec(&prev_ctx, prev_codec);
+                    if !prev_decision.allowed
+                        && (prev_decision.reason == CodecRestrictionReason::Probing
+                            || (self.prefer_hardware
+                                && self.hardware_video_active
+                                && !first.policy.require_hardware
+                                && matches!(
+                                    prev_decision.reason,
+                                    CodecRestrictionReason::UnknownCapability
+                                        | CodecRestrictionReason::Unknown
+                                )))
+                    {
+                        return;
+                    }
+                }
+                if self.host.set_paused_active_codec(first.codec) {
+                    self.clear_deferred_set_stream_codec();
+                    self.codec_choice.clear_attempt_excluded();
+                    self.codec_negotiator.bump_generation();
+                    self.codec_choice.bump_state_rev();
+                }
+            }
+            return;
+        }
 
         // 若当前实时编码器处于软件兜底而首候选已升级为硬编，必须触发升级重建；
         // 否则只要当前管线存活且编码格式已匹配最优项，即幂等返回（保护 ComputeBWE 降档不被拉高）。
@@ -251,6 +311,8 @@ impl SessionLoopCtx<'_> {
         match rebuild {
             Ok(outcome) => {
                 self.sync_after_initial_pipeline_build(is_first_pipeline);
+                let fell_back_to_sw =
+                    first.policy.require_hardware && !outcome.actual_require_hardware;
                 for &failed in &outcome.failed_codecs {
                     if failed != outcome.actual_codec {
                         self.codec_choice.add_attempt_excluded(failed);
@@ -282,15 +344,31 @@ impl SessionLoopCtx<'_> {
                         self.codec_negotiator.bump_generation();
                     }
                     self.codec_choice.sync_attempt_start_seq(outcome.start_seq);
-                    if let Some(adaptive_meta) = ceiling_adaptive {
-                        if outcome.actual_codec == first.codec
-                            && outcome.actual_require_hardware == first.policy.require_hardware
-                        {
-                            self.adaptive_caps = adaptive_meta;
-                        } else if outcome.actual_codec != prev_codec {
-                            self.adaptive_caps = AdaptiveCapsMeta::default();
-                        }
-                    } else if outcome.actual_codec != prev_codec {
+                    let matched_ceiling_adaptive = candidates
+                        .iter()
+                        .zip(ceiling_adaptive_by_idx)
+                        .find(|(cand, _)| {
+                            cand.codec == outcome.actual_codec
+                                && cand.policy.require_hardware == outcome.actual_require_hardware
+                        })
+                        .and_then(|(_, meta)| meta);
+                    if let Some(adaptive_meta) = matched_ceiling_adaptive {
+                        self.adaptive_caps = adaptive_meta;
+                    } else if matches!(res_policy, RebuildResPolicy::AutoHiDpi { .. })
+                        || outcome.actual_codec != prev_codec
+                        || fell_back_to_sw
+                        || self.adaptive_caps.requested_width.is_some_and(|rw| {
+                            outcome.params.width >= rw
+                                && self
+                                    .adaptive_caps
+                                    .requested_height
+                                    .is_none_or(|rh| outcome.params.height >= rh)
+                                && self
+                                    .adaptive_caps
+                                    .requested_fps
+                                    .is_none_or(|rf| outcome.params.fps >= rf)
+                        })
+                    {
                         self.adaptive_caps = AdaptiveCapsMeta::default();
                     }
                     // 自动选型与后台刷新严禁擦除 30 分钟算力上限记忆（clear_cooldown = false）。
@@ -310,5 +388,136 @@ impl SessionLoopCtx<'_> {
                 );
             }
         }
+    }
+
+    /// `SetMediaPaused(false)` 恢复桌面流时的 v1 受控重建：
+    /// 结合 `AutoHiDpi`/`Exact` 策略与 30 分钟 `compute_ceiling_memory` 夹紧，确保从纯窗口/纯工具
+    /// 切回桌面时 HEVC/AV1 正常升 HiDPI、失败回退 H.264 时守住 Retina 1× 逻辑分辨率保护。
+    pub(super) fn resume_desktop_v1_with_ceiling(
+        &mut self,
+        target_codec: Codec,
+        res_policy: RebuildResPolicy,
+        target_fps: u32,
+    ) -> rc_types::Result<()> {
+        let max_fps = self.host.caps().fps.max(1);
+        let clamped_fps = target_fps.clamp(1, max_fps);
+        let prev_codec = self.host.active_codec();
+        let locked = self.codec_choice.manual_lock();
+        let primary_manual = locked.map(|c| (c, 0));
+        let ordered = [
+            target_codec,
+            prev_codec,
+            Codec::Av1,
+            Codec::Hevc,
+            Codec::H264,
+        ];
+        let fallback_ev =
+            fallback_evidence_for_direction(rc_pipeline::CodecDirection::Decode, &[], 0);
+        let now_ms = process_monotonic_ms();
+        let skip_breaker = locked.is_none();
+        let raw_candidates = self.collect_valid_candidates(
+            &ordered,
+            res_policy,
+            clamped_fps,
+            &[],
+            primary_manual,
+            &fallback_ev,
+            skip_breaker,
+            true,
+        );
+        let (candidates, ceiling_adaptive_by_idx) =
+            self.apply_compute_ceiling_to_candidates(raw_candidates, now_ms, skip_breaker);
+        let Some(first) = candidates.first().copied() else {
+            return Err(rc_types::Error::Encoder(
+                "no valid desktop codec candidates available for v1 resume".into(),
+            ));
+        };
+        self.codec_choice.clear_attempt_excluded();
+        let outcome = self
+            .host
+            .reconfigure_stream_with_candidates(&candidates, true, true)?;
+        let first_req_hw = first.policy.require_hardware;
+        let fell_back_to_sw = first_req_hw && !outcome.actual_require_hardware;
+        for &failed in &outcome.failed_codecs {
+            if failed != outcome.actual_codec {
+                self.codec_choice.add_attempt_excluded(failed);
+            }
+            let tier = candidates
+                .iter()
+                .find(|c| c.codec == failed && c.policy.require_hardware)
+                .or_else(|| candidates.iter().find(|c| c.codec == failed))
+                .map(|c| ResolutionTier::from_dimensions(c.resolution.width, c.resolution.height))
+                .unwrap_or_else(|| {
+                    ResolutionTier::from_dimensions(outcome.params.width, outcome.params.height)
+                });
+            self.codec_negotiator.trip_breaker_for(
+                failed,
+                tier,
+                "v1 resume desktop rebuild failed",
+            );
+            if failed == Codec::Hevc {
+                self.hevc_runtime_failed = true;
+            }
+        }
+        if outcome.tried_count > 0 {
+            let expected_accel_met = outcome.actual_require_hardware
+                || !(self.prefer_hardware && self.hardware_video_active);
+            if outcome.actual_codec == Codec::Hevc && !fell_back_to_sw && expected_accel_met {
+                self.hevc_runtime_failed = false;
+            }
+            if outcome.actual_codec == target_codec && !fell_back_to_sw && expected_accel_met {
+                let tier =
+                    ResolutionTier::from_dimensions(outcome.params.width, outcome.params.height);
+                self.codec_negotiator
+                    .clear_breaker_for(outcome.actual_codec, tier);
+            }
+            if outcome.actual_codec != target_codec || fell_back_to_sw {
+                if outcome.actual_codec != prev_codec {
+                    self.codec_negotiator.bump_generation();
+                }
+                if fell_back_to_sw {
+                    self.codec_choice.clear_manual_lock();
+                }
+                self.codec_choice.commit_runtime_recovery(
+                    outcome.actual_codec,
+                    CodecOpOutcome::Fallback,
+                    CodecRestrictionReason::EncoderInitFailed,
+                    Some(outcome.start_seq),
+                );
+            } else {
+                if outcome.actual_codec != prev_codec {
+                    self.codec_negotiator.bump_generation();
+                }
+                self.codec_choice.sync_attempt_start_seq(outcome.start_seq);
+            }
+            let matched_ceiling_adaptive = candidates
+                .iter()
+                .zip(ceiling_adaptive_by_idx)
+                .find(|(cand, _)| {
+                    cand.codec == outcome.actual_codec
+                        && cand.policy.require_hardware == outcome.actual_require_hardware
+                })
+                .and_then(|(_, meta)| meta);
+            if let Some(adaptive_meta) = matched_ceiling_adaptive {
+                self.adaptive_caps = adaptive_meta;
+            } else if matches!(res_policy, RebuildResPolicy::AutoHiDpi { .. })
+                || outcome.actual_codec != prev_codec
+                || fell_back_to_sw
+                || self.adaptive_caps.requested_width.is_some_and(|rw| {
+                    outcome.params.width >= rw
+                        && self
+                            .adaptive_caps
+                            .requested_height
+                            .is_none_or(|rh| outcome.params.height >= rh)
+                        && self
+                            .adaptive_caps
+                            .requested_fps
+                            .is_none_or(|rf| outcome.params.fps >= rf)
+                })
+            {
+                self.adaptive_caps = AdaptiveCapsMeta::default();
+            }
+        }
+        Ok(())
     }
 }

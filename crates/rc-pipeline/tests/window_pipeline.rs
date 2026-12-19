@@ -655,3 +655,132 @@ fn idle_encode_loop_wakes_immediately_on_bitrate_idr_and_shutdown() {
     pipe_bitrate.shutdown();
     pipe_passthrough.shutdown();
 }
+
+#[test]
+fn window_encoder_for_attempt_enforces_hardware_policy_and_wire_seq_continuity() {
+    use rc_pipeline::{
+        CodecAccelerationEvidence, CodecAttemptPolicy, CreatedEncoder, PlatformMediaProvider,
+    };
+
+    struct SwOnlyWindowProvider;
+    impl PlatformMediaProvider for SwOnlyWindowProvider {
+        fn create_window_encoder(
+            &self,
+            cfg: &PipelineConfig,
+        ) -> Result<(Box<dyn Encoder>, &'static str)> {
+            Ok((
+                Box::new(FakeEncoder::new(default_encoder_config(cfg))?),
+                "mf-sw",
+            ))
+        }
+    }
+
+    struct HwWindowProvider;
+    impl PlatformMediaProvider for HwWindowProvider {
+        fn create_window_encoder_for_attempt(
+            &self,
+            cfg: &PipelineConfig,
+            _policy: &CodecAttemptPolicy,
+        ) -> Result<CreatedEncoder> {
+            Ok(CreatedEncoder {
+                encoder: Box::new(FakeEncoder::new(default_encoder_config(cfg))?),
+                label: "mf-nvenc",
+                acceleration: CodecAccelerationEvidence::VerifiedHardware,
+            })
+        }
+    }
+
+    let res = Resolution::new(256, 144);
+    let mut cfg = test_pcfg(res);
+    cfg.codec = rc_encode::Codec::Hevc;
+    cfg.prefer_hardware = true;
+
+    // 1) 软件标签在 require_hardware=true 下必须被拒绝，在 require_hardware=false 下放行
+    assert!(
+        SwOnlyWindowProvider
+            .create_window_encoder_for_attempt(&cfg, &CodecAttemptPolicy::auto(true))
+            .is_err(),
+        "software window encoder must be rejected when require_hardware=true"
+    );
+    let sw_ok = SwOnlyWindowProvider
+        .create_window_encoder_for_attempt(&cfg, &CodecAttemptPolicy::auto(false))
+        .expect("software window encoder allowed when require_hardware=false");
+    assert_eq!(sw_ok.acceleration, CodecAccelerationEvidence::Software);
+
+    // 2) 真实硬件标签在 require_hardware=true 下通过
+    let hw_ok = HwWindowProvider
+        .create_window_encoder_for_attempt(&cfg, &CodecAttemptPolicy::auto(true))
+        .expect("hardware window encoder allowed when require_hardware=true");
+    assert_eq!(
+        hw_ok.acceleration,
+        CodecAccelerationEvidence::VerifiedHardware
+    );
+
+    // 3) HostPipeline::next_wire_seq / set_initial_wire_seq 承接连续线序号不归零（5s 宽裕墙钟 + 仅在出帧后推虚拟钟，对 CI 抖动免疫）
+    let shared_seq = Arc::new(AtomicU64::new(0));
+    let mut pipe1 = HostPipeline::new_window_pipeline(
+        test_pcfg(res),
+        1,
+        make_fake_capture(res, 60),
+        Arc::clone(&shared_seq),
+        None,
+    )
+    .expect("pipe1");
+    pipe1.request_idr();
+    let mut emitted_wire_seqs = Vec::new();
+    let mut now1_us = 0u32;
+    let deadline1 = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline1 && emitted_wire_seqs.len() < 2 {
+        if let Some(dgs) = pipe1.tick(now1_us).expect("pipe1 tick") {
+            let mut got_new = false;
+            for dg in &dgs {
+                let hdr = MediaHeader::parse(dg).expect("parse hdr");
+                if !emitted_wire_seqs.contains(&hdr.wire_seq) {
+                    emitted_wire_seqs.push(hdr.wire_seq);
+                    got_new = true;
+                }
+            }
+            if got_new {
+                now1_us = now1_us.wrapping_add(16_667);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        emitted_wire_seqs.len() >= 2,
+        "pipe1 must emit at least 2 frames: {emitted_wire_seqs:?}"
+    );
+    let carry_wire_seq = pipe1.next_wire_seq();
+    assert_eq!(carry_wire_seq, emitted_wire_seqs.len() as u16);
+    pipe1.shutdown();
+
+    let mut pipe2 = HostPipeline::new_window_pipeline(
+        test_pcfg(res),
+        1,
+        make_fake_capture(res, 60),
+        shared_seq,
+        None,
+    )
+    .expect("pipe2");
+    pipe2.set_initial_wire_seq(carry_wire_seq);
+    assert_eq!(pipe2.next_wire_seq(), carry_wire_seq);
+    pipe2.request_idr();
+    let mut first_pipe2_wire_seq = None;
+    let deadline2 = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline2 && first_pipe2_wire_seq.is_none() {
+        if let Some(dgs) = pipe2.tick(0).expect("pipe2 tick") {
+            if let Some(dg) = dgs.first() {
+                let hdr = MediaHeader::parse(dg).expect("parse pipe2 hdr");
+                first_pipe2_wire_seq = Some(hdr.wire_seq);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        first_pipe2_wire_seq,
+        Some(carry_wire_seq),
+        "replaced window pipeline must continue wire_seq seamlessly"
+    );
+    pipe2.shutdown();
+}

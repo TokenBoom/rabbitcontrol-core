@@ -6,17 +6,14 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rc_pipeline::{RectF, WindowCaptureConfig};
 use rc_session::{WindowStreamConfig, CONTROLLER_MODE_WATCH_ONLY, MAX_WINDOW_STREAMS};
 use rc_types::Resolution;
 
 use crate::display_ctrl::{
-    self, DisplayControlMsg, WindowAudioMode, WindowContentInset, WindowDisplaySchemeMode,
-    WindowKind, WindowTopologyItem, WindowTopologyState, MIN_WINDOW_RESIZE_HEIGHT,
-    MIN_WINDOW_RESIZE_WIDTH,
+    self, DisplayControlMsg, WindowAudioMode, WindowDisplaySchemeMode, WindowKind,
+    WindowTopologyItem, WindowTopologyState, MIN_WINDOW_RESIZE_HEIGHT, MIN_WINDOW_RESIZE_WIDTH,
 };
 
-use super::super::pipeline_factory::HostClockAnchor;
 use super::super::queues::{build_active_controller_session, publish_active_controller};
 use super::super::session_loop::SessionLoopCtx;
 use super::super::types::MAX_VIRTUAL_DISPLAYS_PER_SESSION;
@@ -429,7 +426,7 @@ impl SessionLoopCtx<'_> {
         );
     }
 
-    pub(super) fn ensure_stream_for_window_item(
+    pub(in crate::host_bridge) fn ensure_stream_for_window_item(
         &mut self,
         item: &mut WindowTopologyItem,
         non_normal_evict_candidates: &HashSet<u32>,
@@ -495,44 +492,7 @@ impl SessionLoopCtx<'_> {
             .negotiated()
             .map_or(60, |n| n.fps)
             .clamp(1, if is_popover { 60 } else { 120 });
-        let inset_map = Arc::clone(&self.window_mode.pending_content_insets);
-        let on_content_inset: rc_pipeline::ContentInsetCallback =
-            Arc::new(move |wid: u32, rect: RectF| {
-                let inset = WindowContentInset {
-                    x: rect.x.max(0.0).round() as u32,
-                    y: rect.y.max(0.0).round() as u32,
-                    width: rect.width.max(0.0).round() as u32,
-                    height: rect.height.max(0.0).round() as u32,
-                };
-                inset_map
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(wid, inset);
-            });
-        let clock_origin_us = self
-            .clock_anchor
-            .and_then(HostClockAnchor::resolve_or_anchor_host_clock_origin);
-        let cap_cfg = WindowCaptureConfig {
-            target_fps,
-            max_long_edge: 3840,
-            clock_origin_us,
-            is_floating_popover: is_popover,
-            window_layer: item.z_order,
-            on_content_inset: Some(on_content_inset),
-        };
-        #[allow(unused_mut)]
-        let mut cap_ov = None;
-        #[cfg(test)]
-        super::super::tests::hooks::fill_window_capture(
-            &self.window_mode.capture_factory,
-            item.window_id,
-            &cap_cfg,
-            &mut cap_ov,
-        );
-        let capture_res =
-            cap_ov.unwrap_or_else(|| rc_pipeline::create_window_capture(item.window_id, &cap_cfg));
-
-        let capture = match capture_res {
+        let capture = match self.build_window_capture_for_item(item, is_popover, target_fps) {
             Ok(cap) => cap,
             Err(err) => {
                 eprintln!(
@@ -553,17 +513,13 @@ impl SessionLoopCtx<'_> {
         if cap_info.scale.is_finite() && cap_info.scale >= 1.0 {
             item.scale_factor = (cap_info.scale * 100.0).round().clamp(100.0, 400.0) as u16;
         }
+        let (target_codec, fallback_codecs) =
+            self.compute_window_codec_plan(is_popover, actual_res);
         let mut stream_cfg = WindowStreamConfig::new(item.window_id, actual_res);
         stream_cfg.fps = target_fps;
         stream_cfg.is_floating_popover = is_popover;
-        stream_cfg.codec = if is_popover {
-            rc_encode::Codec::H264
-        } else {
-            self.codec_choice.effective_window_codec(
-                self.host.active_codec(),
-                self.codec_negotiator.host_encode_caps(),
-            )
-        };
+        stream_cfg.codec = target_codec;
+        stream_cfg.fallback_codecs = fallback_codecs;
         stream_cfg.prefer_hardware = self.prefer_hardware;
         stream_cfg.pace_capture = !self.prefer_hardware;
 

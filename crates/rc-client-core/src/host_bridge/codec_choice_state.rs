@@ -157,6 +157,10 @@ impl HostCodecChoiceState {
         self.enabled && self.v1_activated
     }
 
+    pub(super) const fn is_v1_ready(&self) -> bool {
+        self.enabled && self.ready
+    }
+
     pub(super) const fn acked_decode_rev(&self) -> u64 {
         self.acked_decode_rev
     }
@@ -463,6 +467,11 @@ impl HostCodecChoiceState {
             }
         }
         self.last_op = Some(result);
+        self.state_rev = self.state_rev.saturating_add(1);
+    }
+
+    /// 仅递增 `state_rev` 通知对端最新协商快照（不改写 `last_op` 与 `attempt_start_seq`）。
+    pub(super) fn bump_state_rev(&mut self) {
         self.state_rev = self.state_rev.saturating_add(1);
     }
 
