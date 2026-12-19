@@ -138,6 +138,7 @@ pub trait CtlPlatformHooks: Send + Sync {
     fn retain_decoded_frame(&self, frame: &DecodedFrame) -> Result<Arc<dyn RetainedFrame>, String> {
         match &frame.texture {
             FrameTexture::Cpu(_) => Ok(Arc::new(CpuRetainedFrame(frame.clone()))),
+            #[allow(unreachable_patterns)]
             other => Err(format!(
                 "platform GPU frame retention not implemented for {other:?}"
             )),
@@ -277,6 +278,7 @@ pub fn readback_cpu_frame_bgra(frame: &DecodedFrame) -> Result<BgraImage, String
                 )),
             }
         }
+        #[allow(unreachable_patterns)]
         other => Err(format!(
             "platform GPU frame readback not implemented for {other:?}"
         )),
