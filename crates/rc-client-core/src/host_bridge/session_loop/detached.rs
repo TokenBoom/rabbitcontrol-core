@@ -24,15 +24,22 @@ use super::super::types::{ActiveControllerPeerHints, HostTransportKind};
 use super::{HostMouseMode, LoopControl, SessionLoopCtx};
 
 impl SessionLoopCtx<'_> {
+    /// 进入 `Detached` 断链态时的一次性收敛：释放窗口在途按键、硬中止桌面解锁线程并重置密码校验驱动器。
+    pub(in crate::host_bridge) fn cleanup_on_enter_detached(&mut self) {
+        if !self.detached_window_inputs_released {
+            self.window_mode.release_held_inputs(None);
+            self.desktop_unlock_driver.cancel_and_reset();
+            self.password_verify_driver = TerminalVerifyDriver::new();
+            self.terminal_verify_driver = TerminalVerifyDriver::new();
+            self.detached_window_inputs_released = true;
+        }
+    }
+
     pub(in crate::host_bridge) fn step_detached(
         &mut self,
         busy_lan_worker: Option<&BusyLanRejectWorker>,
     ) -> LoopControl {
-        if !self.detached_window_inputs_released {
-            self.window_mode.release_held_inputs(None);
-            self.desktop_unlock_driver.cancel_and_reset();
-            self.detached_window_inputs_released = true;
-        }
+        self.cleanup_on_enter_detached();
         if let Some(ref probe) = self.sys_probe {
             probe.set_cursor_active(false);
             probe.invalidate_cursor_cache();
@@ -484,6 +491,7 @@ impl SessionLoopCtx<'_> {
         self.last_screen_state_check = Instant::now();
         self.terminal_lock_gate = TerminalLockGate::new(replaced_screen_state.0);
         self.terminal_verify_driver = TerminalVerifyDriver::new();
+        self.password_verify_driver = TerminalVerifyDriver::new();
         self.desktop_unlock_driver.cancel_and_reset();
         self.last_terminal_lock_prompt_sent = None;
         self.current_tool_perms = compute_effective_tool_permissions(

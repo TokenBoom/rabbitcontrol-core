@@ -399,6 +399,9 @@ pub enum DisplayControlMsg {
         /// 被控端是否支持 32-bit 媒体时钟跨 71.58 分钟连续回绕（双端均声明为 `true` 时禁用 70 分钟 `Bye(Refresh)`；旧端缺省为 `false`）。
         #[serde(default)]
         supports_clock_wrap: bool,
+        /// 被控端是否支持控制端预录入密码在线校验（`VerifySystemPasswordRequest`；旧版被控端缺省为 `false`）。
+        #[serde(default)]
+        supports_password_verify: bool,
     },
     /// 控制端 → 被控端：握手入流后上报本端非对称解码能力、细化能力、选型偏好与扩展包头位支持标志。
     ClientMediaCaps {
@@ -861,6 +864,31 @@ pub enum DisplayControlMsg {
         #[serde(default)]
         already_unlocked: bool,
         /// 本次失败是否由 OpenDirectory / 系统认证明确判定为密码错误（客户端仅凭此删除过期钥匙串密码）。
+        #[serde(default)]
+        invalid_password: bool,
+        /// 失败时的可读错误信息。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        /// 若触发防爆破退避冷却，剩余需等待秒数。
+        #[serde(default)]
+        retry_after_secs: u32,
+    },
+    /// 控制端 → 被控端（仅限本人账号自控）：取消在途的远程密码解锁桌面任务（立即中断逐字键击注入）。
+    DesktopUnlockCancel,
+    /// 控制端 → 被控端（仅限本人账号自控）：在线预校验系统登录密码真伪（绝不唤醒屏幕或注入键盘）。
+    VerifySystemPasswordRequest {
+        /// 待校验的被控端系统登录密码（`Debug` 自动脱敏）。
+        password: RedactedSecret,
+        /// 可选指定系统用户名。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        username: Option<String>,
+    },
+    /// 被控端 → 控制端：返回在线系统密码预校验结果。
+    VerifySystemPasswordResult {
+        /// 校验是否通过。
+        #[serde(default)]
+        ok: bool,
+        /// 失败是否由系统密码明确不匹配导致。
         #[serde(default)]
         invalid_password: bool,
         /// 失败时的可读错误信息。

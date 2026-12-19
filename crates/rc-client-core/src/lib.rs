@@ -9,6 +9,7 @@
 
 pub mod app_prefs;
 pub mod auth_client;
+pub mod auto_unlock;
 pub(crate) mod bridge_shared;
 pub mod cert_manager;
 pub mod clipboard_pull;

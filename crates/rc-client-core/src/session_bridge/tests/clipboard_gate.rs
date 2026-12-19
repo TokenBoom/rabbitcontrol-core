@@ -489,6 +489,7 @@ fn sync_clipboard_now_wakes_and_flushes_clipboard_notify_before_stream_b_and_cle
         window_shared: Arc::new(WindowBridgeShared::new()),
         lock_state_sync: Default::default(),
         clipboard_sync_requested: Arc::clone(&sync_flag),
+        peer_supports_password_verify: Arc::new(AtomicBool::new(false)),
         codec_choice_snapshot: Default::default(),
         session_exited: None,
         thread: None,
@@ -681,6 +682,7 @@ fn sync_clipboard_now_wakes_and_flushes_clipboard_notify_before_stream_b_and_cle
         window_shared: Arc::new(WindowBridgeShared::new()),
         lock_state_sync: Default::default(),
         clipboard_sync_requested: Arc::clone(&loop_sync_flag),
+        peer_supports_password_verify: Arc::new(AtomicBool::new(false)),
         codec_choice_snapshot: Default::default(),
     };
     let est = EstablishedSession {

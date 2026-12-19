@@ -157,6 +157,7 @@ fn encode_decode_roundtrip_and_size_limit() {
         supports_window_virtual_display: None,
         codec_choice_v1: Default::default(),
         supports_clock_wrap: false,
+        supports_password_verify: false,
     };
     let encoded_caps = encode_display_ctrl(&caps).expect("encode capabilities");
     assert_eq!(decode_display_ctrl(&encoded_caps), Some(caps));
@@ -215,6 +216,7 @@ fn encode_decode_roundtrip_and_size_limit() {
             supports_window_virtual_display: None,
             codec_choice_v1: Default::default(),
             supports_clock_wrap: false,
+            supports_password_verify: false,
         }
     );
 
@@ -686,6 +688,34 @@ fn host_screen_state_roundtrips_and_unknown_variants_safely_ignored() {
     let res_bytes = encode_display_ctrl(&res).expect("encode desktop_unlock_result");
     assert_eq!(decode_display_ctrl(&res_bytes), Some(res));
 
+    // DesktopUnlockCancel roundtrip
+    let cancel_bytes =
+        encode_display_ctrl(&DisplayControlMsg::DesktopUnlockCancel).expect("encode cancel");
+    assert_eq!(
+        decode_display_ctrl(&cancel_bytes),
+        Some(DisplayControlMsg::DesktopUnlockCancel)
+    );
+
+    // VerifySystemPasswordRequest redacts password in Debug and roundtrips
+    let vreq = DisplayControlMsg::VerifySystemPasswordRequest {
+        password: RedactedSecret("my-verify-pw".to_string()),
+        username: Some("yii".to_string()),
+    };
+    let vdbg = format!("{vreq:?}");
+    assert!(!vdbg.contains("my-verify-pw"));
+    assert!(vdbg.contains("[REDACTED]"));
+    let vreq_bytes = encode_display_ctrl(&vreq).expect("encode verify_system_password_request");
+    assert_eq!(decode_display_ctrl(&vreq_bytes), Some(vreq));
+
+    let vres = DisplayControlMsg::VerifySystemPasswordResult {
+        ok: false,
+        invalid_password: true,
+        error: Some("密码错误".to_string()),
+        retry_after_secs: 30,
+    };
+    let vres_bytes = encode_display_ctrl(&vres).expect("encode verify_system_password_result");
+    assert_eq!(decode_display_ctrl(&vres_bytes), Some(vres));
+
     // Unknown future variant returns None (safely ignored without crashing).
     let unknown = br#"{"kind":"future_unrecognized_variant","foo":1}"#;
     assert_eq!(decode_display_ctrl(unknown), None);
@@ -925,6 +955,7 @@ fn capabilities_capture_backend_and_encoder_hardware_serde_compat() {
         supports_window_virtual_display: None,
         codec_choice_v1: Default::default(),
         supports_clock_wrap: false,
+        supports_password_verify: false,
     };
     let enc_hw = encode_display_ctrl(&hw_caps).expect("encode hw caps");
     let val_hw: serde_json::Value = serde_json::from_slice(&enc_hw).unwrap();

@@ -84,6 +84,7 @@ fn handle_display_ctrl_msg_supports_custom_presets_and_wallpaper_validation() {
             supports_window_virtual_display: None,
             codec_choice_v1: Default::default(),
             supports_clock_wrap: false,
+            supports_password_verify: false,
         },
         &mut hud_w,
         &mut hud_h,
@@ -157,6 +158,7 @@ fn handle_display_ctrl_msg_supports_custom_presets_and_wallpaper_validation() {
             supports_window_virtual_display: None,
             codec_choice_v1: Default::default(),
             supports_clock_wrap: false,
+            supports_password_verify: false,
         },
         &mut hud_w,
         &mut hud_h,
@@ -340,6 +342,36 @@ fn handle_display_ctrl_msg_emits_host_screen_state_update() {
             error: None,
             retry_after_secs: 0,
         })
+    );
+    assert_eq!(
+        handle_display_ctrl_msg(
+            DisplayControlMsg::VerifySystemPasswordResult {
+                ok: false,
+                invalid_password: true,
+                error: Some("bad pw".to_string()),
+                retry_after_secs: 15,
+            },
+            &mut hud_w,
+            &mut hud_h,
+            true,
+            &[],
+        ),
+        Some(SessionUpdate::VerifySystemPasswordResult {
+            ok: false,
+            invalid_password: true,
+            error: Some("bad pw".to_string()),
+            retry_after_secs: 15,
+        })
+    );
+    assert_eq!(
+        handle_display_ctrl_msg(
+            DisplayControlMsg::DesktopUnlockCancel,
+            &mut hud_w,
+            &mut hud_h,
+            true,
+            &[],
+        ),
+        None
     );
     assert_eq!((hud_w, hud_h), (1920, 1080));
 
@@ -1161,6 +1193,7 @@ fn handle_display_ctrl_msg_advisory_uses_client_decode_caps_not_host_decode_caps
             supports_window_virtual_display: None,
             codec_choice_v1: Default::default(),
             supports_clock_wrap: false,
+            supports_password_verify: false,
         },
         &mut hud_w,
         &mut hud_h,
@@ -1341,6 +1374,7 @@ fn session_loop_cursor_shape_update_caches_and_respects_mouse_modes() {
         window_shared: Arc::new(crate::session_bridge::window_mode::WindowBridgeShared::new()),
         lock_state_sync: Default::default(),
         clipboard_sync_requested: Default::default(),
+        peer_supports_password_verify: Arc::new(AtomicBool::new(false)),
         codec_choice_snapshot: Default::default(),
     };
 
@@ -1796,6 +1830,7 @@ fn display_config_forwards_capture_backend_and_encoder_hardware() {
             supports_window_virtual_display: None,
             codec_choice_v1: Default::default(),
             supports_clock_wrap: false,
+            supports_password_verify: false,
         },
         &mut hud_w,
         &mut hud_h,
@@ -1851,6 +1886,7 @@ fn display_config_forwards_capture_backend_and_encoder_hardware() {
             supports_window_virtual_display: None,
             codec_choice_v1: Default::default(),
             supports_clock_wrap: false,
+            supports_password_verify: false,
         },
         &mut hud_w,
         &mut hud_h,

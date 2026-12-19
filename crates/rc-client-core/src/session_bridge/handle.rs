@@ -248,6 +248,7 @@ pub struct SessionHandle {
     pub(in crate::session_bridge) window_shared: Arc<WindowBridgeShared>,
     pub(in crate::session_bridge) lock_state_sync: LockStateSyncShared,
     pub(in crate::session_bridge) clipboard_sync_requested: Arc<AtomicBool>,
+    pub(in crate::session_bridge) peer_supports_password_verify: Arc<AtomicBool>,
     pub(in crate::session_bridge) codec_choice_snapshot: Arc<Mutex<Option<CodecChoiceSnapshot>>>,
     pub(in crate::session_bridge) session_exited: Option<Arc<WorkerExitSignal>>,
     pub(in crate::session_bridge) thread: Option<JoinHandle<()>>,
@@ -326,6 +327,7 @@ impl SessionHandle {
         let window_shared = Arc::new(WindowBridgeShared::new());
         let lock_state_sync = LockStateSyncShared::new();
         let clipboard_sync_requested = Arc::new(AtomicBool::new(false));
+        let peer_supports_password_verify = Arc::new(AtomicBool::new(false));
         let codec_choice_snapshot: Arc<Mutex<Option<CodecChoiceSnapshot>>> =
             Arc::new(Mutex::new(None));
         cfg.encrypt_connection = true;
@@ -353,6 +355,7 @@ impl SessionHandle {
         let t_window_shared = Arc::clone(&window_shared);
         let t_lock_state_sync = lock_state_sync.clone();
         let t_clipboard_sync_requested = Arc::clone(&clipboard_sync_requested);
+        let t_peer_supports_password_verify = Arc::clone(&peer_supports_password_verify);
         let t_codec_choice_snapshot = Arc::clone(&codec_choice_snapshot);
         let session_exited = Arc::new(WorkerExitSignal::new());
         let t_session_exited = Arc::clone(&session_exited);
@@ -393,6 +396,7 @@ impl SessionHandle {
                             window_shared: t_window_shared,
                             lock_state_sync: t_lock_state_sync,
                             clipboard_sync_requested: t_clipboard_sync_requested,
+                            peer_supports_password_verify: t_peer_supports_password_verify,
                             codec_choice_snapshot: t_codec_choice_snapshot,
                         },
                         headless_overrides,
@@ -478,6 +482,7 @@ impl SessionHandle {
             window_shared,
             lock_state_sync,
             clipboard_sync_requested,
+            peer_supports_password_verify,
             codec_choice_snapshot,
             session_exited: Some(session_exited),
             thread: Some(handle),
@@ -684,6 +689,49 @@ impl SessionHandle {
                 .map(|u| u.trim().to_string())
                 .filter(|u| !u.is_empty()),
             privacy_after_unlock,
+        });
+        Ok(())
+    }
+
+    /// 取消当前在途的远程密码解锁桌面任务（立即向被控端发送 `DesktopUnlockCancel` 中断逐字键击）。
+    pub fn cancel_desktop_unlock(&self) {
+        if !self.is_running() || self.watch_only.load(Ordering::Acquire) {
+            return;
+        }
+        self.send_display_ctrl(DisplayControlMsg::DesktopUnlockCancel);
+    }
+
+    /// 查询被控端是否已通告支持在线系统密码预校验（`VerifySystemPasswordRequest`）。
+    #[must_use]
+    pub fn peer_supports_password_verify(&self) -> bool {
+        self.peer_supports_password_verify.load(Ordering::Acquire)
+    }
+
+    /// 提交被控端系统登录密码在线预校验请求（绝不唤醒屏幕或注入键盘，仅限 Owner 且非只读观看模式）。
+    pub fn submit_verify_system_password(
+        &self,
+        mut password: String,
+        username: Option<String>,
+    ) -> Result<(), String> {
+        use zeroize::Zeroizing;
+        let mut pw = Zeroizing::new(std::mem::take(&mut password));
+        if self.watch_only.load(Ordering::Acquire) {
+            return Err("观看模式为只读，无法校验被控端系统密码".to_string());
+        }
+        if !self.is_running() {
+            return Err("当前远控会话已断开，无法校验系统密码".to_string());
+        }
+        if !self.peer_supports_password_verify() {
+            return Err("当前被控端暂不支持在线系统密码预校验".to_string());
+        }
+        if pw.is_empty() || pw.len() > 512 {
+            return Err("请输入有效的系统登录密码".to_string());
+        }
+        self.send_display_ctrl(DisplayControlMsg::VerifySystemPasswordRequest {
+            password: crate::display_ctrl::RedactedSecret(std::mem::take(&mut *pw)),
+            username: username
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty()),
         });
         Ok(())
     }

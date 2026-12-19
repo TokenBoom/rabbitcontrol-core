@@ -16,7 +16,9 @@ use crate::switchable_transport::{SwitchControlMsg, TransportPathKind};
 use super::super::audio_bwe::{
     parse_audio_ctrl_muted, pump_host_audio, sync_host_bitrate_on_path_switch_with_rtt,
 };
-use super::super::desktop_unlock::handle_desktop_unlock_completion;
+use super::super::desktop_unlock::{
+    handle_desktop_unlock_completion, handle_verify_system_password_completion,
+};
 use super::super::queues::{
     build_active_controller_session, drain_matching_force_disconnect, emit_peer_connected,
     publish_active_controller,
@@ -504,6 +506,11 @@ impl SessionLoopCtx<'_> {
                 &mut self.terminal_lock_gate,
                 &mut self.pending_display_tx,
             );
+        }
+
+        if let Some(pw_verify_res) = self.password_verify_driver.poll_completed() {
+            tools_busy = true;
+            handle_verify_system_password_completion(pw_verify_res, &mut self.pending_display_tx);
         }
 
         if let Some(unlock_done) = self.desktop_unlock_driver.poll_completed() {

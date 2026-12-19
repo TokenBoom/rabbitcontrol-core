@@ -14,6 +14,11 @@ use super::{global_terminal_unlock_limiter, HostDisplayCtrlOutbox, TerminalLockG
 
 fn drain_all_msgs(outbox: &mut HostDisplayCtrlOutbox) -> Vec<DisplayControlMsg> {
     let mut out = Vec::new();
+    while let Some(raw) = outbox.responses.pop_front() {
+        if let Some(m) = display_ctrl::decode_display_ctrl(&raw) {
+            out.push(m);
+        }
+    }
     while let Some(raw) = outbox.queue.pop_front() {
         if let Some(m) = display_ctrl::decode_display_ctrl(&raw) {
             out.push(m);
@@ -310,6 +315,214 @@ fn desktop_unlock_async_completion_handles_unlocked_invalid_and_failed() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .record_success();
+}
+
+#[test]
+fn verify_system_password_enforces_owner_watch_only_and_shared_limiter() {
+    let _serial = TEST_DESKTOP_UNLOCK_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    use crate::host_bridge::desktop_unlock::{
+        handle_verify_system_password_completion, handle_verify_system_password_request,
+    };
+    use crate::host_bridge::tools_worker::TerminalVerifyDriver;
+    use std::time::{Duration, Instant};
+
+    global_terminal_unlock_limiter()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record_success();
+
+    let mut outbox = HostDisplayCtrlOutbox::new();
+    let mut driver = TerminalVerifyDriver::new();
+
+    // 1. 非本人拒绝
+    handle_verify_system_password_request(
+        false,
+        false,
+        true,
+        Some("yii"),
+        RedactedSecret("pw".to_string()),
+        Some("yii".to_string()),
+        &mut driver,
+        &mut outbox,
+        |_, _| Ok(true),
+    );
+    assert!(matches!(
+        drain_all_msgs(&mut outbox).as_slice(),
+        [DisplayControlMsg::VerifySystemPasswordResult {
+            ok: false,
+            invalid_password: false,
+            ..
+        }]
+    ));
+
+    // 2. 只读观看模式拒绝
+    handle_verify_system_password_request(
+        true,
+        true,
+        true,
+        Some("yii"),
+        RedactedSecret("pw".to_string()),
+        Some("yii".to_string()),
+        &mut driver,
+        &mut outbox,
+        |_, _| Ok(true),
+    );
+    assert!(matches!(
+        drain_all_msgs(&mut outbox).as_slice(),
+        [DisplayControlMsg::VerifySystemPasswordResult {
+            ok: false,
+            invalid_password: false,
+            ..
+        }]
+    ));
+
+    // 3. 用户名不匹配计入错误并返回 invalid_password = true
+    handle_verify_system_password_request(
+        true,
+        false,
+        true,
+        Some("yii"),
+        RedactedSecret("pw".to_string()),
+        Some("other".to_string()),
+        &mut driver,
+        &mut outbox,
+        |_, _| Ok(true),
+    );
+    assert!(matches!(
+        drain_all_msgs(&mut outbox).as_slice(),
+        [DisplayControlMsg::VerifySystemPasswordResult {
+            ok: false,
+            invalid_password: true,
+            ..
+        }]
+    ));
+
+    // 4. 正确密码异步校验通过
+    handle_verify_system_password_request(
+        true,
+        false,
+        true,
+        Some("yii"),
+        RedactedSecret("good-pw".to_string()),
+        Some("yii".to_string()),
+        &mut driver,
+        &mut outbox,
+        |_u, pw| Ok(pw.as_str() == "good-pw"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let completed = loop {
+        if let Some(res) = driver.poll_completed() {
+            break res;
+        }
+        assert!(Instant::now() < deadline, "verify worker timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    handle_verify_system_password_completion(completed, &mut outbox);
+    assert!(matches!(
+        drain_all_msgs(&mut outbox).as_slice(),
+        [DisplayControlMsg::VerifySystemPasswordResult {
+            ok: true,
+            invalid_password: false,
+            error: None,
+            retry_after_secs: 0,
+        }]
+    ));
+
+    // 5. 错误密码返回 invalid_password = true
+    handle_verify_system_password_completion(Ok(false), &mut outbox);
+    assert!(matches!(
+        drain_all_msgs(&mut outbox).as_slice(),
+        [DisplayControlMsg::VerifySystemPasswordResult {
+            ok: false,
+            invalid_password: true,
+            ..
+        }]
+    ));
+
+    global_terminal_unlock_limiter()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record_success();
+}
+
+#[test]
+fn desktop_unlock_request_cancel_preserves_rx_for_rate_limit_and_privacy() {
+    let _serial = TEST_DESKTOP_UNLOCK_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Barrier};
+    use std::time::{Duration, Instant};
+
+    global_terminal_unlock_limiter()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record_success();
+
+    let mut driver = DesktopUnlockDriver::new();
+    let mut outbox = HostDisplayCtrlOutbox::new();
+    let mut gate = TerminalLockGate::new(true);
+
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let entered_w = Arc::clone(&entered);
+    let release_w = Arc::clone(&release);
+    let saw_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_cancel_w = Arc::clone(&saw_cancel);
+
+    handle_desktop_unlock_request(
+        true,
+        false,
+        true,
+        false,
+        Some("yii"),
+        RedactedSecret("pw".to_string()),
+        Some("yii".to_string()),
+        Some(DesktopUnlockPrivacyConfig {
+            mode: "privacy".to_string(),
+            preset: "preset-1".to_string(),
+            custom_image_base64: None,
+        }),
+        &mut driver,
+        &mut outbox,
+        move |_u, _pw, cancel| {
+            entered_w.wait();
+            release_w.wait();
+            saw_cancel_w.store(cancel.load(Ordering::Acquire), Ordering::Release);
+            DesktopUnlockOutcome::Failed("解锁已取消".to_string())
+        },
+    );
+    entered.wait();
+    // 软取消：置位 cancel 标志但保留 rx 通道，保证最终必能收割真实回执并释放全局互斥守卫
+    driver.request_cancel();
+    release.wait();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let done = loop {
+        if let Some(c) = driver.poll_completed() {
+            break c;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cancelled unlock must still report completion"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(saw_cancel.load(Ordering::Acquire));
+    assert!(!driver.is_in_flight());
+    let (unlocked, _priv_cfg) =
+        handle_desktop_unlock_completion(done, true, &mut gate, &mut outbox);
+    assert!(!unlocked);
+    assert!(matches!(
+        drain_all_msgs(&mut outbox).as_slice(),
+        [DisplayControlMsg::DesktopUnlockResult {
+            ok: false,
+            invalid_password: false,
+            ..
+        }]
+    ));
 }
 
 #[test]

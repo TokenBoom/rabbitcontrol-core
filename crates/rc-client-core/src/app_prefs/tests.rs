@@ -910,6 +910,28 @@ fn per_device_window_display_scheme_roundtrips_normalizes_and_bounds() {
         MAX_DEVICE_WINDOW_DISPLAY_SCHEMES
     );
 
+    // 按设备「连接时自动解锁锁屏」偏好归一化、开关与有界上限。
+    let mut au = AppPrefs::default();
+    assert!(!au.auto_unlock_for_device("604-928-235"));
+    assert!(au.set_auto_unlock_for_device(" 604-928-235 ", true));
+    assert!(!au.set_auto_unlock_for_device("604928235", true));
+    assert!(au.auto_unlock_for_device("604 928 235"));
+    assert!(au.set_auto_unlock_for_device("604-928-235", false));
+    assert!(!au.auto_unlock_for_device("604928235"));
+    assert!(au.device_auto_unlock.is_empty());
+
+    assert!(au.set_auto_unlock_for_device("604928235", true));
+    assert!(au.remove_auto_unlock_for_device("604-928-235"));
+    assert!(!au.auto_unlock_for_device("604928235"));
+
+    for idx in 0..(MAX_DEVICE_AUTO_UNLOCK + 8) {
+        assert!(au.set_auto_unlock_for_device(&format!("dev-{idx:03}"), true));
+    }
+    assert_eq!(au.device_auto_unlock.len(), MAX_DEVICE_AUTO_UNLOCK);
+    assert!(au.clear_all_device_auto_unlock());
+    assert!(au.device_auto_unlock.is_empty());
+    assert!(!au.clear_all_device_auto_unlock());
+
     let _ = fs::remove_dir_all(&dir);
 }
 

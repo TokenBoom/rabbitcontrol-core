@@ -22,7 +22,7 @@ use crate::platform::DesktopUnlockOutcome;
 use super::queues::HostDisplayCtrlOutbox;
 use super::tools_worker::{
     encode_terminal_lock_state, global_terminal_unlock_limiter, requested_username_matches_current,
-    TerminalLockGate,
+    TerminalLockGate, TerminalVerifyDriver,
 };
 
 /// 进程级全局桌面解锁在途守卫：跨会话替换/重连严格防止两个解锁线程同时注入锁屏键盘。
@@ -58,6 +58,14 @@ impl DesktopUnlockDriver {
 
     pub(super) fn is_in_flight(&self) -> bool {
         self.rx.is_some() || DESKTOP_UNLOCK_IN_FLIGHT.load(Ordering::Acquire)
+    }
+
+    /// 向在途桌面解锁后台线程发出软取消信号，同时**保留** `rx` 通道以收割真实结局
+    /// （保障防爆破限流计账、`privacy_after_unlock` 落地与 `DesktopUnlockResult` 回执不丢失）。
+    pub(super) fn request_cancel(&self) {
+        if self.rx.is_some() {
+            self.cancel.store(true, Ordering::Release);
+        }
     }
 
     pub(super) fn cancel_and_reset(&mut self) {
@@ -152,7 +160,7 @@ pub(super) fn push_desktop_unlock_result(
             retry_after_secs,
         })
     {
-        outbox.push_transient(payload);
+        outbox.push_response(payload);
     }
 }
 
@@ -355,6 +363,170 @@ pub(super) fn handle_desktop_unlock_completion(
         DesktopUnlockOutcome::Failed(err) => {
             push_desktop_unlock_result(outbox, false, false, false, Some(err), 0);
             (false, None)
+        }
+    }
+}
+
+pub(super) fn push_verify_system_password_result(
+    outbox: &mut HostDisplayCtrlOutbox,
+    ok: bool,
+    invalid_password: bool,
+    error: Option<String>,
+    retry_after_secs: u32,
+) {
+    if let Some(payload) =
+        display_ctrl::encode_display_ctrl(&DisplayControlMsg::VerifySystemPasswordResult {
+            ok,
+            invalid_password,
+            error,
+            retry_after_secs,
+        })
+    {
+        outbox.push_response(payload);
+    }
+}
+
+/// 校验控制端发起的「在线预校验系统登录密码」请求并派发至单在途后台核验线程。
+///
+/// 绝不唤醒显示器、绝不注入任何键盘事件；仅限本人账号自控且非只读观看模式，
+/// 与 `TerminalUnlockRequest` / `DesktopUnlockRequest` 共享全局防爆破限流器。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn handle_verify_system_password_request<F>(
+    is_owner: bool,
+    is_watch_only: bool,
+    prefer_hardware: bool,
+    current_username: Option<&str>,
+    password: RedactedSecret,
+    username: Option<String>,
+    driver: &mut TerminalVerifyDriver,
+    outbox: &mut HostDisplayCtrlOutbox,
+    verify_fn: F,
+) where
+    F: FnOnce(Option<String>, zeroize::Zeroizing<String>) -> Result<bool, String> + Send + 'static,
+{
+    let pw = password.into_zeroizing();
+
+    if !is_owner {
+        push_verify_system_password_result(
+            outbox,
+            false,
+            false,
+            Some("系统密码在线校验仅限本人账号自控使用".to_string()),
+            0,
+        );
+        return;
+    }
+    if is_watch_only {
+        push_verify_system_password_result(
+            outbox,
+            false,
+            false,
+            Some("观看模式为只读，禁止校验被控端系统密码".to_string()),
+            0,
+        );
+        return;
+    }
+    if !prefer_hardware {
+        push_verify_system_password_result(
+            outbox,
+            false,
+            false,
+            Some("当前被控端运行在无硬件模式，不支持系统密码校验".to_string()),
+            0,
+        );
+        return;
+    }
+
+    let retry = global_terminal_unlock_limiter()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retry_after_secs(Instant::now());
+    if retry > 0 {
+        push_verify_system_password_result(
+            outbox,
+            false,
+            false,
+            Some(format!("密码错误次数过多，请 {retry} 秒后再试")),
+            retry,
+        );
+        return;
+    }
+
+    if pw.is_empty() || pw.len() > 512 {
+        push_verify_system_password_result(
+            outbox,
+            false,
+            false,
+            Some("请输入有效的系统登录密码".to_string()),
+            0,
+        );
+        return;
+    }
+
+    if !requested_username_matches_current(username.as_deref(), current_username) {
+        let retry = global_terminal_unlock_limiter()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_failure(Instant::now());
+        let err_msg = if retry > 0 {
+            format!("系统用户名不匹配，请 {retry} 秒后再试")
+        } else {
+            "系统用户名与当前登录用户不匹配".to_string()
+        };
+        push_verify_system_password_result(outbox, false, true, Some(err_msg), retry);
+        return;
+    }
+
+    if driver.is_in_flight() {
+        push_verify_system_password_result(
+            outbox,
+            false,
+            false,
+            Some("正在校验系统密码，请稍候".to_string()),
+            0,
+        );
+        return;
+    }
+
+    let spawned = driver.spawn(move || verify_fn(username, pw));
+    if !spawned {
+        push_verify_system_password_result(
+            outbox,
+            false,
+            false,
+            Some("启动系统密码校验任务失败，请重试".to_string()),
+            0,
+        );
+    }
+}
+
+/// 收割在线系统密码预校验后台结果：更新共享防爆破限流并下发 `VerifySystemPasswordResult`。
+pub(super) fn handle_verify_system_password_completion(
+    res: Result<bool, String>,
+    outbox: &mut HostDisplayCtrlOutbox,
+) {
+    match res {
+        Ok(true) => {
+            global_terminal_unlock_limiter()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_success();
+            push_verify_system_password_result(outbox, true, false, None, 0);
+        }
+        Ok(false) => {
+            let retry = global_terminal_unlock_limiter()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_failure(Instant::now());
+            let err_msg = if retry > 0 {
+                format!("系统密码错误，请 {retry} 秒后再试")
+            } else {
+                "系统密码错误，请输入被控端系统登录密码".to_string()
+            };
+            push_verify_system_password_result(outbox, false, true, Some(err_msg), retry);
+        }
+        Err(err) => {
+            push_verify_system_password_result(outbox, false, false, Some(err), 0);
         }
     }
 }

@@ -415,8 +415,11 @@ impl SessionLoopState<'_> {
                 supports_window_virtual_display,
                 encoder_hardware,
                 codec_choice_v1,
+                supports_password_verify,
                 ..
             } => {
+                self.peer_supports_password_verify
+                    .store(*supports_password_verify, Ordering::Release);
                 caps_codec_choice_ext = Some((codec_choice_v1.clone(), *encoder_hardware));
                 self.handle_host_window_capabilities(display_ctrl::WindowModeCapabilities {
                     supports_window_mode: *supports_window_mode,

@@ -130,6 +130,7 @@ fn with_streaming_session_loop(
         window_shared: Arc::new(crate::session_bridge::window_mode::WindowBridgeShared::new()),
         lock_state_sync: Default::default(),
         clipboard_sync_requested: Default::default(),
+        peer_supports_password_verify: Arc::new(AtomicBool::new(false)),
         codec_choice_snapshot: Default::default(),
     };
     let est = EstablishedSession {

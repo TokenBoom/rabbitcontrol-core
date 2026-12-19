@@ -374,6 +374,7 @@ pub(super) fn encode_host_display_caps(
     ));
     let supports_clock_wrap =
         rc_pipeline::platform_supports_host_clock_wrap(prefer_hardware) && host.has_clock64_pair();
+    let supports_password_verify = host.authenticated_owner().is_some() && prefer_hardware;
     let full = DisplayControlMsg::Capabilities {
         current_width: cur.width,
         current_height: cur.height,
@@ -412,6 +413,7 @@ pub(super) fn encode_host_display_caps(
         supports_window_virtual_display: window_caps.supports_window_virtual_display,
         codec_choice_v1: codec_choice_v1.clone(),
         supports_clock_wrap,
+        supports_password_verify,
     };
     if let Some(bytes) = display_ctrl::encode_display_ctrl(&full) {
         return Some(bytes);
@@ -455,6 +457,7 @@ pub(super) fn encode_host_display_caps(
         supports_window_virtual_display: window_caps.supports_window_virtual_display,
         codec_choice_v1,
         supports_clock_wrap,
+        supports_password_verify,
     })
 }
 

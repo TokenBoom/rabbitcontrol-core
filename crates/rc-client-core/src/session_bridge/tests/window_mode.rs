@@ -163,6 +163,7 @@ fn make_test_session_loop(
         window_shared: Arc::clone(&window_shared),
         lock_state_sync: Default::default(),
         clipboard_sync_requested: Default::default(),
+        peer_supports_password_verify: Arc::new(AtomicBool::new(false)),
         codec_choice_snapshot: Default::default(),
     };
 
@@ -285,6 +286,7 @@ fn session_window_caps_topology_honest_meta_and_rebuilt_reset() {
         supports_window_virtual_display: Some(true),
         codec_choice_v1: Default::default(),
         supports_clock_wrap: false,
+        supports_password_verify: false,
     })
     .unwrap();
     let mut busy = false;

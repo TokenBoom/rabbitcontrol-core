@@ -703,6 +703,17 @@ pub enum SessionUpdate {
         /// 防爆破冷却剩余秒数。
         retry_after_secs: u32,
     },
+    /// 被控端返回的在线系统密码预校验结果（不触碰锁屏与键盘）。
+    VerifySystemPasswordResult {
+        /// 校验是否通过。
+        ok: bool,
+        /// 失败是否由系统密码明确不匹配导致。
+        invalid_password: bool,
+        /// 失败原因。
+        error: Option<String>,
+        /// 防爆破冷却剩余秒数。
+        retry_after_secs: u32,
+    },
     /// 被控端通告的单应用无缝窗口模式 6 项能力摘要（独立于 [`Self::DisplayConfig`]，零破坏下游仓）。
     WindowModeCapabilities(WindowModeCapabilities),
     /// 被控端返回的可用应用程序元数据列表（不含 Base64 图标数据）。

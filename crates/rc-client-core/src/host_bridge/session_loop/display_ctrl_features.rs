@@ -5,7 +5,9 @@ use rc_types::Resolution;
 
 use crate::display_ctrl::{self, DisplayControlMsg};
 
-use super::super::desktop_unlock::handle_desktop_unlock_request;
+use super::super::desktop_unlock::{
+    handle_desktop_unlock_request, handle_verify_system_password_request,
+};
 use super::super::media_aux::{
     compute_host_display_bounds, is_valid_privacy_image_bytes, trigger_host_lock_screen,
 };
@@ -48,6 +50,7 @@ impl SessionLoopCtx<'_> {
             Some(
                 DisplayControlMsg::TerminalUnlockRequest { .. }
                     | DisplayControlMsg::DesktopUnlockRequest { .. }
+                    | DisplayControlMsg::VerifySystemPasswordRequest { .. }
             )
         ) {
             use zeroize::Zeroize;
@@ -254,6 +257,29 @@ impl SessionLoopCtx<'_> {
                 if let Some(cfg) = already_unlocked_privacy {
                     self.handle_set_privacy_mode(cfg.mode, cfg.preset, cfg.custom_image_base64);
                 }
+            }
+            Some(DisplayControlMsg::DesktopUnlockCancel) => {
+                if self.host.authenticated_owner().is_some() && !self.is_watch_only() {
+                    self.desktop_unlock_driver.request_cancel();
+                }
+            }
+            Some(DisplayControlMsg::VerifySystemPasswordRequest { password, username }) => {
+                let is_owner = self.host.authenticated_owner().is_some();
+                let is_watch_only = self.is_watch_only();
+                let current_username = crate::platform::current_system_username();
+                handle_verify_system_password_request(
+                    is_owner,
+                    is_watch_only,
+                    self.prefer_hardware,
+                    current_username.as_deref(),
+                    password,
+                    username,
+                    &mut self.password_verify_driver,
+                    &mut self.pending_display_tx,
+                    |req_user, pw| {
+                        crate::platform::verify_system_password(req_user.as_deref(), &pw)
+                    },
+                );
             }
             Some(other) => {
                 let _ = self.handle_window_display_ctrl_msg(other);

@@ -804,6 +804,17 @@ pub(in crate::session_bridge) fn handle_display_ctrl_msg(
             error,
             retry_after_secs,
         }),
+        DisplayControlMsg::VerifySystemPasswordResult {
+            ok,
+            invalid_password,
+            error,
+            retry_after_secs,
+        } => Some(SessionUpdate::VerifySystemPasswordResult {
+            ok,
+            invalid_password,
+            error,
+            retry_after_secs,
+        }),
         DisplayControlMsg::SetStream { .. }
         | DisplayControlMsg::LockScreen
         | DisplayControlMsg::SetCodec { .. }
@@ -829,6 +840,8 @@ pub(in crate::session_bridge) fn handle_display_ctrl_msg(
         | DisplayControlMsg::SetMediaPaused { .. }
         | DisplayControlMsg::TerminalUnlockRequest { .. }
         | DisplayControlMsg::DesktopUnlockRequest { .. }
+        | DisplayControlMsg::DesktopUnlockCancel
+        | DisplayControlMsg::VerifySystemPasswordRequest { .. }
         | DisplayControlMsg::StillTileRefine { .. }
         | DisplayControlMsg::StillRefineConfig { .. }
         | DisplayControlMsg::CursorShapeUpdate { .. }

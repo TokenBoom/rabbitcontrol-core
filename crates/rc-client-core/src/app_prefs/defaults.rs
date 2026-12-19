@@ -297,6 +297,9 @@ pub struct AppPrefs {
         deserialize_with = "deserialize_device_window_display_schemes"
     )]
     pub device_window_display_schemes: BTreeMap<String, String>,
+    /// 按规范化设备标识持久化的「连接时自动解锁被控端锁屏」开关（仅存布尔偏好，不含密码；上限 64 台设备）。
+    #[serde(default, deserialize_with = "deserialize_device_auto_unlock")]
+    pub device_auto_unlock: BTreeMap<String, bool>,
 }
 
 impl std::fmt::Debug for AppPrefs {
@@ -370,6 +373,7 @@ impl std::fmt::Debug for AppPrefs {
                 "device_window_display_schemes",
                 &self.device_window_display_schemes,
             )
+            .field("device_auto_unlock", &self.device_auto_unlock)
             .finish()
     }
 }
@@ -527,7 +531,84 @@ where
     Ok(out)
 }
 
+/// 按设备持久化「连接时自动解锁锁屏」偏好的最大设备条目数（防止 prefs.json 无界膨胀）。
+pub const MAX_DEVICE_AUTO_UNLOCK: usize = 64;
+
+fn deserialize_device_auto_unlock<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    let mut out = BTreeMap::new();
+    if let serde_json::Value::Object(map) = val {
+        for (raw_key, raw_val) in map {
+            if out.len() >= MAX_DEVICE_AUTO_UNLOCK {
+                break;
+            }
+            let Some(key) = crate::auto_unlock::canonical_device_cred_key(&raw_key, None) else {
+                continue;
+            };
+            if let serde_json::Value::Bool(true) = raw_val {
+                out.insert(key, true);
+            }
+        }
+    }
+    Ok(out)
+}
+
 impl AppPrefs {
+    /// 查询指定设备是否已开启「连接时自动解锁被控端锁屏」。
+    #[must_use]
+    pub fn auto_unlock_for_device(&self, device_key: &str) -> bool {
+        let Some(key) = crate::auto_unlock::canonical_device_cred_key(device_key, None) else {
+            return false;
+        };
+        self.device_auto_unlock.get(&key).copied().unwrap_or(false)
+    }
+
+    /// 设置指定设备的「连接时自动解锁被控端锁屏」开关（关闭时移除条目以保持紧凑；仅实际变化时返回 `true`）。
+    pub fn set_auto_unlock_for_device(&mut self, device_key: &str, enabled: bool) -> bool {
+        let Some(key) = crate::auto_unlock::canonical_device_cred_key(device_key, None) else {
+            return false;
+        };
+        if !enabled {
+            return self.device_auto_unlock.remove(&key).is_some();
+        }
+        if self.device_auto_unlock.get(&key).copied().unwrap_or(false) {
+            return false;
+        }
+        if !self.device_auto_unlock.contains_key(&key) {
+            while self.device_auto_unlock.len() >= MAX_DEVICE_AUTO_UNLOCK {
+                if let Some(first_key) = self.device_auto_unlock.keys().next().cloned() {
+                    self.device_auto_unlock.remove(&first_key);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.device_auto_unlock.insert(key, true);
+        true
+    }
+
+    /// 移除指定设备的自动解锁开关记录（供移除设备时级联清理）；实际移除返回 `true`。
+    pub fn remove_auto_unlock_for_device(&mut self, device_key: &str) -> bool {
+        let Some(key) = crate::auto_unlock::canonical_device_cred_key(device_key, None) else {
+            return false;
+        };
+        self.device_auto_unlock.remove(&key).is_some()
+    }
+
+    /// 清空全部设备的自动解锁开关记录（供登出 / 切号 / 换服级联清理）；非空时返回 `true`。
+    pub fn clear_all_device_auto_unlock(&mut self) -> bool {
+        if self.device_auto_unlock.is_empty() {
+            return false;
+        }
+        self.device_auto_unlock.clear();
+        true
+    }
+
     /// 查询指定设备持久化的单应用窗口模式采集显示方案（未单独设置时返回 `None`，由调用方回退 `window_display_scheme`）。
     pub fn window_display_scheme_for_device(&self, device_key: &str) -> Option<&str> {
         let key = normalize_device_window_scheme_key(device_key)?;
@@ -651,6 +732,7 @@ impl Default for AppPrefs {
             debug_log_enabled: false,
             window_display_scheme: default_window_display_scheme(),
             device_window_display_schemes: BTreeMap::new(),
+            device_auto_unlock: BTreeMap::new(),
         }
     }
 }

@@ -607,7 +607,13 @@ impl SessionLoopState<'_> {
                 }
                 other
                     if self.live_watch_only.load(Ordering::Acquire)
-                        && super::super::window_mode::is_window_write_control_msg(other) =>
+                        && (super::super::window_mode::is_window_write_control_msg(other)
+                            || matches!(
+                                other,
+                                DisplayControlMsg::DesktopUnlockRequest { .. }
+                                    | DisplayControlMsg::DesktopUnlockCancel
+                                    | DisplayControlMsg::VerifySystemPasswordRequest { .. }
+                            )) =>
                 {
                     continue;
                 }

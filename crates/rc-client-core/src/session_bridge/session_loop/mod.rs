@@ -82,6 +82,7 @@ pub(in crate::session_bridge) struct SessionThreadArgs<'a> {
     pub(in crate::session_bridge) window_shared: Arc<WindowBridgeShared>,
     pub(in crate::session_bridge) lock_state_sync: LockStateSyncShared,
     pub(in crate::session_bridge) clipboard_sync_requested: Arc<AtomicBool>,
+    pub(in crate::session_bridge) peer_supports_password_verify: Arc<AtomicBool>,
     pub(in crate::session_bridge) codec_choice_snapshot: Arc<Mutex<Option<CodecChoiceSnapshot>>>,
 }
 
@@ -118,6 +119,7 @@ pub(in crate::session_bridge) struct SessionLoopState<'a> {
     pub(super) still_refine_metrics: Arc<Mutex<crate::still_refine::StillRefineMetrics>>,
     pub(super) scroll_state: Arc<ScrollDispatchState>,
     pub(super) lock_state_sync: LockStateSyncShared,
+    pub(super) peer_supports_password_verify: Arc<AtomicBool>,
     pub(super) clipboard_sync_requested: Arc<AtomicBool>,
 
     pub(super) pending_control: Arc<Mutex<VecDeque<Vec<u8>>>>,
@@ -770,6 +772,7 @@ impl<'a> SessionLoopState<'a> {
             still_refine_metrics: args.still_refine_metrics,
             scroll_state: args.scroll_state,
             lock_state_sync: args.lock_state_sync,
+            peer_supports_password_verify: args.peer_supports_password_verify,
             clipboard_sync_requested: args.clipboard_sync_requested,
             pending_control,
             streaming_started,

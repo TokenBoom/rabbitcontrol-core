@@ -289,6 +289,8 @@ impl SessionLoopState<'_> {
         let was_relaying = self.update_relay.is_active() || self.awaiting_host_relay_finish;
         if matches!(outcome, ReconnectOutcome::Rebuilt) {
             self.known_host_version = None;
+            self.peer_supports_password_verify
+                .store(false, Ordering::Release);
             self.peer_tool_perms = ToolPermissions::all_allowed();
             *self
                 .tool_permissions

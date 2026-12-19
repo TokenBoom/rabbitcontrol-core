@@ -256,6 +256,7 @@ pub(super) struct SessionLoopCtx<'a> {
 
     pub(super) terminal_lock_gate: TerminalLockGate,
     pub(super) terminal_verify_driver: TerminalVerifyDriver,
+    pub(super) password_verify_driver: TerminalVerifyDriver,
     pub(super) desktop_unlock_driver: DesktopUnlockDriver,
     pub(super) last_terminal_lock_prompt_sent: Option<Instant>,
     pub(super) current_tool_perms: ToolPermissions,
@@ -578,6 +579,7 @@ impl<'a> SessionLoopCtx<'a> {
             active_controller_connected_at_ms,
             terminal_lock_gate,
             terminal_verify_driver: TerminalVerifyDriver::new(),
+            password_verify_driver: TerminalVerifyDriver::new(),
             desktop_unlock_driver: DesktopUnlockDriver::new(),
             last_terminal_lock_prompt_sent: None,
             current_tool_perms,
@@ -638,7 +640,12 @@ impl<'a> SessionLoopCtx<'a> {
             self.host.is_capture_suspended() || no_display_output,
         );
         let login_window = self.prefer_hardware && crate::platform::is_login_window_session();
-        if init_screen_state.0 || init_screen_state.1 || login_window || no_display_output {
+        if init_screen_state.0
+            || init_screen_state.1
+            || login_window
+            || no_display_output
+            || (self.host.authenticated_owner().is_some() && self.prefer_hardware)
+        {
             if let Some(payload) =
                 self.encode_host_screen_state(init_screen_state.0, init_screen_state.1)
             {
@@ -692,7 +699,8 @@ impl<'a> SessionLoopCtx<'a> {
                         }
                         Some(
                             DisplayControlMsg::TerminalUnlockRequest { .. }
-                            | DisplayControlMsg::DesktopUnlockRequest { .. },
+                            | DisplayControlMsg::DesktopUnlockRequest { .. }
+                            | DisplayControlMsg::VerifySystemPasswordRequest { .. },
                         ) => {
                             use zeroize::Zeroize;
                             payload.zeroize();
@@ -706,10 +714,7 @@ impl<'a> SessionLoopCtx<'a> {
         if self.host.state() != SessionState::Streaming {
             if self.host.state() == SessionState::Detached {
                 self.deferred_set_stream = None;
-                if !self.detached_window_inputs_released {
-                    self.window_mode.release_held_inputs(None);
-                    self.detached_window_inputs_released = true;
-                }
+                self.cleanup_on_enter_detached();
             }
             stall_guard.set_exit("non_streaming");
             return LoopControl::Continue;
