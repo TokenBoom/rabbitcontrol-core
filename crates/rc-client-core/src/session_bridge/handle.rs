@@ -16,8 +16,9 @@ use crate::platform::PreallocatedRenderSurface;
 
 use super::adapters::{ActiveRelayInterrupt, LayerLease};
 use super::codec_choice_client::CodecChoiceSnapshot;
+use super::headless_overrides::SessionHeadlessOverrides;
 use super::queues::{BoundedInputQueue, BoundedQueue, BoundedUpdateQueue, LockStateSyncShared};
-use super::session_loop::{run_session_thread, SessionThreadArgs};
+use super::session_loop::{run_session_thread_with_overrides, SessionThreadArgs};
 use super::tools::file_worker::{WorkerExitGuard, WorkerExitSignal};
 use super::tools::{FileClientHandle, FileClientWorker, ToolClientHandle, ToolClientHub};
 use super::types::{
@@ -278,8 +279,26 @@ impl SessionHandle {
 
     /// 尝试启动会话线程并可选传入平台主线程预分配的渲染表面；线程创建失败时自动清理已建工作线程并返回 `Err`。
     pub fn try_spawn_with_surface(
+        cfg: UiSessionConfig,
+        preallocated_surface: Option<PreallocatedRenderSurface>,
+    ) -> std::io::Result<Self> {
+        Self::try_spawn_with_overrides(cfg, preallocated_surface, None)
+    }
+
+    /// 启动无头/自定义旁路会话线程（供 `rcctl` CLI 等无头控制端注入自定义渲染器、原始视频旁路与隔离剪贴板）。
+    pub fn spawn_with_overrides(
+        cfg: UiSessionConfig,
+        headless_overrides: SessionHeadlessOverrides,
+    ) -> Self {
+        Self::try_spawn_with_overrides(cfg, None, Some(headless_overrides))
+            .expect("spawn rc-ui-session thread")
+    }
+
+    /// 尝试启动会话线程并同时支持预分配渲染表面与无头旁路覆盖（零破坏既有 [`UiSessionConfig`] 构造）。
+    pub fn try_spawn_with_overrides(
         mut cfg: UiSessionConfig,
         preallocated_surface: Option<PreallocatedRenderSurface>,
+        headless_overrides: Option<SessionHeadlessOverrides>,
     ) -> std::io::Result<Self> {
         let cmd_tx = Arc::new(BoundedQueue::new(COMMAND_CHANNEL_CAP));
         let display_ctrl_tx = Arc::new(BoundedQueue::new(COMMAND_CHANNEL_CAP));
@@ -350,31 +369,34 @@ impl SessionHandle {
                 let lock_state_cleanup = t_lock_state_sync.clone();
                 let clipboard_sync_cleanup = Arc::clone(&t_clipboard_sync_requested);
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run_session_thread(SessionThreadArgs {
-                        cfg,
-                        render_surface: t_upgrade_surface,
-                        cmd_rx: t_cmd,
-                        display_ctrl_rx: t_display_ctrl,
-                        input_rx: t_input,
-                        update_tx: Arc::clone(&t_update),
-                        layer_lease: t_layer,
-                        disconnect_flag: t_disconnect,
-                        lock_on_disconnect: t_lock_on_disconnect,
-                        relay_interrupt: t_relay_interrupt,
-                        tools_hub: Arc::clone(&t_tools_hub),
-                        file_worker: &file_worker,
-                        terminal_events: Arc::clone(&t_terminal_events),
-                        portmap_latest: t_portmap_latest,
-                        watch_only: t_watch_only,
-                        tool_permissions: t_tool_permissions,
-                        still_refine_metrics: t_still_refine_metrics,
-                        scroll_state: t_scroll_state,
-                        external_network_gen: t_external_network_gen,
-                        window_shared: t_window_shared,
-                        lock_state_sync: t_lock_state_sync,
-                        clipboard_sync_requested: t_clipboard_sync_requested,
-                        codec_choice_snapshot: t_codec_choice_snapshot,
-                    })
+                    run_session_thread_with_overrides(
+                        SessionThreadArgs {
+                            cfg,
+                            render_surface: t_upgrade_surface,
+                            cmd_rx: t_cmd,
+                            display_ctrl_rx: t_display_ctrl,
+                            input_rx: t_input,
+                            update_tx: Arc::clone(&t_update),
+                            layer_lease: t_layer,
+                            disconnect_flag: t_disconnect,
+                            lock_on_disconnect: t_lock_on_disconnect,
+                            relay_interrupt: t_relay_interrupt,
+                            tools_hub: Arc::clone(&t_tools_hub),
+                            file_worker: &file_worker,
+                            terminal_events: Arc::clone(&t_terminal_events),
+                            portmap_latest: t_portmap_latest,
+                            watch_only: t_watch_only,
+                            tool_permissions: t_tool_permissions,
+                            still_refine_metrics: t_still_refine_metrics,
+                            scroll_state: t_scroll_state,
+                            external_network_gen: t_external_network_gen,
+                            window_shared: t_window_shared,
+                            lock_state_sync: t_lock_state_sync,
+                            clipboard_sync_requested: t_clipboard_sync_requested,
+                            codec_choice_snapshot: t_codec_choice_snapshot,
+                        },
+                        headless_overrides,
+                    )
                 }));
                 let end = match res {
                     Ok(Ok(e)) | Ok(Err(e)) => e,
@@ -499,6 +521,14 @@ impl SessionHandle {
     /// 请求被控端立即发送关键帧（IDR）；会话已结束时静默忽略。
     pub fn request_idr(&self) {
         self.send(SessionCommand::RequestIdr);
+    }
+
+    /// 按需主动拉取被控端当前剪贴板文本（`watch_only` 态或已结束时静默忽略）。
+    pub fn request_clipboard_pull(&self, req_id: u64) {
+        if self.watch_only.load(Ordering::Acquire) || !self.is_running() {
+            return;
+        }
+        self.send(SessionCommand::RequestClipboardPull { req_id });
     }
 
     /// 运行期动态启停静止画面无损文字锐化补帧；关闭时同步清空本地渲染器已叠加的无损层并通知被控端停发。

@@ -383,11 +383,17 @@ impl Renderer for SharedRenderer {
     }
 }
 
-/// 按平台与硬件偏好构造剪贴板后端：仅 `prefer_hardware == true` 时挂接本机真实系统剪贴板，
-/// 离线假后端测试绝不触碰开发者真实剪贴板。
+/// 按平台、硬件偏好及可选无头旁路覆盖构造剪贴板后端。
+///
+/// 若 `overrides.clipboard_factory` 为 `Some`，直接走自定义每会话隔离剪贴板后端（绝不触碰本机系统剪贴板）；
+/// 否则沿用既有策略：仅 `prefer_hardware == true` 时挂接本机真实系统剪贴板。
 pub(in crate::session_bridge) fn create_clipboard_backend(
     prefer_hardware: bool,
+    overrides: Option<&super::headless_overrides::SessionHeadlessOverrides>,
 ) -> Option<Box<dyn ClipboardBackend>> {
+    if let Some(factory) = overrides.and_then(|o| o.clipboard_factory.as_ref()) {
+        return factory();
+    }
     if !prefer_hardware {
         return None;
     }
@@ -795,6 +801,7 @@ pub(in crate::session_bridge) fn build_controller_pipeline(
 }
 
 /// 构造控制端管线并挂载会话级解码器热切策略与诚实加速诊断槽（N11：严禁覆盖 `prefer_hardware_decode == false`）。
+#[allow(dead_code)]
 pub(in crate::session_bridge) fn build_controller_pipeline_with_policy(
     pcfg: &PipelineConfig,
     prefer_hardware: bool,
@@ -804,6 +811,32 @@ pub(in crate::session_bridge) fn build_controller_pipeline_with_policy(
     active_decoder_info: &ActiveDecoderInfoSlot,
     manual_bypass_cache: &Arc<AtomicBool>,
 ) -> rc_types::Result<BuiltPipeline> {
+    build_controller_pipeline_with_overrides(
+        pcfg,
+        prefer_hardware,
+        prefer_hardware_decode,
+        session_start,
+        preallocated_surface,
+        active_decoder_info,
+        manual_bypass_cache,
+        None,
+    )
+}
+
+/// 构造控制端管线（支持无头渲染器覆盖与原始编码帧只读旁路 `raw_video_tap`）。
+#[allow(clippy::too_many_arguments)]
+pub(in crate::session_bridge) fn build_controller_pipeline_with_overrides(
+    pcfg: &PipelineConfig,
+    prefer_hardware: bool,
+    prefer_hardware_decode: bool,
+    session_start: Instant,
+    preallocated_surface: Option<&PreallocatedRenderSurface>,
+    active_decoder_info: &ActiveDecoderInfoSlot,
+    manual_bypass_cache: &Arc<AtomicBool>,
+    overrides: Option<&super::headless_overrides::SessionHeadlessOverrides>,
+) -> rc_types::Result<BuiltPipeline> {
+    let raw_tap = overrides.and_then(|o| o.raw_video_tap.clone());
+    let custom_renderer = overrides.and_then(|o| o.renderer_factory.as_ref());
     if prefer_hardware {
         match try_hardware_controller_stack_with_policy(
             pcfg,
@@ -812,22 +845,36 @@ pub(in crate::session_bridge) fn build_controller_pipeline_with_policy(
             preallocated_surface,
             active_decoder_info,
             manual_bypass_cache,
+            custom_renderer,
         ) {
-            Ok(hw) => return Ok(hw),
+            Ok(mut hw) => {
+                if raw_tap.is_some() {
+                    hw.pipeline.set_raw_video_tap(raw_tap);
+                }
+                return Ok(hw);
+            }
             Err(e) => {
                 eprintln!(
                     "rc-ui: hardware controller stack unavailable, falling back to fake: {e}"
                 );
             }
         }
-        let (pipeline, renderer, pending_resize) = fake_controller_stack(pcfg)?;
+        let (mut pipeline, renderer, pending_resize, rend_label) =
+            fake_controller_stack_with_renderer(pcfg, custom_renderer)?;
+        if raw_tap.is_some() {
+            pipeline.set_raw_video_tap(raw_tap);
+        }
         active_decoder_info.set(
             Some("fake".to_string()),
             rc_pipeline::CodecAccelerationEvidence::Software,
         );
+        let backend_label = match rend_label {
+            Some(rl) => format!("fake+{rl}(降级)"),
+            None => "fake(降级)".to_string(),
+        };
         return Ok(BuiltPipeline {
             pipeline,
-            backend_label: "fake(降级)".to_string(),
+            backend_label,
             renderer,
             pending_resize,
             layer_addr: 0,
@@ -835,14 +882,22 @@ pub(in crate::session_bridge) fn build_controller_pipeline_with_policy(
         });
     }
     let _ = (session_start, prefer_hardware_decode);
-    let (pipeline, renderer, pending_resize) = fake_controller_stack(pcfg)?;
+    let (mut pipeline, renderer, pending_resize, rend_label) =
+        fake_controller_stack_with_renderer(pcfg, custom_renderer)?;
+    if raw_tap.is_some() {
+        pipeline.set_raw_video_tap(raw_tap);
+    }
     active_decoder_info.set(
         Some("fake".to_string()),
         rc_pipeline::CodecAccelerationEvidence::Software,
     );
+    let backend_label = match rend_label {
+        Some(rl) => format!("fake+{rl}"),
+        None => "fake".to_string(),
+    };
     Ok(BuiltPipeline {
         pipeline,
-        backend_label: "fake".to_string(),
+        backend_label,
         renderer,
         pending_resize,
         layer_addr: 0,
@@ -850,7 +905,7 @@ pub(in crate::session_bridge) fn build_controller_pipeline_with_policy(
     })
 }
 
-/// 平台真实解码 + 硬件渲染栈（`prefer_hardware_decode == false` 时保留真实平台后端但诚实传递软解策略）。
+/// 平台真实解码 + 硬件/无头渲染栈（`prefer_hardware_decode == false` 时保留真实平台后端但诚实传递软解策略）。
 fn try_hardware_controller_stack_with_policy(
     pcfg: &PipelineConfig,
     prefer_hardware_decode: bool,
@@ -858,6 +913,7 @@ fn try_hardware_controller_stack_with_policy(
     preallocated_surface: Option<&PreallocatedRenderSurface>,
     active_decoder_info: &ActiveDecoderInfoSlot,
     manual_bypass_cache: &Arc<AtomicBool>,
+    custom_renderer: Option<&super::headless_overrides::HeadlessRendererFactory>,
 ) -> rc_types::Result<BuiltPipeline> {
     let mut hw_cfg = pcfg.clone();
     hw_cfg.prefer_hardware = prefer_hardware_decode;
@@ -876,17 +932,27 @@ fn try_hardware_controller_stack_with_policy(
             "hardware decoder unavailable, got {dl}"
         )));
     }
-    let mut hw_rend = crate::platform::create_hardware_renderer(
-        pcfg.resolution.width,
-        pcfg.resolution.height,
-        session_start,
-        preallocated_surface,
-    )
-    .map_err(rc_types::Error::InvalidConfig)?;
+    let (mut renderer_box, rend_label, layer_addr) = if let Some(factory) = custom_renderer {
+        let (r, label) = factory(pcfg)?;
+        (r, label, 0usize)
+    } else {
+        let hw_rend = crate::platform::create_hardware_renderer(
+            pcfg.resolution.width,
+            pcfg.resolution.height,
+            session_start,
+            preallocated_surface,
+        )
+        .map_err(rc_types::Error::InvalidConfig)?;
+        (
+            hw_rend.renderer,
+            hw_rend.label.to_string(),
+            hw_rend.layer_addr,
+        )
+    };
     // 生产渲染默认关闭同步 `AntiBurstPacer` 阻塞等待（实测 120fps 下同步睡 4.16ms 会直接抬高
     // frm +4.1ms 并把 `rc-ctrl-decode` 拖成队列积压与 0% 丢包 IDR 风暴）；`set_pacing_fps` 接口保留供诊断显式开启。
-    hw_rend.renderer.set_pacing_fps(None);
-    let shared: RendererHandle = Arc::new(Mutex::new(hw_rend.renderer));
+    renderer_box.set_pacing_fps(None);
+    let shared: RendererHandle = Arc::new(Mutex::new(renderer_box));
     let pending_resize = Arc::new(AtomicU64::new(0));
     let wrapper = SharedRenderer::new(Arc::clone(&shared), Arc::clone(&pending_resize));
     let mut pipeline =
@@ -927,10 +993,10 @@ fn try_hardware_controller_stack_with_policy(
         );
     Ok(BuiltPipeline {
         pipeline,
-        backend_label: format!("{dl}+{}", hw_rend.label),
+        backend_label: format!("{dl}+{rend_label}"),
         renderer: shared,
         pending_resize,
-        layer_addr: hw_rend.layer_addr,
+        layer_addr,
         is_hardware: is_hw,
     })
 }
@@ -939,15 +1005,35 @@ fn try_hardware_controller_stack_with_policy(
 pub(in crate::session_bridge) fn fake_controller_stack(
     pcfg: &PipelineConfig,
 ) -> rc_types::Result<(ControllerPipeline, RendererHandle, Arc<AtomicU64>)> {
+    let (pipeline, shared, pending_resize, _) = fake_controller_stack_with_renderer(pcfg, None)?;
+    Ok((pipeline, shared, pending_resize))
+}
+
+fn fake_controller_stack_with_renderer(
+    pcfg: &PipelineConfig,
+    custom_renderer: Option<&super::headless_overrides::HeadlessRendererFactory>,
+) -> rc_types::Result<(
+    ControllerPipeline,
+    RendererHandle,
+    Arc<AtomicU64>,
+    Option<String>,
+)> {
     let decoder = rc_decode::FakeDecoder::new(rc_decode::FakeDecoderConfig {
         resolution: pcfg.resolution,
         ..rc_decode::FakeDecoderConfig::default()
     })?;
-    let renderer = rc_render::FakeRenderer::new(rc_render::FakeRendererConfig {
-        size: (pcfg.resolution.width, pcfg.resolution.height),
-        ..rc_render::FakeRendererConfig::default()
-    })?;
-    let shared: RendererHandle = Arc::new(Mutex::new(Box::new(renderer)));
+    let (renderer_box, rend_label): (Box<dyn Renderer>, Option<String>) =
+        if let Some(factory) = custom_renderer {
+            let (r, label) = factory(pcfg)?;
+            (r, Some(label))
+        } else {
+            let renderer = rc_render::FakeRenderer::new(rc_render::FakeRendererConfig {
+                size: (pcfg.resolution.width, pcfg.resolution.height),
+                ..rc_render::FakeRendererConfig::default()
+            })?;
+            (Box::new(renderer), None)
+        };
+    let shared: RendererHandle = Arc::new(Mutex::new(renderer_box));
     let pending_resize = Arc::new(AtomicU64::new(0));
     let wrapper = SharedRenderer::new(Arc::clone(&shared), Arc::clone(&pending_resize));
     let mut fake_cfg = pcfg.clone();
@@ -955,5 +1041,5 @@ pub(in crate::session_bridge) fn fake_controller_stack(
     fake_cfg.prefer_hardware = false;
     let pipeline =
         ControllerPipeline::with_backends(fake_cfg, Box::new(decoder), Box::new(wrapper))?;
-    Ok((pipeline, shared, pending_resize))
+    Ok((pipeline, shared, pending_resize, rend_label))
 }

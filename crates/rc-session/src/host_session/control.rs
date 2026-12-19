@@ -367,6 +367,35 @@ impl HostSession {
         self.clipboard.is_some()
     }
 
+    /// 主动读取本机当前 UTF-8 剪贴板文本（供 `ClipboardPullReq` 按需拉取，受 `watch_only` 与长度上限约束）。
+    ///
+    /// - 观看模式、未启用剪贴板、或非 `Streaming` 态返回 `Ok((false, None))`；
+    /// - 剪贴板为空或非文本返回 `Ok((true, None))`；
+    /// - 文本超过 [`crate::proto::MAX_CLIPBOARD_TEXT_BYTES`] 时整条拒绝并返回 `Ok((false, None))`（CB3：绝不截断）。
+    pub fn read_clipboard_text_now(&mut self) -> Result<(bool, Option<String>)> {
+        if self.state != SessionState::Streaming || self.is_watch_only() {
+            return Ok((false, None));
+        }
+        let Some((_, backend)) = self.clipboard.as_mut() else {
+            return Ok((false, None));
+        };
+        backend.request_immediate_poll();
+        match backend.read_text() {
+            Ok(Some(text)) => {
+                if text.len() > crate::proto::MAX_CLIPBOARD_TEXT_BYTES {
+                    Ok((false, None))
+                } else {
+                    Ok((true, Some(text)))
+                }
+            }
+            Ok(None) => Ok((true, None)),
+            Err(e) => {
+                eprintln!("rc-session host: 按需读取剪贴板失败（不拆会话）: {e}");
+                Ok((false, None))
+            }
+        }
+    }
+
     /// 剪贴板本机侧泵（`now_us` = 本端单调会话钟微秒）：
     ///
     /// 未启用或非 [`SessionState::Streaming`] 时为空操作（零开销）。

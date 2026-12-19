@@ -9,6 +9,9 @@
 
 mod async_worker;
 mod codec_swap;
+mod raw_tap;
+
+pub use raw_tap::{RawVideoFrame, RawVideoTap};
 
 use crate::{select_all, PipelineConfig};
 use async_worker::{
@@ -179,6 +182,8 @@ pub struct ControllerPipeline {
     chain_broken_dropped_p: u64,
     /// 因异步解码队列满（`async_queue_cap` / `async_total_cap`）丢弃的 P 帧数（累计）。
     async_queue_dropped_p: u64,
+    /// 可选原始重组视频帧只读观察回调（`None` 时零热路径开销）。
+    raw_video_tap: Option<RawVideoTap>,
     /// 累计处于 `async_chain_broken == true` 等待关键帧恢复的微秒数。
     chain_broken_us_total: u64,
     /// 当前断链开始时刻（非断链时为 `None`）。
@@ -359,6 +364,7 @@ impl ControllerPipeline {
             idr_delivered: 0,
             chain_broken_dropped_p: 0,
             async_queue_dropped_p: 0,
+            raw_video_tap: None,
             chain_broken_us_total: 0,
             chain_broken_since: None,
             idr_burst_cushion_since_us: None,
@@ -373,6 +379,11 @@ impl ControllerPipeline {
     /// 注入自定义解码器热切工厂（用于确定性测试或自定义解码后端注入；不触碰全局注册表）。
     pub fn set_decoder_swap_factory(&mut self, factory: DecoderSwapFactory) {
         *self.swap_factory.lock().unwrap_or_else(|e| e.into_inner()) = Some(factory);
+    }
+
+    /// 挂载或卸载原始重组视频帧只读观察回调（`None` 时零热路径开销）。
+    pub fn set_raw_video_tap(&mut self, tap: Option<RawVideoTap>) {
+        self.raw_video_tap = tap;
     }
 
     /// 启停 `codec_choice_v1` 可恢复运行时解码错误处理（开启后 `Error::Decoder` 停用损坏解码器并上报而非杀会话）。
@@ -807,6 +818,16 @@ impl ControllerPipeline {
         self.highest_delivered_is_idr = kind == FrameKind::Idr;
         if kind == FrameKind::Idr {
             self.idr_delivered = self.idr_delivered.saturating_add(1);
+        }
+        if let Some(ref tap) = self.raw_video_tap {
+            tap(&RawVideoFrame {
+                seq,
+                kind,
+                codec,
+                data: &payload_all,
+                capture_ts,
+                now_us,
+            });
         }
 
         let cur_conn_epoch = self.conn_epoch.load(Ordering::Acquire);

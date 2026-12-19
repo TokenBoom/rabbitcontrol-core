@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>RabbitControl Live Monitor</title>
+  <link rel="stylesheet" href="/assets/viewer.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot" id="connDot"></span>
+      <span class="brand-title">RabbitControl Live</span>
+      <span class="pill" id="sessionLabel">--</span>
+      <span class="pill pill-state" id="controlBadge">连接中</span>
+    </div>
+    <div class="actions">
+      <button id="btnPause" class="btn btn-secondary" hidden>暂停 Agent</button>
+      <button id="btnResume" class="btn btn-primary" hidden>恢复 Agent</button>
+      <button id="btnTakeover" class="btn btn-warn" hidden>人工接管</button>
+      <button id="btnRelease" class="btn btn-primary" hidden>交还 Agent</button>
+      <button id="btnUnlock" class="btn btn-secondary" hidden>输入锁屏密码</button>
+      <button id="btnDisconnect" class="btn btn-danger">断开连接</button>
+    </div>
+  </header>
+
+  <main class="stage-wrap" id="stageWrap" tabindex="0">
+    <div class="canvas-box" id="canvasBox">
+      <canvas id="videoCanvas" width="1280" height="720"></canvas>
+      <div class="agent-cursor" id="agentCursor" hidden></div>
+      <div class="overlay-msg" id="overlayMsg">正在连接实时画面…</div>
+    </div>
+  </main>
+
+  <footer class="statusbar">
+    <span id="statusVideo">视频: 等待首帧</span>
+    <span id="statusTransport">链路: --</span>
+    <span id="statusFps">FPS: 0</span>
+    <span id="statusHint">提示: 点击「人工接管」可直接操作远端键鼠；关闭接管页自动退回「暂停 Agent」</span>
+  </footer>
+
+  <div class="modal-backdrop" id="unlockModal" hidden>
+    <div class="modal-card">
+      <h2 class="modal-title">输入远端系统锁屏密码</h2>
+      <p class="modal-desc">密码仅通过本机加密通道直传远端桌面解锁，不会暴露给 AI Agent 或写入日志。</p>
+      <form id="unlockForm">
+        <input id="unlockInput" type="password" class="modal-input" autocomplete="off" placeholder="请输入系统密码" required />
+        <div class="modal-actions">
+          <button type="button" id="btnUnlockCancel" class="btn btn-secondary">取消</button>
+          <button type="submit" class="btn btn-primary">解锁桌面</button>
+        </div>
+      </form>
+      <p class="modal-err" id="unlockErr" hidden></p>
+    </div>
+  </div>
+
+  <script src="/assets/viewer.js"></script>
+</body>
+</html>

@@ -24,7 +24,7 @@ use crate::relay_transport::{
 use crate::switchable_transport::{CandidateTransport, SwitchHandle, SwitchableTransport};
 
 use super::adapters::{
-    build_controller_pipeline_with_policy, create_clipboard_backend, fake_controller_stack,
+    build_controller_pipeline_with_overrides, create_clipboard_backend, fake_controller_stack,
     ActiveDecoderInfoSlot, ActiveRelayInterrupt, BridgeInputCapture, BridgeTransport,
     LanQuicTransport, LayerLease, RendererHandle,
 };
@@ -174,6 +174,8 @@ pub(in crate::session_bridge) struct ConnectEnv<'a> {
     pub(in crate::session_bridge) is_hw_decoder_slot: Arc<AtomicBool>,
     pub(in crate::session_bridge) active_decoder_info: ActiveDecoderInfoSlot,
     pub(in crate::session_bridge) manual_decoder_bypass_cache: Arc<AtomicBool>,
+    pub(in crate::session_bridge) headless_overrides:
+        Option<super::headless_overrides::SessionHeadlessOverrides>,
 }
 
 /// 建连与握手成功后的会话运行要素。
@@ -243,6 +245,7 @@ impl ConnectEnv<'_> {
         let prefer_hw = self.cfg.prefer_hardware;
         let prefer_hw_decode = self.cfg.prefer_hardware_decode;
         let surface_slot = Arc::clone(&self.render_surface);
+        let headless_overrides = self.headless_overrides.clone();
         let t0 = self.t0;
         Box::new(move |pcfg: &PipelineConfig| {
             if !want_real.load(Ordering::Acquire) {
@@ -277,7 +280,7 @@ impl ConnectEnv<'_> {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            let built = build_controller_pipeline_with_policy(
+            let built = build_controller_pipeline_with_overrides(
                 pcfg,
                 prefer_hw,
                 prefer_hw_decode,
@@ -285,6 +288,7 @@ impl ConnectEnv<'_> {
                 pre_surface.as_ref(),
                 &active_decoder_info,
                 &manual_decoder_bypass_cache,
+                headless_overrides.as_ref(),
             )?;
             let final_label = match backend_suffix {
                 Some(suffix) => format!("{} {suffix}", built.backend_label),
@@ -378,7 +382,9 @@ impl ConnectEnv<'_> {
         client.set_probe_clock64(Arc::clone(&self.probe_clock64));
         client.set_pipeline_factory_for(self.make_pipeline_factory(backend_suffix));
         client.set_controller_meta(Some(self.initial_controller_meta.clone()));
-        if let Some(cb) = create_clipboard_backend(self.cfg.prefer_hardware) {
+        if let Some(cb) =
+            create_clipboard_backend(self.cfg.prefer_hardware, self.headless_overrides.as_ref())
+        {
             client.enable_clipboard(Box::new(ToggleableClipboardBackend::with_outbound_gate(
                 cb,
                 Arc::clone(&self.clipboard_enabled_flag),
@@ -626,7 +632,8 @@ fn connect_direct_ip_session(
         backoff_jitter_seed: rc_session::generate_session_id(),
         ..rc_session::ReconnectConfig::default()
     });
-    if let Some(cb) = create_clipboard_backend(cfg.prefer_hardware) {
+    if let Some(cb) = create_clipboard_backend(cfg.prefer_hardware, env.headless_overrides.as_ref())
+    {
         client.enable_clipboard(Box::new(ToggleableClipboardBackend::with_outbound_gate(
             cb,
             Arc::clone(&env.clipboard_enabled_flag),

@@ -387,6 +387,11 @@ pub enum SessionCommand {
     },
     /// 用户主动触发本机硬件编解码能力重新检测（非阻塞后台重探，完成后自动刷新活跃会话）。
     TriggerCodecReprobe,
+    /// 按需主动拉取被控端当前剪贴板文本（经 `TOOL_CHANNEL_DISPLAY_CTRL` 下发 `ClipboardPullReq`）。
+    RequestClipboardPull {
+        /// 请求关联号。
+        req_id: u64,
+    },
 }
 
 /// 连接进度（对齐 T18 计时口径：起点 = Endpoint 创建之前）。

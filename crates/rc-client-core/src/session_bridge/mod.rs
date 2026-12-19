@@ -27,6 +27,7 @@ mod diagnostics;
 mod display_ctrl;
 mod dual_track;
 mod handle;
+mod headless_overrides;
 mod queues;
 mod routing;
 mod session_loop;
@@ -52,6 +53,10 @@ pub(crate) use dual_track::{
     PreProbedTrackB, ReprobePhysicalUdpPrep, REPROBE_PHYSICAL_UDP_PROBE_TIMEOUT,
 };
 pub use handle::{SessionHandle, SessionInputHandle};
+pub use headless_overrides::{
+    ClipboardPullRespCallback, CustomClipboardFactory, HeadlessRendererFactory,
+    SessionHeadlessOverrides,
+};
 #[allow(unused_imports)]
 pub(crate) use tcp_routing::{
     probe_tcp_p2p_with_physical_policy, probe_tcp_p2p_with_physical_policy_using,

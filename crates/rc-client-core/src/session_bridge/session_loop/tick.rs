@@ -330,16 +330,38 @@ impl SessionLoopState<'_> {
                     );
                 }
             } else if channel == TOOL_CHANNEL_DISPLAY_CTRL {
-                self.handle_incoming_display_ctrl_budgeted(
-                    &payload,
-                    &mut tools_busy,
-                    Some((
-                        &mut still_tiles_processed,
-                        MAX_STILL_TILES_PER_TICK,
-                        still_budget_start,
-                        MAX_STILL_TICK_BUDGET,
-                    )),
-                );
+                let handled_pull_resp = if let Some(cb) = self
+                    .headless_overrides
+                    .as_ref()
+                    .and_then(|o| o.on_clipboard_pull_resp.as_ref())
+                {
+                    if let Some(crate::clipboard_pull::ClipboardPullMsg::ClipboardPullResp {
+                        req_id,
+                        available,
+                        text,
+                    }) = crate::clipboard_pull::decode_clipboard_pull(&payload)
+                    {
+                        tools_busy = true;
+                        cb(req_id, available, text);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !handled_pull_resp {
+                    self.handle_incoming_display_ctrl_budgeted(
+                        &payload,
+                        &mut tools_busy,
+                        Some((
+                            &mut still_tiles_processed,
+                            MAX_STILL_TILES_PER_TICK,
+                            still_budget_start,
+                            MAX_STILL_TICK_BUDGET,
+                        )),
+                    );
+                }
             } else {
                 non_file_incoming.push((channel, payload));
             }

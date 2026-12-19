@@ -34,7 +34,8 @@ pub use codec_evidence::{
 };
 
 pub use controller::{
-    CodecDecodeFailure, ControllerDiagSnapshot, ControllerPipeline, DecodedIdrEvent,
+    CodecDecodeFailure, ControllerDiagSnapshot, ControllerPipeline, DecodedIdrEvent, RawVideoFrame,
+    RawVideoTap,
 };
 pub use host::{
     HostComputeBweSnapshot, HostPipeline, HostPipelineDiagSnapshot, HostPipelineOptions,

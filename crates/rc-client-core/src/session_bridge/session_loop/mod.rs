@@ -266,10 +266,12 @@ pub(in crate::session_bridge) struct SessionLoopState<'a> {
     pub(super) debug_tracker: crate::debug_log::ClientDebugTracker,
     pub(super) window_shared: Arc<WindowBridgeShared>,
     pub(super) window_mode: SessionWindowModeState,
+    pub(super) headless_overrides: Option<super::headless_overrides::SessionHeadlessOverrides>,
 }
 
-pub(in crate::session_bridge) fn run_session_thread(
+pub(in crate::session_bridge) fn run_session_thread_with_overrides(
     args: SessionThreadArgs<'_>,
+    headless_overrides: Option<super::headless_overrides::SessionHeadlessOverrides>,
 ) -> Result<SessionEnd, SessionEnd> {
     let relay_interrupt = Arc::clone(&args.relay_interrupt);
     let _relay_guard = RelayInterruptSlotGuard {
@@ -347,6 +349,7 @@ pub(in crate::session_bridge) fn run_session_thread(
         is_hw_decoder_slot: Arc::clone(&is_hw_decoder_slot),
         active_decoder_info: Arc::clone(&active_decoder_info),
         manual_decoder_bypass_cache: Arc::clone(&manual_decoder_bypass_cache),
+        headless_overrides: headless_overrides.clone(),
     };
 
     let established = match establish_session(&connect_env) {
@@ -377,6 +380,7 @@ pub(in crate::session_bridge) fn run_session_thread(
         active_decoder_info,
         manual_decoder_bypass_cache,
     );
+    state.headless_overrides = headless_overrides;
 
     let _activity =
         crate::platform::begin_latency_critical_activity("RabbitControl 远控会话", true);
@@ -900,6 +904,7 @@ impl<'a> SessionLoopState<'a> {
             debug_tracker: crate::debug_log::ClientDebugTracker::new(),
             window_shared: args.window_shared,
             window_mode: initial_window_mode,
+            headless_overrides: None,
         };
         this.init_window_mode_on_established();
         this

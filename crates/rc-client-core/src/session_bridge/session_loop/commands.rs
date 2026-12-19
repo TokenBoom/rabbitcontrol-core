@@ -8,7 +8,7 @@ use crate::codec_selector::CodecSelectionPref;
 use crate::display_ctrl::{self, CodecChoiceMode, DisplayControlMsg, StreamCodec};
 
 use super::super::adapters::{
-    apply_stage_rect_to_slot, build_controller_pipeline_with_policy, encode_audio_ctrl_muted,
+    apply_stage_rect_to_slot, build_controller_pipeline_with_overrides, encode_audio_ctrl_muted,
 };
 use super::super::connect::compute_controller_meta_mode;
 use super::super::display_ctrl::{
@@ -77,6 +77,7 @@ impl SessionLoopState<'_> {
         let prefer_hw_decode = self.cfg.prefer_hardware_decode;
         let active_decoder_info = std::sync::Arc::clone(&self.active_decoder_info);
         let manual_bypass = std::sync::Arc::clone(&self.manual_decoder_bypass_cache);
+        let headless_overrides = self.headless_overrides.clone();
         let t0 = self.t0;
         let had_real_pipeline = self.real_pipeline_built.load(Ordering::Acquire);
         let pre_upgrade_hw_caps_rev = crate::codec_selector::default_hardware_caps_revision();
@@ -119,7 +120,7 @@ impl SessionLoopState<'_> {
                 initial_mouse_mode,
             },
             |upgrade_pcfg| {
-                build_controller_pipeline_with_policy(
+                build_controller_pipeline_with_overrides(
                     upgrade_pcfg,
                     prefer_hw,
                     prefer_hw_decode,
@@ -127,6 +128,7 @@ impl SessionLoopState<'_> {
                     surface.as_ref(),
                     &active_decoder_info,
                     &manual_bypass,
+                    headless_overrides.as_ref(),
                 )
             },
         );
@@ -495,6 +497,19 @@ impl SessionLoopState<'_> {
                 SessionCommand::RequestIdr => {
                     if self.client.state() == SessionState::Streaming {
                         let _ = self.client.request_idr_now();
+                    }
+                }
+                SessionCommand::RequestClipboardPull { req_id } => {
+                    if self.client.state() == SessionState::Streaming
+                        && !self.live_watch_only.load(Ordering::Acquire)
+                        && self.clipboard_enabled_flag.load(Ordering::Acquire)
+                    {
+                        if let Some(payload) = crate::clipboard_pull::encode_clipboard_pull(
+                            &crate::clipboard_pull::ClipboardPullMsg::ClipboardPullReq { req_id },
+                        ) {
+                            self.pending_display_tx
+                                .push_normal_bounded(payload, COMMAND_CHANNEL_CAP);
+                        }
                     }
                 }
             }

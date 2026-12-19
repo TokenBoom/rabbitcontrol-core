@@ -19,6 +19,7 @@ pub(super) struct HostDisplayCtrlOutbox {
     pub(super) responses: VecDeque<Vec<u8>>,
     pub(super) sticky_window_topology: Option<Vec<u8>>,
     pub(super) sticky_lock_state: Option<Vec<u8>>,
+    pub(super) sticky_clipboard_pull_resp: Option<Vec<u8>>,
     pub(super) queue: VecDeque<Vec<u8>>,
 }
 
@@ -35,6 +36,7 @@ impl HostDisplayCtrlOutbox {
             && self.responses.is_empty()
             && self.sticky_window_topology.is_none()
             && self.sticky_lock_state.is_none()
+            && self.sticky_clipboard_pull_resp.is_none()
             && self.queue.is_empty()
     }
 
@@ -46,6 +48,7 @@ impl HostDisplayCtrlOutbox {
         self.responses.clear();
         self.sticky_window_topology = None;
         self.sticky_lock_state = None;
+        self.sticky_clipboard_pull_resp = None;
         self.queue.clear();
     }
 
@@ -82,6 +85,11 @@ impl HostDisplayCtrlOutbox {
 
     pub(super) fn set_lock_state(&mut self, payload: Vec<u8>) {
         self.sticky_lock_state = Some(payload);
+    }
+
+    /// 写入单槽最新覆盖的按需剪贴板拉取应答（绝不挤占因果 RPC `responses` 队列，内存严格有界 ≤1 帧）。
+    pub(super) fn set_clipboard_pull_resp(&mut self, payload: Vec<u8>) {
+        self.sticky_clipboard_pull_resp = Some(payload);
     }
 
     pub(super) fn push_transient(&mut self, payload: Vec<u8>) {
@@ -198,6 +206,15 @@ impl HostDisplayCtrlOutbox {
         }
         if !Self::flush_slot(
             &mut self.sticky_lock_state,
+            &mut budget,
+            &mut sent_any,
+            &mut send_fn,
+            &is_fatal_err,
+        ) {
+            return sent_any;
+        }
+        if !Self::flush_slot(
+            &mut self.sticky_clipboard_pull_resp,
             &mut budget,
             &mut sent_any,
             &mut send_fn,

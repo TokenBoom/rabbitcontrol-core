@@ -408,6 +408,7 @@ impl SessionLoopCtx<'_> {
             }
         }
         let mut file_overflowed_this_tick = false;
+        let mut latest_clipboard_pull_req_id: Option<u64> = None;
         for (channel, payload) in incoming_tools {
             match channel {
                 TOOL_CHANNEL_FILE => {
@@ -461,9 +462,35 @@ impl SessionLoopCtx<'_> {
                     }
                 }
                 TOOL_CHANNEL_DISPLAY_CTRL => {
-                    self.dispatch_display_ctrl_msg(payload);
+                    if crate::clipboard_pull::is_clipboard_pull_req_payload(&payload) {
+                        if let Some(crate::clipboard_pull::ClipboardPullMsg::ClipboardPullReq {
+                            req_id,
+                        }) = crate::clipboard_pull::decode_clipboard_pull(&payload)
+                        {
+                            // 单拍内合并多个并发拉取请求，仅执行最新 req_id，防 DoS 放大。
+                            latest_clipboard_pull_req_id = Some(req_id);
+                        } else {
+                            self.dispatch_display_ctrl_msg(payload);
+                        }
+                    } else {
+                        self.dispatch_display_ctrl_msg(payload);
+                    }
                 }
                 _ => {}
+            }
+        }
+        if let Some(req_id) = latest_clipboard_pull_req_id {
+            let blocked_by_lock_or_login = self.terminal_lock_gate.is_locked()
+                || (self.prefer_hardware && crate::platform::is_login_window_session());
+            let (available, text) = if blocked_by_lock_or_login {
+                (false, None)
+            } else {
+                self.host.read_clipboard_text_now().unwrap_or((false, None))
+            };
+            if let Some(resp) = crate::clipboard_pull::encode_clipboard_pull_resp_or_fallback(
+                req_id, available, text,
+            ) {
+                self.pending_display_tx.set_clipboard_pull_resp(resp);
             }
         }
 
