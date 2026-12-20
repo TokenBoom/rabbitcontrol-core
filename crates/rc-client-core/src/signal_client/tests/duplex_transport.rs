@@ -91,7 +91,8 @@ fn full_duplex_concurrent_writes_not_blocked_by_long_reader() {
             let val = read_test_frame(&mut srv_tls);
             received.push(val);
         }
-        received
+        // 保持 `srv_tls` 存活并返回给主线程，避免服务端线程退出提前发 TCP FIN 抢在 `stop` 之前触发 `Eof`。
+        (received, srv_tls)
     });
 
     // 写线程并发连续发送 20 帧，不应被 2s 读超时阻塞。
@@ -143,7 +144,7 @@ fn full_duplex_concurrent_writes_not_blocked_by_long_reader() {
         "全双工写被 2s 读阻塞：耗时 {elapsed:?}"
     );
 
-    let received = server_reader.join().unwrap();
+    let (received, _keep_srv_alive) = server_reader.join().unwrap();
     assert_eq!(received.len(), 20, "服务端应无损解密收到全部 20 帧");
 
     stop.store(true, Ordering::Release);
