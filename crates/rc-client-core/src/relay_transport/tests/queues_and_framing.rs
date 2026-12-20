@@ -1078,3 +1078,146 @@ fn relay_rx_push_reliable_unblocks_immediately_on_push_disconnected_without_reor
         matches!(&events[1], NetEvent::Disconnected { reason } if reason == "relay shutdown requested")
     );
 }
+
+#[test]
+fn maybe_shrink_relay_buf_respects_threshold_and_target() {
+    use super::super::io_loop::maybe_shrink_relay_buf;
+
+    // Exactly at 256 KiB threshold must NOT shrink or clear.
+    let mut at_threshold = Vec::with_capacity(256 * 1024);
+    at_threshold.extend_from_slice(&[1u8; 16]);
+    let cap_before = at_threshold.capacity();
+    maybe_shrink_relay_buf(&mut at_threshold);
+    assert_eq!(at_threshold.capacity(), cap_before);
+    assert_eq!(at_threshold.len(), 16);
+
+    // Above 256 KiB threshold must clear and shrink down toward 64 KiB target.
+    let mut oversized = Vec::with_capacity(1024 * 1024);
+    oversized.extend_from_slice(&[2u8; 32]);
+    assert!(oversized.capacity() > 256 * 1024);
+    maybe_shrink_relay_buf(&mut oversized);
+    assert!(oversized.is_empty());
+    assert!(
+        oversized.capacity() >= 64 * 1024 && oversized.capacity() <= 256 * 1024,
+        "oversized buffer must shrink near 64 KiB target, got {}",
+        oversized.capacity()
+    );
+}
+
+#[test]
+fn drain_plain_frames_shrinks_oversized_buffer_after_full_consume() {
+    let q = RxQueue::new(64, MAX_RX_QUEUE_BYTES);
+    let bytes_recv = AtomicU64::new(0);
+    let mut datagram_batch = Vec::new();
+    let mut read_pos = 0usize;
+
+    let big_payload = vec![0xABu8; 1024 * 1024];
+    let mut plain_buf = Vec::with_capacity(big_payload.len() + 5);
+    plain_buf.push(CH_RELIABLE);
+    plain_buf.extend_from_slice(&(big_payload.len() as u32).to_be_bytes());
+    plain_buf.extend_from_slice(&big_payload);
+    assert!(plain_buf.capacity() > 256 * 1024);
+
+    drain_plain_frames(
+        &mut plain_buf,
+        &mut read_pos,
+        &q,
+        &bytes_recv,
+        &mut datagram_batch,
+    )
+    .expect("large reliable frame must drain cleanly");
+
+    assert_eq!(read_pos, 0);
+    assert!(plain_buf.is_empty());
+    assert!(
+        plain_buf.capacity() <= 256 * 1024,
+        "plain_buf must shrink after consuming 1 MiB burst, got capacity {}",
+        plain_buf.capacity()
+    );
+    let events = q.poll(Duration::ZERO);
+    assert_eq!(events.len(), 1);
+    assert!(matches!(&events[0], NetEvent::Reliable(p) if p.len() == big_payload.len()));
+}
+
+#[test]
+fn drain_plain_frames_preserves_partial_frame_without_shrinking_away_bytes() {
+    let q = RxQueue::new(64, MAX_RX_QUEUE_BYTES);
+    let bytes_recv = AtomicU64::new(0);
+    let mut datagram_batch = Vec::new();
+    let mut read_pos = 0usize;
+
+    // 1 MiB complete frame immediately followed by the first half of a second frame.
+    let big_payload = vec![0x5Au8; 1024 * 1024];
+    let second_payload = b"hello-partial-frame".to_vec();
+    let mut plain_buf = Vec::with_capacity(big_payload.len() + 64);
+    plain_buf.push(CH_RELIABLE);
+    plain_buf.extend_from_slice(&(big_payload.len() as u32).to_be_bytes());
+    plain_buf.extend_from_slice(&big_payload);
+    plain_buf.push(CH_RELIABLE);
+    plain_buf.extend_from_slice(&(second_payload.len() as u32).to_be_bytes());
+    plain_buf.extend_from_slice(&second_payload[..7]);
+
+    drain_plain_frames(
+        &mut plain_buf,
+        &mut read_pos,
+        &q,
+        &bytes_recv,
+        &mut datagram_batch,
+    )
+    .expect("first frame drains while partial second frame remains buffered");
+
+    let first_events = q.poll(Duration::ZERO);
+    assert_eq!(first_events.len(), 1);
+    assert!(matches!(&first_events[0], NetEvent::Reliable(p) if p.len() == big_payload.len()));
+    assert_eq!(
+        plain_buf.len() - read_pos,
+        5 + 7,
+        "partial second frame bytes must stay intact"
+    );
+
+    // Feed remaining bytes of the second frame; once fully drained, buffer shrinks back down.
+    plain_buf.extend_from_slice(&second_payload[7..]);
+    drain_plain_frames(
+        &mut plain_buf,
+        &mut read_pos,
+        &q,
+        &bytes_recv,
+        &mut datagram_batch,
+    )
+    .expect("second frame completes cleanly");
+
+    let second_events = q.poll(Duration::ZERO);
+    assert_eq!(second_events.len(), 1);
+    assert!(matches!(&second_events[0], NetEvent::Reliable(p) if p == &second_payload));
+    assert_eq!(read_pos, 0);
+    assert!(plain_buf.is_empty());
+    assert!(plain_buf.capacity() <= 256 * 1024);
+}
+
+#[test]
+fn drain_plain_frames_keeps_normal_capacity_without_churn() {
+    let q = RxQueue::new(64, MAX_RX_QUEUE_BYTES);
+    let bytes_recv = AtomicU64::new(0);
+    let mut datagram_batch = Vec::new();
+    let mut read_pos = 0usize;
+
+    let mut plain_buf = Vec::with_capacity(64 * 1024);
+    let initial_cap = plain_buf.capacity();
+    let initial_ptr = plain_buf.as_ptr();
+
+    for _ in 0..8 {
+        plain_buf.push(CH_DATAGRAM);
+        plain_buf.extend_from_slice(&128u32.to_be_bytes());
+        plain_buf.extend_from_slice(&[0x33u8; 128]);
+        drain_plain_frames(
+            &mut plain_buf,
+            &mut read_pos,
+            &q,
+            &bytes_recv,
+            &mut datagram_batch,
+        )
+        .unwrap();
+        assert_eq!(plain_buf.capacity(), initial_cap);
+        assert_eq!(plain_buf.as_ptr(), initial_ptr);
+    }
+}

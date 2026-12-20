@@ -13,6 +13,19 @@ use super::types::{
 };
 use super::wire::{read_exact_frame_cancellable, write_all_retry, FrameReadError};
 
+/// 中继长会话复用缓冲区峰值回缩阈值（256 KiB）：常规 32–64 KiB 媒体/工具块批处理永不触发。
+const RELAY_BUF_SHRINK_THRESHOLD_BYTES: usize = 256 * 1024;
+/// 峰值回缩目标容量（64 KiB）：回缩后仍足以零分配承接后续常态媒体帧与控制批。
+const RELAY_BUF_SHRINK_TARGET_BYTES: usize = 64 * 1024;
+
+#[inline]
+pub(super) fn maybe_shrink_relay_buf(buf: &mut Vec<u8>) {
+    if buf.capacity() > RELAY_BUF_SHRINK_THRESHOLD_BYTES {
+        buf.clear();
+        buf.shrink_to(RELAY_BUF_SHRINK_TARGET_BYTES);
+    }
+}
+
 pub(super) fn writer_loop(
     mut stream: TcpStream,
     tls_stack: Option<Arc<Mutex<TlsStack>>>,
@@ -44,7 +57,7 @@ pub(super) fn writer_loop(
                 }
                 payload_bytes
             }
-            (None, TxBatch::FlushTls) => continue,
+            (None, TxBatch::FlushTls) => 0,
             (Some(tls), TxBatch::Frames { payload_bytes }) => {
                 let res = tls.lock().unwrap_or_else(|e| e.into_inner()).encrypt_into(
                     &plain_buf,
@@ -73,13 +86,12 @@ pub(super) fn writer_loop(
                     rx.push_disconnected(format!("relay tls flush error: {err}"));
                     return;
                 }
-                if wire_buf.is_empty() {
-                    continue;
-                }
-                if let Err(err) = write_all_retry(&mut stream, &wire_buf) {
-                    shutdown_handle.shutdown();
-                    rx.push_disconnected(format!("relay write error: {err}"));
-                    return;
+                if !wire_buf.is_empty() {
+                    if let Err(err) = write_all_retry(&mut stream, &wire_buf) {
+                        shutdown_handle.shutdown();
+                        rx.push_disconnected(format!("relay write error: {err}"));
+                        return;
+                    }
                 }
                 0
             }
@@ -87,6 +99,9 @@ pub(super) fn writer_loop(
         if payload_len > 0 {
             bytes_sent.fetch_add(payload_len, Ordering::Relaxed);
         }
+        maybe_shrink_relay_buf(&mut plain_buf);
+        maybe_shrink_relay_buf(&mut mid_scratch);
+        maybe_shrink_relay_buf(&mut wire_buf);
     }
 }
 
@@ -220,6 +235,7 @@ pub(super) fn drain_plain_frames(
         if *read_pos >= plain_buf.len() {
             plain_buf.clear();
             *read_pos = 0;
+            maybe_shrink_relay_buf(plain_buf);
         } else if *read_pos >= 64 * 1024 {
             plain_buf.drain(..*read_pos);
             *read_pos = 0;
