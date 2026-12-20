@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use socket2::{SockRef, TcpKeepalive};
 
 use crate::server_config::{format_host_port, parse_server_input, ServerConfig};
@@ -165,7 +165,7 @@ pub(super) fn establish_connection_transport(
     }
 
     let handshake_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-    let mut conn = match ClientConnection::new(Arc::new(tls_cfg), server_name) {
+    let mut conn = match ClientConnection::new(tls_cfg, server_name) {
         Ok(c) => c,
         Err(err) => {
             let _ = stream.shutdown(Shutdown::Both);
@@ -368,35 +368,9 @@ pub(super) fn should_reset_backoff(
     !kicked && healthy_duration >= stable_threshold
 }
 
-pub(super) fn build_signal_tls_config(ca_cert_pem: &str) -> Result<ClientConfig, String> {
-    let mut reader = io::BufReader::new(ca_cert_pem.as_bytes());
-    let certs: Vec<_> = rustls_pemfile::certs(&mut reader)
-        .collect::<std::result::Result<_, _>>()
-        .map_err(|e| format!("解析信令 Root CA PEM 失败：{e}"))?;
-    if certs.is_empty() {
-        return Err("信令 Root CA PEM 不包含任何证书".to_string());
-    }
-    let mut roots = RootCertStore::empty();
-    for cert in certs {
-        roots
-            .add(cert)
-            .map_err(|e| format!("添加信令 Root CA 证书失败：{e}"))?;
-    }
-    let provider = Arc::new(rc_net::mtls::ring_crypto_provider());
-    ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|e| format!("配置信令 TLS 1.3 版本失败：{e}"))?
-        .with_root_certificates(roots)
-        .with_no_client_auth()
-        .pipe_ok()
+pub(super) fn build_signal_tls_config(ca_cert_pem: &str) -> Result<Arc<ClientConfig>, String> {
+    crate::tls_cache::anchored_tls13_client_config(ca_cert_pem)
 }
-
-trait SignalPipeOk: Sized {
-    fn pipe_ok<E>(self) -> Result<Self, E> {
-        Ok(self)
-    }
-}
-impl SignalPipeOk for ClientConfig {}
 
 pub(super) fn parse_signal_server_name(host: &str) -> Result<ServerName<'static>, String> {
     let clean = host

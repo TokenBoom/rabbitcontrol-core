@@ -7,7 +7,7 @@
 //! - 错误应答：`{"type":"error","code":...,"message":...}`
 
 use std::fmt;
-use std::io::{BufReader, ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection, RootCertStore};
+use rustls::{ClientConfig, ClientConnection};
 use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
@@ -107,44 +107,10 @@ enum TcpProbeResponse {
     },
 }
 
-/// 由服务器 Root CA PEM 构造用于 `:21116/tcp` `TcpProbe` 的 TLS 1.3 `rustls::ClientConfig`。
+/// 由服务器 Root CA PEM 构造用于 `:21116/tcp` `TcpProbe` 的 TLS 1.3 `rustls::ClientConfig`（走进程内有界结构化缓存）。
 pub fn build_tcp_probe_tls_config(ca_cert_pem: &str) -> Result<Arc<ClientConfig>, TcpProbeError> {
-    let mut reader = BufReader::new(ca_cert_pem.as_bytes());
-    let certs: Vec<_> = rustls_pemfile::certs(&mut reader)
-        .collect::<std::result::Result<_, _>>()
-        .map_err(|e| {
-            TcpProbeError::new(
-                P2pFailCause::TcpProbeFailed,
-                format!("解析 TcpProbe Root CA PEM 失败：{e}"),
-            )
-        })?;
-    if certs.is_empty() {
-        return Err(TcpProbeError::new(
-            P2pFailCause::TcpProbeFailed,
-            "TcpProbe Root CA PEM 不包含任何证书",
-        ));
-    }
-    let mut roots = RootCertStore::empty();
-    for cert in certs {
-        roots.add(cert).map_err(|e| {
-            TcpProbeError::new(
-                P2pFailCause::TcpProbeFailed,
-                format!("添加 TcpProbe Root CA 证书失败：{e}"),
-            )
-        })?;
-    }
-    let provider = Arc::new(rc_net::mtls::ring_crypto_provider());
-    let cfg = ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|e| {
-            TcpProbeError::new(
-                P2pFailCause::TcpProbeFailed,
-                format!("配置 TcpProbe TLS 1.3 版本失败：{e}"),
-            )
-        })?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(Arc::new(cfg))
+    crate::tls_cache::anchored_tls13_client_config(ca_cert_pem)
+        .map_err(|msg| TcpProbeError::new(P2pFailCause::TcpProbeFailed, msg))
 }
 
 /// 解析用于 `:21116/tcp` `TcpProbe` TLS 握手的 SNI 主机名（兼容方括号包裹的 IPv6 字面量）。

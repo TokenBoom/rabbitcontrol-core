@@ -36,6 +36,7 @@ pub mod signal_client;
 pub mod still_refine;
 pub mod switchable_transport;
 pub mod tcp_p2p;
+pub(crate) mod tls_cache;
 pub mod ui_error;
 pub mod updater;
 pub mod upnp;

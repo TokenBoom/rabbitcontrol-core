@@ -535,7 +535,7 @@ impl AuthHttpClient {
             body,
         ));
 
-        let conn = ClientConnection::new(Arc::new(tls_cfg), server_name)
+        let conn = ClientConnection::new(tls_cfg, server_name)
             .map_err(|e| AuthClientError::Tls(format!("初始化 TLS 会话失败：{e}")))?;
         let mut tls_stream = rustls::StreamOwned::new(conn, stream);
         write_and_read_http(&mut tls_stream, &req_bytes)

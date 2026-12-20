@@ -2,7 +2,6 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::sync::Arc;
 
 use rc_net::mtls::{cert_sha256_hex, parse_rc_san_uri, PeerMtlsIdentity};
-use rc_net::quic::Identity;
 use rc_types::{Error, Result};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::WebPkiServerVerifier;
@@ -175,22 +174,6 @@ impl ServerCertVerifier for RcE2eeServerCertVerifier {
     }
 }
 
-fn build_root_cert_store(ca_cert_pem: &str) -> Result<RootCertStore> {
-    let ca_certs = Identity::certs_from_pem(ca_cert_pem)?;
-    if ca_certs.is_empty() {
-        return Err(Error::InvalidConfig(
-            "relay CA PEM contains no certificates".to_string(),
-        ));
-    }
-    let mut roots = RootCertStore::empty();
-    for c in ca_certs {
-        roots
-            .add(c)
-            .map_err(|e| Error::InvalidConfig(format!("invalid relay CA cert: {e}")))?;
-    }
-    Ok(roots)
-}
-
 pub(super) fn parse_relay_server_name(
     relay_addr: &str,
     override_name: Option<&str>,
@@ -218,27 +201,13 @@ pub(super) fn parse_relay_server_name(
         .map_err(|e| Error::InvalidConfig(format!("invalid relay TLS server name: {e}")))
 }
 
-pub(super) fn build_outer_relay_client_config(mtls: &RelayMtlsConfig) -> Result<ClientConfig> {
-    let provider = Arc::new(rc_net::mtls::ring_crypto_provider());
-    let roots = build_root_cert_store(&mtls.ca_cert_pem)?;
-    let identity = Identity::from_pem(&mtls.client_cert_pem, &mtls.client_key_pem)?;
-    ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|e| Error::InvalidConfig(format!("relay outer tls versions: {e}")))?
-        .with_root_certificates(roots)
-        .with_client_auth_cert(
-            identity.cert_chain().to_vec(),
-            identity
-                .cert_chain()
-                .first()
-                .and_then(|_| {
-                    rustls_pemfile::private_key(&mut mtls.client_key_pem.as_bytes())
-                        .ok()
-                        .flatten()
-                })
-                .ok_or_else(|| Error::InvalidConfig("invalid relay client key pem".to_string()))?,
-        )
-        .map_err(|e| Error::InvalidConfig(format!("relay outer client auth cert: {e}")))
+pub(super) fn build_outer_relay_client_config(mtls: &RelayMtlsConfig) -> Result<Arc<ClientConfig>> {
+    crate::tls_cache::mtls_tls13_client_config(
+        &mtls.ca_cert_pem,
+        &mtls.client_cert_pem,
+        &mtls.client_key_pem,
+    )
+    .map_err(Error::InvalidConfig)
 }
 
 pub(super) fn build_e2ee_server_config(bundle: &SessionMtlsBundle) -> Result<ServerConfig> {

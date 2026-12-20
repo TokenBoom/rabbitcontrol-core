@@ -634,7 +634,7 @@ pub(super) fn connect_relay_internal(
         Some(mtls) => {
             let tls_cfg = build_outer_relay_client_config(mtls)?;
             let server_name = parse_relay_server_name(relay_addr, mtls.server_name.as_deref())?;
-            let conn = ClientConnection::new(Arc::new(tls_cfg), server_name).map_err(|e| {
+            let conn = ClientConnection::new(tls_cfg, server_name).map_err(|e| {
                 Error::InvalidConfig(format!("init outer relay mTLS connection: {e}"))
             })?;
             Some(Box::new(conn))

@@ -157,23 +157,9 @@ fn build_root_store(ca_cert_pem: &str) -> Result<RootCertStore, AuthClientError>
 
 pub(super) fn build_anchored_tls_config(
     ca_cert_pem: &str,
-) -> Result<ClientConfig, AuthClientError> {
-    let roots = build_root_store(ca_cert_pem)?;
-    let provider = Arc::new(rc_net::mtls::ring_crypto_provider());
-    ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| AuthClientError::Tls(format!("配置 TLS 协议版本失败：{e}")))?
-        .with_root_certificates(roots)
-        .with_no_client_auth()
-        .pipe_ok()
+) -> Result<Arc<ClientConfig>, AuthClientError> {
+    crate::tls_cache::anchored_safe_default_client_config(ca_cert_pem).map_err(AuthClientError::Tls)
 }
-
-trait PipeOk: Sized {
-    fn pipe_ok<E>(self) -> Result<Self, E> {
-        Ok(self)
-    }
-}
-impl PipeOk for ClientConfig {}
 
 pub(super) fn parse_server_name(host: &str) -> Result<ServerName<'static>, AuthClientError> {
     let clean = host
