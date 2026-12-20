@@ -350,6 +350,7 @@ fn upnp_external_addr_injected_into_effective_lan_addrs_with_dedup_cap_and_heart
         connect_cancel_events: Mutex::new(VecDeque::new()),
         latest_control_state: Mutex::new(Vec::new()),
         kicked_reasons: Mutex::new(VecDeque::new()),
+        event_waker: Mutex::new(None),
         pending_connects: Mutex::new(HashMap::new()),
         pending_connect_seq: AtomicU64::new(1),
         pending_tcp_punch_requests: Mutex::new(VecDeque::new()),

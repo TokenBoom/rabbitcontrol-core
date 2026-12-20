@@ -268,11 +268,8 @@ fn dial_tcp_and_signal_stop_interrupt_promptly_without_waiting_on_writer_lock() 
     )
     .unwrap();
     let dummy_writer = SignalWriter::Tls {
-        stream: Arc::new(Mutex::new(Some(Box::new(rustls::StreamOwned::new(
-            dummy_tls_conn,
-            stream,
-        ))))),
-        writer_waiting: Arc::new(AtomicUsize::new(0)),
+        write_sock: Arc::new(Mutex::new(Some(stream))),
+        tls_conn: Arc::new(Mutex::new(Some(dummy_tls_conn))),
     };
 
     let cfg = ServerConfig::default();
@@ -289,6 +286,7 @@ fn dial_tcp_and_signal_stop_interrupt_promptly_without_waiting_on_writer_lock() 
         connect_cancel_events: Mutex::new(VecDeque::new()),
         latest_control_state: Mutex::new(Vec::new()),
         kicked_reasons: Mutex::new(VecDeque::new()),
+        event_waker: Mutex::new(None),
         pending_connects: Mutex::new(HashMap::new()),
         pending_connect_seq: AtomicU64::new(1),
         pending_tcp_punch_requests: Mutex::new(VecDeque::new()),

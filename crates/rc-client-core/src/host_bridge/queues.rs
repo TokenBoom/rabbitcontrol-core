@@ -25,30 +25,61 @@ pub(super) use super::outbox::HostDisplayCtrlOutbox;
 // 有界更新队列
 // ─────────────────────────────────────────────────────────────────
 
+type HostEventWaker = Arc<dyn Fn() + Send + Sync>;
+
+struct HostUpdateQueueInner {
+    queue: VecDeque<HostUpdate>,
+    event_waker: Option<HostEventWaker>,
+}
+
 pub(super) struct BoundedHostUpdateQueue {
     cap: usize,
-    inner: Mutex<VecDeque<HostUpdate>>,
+    inner: Mutex<HostUpdateQueueInner>,
 }
 
 impl BoundedHostUpdateQueue {
     pub(super) fn new(cap: usize) -> Self {
         Self {
             cap,
-            inner: Mutex::new(VecDeque::with_capacity(cap)),
+            inner: Mutex::new(HostUpdateQueueInner {
+                queue: VecDeque::with_capacity(cap),
+                event_waker: None,
+            }),
+        }
+    }
+
+    pub(super) fn set_event_waker(&self, waker: Option<HostEventWaker>) {
+        let wake_now = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.event_waker = waker.clone();
+            if !inner.queue.is_empty() {
+                waker
+            } else {
+                None
+            }
+        };
+        if let Some(cb) = wake_now {
+            cb();
         }
     }
 
     pub(super) fn push(&self, item: HostUpdate) {
-        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        while q.len() >= self.cap {
-            q.pop_front();
+        let waker = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            while inner.queue.len() >= self.cap {
+                inner.queue.pop_front();
+            }
+            inner.queue.push_back(item);
+            inner.event_waker.clone()
+        };
+        if let Some(cb) = waker {
+            cb();
         }
-        q.push_back(item);
     }
 
     pub(super) fn try_pop(&self) -> Option<HostUpdate> {
-        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        q.pop_front()
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.queue.pop_front()
     }
 }
 

@@ -25,8 +25,10 @@ pub(super) const TIMEOUT_RECONNECT_COOLDOWN: Duration = Duration::from_secs(5);
 pub(super) const TIMEOUT_RECONNECT_ACTIVITY_GRACE: Duration = Duration::from_secs(3);
 /// 建连与首包注册握手超时。
 pub(super) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-/// 读循环空闲检查粒度（用于响应 `stop()`、心跳、失活超时并最小化 TLS 写端等待）。
-pub(super) const READ_POLL_TIMEOUT: Duration = Duration::from_millis(15);
+/// TLS 与首包注册握手期读轮询粒度（25ms），保证建连阶段快速响应 `stop()` / `trigger_reconnect()`。
+pub(super) const HANDSHAKE_READ_POLL_TIMEOUT: Duration = Duration::from_millis(25);
+/// 稳态读循环空闲检查粒度上限（全双工读写分离后不再阻塞写端；短 `SignalTiming` 测试会按周期自动缩紧）。
+pub(super) const READ_POLL_TIMEOUT: Duration = Duration::from_millis(250);
 /// 已读到半帧后允许补齐整帧的上限时间。
 pub(super) const PARTIAL_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 /// 断线重连退避序列（1s -> 2s -> 5s -> 10s 上限）。

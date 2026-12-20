@@ -574,6 +574,11 @@ impl HostHandle {
         self.updates.try_pop()
     }
 
+    /// 注册或清除事件驱动唤醒回调（有新 [`HostUpdate`] 入队后在队列锁外触发；挂载时若已有未消费更新立即补偿触发一次）。
+    pub fn set_event_waker(&self, waker: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.updates.set_event_waker(waker);
+    }
+
     /// 向被控端工作线程投递一条信令服务器下发的入站中继会话请求（有界非阻塞，容量 8，满载丢最旧）。
     pub fn offer_relay_incoming(&self, incoming: RelayIncoming) {
         self.relay_incoming.push(incoming);

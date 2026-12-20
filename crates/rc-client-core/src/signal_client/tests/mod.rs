@@ -3,6 +3,7 @@
 mod addr_and_port_hold;
 mod connect_and_dispatch;
 mod connect_error_and_stop;
+mod duplex_transport;
 mod nat_classification;
 mod nat_filter_probe;
 mod physical_bypass;
@@ -51,8 +52,10 @@ pub(super) use super::port_hold::{
 };
 pub(super) use super::shared_state::SharedState;
 pub(super) use super::transport::{
-    dial_tcp, format_unknown_signal_log_fields, is_connect_in_progress, probe_server_connectivity,
-    probe_server_connectivity_with_proxy, should_reset_backoff, DialError, SignalWriter,
+    build_signal_tls_config, complete_tls_handshake, dial_tcp, format_unknown_signal_log_fields,
+    is_connect_in_progress, parse_signal_server_name, probe_server_connectivity,
+    probe_server_connectivity_with_proxy, should_reset_backoff, DialError, FrameRead, SignalReader,
+    SignalWriter,
 };
 pub(super) use super::types::{
     ActiveControllerSummary, ConnectCancelEvent, ConnectGrant, CoordPayload, DeviceStatusEvent,

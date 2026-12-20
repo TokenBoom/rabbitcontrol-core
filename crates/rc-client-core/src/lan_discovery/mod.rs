@@ -18,7 +18,7 @@
 use std::any::Any;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -113,10 +113,32 @@ pub(super) struct DiscoveryShared {
     pub(super) refresh_gen: AtomicU64,
     pub(super) refresh_applied_gen: AtomicU64,
     pub(super) stop_flag: AtomicBool,
+    /// 纯叶锁条件变量：用于无套接字降级/非超时错误退避/只发模式下的零丢唤醒定时休眠。
+    pub(super) wake_cv: (Mutex<()>, Condvar),
     origin: Instant,
 }
 
 impl DiscoveryShared {
+    pub(super) fn notify_wake(&self) {
+        let _guard = self.wake_cv.0.lock().unwrap_or_else(|e| e.into_inner());
+        self.wake_cv.1.notify_all();
+    }
+
+    pub(super) fn wait_wake_timeout(
+        &self,
+        seen_refresh_gen: u64,
+        check_advertising_dirty: bool,
+        timeout: Duration,
+    ) {
+        let guard = self.wake_cv.0.lock().unwrap_or_else(|e| e.into_inner());
+        let is_idle = !self.stop_flag.load(Ordering::Acquire)
+            && self.refresh_gen.load(Ordering::Acquire) == seen_refresh_gen
+            && (!check_advertising_dirty || !self.advertising_dirty.load(Ordering::Acquire));
+        if is_idle {
+            let _ = self.wake_cv.1.wait_timeout(guard, timeout);
+        }
+    }
+
     pub(super) fn now_ms(&self) -> u64 {
         u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
@@ -214,6 +236,7 @@ impl LanDiscoveryHandle {
             refresh_gen: AtomicU64::new(0),
             refresh_applied_gen: AtomicU64::new(0),
             stop_flag: AtomicBool::new(false),
+            wake_cv: (Mutex::new(()), Condvar::new()),
             origin: Instant::now(),
         });
 
@@ -325,6 +348,8 @@ impl LanDiscoveryHandle {
             self.build_mdns_record_from(&state)
         };
         self.sync_mdns_record(record);
+        drop(_sync_guard);
+        self.shared.notify_wake();
     }
 
     /// 设置本机关联的 9 位数字设备码（仅合法 9 位数字会随 `RCBC` 信标与 mDNS TXT 广播）。
@@ -355,6 +380,8 @@ impl LanDiscoveryHandle {
             self.build_mdns_record_from(&state)
         };
         self.sync_mdns_record(record);
+        drop(_sync_guard);
+        self.shared.notify_wake();
     }
 
     /// 从宿主原生发现框架（如 iOS `NWBrowser` + `dnssd` 或 Android `NsdManager`）注入或刷新一个在线节点。
@@ -472,11 +499,14 @@ impl LanDiscoveryHandle {
                 ActiveMdnsBackend::Builtin(builtin) => builtin.refresh(),
             }
         }
+        drop(_sync_guard);
+        self.shared.notify_wake();
     }
 
     /// 停止全部发现后台任务并发送 mDNS Goodbye（幂等）。
     pub fn stop(&mut self) {
         self.shared.stop_flag.store(true, Ordering::Release);
+        self.shared.notify_wake();
         if let Some(backend) = self.mdns.take() {
             match backend {
                 ActiveMdnsBackend::Platform {

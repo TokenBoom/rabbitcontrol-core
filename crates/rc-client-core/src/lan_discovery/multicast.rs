@@ -9,7 +9,6 @@
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
@@ -24,8 +23,11 @@ use super::{DiscoveryShared, LAN_IFACE_CACHE_TTL};
 /// 默认信标广播周期。
 const BROADCAST_INTERVAL: Duration = Duration::from_millis(1_500);
 
-/// 接收超时分片（兼顾低功耗、`clear_and_refresh()` 切网快速响应与 `stop()` 快速回收）。
-const RECV_POLL_TIMEOUT: Duration = Duration::from_millis(100);
+/// 冷启动 / 切网主动探测窗口内的接收超时分片（保证第 2 帧 `RCBQ` 按 200ms 准时发出）。
+const ACTIVE_PROBE_RECV_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// 稳态待机接收超时分片（2 Hz，兼顾低功耗与 `clear_and_refresh()` / `stop()` 及时响应）。
+pub(super) const IDLE_RECV_POLL_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// 多播网卡复检周期（检测局域网 IP 变化或补做首次加入失败的重试，U-M4）。
 const MULTICAST_IFACE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
@@ -49,6 +51,7 @@ const MAX_CONSECUTIVE_RECV_ERRORS: u32 = 20;
 pub(super) struct DiscoverySocket {
     pub(super) sock: UdpSocket,
     pub(super) can_recv: bool,
+    current_timeout: Duration,
     lan_iface: Option<Ipv4Addr>,
     joined_ifaces: Vec<Ipv4Addr>,
     joined_ok: bool,
@@ -90,7 +93,7 @@ impl DiscoverySocket {
             let _ = raw.set_reuse_port(true);
             if raw.bind(&bind_addr.into()).is_ok() {
                 let sock: UdpSocket = raw.into();
-                let _ = sock.set_read_timeout(Some(RECV_POLL_TIMEOUT));
+                let _ = sock.set_read_timeout(Some(ACTIVE_PROBE_RECV_TIMEOUT));
                 // 开启多播回环，依靠 `PeerTable::self_instance_id` 过滤自身回环包，
                 // 从而支持同机多实例互发现（U-M3）。
                 let _ = sock.set_multicast_loop_v4(true);
@@ -101,6 +104,7 @@ impl DiscoverySocket {
                 return Some(Self {
                     sock,
                     can_recv: true,
+                    current_timeout: ACTIVE_PROBE_RECV_TIMEOUT,
                     lan_iface,
                     joined_ifaces,
                     joined_ok,
@@ -109,7 +113,7 @@ impl DiscoverySocket {
         }
 
         if let Ok(sock) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)) {
-            let _ = sock.set_read_timeout(Some(RECV_POLL_TIMEOUT));
+            let _ = sock.set_read_timeout(Some(ACTIVE_PROBE_RECV_TIMEOUT));
             let _ = sock.set_multicast_loop_v4(true);
             if let Some(ip) = lan_iface {
                 let _ = SockRef::from(&sock).set_multicast_if_v4(&ip);
@@ -117,12 +121,20 @@ impl DiscoverySocket {
             return Some(Self {
                 sock,
                 can_recv: false,
+                current_timeout: ACTIVE_PROBE_RECV_TIMEOUT,
                 lan_iface,
                 joined_ifaces: active_ifaces,
                 joined_ok: false,
             });
         }
         None
+    }
+
+    fn set_recv_timeout(&mut self, timeout: Duration) {
+        if self.current_timeout != timeout {
+            let _ = self.sock.set_read_timeout(Some(timeout));
+            self.current_timeout = timeout;
+        }
     }
 
     /// 检查本机局域网 IPv4 集合是否变化或首次入组失败；必要时重新设置出向网卡并重加多播组（U-M4）。
@@ -175,7 +187,7 @@ impl DiscoverySocket {
                 }
             }
             let _ = self.sock.set_nonblocking(false);
-            let _ = self.sock.set_read_timeout(Some(RECV_POLL_TIMEOUT));
+            let _ = self.sock.set_read_timeout(Some(self.current_timeout));
         }
     }
 
@@ -288,7 +300,13 @@ pub(super) fn run_discovery_loop(
                     .store(seen_refresh_gen, Ordering::Release);
             }
 
-            // 3) 接收同网段信标或 RCBQ 主动查询（100ms 超时分片，兼顾切网快速响应与停机回收）。
+            // 3) 接收同网段信标或 RCBQ 主动查询（主动探测窗 100ms，稳态 500ms 降唤醒）。
+            let target_timeout = if active_probes_remaining > 0 {
+                ACTIVE_PROBE_RECV_TIMEOUT
+            } else {
+                IDLE_RECV_POLL_TIMEOUT
+            };
+            ds.set_recv_timeout(target_timeout);
             if ds.can_recv {
                 match ds.sock.recv_from(&mut recv_buf) {
                     Ok((len, src)) => {
@@ -339,9 +357,9 @@ pub(super) fn run_discovery_loop(
                         consecutive_recv_errors = 0;
                     }
                     Err(_) => {
-                        // 非超时错误退避休眠，避免休眠唤醒/网卡卸载/WSAECONNRESET 触发 100% CPU 忙等。
+                        // 非超时错误退避休眠（受控 Condvar 零丢唤醒，stop/切网立即打断）。
                         consecutive_recv_errors = consecutive_recv_errors.saturating_add(1);
-                        thread::sleep(RECV_POLL_TIMEOUT);
+                        shared.wait_wake_timeout(seen_refresh_gen, true, target_timeout);
                         if consecutive_recv_errors >= MAX_CONSECUTIVE_RECV_ERRORS {
                             consecutive_recv_errors = 0;
                             socket_opt = DiscoverySocket::bind();
@@ -349,7 +367,7 @@ pub(super) fn run_discovery_loop(
                     }
                 }
             } else {
-                thread::sleep(RECV_POLL_TIMEOUT);
+                shared.wait_wake_timeout(seen_refresh_gen, true, target_timeout);
             }
         } else {
             if refresh_requested {
@@ -357,7 +375,9 @@ pub(super) fn run_discovery_loop(
                     .refresh_applied_gen
                     .store(seen_refresh_gen, Ordering::Release);
             }
-            thread::sleep(RECV_POLL_TIMEOUT);
+            // 无套接字降级态不会消费 `advertising_dirty`，传 `false` 防止 100% CPU 忙等自旋，
+            // 且固定使用 `IDLE_RECV_POLL_TIMEOUT`（500ms）。
+            shared.wait_wake_timeout(seen_refresh_gen, false, IDLE_RECV_POLL_TIMEOUT);
         }
 
         // 4) 清理过期的周期心跳节点（事件驱动的 mDNS / 外部注入节点不受心跳 TTL 淘汰）。

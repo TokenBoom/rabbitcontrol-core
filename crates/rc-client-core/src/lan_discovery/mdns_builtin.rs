@@ -49,7 +49,7 @@ const MAX_COMPRESSION_JUMPS: usize = 16;
 const MAX_DNS_NAME_LEN: usize = 255;
 const MDNS_RECORD_TTL_SEC: u32 = 120;
 
-const RECV_POLL_TIMEOUT: Duration = Duration::from_millis(100);
+const RECV_POLL_TIMEOUT: Duration = Duration::from_millis(500);
 const ANNOUNCE_REFRESH_INTERVAL: Duration = Duration::from_secs(45);
 const QUERY_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const SECOND_BURST_DELAY: Duration = Duration::from_secs(1);

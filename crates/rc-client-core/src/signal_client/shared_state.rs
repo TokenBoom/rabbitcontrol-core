@@ -28,6 +28,7 @@ mod nat_and_lan;
 
 pub(super) type TcpPunchCoordKey = (String, String);
 pub(super) type TcpPunchCoordEntry = (Instant, Result<TcpPunchCoordIncoming, String>);
+pub(super) type EventWaker = Arc<dyn Fn() + Send + Sync>;
 
 pub(super) struct NatWireFields {
     pub(super) nat_type: Option<String>,
@@ -55,6 +56,8 @@ pub(super) struct SharedState {
     pub(super) connect_cancel_events: Mutex<VecDeque<ConnectCancelEvent>>,
     pub(super) latest_control_state: Mutex<Vec<ActiveControllerSummary>>,
     pub(super) kicked_reasons: Mutex<VecDeque<String>>,
+    /// 宿主可选事件唤醒回调：任一轮询队列入队后在释锁与 `SeqCst` 栅栏外调用。
+    pub(super) event_waker: Mutex<Option<EventWaker>>,
     pub(super) pending_connects: Mutex<HashMap<String, PendingConnect>>,
     /// `pending_connects` 入队单调序号（#46 #10：保证无 `session_id` 建连错误仅失败最早在途请求）。
     pub(super) pending_connect_seq: AtomicU64,
@@ -290,6 +293,7 @@ impl SharedState {
             connect_cancel_events: Mutex::new(VecDeque::new()),
             latest_control_state: Mutex::new(Vec::new()),
             kicked_reasons: Mutex::new(VecDeque::new()),
+            event_waker: Mutex::new(None),
             pending_connects: Mutex::new(HashMap::new()),
             pending_connect_seq: AtomicU64::new(1),
             pending_tcp_punch_requests: Mutex::new(VecDeque::new()),
@@ -364,6 +368,80 @@ impl SharedState {
         })
     }
 
+    pub(super) fn notify_event_waker(&self) {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let cb = self
+            .event_waker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
+    pub(super) fn has_pending_events(&self) -> bool {
+        !self
+            .status_updates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+            || !self
+                .incoming
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+            || !self
+                .pending_tcp_punch_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+            || !self
+                .device_status_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+            || !self
+                .control_state_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+            || !self
+                .force_disconnect_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+            || !self
+                .connect_cancel_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+            || !self
+                .kicked_reasons
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+            || !self
+                .device_wol_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+    }
+
+    pub(super) fn set_event_waker(&self, waker: Option<EventWaker>) {
+        let wake_now = waker.clone();
+        {
+            let mut slot = self.event_waker.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = waker;
+        }
+        if let Some(cb) = wake_now {
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if self.has_pending_events() {
+                cb();
+            }
+        }
+    }
+
     pub(super) fn set_status(
         &self,
         mut snapshot: ServerStatusSnapshot,
@@ -392,14 +470,18 @@ impl SharedState {
             q.push_back(snapshot.clone());
         }
         on_status(snapshot);
+        self.notify_event_waker();
     }
 
     pub(super) fn push_incoming(&self, item: RelayIncoming) {
-        let mut q = self.incoming.lock().unwrap_or_else(|e| e.into_inner());
-        if q.len() >= INCOMING_QUEUE_CAP {
-            q.pop_front();
+        {
+            let mut q = self.incoming.lock().unwrap_or_else(|e| e.into_inner());
+            if q.len() >= INCOMING_QUEUE_CAP {
+                q.pop_front();
+            }
+            q.push_back(item);
         }
-        q.push_back(item);
+        self.notify_event_waker();
     }
 
     pub(super) fn purge_expired_tcp_punch_requests_locked(
@@ -420,16 +502,19 @@ impl SharedState {
 
     pub(super) fn push_tcp_punch_request(&self, item: TcpPunchRequestIncoming) {
         let now = Instant::now();
-        let mut q = self
-            .pending_tcp_punch_requests
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        Self::purge_expired_tcp_punch_requests_locked(&mut q, now);
-        q.retain(|existing| existing.session_id != item.session_id);
-        while q.len() >= TCP_PUNCH_REQUEST_QUEUE_CAP {
-            q.pop_front();
+        {
+            let mut q = self
+                .pending_tcp_punch_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            Self::purge_expired_tcp_punch_requests_locked(&mut q, now);
+            q.retain(|existing| existing.session_id != item.session_id);
+            while q.len() >= TCP_PUNCH_REQUEST_QUEUE_CAP {
+                q.pop_front();
+            }
+            q.push_back(item);
         }
-        q.push_back(item);
+        self.notify_event_waker();
     }
 
     pub(super) fn push_tcp_punch_coord(&self, item: TcpPunchCoordIncoming) {
@@ -536,14 +621,17 @@ impl SharedState {
     }
 
     pub(super) fn push_device_status(&self, ev: DeviceStatusEvent) {
-        let mut q = self
-            .device_status_events
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if q.len() >= DEVICE_STATUS_QUEUE_CAP {
-            q.pop_front();
+        {
+            let mut q = self
+                .device_status_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if q.len() >= DEVICE_STATUS_QUEUE_CAP {
+                q.pop_front();
+            }
+            q.push_back(ev);
         }
-        q.push_back(ev);
+        self.notify_event_waker();
     }
 
     pub(super) fn push_control_state_event(
@@ -551,25 +639,31 @@ impl SharedState {
         device_id: String,
         controllers: Vec<ActiveControllerSummary>,
     ) {
-        let mut q = self
-            .control_state_events
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if q.len() >= DEVICE_STATUS_QUEUE_CAP {
-            q.pop_front();
+        {
+            let mut q = self
+                .control_state_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if q.len() >= DEVICE_STATUS_QUEUE_CAP {
+                q.pop_front();
+            }
+            q.push_back((device_id, controllers));
         }
-        q.push_back((device_id, controllers));
+        self.notify_event_waker();
     }
 
     pub(super) fn push_force_disconnect_request(&self, ev: ForceDisconnectEvent) {
-        let mut q = self
-            .force_disconnect_requests
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if q.len() >= STATUS_QUEUE_CAP {
-            q.pop_front();
+        {
+            let mut q = self
+                .force_disconnect_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if q.len() >= STATUS_QUEUE_CAP {
+                q.pop_front();
+            }
+            q.push_back(ev);
         }
-        q.push_back(ev);
+        self.notify_event_waker();
     }
 
     pub(super) fn push_connect_cancel(&self, ev: ConnectCancelEvent) {
@@ -584,17 +678,20 @@ impl SharedState {
             inc.retain(|item| item.session_id != sid);
         }
         // 2) 写入有界取消事件队列（容量 64，去重、满载丢最旧），供正在 `race_incoming_hello` 中的 Host 立即中止。
-        let mut q = self
-            .connect_cancel_events
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if q.iter().any(|existing| existing.session_id == sid) {
-            return;
+        {
+            let mut q = self
+                .connect_cancel_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if q.iter().any(|existing| existing.session_id == sid) {
+                return;
+            }
+            if q.len() >= CONNECT_CANCEL_QUEUE_CAP {
+                q.pop_front();
+            }
+            q.push_back(ev);
         }
-        if q.len() >= CONNECT_CANCEL_QUEUE_CAP {
-            q.pop_front();
-        }
-        q.push_back(ev);
+        self.notify_event_waker();
     }
 
     pub(super) fn push_kicked_reason(&self, reason: String) {
@@ -602,14 +699,17 @@ impl SharedState {
         if trimmed.is_empty() {
             return;
         }
-        let mut q = self
-            .kicked_reasons
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if q.len() >= KICKED_REASON_QUEUE_CAP {
-            q.pop_front();
+        {
+            let mut q = self
+                .kicked_reasons
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if q.len() >= KICKED_REASON_QUEUE_CAP {
+                q.pop_front();
+            }
+            q.push_back(trimmed.to_string());
         }
-        q.push_back(trimmed.to_string());
+        self.notify_event_waker();
     }
 
     pub(super) fn current_allow_assist_opt(&self) -> Option<bool> {
@@ -660,14 +760,17 @@ impl SharedState {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(key, ev.wol_capable);
         }
-        let mut q = self
-            .device_wol_events
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if q.len() >= DEVICE_STATUS_QUEUE_CAP {
-            q.pop_front();
+        {
+            let mut q = self
+                .device_wol_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if q.len() >= DEVICE_STATUS_QUEUE_CAP {
+                q.pop_front();
+            }
+            q.push_back(ev);
         }
-        q.push_back(ev);
+        self.notify_event_waker();
     }
 
     pub(super) fn fail_all_pending(&self, reason: &str) {

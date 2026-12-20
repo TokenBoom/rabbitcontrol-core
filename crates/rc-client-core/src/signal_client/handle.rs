@@ -164,6 +164,11 @@ impl SignalClientHandle {
         }
     }
 
+    /// 注册或清除事件驱动唤醒回调（任一轮询队列入队后在内部锁外触发；挂载时若已有未消费事件立即补偿触发一次）。
+    pub fn set_event_waker(&self, waker: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.shared.set_event_waker(waker);
+    }
+
     /// 向服务器发起连接目标 9 位设备码的请求，阻塞等待 `punch_coord` / `relay_ready`（或立即可返回的 `peer_offline` / `error`）。
     pub fn request_connect(
         &self,

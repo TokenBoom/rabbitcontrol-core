@@ -1,22 +1,22 @@
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use rand::rngs::OsRng;
 use rand::RngCore;
 use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection, StreamOwned};
+use rustls::{ClientConfig, ClientConnection};
 use socket2::{SockRef, TcpKeepalive};
 
 use crate::server_config::{format_host_port, parse_server_input, ServerConfig};
 
 use super::shared_state::SharedState;
 use super::types::{
-    ConnectionOutcome, IncomingSignalMsg, OutgoingSignalMsg, HANDSHAKE_TIMEOUT, KEEPALIVE_IDLE,
-    KEEPALIVE_INTERVAL, MAX_SIGNAL_FRAME_LEN, PARTIAL_FRAME_TIMEOUT, READ_POLL_TIMEOUT,
+    ConnectionOutcome, IncomingSignalMsg, OutgoingSignalMsg, HANDSHAKE_READ_POLL_TIMEOUT,
+    HANDSHAKE_TIMEOUT, KEEPALIVE_IDLE, KEEPALIVE_INTERVAL, MAX_SIGNAL_FRAME_LEN,
+    PARTIAL_FRAME_TIMEOUT,
 };
 
 pub(super) struct EstablishedTransport {
@@ -132,7 +132,8 @@ pub(super) fn establish_connection_transport(
     let _ = stream.set_nodelay(true);
     configure_tcp_keepalive(&stream);
     let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
-    let _ = stream.set_read_timeout(Some(READ_POLL_TIMEOUT));
+    // 握手与注册阶段使用 25ms 读超时，进入 `run_connected_loop` 后再切换至动态稳态超时。
+    let _ = stream.set_read_timeout(Some(HANDSHAKE_READ_POLL_TIMEOUT));
     let peer_addr = stream.peer_addr().ok();
 
     // 在握手前即注册独立 shutdown_stream，确保 stop() / trigger_reconnect() 可瞬间打断握手读写。
@@ -191,21 +192,22 @@ pub(super) fn establish_connection_transport(
             TlsHandshakeErr::Failed(msg) => ConnectionOutcome::ConnectFailed(msg),
         });
     }
-    let shared_tls = Arc::new(Mutex::new(Some(Box::new(StreamOwned::new(
-        conn,
-        tcp_for_tls,
-    )))));
-    let writer_waiting = Arc::new(AtomicUsize::new(0));
-    let (reader, writer_template) = (
-        SignalReader::Tls {
-            stream: Arc::clone(&shared_tls),
-            writer_waiting: Arc::clone(&writer_waiting),
-        },
-        SignalWriter::Tls {
-            stream: shared_tls,
-            writer_waiting,
-        },
-    );
+    let write_tcp = match tcp_for_tls.try_clone() {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = tcp_for_tls.shutdown(Shutdown::Both);
+            return Err(ConnectionOutcome::ConnectFailed(format!(
+                "克隆信令写套接字失败：{err}"
+            )));
+        }
+    };
+    let write_sock = Arc::new(Mutex::new(Some(write_tcp)));
+    let tls_conn = Arc::new(Mutex::new(Some(conn)));
+    let reader = SignalReader::new_tls(tcp_for_tls, Arc::clone(&write_sock), Arc::clone(&tls_conn));
+    let writer_template = SignalWriter::Tls {
+        write_sock,
+        tls_conn,
+    };
 
     Ok(EstablishedTransport {
         reader,
@@ -218,49 +220,198 @@ pub(super) fn establish_connection_transport(
     })
 }
 
-pub(super) type SharedTlsStream = Arc<Mutex<Option<Box<StreamOwned<ClientConnection, TcpStream>>>>>;
+/// 读明文缓冲收缩阈值（读空且容量超过 64 KiB 时回缩至 8 KiB）。
+const PLAIN_BUF_SHRINK_THRESHOLD: usize = 64 * 1024;
+const PLAIN_BUF_SHRINK_TARGET: usize = 8 * 1024;
+const PLAIN_BUF_COMPACT_THRESHOLD: usize = 16 * 1024;
 
-struct WriterWaitingGuard<'a>(&'a AtomicUsize);
+/// 全局唯一嵌套锁序：`write_sock`（外锁）→ `tls_conn`（内锁），先销毁外锁再销毁内锁。
+fn destroy_tls_connection(
+    write_sock: &Mutex<Option<TcpStream>>,
+    tls_conn: &Mutex<Option<ClientConnection>>,
+) {
+    {
+        let mut wg = write_sock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sock) = wg.take() {
+            let _ = sock.shutdown(Shutdown::Both);
+        }
+    }
+    let mut cg = tls_conn.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = cg.take();
+}
 
-impl<'a> WriterWaitingGuard<'a> {
-    fn enter(counter: &'a AtomicUsize) -> Self {
-        counter.fetch_add(1, Ordering::Release);
-        Self(counter)
+fn write_all_interruptible(sock: &mut TcpStream, mut buf: &[u8]) -> io::Result<()> {
+    while !buf.is_empty() {
+        match sock.write(buf) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    ErrorKind::WriteZero,
+                    "写入信令 TLS 数据返回 0 字节",
+                ));
+            }
+            Ok(n) => buf = &buf[n..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    loop {
+        match sock.flush() {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
     }
 }
 
-impl Drop for WriterWaitingGuard<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
+/// 将 `tls_conn` 中待发送的 TLS 密文（如 `KeyUpdate` / `Alert`）刷入 TCP。
+///
+/// 严格遵守唯一锁序：`write_sock`（外锁）→ `tls_conn`（内锁）；不在持有 `tls_conn` 锁时执行网络 I/O；
+/// 任意写失败均原子销毁 `write_sock` 与 `tls_conn`，杜绝半截密文导致 `bad_record_mac`。
+fn flush_pending_tls_writes(
+    write_sock: &Mutex<Option<TcpStream>>,
+    tls_conn: &Mutex<Option<ClientConnection>>,
+) -> Result<(), String> {
+    let mut wg = write_sock.lock().unwrap_or_else(|e| e.into_inner());
+    if wg.is_none() {
+        return Err("信令 TLS 连接已关闭".to_string());
     }
+    let mut wire_buf = Vec::new();
+    let drain_res: Result<(), String> = {
+        let mut cg = tls_conn.lock().unwrap_or_else(|e| e.into_inner());
+        match cg.as_mut() {
+            None => Err("信令 TLS 连接已关闭".to_string()),
+            Some(conn) => {
+                let mut res = Ok(());
+                while conn.wants_write() {
+                    match conn.write_tls(&mut wire_buf) {
+                        Ok(0) => {
+                            res = Err("导出信令 TLS 控制数据返回 0 字节".to_string());
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            res = Err(format!("导出信令 TLS 控制数据失败：{e}"));
+                            break;
+                        }
+                    }
+                }
+                res
+            }
+        }
+    };
+    if let Err(err) = drain_res {
+        if let Some(broken) = wg.take() {
+            let _ = broken.shutdown(Shutdown::Both);
+        }
+        drop(wg);
+        let mut cg = tls_conn.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = cg.take();
+        return Err(err);
+    }
+    if wire_buf.is_empty() {
+        return Ok(());
+    }
+    let write_res = match wg.as_mut() {
+        Some(sock) => write_all_interruptible(sock, &wire_buf),
+        None => return Err("信令 TLS 连接已关闭".to_string()),
+    };
+    if let Err(e) = write_res {
+        if let Some(broken) = wg.take() {
+            let _ = broken.shutdown(Shutdown::Both);
+        }
+        drop(wg);
+        let mut cg = tls_conn.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = cg.take();
+        return Err(format!("写入信令 TLS 控制数据失败：{e}"));
+    }
+    Ok(())
 }
 
 pub(super) enum SignalWriter {
     Tls {
-        stream: SharedTlsStream,
-        writer_waiting: Arc<AtomicUsize>,
+        write_sock: Arc<Mutex<Option<TcpStream>>>,
+        tls_conn: Arc<Mutex<Option<ClientConnection>>>,
     },
 }
 
 impl SignalWriter {
     pub(super) fn write_msg(&mut self, msg: &OutgoingSignalMsg) -> Result<(), String> {
+        let frame = encode_outgoing_signal_frame(msg)?;
         match self {
             Self::Tls {
-                stream: shared_tls,
-                writer_waiting,
+                write_sock,
+                tls_conn,
             } => {
-                let _wait_guard = WriterWaitingGuard::enter(writer_waiting);
-                let mut guard = shared_tls.lock().unwrap_or_else(|e| e.into_inner());
-                let Some(tls) = guard.as_mut() else {
+                let mut wg = write_sock.lock().unwrap_or_else(|e| e.into_inner());
+                if wg.is_none() {
                     return Err("信令 TLS 连接已关闭".to_string());
-                };
-                let res = write_signal_frame_tls(tls, msg);
-                if res.is_err() {
-                    if let Some(broken) = guard.take() {
-                        let _ = broken.sock.shutdown(Shutdown::Both);
-                    }
                 }
-                res
+                let mut wire_buf = Vec::with_capacity(frame.len() + 64);
+                let encrypt_res: Result<(), String> = {
+                    let mut cg = tls_conn.lock().unwrap_or_else(|e| e.into_inner());
+                    match cg.as_mut() {
+                        None => Err("信令 TLS 连接已关闭".to_string()),
+                        Some(conn) => {
+                            let mut pos = 0usize;
+                            let mut res = Ok(());
+                            while pos < frame.len() || conn.wants_write() {
+                                if pos < frame.len() {
+                                    match conn.writer().write(&frame[pos..]) {
+                                        Ok(0) => {
+                                            res = Err("加密信令帧返回 0 字节".to_string());
+                                            break;
+                                        }
+                                        Ok(n) => pos += n,
+                                        Err(e) => {
+                                            res = Err(format!("加密信令帧失败：{e}"));
+                                            break;
+                                        }
+                                    }
+                                }
+                                while conn.wants_write() {
+                                    match conn.write_tls(&mut wire_buf) {
+                                        Ok(0) => {
+                                            res = Err("导出信令 TLS 密文返回 0 字节".to_string());
+                                            break;
+                                        }
+                                        Ok(_) => {}
+                                        Err(e) => {
+                                            res = Err(format!("导出信令 TLS 密文失败：{e}"));
+                                            break;
+                                        }
+                                    }
+                                }
+                                if res.is_err() {
+                                    break;
+                                }
+                            }
+                            res
+                        }
+                    }
+                };
+                if let Err(err) = encrypt_res {
+                    if let Some(broken) = wg.take() {
+                        let _ = broken.shutdown(Shutdown::Both);
+                    }
+                    drop(wg);
+                    let mut cg = tls_conn.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = cg.take();
+                    return Err(err);
+                }
+                let write_res = match wg.as_mut() {
+                    Some(sock) => write_all_interruptible(sock, &wire_buf),
+                    None => return Err("信令 TLS 连接已关闭".to_string()),
+                };
+                if let Err(e) = write_res {
+                    if let Some(broken) = wg.take() {
+                        let _ = broken.shutdown(Shutdown::Both);
+                    }
+                    drop(wg);
+                    let mut cg = tls_conn.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = cg.take();
+                    return Err(format!("写入信令 TLS 帧失败：{e}"));
+                }
+                Ok(())
             }
         }
     }
@@ -268,40 +419,281 @@ impl SignalWriter {
     pub(super) fn shutdown_and_close(self) {
         match self {
             Self::Tls {
-                stream: shared_tls, ..
-            } => {
-                let mut guard = shared_tls.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(tls) = guard.take() {
-                    let _ = tls.sock.shutdown(Shutdown::Both);
-                }
-            }
+                write_sock,
+                tls_conn,
+            } => destroy_tls_connection(&write_sock, &tls_conn),
         }
     }
 }
 
 pub(super) enum SignalReader {
     Tls {
-        stream: SharedTlsStream,
-        writer_waiting: Arc<AtomicUsize>,
+        read_sock: TcpStream,
+        write_sock: Arc<Mutex<Option<TcpStream>>>,
+        tls_conn: Arc<Mutex<Option<ClientConnection>>>,
+        plain_buf: Vec<u8>,
+        read_pos: usize,
+        net_buf: Box<[u8; 8192]>,
+        peer_closed: bool,
+        read_timeout: Duration,
     },
 }
 
 impl SignalReader {
+    pub(super) fn new_tls(
+        read_sock: TcpStream,
+        write_sock: Arc<Mutex<Option<TcpStream>>>,
+        tls_conn: Arc<Mutex<Option<ClientConnection>>>,
+    ) -> Self {
+        let mut plain_buf = Vec::new();
+        let mut peer_closed = false;
+        let mut needs_write = false;
+        {
+            let mut cg = tls_conn.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(conn) = cg.as_mut() {
+                let mut tmp = [0u8; 4096];
+                loop {
+                    match conn.reader().read(&mut tmp) {
+                        Ok(0) => {
+                            peer_closed = true;
+                            break;
+                        }
+                        Ok(m) => plain_buf.extend_from_slice(&tmp[..m]),
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
+                            peer_closed = true;
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                needs_write = conn.wants_write();
+            }
+        }
+        if needs_write {
+            let _ = flush_pending_tls_writes(&write_sock, &tls_conn);
+        }
+        let read_timeout = read_sock
+            .read_timeout()
+            .ok()
+            .flatten()
+            .unwrap_or(HANDSHAKE_READ_POLL_TIMEOUT);
+        Self::Tls {
+            read_sock,
+            write_sock,
+            tls_conn,
+            plain_buf,
+            read_pos: 0,
+            net_buf: Box::new([0u8; 8192]),
+            peer_closed,
+            read_timeout,
+        }
+    }
+
+    pub(super) fn set_read_timeout(&mut self, timeout: Duration) {
+        match self {
+            Self::Tls {
+                read_sock,
+                read_timeout,
+                ..
+            } => {
+                *read_timeout = timeout;
+                let _ = read_sock.set_read_timeout(Some(timeout));
+            }
+        }
+    }
+
     pub(super) fn read_frame(&mut self, stop_flag: &AtomicBool) -> FrameRead {
         match self {
             Self::Tls {
-                stream: shared_tls,
-                writer_waiting,
+                read_sock,
+                write_sock,
+                tls_conn,
+                plain_buf,
+                read_pos,
+                net_buf,
+                peer_closed,
+                read_timeout,
             } => {
-                // 若写线程正排队等待发送信令请求（如 `request_connect`），短暂让出避免非公平互斥锁饥饿。
-                if writer_waiting.load(Ordering::Acquire) > 0 {
-                    thread::sleep(Duration::from_millis(1));
+                let idle_deadline = Instant::now() + *read_timeout;
+                let mut partial_deadline: Option<Instant> = None;
+                loop {
+                    if stop_flag.load(Ordering::Acquire) {
+                        return FrameRead::Stopped;
+                    }
+
+                    // 1. 优先交付 `plain_buf` 中已完整解密的缓冲帧，再判 `peer_closed`（尾帧 + `close_notify` 不丢帧）。
+                    let available = plain_buf.len().saturating_sub(*read_pos);
+                    if available >= 4 {
+                        let len_bytes: [u8; 4] = [
+                            plain_buf[*read_pos],
+                            plain_buf[*read_pos + 1],
+                            plain_buf[*read_pos + 2],
+                            plain_buf[*read_pos + 3],
+                        ];
+                        let len = u32::from_be_bytes(len_bytes) as usize;
+                        if len == 0 || len > MAX_SIGNAL_FRAME_LEN {
+                            return FrameRead::Error(format!(
+                                "非法信令帧长度 {len}（允许 1..={MAX_SIGNAL_FRAME_LEN}）"
+                            ));
+                        }
+                        if available >= 4 + len {
+                            let start = *read_pos + 4;
+                            let end = start + len;
+                            let decoded = decode_signal_payload(&plain_buf[start..end]);
+                            *read_pos = end;
+                            if *read_pos >= plain_buf.len() {
+                                plain_buf.clear();
+                                *read_pos = 0;
+                                if plain_buf.capacity() > PLAIN_BUF_SHRINK_THRESHOLD {
+                                    plain_buf.shrink_to(PLAIN_BUF_SHRINK_TARGET);
+                                }
+                            } else if *read_pos >= PLAIN_BUF_COMPACT_THRESHOLD {
+                                plain_buf.drain(..*read_pos);
+                                *read_pos = 0;
+                            }
+                            return decoded;
+                        }
+                    }
+
+                    // 2. 已收到半帧字节即启动 5s 截止期，并在每轮循环检查（含 0 明文 TLS 控制记录）。
+                    if available > 0 {
+                        let deadline = *partial_deadline
+                            .get_or_insert_with(|| Instant::now() + PARTIAL_FRAME_TIMEOUT);
+                        if Instant::now() >= deadline {
+                            return FrameRead::Error(if available < 4 {
+                                "读取信令帧长度头超时".to_string()
+                            } else {
+                                "读取信令帧负载超时".to_string()
+                            });
+                        }
+                    }
+
+                    // 3. 缓冲不足完整帧时检查对端是否已关闭。
+                    if *peer_closed {
+                        return if available == 0 {
+                            FrameRead::Eof
+                        } else {
+                            FrameRead::Error("读取信令帧截断/EOF".to_string())
+                        };
+                    }
+
+                    // 4. 无锁读取 TCP 密文（零互斥锁阻塞，写线程随时 0ms 发送）。
+                    match read_sock.read(&mut net_buf[..]) {
+                        Ok(0) => {
+                            *peer_closed = true;
+                            continue;
+                        }
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e)
+                            if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                        {
+                            if available == 0 {
+                                return FrameRead::IdleTick;
+                            }
+                            continue;
+                        }
+                        Err(e) => {
+                            if stop_flag.load(Ordering::Acquire) {
+                                return FrameRead::Stopped;
+                            }
+                            if available == 0 && e.kind() == ErrorKind::UnexpectedEof {
+                                return FrameRead::Eof;
+                            }
+                            return FrameRead::Error(e.to_string());
+                        }
+                        Ok(n) => {
+                            let mut saw_peer_close = false;
+                            let mut tls_err: Option<String> = None;
+                            let needs_write: bool;
+                            {
+                                let mut cg = tls_conn.lock().unwrap_or_else(|e| e.into_inner());
+                                let Some(conn) = cg.as_mut() else {
+                                    return if stop_flag.load(Ordering::Acquire) {
+                                        FrameRead::Stopped
+                                    } else {
+                                        FrameRead::Eof
+                                    };
+                                };
+                                let mut slice = &net_buf[..n];
+                                let mut tmp = [0u8; 4096];
+                                while !slice.is_empty() {
+                                    let consumed = match conn.read_tls(&mut slice) {
+                                        Ok(c) => c,
+                                        Err(e) => {
+                                            tls_err = Some(format!("读取信令 TLS 数据失败：{e}"));
+                                            break;
+                                        }
+                                    };
+                                    let state = match conn.process_new_packets() {
+                                        Ok(s) => s,
+                                        Err(e) => {
+                                            tls_err = Some(format!("解密信令 TLS 帧失败：{e}"));
+                                            break;
+                                        }
+                                    };
+                                    if state.peer_has_closed() {
+                                        saw_peer_close = true;
+                                    }
+                                    loop {
+                                        match conn.reader().read(&mut tmp) {
+                                            Ok(0) => {
+                                                saw_peer_close = true;
+                                                break;
+                                            }
+                                            Ok(m) => plain_buf.extend_from_slice(&tmp[..m]),
+                                            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                                            Err(e) if e.kind() == ErrorKind::Interrupted => {
+                                                continue;
+                                            }
+                                            Err(e) => {
+                                                tls_err =
+                                                    Some(format!("读取信令 TLS 明文失败：{e}"));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if tls_err.is_some() {
+                                        break;
+                                    }
+                                    // 收到 `close_notify` 立即终止解析，防止尾随脏字节导致死循环。
+                                    if saw_peer_close {
+                                        break;
+                                    }
+                                    if consumed == 0 {
+                                        tls_err = Some("TLS 解密缓冲停滞".to_string());
+                                        break;
+                                    }
+                                }
+                                needs_write = conn.wants_write();
+                            }
+
+                            if let Some(err) = tls_err {
+                                if needs_write {
+                                    let _ = flush_pending_tls_writes(write_sock, tls_conn);
+                                }
+                                destroy_tls_connection(write_sock, tls_conn);
+                                return FrameRead::Error(err);
+                            }
+
+                            *peer_closed |= saw_peer_close;
+                            if needs_write {
+                                if let Err(err) = flush_pending_tls_writes(write_sock, tls_conn) {
+                                    return FrameRead::Error(err);
+                                }
+                            }
+                            // 持续收到 0 明文 TLS 控制帧（如 NewSessionTicket/KeyUpdate）时，
+                            // 按 `read_timeout` 上限交回控制权，防止饿死心跳/失活/握手超时检查。
+                            if plain_buf.len() <= *read_pos
+                                && !*peer_closed
+                                && Instant::now() >= idle_deadline
+                            {
+                                return FrameRead::IdleTick;
+                            }
+                        }
+                    }
                 }
-                let mut guard = shared_tls.lock().unwrap_or_else(|e| e.into_inner());
-                let Some(tls) = guard.as_mut() else {
-                    return FrameRead::Eof;
-                };
-                read_signal_frame_from_io(&mut **tls, stop_flag)
             }
         }
     }
@@ -552,44 +944,6 @@ fn encode_outgoing_signal_frame(msg: &OutgoingSignalMsg) -> Result<Vec<u8>, Stri
     Ok(frame)
 }
 
-pub(super) fn write_signal_frame_tls(
-    tls: &mut StreamOwned<ClientConnection, TcpStream>,
-    msg: &OutgoingSignalMsg,
-) -> Result<(), String> {
-    let frame = encode_outgoing_signal_frame(msg)?;
-    let mut pos = 0usize;
-    while pos < frame.len() || tls.conn.wants_write() {
-        if pos < frame.len() {
-            let written = tls
-                .conn
-                .writer()
-                .write(&frame[pos..])
-                .map_err(|e| format!("加密信令帧失败：{e}"))?;
-            if written == 0 {
-                return Err("加密信令帧返回 0 字节".to_string());
-            }
-            pos += written;
-        }
-        while tls.conn.wants_write() {
-            match tls.conn.write_tls(&mut tls.sock) {
-                Ok(0) => {
-                    return Err("写入信令 TLS 数据返回 0 字节".to_string());
-                }
-                Ok(_) => {}
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Err(format!("写入信令 TLS 帧失败：{e}")),
-            }
-        }
-    }
-    loop {
-        match tls.sock.flush() {
-            Ok(()) => return Ok(()),
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("刷新信令 TLS 缓冲失败：{e}")),
-        }
-    }
-}
-
 pub(super) enum FrameRead {
     Message(Box<IncomingSignalMsg>),
     IdleTick,
@@ -598,70 +952,11 @@ pub(super) enum FrameRead {
     Error(String),
 }
 
-fn read_signal_frame_from_io<S: Read>(stream: &mut S, stop_flag: &AtomicBool) -> FrameRead {
-    let mut len_buf = [0u8; 4];
-    let mut filled = 0usize;
-    let mut partial_deadline: Option<Instant> = None;
-
-    while filled < 4 {
-        if stop_flag.load(Ordering::Acquire) {
-            return FrameRead::Stopped;
-        }
-        match stream.read(&mut len_buf[filled..]) {
-            Ok(0) => return FrameRead::Eof,
-            Ok(n) => {
-                filled += n;
-                if filled < 4 && partial_deadline.is_none() {
-                    partial_deadline = Some(Instant::now() + PARTIAL_FRAME_TIMEOUT);
-                }
-            }
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                if filled == 0 {
-                    return FrameRead::IdleTick;
-                }
-                if partial_deadline.is_some_and(|d| Instant::now() >= d) {
-                    return FrameRead::Error("读取信令帧长度头超时".to_string());
-                }
-            }
-            Err(e) if filled == 0 && e.kind() == ErrorKind::UnexpectedEof => {
-                return FrameRead::Eof;
-            }
-            Err(e) => return FrameRead::Error(e.to_string()),
-        }
-    }
-
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > MAX_SIGNAL_FRAME_LEN {
-        return FrameRead::Error(format!(
-            "非法信令帧长度 {len}（允许 1..={MAX_SIGNAL_FRAME_LEN}）"
-        ));
-    }
-
-    let mut payload = vec![0u8; len];
-    let mut pos = 0usize;
-    let payload_deadline = Instant::now() + PARTIAL_FRAME_TIMEOUT;
-    while pos < len {
-        if stop_flag.load(Ordering::Acquire) {
-            return FrameRead::Stopped;
-        }
-        match stream.read(&mut payload[pos..]) {
-            Ok(0) => return FrameRead::Eof,
-            Ok(n) => pos += n,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                if Instant::now() >= payload_deadline {
-                    return FrameRead::Error("读取信令帧负载超时".to_string());
-                }
-            }
-            Err(e) => return FrameRead::Error(e.to_string()),
-        }
-    }
-
-    match serde_json::from_slice::<IncomingSignalMsg>(&payload) {
+fn decode_signal_payload(payload: &[u8]) -> FrameRead {
+    match serde_json::from_slice::<IncomingSignalMsg>(payload) {
         Ok(IncomingSignalMsg::Unknown) => {
             if crate::debug_log::is_debug_log_enabled() {
-                let fields = format_unknown_signal_log_fields(&payload);
+                let fields = format_unknown_signal_log_fields(payload);
                 crate::debug_log::log_p2p_event(
                     crate::debug_log::DebugLogRole::Host,
                     "-",

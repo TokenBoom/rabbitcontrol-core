@@ -839,3 +839,83 @@ fn platform_mdns_start_browsing_error_falls_back_to_builtin_backend() {
     );
     handle.stop();
 }
+
+#[test]
+fn wait_wake_timeout_does_not_spin_when_socket_none_and_advertising_dirty() {
+    let shared = Arc::new(DiscoveryShared {
+        adv_state: Mutex::new(AdvertisingState::default()),
+        advertising_dirty: AtomicBool::new(true),
+        peers: Mutex::new(PeerTable::new(1)),
+        refresh_gen: AtomicU64::new(0),
+        refresh_applied_gen: AtomicU64::new(0),
+        stop_flag: AtomicBool::new(false),
+        wake_cv: (Mutex::new(()), std::sync::Condvar::new()),
+        origin: Instant::now(),
+    });
+
+    // R3-N1 回归：无套接字降级态不会消费 `advertising_dirty`，传 `check_advertising_dirty = false`
+    // 必须真正进入定时休眠而不自旋。
+    let start = Instant::now();
+    shared.wait_wake_timeout(0, false, Duration::from_millis(80));
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(50),
+        "advertising_dirty=true 且 check_advertising_dirty=false 时不应忙等立即返回：{elapsed:?}"
+    );
+}
+
+#[test]
+fn wait_wake_timeout_wakes_immediately_on_notify_for_dirty_refresh_and_stop() {
+    let shared = Arc::new(DiscoveryShared {
+        adv_state: Mutex::new(AdvertisingState::default()),
+        advertising_dirty: AtomicBool::new(false),
+        peers: Mutex::new(PeerTable::new(2)),
+        refresh_gen: AtomicU64::new(0),
+        refresh_applied_gen: AtomicU64::new(0),
+        stop_flag: AtomicBool::new(false),
+        wake_cv: (Mutex::new(()), std::sync::Condvar::new()),
+        origin: Instant::now(),
+    });
+
+    // 1) check_advertising_dirty=true 时被 advertising_dirty + notify_wake 立即唤醒
+    let s1 = Arc::clone(&shared);
+    let t1 = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(20));
+        s1.advertising_dirty.store(true, Ordering::Release);
+        s1.notify_wake();
+    });
+    let start1 = Instant::now();
+    shared.wait_wake_timeout(0, true, Duration::from_secs(2));
+    let elapsed1 = start1.elapsed();
+    t1.join().unwrap();
+    assert!(
+        elapsed1 < Duration::from_millis(800),
+        "advertising_dirty 唤醒过慢：{elapsed1:?}"
+    );
+
+    // 2) check_advertising_dirty=false 时仍可被 refresh_gen 变更 + notify_wake 立即唤醒
+    let s2 = Arc::clone(&shared);
+    let t2 = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(20));
+        s2.refresh_gen.fetch_add(1, Ordering::AcqRel);
+        s2.notify_wake();
+    });
+    let start2 = Instant::now();
+    shared.wait_wake_timeout(0, false, Duration::from_secs(2));
+    let elapsed2 = start2.elapsed();
+    t2.join().unwrap();
+    assert!(
+        elapsed2 < Duration::from_millis(800),
+        "refresh_gen 唤醒过慢：{elapsed2:?}"
+    );
+
+    // 3) stop_flag 置位时先发 notify 再进入 wait 亦不丢唤醒（零耗时直接返回）
+    shared.stop_flag.store(true, Ordering::Release);
+    shared.notify_wake();
+    let start3 = Instant::now();
+    shared.wait_wake_timeout(1, false, Duration::from_secs(2));
+    assert!(
+        start3.elapsed() < Duration::from_millis(200),
+        "已置位 stop_flag 后进入 wait_wake_timeout 不应休眠"
+    );
+}

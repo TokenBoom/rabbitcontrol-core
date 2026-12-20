@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::server_config::{
     format_device_id, format_host_port, ServerConfig, ServerConnectionState, ServerStatusSnapshot,
@@ -18,12 +18,12 @@ pub(super) use super::physical_bypass::{
 };
 use super::shared_state::SharedState;
 use super::transport::{
-    establish_connection_transport, should_reset_backoff, write_signal_frame_tls,
-    EstablishedTransport, FrameRead, SignalReader,
+    establish_connection_transport, should_reset_backoff, EstablishedTransport, FrameRead,
+    SignalReader,
 };
 use super::types::{
     ConnectionOutcome, IncomingAction, IncomingSignalMsg, OutgoingSignalMsg, SignalTiming,
-    SleepWake, FAST_RECONNECT_DELAY,
+    SleepWake, FAST_RECONNECT_DELAY, READ_POLL_TIMEOUT,
 };
 use super::udp_probe::{parse_udp_probe_token, PersistentUdpProbe};
 use super::upnp::{maybe_spawn_upnp_renew, UPNP_RENEW_INTERVAL};
@@ -309,7 +309,7 @@ fn perform_register_handshake(
 ) -> Result<RegisteredSession, ConnectionOutcome> {
     let EstablishedTransport {
         mut reader,
-        writer_template,
+        mut writer_template,
         access_token,
         peer_addr,
         effective_proxy,
@@ -351,17 +351,7 @@ fn perform_register_handshake(
         tcp_punch: true,
     };
     let reg_sent_at = Instant::now();
-    let send_reg_res = match &reader {
-        SignalReader::Tls {
-            stream: shared_tls, ..
-        } => {
-            let mut guard = shared_tls.lock().unwrap_or_else(|e| e.into_inner());
-            match guard.as_mut() {
-                Some(tls) => write_signal_frame_tls(tls, &reg_msg),
-                None => Err("信令 TLS 连接已关闭".to_string()),
-            }
-        }
-    };
+    let send_reg_res = writer_template.write_msg(&reg_msg);
     if let Err(err) = send_reg_res {
         if shared.stop_flag.load(Ordering::Acquire) {
             return Err(ConnectionOutcome::Stopped);
@@ -572,6 +562,13 @@ fn run_connected_loop(
     effective_relay_addr: &str,
     udp_probe: Option<&Arc<PersistentUdpProbe>>,
 ) -> ConnectionOutcome {
+    // 注册握手完成后再切至稳态读轮询超时（按 `SignalTiming` 自动适配短心跳/失活配置）。
+    let effective_read_poll = READ_POLL_TIMEOUT
+        .min(timing.heartbeat_interval / 2)
+        .min(timing.activity_timeout / 2)
+        .max(Duration::from_millis(15));
+    reader.set_read_timeout(effective_read_poll);
+
     let mut last_server_activity = connected_at;
     let mut last_heartbeat = Instant::now();
     let mut last_upnp_renew = Instant::now();
