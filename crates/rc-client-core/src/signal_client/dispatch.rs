@@ -9,11 +9,13 @@ use crate::server_config::{format_device_id, parse_device_id_input};
 use super::addr::{resolve_advertised_addr, sanitize_lan_addrs};
 use super::shared_state::SharedState;
 use super::types::{
-    ActiveControllerSummary, ConnectCancelEvent, ConnectGrant, CoordPayload, DeviceStatusEvent,
-    DeviceWolCapabilityEvent, ForceDisconnectEvent, IncomingAction, IncomingSignalMsg,
-    OutgoingSignalMsg, RelayIncoming, TcpPunchCoordIncoming, TcpPunchRequestIncoming, WolAckResult,
-    ASSIST_FALSE, ASSIST_TRUE, MAX_ACTIVE_CONTROLLERS_REPORT, MAX_CONCURRENT_WOL_RELAYS,
-    REMOTE_CTRL_FALSE, REMOTE_CTRL_TRUE, WOL_RELAY_RATE_MAX, WOL_RELAY_RATE_WINDOW,
+    ActiveControllerSummary, ConnectCancelEvent, ConnectGrant, CoordPayload,
+    DevicePowerCapabilityEvent, DeviceStatusEvent, DeviceWolCapabilityEvent, ForceDisconnectEvent,
+    IncomingAction, IncomingSignalMsg, OutgoingSignalMsg, PowerActionAckResult,
+    PowerActionCancelEvent, PowerActionEvent, PowerActionStatusEvent, RelayIncoming,
+    TcpPunchCoordIncoming, TcpPunchRequestIncoming, WolAckDelivery, WolAckResult, ASSIST_FALSE,
+    ASSIST_TRUE, MAX_ACTIVE_CONTROLLERS_REPORT, MAX_CONCURRENT_WOL_RELAYS, REMOTE_CTRL_FALSE,
+    REMOTE_CTRL_TRUE, WOL_RELAY_RATE_MAX, WOL_RELAY_RATE_WINDOW,
 };
 
 /// 将服务端下发的踢线/拒绝原因枚举映射为 `(是否终止重连, 本地化中文说明)`。
@@ -106,6 +108,7 @@ pub(super) fn handle_incoming_message(
             allow_remote_assist,
             allow_remote_control,
             wol_capable,
+            power_control_capable,
         } => {
             let allow_remote_control = allow_remote_control
                 .unwrap_or_else(|| crate::default_allow_remote_control_for_os(&os));
@@ -138,6 +141,11 @@ pub(super) fn handle_incoming_message(
                 device_id: device_id.clone(),
                 online,
                 wol_capable,
+            });
+            shared.push_device_power_event(DevicePowerCapabilityEvent {
+                device_id: device_id.clone(),
+                online,
+                power_control_capable,
             });
             shared.push_device_status(DeviceStatusEvent {
                 device_id,
@@ -389,6 +397,8 @@ pub(super) fn handle_incoming_message(
             method,
             code,
             message,
+            mac_addr,
+            target_lan_addrs,
         } => {
             let norm_code = code.map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
             let ui_error = if ok {
@@ -396,13 +406,17 @@ pub(super) fn handle_incoming_message(
             } else {
                 Some(map_wol_ack_error(norm_code.as_deref(), &message))
             };
-            let result = WolAckResult {
-                target_device_id,
-                ok,
-                method,
-                code: norm_code,
-                message,
-                ui_error,
+            let delivery = WolAckDelivery {
+                result: WolAckResult {
+                    target_device_id,
+                    ok,
+                    method,
+                    code: norm_code,
+                    message,
+                    ui_error,
+                },
+                mac_addr: mac_addr.map(zeroize::Zeroizing::new),
+                target_lan_addrs,
             };
             let mut pending = shared
                 .pending_wols
@@ -414,7 +428,7 @@ pub(super) fn handle_incoming_message(
                 .filter(|s| !s.is_empty())
             {
                 if let Some(tx) = pending.remove(req_id) {
-                    let _ = tx.try_send(Ok(result));
+                    let _ = tx.try_send(Ok(delivery));
                 }
             }
             IncomingAction::Continue
@@ -425,6 +439,107 @@ pub(super) fn handle_incoming_message(
             ..
         } => {
             handle_incoming_wol_relay(shared, &mac_addr, target_lan_addrs);
+            IncomingAction::Continue
+        }
+        IncomingSignalMsg::PowerAction {
+            request_id,
+            requester_device_id,
+            requester_hostname,
+            action,
+            delay_secs,
+            force,
+        } => {
+            let req_id = request_id.trim().to_string();
+            if !req_id.is_empty() {
+                shared.push_incoming_power_action(PowerActionEvent {
+                    request_id: req_id,
+                    requester_device_id: requester_device_id.trim().to_string(),
+                    requester_hostname: clamp_utf8_bytes_clean(&requester_hostname, 128),
+                    action: action.trim().to_ascii_lowercase(),
+                    delay_secs,
+                    force,
+                });
+            }
+            IncomingAction::Continue
+        }
+        IncomingSignalMsg::PowerActionAck {
+            request_id,
+            target_device_id,
+            ok,
+            status,
+            effective_delay_secs,
+            code,
+            message,
+        } => {
+            let req_id = request_id.trim().to_string();
+            if !req_id.is_empty() {
+                let norm_code = code.map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
+                let ui_error = if ok {
+                    None
+                } else {
+                    Some(map_power_error(norm_code.as_deref(), &message))
+                };
+                let ack = PowerActionAckResult {
+                    request_id: req_id.clone(),
+                    target_device_id: target_device_id.trim().to_string(),
+                    ok,
+                    status: status.trim().to_ascii_lowercase(),
+                    effective_delay_secs,
+                    code: norm_code,
+                    message,
+                    ui_error,
+                };
+                let waiter = shared
+                    .pending_power_requests
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&req_id);
+                if let Some(tx) = waiter {
+                    let _ = tx.try_send(Ok(ack));
+                }
+            }
+            IncomingAction::Continue
+        }
+        IncomingSignalMsg::PowerActionCancel {
+            request_id,
+            target_device_id,
+            requester_device_id,
+        } => {
+            let req_id = request_id.trim().to_string();
+            if !req_id.is_empty() {
+                shared.push_incoming_power_cancel(PowerActionCancelEvent {
+                    request_id: req_id,
+                    target_device_id: target_device_id.trim().to_string(),
+                    requester_device_id: normalize_optional_addr(requester_device_id),
+                });
+            }
+            IncomingAction::Continue
+        }
+        IncomingSignalMsg::PowerActionStatus {
+            request_id,
+            target_device_id,
+            status,
+            code,
+            message,
+        } => {
+            let req_id = request_id.trim().to_string();
+            if !req_id.is_empty() {
+                let norm_status = status.trim().to_ascii_lowercase();
+                let norm_code = code.map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
+                let ui_error = if norm_status == "failed" || norm_code.is_some() {
+                    Some(map_power_error(norm_code.as_deref(), &message))
+                } else {
+                    None
+                };
+                shared.push_power_action_status(PowerActionStatusEvent {
+                    request_id: req_id,
+                    target_device_id: target_device_id.trim().to_string(),
+                    status: norm_status,
+                    code: norm_code,
+                    message,
+                    ui_error,
+                });
+            }
             IncomingAction::Continue
         }
         IncomingSignalMsg::Error {
@@ -438,23 +553,46 @@ pub(super) fn handle_incoming_message(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                // 会话级错误定向唤醒对应 session_id 的在途建连或 TCP 打洞等待者，严禁误杀其他并发请求。
+                // 会话级错误定向唤醒对应 session_id / request_id 的在途电源、建连或 TCP 打洞等待者，严禁误杀其他并发请求。
                 let err = super::connect_error::SignalConnectError::from_wire_code(&code, &detail);
-                if !shared.fail_pending_connect_by_session(sid, err) {
+                if !shared.fail_pending_power_by_id(sid, err.clone())
+                    && !shared.fail_pending_connect_by_session(sid, err)
+                {
                     shared.push_tcp_punch_error(sid, detail);
                 }
             } else {
                 // 兼容老版本服务端（Error 不携带 session_id）：混部灰度期后台可选 tcp_punch_offer
-                // 遇到老版本对端会收到 invalid_payload("both peers must declare tcp_punch support")，
-                // 不得误杀并发在途的 connect / relay_alloc / wol 请求。
-                let is_optional_tcp_punch_cap_err =
-                    code == "invalid_payload" && message.contains("tcp_punch");
-                if !is_optional_tcp_punch_cap_err {
+                // 或仅含 power_control_capable 的 update_assist_state 遇到旧服务端返回 invalid_payload，
+                // 不得误杀并发在途的 connect / relay_alloc / wol / power 请求。
+                let is_optional_legacy_cap_err = code == "invalid_payload"
+                    && (message.contains("tcp_punch") || message.contains("at least one policy"));
+                if !is_optional_legacy_cap_err {
                     let err =
-                        super::connect_error::SignalConnectError::from_wire_code(&code, detail);
-                    // #46 #10：按错误码作用域精准路由，杜绝单个 WoL 或建连错误广播误杀全部并发等待者。
+                        super::connect_error::SignalConnectError::from_wire_code(&code, &detail);
+                    // #46 #10：按错误码作用域精准路由，杜绝单个 WoL、电源或建连错误广播误杀全部并发等待者。
                     if code.starts_with("wol_") {
                         shared.fail_pending_wols_typed(err);
+                    } else if code.starts_with("power_") {
+                        let _ = shared.fail_pending_powers_typed(err);
+                    } else if code == "invalid_frame" && message.contains("power_action_") {
+                        // 旧版服务端（v0.1.16）无法反序列化 `power_action_*` 帧并回复无 session_id 的 `invalid_frame`：
+                        // 无论当前 `pending_power_requests` 是否为空，绝不回落至 `fail_all_pending_typed` 误杀并发建连/WoL。
+                        let _ = shared.fail_pending_powers_typed(
+                            super::connect_error::SignalConnectError::new(
+                                crate::ui_error::codes::POWER_UNSUPPORTED,
+                                detail,
+                            ),
+                        );
+                    } else if code == "unexpected_message"
+                        && shared.fail_pending_powers_typed(
+                            super::connect_error::SignalConnectError::new(
+                                crate::ui_error::codes::POWER_UNSUPPORTED,
+                                detail,
+                            ),
+                        )
+                    {
+                        // 旧版服务端不识别 `power_action_request` 并回复无 session_id 的 `unexpected_message`：
+                        // 仅收敛在途电源请求为 `power.unsupported`，绝不误杀并发建连或 WoL 请求。
                     } else if is_connect_scoped_wire_error(&code) {
                         shared.fail_oldest_pending_connect_typed(err);
                     } else {
@@ -838,6 +976,37 @@ fn map_wol_ack_error(code: Option<&str>, message: &str) -> crate::ui_error::UiEr
         Some(other) => crate::ui_error::resolve_wire_alias(other)
             .unwrap_or(crate::ui_error::codes::WOL_SEND_FAILED),
         None => crate::ui_error::codes::WOL_SEND_FAILED,
+    };
+    crate::ui_error::resolve_ui_error(canonical, platform, &[], None, detail)
+}
+
+pub(super) fn map_power_error(code: Option<&str>, message: &str) -> crate::ui_error::UiError {
+    let platform = crate::ui_error::current_platform();
+    let detail = if message.trim().is_empty() {
+        code.map(|c| c.to_string())
+    } else {
+        Some(message.trim().to_string())
+    };
+    let canonical = match code.map(|c| c.trim().to_ascii_lowercase()).as_deref() {
+        Some("power_disabled") => crate::ui_error::codes::POWER_DISABLED,
+        Some("power_unsupported") => crate::ui_error::codes::POWER_UNSUPPORTED,
+        Some("power_permission_denied") => crate::ui_error::codes::POWER_PERMISSION_DENIED,
+        Some("power_busy") => crate::ui_error::codes::POWER_BUSY,
+        Some("power_cancelled") => crate::ui_error::codes::POWER_CANCELLED,
+        Some("power_failed") => crate::ui_error::codes::POWER_FAILED,
+        Some("power_self_target") => crate::ui_error::codes::POWER_SELF_TARGET,
+        Some("peer_offline") => crate::ui_error::codes::SIGNAL_PEER_OFFLINE,
+        Some("remote_control_disabled") => crate::ui_error::codes::SIGNAL_REMOTE_CONTROL_DISABLED,
+        Some("network_timeout") => crate::ui_error::codes::NETWORK_TIMEOUT,
+        Some("rate_limited") => crate::ui_error::codes::NETWORK_RATE_LIMITED,
+        Some("unauthorized") => crate::ui_error::codes::AUTH_UNAUTHORIZED,
+        Some("forbidden") => crate::ui_error::codes::AUTH_FORBIDDEN,
+        Some("device_not_found") => crate::ui_error::codes::SIGNAL_PEER_NOT_FOUND,
+        Some("device_disabled") => crate::ui_error::codes::DEVICE_DISABLED,
+        Some("invalid_input") => crate::ui_error::codes::VALIDATION_INVALID_INPUT,
+        Some(other) => crate::ui_error::resolve_wire_alias(other)
+            .unwrap_or(crate::ui_error::codes::POWER_FAILED),
+        None => crate::ui_error::codes::POWER_FAILED,
     };
     crate::ui_error::resolve_ui_error(canonical, platform, &[], None, detail)
 }

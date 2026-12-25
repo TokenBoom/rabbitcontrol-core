@@ -86,6 +86,15 @@ pub(super) const WOL_FALSE: u8 = 1;
 /// Wake-on-LAN 开关原子编码：开启远程开机。
 pub(super) const WOL_TRUE: u8 = 2;
 
+/// 远程电源控制能力原子编码：未显式设置（注册帧不携带）。
+pub(super) const POWER_CAP_UNSET: u8 = 0;
+/// 远程电源控制能力原子编码：当前不支持或已关闭远程重启/关机。
+pub(super) const POWER_CAP_FALSE: u8 = 1;
+/// 远程电源控制能力原子编码：当前支持并允许远程重启/关机。
+pub(super) const POWER_CAP_TRUE: u8 = 2;
+/// 远程电源入站指令/取消/状态事件队列最大容量（满载丢最旧）。
+pub(super) const POWER_EVENT_QUEUE_CAP: usize = 64;
+
 /// 本机代发 `wol_relay` 魔术包的最大并发后台线程数上限。
 pub(super) const MAX_CONCURRENT_WOL_RELAYS: usize = 4;
 /// 本机代发 `wol_relay` 滑动限流时间窗口（10 秒）。
@@ -567,6 +576,21 @@ pub struct DeviceWolCapabilityEvent {
     pub wol_capable: bool,
 }
 
+/// 同账号设备的远程电源控制能力增量状态事件（由 `device_status_changed` 同步解析）。
+///
+/// 独立于 [`DeviceStatusEvent`] 暴露，保持下游字面量构造向后兼容。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevicePowerCapabilityEvent {
+    /// 9 位纯数字设备码。
+    pub device_id: String,
+    /// 设备当前是否在线。
+    pub online: bool,
+    /// 目标在线设备当前是否支持并允许远程重启/关机。
+    #[serde(default)]
+    pub power_control_capable: bool,
+}
+
 /// 发起 `wol_request` 后由服务端返回的 Wake-on-LAN 唤醒结果。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -575,7 +599,7 @@ pub struct WolAckResult {
     pub target_device_id: String,
     /// 唤醒请求是否成功。
     pub ok: bool,
-    /// 唤醒方式（`"already_online"` / `"lan_peer"` / `"server"` / `"none"`）。
+    /// 唤醒方式（`"already_online"` / `"lan_peer"` / `"self_lan"` / `"server"` / `"none"`）。
     pub method: String,
     /// 失败时的服务端 wire 错误码（成功时为 `None`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -583,6 +607,94 @@ pub struct WolAckResult {
     /// 服务端返回的描述消息。
     pub message: String,
     /// 失败时映射后的规范结构化 [`crate::ui_error::UiError`]（成功时为 `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_error: Option<crate::ui_error::UiError>,
+}
+
+/// `dispatch.rs` 交付给 `handle/wol.rs` 调用线程的内部 WoL 响应载荷（携带 `self_lan` 敏感 MAC，调用方发包后立即剥离并清零）。
+pub(super) struct WolAckDelivery {
+    pub(super) result: WolAckResult,
+    pub(super) mac_addr: Option<zeroize::Zeroizing<String>>,
+    pub(super) target_lan_addrs: Vec<String>,
+}
+
+/// 发起 `power_action_request` 后收到的远程电源受理确认结果（`power_action_ack`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PowerActionAckResult {
+    /// 请求唯一标识。
+    pub request_id: String,
+    /// 目标 9 位设备码。
+    pub target_device_id: String,
+    /// 是否被目标被控端受理。
+    pub ok: bool,
+    /// 当前受理状态（`"scheduled"` / `"executing"` / `"rejected"`）。
+    pub status: String,
+    /// 被控端最终生效的倒计时秒数（`0..=300`）。
+    #[serde(default)]
+    pub effective_delay_secs: u16,
+    /// 拒绝时的 wire 错误码（成功时为 `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// 服务端或目标端返回的状态描述消息。
+    #[serde(default)]
+    pub message: String,
+    /// 拒绝时映射后的规范结构化 [`crate::ui_error::UiError`]（成功时为 `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_error: Option<crate::ui_error::UiError>,
+}
+
+/// 被控端收到的入站远程电源指令事件（`power_action`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PowerActionEvent {
+    /// 请求唯一标识。
+    pub request_id: String,
+    /// 发起方 9 位设备码。
+    pub requester_device_id: String,
+    /// 发起方主机名（用于本地倒计时确认窗口展示）。
+    #[serde(default)]
+    pub requester_hostname: String,
+    /// 动作类型（`"reboot"` | `"shutdown"`）。
+    pub action: String,
+    /// 控制端请求的倒计时秒数（`0..=300`）。
+    #[serde(default)]
+    pub delay_secs: u16,
+    /// 是否请求强制关闭阻塞应用。
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// 被控端收到的远程电源取消事件（`power_action_cancel`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PowerActionCancelEvent {
+    /// 待取消的请求唯一标识。
+    pub request_id: String,
+    /// 目标 9 位设备码。
+    pub target_device_id: String,
+    /// 发起取消的控制端设备码（由服务端权威填充）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester_device_id: Option<String>,
+}
+
+/// 控制端收到的远程电源后续状态更新事件（`power_action_status`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PowerActionStatusEvent {
+    /// 请求唯一标识。
+    pub request_id: String,
+    /// 目标 9 位设备码。
+    pub target_device_id: String,
+    /// 终态/进展状态（`"executing"` / `"cancelled_by_host"` / `"cancelled_by_controller"` / `"failed"`）。
+    pub status: String,
+    /// 失败或取消时的 wire 错误码（如有）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// 状态说明消息。
+    #[serde(default)]
+    pub message: String,
+    /// 失败时映射后的规范结构化 [`crate::ui_error::UiError`]（如有）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_error: Option<crate::ui_error::UiError>,
 }
@@ -675,6 +787,8 @@ pub(super) enum OutgoingSignalMsg {
         #[serde(skip_serializing_if = "Option::is_none")]
         wol_enabled: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        power_control_capable: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         nat_type: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         nat_port_delta: Option<i16>,
@@ -711,6 +825,8 @@ pub(super) enum OutgoingSignalMsg {
         mac_addr: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         wol_enabled: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        power_control_capable: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
         cpu_model: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -762,6 +878,37 @@ pub(super) enum OutgoingSignalMsg {
     WolRequest {
         request_id: String,
         target_device_id: String,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        supports_self_lan: bool,
+    },
+    PowerActionRequest {
+        request_id: String,
+        target_device_id: String,
+        action: String,
+        delay_secs: u16,
+        force: bool,
+    },
+    PowerActionAck {
+        request_id: String,
+        target_device_id: String,
+        ok: bool,
+        status: String,
+        effective_delay_secs: u16,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        message: String,
+    },
+    PowerActionCancel {
+        request_id: String,
+        target_device_id: String,
+    },
+    PowerActionStatus {
+        request_id: String,
+        target_device_id: String,
+        status: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        message: String,
     },
     TcpPunchOffer {
         target_id: String,
@@ -884,10 +1031,66 @@ impl std::fmt::Debug for OutgoingSignalMsg {
             Self::WolRequest {
                 request_id,
                 target_device_id,
+                supports_self_lan,
             } => f
                 .debug_struct("WolRequest")
                 .field("request_id", request_id)
                 .field("target_device_id", target_device_id)
+                .field("supports_self_lan", supports_self_lan)
+                .finish(),
+            Self::PowerActionRequest {
+                request_id,
+                target_device_id,
+                action,
+                delay_secs,
+                force,
+            } => f
+                .debug_struct("PowerActionRequest")
+                .field("request_id", request_id)
+                .field("target_device_id", target_device_id)
+                .field("action", action)
+                .field("delay_secs", delay_secs)
+                .field("force", force)
+                .finish(),
+            Self::PowerActionAck {
+                request_id,
+                target_device_id,
+                ok,
+                status,
+                effective_delay_secs,
+                code,
+                message,
+            } => f
+                .debug_struct("PowerActionAck")
+                .field("request_id", request_id)
+                .field("target_device_id", target_device_id)
+                .field("ok", ok)
+                .field("status", status)
+                .field("effective_delay_secs", effective_delay_secs)
+                .field("code", code)
+                .field("message", message)
+                .finish(),
+            Self::PowerActionCancel {
+                request_id,
+                target_device_id,
+            } => f
+                .debug_struct("PowerActionCancel")
+                .field("request_id", request_id)
+                .field("target_device_id", target_device_id)
+                .finish(),
+            Self::PowerActionStatus {
+                request_id,
+                target_device_id,
+                status,
+                code,
+                message,
+            } => f
+                .debug_struct("PowerActionStatus")
+                .field("request_id", request_id)
+                .field("target_device_id", target_device_id)
+                .field("status", status)
+                .field("code", code)
+                .field("message", message)
                 .finish(),
             Self::TcpPunchOffer {
                 target_id,
@@ -973,6 +1176,8 @@ pub(super) enum IncomingSignalMsg {
         allow_remote_control: Option<bool>,
         #[serde(default)]
         wol_capable: bool,
+        #[serde(default)]
+        power_control_capable: bool,
     },
     DeviceControlStateChanged {
         device_id: String,
@@ -1107,6 +1312,10 @@ pub(super) enum IncomingSignalMsg {
         code: Option<String>,
         #[serde(default)]
         message: String,
+        #[serde(default)]
+        mac_addr: Option<String>,
+        #[serde(default)]
+        target_lan_addrs: Vec<String>,
     },
     WolRelay {
         #[serde(default)]
@@ -1119,6 +1328,56 @@ pub(super) enum IncomingSignalMsg {
         mac_addr: String,
         #[serde(default)]
         target_lan_addrs: Vec<String>,
+    },
+    PowerAction {
+        #[serde(default)]
+        request_id: String,
+        #[serde(default)]
+        requester_device_id: String,
+        #[serde(default)]
+        requester_hostname: String,
+        #[serde(default)]
+        action: String,
+        #[serde(default)]
+        delay_secs: u16,
+        #[serde(default)]
+        force: bool,
+    },
+    PowerActionAck {
+        #[serde(default)]
+        request_id: String,
+        #[serde(default)]
+        target_device_id: String,
+        #[serde(default)]
+        ok: bool,
+        #[serde(default)]
+        status: String,
+        #[serde(default)]
+        effective_delay_secs: u16,
+        #[serde(default)]
+        code: Option<String>,
+        #[serde(default)]
+        message: String,
+    },
+    PowerActionCancel {
+        #[serde(default)]
+        request_id: String,
+        #[serde(default)]
+        target_device_id: String,
+        #[serde(default)]
+        requester_device_id: Option<String>,
+    },
+    PowerActionStatus {
+        #[serde(default)]
+        request_id: String,
+        #[serde(default)]
+        target_device_id: String,
+        #[serde(default)]
+        status: String,
+        #[serde(default)]
+        code: Option<String>,
+        #[serde(default)]
+        message: String,
     },
     Error {
         #[serde(default)]
@@ -1291,6 +1550,8 @@ impl std::fmt::Debug for IncomingSignalMsg {
                 method,
                 code,
                 message,
+                mac_addr,
+                target_lan_addrs,
             } => f
                 .debug_struct("WolAck")
                 .field("request_id", request_id)
@@ -1299,6 +1560,8 @@ impl std::fmt::Debug for IncomingSignalMsg {
                 .field("method", method)
                 .field("code", code)
                 .field("message", message)
+                .field("mac_addr", &mac_addr.as_ref().map(|_| "[REDACTED]"))
+                .field("target_lan_addrs_len", &target_lan_addrs.len())
                 .finish(),
             Self::WolRelay {
                 request_id,
@@ -1311,6 +1574,64 @@ impl std::fmt::Debug for IncomingSignalMsg {
                 .field("target_device_id", target_device_id)
                 .field("mac_addr", mac_addr)
                 .field("target_lan_addrs", target_lan_addrs)
+                .finish(),
+            Self::PowerAction {
+                request_id,
+                requester_device_id,
+                requester_hostname,
+                action,
+                delay_secs,
+                force,
+            } => f
+                .debug_struct("PowerAction")
+                .field("request_id", request_id)
+                .field("requester_device_id", requester_device_id)
+                .field("requester_hostname", requester_hostname)
+                .field("action", action)
+                .field("delay_secs", delay_secs)
+                .field("force", force)
+                .finish(),
+            Self::PowerActionAck {
+                request_id,
+                target_device_id,
+                ok,
+                status,
+                effective_delay_secs,
+                code,
+                message,
+            } => f
+                .debug_struct("PowerActionAck")
+                .field("request_id", request_id)
+                .field("target_device_id", target_device_id)
+                .field("ok", ok)
+                .field("status", status)
+                .field("effective_delay_secs", effective_delay_secs)
+                .field("code", code)
+                .field("message", message)
+                .finish(),
+            Self::PowerActionCancel {
+                request_id,
+                target_device_id,
+                requester_device_id,
+            } => f
+                .debug_struct("PowerActionCancel")
+                .field("request_id", request_id)
+                .field("target_device_id", target_device_id)
+                .field("requester_device_id", requester_device_id)
+                .finish(),
+            Self::PowerActionStatus {
+                request_id,
+                target_device_id,
+                status,
+                code,
+                message,
+            } => f
+                .debug_struct("PowerActionStatus")
+                .field("request_id", request_id)
+                .field("target_device_id", target_device_id)
+                .field("status", status)
+                .field("code", code)
+                .field("message", message)
                 .finish(),
             Self::Error {
                 code,

@@ -21,6 +21,7 @@ use super::types::{
 use super::upnp::spawn_upnp_map_task;
 use super::worker::worker_loop;
 
+mod power;
 mod probe;
 mod tcp_punch;
 mod wol;
@@ -312,6 +313,7 @@ impl SignalClientHandle {
             allow_remote_control: None,
             mac_addr: None,
             wol_enabled: None,
+            power_control_capable: None,
             cpu_model: None,
             mac_address: None,
             total_memory_mb: None,
@@ -338,6 +340,7 @@ impl SignalClientHandle {
             allow_remote_control: Some(allow),
             mac_addr: None,
             wol_enabled: None,
+            power_control_capable: None,
             cpu_model: None,
             mac_address: None,
             total_memory_mb: None,
@@ -374,6 +377,7 @@ impl SignalClientHandle {
             allow_remote_control: None,
             mac_addr: None,
             wol_enabled: None,
+            power_control_capable: None,
             cpu_model: (!clean.cpu_model.is_empty()).then_some(clean.cpu_model),
             mac_address: (!clean.mac_address.is_empty()).then_some(clean.mac_address),
             total_memory_mb: (clean.total_memory_mb > 0).then_some(clean.total_memory_mb),

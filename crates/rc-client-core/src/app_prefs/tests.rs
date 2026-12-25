@@ -1164,3 +1164,23 @@ fn still_refinement_legacy_migration_and_new_format_restart_persistence() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn remote_power_prefs_defaults_and_legacy_compat() {
+    let def = AppPrefs::default();
+    let expected_default = !cfg!(any(target_os = "android", target_os = "ios"));
+    assert_eq!(def.allow_remote_power, expected_default);
+    assert!(def.confirm_remote_power_when_active);
+
+    // 旧版 prefs.json 缺少两个远程电源开关字段时应回退安全默认值。
+    let legacy: AppPrefs = serde_json::from_str(r#"{"allowWol":true}"#).unwrap();
+    assert!(legacy.allow_wol);
+    assert_eq!(legacy.allow_remote_power, expected_default);
+    assert!(legacy.confirm_remote_power_when_active);
+
+    let explicit: AppPrefs =
+        serde_json::from_str(r#"{"allowRemotePower":false,"confirmRemotePowerWhenActive":false}"#)
+            .unwrap();
+    assert!(!explicit.allow_remote_power);
+    assert!(!explicit.confirm_remote_power_when_active);
+}

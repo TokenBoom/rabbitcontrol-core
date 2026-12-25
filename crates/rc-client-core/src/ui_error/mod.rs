@@ -1,4 +1,4 @@
-//! 跨平台结构化 UI 错误模型与错误归因层（基于 `TokenBoom/rabbitcontrol-spec` v1.0.2）。
+//! 跨平台结构化 UI 错误模型与错误归因层（基于 `TokenBoom/rabbitcontrol-spec` v1.0.3）。
 //!
 //! 统一封装 `generated::error_catalog` 的规范错误码、4 级 UI 展示元数据
 //!（`severity` / `presentation` / `action` / `retryable`）及本地化中文文案，
@@ -681,6 +681,20 @@ pub fn classify_signal_error(raw: &str, platform: ErrorPlatform) -> UiError {
         || trimmed.contains("已被解绑")
     {
         codes::DEVICE_UNBOUND
+    } else if lower.contains("power_disabled") {
+        codes::POWER_DISABLED
+    } else if lower.contains("power_unsupported") {
+        codes::POWER_UNSUPPORTED
+    } else if lower.contains("power_permission_denied") {
+        codes::POWER_PERMISSION_DENIED
+    } else if lower.contains("power_busy") {
+        codes::POWER_BUSY
+    } else if lower.contains("power_cancelled") {
+        codes::POWER_CANCELLED
+    } else if lower.contains("power_self_target") {
+        codes::POWER_SELF_TARGET
+    } else if lower.contains("power_failed") {
+        codes::POWER_FAILED
     } else if lower.contains("peer_offline") || trimmed.contains("离线") {
         codes::SIGNAL_PEER_OFFLINE
     } else if lower.contains("peer_busy") || trimmed.contains("忙碌") {

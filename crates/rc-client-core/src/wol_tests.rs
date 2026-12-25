@@ -89,3 +89,40 @@ fn send_magic_packet_to_addrs_delivers_two_packets_over_loopback() {
         assert_eq!(&buf[..n], &expected);
     }
 }
+
+#[test]
+fn extract_private_ipv4_ips_and_same_lan_subnet_fallback() {
+    let addrs = vec![
+        "192.168.10.25:51234".to_string(),
+        "192.168.10.25:55555".to_string(), // duplicate IP deduped
+        "10.20.30.40".to_string(),
+        "172.16.5.9:9901".to_string(),
+        "127.0.0.1:9901".to_string(),
+        "169.254.1.2:9901".to_string(),
+        "8.8.8.8:53".to_string(),
+        "[fe80::1]:9901".to_string(),
+        "invalid".to_string(),
+    ];
+    let ips = extract_private_ipv4_ips(&addrs);
+    assert_eq!(
+        ips,
+        vec![
+            Ipv4Addr::new(192, 168, 10, 25),
+            Ipv4Addr::new(10, 20, 30, 40),
+            Ipv4Addr::new(172, 16, 5, 9),
+        ]
+    );
+
+    assert!(is_same_lan_subnet(
+        &["192.168.10.100:50000".to_string()],
+        &["192.168.10.25".to_string()],
+    ));
+    assert!(!is_same_lan_subnet(
+        &["192.168.11.100:50000".to_string()],
+        &["192.168.10.25".to_string()],
+    ));
+    assert!(!is_same_lan_subnet(
+        &["127.0.0.1:50000".to_string(), "8.8.8.8:53".to_string()],
+        &["127.0.0.2:50000".to_string(), "8.8.8.9:53".to_string()],
+    ));
+}

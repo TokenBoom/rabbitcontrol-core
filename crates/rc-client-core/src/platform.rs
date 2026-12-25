@@ -246,6 +246,49 @@ pub struct HostCursorSnapshot {
     pub bgra: Vec<u8>,
 }
 
+/// 远程电源控制动作类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerActionKind {
+    /// 重启目标设备。
+    Reboot,
+    /// 关闭目标设备电源。
+    Shutdown,
+}
+
+impl PowerActionKind {
+    /// 返回协议标准小写名称（`"reboot"` / `"shutdown"`）。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reboot => "reboot",
+            Self::Shutdown => "shutdown",
+        }
+    }
+
+    /// 大小写不敏感解析协议电源动作名。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "reboot" => Some(Self::Reboot),
+            "shutdown" => Some(Self::Shutdown),
+            _ => None,
+        }
+    }
+}
+
+/// 当前平台对远程重启 / 关机的支持与权限就绪状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PowerActionCapability {
+    /// 当前进程或受保护后台服务可直接执行远程重启与关机。
+    Supported,
+    /// 平台本身支持，但需先安装系统级后台服务或授予特权。
+    RequiresService {
+        /// 面向用户的中文引导说明。
+        detail: String,
+    },
+    /// 当前平台系统限制不支持（如 iOS / Android）。
+    Unsupported,
+}
+
 /// 平台侧执行物理桌面密码解锁的结构化结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DesktopUnlockOutcome {
@@ -520,10 +563,21 @@ pub trait ClientPlatformHooks: Send + Sync {
     fn display_max_refresh_hz(&self, _display_id: Option<u32>) -> Option<u32> {
         None
     }
+
+    /// 查询当前平台对远程重启 / 关机的支持状态（默认 `Unsupported`）。
+    fn power_action_capability(&self) -> PowerActionCapability {
+        PowerActionCapability::Unsupported
+    }
+
+    /// 执行系统重启或关机（仅在鉴权与倒计时确认通过后调用；测试中严禁调用真实 OS 关机接口）。
+    fn execute_power_action(&self, _action: PowerActionKind, _force: bool) -> Result<(), String> {
+        Err("当前平台暂不支持远程重启或关机".to_string())
+    }
 }
 
 static PLATFORM_HOOKS: OnceLock<Arc<dyn ClientPlatformHooks>> = OnceLock::new();
 static UPDATE_HOOKS: OnceLock<Arc<dyn ClientUpdateHooks>> = OnceLock::new();
+static POWER_HOOKS: OnceLock<Arc<dyn ClientPowerHooks>> = OnceLock::new();
 static OUTBOUND_INTERFACE_BINDER: OnceLock<OutboundInterfaceBinder> = OnceLock::new();
 static INTERFACE_DISCOVERER: OnceLock<InterfaceDiscoverer> = OnceLock::new();
 
@@ -603,6 +657,21 @@ pub trait ClientUpdateHooks: Send + Sync {
     }
 }
 
+/// 独立的远程电源控制钩子接口（镜像 [`ClientUpdateHooks`]，供宿主 App / 后台服务在不产生循环依赖的情况下注入特权执行器）。
+///
+/// 未单独注册时，[`power_action_capability`] 与 [`execute_power_action`] 会自动回落至 [`ClientPlatformHooks`]。
+pub trait ClientPowerHooks: Send + Sync {
+    /// 查询当前平台或后台服务对远程重启 / 关机的就绪能力。
+    fn power_action_capability(&self) -> PowerActionCapability {
+        PowerActionCapability::Unsupported
+    }
+
+    /// 执行系统重启或关机。
+    fn execute_power_action(&self, _action: PowerActionKind, _force: bool) -> Result<(), String> {
+        Err("当前平台暂不支持远程重启或关机".to_string())
+    }
+}
+
 /// 注册当前进程的客户端原生平台钩子实现（仅首次调用生效）。
 pub fn register_platform_hooks(hooks: Arc<dyn ClientPlatformHooks>) -> bool {
     let ok = PLATFORM_HOOKS.set(hooks).is_ok();
@@ -613,6 +682,11 @@ pub fn register_platform_hooks(hooks: Arc<dyn ClientPlatformHooks>) -> bool {
 /// 注册当前进程的客户端自动更新钩子实现（仅首次调用生效，优先于 [`ClientPlatformHooks`] 的默认更新方法）。
 pub fn register_update_hooks(hooks: Arc<dyn ClientUpdateHooks>) -> bool {
     UPDATE_HOOKS.set(hooks).is_ok()
+}
+
+/// 注册当前进程的客户端远程电源控制钩子实现（仅首次调用生效，优先于 [`ClientPlatformHooks`] 的默认电源方法）。
+pub fn register_power_hooks(hooks: Arc<dyn ClientPowerHooks>) -> bool {
+    POWER_HOOKS.set(hooks).is_ok()
 }
 
 /// 注册当前进程的出向网卡绑定钩子（仅首次调用生效；未注册时回退至 `net_iface` 内置 OS 实现）。
@@ -727,6 +801,28 @@ pub fn capture_wallpaper_jpeg(max_width: u32, max_height: u32) -> Option<Vec<u8>
 /// 立即锁定当前主屏幕。
 pub fn lock_screen_now() -> bool {
     PLATFORM_HOOKS.get().is_some_and(|h| h.lock_screen_now())
+}
+
+/// 查询当前宿主对远程重启 / 关机的就绪能力（优先读取独立注册的 [`ClientPowerHooks`]，否则回落 [`ClientPlatformHooks`]）。
+pub fn power_action_capability() -> PowerActionCapability {
+    if let Some(h) = POWER_HOOKS.get() {
+        return h.power_action_capability();
+    }
+    PLATFORM_HOOKS
+        .get()
+        .map(|h| h.power_action_capability())
+        .unwrap_or(PowerActionCapability::Unsupported)
+}
+
+/// 执行系统远程重启或关机（优先调用独立注册的 [`ClientPowerHooks`]，否则回落 [`ClientPlatformHooks`]）。
+pub fn execute_power_action(action: PowerActionKind, force: bool) -> Result<(), String> {
+    if let Some(h) = POWER_HOOKS.get() {
+        return h.execute_power_action(action, force);
+    }
+    match PLATFORM_HOOKS.get() {
+        Some(h) => h.execute_power_action(action, force),
+        None => Err("当前平台未注册远程电源控制实现".to_string()),
+    }
 }
 
 /// 若宿主显示器当前处于熄屏/休眠状态则唤醒亮屏，返回可选 RAII 断言守卫。

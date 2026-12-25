@@ -658,6 +658,21 @@ pub struct MyDeviceInfo {
     pub active_controllers: Vec<crate::signal_client::ActiveControllerSummary>,
     /// 是否支持通过 Wake-on-LAN 远程开机（旧服务端未返回时为 `false`）。
     pub wol_capable: bool,
+    /// 服务端权威判定的当前 Wake-on-LAN 唤醒可达性（旧服务端未返回时为 `None`，客户端应回退 `wol_capable`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wol_reachable: Option<bool>,
+    /// 服务端权威判定的 WoL 可达/不可达原因码（`"online"` / `"device_disabled"` / `"lan_peer"` / `"self_lan"` / `"server"` / `"wol_disabled"` / `"no_relay_peer"`）。
+    #[serde(default)]
+    pub wol_reachability_reason: String,
+    /// 目标在线设备当前是否支持并允许远程重启/关机（旧服务端或离线设备为 `false`）。
+    #[serde(default)]
+    pub power_control_capable: bool,
+    /// 在线设备当前实时上报的局域网候选地址列表（离线为空）。
+    #[serde(default)]
+    pub lan_addrs: Vec<String>,
+    /// 设备最近一次上报的脱敏 RFC 1918 私有 IPv4 列表（去端口，离线保留）。
+    #[serde(default)]
+    pub last_lan_addrs: Vec<String>,
     /// 绑定时间。
     pub bound_at: Option<String>,
     /// 最近活跃时间。
@@ -729,6 +744,28 @@ impl<'de> Deserialize<'de> for MyDeviceInfo {
             #[serde(default)]
             wol_capable: bool,
             #[serde(default)]
+            wol_reachable: Option<bool>,
+            #[serde(
+                default,
+                deserialize_with = "crate::platform::deserialize_null_default"
+            )]
+            wol_reachability_reason: String,
+            #[serde(
+                default,
+                deserialize_with = "crate::platform::deserialize_null_default"
+            )]
+            power_control_capable: bool,
+            #[serde(
+                default,
+                deserialize_with = "crate::platform::deserialize_null_default"
+            )]
+            lan_addrs: Vec<String>,
+            #[serde(
+                default,
+                deserialize_with = "crate::platform::deserialize_null_default"
+            )]
+            last_lan_addrs: Vec<String>,
+            #[serde(default)]
             bound_at: Option<String>,
             #[serde(default)]
             last_seen_at: Option<String>,
@@ -759,6 +796,11 @@ impl<'de> Deserialize<'de> for MyDeviceInfo {
             in_session: raw.in_session,
             active_controllers: raw.active_controllers,
             wol_capable: raw.wol_capable,
+            wol_reachable: raw.wol_reachable,
+            wol_reachability_reason: raw.wol_reachability_reason,
+            power_control_capable: raw.power_control_capable,
+            lan_addrs: raw.lan_addrs,
+            last_lan_addrs: raw.last_lan_addrs,
             bound_at: raw.bound_at,
             last_seen_at: raw.last_seen_at,
         })

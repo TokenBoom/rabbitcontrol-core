@@ -123,6 +123,43 @@ fn extract_private_ipv4(raw: &str) -> Option<Ipv4Addr> {
     Some(v4)
 }
 
+/// 从地址列表提取去重后的 RFC 1918 私有 IPv4 地址列表（自动剥离端口，过滤回环/链路本地/公网/IPv6）。
+pub fn extract_private_ipv4_ips(addrs: &[String]) -> Vec<Ipv4Addr> {
+    let mut out = Vec::with_capacity(addrs.len());
+    for raw in addrs {
+        let Some(v4) = extract_private_ipv4(raw) else {
+            continue;
+        };
+        if !out.contains(&v4) {
+            out.push(v4);
+        }
+    }
+    out
+}
+
+/// 判断本机局域网地址与目标设备历史局域网地址是否存在共享的 RFC 1918 私有 IPv4 `/24` 网段。
+///
+/// 注意：当服务端已返回权威 `wol_reachable: Some(v)` 时应以服务端为准（服务端会结合公网出口 IP 防止跨站
+/// `192.168.1.0/24` 误判）；本函数仅用于在旧服务端未下发 `wol_reachable`（`None`）或离线 UI 展示时作为本地辅助提示。
+pub fn is_same_lan_subnet(local_addrs: &[String], target_addrs: &[String]) -> bool {
+    let local_nets: Vec<[u8; 3]> = extract_private_ipv4_ips(local_addrs)
+        .into_iter()
+        .map(|v4| {
+            let o = v4.octets();
+            [o[0], o[1], o[2]]
+        })
+        .collect();
+    if local_nets.is_empty() {
+        return false;
+    }
+    extract_private_ipv4_ips(target_addrs)
+        .into_iter()
+        .any(|v4| {
+            let o = v4.octets();
+            local_nets.contains(&[o[0], o[1], o[2]])
+        })
+}
+
 /// 从目标设备历史局域网地址列表推导 UDP `:9` 广播目标：
 /// - 仅保留 RFC 1918 私有 IPv4，推导其 `/24` 定向广播地址（`a.b.c.255:9`），去重保序；
 /// - 严格过滤回环（`127.0.0.0/8`）、链路本地（`169.254.0.0/16`）、IPv6 与公网 IP；

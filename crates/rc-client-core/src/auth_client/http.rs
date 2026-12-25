@@ -7,10 +7,10 @@ use serde::{Deserialize, Serialize};
 use crate::server_config::{parse_device_id_input, ServerConfig};
 
 use super::tls_wire::{
-    build_anchored_tls_config, build_http_request, connect_tcp_with_timeout,
-    format_http_host_header, parse_api_error, parse_json_response, parse_server_name, sha256_hex,
-    verify_ca_bundle_integrity, verify_captured_tls_against_ca, write_and_read_http,
-    CapturedTlsChain, RawHttpResponse, TofuProbeCertVerifier,
+    build_anchored_tls_config, build_http_request, build_http_request_with_headers,
+    connect_tcp_with_timeout, format_http_host_header, parse_api_error, parse_json_response,
+    parse_server_name, sha256_hex, verify_ca_bundle_integrity, verify_captured_tls_against_ca,
+    write_and_read_http, CapturedTlsChain, RawHttpResponse, TofuProbeCertVerifier,
 };
 use super::types::{
     fill_hardware_fields_from_platform, AuthClientError, AuthConfigResponse, AuthTokenResponse,
@@ -330,13 +330,35 @@ impl AuthHttpClient {
         &self,
         access_token: &str,
     ) -> Result<Vec<MyDeviceInfo>, AuthClientError> {
+        self.list_my_devices_for_device(access_token, None)
+    }
+
+    /// 列出当前用户绑定的所有设备（`GET /api/v1/me/devices`），可选附带已校验的本机 9 位设备码
+    /// `X-RC-Device-Id` 请求头，供服务端精确区分 `lan_peer` 与 `self_lan` WoL 可达性。
+    pub fn list_my_devices_for_device(
+        &self,
+        access_token: &str,
+        local_device_id: Option<&str>,
+    ) -> Result<Vec<MyDeviceInfo>, AuthClientError> {
         #[derive(Deserialize)]
         #[serde(untagged)]
         enum DevicesPayload {
             Wrapped { devices: Vec<MyDeviceInfo> },
             List(Vec<MyDeviceInfo>),
         }
-        let parsed: DevicesPayload = self.get_json("/api/v1/me/devices", Some(access_token))?;
+        let norm_did = local_device_id.and_then(parse_device_id_input);
+        let extra_headers: Vec<(&str, &str)> = norm_did
+            .as_deref()
+            .map(|did| vec![("X-RC-Device-Id", did)])
+            .unwrap_or_default();
+        let resp = self.execute_with_headers(
+            "GET",
+            "/api/v1/me/devices",
+            Some(access_token),
+            &extra_headers,
+            None,
+        )?;
+        let parsed: DevicesPayload = parse_json_response(resp)?;
         Ok(match parsed {
             DevicesPayload::Wrapped { devices } => devices,
             DevicesPayload::List(devices) => devices,
@@ -512,6 +534,17 @@ impl AuthHttpClient {
         bearer_token: Option<&str>,
         body: Option<&[u8]>,
     ) -> Result<RawHttpResponse, AuthClientError> {
+        self.execute_with_headers(method, path, bearer_token, &[], body)
+    }
+
+    fn execute_with_headers(
+        &self,
+        method: &str,
+        path: &str,
+        bearer_token: Option<&str>,
+        extra_headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> Result<RawHttpResponse, AuthClientError> {
         let ca_pem = self.ca_cert_pem.as_deref().ok_or_else(|| {
             AuthClientError::Tls("HTTPS 已强制开启但尚未锚定 Root CA，请先探测服务器".to_string())
         })?;
@@ -527,11 +560,12 @@ impl AuthHttpClient {
             &proxy,
         )?;
         let host_header = format_http_host_header(&self.server_host, self.api_port);
-        let req_bytes = zeroize::Zeroizing::new(build_http_request(
+        let req_bytes = zeroize::Zeroizing::new(build_http_request_with_headers(
             method,
             path,
             &host_header,
             bearer_token,
+            extra_headers,
             body,
         ));
 

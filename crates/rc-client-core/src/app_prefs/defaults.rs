@@ -276,6 +276,12 @@ pub struct AppPrefs {
     /// 是否允许本机作为被控设备接受同账号 Wake-on-LAN 远程开机（默认 `false`）。
     #[serde(default)]
     pub allow_wol: bool,
+    /// 是否允许本机作为被控设备接受同账号远程重启 / 关机指令（桌面端默认 `true`，移动端默认 `false`）。
+    #[serde(default = "default_allow_remote_power")]
+    pub allow_remote_power: bool,
+    /// 本机处于活跃未锁屏桌面时，收到远程重启 / 关机指令前是否弹出本地倒计时确认窗口（默认 `true`）。
+    #[serde(default = "default_confirm_remote_power_when_active")]
+    pub confirm_remote_power_when_active: bool,
     /// 开机是否自启动应用与后台服务（默认 `false`）。
     #[serde(default)]
     pub autostart: bool,
@@ -365,6 +371,11 @@ impl std::fmt::Debug for AppPrefs {
             .field("codec_selection_pref", &self.codec_selection_pref)
             .field("proxy", &self.proxy)
             .field("allow_wol", &self.allow_wol)
+            .field("allow_remote_power", &self.allow_remote_power)
+            .field(
+                "confirm_remote_power_when_active",
+                &self.confirm_remote_power_when_active,
+            )
             .field("autostart", &self.autostart)
             .field("keep_awake_mode", &self.keep_awake_mode)
             .field("debug_log_enabled", &self.debug_log_enabled)
@@ -397,6 +408,14 @@ impl zeroize::Zeroize for AppPrefs {
 }
 
 fn default_upnp_enabled() -> bool {
+    true
+}
+
+fn default_allow_remote_power() -> bool {
+    !cfg!(any(target_os = "android", target_os = "ios"))
+}
+
+fn default_confirm_remote_power_when_active() -> bool {
     true
 }
 
@@ -727,6 +746,8 @@ impl Default for AppPrefs {
             codec_selection_pref: CodecSelectionPref::Auto,
             proxy: crate::proxy::ProxyConfig::default(),
             allow_wol: false,
+            allow_remote_power: default_allow_remote_power(),
+            confirm_remote_power_when_active: default_confirm_remote_power_when_active(),
             autostart: false,
             keep_awake_mode: default_keep_awake_mode(),
             debug_log_enabled: false,

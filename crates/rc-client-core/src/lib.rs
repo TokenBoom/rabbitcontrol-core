@@ -28,6 +28,7 @@ pub mod nat;
 pub mod net_iface;
 pub mod p2p;
 pub mod platform;
+pub mod power_coordinator;
 pub mod proxy;
 pub mod relay_transport;
 pub mod server_config;

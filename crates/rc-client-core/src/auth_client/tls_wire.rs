@@ -226,11 +226,40 @@ pub(super) fn build_http_request(
     bearer_token: Option<&str>,
     body: Option<&[u8]>,
 ) -> Vec<u8> {
+    build_http_request_with_headers(method, path, host_header, bearer_token, &[], body)
+}
+
+pub(super) fn build_http_request_with_headers(
+    method: &str,
+    path: &str,
+    host_header: &str,
+    bearer_token: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> Vec<u8> {
     let mut head = format!(
         "{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nAccept: application/json\r\n"
     );
     if let Some(token) = bearer_token {
         head.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    for &(name, value) in extra_headers {
+        // 先于 trim 拒绝控制字符/NUL（避免尾随 \r\n 被静默清洗后放行），并强制 ASCII HTTP token/可打印值。
+        if name.chars().any(|c| c.is_control() || c == '\0')
+            || value.chars().any(|c| c.is_control() || c == '\0')
+        {
+            continue;
+        }
+        let n = name.trim();
+        let v = value.trim();
+        if n.is_empty()
+            || v.is_empty()
+            || !n.bytes().all(|b| b.is_ascii_graphic() && b != b':')
+            || !v.bytes().all(|b| (0x20..=0x7E).contains(&b))
+        {
+            continue;
+        }
+        head.push_str(&format!("{n}: {v}\r\n"));
     }
     if let Some(bytes) = body {
         head.push_str(&format!(

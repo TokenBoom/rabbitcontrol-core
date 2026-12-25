@@ -320,6 +320,7 @@ fn perform_register_handshake(
 
     let clean_hostname = sanitize_hostname(hostname);
     let nat_fields = shared.current_nat_wire_fields();
+    let sent_power_cap = shared.current_power_control_capable_opt();
     // 初始注册时尚未绑定持久化 UDP 探测端口（local_udp_port == 0），必须上报空列表，
     // 绝不把未改写的 `:9901` 泄漏为 P2P 打洞目标；待 `Registered` 后由紧随的 Heartbeat 同步。
     let hw = crate::platform::device_hardware_info();
@@ -343,6 +344,7 @@ fn perform_register_handshake(
         allow_remote_control: shared.current_allow_remote_control_opt(),
         mac_addr: shared.current_mac_addr_opt(),
         wol_enabled: shared.current_wol_enabled_opt(),
+        power_control_capable: sent_power_cap,
         nat_type: nat_fields.nat_type,
         nat_port_delta: nat_fields.nat_port_delta,
         nat_port_range: nat_fields.nat_port_range,
@@ -514,6 +516,34 @@ fn perform_register_handshake(
             ));
         }
         *writer_guard = Some(writer_template);
+        // 握手窗口补偿：在持有 `active_writer` 锁的同一临界区内读取并补发 `power_control_capable`，
+        // 既避免握手期间丢失，又杜绝释锁后被后续 `set_power_control_capable` 交错反超导致乱序覆写。
+        let latest_power_cap = shared.current_power_control_capable_opt();
+        if latest_power_cap != sent_power_cap {
+            if let Some(capable) = latest_power_cap {
+                if let Some(writer) = writer_guard.as_mut() {
+                    if writer
+                        .write_msg(&OutgoingSignalMsg::UpdateAssistState {
+                            allow_remote_assist: None,
+                            allow_remote_control: None,
+                            mac_addr: None,
+                            wol_enabled: None,
+                            power_control_capable: Some(capable),
+                            cpu_model: None,
+                            mac_address: None,
+                            total_memory_mb: None,
+                            os_version: None,
+                            gpu_model: None,
+                        })
+                        .is_err()
+                    {
+                        if let Some(broken) = writer_guard.take() {
+                            broken.shutdown_and_close();
+                        }
+                    }
+                }
+            }
+        }
     }
 
     if shared.stop_flag.load(Ordering::Acquire) {

@@ -373,6 +373,7 @@ fn signal_wire_messages_redact_secrets_in_debug() {
         allow_remote_control: None,
         mac_addr: None,
         wol_enabled: None,
+        power_control_capable: None,
         nat_type: None,
         nat_port_delta: None,
         nat_port_range: None,

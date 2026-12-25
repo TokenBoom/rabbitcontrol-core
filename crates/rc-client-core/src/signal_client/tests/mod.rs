@@ -8,6 +8,7 @@ mod nat_classification;
 mod nat_filter_probe;
 mod physical_bypass;
 mod policy_and_wol;
+mod power;
 mod reconnect_and_tls;
 mod repro_audit;
 mod timeout_upnp_and_proxy;
@@ -58,16 +59,19 @@ pub(super) use super::transport::{
     SignalWriter,
 };
 pub(super) use super::types::{
-    ActiveControllerSummary, ConnectCancelEvent, ConnectGrant, CoordPayload, DeviceStatusEvent,
-    DeviceWolCapabilityEvent, ForceDisconnectEvent, IncomingAction, IncomingSignalMsg,
-    OutgoingSignalMsg, PendingConnect, RelayIncoming, SignalClientOptions, SignalTiming,
-    TcpPunchCoordIncoming, TcpPunchRequestIncoming, TokenProvider, TokenRefresher, WolAckResult,
-    ASSIST_FALSE, ASSIST_TRUE, ASSIST_UNSET, CONNECT_CANCEL_QUEUE_CAP, FAST_RECONNECT_DELAY,
-    HEARTBEAT_INTERVAL, MAX_ACTIVE_CONTROLLERS_REPORT, MAX_HOSTNAME_BYTES, MAX_LAN_ADDRS,
-    MAX_LAN_ADDR_BYTES, MAX_SIGNAL_FRAME_LEN, RECONNECT_BACKOFFS, REMOTE_CTRL_FALSE,
-    REMOTE_CTRL_TRUE, REMOTE_CTRL_UNSET, SERVER_ACTIVITY_TIMEOUT, STABLE_CONNECTION_THRESHOLD,
-    TCP_PUNCH_COORD_MAP_CAP, TCP_PUNCH_ENTRY_TTL, TCP_PUNCH_REQUEST_QUEUE_CAP,
-    TIMEOUT_RECONNECT_ACTIVITY_GRACE, TIMEOUT_RECONNECT_COOLDOWN, WOL_FALSE, WOL_TRUE, WOL_UNSET,
+    ActiveControllerSummary, ConnectCancelEvent, ConnectGrant, CoordPayload,
+    DevicePowerCapabilityEvent, DeviceStatusEvent, DeviceWolCapabilityEvent, ForceDisconnectEvent,
+    IncomingAction, IncomingSignalMsg, OutgoingSignalMsg, PendingConnect, PowerActionAckResult,
+    PowerActionCancelEvent, PowerActionEvent, PowerActionStatusEvent, RelayIncoming,
+    SignalClientOptions, SignalTiming, TcpPunchCoordIncoming, TcpPunchRequestIncoming,
+    TokenProvider, TokenRefresher, WolAckResult, ASSIST_FALSE, ASSIST_TRUE, ASSIST_UNSET,
+    CONNECT_CANCEL_QUEUE_CAP, FAST_RECONNECT_DELAY, HEARTBEAT_INTERVAL,
+    MAX_ACTIVE_CONTROLLERS_REPORT, MAX_HOSTNAME_BYTES, MAX_LAN_ADDRS, MAX_LAN_ADDR_BYTES,
+    MAX_SIGNAL_FRAME_LEN, POWER_CAP_FALSE, POWER_CAP_TRUE, POWER_CAP_UNSET, RECONNECT_BACKOFFS,
+    REMOTE_CTRL_FALSE, REMOTE_CTRL_TRUE, REMOTE_CTRL_UNSET, SERVER_ACTIVITY_TIMEOUT,
+    STABLE_CONNECTION_THRESHOLD, TCP_PUNCH_COORD_MAP_CAP, TCP_PUNCH_ENTRY_TTL,
+    TCP_PUNCH_REQUEST_QUEUE_CAP, TIMEOUT_RECONNECT_ACTIVITY_GRACE, TIMEOUT_RECONNECT_COOLDOWN,
+    WOL_FALSE, WOL_TRUE, WOL_UNSET,
 };
 pub(super) use super::udp_probe::{
     build_udp_probe_packet, build_udp_probe_packet_v2, parse_udp_answer_packet,

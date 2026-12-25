@@ -690,6 +690,106 @@ fn my_device_info_deserializes_active_controllers_with_legacy_fallback() {
     }))
     .expect("deserialize without active_controllers");
     assert!(legacy_missing.active_controllers.is_empty());
+    assert_eq!(legacy_missing.wol_reachable, None);
+    assert!(legacy_missing.wol_reachability_reason.is_empty());
+    assert!(!legacy_missing.power_control_capable);
+    assert!(legacy_missing.lan_addrs.is_empty());
+    assert!(legacy_missing.last_lan_addrs.is_empty());
+
+    let with_wol_power: MyDeviceInfo = serde_json::from_value(serde_json::json!({
+        "device_id": "123456789",
+        "wol_capable": true,
+        "wol_reachable": true,
+        "wol_reachability_reason": "self_lan",
+        "power_control_capable": true,
+        "lan_addrs": ["192.168.1.20:50000"],
+        "last_lan_addrs": ["192.168.1.20"]
+    }))
+    .expect("deserialize with wol_reachable and power_control_capable");
+    assert_eq!(with_wol_power.wol_reachable, Some(true));
+    assert_eq!(with_wol_power.wol_reachability_reason, "self_lan");
+    assert!(with_wol_power.power_control_capable);
+    assert_eq!(with_wol_power.lan_addrs, vec!["192.168.1.20:50000"]);
+    assert_eq!(with_wol_power.last_lan_addrs, vec!["192.168.1.20"]);
+
+    let null_fields: MyDeviceInfo = serde_json::from_value(serde_json::json!({
+        "device_id": "123456789",
+        "wol_reachable": null,
+        "wol_reachability_reason": null,
+        "power_control_capable": null,
+        "lan_addrs": null,
+        "last_lan_addrs": null
+    }))
+    .expect("deserialize with explicit nulls");
+    assert_eq!(null_fields.wol_reachable, None);
+    assert!(null_fields.wol_reachability_reason.is_empty());
+    assert!(!null_fields.power_control_capable);
+    assert!(null_fields.lan_addrs.is_empty());
+    assert!(null_fields.last_lan_addrs.is_empty());
+}
+
+#[test]
+fn http_request_extra_headers_validate_and_attach_device_id() {
+    use super::super::tls_wire::build_http_request_with_headers;
+
+    let ok = build_http_request_with_headers(
+        "GET",
+        "/api/v1/me/devices",
+        "127.0.0.1:21118",
+        Some("tok"),
+        &[("X-RC-Device-Id", "111222333")],
+        None,
+    );
+    let ok_str = String::from_utf8(ok).unwrap();
+    assert!(ok_str.contains("X-RC-Device-Id: 111222333\r\n"));
+
+    let crlf_injected = build_http_request_with_headers(
+        "GET",
+        "/api/v1/me/devices",
+        "127.0.0.1:21118",
+        None,
+        &[("X-RC-Device-Id", "111\r\nInjected: yes")],
+        None,
+    );
+    let crlf_str = String::from_utf8(crlf_injected).unwrap();
+    assert!(!crlf_str.contains("Injected"));
+    assert!(!crlf_str.contains("X-RC-Device-Id"));
+
+    let bad_name = build_http_request_with_headers(
+        "GET",
+        "/api/v1/me/devices",
+        "127.0.0.1:21118",
+        None,
+        &[("Bad Header", "111222333")],
+        None,
+    );
+    let bad_name_str = String::from_utf8(bad_name).unwrap();
+    assert!(!bad_name_str.contains("Bad Header"));
+
+    // B-3: trailing CRLF before trim & non-ASCII bytes must be rejected
+    let trailing_crlf = build_http_request_with_headers(
+        "GET",
+        "/api/v1/me/devices",
+        "127.0.0.1:21118",
+        None,
+        &[("X-RC-Device-Id", "111222333\r\n")],
+        None,
+    );
+    assert!(!String::from_utf8(trailing_crlf)
+        .unwrap()
+        .contains("X-RC-Device-Id"));
+
+    let non_ascii = build_http_request_with_headers(
+        "GET",
+        "/api/v1/me/devices",
+        "127.0.0.1:21118",
+        None,
+        &[("X-RC-Device-Id", "设备123")],
+        None,
+    );
+    assert!(!String::from_utf8(non_ascii)
+        .unwrap()
+        .contains("X-RC-Device-Id"));
 }
 
 #[test]

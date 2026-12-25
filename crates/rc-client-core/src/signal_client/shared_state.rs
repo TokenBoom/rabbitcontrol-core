@@ -14,11 +14,13 @@ use crate::upnp::{UpnpMappingLease, UpnpStatus};
 use super::addr::UdpAddressFamilies;
 use super::transport::SignalWriter;
 use super::types::{
-    ActiveControllerSummary, ConnectCancelEvent, DeviceStatusEvent, DeviceWolCapabilityEvent,
-    ForceDisconnectEvent, OutgoingSignalMsg, PendingConnect, RelayIncoming, SignalClientOptions,
-    SleepWake, TcpPunchCoordIncoming, TcpPunchRequestIncoming, TokenProvider, TokenRefresher,
-    WolAckResult, ASSIST_FALSE, ASSIST_TRUE, ASSIST_UNSET, CONNECT_CANCEL_QUEUE_CAP,
-    DEVICE_STATUS_QUEUE_CAP, INCOMING_QUEUE_CAP, KICKED_REASON_QUEUE_CAP, REMOTE_CTRL_FALSE,
+    ActiveControllerSummary, ConnectCancelEvent, DevicePowerCapabilityEvent, DeviceStatusEvent,
+    DeviceWolCapabilityEvent, ForceDisconnectEvent, OutgoingSignalMsg, PendingConnect,
+    PowerActionAckResult, PowerActionCancelEvent, PowerActionEvent, PowerActionStatusEvent,
+    RelayIncoming, SignalClientOptions, SleepWake, TcpPunchCoordIncoming, TcpPunchRequestIncoming,
+    TokenProvider, TokenRefresher, WolAckDelivery, ASSIST_FALSE, ASSIST_TRUE, ASSIST_UNSET,
+    CONNECT_CANCEL_QUEUE_CAP, DEVICE_STATUS_QUEUE_CAP, INCOMING_QUEUE_CAP, KICKED_REASON_QUEUE_CAP,
+    POWER_CAP_FALSE, POWER_CAP_TRUE, POWER_CAP_UNSET, POWER_EVENT_QUEUE_CAP, REMOTE_CTRL_FALSE,
     REMOTE_CTRL_TRUE, REMOTE_CTRL_UNSET, STATUS_QUEUE_CAP, TCP_PUNCH_COORD_MAP_CAP,
     TCP_PUNCH_ENTRY_TTL, TCP_PUNCH_REQUEST_QUEUE_CAP, WOL_FALSE, WOL_TRUE, WOL_UNSET,
 };
@@ -39,6 +41,10 @@ pub(super) struct NatWireFields {
 
 #[cfg(test)]
 pub(super) type WolRelayTestSink = Mutex<Option<mpsc::Sender<(String, Vec<String>)>>>;
+
+#[cfg(test)]
+pub(super) type WolSelfLanTestSink =
+    Mutex<Option<Arc<dyn Fn(&str, &[String]) -> Result<usize, String> + Send + Sync>>>;
 
 pub(super) struct SharedState {
     pub(super) status: Mutex<ServerStatusSnapshot>,
@@ -148,11 +154,20 @@ pub(super) struct SharedState {
     pub(super) allow_remote_assist: AtomicU8,
     pub(super) allow_remote_control: AtomicU8,
     pub(super) wol_enabled: AtomicU8,
+    pub(super) power_control_capable: AtomicU8,
     pub(super) mac_addr: Mutex<Option<String>>,
     pub(super) device_wol_events: Mutex<VecDeque<DeviceWolCapabilityEvent>>,
     pub(super) device_wol_capable: Mutex<HashMap<String, bool>>,
+    pub(super) device_power_events: Mutex<VecDeque<DevicePowerCapabilityEvent>>,
+    pub(super) device_power_capable: Mutex<HashMap<String, bool>>,
     pub(super) pending_wols:
-        Mutex<HashMap<String, mpsc::SyncSender<Result<WolAckResult, crate::ui_error::UiError>>>>,
+        Mutex<HashMap<String, mpsc::SyncSender<Result<WolAckDelivery, crate::ui_error::UiError>>>>,
+    pub(super) pending_power_requests: Mutex<
+        HashMap<String, mpsc::SyncSender<Result<PowerActionAckResult, crate::ui_error::UiError>>>,
+    >,
+    pub(super) incoming_power_actions: Mutex<VecDeque<PowerActionEvent>>,
+    pub(super) incoming_power_cancels: Mutex<VecDeque<PowerActionCancelEvent>>,
+    pub(super) power_action_statuses: Mutex<VecDeque<PowerActionStatusEvent>>,
     pub(super) wol_relay_inflight: Arc<AtomicUsize>,
     pub(super) wol_relay_history: Mutex<VecDeque<Instant>>,
     pub(super) proxy_override: Mutex<Option<crate::proxy::ProxyConfig>>,
@@ -161,6 +176,8 @@ pub(super) struct SharedState {
     pub(super) unknown_msg_count: AtomicU64,
     #[cfg(test)]
     pub(super) wol_relay_test_sink: WolRelayTestSink,
+    #[cfg(test)]
+    pub(super) wol_self_lan_test_sink: WolSelfLanTestSink,
 }
 
 impl Drop for SharedState {
@@ -351,13 +368,20 @@ impl SharedState {
             allow_remote_assist: AtomicU8::new(initial_assist),
             allow_remote_control: AtomicU8::new(initial_remote_ctrl),
             wol_enabled: AtomicU8::new(WOL_UNSET),
+            power_control_capable: AtomicU8::new(POWER_CAP_UNSET),
             mac_addr: Mutex::new(
                 crate::platform::primary_mac_address()
                     .and_then(|m| crate::wol::normalize_mac_addr(&m)),
             ),
             device_wol_events: Mutex::new(VecDeque::new()),
             device_wol_capable: Mutex::new(HashMap::new()),
+            device_power_events: Mutex::new(VecDeque::new()),
+            device_power_capable: Mutex::new(HashMap::new()),
             pending_wols: Mutex::new(HashMap::new()),
+            pending_power_requests: Mutex::new(HashMap::new()),
+            incoming_power_actions: Mutex::new(VecDeque::new()),
+            incoming_power_cancels: Mutex::new(VecDeque::new()),
+            power_action_statuses: Mutex::new(VecDeque::new()),
             wol_relay_inflight: Arc::new(AtomicUsize::new(0)),
             wol_relay_history: Mutex::new(VecDeque::new()),
             proxy_override: Mutex::new(None),
@@ -365,6 +389,8 @@ impl SharedState {
             unknown_msg_count: AtomicU64::new(0),
             #[cfg(test)]
             wol_relay_test_sink: Mutex::new(None),
+            #[cfg(test)]
+            wol_self_lan_test_sink: Mutex::new(None),
         })
     }
 
@@ -423,6 +449,26 @@ impl SharedState {
                 .is_empty()
             || !self
                 .device_wol_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+            || !self
+                .device_power_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+            || !self
+                .incoming_power_actions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+            || !self
+                .incoming_power_cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+            || !self
+                .power_action_statuses
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .is_empty()
@@ -736,6 +782,14 @@ impl SharedState {
         }
     }
 
+    pub(super) fn current_power_control_capable_opt(&self) -> Option<bool> {
+        match self.power_control_capable.load(Ordering::Acquire) {
+            POWER_CAP_FALSE => Some(false),
+            POWER_CAP_TRUE => Some(true),
+            _ => None,
+        }
+    }
+
     pub(super) fn current_mac_addr_opt(&self) -> Option<String> {
         self.mac_addr
             .lock()
@@ -773,6 +827,70 @@ impl SharedState {
         self.notify_event_waker();
     }
 
+    pub(super) fn push_device_power_event(&self, ev: DevicePowerCapabilityEvent) {
+        let key =
+            parse_device_id_input(&ev.device_id).unwrap_or_else(|| ev.device_id.trim().to_string());
+        if !key.is_empty() {
+            self.device_power_capable
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, ev.power_control_capable);
+        }
+        {
+            let mut q = self
+                .device_power_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if q.len() >= DEVICE_STATUS_QUEUE_CAP {
+                q.pop_front();
+            }
+            q.push_back(ev);
+        }
+        self.notify_event_waker();
+    }
+
+    pub(super) fn push_incoming_power_action(&self, ev: PowerActionEvent) {
+        {
+            let mut q = self
+                .incoming_power_actions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if q.len() >= POWER_EVENT_QUEUE_CAP {
+                q.pop_front();
+            }
+            q.push_back(ev);
+        }
+        self.notify_event_waker();
+    }
+
+    pub(super) fn push_incoming_power_cancel(&self, ev: PowerActionCancelEvent) {
+        {
+            let mut q = self
+                .incoming_power_cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if q.len() >= POWER_EVENT_QUEUE_CAP {
+                q.pop_front();
+            }
+            q.push_back(ev);
+        }
+        self.notify_event_waker();
+    }
+
+    pub(super) fn push_power_action_status(&self, ev: PowerActionStatusEvent) {
+        {
+            let mut q = self
+                .power_action_statuses
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if q.len() >= POWER_EVENT_QUEUE_CAP {
+                q.pop_front();
+            }
+            q.push_back(ev);
+        }
+        self.notify_event_waker();
+    }
+
     pub(super) fn fail_all_pending(&self, reason: &str) {
         self.fail_all_pending_typed(
             super::connect_error::SignalConnectError::from_legacy_reason(reason),
@@ -795,6 +913,57 @@ impl SharedState {
         for (_, tx) in pending_wols.drain() {
             let _ = tx.try_send(Err(ui_err.clone()));
         }
+        drop(pending_wols);
+        let mut pending_powers = self
+            .pending_power_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (_, tx) in pending_powers.drain() {
+            let _ = tx.try_send(Err(ui_err.clone()));
+        }
+    }
+
+    /// 仅定向失败匹配 `request_id` 的在途远程电源请求（存在时返回 `true`）。
+    pub(super) fn fail_pending_power_by_id(
+        &self,
+        request_id: &str,
+        err: super::connect_error::SignalConnectError,
+    ) -> bool {
+        use crate::ui_error::IntoUiError;
+
+        let waiter = self
+            .pending_power_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(request_id);
+        if let Some(tx) = waiter {
+            let ui_err = err.to_ui_error(crate::ui_error::current_platform());
+            let _ = tx.try_send(Err(ui_err));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 仅失败在途远程电源请求，不误伤并发在途建连或 WoL 请求；若实际失败了至少一条请求则返回 `true`。
+    pub(super) fn fail_pending_powers_typed(
+        &self,
+        err: super::connect_error::SignalConnectError,
+    ) -> bool {
+        use crate::ui_error::IntoUiError;
+
+        let mut pending_powers = self
+            .pending_power_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if pending_powers.is_empty() {
+            return false;
+        }
+        let ui_err = err.to_ui_error(crate::ui_error::current_platform());
+        for (_, tx) in pending_powers.drain() {
+            let _ = tx.try_send(Err(ui_err.clone()));
+        }
+        true
     }
 
     /// 仅定向失败匹配 `session_id` 的在途建连请求（存在时返回 `true`）。

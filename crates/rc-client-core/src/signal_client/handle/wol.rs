@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use crate::server_config::parse_device_id_input;
 
+use super::super::addr::sanitize_lan_addrs;
 use super::super::transport::random_hex;
 use super::super::types::{
     DeviceWolCapabilityEvent, OutgoingSignalMsg, WolAckResult, WOL_FALSE, WOL_TRUE,
@@ -25,6 +26,7 @@ impl SignalClientHandle {
             allow_remote_control: None,
             mac_addr,
             wol_enabled: Some(enabled),
+            power_control_capable: None,
             cpu_model: None,
             mac_address: None,
             total_memory_mb: None,
@@ -63,6 +65,7 @@ impl SignalClientHandle {
             allow_remote_control: None,
             mac_addr: Some(norm_mac),
             wol_enabled: self.shared.current_wol_enabled_opt(),
+            power_control_capable: None,
             cpu_model: None,
             mac_address: None,
             total_memory_mb: None,
@@ -125,6 +128,7 @@ impl SignalClientHandle {
         let msg = OutgoingSignalMsg::WolRequest {
             request_id: request_id.clone(),
             target_device_id: normalized,
+            supports_self_lan: true,
         };
         if let Err(err) = self.shared.send_msg(&msg) {
             self.shared
@@ -136,7 +140,43 @@ impl SignalClientHandle {
         }
 
         match rx.recv_timeout(timeout) {
-            Ok(res) => res,
+            Ok(Ok(mut delivery)) => {
+                if delivery.result.ok && delivery.result.method.eq_ignore_ascii_case("self_lan") {
+                    let raw_mac = delivery.mac_addr.take();
+                    let target_addrs = std::mem::take(&mut delivery.target_lan_addrs);
+                    let norm_mac = match raw_mac
+                        .as_deref()
+                        .and_then(|s| crate::wol::normalize_mac_addr(s))
+                    {
+                        Some(m) => zeroize::Zeroizing::new(m),
+                        None => {
+                            drop(raw_mac);
+                            return Err(crate::ui_error::resolve_ui_error(
+                                crate::ui_error::codes::WOL_SEND_FAILED,
+                                platform,
+                                &[],
+                                None,
+                                Some("服务端返回的自发局域网唤醒 MAC 地址缺失或无效".to_string()),
+                            ));
+                        }
+                    };
+                    drop(raw_mac);
+                    let clean_addrs = sanitize_lan_addrs(&target_addrs);
+                    let send_res = self.send_self_lan_magic_packet(&norm_mac, &clean_addrs);
+                    drop(norm_mac);
+                    if let Err(err) = send_res {
+                        return Err(crate::ui_error::resolve_ui_error(
+                            crate::ui_error::codes::WOL_SEND_FAILED,
+                            platform,
+                            &[],
+                            None,
+                            Some(err),
+                        ));
+                    }
+                }
+                Ok(delivery.result)
+            }
+            Ok(Err(err)) => Err(err),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 self.shared
                     .pending_wols
@@ -195,5 +235,25 @@ impl SignalClientHandle {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .pop_front()
+    }
+
+    fn send_self_lan_magic_packet(
+        &self,
+        mac_addr: &str,
+        target_lan_addrs: &[String],
+    ) -> Result<usize, String> {
+        #[cfg(test)]
+        {
+            let sink = self
+                .shared
+                .wol_self_lan_test_sink
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(sink) = sink {
+                return sink(mac_addr, target_lan_addrs);
+            }
+        }
+        crate::wol::send_magic_packet(mac_addr, target_lan_addrs)
     }
 }
