@@ -719,7 +719,7 @@ pub(super) fn block_on<F: Future>(fut: F) -> F::Output {
             self.0.unpark();
         }
     }
-    let mut fut = Box::pin(fut);
+    let mut fut = std::pin::pin!(fut);
     let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
     let mut cx = Context::from_waker(&waker);
     loop {
@@ -747,7 +747,7 @@ pub(super) fn block_on_deadline_cancelable<F: Future>(
         }
     }
     const CANCEL_POLL_STEP: Duration = Duration::from_millis(50);
-    let mut fut = Box::pin(fut);
+    let mut fut = std::pin::pin!(fut);
     let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
     let mut cx = Context::from_waker(&waker);
     loop {
