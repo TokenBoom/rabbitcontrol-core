@@ -224,7 +224,7 @@ impl ClientSession {
                 .is_some_and(rc_pipeline::ControllerPipeline::is_waiting_for_keyframe);
             let chain_intact = !decoder_need_keyframe
                 && !waiting_kf
-                && self.tracker.in_flight() == 0
+                && !self.tracker.has_unhealthy_in_flight(now)
                 && self
                     .tracker
                     .last_complete()
@@ -292,8 +292,12 @@ impl ClientSession {
             if self.pending_idr_request == Some(IdrReason::WatchdogStall) {
                 self.maybe_retract_unsent_watchdog(decoder_need_keyframe);
             }
+            let allow_seq_fallback = self.window_streams.is_empty();
             if !decoder_need_keyframe
-                && self.tracker.in_flight() == 0
+                && !self.tracker.has_unhealthy_in_flight(now)
+                && self
+                    .tracker
+                    .partials_contiguous_after_last(allow_seq_fallback)
                 && !self
                     .pipeline
                     .as_ref()
@@ -304,7 +308,7 @@ impl ClientSession {
                         let _ = self.idr.suppress_watchdog_retries_on_contiguous_frame(
                             last,
                             self.tracker.last_complete_wire_seq(),
-                            self.window_streams.is_empty(),
+                            allow_seq_fallback,
                         );
                     }
                 }

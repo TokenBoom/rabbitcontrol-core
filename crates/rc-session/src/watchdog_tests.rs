@@ -462,17 +462,17 @@ fn tracker_verify_contiguous_tail_handles_raced_p_and_rejects_missing_idr_or_gap
         .expect("p 13");
 
     assert_eq!(
-        t.verify_contiguous_tail_from(FrameSeq(11), false),
+        t.verify_contiguous_tail_from(FrameSeq(11), 3_000, false),
         Some(false),
         "已收齐 11 且抢跑帧 13 的 wire_seq 连续（0->1），即使 frame_seq 跨窗跳号也应通过"
     );
     assert_eq!(
-        t.verify_contiguous_tail_from(FrameSeq(10), false),
+        t.verify_contiguous_tail_from(FrameSeq(10), 3_000, false),
         Some(true),
         "已收齐首帧 IDR 10 且后续 wire_seq(65535->0->1) 连续应返回 Some(true)"
     );
     assert_eq!(
-        t.verify_contiguous_tail_from(FrameSeq(12), false),
+        t.verify_contiguous_tail_from(FrameSeq(12), 3_000, false),
         None,
         "从未收齐的 12（模拟真恢复 IDR 全丢而后续 P 帧到达）绝不可误通过"
     );
@@ -481,7 +481,7 @@ fn tracker_verify_contiguous_tail_handles_raced_p_and_rejects_missing_idr_or_gap
     t.observe(&packet_with_wire_seq(15, FrameKind::P, 3), 4_000)
         .expect("p 15 with gap");
     assert_eq!(
-        t.verify_contiguous_tail_from(FrameSeq(13), false),
+        t.verify_contiguous_tail_from(FrameSeq(13), 4_000, false),
         None,
         "wire_seq 存在空洞时必须拒绝静屏尾帧闭环"
     );
@@ -613,7 +613,10 @@ fn tracker_out_of_order_completion_never_regresses_last_complete_and_preserves_o
     assert_eq!(t.last_complete().unwrap().seq, FrameSeq(3));
     assert!(t.retired_through(FrameSeq(3)));
     assert!(t.completed(FrameSeq(2)).is_some());
-    assert_eq!(t.verify_contiguous_tail_from(FrameSeq(2), true), Some(true));
+    assert_eq!(
+        t.verify_contiguous_tail_from(FrameSeq(2), 1_030, true),
+        Some(true)
+    );
 
     // 双 IDR 乱序完成对照：seq=5 在 t=100 完成、seq=4 在 t=200 完成 → first_idr_since(50) 取最早 at_us=100。
     let mut t2 = DeliveryTracker::new();
@@ -659,7 +662,7 @@ fn tracker_max_partials_3_allows_three_concurrent_frames_and_shrinks_back_to_2()
     assert!(t.completed(FrameSeq(101)).is_some());
     assert!(t.completed(FrameSeq(102)).is_some());
     assert_eq!(
-        t.verify_contiguous_tail_from(FrameSeq(100), true),
+        t.verify_contiguous_tail_from(FrameSeq(100), 152, true),
         Some(true)
     );
 
@@ -731,4 +734,153 @@ fn idr_controller_suppressed_inflight_healthy_and_unsuppresses_on_new_request() 
         .expect("静默期内新触发必须立刻放行重试，严禁吞掉");
     assert_eq!(sent2.attempt, 2);
     assert_eq!(sent2.reason, IdrReason::WatchdogStall);
+}
+
+/// R1.1 / R1.3 回归：`has_unhealthy_in_flight` 精准区分新鲜在途后继帧与超期/被越过旧残帧（含 u32 回绕），
+/// `verify_contiguous_tail_from` 允许紧邻连续的新鲜后继帧在途，同时拒绝超期、旧残帧与整帧跳号空洞。
+#[test]
+fn tracker_has_unhealthy_in_flight_and_verify_tail_distinguish_fresh_vs_stale_or_older_partials() {
+    let make_wired = |seq: u64, ws: u16, kind: FrameKind, payload: &[u8]| {
+        let mut flags = rc_proto::HeaderFlags::empty();
+        flags.set(rc_proto::HeaderFlags::HAS_WIRE_SEQ);
+        rc_proto::split_frame_with_wire_seq(
+            FrameSeq(seq),
+            kind,
+            flags,
+            Timestamp(0),
+            Timestamp(0),
+            0,
+            Some(ws),
+            payload,
+            128,
+        )
+    };
+
+    // 1) 空 partials 返回 false。
+    let mut t = DeliveryTracker::new();
+    assert!(!t.has_unhealthy_in_flight(1_000));
+
+    // 2) last_complete = 10(ws=0)，新多包帧 11(ws=1) 首片刚到：
+    //    age = 0 / 50ms / 500ms 边界均健康；PARTIAL_STALE_US + 1 翻异常。
+    let f10 = make_wired(10, 0, FrameKind::Idr, &[0x10; 64]);
+    let f11 = make_wired(11, 1, FrameKind::P, &[0x11; 300]);
+    assert!(f11.len() >= 2);
+    t.observe(&f10[0], 1_000).unwrap();
+    t.observe(&f11[0], 1_000_000).unwrap();
+
+    assert!(!t.has_unhealthy_in_flight(1_000_000));
+    assert!(!t.has_unhealthy_in_flight(1_050_000));
+    assert!(!t.has_unhealthy_in_flight(1_000_000 + PARTIAL_STALE_US));
+    assert!(t.has_unhealthy_in_flight(1_000_000 + PARTIAL_STALE_US + 1));
+
+    // R1.3：新鲜紧邻后继帧 11(ws=1) 在途时，已完整到达的 10 允许静屏闭环，但未收齐的 11 仍拒绝。
+    assert_eq!(
+        t.verify_contiguous_tail_from(FrameSeq(10), 1_005_000, false),
+        Some(true)
+    );
+    assert_eq!(
+        t.verify_contiguous_tail_from(FrameSeq(11), 1_005_000, false),
+        None
+    );
+    // 超期后立即拒绝。
+    assert_eq!(
+        t.verify_contiguous_tail_from(FrameSeq(10), 1_000_000 + PARTIAL_STALE_US + 1, false),
+        None
+    );
+
+    // 3) u32 回绕安全：first_seen_us = u32::MAX - 10_000，跨回绕 15_001us 仍健康，超 PARTIAL_STALE_US 翻异常。
+    let mut t_wrap = DeliveryTracker::new();
+    let base_wrap = u32::MAX - 10_000;
+    t_wrap
+        .observe(&f10[0], base_wrap.wrapping_sub(5_000))
+        .unwrap();
+    t_wrap.observe(&f11[0], base_wrap).unwrap();
+    assert!(!t_wrap.has_unhealthy_in_flight(5_000));
+    assert!(t_wrap.has_unhealthy_in_flight(base_wrap.wrapping_add(PARTIAL_STALE_US + 1)));
+
+    // 4) 整帧跳过空洞（A-3）：completed=[10(ws=0)]，partials={12(ws=2)}（跳过了 11）→ verify 必须拒绝。
+    let mut t_gap = DeliveryTracker::new();
+    let f12_gap = make_wired(12, 2, FrameKind::P, &[0x12; 300]);
+    t_gap.observe(&f10[0], 1_000).unwrap();
+    t_gap.observe(&f12_gap[0], 1_000_000).unwrap();
+    assert_eq!(
+        t_gap.verify_contiguous_tail_from(FrameSeq(10), 1_005_000, false),
+        None,
+        "partials 与 last_complete 之间存在整帧跳号空洞时绝不可放行静屏闭环"
+    );
+
+    // 5) 新帧 12 抢先完成而旧残帧 11 滞留（B-2）：即使 age 仅 1ms，has_unhealthy_in_flight 立即返回 true；
+    //    校验 verify_contiguous_tail_from(12)（即使没有首行守卫，completed 末尾循环也为 0 次）在首行
+    //    has_unhealthy_in_flight 处独立被拒，确保旧残帧不会漏网。
+    let mut t_old = DeliveryTracker::new();
+    let f12_single = make_wired(12, 2, FrameKind::P, &[0x12; 64]);
+    t_old.observe(&f10[0], 1_000).unwrap();
+    t_old.observe(&f11[0], 2_000).unwrap();
+    t_old.observe(&f12_single[0], 3_000).unwrap();
+    assert_eq!(t_old.last_complete().unwrap().seq, FrameSeq(12));
+    assert!(t_old.has_unhealthy_in_flight(3_000));
+    assert_eq!(
+        t_old.verify_contiguous_tail_from(FrameSeq(12), 3_000, true),
+        None
+    );
+    assert_eq!(
+        t_old.verify_contiguous_tail_from(FrameSeq(10), 3_000, true),
+        None
+    );
+
+    // 6) 多残帧链（A-1/B-1）：{11(ws=1), 12(ws=2)} 严格连续放行；{11(ws=1), 13(ws=3)} 跳号拒绝。
+    let mut t_multi_ok = DeliveryTracker::with_max_partials(3);
+    let f12_multi = make_wired(12, 2, FrameKind::P, &[0x12; 300]);
+    t_multi_ok.observe(&f10[0], 1_000).unwrap();
+    t_multi_ok.observe(&f11[0], 1_000_000).unwrap();
+    t_multi_ok.observe(&f12_multi[0], 1_001_000).unwrap();
+    assert_eq!(
+        t_multi_ok.verify_contiguous_tail_from(FrameSeq(10), 1_002_000, false),
+        Some(true)
+    );
+
+    let mut t_multi_gap = DeliveryTracker::with_max_partials(3);
+    let f13_gap = make_wired(13, 3, FrameKind::P, &[0x13; 300]);
+    t_multi_gap.observe(&f10[0], 1_000).unwrap();
+    t_multi_gap.observe(&f11[0], 1_000_000).unwrap();
+    t_multi_gap.observe(&f13_gap[0], 1_001_000).unwrap();
+    assert_eq!(
+        t_multi_gap.verify_contiguous_tail_from(FrameSeq(10), 1_002_000, false),
+        None
+    );
+
+    // 7) 无 wire_seq 回退臂（A-1/B-1）：仅 allow_seq_fallback=true 且 seq 紧邻时放行；
+    //    allow_seq_fallback=false 或 seq 跳号均拒绝。
+    let make_unwired = |seq: u64, kind: FrameKind, payload: &[u8]| {
+        rc_proto::split_frame(
+            FrameSeq(seq),
+            kind,
+            Timestamp(0),
+            Timestamp(0),
+            0,
+            payload,
+            128,
+        )
+    };
+    let mut t_fallback = DeliveryTracker::new();
+    let u10 = make_unwired(10, FrameKind::Idr, &[0x10; 64]);
+    let u11 = make_unwired(11, FrameKind::P, &[0x11; 300]);
+    t_fallback.observe(&u10[0], 1_000).unwrap();
+    t_fallback.observe(&u11[0], 1_000_000).unwrap();
+    assert_eq!(
+        t_fallback.verify_contiguous_tail_from(FrameSeq(10), 1_002_000, true),
+        Some(true)
+    );
+    assert_eq!(
+        t_fallback.verify_contiguous_tail_from(FrameSeq(10), 1_002_000, false),
+        None
+    );
+    let mut t_fallback_gap = DeliveryTracker::new();
+    let u12 = make_unwired(12, FrameKind::P, &[0x12; 300]);
+    t_fallback_gap.observe(&u10[0], 1_000).unwrap();
+    t_fallback_gap.observe(&u12[0], 1_000_000).unwrap();
+    assert_eq!(
+        t_fallback_gap.verify_contiguous_tail_from(FrameSeq(10), 1_002_000, true),
+        None
+    );
 }

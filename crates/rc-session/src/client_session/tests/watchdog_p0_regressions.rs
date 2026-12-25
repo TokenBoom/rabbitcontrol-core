@@ -122,7 +122,7 @@ fn client_120fps_concurrent_3_frames_and_dynamic_fps_switch_sync_tracker() {
     assert_eq!(
         client
             .tracker
-            .verify_contiguous_tail_from(FrameSeq(100), true),
+            .verify_contiguous_tail_from(FrameSeq(100), 15_000, true),
         Some(true)
     );
 
@@ -320,4 +320,246 @@ fn client_watchdog_fire_breakdown_classifies_all_four_causes_and_conserves_sum()
     assert_eq!(bd500.input_overdue, 0);
     assert_eq!(c500.watchdog_fires(), 1);
     c500.close(ByeReason::Normal).expect("close 500");
+}
+
+/// R1.2 回归 1（核心现场复现）：健康低帧静屏下（每 900ms 一帧 2 包光标 P 帧跨两拍抵达），
+/// 新鲜多包首片不得瞬间将 `chain_intact` 判假并压回 500ms 触发伪 `unh` 看门狗风暴。
+#[test]
+fn client_low_fps_multipacket_frames_across_ticks_emit_zero_unh_watchdog_fires() {
+    let t0 = Instant::now();
+    let (mut client, mut handle, now) = handshaken_client_with_fps(120);
+
+    let mut t = 10_000u32;
+    *now.lock().unwrap() = t;
+    for p in make_wired_packets(1, 0, FrameKind::Idr, &[0x11; 64], 128) {
+        push_dgram(&mut handle, &p);
+    }
+    client.tick(Duration::ZERO, t0).expect("initial idr");
+
+    // 连续 10 轮间隔 900ms（介于 500ms 与 2000ms 之间）的 2 包 P 帧跨两拍抵达（间隔 2ms）。
+    for i in 1..=10u64 {
+        t += 900_000;
+        let p_pkts = make_wired_packets(1 + i, i as u16, FrameKind::P, &[0x22; 200], 128);
+        assert_eq!(p_pkts.len(), 2, "每帧必须是多包帧以复现跨拍在途分片");
+
+        *now.lock().unwrap() = t;
+        push_dgram(&mut handle, &p_pkts[0]);
+        client.tick(Duration::ZERO, t0).expect("pkt 0 tick");
+        assert_eq!(client.tracker.in_flight(), 1);
+
+        *now.lock().unwrap() = t + 2_000;
+        push_dgram(&mut handle, &p_pkts[1]);
+        client.tick(Duration::ZERO, t0).expect("pkt 1 tick");
+        assert_eq!(client.tracker.in_flight(), 0);
+    }
+
+    assert_eq!(
+        client.watchdog_fires(),
+        0,
+        "健康低帧多包跨拍抵达不得触发任何看门狗"
+    );
+    assert_eq!(client.idr_requests_sent(), 0);
+    assert_eq!(
+        client.watchdog_fire_breakdown(),
+        crate::watchdog::WatchdogFireBreakdown::default()
+    );
+    client.close(ByeReason::Normal).expect("close");
+}
+
+/// R1.2 回归 2 & 3：真实尾片丢失仍在 PARTIAL_STALE_US+1 准时触发恢复；
+/// 静屏后用户输入超 500ms 无回应即使恰好有新鲜多包首片在途仍准时归 `input_overdue` 触发恢复。
+#[test]
+fn client_stale_lost_tail_and_overdue_input_with_fresh_partial_still_recover_promptly() {
+    let t0 = Instant::now();
+
+    // 场景 A：真实尾片丢失（IDR(1) @ t=0，2 包 P(2) 首片 @ t=1_000ms，尾片永不抵达）。
+    let (mut client_a, mut handle_a, now_a) = handshaken_client_with_fps(120);
+    *now_a.lock().unwrap() = 0;
+    for p in make_wired_packets(1, 0, FrameKind::Idr, &[0x11; 64], 128) {
+        push_dgram(&mut handle_a, &p);
+    }
+    client_a.tick(Duration::ZERO, t0).expect("a idr");
+
+    let p2 = make_wired_packets(2, 1, FrameKind::P, &[0x22; 200], 128);
+    assert_eq!(p2.len(), 2);
+    *now_a.lock().unwrap() = 1_000_000;
+    push_dgram(&mut handle_a, &p2[0]);
+    client_a.tick(Duration::ZERO, t0).expect("a partial head");
+    assert_eq!(client_a.idr_requests_sent(), 0, "首片刚到达不得误触");
+
+    *now_a.lock().unwrap() = 1_490_000;
+    client_a.tick(Duration::ZERO, t0).expect("a 490ms");
+    assert_eq!(
+        client_a.idr_requests_sent(),
+        0,
+        "未达 500ms 残帧超时不得提前误触"
+    );
+
+    *now_a.lock().unwrap() = 1_501_000;
+    client_a.tick(Duration::ZERO, t0).expect("a 501ms stale");
+    assert!(
+        client_a.idr_requests_sent() >= 1,
+        "超过 PARTIAL_STALE_US(500ms) 后必须立即触发恢复"
+    );
+    assert_eq!(
+        client_a.watchdog_fire_breakdown().chain_unhealthy,
+        1,
+        "超期丢尾片触发的看门狗必须归入 chain_unhealthy"
+    );
+    client_a.close(ByeReason::Normal).expect("close a");
+
+    // 场景 B：静屏 1_000ms 时产生未回应用户输入，t=1_510ms 恰好有新鲜多包首片抵达 → 仍准时 500ms 触发且归 input_overdue。
+    let (mut client_b, mut handle_b, now_b) = handshaken_client_with_fps(120);
+    *now_b.lock().unwrap() = 0;
+    for p in make_wired_packets(1, 0, FrameKind::Idr, &[0x11; 64], 128) {
+        push_dgram(&mut handle_b, &p);
+    }
+    client_b.tick(Duration::ZERO, t0).expect("b idr");
+
+    client_b.first_unanswered_input_tx_us = Some(1_000_000);
+    *now_b.lock().unwrap() = 1_510_000;
+    push_dgram(&mut handle_b, &p2[0]);
+    client_b
+        .tick(Duration::ZERO, t0)
+        .expect("b overdue input + fresh partial");
+    assert_eq!(client_b.idr_requests_sent(), 1);
+    assert_eq!(client_b.watchdog_fire_breakdown().input_overdue, 1);
+    assert_eq!(client_b.watchdog_fire_breakdown().chain_unhealthy, 0);
+    client_b.close(ByeReason::Normal).expect("close b");
+}
+
+/// R1.2 回归 4（含 B-3）：在途 `WatchdogStall` 期间，同拍完整收到紧邻连续帧 `N+1` 与新帧 `N+2` 首片，
+/// 当拍即可冻结重试，随后补齐 `N+2` 尾片推进至 2,400ms 全程零重试。
+#[test]
+fn client_inflight_watchdog_suppresses_retries_when_next_frame_completes_alongside_fresh_partial() {
+    let t0 = Instant::now();
+    let (mut client, mut handle, now) = handshaken_client_with_fps(120);
+
+    *now.lock().unwrap() = 0;
+    for p in make_wired_packets(1, 0, FrameKind::Idr, &[0x11; 64], 128) {
+        push_dgram(&mut handle, &p);
+    }
+    client.tick(Duration::ZERO, t0).expect("idr 1");
+
+    // t=2_001ms 触发 2s WatchdogStall（attempt=1），进入 InFlight 并武装 healthy_base=(1, ws=0)。
+    *now.lock().unwrap() = 2_001_000;
+    client.tick(Duration::ZERO, t0).expect("2s watchdog");
+    assert_eq!(client.idr_requests_sent(), 1);
+    assert_eq!(client.idr_retries(), 0);
+
+    // t=2_010ms 同拍收到完整连续帧 P(2, ws=1) 与新多包帧 P(3, ws=2) 的首片。
+    let p2 = make_wired_packets(2, 1, FrameKind::P, &[0x22; 64], 128);
+    let p3 = make_wired_packets(3, 2, FrameKind::P, &[0x33; 200], 128);
+    assert_eq!(p3.len(), 2);
+    *now.lock().unwrap() = 2_010_000;
+    for p in &p2 {
+        push_dgram(&mut handle, p);
+    }
+    push_dgram(&mut handle, &p3[0]);
+    client
+        .tick(Duration::ZERO, t0)
+        .expect("p2 complete + p3 head");
+    assert!(
+        client.idr.is_healthy_for_idle_stall(),
+        "t=2_010ms 当拍完整收到紧邻 P(2) 且在途 P(3) 连续时必须立刻冻结重试（A-2）"
+    );
+
+    // t=2_012ms 补齐 P(3) 尾片。
+    *now.lock().unwrap() = 2_012_000;
+    push_dgram(&mut handle, &p3[1]);
+    client.tick(Duration::ZERO, t0).expect("p3 tail");
+
+    // 推进至 t=2_400ms：因 t=2_010ms 当拍已成功抑制，绝不得出现 150ms 重试风暴。
+    for ts in [2_160_000u32, 2_310_000, 2_400_000] {
+        *now.lock().unwrap() = ts;
+        client.tick(Duration::ZERO, t0).expect("no retry tick");
+    }
+    assert_eq!(client.idr_requests_sent(), 1);
+    assert_eq!(client.idr_retries(), 0);
+    client.close(ByeReason::Normal).expect("close");
+
+    // 对照（A-3）：若同拍 P(2, ws=1) 收齐的同时在途新帧跳号为 P(4, ws=3)（P(3) 整帧全丢），
+    // 门控必须拒绝冻结重试，保留常规超时重试能力。
+    let (mut client_gap, mut handle_gap, now_gap) = handshaken_client_with_fps(120);
+    *now_gap.lock().unwrap() = 0;
+    for p in make_wired_packets(1, 0, FrameKind::Idr, &[0x11; 64], 128) {
+        push_dgram(&mut handle_gap, &p);
+    }
+    client_gap.tick(Duration::ZERO, t0).expect("idr 1 gap");
+    *now_gap.lock().unwrap() = 2_001_000;
+    client_gap.tick(Duration::ZERO, t0).expect("2s wd gap");
+    let p4_gap = make_wired_packets(4, 3, FrameKind::P, &[0x44; 200], 128);
+    assert_eq!(p4_gap.len(), 2);
+    *now_gap.lock().unwrap() = 2_010_000;
+    for p in &p2 {
+        push_dgram(&mut handle_gap, p);
+    }
+    push_dgram(&mut handle_gap, &p4_gap[0]);
+    client_gap
+        .tick(Duration::ZERO, t0)
+        .expect("p2 complete + gapped p4 head");
+    assert!(
+        !client_gap.idr.is_healthy_for_idle_stall(),
+        "在途新帧与 last_complete 存在整帧跳号空洞时绝不可当拍冻结重试（A-3）"
+    );
+    client_gap.close(ByeReason::Normal).expect("close gap");
+}
+
+/// R1.3 端到端回归（含 A-1/B-1 防假绿）：静屏尾帧为非 IDR `P(2)`，
+/// `IdrAck(2)` 与新多包 `P(3)` 首片同拍抵达时必须立即闭环回 `Idle`（不进 `AwaitFrame(2)` 升级），
+/// 且因新帧首片已在途，绝不污染 `confirmed_static_tail`。
+#[test]
+fn client_static_tail_ack_closes_cleanly_alongside_fresh_successor_partial_without_poisoning_static_tail(
+) {
+    let t0 = Instant::now();
+    let (mut client, mut handle, now) = handshaken_client_with_fps(120);
+
+    // t=0：首帧 IDR(1, ws=0) + 非 IDR 静屏尾帧 P(2, ws=1)，确保 last_completed_idr = 1 != 2。
+    *now.lock().unwrap() = 0;
+    for p in make_wired_packets(1, 0, FrameKind::Idr, &[0x11; 64], 128) {
+        push_dgram(&mut handle, &p);
+    }
+    for p in make_wired_packets(2, 1, FrameKind::P, &[0x22; 64], 128) {
+        push_dgram(&mut handle, &p);
+    }
+    client.tick(Duration::ZERO, t0).expect("idr1 + p2");
+
+    // t=2_001ms：触发 2s WatchdogStall，进入 InFlight。
+    *now.lock().unwrap() = 2_001_000;
+    client.tick(Duration::ZERO, t0).expect("2s watchdog");
+    assert_eq!(client.idr_requests_sent(), 1);
+    assert!(client.idr.is_active());
+
+    // t=2_010ms：同拍先投递新多包 P(3, ws=2) 首片、再投递被控端静屏 IdrAck(2)。
+    let p3 = make_wired_packets(3, 2, FrameKind::P, &[0x33; 200], 128);
+    assert_eq!(p3.len(), 2);
+    *now.lock().unwrap() = 2_010_000;
+    push_dgram(&mut handle, &p3[0]);
+    handle.deliver_reliable(&ControlMessage::IdrAck { frame_seq: 2 });
+    client
+        .tick(Duration::ZERO, t0)
+        .expect("p3 head + static ack2");
+
+    assert_eq!(client.idr_acks_received(), 1);
+    assert!(
+        !client.idr.is_active(),
+        "紧邻新鲜后继帧 P(3) 首片在途时，静屏尾帧 IdrAck(2) 必须直接闭环回 Idle 而非误进 AwaitFrame(2)"
+    );
+    assert!(
+        client.confirmed_static_tail.is_none(),
+        "已有新帧首片在途时不得误写 confirmed_static_tail"
+    );
+
+    // t=2_012ms：补齐 P(3) 尾片，推进至 t=2_500ms 确认零重试、零 DecoderNeedKeyframe 升级。
+    *now.lock().unwrap() = 2_012_000;
+    push_dgram(&mut handle, &p3[1]);
+    client.tick(Duration::ZERO, t0).expect("p3 tail");
+
+    for ts in [2_180_000u32, 2_350_000, 2_500_000] {
+        *now.lock().unwrap() = ts;
+        client.tick(Duration::ZERO, t0).expect("post close tick");
+    }
+    assert_eq!(client.idr_requests_sent(), 1);
+    assert_eq!(client.idr_requests_sent_by_reason()[0], 0);
+    client.close(ByeReason::Normal).expect("close");
 }

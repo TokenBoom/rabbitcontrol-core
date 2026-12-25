@@ -106,7 +106,7 @@ pub struct WatchdogFireBreakdown {
     pub input_overdue: u64,
     /// 非健康空闲的 `IdrController` 活跃态（未抑制 `InFlight`/`AwaitFrame`/`watchdog_unaccepted`）触发。
     pub idr_active: u64,
-    /// 参考链不健康（`decoder_need_keyframe` / 等关键帧 / 存在在途残帧 / 未连续结案）触发。
+    /// 参考链不健康（`decoder_need_keyframe` / 等关键帧 / 存在异常在途残帧（超期或被新帧越过）/ 未连续结案）触发。
     pub chain_unhealthy: u64,
 }
 
@@ -359,15 +359,18 @@ impl DeliveryTracker {
     }
 
     /// 检验是否已完整收到 `ack_seq` 本身，且若其后已有更新帧抢先抵达（如静屏尾帧 `IdrAck(N)` 晚于
-    /// 光标新 P 帧 `N+1` 抵达），中间所有帧严格连续无空洞、无在途残帧、无淘汰缺口。
+    /// 光标新 P 帧 `N+1` 抵达），中间所有帧严格连续无空洞、无异常在途残帧（超期或被新帧越过）、无淘汰缺口；
+    /// 若存在正在抵达的新鲜后继帧分片（`seq > last_complete` 且驻留 `<= PARTIAL_STALE_US`），
+    /// 同样校验其与 `last_complete` 之间 `wire_seq`/序号严格连续，杜绝整帧丢失空洞被误放行。
     ///
     /// 返回 `Some(ack_frame.is_idr)` 表示连续尾帧校验通过；`None` 表示未收到 `ack_seq` 或存在缺口。
     pub(crate) fn verify_contiguous_tail_from(
         &self,
         ack_seq: FrameSeq,
+        now_us: u32,
         allow_seq_fallback: bool,
     ) -> Option<bool> {
-        if !self.partials.is_empty() {
+        if self.has_unhealthy_in_flight(now_us) {
             return None;
         }
         let last = self.last_complete?;
@@ -390,7 +393,35 @@ impl DeliveryTracker {
                 return None;
             }
         }
+        if !self.partials_contiguous_after_last(allow_seq_fallback) {
+            return None;
+        }
         Some(ack_is_idr)
+    }
+
+    /// 校验在途新鲜残帧（`self.partials` 按 `seq` 升序）紧接 `last_complete` 且无整帧跳号空洞：
+    /// 均有 `wire_seq` 时要求 `cws == pws.wrapping_add(1) && p_seq > prev_seq`，
+    /// 否则仅在 `allow_seq_fallback` 下允许 `p_seq == prev_seq.wrapping_add(1)`。
+    /// `self.partials` 为空且 `last_complete` 存在时返回 `true`。
+    pub(crate) fn partials_contiguous_after_last(&self, allow_seq_fallback: bool) -> bool {
+        let Some(last) = self.last_complete else {
+            return false;
+        };
+        let mut prev_seq = last.seq.0;
+        let mut prev_ws = self.last_complete_wire_seq;
+        for (&p_seq, p) in &self.partials {
+            let contiguous = match (prev_ws, p.wire_seq) {
+                (Some(pws), Some(cws)) => cws == pws.wrapping_add(1) && p_seq > prev_seq,
+                _ if allow_seq_fallback => p_seq == prev_seq.wrapping_add(1),
+                _ => false,
+            };
+            if !contiguous {
+                return false;
+            }
+            prev_seq = p_seq;
+            prev_ws = p.wire_seq;
+        }
+        true
     }
 
     /// 查询指定 seq 是否已完整到达（ack 后到时的关联确认）。已滚出环形
@@ -432,6 +463,20 @@ impl DeliveryTracker {
     /// 当前在途残帧数（诊断；铁律 1 断言 ≤2 用）。
     pub fn in_flight(&self) -> usize {
         self.partials.len()
+    }
+
+    /// 当前在途残帧表是否存在异常残帧（供健康链判定、连续帧抑制与静屏尾帧确认使用）：
+    /// - 任意在途残帧驻留严格超过 [`PARTIAL_STALE_US`]（回绕安全，与 [`Self::gc`] / `FRAME_STALE_US` 对齐）；
+    /// - 或存在序号小于等于 `last_complete.seq` 的更老未完成残帧（说明新帧已越过旧残帧完成）。
+    ///
+    /// 仅含 `seq > last_complete.seq` 且驻留 `<= PARTIAL_STALE_US` 的新鲜在途多包帧返回 `false`，
+    /// 避免 500ms..2000ms 低帧静屏后新多包 P 帧首片刚抵达时瞬间把健康链误判为断链。
+    pub(crate) fn has_unhealthy_in_flight(&self, now_us: u32) -> bool {
+        let last_seq = self.last_complete.map(|f| f.seq.0);
+        self.partials.iter().any(|(&seq, p)| {
+            now_us.wrapping_sub(p.first_seen_us) > PARTIAL_STALE_US
+                || last_seq.is_some_and(|last| seq <= last)
+        })
     }
 }
 
