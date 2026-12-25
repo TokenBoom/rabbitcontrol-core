@@ -198,7 +198,7 @@ pub struct ClientSession {
     input_one_way_samples: Vec<u32>,
     /// `input_one_way_samples` 满容后的环形写入游标。
     input_one_way_cursor: usize,
-    /// 重组表深度峰值（铁律 1：恒 ≤ 2；每拍采样 tracker.in_flight()）。
+    /// 重组表深度峰值（铁律 1：默认 ≤ 2，≥90fps 桌面流 ≤ 3；每拍采样 tracker.in_flight()）。
     max_reassembly_depth: u32,
     /// 最近一拍的 NetStats 快照（停机后 transport 丢弃，报告取缓存）。
     net_stats_cache: rc_net::NetStats,
@@ -238,6 +238,8 @@ pub struct ClientSession {
     tracker: DeliveryTracker,
     /// T16：停滞看门狗（>500ms 无完整帧触发恢复）。
     watchdog: StallWatchdog,
+    /// 看门狗触发原因四桶累计计数（与 `watchdog.fires()` 严格守恒，跨管线重建单调不减）。
+    watchdog_fire_breakdown: crate::watchdog::WatchdogFireBreakdown,
     /// 健康连续低帧/静屏态的看门狗阈值（微秒，默认 [`DEFAULT_HEALTHY_IDLE_STALL_US`] = 2 s）。
     healthy_idle_stall_us: u32,
     /// 最近一段尚未获完整新帧回应的首条用户输入发送时刻（`now_us_u64()` 口径）。
@@ -583,6 +585,7 @@ impl ClientSession {
             fec_recovered_total: 0,
             tracker: DeliveryTracker::new(),
             watchdog: StallWatchdog::new(DEFAULT_STALL_US),
+            watchdog_fire_breakdown: crate::watchdog::WatchdogFireBreakdown::default(),
             healthy_idle_stall_us: DEFAULT_HEALTHY_IDLE_STALL_US,
             first_unanswered_input_tx_us: None,
             desktop_input_sent_this_tick: false,

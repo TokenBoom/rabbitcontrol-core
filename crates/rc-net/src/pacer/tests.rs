@@ -525,20 +525,77 @@ fn pacer_single_large_idr_exceeding_byte_cap_never_self_evicts() {
         .iter()
         .all(|pkt| MediaHeader::parse(&pkt.data).is_ok_and(|h| h.frame_seq == FrameSeq(22))));
 
-    // 超过 MAX_PACER_QUEUE_BYTES (512 KiB = 524_288 B -> 436*1200=523_200 B，第 437 包触发硬天花板自淘汰)
+    // 523.3 KiB（466×1,150 B，对应 509 KiB 净载 + 包头）与 822.1 KiB（732×1,150 B）单帧独占超大 HiDPI IDR：
+    // 在 60 Mbps 空队列下均零丢包完整入队并出队。
+    for (frame_id, pkts) in [(24u64, 466u16), (25u64, 732u16)] {
+        let mut big_idr = Pacer::new(60_000_000);
+        let payload_len = 1_150 - rc_proto::HEADER_LEN;
+        for idx in 0..pkts {
+            big_idr.enqueue(make_media_pkt_with_payload(
+                frame_id,
+                idx,
+                pkts,
+                true,
+                payload_len,
+            ));
+        }
+        assert_eq!(big_idr.dropped_frames(), 0);
+        assert_eq!(big_idr.abandoned_idr_frames(), 0);
+        assert_eq!(big_idr.dropped_packets(), 0);
+        assert_eq!(big_idr.queue.len(), usize::from(pkts));
+        assert_eq!(big_idr.queued_bytes(), usize::from(pkts) * 1_150);
+    }
+
+    // 8 Mbps 下先入队旧 P 帧再入队 601.5 KiB（522×1,180 B）超大 IDR：旧 P 帧被整帧淘汰、IDR 零丢包完整入队；
+    // 紧随的 P 帧命中 512 KiB 非 IDR 硬天花板被 AbandonIncoming 整帧放弃，不伤在途 IDR。
+    let mut mixed_big_idr = Pacer::new(8_000_000);
+    for idx in 0..30u16 {
+        mixed_big_idr.enqueue(make_media_pkt_with_payload(10, idx, 30, false, pkt_payload));
+    }
+    let big_payload_len = 1_180 - rc_proto::HEADER_LEN;
+    for idx in 0..522u16 {
+        mixed_big_idr.enqueue(make_media_pkt_with_payload(
+            11,
+            idx,
+            522,
+            true,
+            big_payload_len,
+        ));
+    }
+    assert_eq!(mixed_big_idr.abandoned_idr_frames(), 0);
+    assert_eq!(mixed_big_idr.dropped_frames(), 1);
+    assert_eq!(mixed_big_idr.dropped_packets(), 30);
+    assert_eq!(mixed_big_idr.queue.len(), 522);
+    assert_eq!(mixed_big_idr.queued_bytes(), 522 * 1_180);
+    for idx in 0..10u16 {
+        mixed_big_idr.enqueue(make_media_pkt_with_payload(12, idx, 10, false, pkt_payload));
+    }
+    assert_eq!(mixed_big_idr.abandoned_idr_frames(), 0);
+    assert_eq!(mixed_big_idr.dropped_frames(), 2);
+    assert_eq!(mixed_big_idr.dropped_packets(), 30 + 10);
+    assert!(mixed_big_idr
+        .queue
+        .iter()
+        .all(|pkt| MediaHeader::parse(&pkt.data).is_ok_and(|h| h.frame_seq == FrameSeq(11))));
+
+    // 超过 MAX_SINGLE_IDR_PACER_BYTES (1 MiB = 1_048_576 B -> 873*1200=1_047_600 B，第 874 包触及 1 MiB 自淘汰防 OOM)
     let mut huge_idr = Pacer::new(8_000_000);
-    for idx in 0..436u16 {
-        huge_idr.enqueue(make_media_pkt_with_payload(24, idx, 438, true, pkt_payload));
+    for idx in 0..873u16 {
+        huge_idr.enqueue(make_media_pkt_with_payload(24, idx, 875, true, pkt_payload));
     }
     assert_eq!(huge_idr.dropped_packets(), 0);
-    huge_idr.enqueue(make_media_pkt_with_payload(24, 436, 438, true, pkt_payload));
+    huge_idr.enqueue(make_media_pkt_with_payload(24, 873, 875, true, pkt_payload));
     assert!(huge_idr.is_empty());
     assert_eq!(huge_idr.queued_bytes(), 0);
     assert_eq!(huge_idr.queued_idr_bytes, 0);
-    assert_eq!(huge_idr.dropped_packets(), 437);
-    huge_idr.enqueue(make_media_pkt_with_payload(24, 437, 438, true, pkt_payload));
+    assert_eq!(huge_idr.abandoned_idr_frames(), 1);
+    assert_eq!(huge_idr.dropped_frames(), 1);
+    assert_eq!(huge_idr.dropped_packets(), 874);
+    huge_idr.enqueue(make_media_pkt_with_payload(24, 874, 875, true, pkt_payload));
     assert!(huge_idr.is_empty());
-    assert_eq!(huge_idr.dropped_packets(), 438);
+    assert_eq!(huge_idr.abandoned_idr_frames(), 1);
+    assert_eq!(huge_idr.dropped_frames(), 1);
+    assert_eq!(huge_idr.dropped_packets(), 875);
 
     // 5) 回归测试（#103）：在途 IDR（300 KB，250×1200 B）叠加动态余量 192 KiB（196_608 B）后有效上限 496_608 B，
     //    随后入队 216 KB P 帧（180×1200 B）：前 163 包先入队（495_600 B），第 164 包触及有效字节上限时，

@@ -109,6 +109,8 @@ pub struct HostPipeline {
     clock: Option<Arc<dyn Fn() -> u32 + Send + Sync>>,
     /// 下一帧应编成 IDR（丢帧恢复 / 控制端请求）。粘住直到提交或在途失败重试。
     pending_idr: bool,
+    /// 当前 `pending_idr` 是否**仅**由控制端 `WatchdogStall` 触发（任何强制请求或管线内部重建/丢帧/错误均清为 `false`）。
+    pending_idr_watchdog_only: bool,
     /// 当前正在流水线编码中的 IDR 帧序号（防止 2/3-deep 流水线在等待编码结果期间对后续帧重复 force_idr）。
     idr_in_flight: Option<rc_types::FrameSeq>,
     /// 是否还没编出过任何帧（首帧强制 IDR）。
@@ -397,6 +399,7 @@ impl HostPipeline {
             passthrough_drop_until_idr: pre_encoded_passthrough,
             clock: None,
             pending_idr: false,
+            pending_idr_watchdog_only: false,
             idr_in_flight: None,
             no_idr_yet: true,
             fec_sender: FecSender::new(FecConfig::default()),
@@ -527,7 +530,7 @@ impl HostPipeline {
                         self.enc_done_dropped_post = self.enc_done_dropped_post.saturating_add(1);
                         if self.idr_in_flight == Some(seq) {
                             self.idr_in_flight = None;
-                            self.pending_idr = true;
+                            self.arm_mandatory_idr();
                         }
                         if self.pre_encoded_passthrough {
                             self.enter_passthrough_drop_until_idr(true);
@@ -540,7 +543,7 @@ impl HostPipeline {
                     if self.idr_in_flight == Some(seq) {
                         self.idr_in_flight = None;
                         if !frame.is_keyframe {
-                            self.pending_idr = true;
+                            self.arm_mandatory_idr();
                         }
                     }
                     self.consecutive_encode_overloads = 0;
@@ -548,6 +551,7 @@ impl HostPipeline {
                         if frame.is_keyframe {
                             self.passthrough_drop_until_idr = false;
                             self.pending_idr = false;
+                            self.pending_idr_watchdog_only = false;
                             self.idr_in_flight = None;
                         } else if self.passthrough_drop_until_idr {
                             // 预编码透传参考链尚未经真 IDR 重建：绝不分配 wire_seq、绝不发往控制端，
@@ -614,7 +618,7 @@ impl HostPipeline {
                     self.sched.on_encoded(seq, now_us);
                     if self.idr_in_flight == Some(seq) {
                         self.idr_in_flight = None;
-                        self.pending_idr = true;
+                        self.arm_mandatory_idr();
                     }
                     if self.pre_encoded_passthrough {
                         self.enter_passthrough_drop_until_idr(true);
@@ -702,7 +706,7 @@ impl HostPipeline {
                     self.rebuild_retry_at = None;
                     if self.pre_encoded_passthrough {
                         self.passthrough_drop_until_idr = true;
-                        self.pending_idr = true;
+                        self.arm_mandatory_idr();
                     }
                     if reason.is_recoverable() {
                         if self.cap_cmd.try_send(CapCmd::Rebuild).is_err() {
@@ -737,7 +741,7 @@ impl HostPipeline {
                             .map_or(1, |(g, _)| g.wrapping_add(1).max(1));
                         self.live_capture_resolution = Some((next_gen, live_res));
                     }
-                    self.pending_idr = true;
+                    self.arm_mandatory_idr();
                     if self.pre_encoded_passthrough {
                         self.enter_passthrough_drop_until_idr(true);
                     }
@@ -780,10 +784,61 @@ impl HostPipeline {
         })
     }
 
-    /// 控制端请求关键帧（经会话层转发）。
+    fn arm_mandatory_idr(&mut self) {
+        self.pending_idr = true;
+        self.pending_idr_watchdog_only = false;
+    }
+
+    /// 控制端请求关键帧（强制恢复路径：经会话层转发，绝不可被静屏看门狗抑制误撤销）。
     pub fn request_idr(&mut self) {
+        self.arm_mandatory_idr();
+        self.notify_passthrough_request_idr();
+    }
+
+    /// 控制端仅因 `WatchdogStall` 触发的保守关键帧请求：
+    /// - 若已有 IDR 在途编码（`idr_in_flight.is_some()`），幂等返回不叠加第二张 `pending_idr`；
+    /// - 仅当此前无挂起 IDR、非首帧且非透传断链期时标记 `pending_idr_watchdog_only = true`，
+    ///   使后续静屏合法抑制（`sup=1`）可精准撤销；若此前已存在强制 IDR 挂起，则保持强制态不变。
+    pub fn request_idr_watchdog(&mut self) {
+        if self.idr_in_flight.is_some() {
+            return;
+        }
+        if !self.pending_idr && !self.no_idr_yet && !self.passthrough_drop_until_idr {
+            self.pending_idr_watchdog_only = true;
+        }
         self.pending_idr = true;
         self.notify_passthrough_request_idr();
+    }
+
+    /// 是否存在强制关键帧待编或在途（首帧、透传断链期、在途 IDR 或非纯 `WatchdogStall` 挂起），
+    /// 为 `true` 时会话层严禁走静屏看门狗抑制回发旧尾帧 `IdrAck`。
+    pub fn has_mandatory_idr_pending(&self) -> bool {
+        self.no_idr_yet
+            || self.passthrough_drop_until_idr
+            || self.idr_in_flight.is_some()
+            || (self.pending_idr && !self.pending_idr_watchdog_only)
+    }
+
+    /// 静屏合法抑制（`sup=1`）命中时精准撤销**仅由 `WatchdogStall` 挂起**的 `pending_idr`：
+    /// - 凡首帧、透传断链期、非纯 watchdog 强制请求或透传在途 IDR（保护 `enc_idr_pending`），均拒绝撤销返回 `false`；
+    /// - 仅当可安全撤销时清空 `pending_idr`（透传模式同步清 `enc_idr_pending`）并返回 `true`。
+    pub fn cancel_watchdog_pending_idr(&mut self) -> bool {
+        if self.no_idr_yet
+            || self.passthrough_drop_until_idr
+            || !self.pending_idr
+            || !self.pending_idr_watchdog_only
+        {
+            return false;
+        }
+        if self.pre_encoded_passthrough && self.idr_in_flight.is_some() {
+            return false;
+        }
+        self.pending_idr = false;
+        self.pending_idr_watchdog_only = false;
+        if self.pre_encoded_passthrough {
+            self.enc_idr_pending.store(false, Ordering::Release);
+        }
+        true
     }
 
     /// 底层编码器是否为预编码透传模式（供会话层在下游 Pacer 整帧淘汰非 IDR 帧时联动参考链恢复）。
@@ -823,10 +878,11 @@ impl HostPipeline {
     fn enter_passthrough_drop_until_idr(&mut self, request_idr_now: bool) {
         self.passthrough_drop_until_idr = true;
         if request_idr_now {
-            self.pending_idr = true;
+            self.arm_mandatory_idr();
             self.notify_passthrough_request_idr();
         } else {
             self.pending_idr = false;
+            self.pending_idr_watchdog_only = false;
         }
     }
 
@@ -1236,7 +1292,7 @@ impl HostPipeline {
                 ..
             }
         ) {
-            self.pending_idr = true;
+            self.arm_mandatory_idr();
         }
 
         match decision {
@@ -1283,6 +1339,7 @@ impl HostPipeline {
                 } else if submit_idr {
                     self.idr_in_flight = Some(seq);
                     self.pending_idr = false;
+                    self.pending_idr_watchdog_only = false;
                 }
                 Ok(None) // 本帧的数据报在完成时（后续 tick）产出
             }
@@ -1342,5 +1399,7 @@ pub fn datagram_header(buf: &[u8]) -> Result<MediaHeader> {
     Ok(h)
 }
 
+#[cfg(test)]
+mod cancel_pending_idr_tests;
 #[cfg(test)]
 mod tests;

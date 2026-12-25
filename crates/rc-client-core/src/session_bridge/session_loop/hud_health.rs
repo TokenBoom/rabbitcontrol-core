@@ -60,6 +60,7 @@ impl SessionLoopState<'_> {
                         idr_req_by_reason: self.client.idr_requests_sent_by_reason(),
                         idr_retries: self.client.idr_retries(),
                         watchdog_fires: self.client.watchdog_fires(),
+                        watchdog_fires_by_cause: self.client.watchdog_fire_breakdown().as_array(),
                         hud_fps: snap.fps as f32,
                         hud_bitrate_kbps: snap.bitrate_kbps.round().max(0.0) as u32,
                         hud_loss_rate: (snap.loss_pct / 100.0) as f32,

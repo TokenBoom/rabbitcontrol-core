@@ -95,7 +95,7 @@ impl ClientSession {
                 }
             }
         }
-        let before = self.tracker.last_complete().map(|f| (f.seq, f.at_us));
+        let completed_before = self.tracker.completed_total();
         self.tracker.observe(&data, now)?;
         let fec_enabled = !self
             .transport
@@ -109,9 +109,8 @@ impl ClientSession {
         let new_delivered_idr = pipeline.highest_delivered_is_idr();
         report.datagrams_pushed += 1;
         report.busy = true;
-        let after = self.tracker.last_complete();
         let mut frame_completed = false;
-        if after.map(|f| (f.seq, f.at_us)) != before {
+        if self.tracker.completed_total() != completed_before {
             self.watchdog.on_frame_complete(now);
             self.confirmed_static_tail = None;
             frame_completed = true;
@@ -223,14 +222,15 @@ impl ClientSession {
                 .pipeline
                 .as_ref()
                 .is_some_and(rc_pipeline::ControllerPipeline::is_waiting_for_keyframe);
-            let healthy_chain = !decoder_need_keyframe
+            let chain_intact = !decoder_need_keyframe
                 && !waiting_kf
-                && self.idr.is_completely_idle()
                 && self.tracker.in_flight() == 0
                 && self
                     .tracker
                     .last_complete()
                     .is_some_and(|f| self.tracker.retired_through(f.seq));
+            let idr_idle_healthy = self.idr.is_healthy_for_idle_stall();
+            let healthy_chain = chain_intact && idr_idle_healthy;
             let now_u64 = self.now_us_u64();
             let input_awaiting_overdue = self.first_unanswered_input_tx_us.is_some_and(|t_in| {
                 self.elapsed_since_us(t_in, now_u64) >= u64::from(crate::watchdog::DEFAULT_STALL_US)
@@ -243,6 +243,21 @@ impl ClientSession {
             };
             let (auto_watchdog_baseline, healthy_watchdog_base) =
                 if self.watchdog.poll_with_threshold(now, eff_stall_us) {
+                    if healthy_chain && !input_awaiting_overdue {
+                        self.watchdog_fire_breakdown.healthy_2s =
+                            self.watchdog_fire_breakdown.healthy_2s.saturating_add(1);
+                    } else if !chain_intact {
+                        self.watchdog_fire_breakdown.chain_unhealthy = self
+                            .watchdog_fire_breakdown
+                            .chain_unhealthy
+                            .saturating_add(1);
+                    } else if !idr_idle_healthy {
+                        self.watchdog_fire_breakdown.idr_active =
+                            self.watchdog_fire_breakdown.idr_active.saturating_add(1);
+                    } else {
+                        self.watchdog_fire_breakdown.input_overdue =
+                            self.watchdog_fire_breakdown.input_overdue.saturating_add(1);
+                    }
                     if input_awaiting_overdue {
                         self.first_unanswered_input_tx_us = None;
                     }
@@ -445,6 +460,10 @@ impl ClientSession {
         if let Some(ref mut pipe) = self.pipeline {
             pipe.update_stream_fps(fps);
         }
+        if fps > 0 {
+            self.tracker
+                .set_max_partials(crate::watchdog::desktop_tracker_max_partials_for_fps(fps));
+        }
     }
 
     /// 在不断开会话的前提下原地替换控制端渲染/解码管线（仅 [`SessionState::Streaming`] 允许）。
@@ -468,12 +487,15 @@ impl ClientSession {
                 .prev_pipelines_displayed
                 .saturating_add(old_p.displayed());
         }
+        let fps = pipeline.config().fps;
         pipeline.set_clock(Arc::clone(&self.clock));
         pipeline.set_recoverable_decode_errors(self.recoverable_decode_errors);
         self.pipeline = Some(pipeline);
         self.pipeline_generation += 1;
         self.last_displayed = 0;
-        self.tracker = DeliveryTracker::new();
+        self.tracker = DeliveryTracker::with_max_partials(
+            crate::watchdog::desktop_tracker_max_partials_for_fps(fps),
+        );
         self.confirmed_static_tail = None;
         self.first_unanswered_input_tx_us = None;
         self.reset_idr_controller();
@@ -962,7 +984,12 @@ impl ClientSession {
         self.watchdog.fires()
     }
 
-    /// 重组表深度峰值（铁律 1：恒 ≤ 2；每拍采样 tracker 在途数）。
+    /// 停滞看门狗触发原因四桶累计计数（与 [`Self::watchdog_fires`] 严格守恒）。
+    pub fn watchdog_fire_breakdown(&self) -> crate::watchdog::WatchdogFireBreakdown {
+        self.watchdog_fire_breakdown
+    }
+
+    /// 重组表深度峰值（铁律 1：默认 ≤ 2，≥90fps 桌面流 ≤ 3；每拍采样 tracker 在途数）。
     pub fn max_reassembly_depth(&self) -> u32 {
         self.max_reassembly_depth
     }

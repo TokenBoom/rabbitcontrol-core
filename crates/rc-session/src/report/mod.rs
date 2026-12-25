@@ -467,7 +467,7 @@ impl SessionReport {
             displayed_fps_min: f64::from(cfg.fps) * 0.9,
             input_one_way_margin_ms: 5.0,
             reconnect_recovery_ms_max: 500.0,
-            max_queue_depth: 2,
+            max_queue_depth: if cfg.fps >= 90 { 3 } else { 2 },
             passed: false,
             failures: Vec::new(),
         };

@@ -6,6 +6,7 @@ mod media_and_watchdog;
 mod passthrough_pacer_drop;
 mod pending_stream_bounds;
 mod reconnect_and_resume;
+mod watchdog_suppress_cancel;
 
 pub(super) use super::handshake::clamp_params_with_aspect;
 pub(super) use super::*;

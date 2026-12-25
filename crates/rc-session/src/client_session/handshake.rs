@@ -393,6 +393,10 @@ impl ClientSession {
 
         self.pipeline = Some(pipeline);
         self.negotiated = Some(granted);
+        self.tracker
+            .set_max_partials(crate::watchdog::desktop_tracker_max_partials_for_fps(
+                granted.fps,
+            ));
         self.manual_bitrate_cap = None;
         self.peer_supports_pixel_scroll = supports_pixel_scroll;
         self.peer_supports_controller_meta = supports_controller_meta;

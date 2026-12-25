@@ -617,6 +617,13 @@ impl HostSession {
                         .pipeline
                         .as_ref()
                         .is_some_and(rc_pipeline::HostPipeline::is_waiting_passthrough_idr)
+                    && !self
+                        .pipeline
+                        .as_ref()
+                        .is_some_and(rc_pipeline::HostPipeline::has_mandatory_idr_pending)
+                    && !(self.deferred_idr_request
+                        && self.deferred_idr_reason
+                            != Some(crate::proto::IdrReason::WatchdogStall))
                     && self.last_frame_sent_at.is_some_and(|last_sent| {
                         self.elapsed_since_us(last_sent, now_u64)
                             >= u64::from(STATIC_WATCHDOG_SUPPRESS_US)
@@ -658,10 +665,23 @@ impl HostSession {
                                 self.idr_requests_armed_total.saturating_add(1);
                         }
                         if let Some(p) = self.pipeline.as_mut() {
-                            p.request_idr();
+                            if reason == crate::proto::IdrReason::WatchdogStall {
+                                p.request_idr_watchdog();
+                            } else {
+                                p.request_idr();
+                            }
                         }
                     }
                 } else {
+                    if let Some(p) = self.pipeline.as_mut() {
+                        let _ = p.cancel_watchdog_pending_idr();
+                    }
+                    if self.deferred_idr_request
+                        && self.deferred_idr_reason == Some(crate::proto::IdrReason::WatchdogStall)
+                    {
+                        self.deferred_idr_request = false;
+                        self.deferred_idr_reason = None;
+                    }
                     self.idr_requests_suppressed_static_total =
                         self.idr_requests_suppressed_static_total.saturating_add(1);
                     if let Some(last_seq) = self.last_sent_frame_seq {

@@ -672,6 +672,8 @@ pub struct ClientDebugSample<'a> {
     pub idr_retries: u64,
     /// 累计停滞看门狗触发次数。
     pub watchdog_fires: u64,
+    /// 按原因分桶的累计看门狗触发次数（`[healthy_2s, input_overdue, idr_active, chain_unhealthy]`）。
+    pub watchdog_fires_by_cause: [u64; 4],
     /// 当前 HUD FPS 读数。
     pub hud_fps: f32,
     /// 当前 HUD 接收码率（kbps）。
@@ -704,6 +706,7 @@ pub struct ClientDebugTracker {
     prev_idr_req_by_reason: [u64; 3],
     prev_idr_retries: u64,
     prev_watchdog_fires: u64,
+    prev_watchdog_fires_by_cause: [u64; 4],
 }
 
 impl ClientDebugTracker {
@@ -721,6 +724,7 @@ impl ClientDebugTracker {
         self.prev_idr_req_by_reason = [0; 3];
         self.prev_idr_retries = 0;
         self.prev_watchdog_fires = 0;
+        self.prev_watchdog_fires_by_cause = [0; 4];
     }
 
     /// 检查是否到达 1 秒输出窗口；未开启或未到期时立即返回 `false`。
@@ -743,6 +747,7 @@ impl ClientDebugTracker {
             self.prev_idr_req_by_reason = sample.idr_req_by_reason;
             self.prev_idr_retries = sample.idr_retries;
             self.prev_watchdog_fires = sample.watchdog_fires;
+            self.prev_watchdog_fires_by_cause = sample.watchdog_fires_by_cause;
             return None;
         };
 
@@ -766,6 +771,22 @@ impl ClientDebugTracker {
             counter_delta(sample.idr_req_by_reason[2], self.prev_idr_req_by_reason[2]);
         let d_idr_ret = counter_delta(sample.idr_retries, self.prev_idr_retries);
         let d_wd = counter_delta(sample.watchdog_fires, self.prev_watchdog_fires);
+        let d_wd_2s = counter_delta(
+            sample.watchdog_fires_by_cause[0],
+            self.prev_watchdog_fires_by_cause[0],
+        );
+        let d_wd_inp = counter_delta(
+            sample.watchdog_fires_by_cause[1],
+            self.prev_watchdog_fires_by_cause[1],
+        );
+        let d_wd_idr = counter_delta(
+            sample.watchdog_fires_by_cause[2],
+            self.prev_watchdog_fires_by_cause[2],
+        );
+        let d_wd_unh = counter_delta(
+            sample.watchdog_fires_by_cause[3],
+            self.prev_watchdog_fires_by_cause[3],
+        );
         let d_chain_drop = counter_delta(
             sample.pipe.chain_broken_dropped_p,
             pp.chain_broken_dropped_p,
@@ -793,10 +814,11 @@ impl ClientDebugTracker {
         self.prev_idr_req_by_reason = sample.idr_req_by_reason;
         self.prev_idr_retries = sample.idr_retries;
         self.prev_watchdog_fires = sample.watchdog_fires;
+        self.prev_watchdog_fires_by_cause = sample.watchdog_fires_by_cause;
 
         let rx_mbps = (d_bytes as f64) * 8.0 / (dt_ms as f64 * 1000.0);
         let line = format!(
-            "{} [1S CLIENT] dt={}ms path={} res={}x{}@{} hud_fps={:.0} disp={} m_pres={} m_sup={} m_nodraw={} rx_mbps={:.2} hud_mbps={:.2} arr={} nk_part={} nk_hole={}({}f) hud_loss={:.2}% fec={} ev_cap={} ev_stale={} late_ev={} broken_ms={} broken_p={} q_drop={} idr_req={}(d={},w={},r={},ret={},wd={}) idr_rx={} err={} rtt={:.1}ms frm={:.1}ms bwe={}k",
+            "{} [1S CLIENT] dt={}ms path={} res={}x{}@{} hud_fps={:.0} disp={} m_pres={} m_sup={} m_nodraw={} rx_mbps={:.2} hud_mbps={:.2} arr={} nk_part={} nk_hole={}({}f) hud_loss={:.2}% fec={} ev_cap={} ev_stale={} late_ev={} broken_ms={} broken_p={} q_drop={} idr_req={}(d={},w={},r={},ret={},wd={}) idr_rx={} err={} rtt={:.1}ms frm={:.1}ms bwe={}k wd_src=2s:{},inp:{},idr:{},unh:{}",
             format_wall_clock_now(),
             dt_ms,
             sample.path_label,
@@ -833,6 +855,10 @@ impl ClientDebugTracker {
             sample.rtt_ms,
             sample.frm_p50_ms,
             sample.bwe_target_bps / 1000,
+            d_wd_2s,
+            d_wd_inp,
+            d_wd_idr,
+            d_wd_unh,
         );
         enqueue_line(DebugLogRole::Client, line.clone());
         Some(line)

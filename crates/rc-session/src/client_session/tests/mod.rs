@@ -2,6 +2,7 @@ mod auth_and_observations;
 mod error_handling_and_input_ack;
 mod handshake_and_reconnect;
 mod watchdog_and_capabilities;
+mod watchdog_p0_regressions;
 
 pub(super) use super::*;
 pub(super) use crate::proto::{HostFlags, PROTOCOL_VERSION};

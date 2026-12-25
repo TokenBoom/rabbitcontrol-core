@@ -156,8 +156,11 @@ const MAX_STEADY_PACER_QUEUE_BYTES: usize = 384 * 1024;
 /// 保障 220–300 KiB HiDPI 120fps IDR 排空（~40ms，期间约 4–5 帧 P 帧）完整入队不引发断链重传，IDR 排空后立即恢复稳态 40ms 上限。
 const MIN_IDR_HEADROOM_BYTES: usize = 64 * 1024;
 const MAX_IDR_HEADROOM_BYTES: usize = 192 * 1024;
-/// pacer 绝对硬天花板（512 KiB，保护超大单帧 HiDPI IDR 完整入队且防 OOM）。
+/// pacer 多帧/非 IDR 绝对硬天花板（512 KiB，保护常规多帧并发与 P 帧排队延迟上限）。
 const MAX_PACER_QUEUE_BYTES: usize = 512 * 1024;
+/// 单帧独占超大 HiDPI IDR 独立硬天花板（1 MiB）：仅当队内全为当前入站同一 IDR 帧时生效，
+/// 覆盖 3K/4K/5K 复杂 IDR + 24 B 包头 + 15% FEC，避免无拥塞时在 512 KiB 处原地自毁，同时保留防 OOM 红线。
+const MAX_SINGLE_IDR_PACER_BYTES: usize = 1024 * 1024;
 
 /// 两个媒体包是否属于同一流的同一 `frame_seq`（非媒体包 `None` 互不视作同帧）。
 fn is_same_media_frame(
@@ -656,11 +659,21 @@ impl Pacer {
         let max_bytes = self.max_queued_bytes();
         while !self.queue.is_empty() {
             let effective_cap = self.effective_byte_cap(max_bytes, incoming_is_idr);
+            let projected_bytes = self.queued_bytes.saturating_add(incoming_len);
+            let hard_byte_cap = if max_bytes.is_some()
+                && projected_bytes > MAX_PACER_QUEUE_BYTES
+                && incoming_is_idr
+                && incoming_seq.is_some()
+                && self.queue.iter().all(|q| {
+                    is_same_media_frame(q.layer_id, q.frame_seq, incoming_layer, incoming_seq)
+                }) {
+                MAX_SINGLE_IDR_PACER_BYTES
+            } else {
+                MAX_PACER_QUEUE_BYTES
+            };
             let hard_cap_hit = self.queue.len() >= MAX_PACER_QUEUE_PACKETS
-                || (max_bytes.is_some()
-                    && self.queued_bytes.saturating_add(incoming_len) > MAX_PACER_QUEUE_BYTES);
-            let byte_cap_hit = effective_cap
-                .is_some_and(|cap| self.queued_bytes.saturating_add(incoming_len) > cap);
+                || (max_bytes.is_some() && projected_bytes > hard_byte_cap);
+            let byte_cap_hit = effective_cap.is_some_and(|cap| projected_bytes > cap);
             if !hard_cap_hit && !byte_cap_hit {
                 break;
             }

@@ -216,6 +216,7 @@ impl HostSession {
             ws.last_idr_sent_at = None;
             ws.tx_drain_pending = false;
             ws.deferred_idr_request = false;
+            ws.deferred_idr_watchdog_only = false;
             ws.staggered_idr_at_us = None;
         }
         if self.window_streams.is_empty() {
@@ -557,6 +558,7 @@ impl HostSession {
                 ws.last_idr_sent_at = None;
                 ws.tx_drain_pending = false;
                 ws.deferred_idr_request = false;
+                ws.deferred_idr_watchdog_only = false;
                 ws.staggered_idr_at_us = None;
             }
             if self.window_streams.is_empty() {
@@ -689,6 +691,7 @@ impl HostSession {
             ws.last_idr_sent_at = None;
             ws.tx_drain_pending = false;
             ws.deferred_idr_request = false;
+            ws.deferred_idr_watchdog_only = false;
             ws.staggered_idr_at_us = None;
         }
         if self.window_streams.is_empty() {

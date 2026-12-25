@@ -277,11 +277,49 @@ fn session_gate_fails_each_threshold() {
         r.gate.failures
     );
 
-    // 队列深度 > 2。
+    // 队列深度 > 2（60fps 默认上限 = 2）。
     let mut obs = healthy_obs();
     obs.max_reassembly_depth = 3;
     let r = SessionReport::from_observations(&cfg_snapshot(), &obs);
     assert!(r.gate.failures.iter().any(|f| f.contains("queue depth")));
+
+    // 120fps（>=90fps 按铁律 1 分档上限 = 3）：深度 3 通过，深度 4 失败。
+    let mut cfg120 = cfg_snapshot();
+    cfg120.fps = 120;
+    let mut obs120 = healthy_obs();
+    obs120.frames.extend((60..120).map(|i| {
+        let t = i * 8_333;
+        let mut f = healthy_obs().frames[0];
+        f.seq = rc_types::FrameSeq(i as u64 + 1);
+        f.captured_us = t;
+        f.encode_done_us = t + 3_000;
+        f.received_us = Some(t + 500);
+        f.decoded_us = Some(t + 3_500);
+        f
+    }));
+    obs120.max_reassembly_depth = 3;
+    let r120_ok = SessionReport::from_observations(&cfg120, &obs120);
+    assert_eq!(r120_ok.gate.max_queue_depth, 3);
+    assert!(
+        !r120_ok
+            .gate
+            .failures
+            .iter()
+            .any(|f| f.contains("queue depth")),
+        "120fps 下深度 3 不应触发 queue depth 失败：{:?}",
+        r120_ok.gate.failures
+    );
+    obs120.max_reassembly_depth = 4;
+    let r120_fail = SessionReport::from_observations(&cfg120, &obs120);
+    assert!(
+        r120_fail
+            .gate
+            .failures
+            .iter()
+            .any(|f| f.contains("queue depth")),
+        "120fps 下深度 4 必须触发 queue depth 失败：{:?}",
+        r120_fail.gate.failures
+    );
 }
 
 /// 输入门槛：样本 p50 = rtt/2+4.9ms 通过、+5.1ms 失败；

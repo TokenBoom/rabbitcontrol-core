@@ -590,3 +590,145 @@ fn idr_controller_suppresses_inflight_watchdog_retries_only_on_strictly_contiguo
     ));
     assert!(c3.is_active());
 }
+
+/// R2.2 回归：零丢包乱序完成（多包 IDR `seq=2` 先收前 2 片 → 单包 P `seq=3` 完整 → `seq=2` 尾片完成）
+/// 严禁倒退覆写 `last_complete`，`completed` 保持按 `seq` 升序且 `first_idr_since` 严格取最早 `at_us`。
+#[test]
+fn tracker_out_of_order_completion_never_regresses_last_complete_and_preserves_order() {
+    let mut t = DeliveryTracker::new();
+    let idr2 = frame_packets(2, FrameKind::Idr, &[0x11; 300], 128);
+    assert_eq!(idr2.len(), 3);
+    let p3 = frame_packets(3, FrameKind::P, &[0x22; 64], 128);
+    assert_eq!(p3.len(), 1);
+
+    t.observe(&idr2[0], 1_000).unwrap();
+    t.observe(&idr2[1], 1_010).unwrap();
+    t.observe(&p3[0], 1_020).unwrap();
+    assert_eq!(t.last_complete().unwrap().seq, FrameSeq(3));
+    assert_eq!(t.completed_total(), 1);
+
+    // 迟到尾片完成 seq=2：completed_total 递增、last_complete 保持 seq=3、retired_through(3) 仍为 true。
+    t.observe(&idr2[2], 1_030).unwrap();
+    assert_eq!(t.completed_total(), 2);
+    assert_eq!(t.last_complete().unwrap().seq, FrameSeq(3));
+    assert!(t.retired_through(FrameSeq(3)));
+    assert!(t.completed(FrameSeq(2)).is_some());
+    assert_eq!(t.verify_contiguous_tail_from(FrameSeq(2), true), Some(true));
+
+    // 双 IDR 乱序完成对照：seq=5 在 t=100 完成、seq=4 在 t=200 完成 → first_idr_since(50) 取最早 at_us=100。
+    let mut t2 = DeliveryTracker::new();
+    let idr4 = frame_packets(4, FrameKind::Idr, &[0x44; 300], 128);
+    let idr5 = frame_packets(5, FrameKind::Idr, &[0x55; 64], 128);
+    t2.observe(&idr4[0], 90).unwrap();
+    t2.observe(&idr4[1], 95).unwrap();
+    t2.observe(&idr5[0], 100).unwrap();
+    t2.observe(&idr4[2], 200).unwrap();
+    let first = t2.first_idr_since(50).expect("idr since 50");
+    assert_eq!(first.seq, FrameSeq(5));
+    assert_eq!(first.at_us, 100);
+
+    // 真丢包对照：seq=4 首片入在途后超时被 gc() 淘汰，highest_retired=4 > last_complete=3 → retired_through(3)==false。
+    let p4 = frame_packets(4, FrameKind::P, &[0x33; 300], 128);
+    t.observe(&p4[0], 2_000).unwrap();
+    t.gc(2_000 + PARTIAL_STALE_US + 1);
+    assert!(!t.retired_through(FrameSeq(3)));
+}
+
+/// R2.3 回归：`with_max_partials(3)` 支持 120fps 3 帧并发在途零淘汰，`set_max_partials(2)` 立即缩回 2。
+#[test]
+fn tracker_max_partials_3_allows_three_concurrent_frames_and_shrinks_back_to_2() {
+    let mut t = DeliveryTracker::with_max_partials(desktop_tracker_max_partials_for_fps(120));
+    let f100 = frame_packets(100, FrameKind::Idr, &[0xaa; 300], 128);
+    let f101 = frame_packets(101, FrameKind::P, &[0xbb; 300], 128);
+    let f102 = frame_packets(102, FrameKind::P, &[0xcc; 300], 128);
+
+    // 3 帧首片交错入在途，零淘汰。
+    t.observe(&f100[0], 100).unwrap();
+    t.observe(&f101[0], 110).unwrap();
+    t.observe(&f102[0], 120).unwrap();
+    assert_eq!(t.in_flight(), 3);
+
+    // 补齐全部尾片：3 帧全部完整、历史连续。
+    for idx in 1..3 {
+        t.observe(&f100[idx], 130 + idx as u32).unwrap();
+        t.observe(&f101[idx], 140 + idx as u32).unwrap();
+        t.observe(&f102[idx], 150 + idx as u32).unwrap();
+    }
+    assert_eq!(t.in_flight(), 0);
+    assert!(t.completed(FrameSeq(100)).is_some());
+    assert!(t.completed(FrameSeq(101)).is_some());
+    assert!(t.completed(FrameSeq(102)).is_some());
+    assert_eq!(
+        t.verify_contiguous_tail_from(FrameSeq(100), true),
+        Some(true)
+    );
+
+    // 降档回 60fps（max_partials = 2）时，3 帧并发立即淘汰最旧帧。
+    let f200 = frame_packets(200, FrameKind::P, &[0x11; 300], 128);
+    let f201 = frame_packets(201, FrameKind::P, &[0x22; 300], 128);
+    let f202 = frame_packets(202, FrameKind::P, &[0x33; 300], 128);
+    t.observe(&f200[0], 200).unwrap();
+    t.observe(&f201[0], 210).unwrap();
+    t.observe(&f202[0], 220).unwrap();
+    assert_eq!(t.in_flight(), 3);
+    t.set_max_partials(desktop_tracker_max_partials_for_fps(60));
+    assert_eq!(t.in_flight(), 2);
+}
+
+/// R2.4 回归：`is_healthy_for_idle_stall` 认可静默 `InFlight`、拒绝 `watchdog_unaccepted`；
+/// 静默期内收到新 `request(WatchdogStall)` 必须立即解除静默并由 `poll` 放行重试（绝不吞掉触发）。
+#[test]
+fn idr_controller_suppressed_inflight_healthy_and_unsuppresses_on_new_request() {
+    let mut c = IdrController::new(IdrControllerConfig::default());
+    assert!(c.is_healthy_for_idle_stall());
+
+    c.request(IdrReason::WatchdogStall, 2_000_000);
+    let sent1 = c.poll(2_000_000, 10_000).expect("attempt 1");
+    assert_eq!(sent1.attempt, 1);
+    assert!(!c.is_healthy_for_idle_stall(), "未获连续 P 帧证实前非健康");
+
+    c.arm_watchdog_healthy_base(Some((FrameSeq(10), Some(10))));
+    assert!(c.suppress_watchdog_retries_on_contiguous_frame(
+        DeliveredFrame {
+            seq: FrameSeq(11),
+            is_idr: false,
+            at_us: 2_010_000,
+        },
+        Some(11),
+        false,
+    ));
+    assert!(
+        c.is_healthy_for_idle_stall(),
+        "静默等 ACK 期应沿用健康 2s 静屏阈值"
+    );
+
+    // 若首次请求被传输拒收（watchdog_unaccepted = true），严禁判健康。
+    let mut c_unacc = IdrController::new(IdrControllerConfig::default());
+    c_unacc.request(IdrReason::WatchdogStall, 0);
+    let _ = c_unacc.poll(0, 10_000).unwrap();
+    c_unacc.block_first_watchdog(Some(FrameSeq(10)), 1);
+    c_unacc.arm_watchdog_healthy_base(Some((FrameSeq(10), Some(10))));
+    let _ = c_unacc.suppress_watchdog_retries_on_contiguous_frame(
+        DeliveredFrame {
+            seq: FrameSeq(11),
+            is_idr: false,
+            at_us: 10_000,
+        },
+        Some(11),
+        false,
+    );
+    assert!(
+        !c_unacc.is_healthy_for_idle_stall(),
+        "watchdog_unaccepted == true 绝不可判健康空闲"
+    );
+
+    // 静默期内（t=2_530_000，elapsed=530ms <= 1s）收到新 WatchdogStall（如点击 500ms 未回应）：
+    // 必须立刻解除静默并在同拍 poll() 放行第 2 次重试。
+    c.request(IdrReason::WatchdogStall, 2_530_000);
+    assert!(!c.is_healthy_for_idle_stall());
+    let sent2 = c
+        .poll(2_530_000, 10_000)
+        .expect("静默期内新触发必须立刻放行重试，严禁吞掉");
+    assert_eq!(sent2.attempt, 2);
+    assert_eq!(sent2.reason, IdrReason::WatchdogStall);
+}

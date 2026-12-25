@@ -172,6 +172,7 @@ fn client_tracker_separates_partial_nacks_from_wire_holes() {
         idr_req_by_reason: [0; 3],
         idr_retries: 0,
         watchdog_fires: 0,
+        watchdog_fires_by_cause: [0; 4],
         hud_fps: 120.0,
         hud_bitrate_kbps: 15_000,
         hud_loss_rate: 0.0,
@@ -198,6 +199,7 @@ fn client_tracker_separates_partial_nacks_from_wire_holes() {
     s.idr_req_by_reason = [1, 2, 1];
     s.idr_retries = 1;
     s.watchdog_fires = 2;
+    s.watchdog_fires_by_cause = [1, 1, 0, 0];
 
     let line = tracker
         .record_sample(t0 + Duration::from_secs(1), s)
@@ -206,6 +208,25 @@ fn client_tracker_separates_partial_nacks_from_wire_holes() {
     assert!(line.contains("broken_ms=185 broken_p=18"), "{line}");
     assert!(line.contains("disp=84 m_pres=80 m_sup=4"), "{line}");
     assert!(line.contains("idr_req=4(d=1,w=2,r=1,ret=1,wd=2)"), "{line}");
+    assert!(
+        line.ends_with("bwe=30000k wd_src=2s:1,inp:1,idr:0,unh:0"),
+        "{line}"
+    );
+
+    // reset() 后首拍重新锚定基线，下一拍差值正确归零/仅计增量。
+    tracker.reset();
+    assert!(tracker
+        .record_sample(t0 + Duration::from_secs(2), s)
+        .is_none());
+    s.watchdog_fires = 5;
+    s.watchdog_fires_by_cause = [1, 1, 1, 2];
+    let line2 = tracker
+        .record_sample(t0 + Duration::from_secs(3), s)
+        .expect("post-reset sample");
+    assert!(
+        line2.ends_with("bwe=30000k wd_src=2s:0,inp:0,idr:1,unh:2"),
+        "{line2}"
+    );
     // Drain async writer so the enqueued line never leaks into subsequent tests' temp dirs.
     let _ = wait_for_file_contains(
         &env.dir.join(CLIENT_DEBUG_LOG_FILE),

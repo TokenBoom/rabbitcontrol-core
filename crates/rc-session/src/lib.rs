@@ -89,6 +89,7 @@ pub use reconnect::{
 };
 pub use report::ClipboardReport;
 pub use testkit::{pair, MockTransport};
+pub use watchdog::WatchdogFireBreakdown;
 
 /// 会话默认路径 MTU 预算（rc-net 常量的薄转发：T18 的 CLI 组合根不直接
 /// 依赖 rc-net，经这里取同一常量）。

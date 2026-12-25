@@ -250,6 +250,7 @@ impl HostSession {
         ws.last_frame_sent_tx_dropped = 0;
         ws.tx_drain_pending = false;
         ws.deferred_idr_request = false;
+        ws.deferred_idr_watchdog_only = false;
         ws.staggered_idr_at_us = None;
 
         reap_window_pipeline_async(old_pipeline);

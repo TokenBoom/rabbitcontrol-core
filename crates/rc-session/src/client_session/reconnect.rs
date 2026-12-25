@@ -576,7 +576,9 @@ impl ClientSession {
                         self.bw = crate::probe::BwEstimator::new();
                         self.bw_probe_started = false;
                         self.manual_bitrate_cap = None;
-                        self.tracker = DeliveryTracker::new(); // FrameSeq 重启，旧水位作废
+                        self.tracker = DeliveryTracker::with_max_partials(
+                            crate::watchdog::desktop_tracker_max_partials_for_fps(granted.fps),
+                        ); // FrameSeq 重启，旧水位作废
                         self.reset_idr_controller();
                         let media_now = if self.clock64.is_some() {
                             (self.clock)()

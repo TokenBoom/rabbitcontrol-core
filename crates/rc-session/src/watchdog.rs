@@ -97,36 +97,92 @@ impl Default for DeliveryTracker {
 
 /// client 侧完整帧到达跟踪器：只记元数据（frame_seq / packet_idx /
 /// 是否 IDR），**不存负载**。
+/// 停滞看门狗触发原因四桶累计计数（与 [`StallWatchdog::fires`] 严格守恒：`sum == fires`）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WatchdogFireBreakdown {
+    /// 健康连续无输入静屏/低帧触发（默认 2s 巡检，或调用方配置的 `healthy_idle_stall_us`）。
+    pub healthy_2s: u64,
+    /// 健康链路下本地输入发出后超 500ms 未获回应帧触发的交互恢复。
+    pub input_overdue: u64,
+    /// 非健康空闲的 `IdrController` 活跃态（未抑制 `InFlight`/`AwaitFrame`/`watchdog_unaccepted`）触发。
+    pub idr_active: u64,
+    /// 参考链不健康（`decoder_need_keyframe` / 等关键帧 / 存在在途残帧 / 未连续结案）触发。
+    pub chain_unhealthy: u64,
+}
+
+impl WatchdogFireBreakdown {
+    /// 以 `[healthy_2s, input_overdue, idr_active, chain_unhealthy]` 固定顺序导出数组（供 `[1S CLIENT]` 埋点使用）。
+    pub const fn as_array(self) -> [u64; 4] {
+        [
+            self.healthy_2s,
+            self.input_overdue,
+            self.idr_active,
+            self.chain_unhealthy,
+        ]
+    }
+}
+
+/// 按协商桌面帧率推导 `DeliveryTracker` 在途残帧上限，严格对齐 `ControllerPipeline`（`>=90fps → 3`，其余 `2`）。
+pub(crate) const fn desktop_tracker_max_partials_for_fps(fps: u32) -> usize {
+    if fps >= 90 {
+        3
+    } else {
+        MAX_TRACKED_PARTIALS
+    }
+}
+
 ///
-/// 铁律 1：在途残帧表上限 2（对齐 `ControllerPipeline` 的 `MAX_PARTIALS`），
-/// 超出淘汰最旧；完成历史是有界环形（容量 8）。
+/// 铁律 1：默认在途残帧表上限 2（`>=90fps` 桌面流经 [`Self::with_max_partials`] / [`Self::set_max_partials`]
+/// 对齐 `ControllerPipeline` 为 3），超出淘汰最旧；完成历史是有界环形（容量 8，按 `frame_seq` 升序）。
 pub struct DeliveryTracker {
     /// 在途残帧，key = frame_seq.0（BTreeMap：淘汰最旧 = 最小 key）。
     partials: BTreeMap<u64, Partial>,
+    /// 当前允许的最大在途残帧数（默认 [`MAX_TRACKED_PARTIALS`] = 2）。
+    max_partials: usize,
     /// 已结案（交付或淘汰/gc）的最大帧序号：更老帧的迟到分片直接忽略，
     /// 不复活已结案的帧（对齐 controller.rs 的水位判定）。
     highest_retired: Option<u64>,
-    /// 完成历史（环形，容量 COMPLETED_HISTORY，新的在尾）。
+    /// 完成历史（环形，容量 COMPLETED_HISTORY，按 `frame_seq` 升序）。
     completed: VecDeque<DeliveredFrame>,
     /// 与 `completed` 严格一一对应的 `wire_seq` 历史（用于静屏交错与健康连续帧精确校验）。
     completed_wire_seqs: VecDeque<Option<u16>>,
-    /// 最近一次完整帧。
+    /// 累计完整交付帧数（单调递增，供会话层检测乱序迟到旧帧完成而不依赖 `last_complete` 倒退）。
+    completed_total: u64,
+    /// 最近一次完整帧（按 `frame_seq` 单调前进，严禁被乱序迟到旧帧倒退覆写）。
     last_complete: Option<DeliveredFrame>,
     /// 最近一次完整帧的 `wire_seq`（若头部携带）。
     last_complete_wire_seq: Option<u16>,
 }
 
 impl DeliveryTracker {
-    /// 构造（空表）。
+    /// 构造（空表，默认在途上限 [`MAX_TRACKED_PARTIALS`] = 2）。
     pub fn new() -> Self {
+        Self::with_max_partials(MAX_TRACKED_PARTIALS)
+    }
+
+    /// 以指定在途残帧上限构造（最小夹紧至 1；供 `>=90fps` 桌面管线对齐 `max_concurrent_frames = 3`）。
+    pub fn with_max_partials(max_partials: usize) -> Self {
         Self {
             partials: BTreeMap::new(),
+            max_partials: max_partials.max(1),
             highest_retired: None,
             completed: VecDeque::new(),
             completed_wire_seqs: VecDeque::new(),
+            completed_total: 0,
             last_complete: None,
             last_complete_wire_seq: None,
         }
+    }
+
+    /// 运行期动态调整在途残帧上限并立即按新上限淘汰超额最旧残帧（供 `finalize_handshake` / `update_stream_fps` 同步）。
+    pub(crate) fn set_max_partials(&mut self, max_partials: usize) {
+        self.max_partials = max_partials.max(1);
+        self.evict_overflow();
+    }
+
+    /// 累计完整交付帧数（单调递增）。
+    pub(crate) fn completed_total(&self) -> u64 {
+        self.completed_total
     }
 
     /// 观察一个到达的数据报（会话层在 `push_datagram` 之前对同一字节
@@ -226,14 +282,27 @@ impl DeliveryTracker {
             is_idr,
             at_us: now_us,
         };
-        self.completed.push_back(frame);
-        self.completed_wire_seqs.push_back(wire_seq);
+        self.completed_total = self.completed_total.saturating_add(1);
+        if self.completed.back().is_none_or(|b| frame.seq >= b.seq) {
+            self.completed.push_back(frame);
+            self.completed_wire_seqs.push_back(wire_seq);
+        } else {
+            let pos = self
+                .completed
+                .iter()
+                .position(|f| f.seq > frame.seq)
+                .unwrap_or(self.completed.len());
+            self.completed.insert(pos, frame);
+            self.completed_wire_seqs.insert(pos, wire_seq);
+        }
         if self.completed.len() > COMPLETED_HISTORY {
             self.completed.pop_front();
             self.completed_wire_seqs.pop_front();
         }
-        self.last_complete = Some(frame);
-        self.last_complete_wire_seq = wire_seq;
+        if self.last_complete.is_none_or(|prev| frame.seq >= prev.seq) {
+            self.last_complete = Some(frame);
+            self.last_complete_wire_seq = wire_seq;
+        }
         self.retire(seq.0);
     }
 
@@ -256,7 +325,7 @@ impl DeliveryTracker {
     /// 在途表超容量：淘汰最旧（最小 key），对齐 controller.rs 的
     /// evict_stale 语义。
     fn evict_overflow(&mut self) {
-        while self.partials.len() > MAX_TRACKED_PARTIALS {
+        while self.partials.len() > self.max_partials {
             let oldest = *self
                 .partials
                 .keys()
@@ -339,7 +408,8 @@ impl DeliveryTracker {
     pub fn first_idr_since(&self, since_us: u32) -> Option<DeliveredFrame> {
         self.completed
             .iter()
-            .find(|f| f.is_idr && f.at_us.wrapping_sub(since_us) < 0x8000_0000)
+            .filter(|f| f.is_idr && f.at_us.wrapping_sub(since_us) < 0x8000_0000)
+            .min_by_key(|f| f.at_us.wrapping_sub(since_us))
             .copied()
     }
 
@@ -619,6 +689,11 @@ impl IdrController {
                     self.escalated_resend = true;
                     self.watchdog_healthy_base = None;
                     self.watchdog_retries_suppressed = false;
+                } else if self.watchdog_retries_suppressed {
+                    // 静默期仅保护健康无输入的 1s 等 ACK 窗口；若期间再收到新触发
+                    // （如本地输入超 500ms 无回应或链路突变为不健康），立即解除静默交由 poll() 放行重试。
+                    self.watchdog_healthy_base = None;
+                    self.watchdog_retries_suppressed = false;
                 }
             }
             IdrState::AwaitFrame { .. } => {
@@ -797,6 +872,21 @@ impl IdrController {
             && self.swallowed.is_none()
             && self.reason.is_none()
             && !self.escalated_resend
+    }
+
+    /// 供看门狗判定是否处于可沿用健康 2s 静屏阈值的空闲/静默态：
+    /// - 首次未获传输受理（`watchdog_unaccepted`）一律判非健康；
+    /// - 完全空闲，或已获紧邻连续 P 帧证实且处于 `WatchdogStall` 静默等 ACK 窗口（无升级、无待发）时返回 `true`。
+    pub(crate) fn is_healthy_for_idle_stall(&self) -> bool {
+        if self.watchdog_unaccepted {
+            return false;
+        }
+        self.is_completely_idle()
+            || (matches!(self.state, IdrState::InFlight { .. })
+                && self.reason == Some(IdrReason::WatchdogStall)
+                && self.watchdog_retries_suppressed
+                && !self.escalated_resend
+                && self.pending.is_none())
     }
 
     /// 只有传输明确拒收首次请求时才登记。缺乏连续呈现证据时仅隔离旧 ACK。

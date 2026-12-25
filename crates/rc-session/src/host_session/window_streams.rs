@@ -351,6 +351,7 @@ pub(super) struct HostWindowStream {
     /// 窗口流刚向发送队列提交过数据报、尚未观测到队列排空归零（确保刚发大 IDR 后实时刷新背压与留存态）。
     pub(super) tx_drain_pending: bool,
     pub(super) deferred_idr_request: bool,
+    pub(super) deferred_idr_watchdog_only: bool,
     pub(super) staggered_idr_at_us: Option<u32>,
 }
 
@@ -647,6 +648,7 @@ impl HostSession {
             last_frame_sent_tx_dropped: 0,
             tx_drain_pending: false,
             deferred_idr_request: false,
+            deferred_idr_watchdog_only: false,
             staggered_idr_at_us: None,
         };
         self.window_streams.insert(stream_id, stream);
@@ -760,6 +762,10 @@ impl HostSession {
 
         let ws = self.window_streams.get_mut(&stream_id)?;
         let suppress_static = reason == IdrReason::WatchdogStall as u8
+            && !ws.pipeline.is_waiting_passthrough_idr()
+            && !ws.pipeline.has_mandatory_idr_pending()
+            && ws.staggered_idr_at_us.is_none()
+            && !(ws.deferred_idr_request && !ws.deferred_idr_watchdog_only)
             && ws.last_frame_sent_at.is_some_and(|last_sent| {
                 let elapsed = if clock64_enabled {
                     now_u64.saturating_sub(last_sent)
@@ -770,6 +776,11 @@ impl HostSession {
                     && current_tx_dropped == ws.last_frame_sent_tx_dropped
             });
         if suppress_static {
+            let _ = ws.pipeline.cancel_watchdog_pending_idr();
+            if ws.deferred_idr_request && ws.deferred_idr_watchdog_only {
+                ws.deferred_idr_request = false;
+                ws.deferred_idr_watchdog_only = false;
+            }
             return ws.last_sent_frame_seq.or(ws.last_idr_frame_seq);
         }
         let idr_draining = stream_idr_queued > 0
@@ -777,10 +788,21 @@ impl HostSession {
                 .last_idr_sent_at
                 .is_some_and(|sent| now_us.wrapping_sub(sent) < WINDOW_IN_FLIGHT_IDR_DEFER_MAX_US);
         if idr_draining {
+            if reason == IdrReason::WatchdogStall as u8 {
+                if !ws.deferred_idr_request {
+                    ws.deferred_idr_watchdog_only = true;
+                }
+            } else {
+                ws.deferred_idr_watchdog_only = false;
+            }
             ws.deferred_idr_request = true;
             return ws.last_idr_frame_seq;
         }
-        ws.pipeline.request_idr();
+        if reason == IdrReason::WatchdogStall as u8 {
+            ws.pipeline.request_idr_watchdog();
+        } else {
+            ws.pipeline.request_idr();
+        }
         self.idr_requests_forwarded_total = self.idr_requests_forwarded_total.saturating_add(1);
         None
     }
@@ -821,6 +843,7 @@ impl HostSession {
             if idx == 0 {
                 if queued_idr > 0 {
                     ws.deferred_idr_request = true;
+                    ws.deferred_idr_watchdog_only = false;
                 } else {
                     ws.pipeline.request_idr();
                     self.idr_requests_forwarded_total =
@@ -1001,6 +1024,7 @@ impl HostSession {
                             ws.staggered_idr_at_us = None;
                             if bp.stream_idr_bytes > 0 {
                                 ws.deferred_idr_request = true;
+                                ws.deferred_idr_watchdog_only = false;
                             } else {
                                 ws.pipeline.request_idr();
                                 self.idr_requests_forwarded_total =
@@ -1012,8 +1036,14 @@ impl HostSession {
                         now_u32.wrapping_sub(sent_at) >= WINDOW_IN_FLIGHT_IDR_DEFER_MAX_US
                     });
                     if ws.deferred_idr_request && bp.deferred_idr_ready && idr_cooldown_elapsed {
+                        let watchdog_only = ws.deferred_idr_watchdog_only;
                         ws.deferred_idr_request = false;
-                        ws.pipeline.request_idr();
+                        ws.deferred_idr_watchdog_only = false;
+                        if watchdog_only {
+                            ws.pipeline.request_idr_watchdog();
+                        } else {
+                            ws.pipeline.request_idr();
+                        }
                         self.idr_requests_forwarded_total =
                             self.idr_requests_forwarded_total.saturating_add(1);
                     }
@@ -1067,14 +1097,33 @@ impl HostSession {
                                 }
                             }
                             let chunk_len = frame_chunk.len();
+                            let abandoned_idr_before = if is_idr {
+                                self.transport
+                                    .as_ref()
+                                    .map_or(0, |t| t.tx_abandoned_idr_frames())
+                            } else {
+                                0
+                            };
                             let sent = self.send_datagrams_owned_best_effort(frame_chunk);
-                            report.datagrams_sent += sent;
-                            if sent > 0 {
-                                if let Some(ws) = self.window_streams.get_mut(&stream_id) {
-                                    ws.tx_drain_pending = true;
+                            let abandoned_idr_after = if is_idr {
+                                self.transport
+                                    .as_ref()
+                                    .map_or(0, |t| t.tx_abandoned_idr_frames())
+                            } else {
+                                0
+                            };
+                            let chunk_abandoned_idr =
+                                is_idr && abandoned_idr_after > abandoned_idr_before;
+                            let chunk_accepted = sent == chunk_len && !chunk_abandoned_idr;
+                            if !chunk_abandoned_idr {
+                                report.datagrams_sent += sent;
+                                if sent > 0 {
+                                    if let Some(ws) = self.window_streams.get_mut(&stream_id) {
+                                        ws.tx_drain_pending = true;
+                                    }
                                 }
                             }
-                            if sent == chunk_len {
+                            if chunk_accepted {
                                 let tx_dropped = self
                                     .transport
                                     .as_ref()
@@ -1102,6 +1151,7 @@ impl HostSession {
                                             ws.last_idr_frame_seq = Some(seq);
                                             ws.last_idr_sent_at = Some(now_u32);
                                             ws.deferred_idr_request = false;
+                                            ws.deferred_idr_watchdog_only = false;
                                             self.pending_window_idr_acks.push((stream_id, seq));
                                         }
                                     }
@@ -1135,6 +1185,7 @@ impl HostSession {
                                     });
                                     if queue_busy_for_idr || in_cooldown {
                                         ws.deferred_idr_request = true;
+                                        ws.deferred_idr_watchdog_only = false;
                                     } else {
                                         ws.pipeline.request_idr();
                                         self.idr_requests_forwarded_total =

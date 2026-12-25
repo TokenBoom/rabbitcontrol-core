@@ -31,6 +31,7 @@
 
 mod codec_reconfig;
 mod control;
+mod desktop_send;
 mod handshake;
 mod lifecycle;
 mod stream_reconfig;
@@ -74,9 +75,9 @@ use rc_types::{Error, Result};
 use crate::auth::{AutoApprover, ConnectionApprover, HostAuthConfig};
 use crate::auth::{OwnerReplayCache, VerifiedOwnerTicket};
 use crate::clipboard::{ClipboardBackend, ClipboardChannel};
-use crate::proto::{
-    AudioFramePacket, ControlMessage, ControllerMeta, SessionParams, ToolPermissions,
-};
+#[cfg(test)]
+use crate::proto::ControlMessage;
+use crate::proto::{AudioFramePacket, ControllerMeta, SessionParams, ToolPermissions};
 use crate::reconnect::{ReconnectConfig, ReconnectStats, ResumeWindow, DEFAULT_RESUME_TTL};
 use crate::{SessionClock, SessionClock64, SessionState, StopReason};
 
@@ -808,210 +809,13 @@ impl HostSession {
                     self.last_applied_pacing_bps = pacing_bps;
                 }
                 if desktop_needs_work {
-                    let queued_idr_bytes = self.transport.as_ref().map_or(0, |t| {
-                        t.tx_queued_idr_bytes_for_stream(rc_proto::DESKTOP_STREAM_ID)
-                    });
-                    if self.deferred_idr_request && queued_idr_bytes == 0 {
-                        self.deferred_idr_request = false;
-                        let deferred_reason = self
-                            .deferred_idr_reason
-                            .take()
-                            .unwrap_or(crate::proto::IdrReason::DecoderNeedKeyframe);
-                        if let Some(p) = self.pipeline.as_mut() {
-                            let was_pending = p.is_idr_pending();
-                            p.request_idr();
-                            self.idr_requests_forwarded_total =
-                                self.idr_requests_forwarded_total.saturating_add(1);
-                            let ridx = (deferred_reason as usize).min(2);
-                            self.idr_requests_forwarded_by_reason[ridx] =
-                                self.idr_requests_forwarded_by_reason[ridx].saturating_add(1);
-                            if !was_pending || p.is_pre_encoded_passthrough() {
-                                self.idr_requests_armed_total =
-                                    self.idr_requests_armed_total.saturating_add(1);
-                            }
-                        }
-                    }
-                    let (tx_congested, tx_idr_backpressure) = self
-                        .classify_desktop_tx_backpressure(
-                            is_passthrough,
-                            pacing_bps,
-                            queued_idr_bytes,
-                        );
-                    let desktop_payload = *effective_payload
-                        .get_or_insert_with(|| self.effective_max_packet_payload());
-                    let (produced, desktop_uses_shared_seq) = match self.pipeline.as_mut() {
-                        Some(p) => {
-                            p.set_max_packet_payload(desktop_payload);
-                            p.set_fec_loss_rate(effective_fec_loss);
-                            p.set_tx_queue_backpressure(tx_congested, tx_idr_backpressure);
-                            (p.tick((self.clock)())?, p.uses_shared_frame_seq())
-                        }
-                        None => (None, true),
-                    };
-                    if let Some(mut datagrams) = produced {
-                        report.busy = true;
-                        let seq_offset = if desktop_uses_shared_seq {
-                            0
-                        } else {
-                            self.frame_seq_offset
-                        };
-                        let mut batch_max_seq = None;
-                        stamp_and_track_datagrams(&mut datagrams, seq_offset, &mut batch_max_seq);
-                        if let Some(seq) = batch_max_seq {
-                            self.last_sent_frame_seq =
-                                Some(self.last_sent_frame_seq.map_or(seq, |prev| prev.max(seq)));
-                        }
-                        let mut idr_seqs = crate::watchdog::idr_frame_seqs(&datagrams);
-                        let mut passthrough_p_dropped = false;
-                        let mut latest_tx_dropped: Option<u64> = None;
-                        let expected = datagrams.len();
-                        let mut all_chunks_accepted = true;
-                        if is_passthrough && !datagrams.is_empty() {
-                            let mut total_sent = 0usize;
-                            let mut idr_sent_seqs = Vec::with_capacity(idr_seqs.len());
-                            let mut iter = datagrams.into_iter().peekable();
-                            while let Some(first) = iter.next() {
-                                let cur_seq = rc_proto::MediaHeader::parse(&first)
-                                    .ok()
-                                    .map(|h| h.frame_seq);
-                                let mut chunk = vec![first];
-                                while let Some(next) = iter.peek() {
-                                    let next_seq = rc_proto::MediaHeader::parse(next)
-                                        .ok()
-                                        .map(|h| h.frame_seq);
-                                    if next_seq == cur_seq {
-                                        chunk.push(iter.next().expect("peeked"));
-                                    } else {
-                                        break;
-                                    }
-                                }
-                                let is_chunk_idr = cur_seq.is_some_and(|s| idr_seqs.contains(&s));
-                                let chunk_len = chunk.len();
-                                if is_chunk_idr {
-                                    let abandoned_idr_before = self
-                                        .transport
-                                        .as_ref()
-                                        .map_or(0, |t| t.tx_abandoned_idr_frames());
-                                    let sent = self.send_datagrams_owned_best_effort(chunk);
-                                    total_sent += sent;
-                                    all_chunks_accepted &= sent == chunk_len;
-                                    let abandoned_idr_after = self
-                                        .transport
-                                        .as_ref()
-                                        .map_or(0, |t| t.tx_abandoned_idr_frames());
-                                    latest_tx_dropped = None;
-                                    if sent > 0 {
-                                        if let Some(s) = cur_seq {
-                                            self.record_accepted_desktop_seq(s.0);
-                                        }
-                                    }
-                                    if abandoned_idr_after > abandoned_idr_before {
-                                        passthrough_p_dropped = true;
-                                        break;
-                                    }
-                                    if let Some(s) = cur_seq {
-                                        idr_sent_seqs.push(s);
-                                    }
-                                } else {
-                                    let dropped_before = latest_tx_dropped.unwrap_or_else(|| {
-                                        self.transport
-                                            .as_ref()
-                                            .map_or(0, |t| t.tx_dropped_datagrams())
-                                    });
-                                    let sent = self.send_datagrams_owned_best_effort(chunk);
-                                    total_sent += sent;
-                                    all_chunks_accepted &= sent == chunk_len;
-                                    if sent > 0 {
-                                        if let Some(s) = cur_seq {
-                                            self.record_accepted_desktop_seq(s.0);
-                                        }
-                                    }
-                                    let dropped_after = self
-                                        .transport
-                                        .as_ref()
-                                        .map_or(0, |t| t.tx_dropped_datagrams());
-                                    latest_tx_dropped = Some(dropped_after);
-                                    if dropped_after > dropped_before {
-                                        passthrough_p_dropped = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            idr_seqs = idr_sent_seqs;
-                            report.datagrams_sent = total_sent;
-                        } else {
-                            let mut batch_seqs: Vec<u64> = Vec::with_capacity(4);
-                            for d in &datagrams {
-                                if let Ok(h) = rc_proto::MediaHeader::parse(d) {
-                                    if batch_seqs.last().copied() != Some(h.frame_seq.0) {
-                                        batch_seqs.push(h.frame_seq.0);
-                                    }
-                                }
-                            }
-                            report.datagrams_sent =
-                                self.send_datagrams_owned_best_effort(datagrams);
-                            if report.datagrams_sent > 0 {
-                                for s in batch_seqs {
-                                    self.record_accepted_desktop_seq(s);
-                                }
-                            }
-                        }
-                        if expected > 0
-                            && report.datagrams_sent == expected
-                            && !passthrough_p_dropped
-                            && all_chunks_accepted
-                        {
-                            self.desktop_batch_seq = batch_max_seq;
-                        }
-                        if report.datagrams_sent > 0 {
-                            self.desktop_tx_drain_pending = true;
-                            self.last_frame_sent_at = Some(self.now_us_u64());
-                            self.last_frame_sent_tx_dropped =
-                                latest_tx_dropped.unwrap_or_else(|| {
-                                    self.transport
-                                        .as_ref()
-                                        .map_or(0, |t| t.tx_dropped_datagrams())
-                                });
-                        }
-                        if report.datagrams_sent > 0 {
-                            if !idr_seqs.is_empty() {
-                                self.last_idr_sent_at = Some((self.clock)());
-                                self.deferred_idr_request = false;
-                                self.deferred_idr_reason = None;
-                            }
-                            for seq in &idr_seqs {
-                                let mut buf = Vec::new();
-                                ControlMessage::IdrAck { frame_seq: seq.0 }.encode(&mut buf);
-                                match self.transport.as_mut() {
-                                    Some(t) => match t.send_reliable(&buf) {
-                                        Ok(()) => self.pending_idr_ack = None,
-                                        Err(e) if e.is_would_block() => {
-                                            self.pending_idr_ack = idr_seqs.last().map(|s| s.0);
-                                            break;
-                                        }
-                                        Err(_) => break,
-                                    },
-                                    None => break,
-                                }
-                            }
-                        }
-                        if passthrough_p_dropped {
-                            let idr_draining = self.transport.as_ref().is_some_and(|t| {
-                                t.tx_queued_idr_bytes_for_stream(rc_proto::DESKTOP_STREAM_ID) > 0
-                            });
-                            if let Some(p) = self.pipeline.as_mut() {
-                                p.on_passthrough_downstream_drop(!idr_draining);
-                            }
-                            if idr_draining {
-                                self.deferred_idr_request = true;
-                            }
-                        }
-                        if report.datagrams_sent == 0 && queued_idr_bytes == 0 && !tx_congested {
-                            self.desktop_tx_drain_pending = false;
-                        }
-                    } else if queued_idr_bytes == 0 && !tx_congested {
-                        self.desktop_tx_drain_pending = false;
-                    }
+                    self.tick_desktop_media(
+                        is_passthrough,
+                        pacing_bps,
+                        effective_fec_loss,
+                        &mut effective_payload,
+                        &mut report,
+                    )?;
                 }
                 // 旁路多窗口流同拍单线程整帧原子发包与隔离背压（C-P0-4）。
                 self.tick_window_streams(
