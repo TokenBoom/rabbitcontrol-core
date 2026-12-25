@@ -318,7 +318,7 @@ fn run_backlog((name, desktop, hold): (&str, bool, bool)) -> RunRes {
     let (s1, d1, b1) = (sq.load(Ordering::Acquire), dp(&h), act_snap(&h, &m));
     assert!(!ev.is_empty(), "{name}: no global reads");
     for (k, &(_, _, ph, t, i)) in ev.iter().enumerate() {
-        let p = (k > 0).then(|| ev[k - 1]);
+        let p = if k > 0 { Some(ev[k - 1]) } else { None };
         let ok_s = p.is_none_or(|x| (ph, x.4 - i, x.3 - t) == (x.2 + 1, STEP, STEP));
         assert!(i > 0 && t == ni + i && t >= th && ok_s, "{name} {ev:?}");
     }

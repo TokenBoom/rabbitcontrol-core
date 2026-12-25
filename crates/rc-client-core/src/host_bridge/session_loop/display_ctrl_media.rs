@@ -237,7 +237,7 @@ impl SessionLoopCtx<'_> {
         };
         if self.deferred_set_stream.is_none() {
             let max_caps_fps = self.host.caps().fps.max(1);
-            let target_fps = (fps > 0).then(|| fps.min(max_caps_fps));
+            let target_fps = (fps > 0).then_some(fps.min(max_caps_fps));
             let prev_codec = self.host.active_codec();
             let requested_codec = self.resolve_requested_codec(
                 width,
@@ -290,7 +290,7 @@ impl SessionLoopCtx<'_> {
         };
         let initial_pending = self.host.is_initial_pipeline_pending();
         let max_caps_fps = self.host.caps().fps.max(1);
-        let target_fps = (fps > 0).then(|| fps.min(max_caps_fps));
+        let target_fps = (fps > 0).then_some(fps.min(max_caps_fps));
         let prev_codec = self.host.active_codec();
         let prev_ceiling_key = self.current_compute_ceiling_key(prev_codec);
         let requested_codec =

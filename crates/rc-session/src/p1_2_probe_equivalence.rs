@@ -23,7 +23,11 @@ fn verify(l: &str, exp: Snap, r1: Snap, r2: Snap) -> Result<(), String> {
 
 fn med(mut v: Vec<i128>) -> Option<i128> {
     v.sort_unstable();
-    (!v.is_empty()).then(|| (v[(v.len() - 1) / 2] + v[v.len() / 2]) / 2)
+    if v.is_empty() {
+        None
+    } else {
+        Some((v[(v.len() - 1) / 2] + v[v.len() / 2]) / 2)
+    }
 }
 
 fn clamp_i64(v: u64) -> i64 {
