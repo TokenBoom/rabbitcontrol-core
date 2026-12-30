@@ -64,6 +64,9 @@ pub(super) struct SharedState {
     pub(super) kicked_reasons: Mutex<VecDeque<String>>,
     /// 宿主可选事件唤醒回调：任一轮询队列入队后在释锁与 `SeqCst` 栅栏外调用。
     pub(super) event_waker: Mutex<Option<EventWaker>>,
+    /// 被控端待机循环专用唤醒回调：与 UI `event_waker` 完全隔离，仅在入站
+    /// `ForceDisconnect` / `ConnectCancel` 入队后锁外触发，以 `< 1ms` 唤醒 `rc-ui-host`。
+    pub(super) host_idle_waker: Mutex<Option<EventWaker>>,
     pub(super) pending_connects: Mutex<HashMap<String, PendingConnect>>,
     /// `pending_connects` 入队单调序号（#46 #10：保证无 `session_id` 建连错误仅失败最早在途请求）。
     pub(super) pending_connect_seq: AtomicU64,
@@ -311,6 +314,7 @@ impl SharedState {
             latest_control_state: Mutex::new(Vec::new()),
             kicked_reasons: Mutex::new(VecDeque::new()),
             event_waker: Mutex::new(None),
+            host_idle_waker: Mutex::new(None),
             pending_connects: Mutex::new(HashMap::new()),
             pending_connect_seq: AtomicU64::new(1),
             pending_tcp_punch_requests: Mutex::new(VecDeque::new()),
@@ -403,6 +407,45 @@ impl SharedState {
             .clone();
         if let Some(cb) = cb {
             cb();
+        }
+    }
+
+    pub(super) fn notify_host_idle_waker(&self) {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let cb = self
+            .host_idle_waker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
+    pub(super) fn set_host_idle_waker(&self, waker: Option<EventWaker>) {
+        let wake_now = waker.clone();
+        {
+            let mut slot = self
+                .host_idle_waker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *slot = waker;
+        }
+        if let Some(cb) = wake_now {
+            std::sync::atomic::fence(Ordering::SeqCst);
+            let has_pending = !self
+                .force_disconnect_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+                || !self
+                    .connect_cancel_events
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty();
+            if has_pending {
+                cb();
+            }
         }
     }
 
@@ -710,6 +753,7 @@ impl SharedState {
             q.push_back(ev);
         }
         self.notify_event_waker();
+        self.notify_host_idle_waker();
     }
 
     pub(super) fn push_connect_cancel(&self, ev: ConnectCancelEvent) {
@@ -738,6 +782,7 @@ impl SharedState {
             q.push_back(ev);
         }
         self.notify_event_waker();
+        self.notify_host_idle_waker();
     }
 
     pub(super) fn push_kicked_reason(&self, reason: String) {

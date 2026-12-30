@@ -287,6 +287,7 @@ fn dial_tcp_and_signal_stop_interrupt_promptly_without_waiting_on_writer_lock() 
         latest_control_state: Mutex::new(Vec::new()),
         kicked_reasons: Mutex::new(VecDeque::new()),
         event_waker: Mutex::new(None),
+        host_idle_waker: Mutex::new(None),
         pending_connects: Mutex::new(HashMap::new()),
         pending_connect_seq: AtomicU64::new(1),
         pending_tcp_punch_requests: Mutex::new(VecDeque::new()),

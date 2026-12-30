@@ -170,6 +170,11 @@ impl SignalClientHandle {
         self.shared.set_event_waker(waker);
     }
 
+    /// 注册或清除被控端待机循环专用唤醒回调（与 UI `event_waker` 隔离，仅在入站 `ForceDisconnect`/`ConnectCancel` 时触发）。
+    pub(crate) fn set_host_idle_waker(&self, waker: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.shared.set_host_idle_waker(waker);
+    }
+
     /// 向服务器发起连接目标 9 位设备码的请求，阻塞等待 `punch_coord` / `relay_ready`（或立即可返回的 `peer_offline` / `error`）。
     pub fn request_connect(
         &self,

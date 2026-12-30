@@ -8,6 +8,7 @@ mod display_helpers;
 pub(in crate::host_bridge) mod headless_bg;
 pub(in crate::host_bridge) mod headless_display;
 mod hw_caps_refresh;
+pub(in crate::host_bridge) mod initial_batch_reorder;
 mod io_pump;
 pub(super) mod stall_guard;
 pub(in crate::host_bridge) mod sys_probe;

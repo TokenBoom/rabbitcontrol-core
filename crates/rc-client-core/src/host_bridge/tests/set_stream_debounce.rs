@@ -604,3 +604,161 @@ fn set_stream_post_cooldown_incoming_merges_deferred_chronologically_without_pol
     assert_eq!((neg.width, neg.height, neg.fps), (1280, 720, 120));
     assert_eq!(ctx.host.active_codec(), rc_encode::Codec::Hevc);
 }
+
+#[test]
+fn explicit_exact_match_set_stream_is_idempotent_on_1x_display_and_preserves_hidpi_and_autosmooth()
+{
+    let _ceiling_guard = CeilingCleanupGuard::new([]);
+    let _hz_guard = crate::platform::set_test_display_max_refresh_hz(Some(120));
+
+    // 1) 非 HiDPI 2560x1440@120 活跃流收到精确匹配 SetStream(2560, 1440, 120, None)：
+    //    命中幂等快路径 -> 0 次重建、0 次 switch_to OS IPC、不刷新 last_set_stream_at，仅推 Capabilities。
+    {
+        let clock: SessionClock = Arc::new(|| 10_000);
+        let (mut host, _in_tx, out_rx, rebuilds) =
+            make_debounce_host(Arc::clone(&clock), 2560, 1440, 120, 120, None);
+        let mut deps = TestSessionLoopDeps::new(clock);
+        let platform = TestHostPlatformMock::new(
+            Resolution::new(2560, 1440),
+            Resolution::new(2560, 1440),
+            Vec::new(),
+        );
+        platform.with_mode_switch(
+            (2560, 1440),
+            Resolution::new(2560, 1440),
+            Resolution::new(2560, 1440),
+        );
+        let switch_calls = Arc::clone(&platform.switch_mode_calls);
+        let mut ctx = deps.make_ctx(
+            &mut host,
+            TestHostMediaOverride {
+                native_res: Resolution::new(2560, 1440),
+                max_res: Resolution::new(2560, 1440),
+                auto_hidpi: false,
+                hevc_available: true,
+                encode_caps: rc_pipeline::default_codec_capabilities(true),
+                platform: Some(platform),
+            },
+        );
+        let _ = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
+
+        dispatch_msg(
+            &mut ctx,
+            &DisplayControlMsg::SetStream {
+                width: 2560,
+                height: 1440,
+                fps: 120,
+                codec: None,
+            },
+        );
+        let msgs = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
+        assert_eq!(rebuilds.lock().unwrap().len(), 0);
+        assert_eq!(
+            switch_calls.load(Ordering::Acquire),
+            0,
+            "idempotent exact-match SetStream must skip OS switch_to IPC"
+        );
+        assert!(ctx.last_set_stream_at.is_none());
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, DisplayControlMsg::Capabilities { .. })),
+            "idempotent fast path must still push Capabilities"
+        );
+
+        // 1b) 仅改帧率 120 -> 60：绝不命中幂等，正常重建 1 次。
+        dispatch_msg(
+            &mut ctx,
+            &DisplayControlMsg::SetStream {
+                width: 2560,
+                height: 1440,
+                fps: 60,
+                codec: None,
+            },
+        );
+        assert_eq!(rebuilds.lock().unwrap().len(), 1);
+        assert_eq!(ctx.host.negotiated().unwrap().fps, 60);
+
+        // 1c) AutoSmooth 策略下即便分辨率/帧率一致也不命中幂等，确保可切回 NativeExact。
+        ctx.resolution_policy = crate::host_bridge::compute_bwe::HostResolutionPolicy::AutoSmooth;
+        ctx.last_set_stream_at = None;
+        let before_calls = switch_calls.load(Ordering::Acquire);
+        dispatch_msg(
+            &mut ctx,
+            &DisplayControlMsg::SetStream {
+                width: 2560,
+                height: 1440,
+                fps: 60,
+                codec: None,
+            },
+        );
+        assert_eq!(
+            ctx.resolution_policy,
+            crate::host_bridge::compute_bwe::HostResolutionPolicy::NativeExact
+        );
+        assert!(switch_calls.load(Ordering::Acquire) > before_calls);
+
+        // 1d) 仅改编码器 h264 -> hevc（分辨率与帧率均一致）：绝不命中幂等，正常重建并切换编码器。
+        assert_eq!(ctx.host.active_codec(), rc_encode::Codec::H264);
+        ctx.last_set_stream_at = None;
+        let before_rebuilds = rebuilds.lock().unwrap().len();
+        dispatch_msg(
+            &mut ctx,
+            &DisplayControlMsg::SetStream {
+                width: 2560,
+                height: 1440,
+                fps: 60,
+                codec: Some("hevc".to_string()),
+            },
+        );
+        assert_eq!(rebuilds.lock().unwrap().len(), before_rebuilds + 1);
+        assert_eq!(ctx.host.active_codec(), rc_encode::Codec::Hevc);
+    }
+
+    // 2) HiDPI native=1512x982, max=3024x1964, cur=3024x1964 收到 SetStream(3024, 1964, 120, None)：
+    //    必须不命中幂等快路径，正常调用 display_mode_session.switch_to(3024, 1964) 切 1x 模式。
+    {
+        let clock: SessionClock = Arc::new(|| 10_000);
+        let (mut host, _in_tx, out_rx, rebuilds) =
+            make_debounce_host(Arc::clone(&clock), 3024, 1964, 120, 120, None);
+        let mut deps = TestSessionLoopDeps::new(clock);
+        let platform = TestHostPlatformMock::new(
+            Resolution::new(1512, 982),
+            Resolution::new(3024, 1964),
+            Vec::new(),
+        );
+        platform.with_mode_switch(
+            (3024, 1964),
+            Resolution::new(3024, 1964),
+            Resolution::new(3024, 1964),
+        );
+        let switch_calls = Arc::clone(&platform.switch_mode_calls);
+        let mut ctx = deps.make_ctx(
+            &mut host,
+            TestHostMediaOverride {
+                native_res: Resolution::new(1512, 982),
+                max_res: Resolution::new(3024, 1964),
+                auto_hidpi: true,
+                hevc_available: true,
+                encode_caps: rc_pipeline::default_codec_capabilities(true),
+                platform: Some(platform),
+            },
+        );
+        let _ = flush_and_drain_display_ctrl(&mut ctx, &out_rx);
+
+        dispatch_msg(
+            &mut ctx,
+            &DisplayControlMsg::SetStream {
+                width: 3024,
+                height: 1964,
+                fps: 120,
+                codec: None,
+            },
+        );
+        assert_eq!(
+            switch_calls.load(Ordering::Acquire),
+            1,
+            "HiDPI 1512x982 -> 3024x1964 1x switch must NOT short-circuit"
+        );
+        assert_eq!(rebuilds.lock().unwrap().len(), 1);
+    }
+}

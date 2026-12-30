@@ -332,6 +332,7 @@ fn dispatch_coord_and_peer_offline_enforce_strict_role_and_session_matching() {
         latest_control_state: Mutex::new(Vec::new()),
         kicked_reasons: Mutex::new(VecDeque::new()),
         event_waker: Mutex::new(None),
+        host_idle_waker: Mutex::new(None),
         pending_connects: Mutex::new(HashMap::new()),
         pending_connect_seq: AtomicU64::new(1),
         pending_tcp_punch_requests: Mutex::new(VecDeque::new()),

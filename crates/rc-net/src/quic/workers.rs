@@ -740,35 +740,5 @@ pub(super) fn block_on_deadline_cancelable<F: Future>(
     cancel: Option<&AtomicBool>,
     on_timeout: impl FnOnce() -> Error,
 ) -> Result<F::Output> {
-    struct ThreadWaker(std::thread::Thread);
-    impl std::task::Wake for ThreadWaker {
-        fn wake(self: Arc<Self>) {
-            self.0.unpark();
-        }
-    }
-    const CANCEL_POLL_STEP: Duration = Duration::from_millis(50);
-    let mut fut = std::pin::pin!(fut);
-    let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
-    let mut cx = Context::from_waker(&waker);
-    loop {
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            return Err(Error::Network("cancelled".into()));
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(on_timeout());
-        }
-        match fut.as_mut().poll(&mut cx) {
-            Poll::Ready(v) => return Ok(v),
-            Poll::Pending => {
-                let remaining = deadline - now;
-                let wait = if cancel.is_some() {
-                    remaining.min(CANCEL_POLL_STEP)
-                } else {
-                    remaining
-                };
-                std::thread::park_timeout(wait);
-            }
-        }
-    }
+    super::accept_wake::block_on_deadline_with_wake(fut, deadline, cancel, None, on_timeout)
 }

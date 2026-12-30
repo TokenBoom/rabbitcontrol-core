@@ -373,7 +373,10 @@ impl SessionLoopCtx<'_> {
 
     pub(in crate::host_bridge) fn dispatch_incoming_tools(&mut self) -> bool {
         // 2) 工具复用通道入站分发（W2 文件异步交由专用工作线程 / W3 终端 / W4 端口映射 / 音频控制）。
-        let incoming_tools = self.host.drain_tool_messages();
+        let mut incoming_tools = self.host.drain_tool_messages();
+        if self.host.is_initial_pipeline_pending() && incoming_tools.len() > 1 {
+            super::initial_batch_reorder::reorder_initial_display_ctrl_batch(&mut incoming_tools);
+        }
         let rejected_channels = self.host.drain_rejected_tool_channels();
         let mut tools_busy = !incoming_tools.is_empty() || !rejected_channels.is_empty();
         if !rejected_channels.is_empty() {

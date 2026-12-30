@@ -35,12 +35,26 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// 高刷（>=90fps）重型 IDR 刚解码出队后的有界排空尾窗（80ms，使用注入 `now_us` 时钟）：
 /// 防止刚用到 `+2` 瞬时恢复缓冲（6/8）时 IDR 一离队就悬崖跌落回 (4, 6) 在下一 P 帧立刻触发 `q_drop`；
 /// 队列自然回落至 `<= 4`、时钟回拨或超过 80ms 立即硬收口回 (4, 6)，严守铁律 1 与铁律 4。
 const HIGH_FPS_IDR_BURST_DRAIN_TAIL_US: u32 = 80_000;
+
+/// 高刷（>=90fps）静屏冷唤醒静默间隔门槛（250ms，使用注入 `now_us` 时钟）：
+/// 低于硬件解码器/GPU 进入低功耗休眠的典型静默窗，同时远高于 120fps 稳态帧间隔（8.33ms）。
+const HIGH_FPS_IDLE_WAKE_GAP_US: u32 = 250_000;
+
+/// 高刷（>=90fps）静屏冷唤醒有界缓冲窗口上限（80ms，使用注入 `now_us` 时钟）：
+/// 与 `HIGH_FPS_IDR_BURST_DRAIN_TAIL_US` 同构，用于吸收硬件冷唤醒首帧（~35–45ms）期间抵达的
+/// 6 帧微突发，满 80ms 或时钟回拨立即硬收口回稳态 (4, 6)，稳态连续运动零膨胀。
+const HIGH_FPS_IDLE_WAKE_CUSHION_US: u32 = 80_000;
+
+/// 高刷静屏冷唤醒超长静默墙钟回绕兜底门槛（30 分钟）：
+/// 仅在 `u32` 注入时钟跨过半周期（`(gap as i32) < 0`，>35.79 分钟）时查阅，
+/// 严格大于所有常规测试耗时且小于半周期，杜绝虚拟时钟单测 CI 抖动假红并覆盖隔夜长静屏。
+const HIGH_FPS_IDLE_WAKE_WALL_WRAP_GAP: Duration = Duration::from_secs(1_800);
 
 /// 控制端热切解码器失败或收到无法解码的编解码器时向上层上报的结构化诊断事件。
 ///
@@ -190,6 +204,12 @@ pub struct ControllerPipeline {
     chain_broken_since: Option<Instant>,
     /// 高刷（>=90fps）最近一次观测到在途/排队 IDR 的注入时间戳（微秒），驱动有界 80ms 排空尾窗。
     idr_burst_cushion_since_us: Option<u32>,
+    /// 最近一次成功进入异步解码槽的注入时间戳（微秒），用于判定 `>= 250ms` 静屏冷唤醒。
+    last_async_enqueue_us: Option<u32>,
+    /// 与 `last_async_enqueue_us` 对应的墙钟时刻，仅在 `u32` 半周期回绕分支兜底超长静屏。
+    last_async_enqueue_wall: Option<Instant>,
+    /// 高刷（>=90fps）静屏冷唤醒有界 80ms 缓冲窗口起点（注入时间戳微秒）。
+    idle_wake_cushion_since_us: Option<u32>,
 }
 
 /// 控制端管线 1Hz 帧级对账诊断快照。
@@ -368,6 +388,9 @@ impl ControllerPipeline {
             chain_broken_us_total: 0,
             chain_broken_since: None,
             idr_burst_cushion_since_us: None,
+            last_async_enqueue_us: None,
+            last_async_enqueue_wall: None,
+            idle_wake_cushion_since_us: None,
         })
     }
 
@@ -499,6 +522,7 @@ impl ControllerPipeline {
         self.cfg.fps = fps;
         if fps < 90 {
             self.idr_burst_cushion_since_us = None;
+            self.idle_wake_cushion_since_us = None;
         }
         let max_concurrent = if fps >= 90 {
             3
@@ -552,6 +576,7 @@ impl ControllerPipeline {
     fn set_chain_broken(&mut self, broken: bool) {
         if broken {
             self.idr_burst_cushion_since_us = None;
+            self.idle_wake_cushion_since_us = None;
         }
         update_chain_broken_state(
             &mut self.async_chain_broken,
@@ -1010,24 +1035,62 @@ impl ControllerPipeline {
                         let idr_active = kind == FrameKind::Idr
                             || idr_in_flight.load(Ordering::Acquire) > 0
                             || guard.iter().any(|f| f.kind == FrameKind::Idr);
-                        if idr_active {
+                        let idr_cushion_active = if idr_active {
                             self.idr_burst_cushion_since_us = Some(now_us);
-                            (6usize, 8usize)
+                            self.idle_wake_cushion_since_us = None;
+                            true
                         } else if let Some(since_us) = self.idr_burst_cushion_since_us {
                             let elapsed = now_us.wrapping_sub(since_us);
                             let expired =
                                 (elapsed as i32) < 0 || elapsed >= HIGH_FPS_IDR_BURST_DRAIN_TAIL_US;
                             if guard.len().saturating_add(cur_in_flight) <= 4 || expired {
                                 self.idr_burst_cushion_since_us = None;
-                                (4usize, 6usize)
+                                false
                             } else {
-                                (6usize, 8usize)
+                                true
                             }
                         } else {
-                            (4usize, 6usize)
+                            false
+                        };
+                        if idr_cushion_active {
+                            (6usize, 8usize)
+                        } else {
+                            if self.idle_wake_cushion_since_us.is_none()
+                                && kind != FrameKind::Idr
+                                && guard.is_empty()
+                                && cur_in_flight == 0
+                            {
+                                if let Some(prev_us) = self.last_async_enqueue_us {
+                                    let gap = now_us.wrapping_sub(prev_us);
+                                    let idle_gap_met = if (gap as i32) >= 0 {
+                                        gap >= HIGH_FPS_IDLE_WAKE_GAP_US
+                                    } else {
+                                        self.last_async_enqueue_wall.is_some_and(|w| {
+                                            w.elapsed() >= HIGH_FPS_IDLE_WAKE_WALL_WRAP_GAP
+                                        })
+                                    };
+                                    if idle_gap_met {
+                                        self.idle_wake_cushion_since_us = Some(now_us);
+                                    }
+                                }
+                            }
+                            if let Some(since_us) = self.idle_wake_cushion_since_us {
+                                let elapsed = now_us.wrapping_sub(since_us);
+                                let expired = (elapsed as i32) < 0
+                                    || elapsed >= HIGH_FPS_IDLE_WAKE_CUSHION_US;
+                                if expired {
+                                    self.idle_wake_cushion_since_us = None;
+                                    (4usize, 6usize)
+                                } else {
+                                    (6usize, 8usize)
+                                }
+                            } else {
+                                (4usize, 6usize)
+                            }
                         }
                     } else {
                         self.idr_burst_cushion_since_us = None;
+                        self.idle_wake_cushion_since_us = None;
                         (ASYNC_DECODE_QUEUE_CAP, ASYNC_DECODE_TOTAL_CAP)
                     };
                     let mut dropped = Vec::new();
@@ -1048,6 +1111,7 @@ impl ControllerPipeline {
                     cv.notify_one();
                     dropped
                 };
+                let frame_enqueued = dropped_frames.is_empty() || kind == FrameKind::Idr;
                 if !dropped_frames.is_empty() {
                     let dropped_count = dropped_frames.len() as u64;
                     for (d_seq, d_cap, d_recv) in dropped_frames {
@@ -1060,6 +1124,7 @@ impl ControllerPipeline {
                         self.async_queue_dropped_p =
                             self.async_queue_dropped_p.saturating_add(dropped_count);
                         self.idr_burst_cushion_since_us = None;
+                        self.idle_wake_cushion_since_us = None;
                         update_chain_broken_state(
                             &mut self.async_chain_broken,
                             &mut self.chain_broken_since,
@@ -1069,6 +1134,10 @@ impl ControllerPipeline {
                         self.need_keyframe = true;
                         decoder_waiting_keyframe.store(true, Ordering::Release);
                     }
+                }
+                if frame_enqueued {
+                    self.last_async_enqueue_us = Some(now_us);
+                    self.last_async_enqueue_wall = Some(Instant::now());
                 }
                 if self.drain_async_completions()? {
                     presented_now = true;

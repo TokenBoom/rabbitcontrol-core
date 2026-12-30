@@ -19,6 +19,8 @@ mod headless_virtual_display;
 mod hidpi_and_codec;
 mod hidpi_panel_cap;
 mod hw_caps_refresh;
+mod idle_wake;
+mod initial_batch_reorder;
 mod item2_polish_regressions;
 mod item2_window_mode;
 mod p0_2_snapshot_forwarding;

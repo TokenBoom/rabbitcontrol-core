@@ -13,6 +13,7 @@ pub(in crate::host_bridge) struct TestHostPlatformMock {
     pub(in crate::host_bridge) displays: Arc<Mutex<Vec<crate::platform::PlatformDisplayInfo>>>,
     pub(in crate::host_bridge) next_virtual_id: Arc<std::sync::atomic::AtomicU32>,
     pub(in crate::host_bridge) mode_switches: Arc<Mutex<Vec<TestModeSwitchEntry>>>,
+    pub(in crate::host_bridge) switch_mode_calls: Arc<std::sync::atomic::AtomicUsize>,
     pub(in crate::host_bridge) current_backing: Arc<Mutex<Option<Resolution>>>,
     pub(in crate::host_bridge) initial_backing: Option<Resolution>,
     pub(in crate::host_bridge) native_panels:
@@ -55,6 +56,7 @@ impl TestHostPlatformMock {
             displays: Arc::new(Mutex::new(displays)),
             next_virtual_id: Arc::new(std::sync::atomic::AtomicU32::new(100)),
             mode_switches: Arc::new(Mutex::new(Vec::new())),
+            switch_mode_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             current_backing: Arc::new(Mutex::new(Some(main_backing))),
             initial_backing: Some(main_backing),
             native_panels: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -94,6 +96,7 @@ impl TestHostPlatformMock {
         target_w: u32,
         target_h: u32,
     ) -> Result<Resolution, String> {
+        self.switch_mode_calls.fetch_add(1, Ordering::AcqRel);
         let switches = self.mode_switches.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = switches
             .iter()

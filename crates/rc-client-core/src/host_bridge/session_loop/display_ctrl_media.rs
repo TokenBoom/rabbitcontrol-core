@@ -148,18 +148,35 @@ impl SessionLoopCtx<'_> {
             })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn is_idempotent_set_stream(
+        &self,
         width: u32,
         height: u32,
         target_fps: Option<u32>,
         requested_codec: Option<rc_encode::Codec>,
+        cur_w: u32,
+        cur_h: u32,
         cur_fps: u32,
         prev_codec: rc_encode::Codec,
     ) -> bool {
-        width == 0
-            && height == 0
-            && requested_codec.is_none_or(|c| c == prev_codec)
-            && target_fps.is_none_or(|f| f == cur_fps)
+        let codec_and_fps_match = requested_codec.is_none_or(|c| c == prev_codec)
+            && target_fps.is_none_or(|f| f == cur_fps);
+        if !codec_and_fps_match {
+            return false;
+        }
+        if width == 0 && height == 0 {
+            return true;
+        }
+        !self.host.is_initial_pipeline_pending()
+            && self.host.has_pipeline()
+            && self.resolution_policy == HostResolutionPolicy::NativeExact
+            && width == cur_w
+            && height == cur_h
+            && width == self.session_native_res.width
+            && height == self.session_native_res.height
+            && !self.session_display_hidpi
+            && self.session_max_res == self.session_native_res
     }
 
     pub(in crate::host_bridge) fn poll_deferred_set_stream(&mut self) -> bool {
@@ -246,11 +263,13 @@ impl SessionLoopCtx<'_> {
                 cur.height,
                 codec.as_deref(),
             );
-            if Self::is_idempotent_set_stream(
+            if self.is_idempotent_set_stream(
                 width,
                 height,
                 target_fps,
                 requested_codec,
+                cur.width,
+                cur.height,
                 cur.fps,
                 prev_codec,
             ) {
@@ -297,11 +316,13 @@ impl SessionLoopCtx<'_> {
             self.resolve_requested_codec(width, height, cur.width, cur.height, codec.as_deref());
         // 若为与当前参数完全一致的幂等 SetStream 回放（如重连后控制端重放已收敛帧率或冷却期内快撤回原值），
         // 绝不擦除算力自适应状态、不刷新防抖时间戳，也不把已降分辨率的流强行拉回高压配置。
-        if Self::is_idempotent_set_stream(
+        if self.is_idempotent_set_stream(
             width,
             height,
             target_fps,
             requested_codec,
+            cur.width,
+            cur.height,
             cur.fps,
             prev_codec,
         ) {

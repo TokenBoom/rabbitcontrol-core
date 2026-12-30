@@ -45,6 +45,7 @@
 //! 两端的 [`endpoint::transport_config_for_role`] 都设置了它。应用层的尺寸纪律由
 //! [`QUIC_OVERHEAD`] 预算强制：单个数据报（含 `rc-proto` 包头）≤ `mtu - 48`。
 
+mod accept_wake;
 mod cc;
 mod endpoint;
 mod tracker;
@@ -71,6 +72,7 @@ use crate::pacer::Pacer;
 use crate::reassemble::FRAME_STALE_US;
 use crate::stats::LossEstimator;
 use crate::{NetEvent, NetStats, Transport, TransportRxDiag, TransportTxDiag};
+pub use accept_wake::QuicAcceptWake;
 
 pub use endpoint::QuicEndpoint;
 use endpoint::ReliableStream;

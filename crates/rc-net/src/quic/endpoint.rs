@@ -18,6 +18,7 @@ use crate::mtls::{
 };
 use crate::{NetConfig, Role};
 
+use super::accept_wake::{block_on_deadline_with_wake, QuicAcceptWake};
 use super::workers::block_on_deadline_cancelable;
 use super::{
     EndpointCloser, Identity, QuicTransport, ALPN, DATAGRAM_RECV_BUFFER_BYTES,
@@ -286,7 +287,7 @@ impl QuicEndpoint {
 
     /// 作为 Host 等待并接受一个连接（阻塞至握手完成或超时）。
     pub fn accept(&self, timeout: Duration) -> Result<QuicTransport> {
-        self.accept_inner(None, timeout, None, None)
+        self.accept_inner(None, timeout, None, None, None)
     }
 
     /// 解耦「等待入站连接」与「单次 QUIC 握手及引导流」两段超时的 [`Self::accept`] 变体。
@@ -305,7 +306,23 @@ impl QuicEndpoint {
         handshake_timeout: Duration,
         cancel: Option<&AtomicBool>,
     ) -> Result<QuicTransport> {
-        self.accept_inner(None, wait_timeout, Some(handshake_timeout), cancel)
+        self.accept_inner(None, wait_timeout, Some(handshake_timeout), cancel, None)
+    }
+
+    /// 带事件驱动唤醒信号 [`QuicAcceptWake`] 的 [`Self::accept_with_handshake_timeout`] 变体。
+    ///
+    /// - **阶段 A**：传入 `wake` 后彻底消除 50ms 轮询；外部调用 `wake.notify()` 时在 `< 1ms` 内
+    ///   返回 `Err(Error::Timeout(wait_timeout))`（或 `cancel` 置位时返回 `cancelled`）；
+    /// - **阶段 B**：非取消事件不中断进行中的 QUIC 握手与双引导流建立，而 `cancel` 置位并
+    ///   `wake.notify()` 仍可在 `< 1ms` 内立即唤醒并中止握手。
+    pub fn accept_with_handshake_timeout_and_wake(
+        &self,
+        wait_timeout: Duration,
+        handshake_timeout: Duration,
+        cancel: Option<&AtomicBool>,
+        wake: Option<(&QuicAcceptWake, u64)>,
+    ) -> Result<QuicTransport> {
+        self.accept_inner(None, wait_timeout, Some(handshake_timeout), cancel, wake)
     }
 
     /// 可被外部取消标志打断的 [`Self::accept`] 变体（供 P2P Host 建连与快速回退使用）。
@@ -333,7 +350,7 @@ impl QuicEndpoint {
         timeout: Duration,
         cancel: &AtomicBool,
     ) -> Result<QuicTransport> {
-        self.accept_inner(expected_peer, timeout, None, Some(cancel))
+        self.accept_inner(expected_peer, timeout, None, Some(cancel), None)
     }
 
     /// 非阻塞检查是否已有待接入连接；若无则立即返回 `Ok(None)`（零阻塞/零休眠）。
@@ -369,6 +386,7 @@ impl QuicEndpoint {
             hs_deadline,
             handshake_timeout,
             cancel,
+            None,
             false,
         )? {
             Some(t) => Ok(Some(t)),
@@ -382,28 +400,32 @@ impl QuicEndpoint {
         hs_deadline: Instant,
         hs_timeout: Duration,
         cancel: Option<&AtomicBool>,
+        wake: Option<(&QuicAcceptWake, u64)>,
         continue_on_peer_err: bool,
     ) -> Result<Option<QuicTransport>> {
+        // 阶段 B：非取消事件不中断进行中的握手，而 `cancel` 置位配合 `wake.notify()` 可 `< 1ms` 唤醒中止。
+        let phase_b_wake = wake.map(|(w, g)| (w, g, false));
         // Incoming → Connecting：0.11.12 里 Incoming 本身不是 Future。
         let connecting = match incoming.accept() {
             Ok(c) => c,
             Err(_) if continue_on_peer_err => return Ok(None),
             Err(e) => return Err(Error::Network(format!("accept: {e}"))),
         };
-        let conn = match block_on_deadline_cancelable(connecting, hs_deadline, cancel, || {
-            Error::Timeout(hs_timeout)
-        }) {
-            Ok(Ok(conn)) => conn,
-            Ok(Err(_)) if continue_on_peer_err => return Ok(None),
-            Ok(Err(e)) => return Err(Error::Network(format!("handshake: {e}"))),
-            Err(err) => return Err(err),
-        };
+        let conn =
+            match block_on_deadline_with_wake(connecting, hs_deadline, cancel, phase_b_wake, || {
+                Error::Timeout(hs_timeout)
+            }) {
+                Ok(Ok(conn)) => conn,
+                Ok(Err(_)) if continue_on_peer_err => return Ok(None),
+                Ok(Err(e)) => return Err(Error::Network(format!("handshake: {e}"))),
+                Err(err) => return Err(err),
+            };
         // 接受对端打开的两条 reliable 双向流。**角色按流 ID 序号判定**
         // （先打开的 = control、后打开的 = urgent，见 [`control_is_first`]）：
         // 弱网丢包重传会让 accept_bi 的交付顺序与打开顺序颠倒，按到达
         // 顺序分配角色会让两条流静默互换（输入进了控制流、控制进了
         // 输入流）——流 ID 是打开顺序的权威记录，不受乱序影响。
-        let first = match accept_stream(&conn, hs_deadline, hs_timeout, cancel) {
+        let first = match accept_stream(&conn, hs_deadline, hs_timeout, cancel, phase_b_wake) {
             Ok(s) => s,
             Err(Error::Timeout(t)) => {
                 conn.close(quinn::VarInt::from(0u32), b"handshake timeout");
@@ -422,7 +444,7 @@ impl QuicEndpoint {
                 return Err(err);
             }
         };
-        let second = match accept_stream(&conn, hs_deadline, hs_timeout, cancel) {
+        let second = match accept_stream(&conn, hs_deadline, hs_timeout, cancel, phase_b_wake) {
             Ok(s) => s,
             Err(Error::Timeout(t)) => {
                 conn.close(quinn::VarInt::from(0u32), b"handshake timeout");
@@ -468,25 +490,33 @@ impl QuicEndpoint {
         wait_timeout: Duration,
         handshake_timeout: Option<Duration>,
         cancel: Option<&AtomicBool>,
+        wake: Option<(&QuicAcceptWake, u64)>,
     ) -> Result<QuicTransport> {
         let wait_deadline = Instant::now()
             .checked_add(wait_timeout)
             .ok_or_else(|| Error::InvalidConfig("accept timeout overflow".into()))?;
         let expected_canon = expected_peer.map(canonical_ip_port);
+        let phase_a_wake = wake.map(|(w, g)| (w, g, true));
 
         loop {
             if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
                 return Err(Error::Network("cancelled".into()));
             }
+            if let Some((w, seen_gen)) = wake {
+                if w.current_gen() != seen_gen {
+                    return Err(Error::Timeout(wait_timeout));
+                }
+            }
             if Instant::now() >= wait_deadline {
                 return Err(Error::Timeout(wait_timeout));
             }
 
-            // 阶段 A：在 wait_timeout 预算内等待 Incoming。
-            let incoming = block_on_deadline_cancelable(
+            // 阶段 A：在 wait_timeout 预算内等待 Incoming（有 wake 时事件驱动零轮询）。
+            let incoming = block_on_deadline_with_wake(
                 self.endpoint().accept(),
                 wait_deadline,
                 cancel,
+                phase_a_wake,
                 || Error::Timeout(wait_timeout),
             )?
             .ok_or_else(|| Error::Network(ENDPOINT_STOPPED_ERROR_MSG.into()))?;
@@ -520,6 +550,7 @@ impl QuicEndpoint {
                 hs_deadline,
                 hs_timeout,
                 cancel,
+                wake,
                 expected_canon.is_some(),
             )? {
                 return Ok(t);
@@ -696,11 +727,13 @@ fn accept_stream(
     deadline: Instant,
     timeout: Duration,
     cancel: Option<&AtomicBool>,
+    wake: Option<(&QuicAcceptWake, u64, bool)>,
 ) -> Result<ReliableStream> {
-    let (send, recv) = block_on_deadline_cancelable(conn.accept_bi(), deadline, cancel, || {
-        Error::Timeout(timeout)
-    })
-    .and_then(|r| r.map_err(|e| Error::Network(format!("open stream: {e}"))))?;
+    let (send, recv) =
+        block_on_deadline_with_wake(conn.accept_bi(), deadline, cancel, wake, || {
+            Error::Timeout(timeout)
+        })
+        .and_then(|r| r.map_err(|e| Error::Network(format!("open stream: {e}"))))?;
     Ok(ReliableStream { send, recv })
 }
 

@@ -53,8 +53,12 @@ pub const TEMP_CODE_LEN: usize = 8;
 /// 临时验证码字符表（32 个字符 = 2^5，按低 5 位索引零模偏差）。
 const TEMP_CODE_ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 
-/// 单次等待入站连接的短分片超时（与 QUIC 握手预算解耦，兼顾中继入站响应速度与 `stop()` 回收）。
+/// 单次等待入站连接的短分片超时（用于存在后台终端或 `lan_grace` 待消费入站时的保守分片上限）。
 pub(super) const HOST_ACCEPT_SLICE: Duration = Duration::from_millis(150);
+
+/// 纯待机无活动终端、无挂起入站中继时的事件驱动等待兜底超时（1.5s = 0.67 Hz，较原 20 Hz 降 30×；
+/// 所有外部控制变更、信令入站与 `stop()` 均经 `QuicAcceptWake` 在 `< 1ms` 内即时唤醒）。
+pub(super) const HOST_IDLE_ACCEPT_SLICE: Duration = Duration::from_millis(1_500);
 
 /// 收到入站 `Incoming` 后执行 QUIC/mTLS 握手与两条引导流的独立超时预算（与 `HOST_ACCEPT_SLICE` 解耦）。
 pub(super) const HOST_QUIC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);

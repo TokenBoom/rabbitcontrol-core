@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rc_net::quic::QuicEndpoint;
+use rc_net::quic::{QuicAcceptWake, QuicEndpoint};
 
 use super::approver::UiApprover;
 use super::pipeline_factory::{
@@ -24,7 +24,7 @@ use super::types::{
     resolve_host_rate_limit_key, ActiveControllerPeerHints, ActiveRelayInterrupt, AuthRuntimeState,
     HostControllerTracking, HostTransportKind, HostUpdate, HostWorkerOptions, PasswordState,
     SharedActiveControllers, SharedFileTransferDir, DEFAULT_HOST_PORT, HOST_ACCEPT_SLICE,
-    HOST_QUIC_HANDSHAKE_TIMEOUT, RELAY_INCOMING_TTL,
+    HOST_IDLE_ACCEPT_SLICE, HOST_QUIC_HANDSHAKE_TIMEOUT, RELAY_INCOMING_TTL,
 };
 
 /// 可随时被 `stop_flag` 打断的有界短退避，防止恶意/故障客户端高频触发 accept 错误导致 tight-loop 烧 CPU。
@@ -72,6 +72,7 @@ struct HostWorkerCtx {
     close_reason: Arc<AtomicU8>,
     lock_screen_count: Arc<AtomicU64>,
     file_transfer_dir: SharedFileTransferDir,
+    idle_wake: Arc<QuicAcceptWake>,
     pending_listening_notify: bool,
     observed_pw_ver: u64,
     observed_cfg_ver: u64,
@@ -179,8 +180,22 @@ impl HostWorkerCtx {
         }
     }
 
+    fn compute_idle_wait_slice(&self) -> Duration {
+        if self.owner_terminals.engine.active_count() > 0 {
+            return HOST_ACCEPT_SLICE;
+        }
+        if let Some(rem) = self
+            .incoming_relay
+            .next_ready_delay(RELAY_INCOMING_TTL, Duration::from_millis(180))
+        {
+            return rem.clamp(Duration::from_millis(5), HOST_ACCEPT_SLICE);
+        }
+        HOST_IDLE_ACCEPT_SLICE
+    }
+
     fn serve_awaiting_mtls_cert(&mut self) {
         while !self.stop_flag.load(Ordering::Acquire) {
+            let seen_wake_gen = self.idle_wake.current_gen();
             self.owner_terminals
                 .sync_auth_and_poll(Some(self.auth_state.as_ref()));
             let _ = drain_idle_force_disconnect_and_reconcile(Some(&self.opts.signal_client));
@@ -204,7 +219,10 @@ impl HostWorkerCtx {
                 self.pending_listening_notify = true;
                 break;
             }
-            thread::sleep(Duration::from_millis(50));
+            let wait_slice = self.compute_idle_wait_slice();
+            let _ = self
+                .idle_wake
+                .wait_timeout(seen_wake_gen, Some(&self.stop_flag), wait_slice);
         }
     }
 
@@ -214,6 +232,7 @@ impl HostWorkerCtx {
         let mut need_rebind = false;
         let mut consecutive_accept_errors: u32 = 0;
         while !self.stop_flag.load(Ordering::Acquire) {
+            let seen_wake_gen = self.idle_wake.current_gen();
             self.owner_terminals
                 .sync_auth_and_poll(Some(self.auth_state.as_ref()));
             let _ = drain_idle_force_disconnect_and_reconcile(Some(&self.opts.signal_client));
@@ -257,10 +276,12 @@ impl HostWorkerCtx {
                 break;
             }
             self.observed_pw_ver = self.password_version.load(Ordering::Acquire);
-            match endpoint.accept_with_handshake_timeout(
-                HOST_ACCEPT_SLICE,
+            let wait_slice = self.compute_idle_wait_slice();
+            match endpoint.accept_with_handshake_timeout_and_wake(
+                wait_slice,
                 HOST_QUIC_HANDSHAKE_TIMEOUT,
                 Some(&self.stop_flag),
+                Some((&self.idle_wake, seen_wake_gen)),
             ) {
                 Ok(quic_transport) => {
                     consecutive_accept_errors = 0;
@@ -454,6 +475,7 @@ pub(super) fn run_host_worker(
     close_reason: Arc<AtomicU8>,
     lock_screen_count: Arc<AtomicU64>,
     file_transfer_dir: SharedFileTransferDir,
+    idle_wake: Arc<QuicAcceptWake>,
 ) {
     let display_addr = format_display_addr(actual_addr);
     let mut ctx = HostWorkerCtx {
@@ -475,6 +497,7 @@ pub(super) fn run_host_worker(
         close_reason,
         lock_screen_count,
         file_transfer_dir,
+        idle_wake,
         pending_listening_notify: false,
         // U-M1：`first_listener` 在 `HostHandle::spawn` 时以初始版本 0 构造；
         // 若在工作线程进入此处前调用方已调用 `set_password` 或修改鉴权配置，必须立即可见并重建。

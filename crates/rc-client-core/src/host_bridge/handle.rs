@@ -5,6 +5,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use rc_net::quic::QuicAcceptWake;
 use rc_session::auth::OwnerTicketVerifier;
 use rc_session::proto::ByeReason;
 
@@ -144,8 +145,14 @@ pub struct HostHandle {
     allow_assist_file_transfer: Arc<AtomicBool>,
     window_mode_allowed: Arc<AtomicBool>,
     pub(super) signal_client: SharedSignalClient,
+    idle_wake: Arc<QuicAcceptWake>,
     thread_exit: Arc<HostThreadExitSignal>,
     thread: Option<JoinHandle<()>>,
+}
+
+fn make_signal_host_waker(idle_wake: &Arc<QuicAcceptWake>) -> Arc<dyn Fn() + Send + Sync> {
+    let wake = Arc::clone(idle_wake);
+    Arc::new(move || wake.notify())
 }
 
 fn bind_initial_listener(
@@ -403,6 +410,7 @@ impl HostHandle {
 
         let (first_listener, actual_addr) = bind_initial_listener(&cfg, startup_cancel.as_deref())?;
 
+        let idle_wake = Arc::new(QuicAcceptWake::new());
         let shared_signal_client: SharedSignalClient =
             Arc::new(RwLock::new(cfg.signal_client.clone()));
         let worker_opts = HostWorkerOptions {
@@ -434,6 +442,7 @@ impl HostHandle {
         let t_lock_screen_count = Arc::clone(&lock_screen_count);
         let t_file_transfer_dir = Arc::clone(&file_transfer_dir);
         let t_signal_client = Arc::clone(&shared_signal_client);
+        let t_idle_wake = Arc::clone(&idle_wake);
 
         let listen_addr_shared = Arc::new(Mutex::new(actual_addr));
         let t_listen_addr = Arc::clone(&listen_addr_shared);
@@ -467,6 +476,7 @@ impl HostHandle {
                     t_lock_screen_count,
                     t_file_transfer_dir,
                     t_signal_client,
+                    t_idle_wake,
                 ) = (
                     actual_addr,
                     t_listen_addr,
@@ -488,6 +498,7 @@ impl HostHandle {
                     t_lock_screen_count,
                     t_file_transfer_dir,
                     t_signal_client,
+                    t_idle_wake,
                 );
 
                 crate::platform::promote_current_thread_qos();
@@ -512,6 +523,7 @@ impl HostHandle {
                         t_close_reason,
                         t_lock_screen_count,
                         t_file_transfer_dir,
+                        t_idle_wake,
                     )
                 }));
                 if res.is_err() {
@@ -523,6 +535,12 @@ impl HostHandle {
                 t_updates.push(HostUpdate::Stopped);
             })
             .map_err(|e| format!("启动被控端工作线程失败: {e}"))?;
+
+        // 仅在工作线程启动成功后才向 SignalClientHandle 挂载待机唤醒器，
+        // 避免 spawn 失败时留下孤儿 waker；`set_host_idle_waker` 内置待消费项补偿检查，零丢失唤醒。
+        if let Some(sig) = cfg.signal_client.as_ref() {
+            sig.set_host_idle_waker(Some(make_signal_host_waker(&idle_wake)));
+        }
 
         Ok(Self {
             listen_addr: listen_addr_shared,
@@ -544,6 +562,7 @@ impl HostHandle {
             allow_assist_file_transfer,
             window_mode_allowed,
             signal_client: shared_signal_client,
+            idle_wake,
             thread_exit,
             thread: Some(handle),
         })
@@ -582,6 +601,7 @@ impl HostHandle {
     /// 向被控端工作线程投递一条信令服务器下发的入站中继会话请求（有界非阻塞，容量 8，满载丢最旧）。
     pub fn offer_relay_incoming(&self, incoming: RelayIncoming) {
         self.relay_incoming.push(incoming);
+        self.idle_wake.notify();
     }
 
     /// 回写机主连接审批裁决（仅在途且代次匹配时生效）。
@@ -651,6 +671,7 @@ impl HostHandle {
         if !allow {
             self.approver.reject_in_flight();
         }
+        self.idle_wake.notify();
     }
 
     /// 运行时切换是否允许他人远程协助（对下一次新握手生效，关闭时同步拒收在途审批，本人同账号自控不受影响）。
@@ -666,24 +687,31 @@ impl HostHandle {
         if !effective_assist {
             self.approver.reject_in_flight();
         }
+        self.idle_wake.notify();
     }
 
     /// 运行时注入或清除同账号 `OwnerTicket` 验签器（对下一次新握手生效，切换账号或置 `None` 时立即吊销旧账号的后台终端）。
     pub fn set_owner_verifier(&self, verifier: Option<Arc<dyn OwnerTicketVerifier>>) {
-        let mut st = self.auth_state.lock().unwrap_or_else(|e| e.into_inner());
-        st.owner_verifier = verifier;
-        st.version = st.version.wrapping_add(1);
-        self.config_version.store(st.version, Ordering::Release);
+        {
+            let mut st = self.auth_state.lock().unwrap_or_else(|e| e.into_inner());
+            st.owner_verifier = verifier;
+            st.version = st.version.wrapping_add(1);
+            self.config_version.store(st.version, Ordering::Release);
+        }
+        self.idle_wake.notify();
     }
 
     /// 运行时更新双向 mTLS 证书束（对下一次监听与入站会话生效；`accept_mtls_lan` 全局强制恒视为 `true`）。
     pub fn set_mtls_config(&self, mtls_config: Option<SessionMtlsBundle>, accept_mtls_lan: bool) {
         let _ = accept_mtls_lan;
-        let mut st = self.auth_state.lock().unwrap_or_else(|e| e.into_inner());
-        st.mtls_config = mtls_config;
-        st.accept_mtls_lan = true;
-        st.version = st.version.wrapping_add(1);
-        self.config_version.store(st.version, Ordering::Release);
+        {
+            let mut st = self.auth_state.lock().unwrap_or_else(|e| e.into_inner());
+            st.mtls_config = mtls_config;
+            st.accept_mtls_lan = true;
+            st.version = st.version.wrapping_add(1);
+            self.config_version.store(st.version, Ordering::Release);
+        }
+        self.idle_wake.notify();
     }
 
     /// 动态更新被控端 W2 文件传输默认接收目录（对当前及后续会话实时生效）。
@@ -702,14 +730,23 @@ impl HostHandle {
         signal_client: Option<Arc<crate::signal_client::SignalClientHandle>>,
     ) {
         let sync_handle = signal_client.clone();
-        {
+        let prev_handle = {
             let mut guard = self
                 .signal_client
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            *guard = signal_client;
+            std::mem::replace(&mut *guard, signal_client)
+        };
+        if let Some(prev) = prev_handle {
+            let same_ptr = sync_handle
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(&prev, cur));
+            if !same_ptr {
+                prev.set_host_idle_waker(None);
+            }
         }
         if let Some(sig) = sync_handle {
+            sig.set_host_idle_waker(Some(make_signal_host_waker(&self.idle_wake)));
             let summaries: Vec<ActiveControllerSummary> = self
                 .active_controllers()
                 .iter()
@@ -717,6 +754,7 @@ impl HostHandle {
                 .collect();
             let _ = sig.report_control_state(summaries);
         }
+        self.idle_wake.notify();
     }
 
     /// 运行期热更新「他人远程协助时是否允许文件传输」（即时对当前活跃非 Owner 会话及后续会话生效，不中断会话）。
@@ -841,7 +879,16 @@ impl HostHandle {
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
         self.disconnect_flag.store(true, Ordering::Release);
+        self.idle_wake.notify();
         self.approver.mark_stopped();
+        let prev_signal = self
+            .signal_client
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(sig) = prev_signal {
+            sig.set_host_idle_waker(None);
+        }
         let has_active_session = !self
             .active_controllers
             .lock()

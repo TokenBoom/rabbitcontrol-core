@@ -296,6 +296,40 @@ impl BoundedRelayIncomingQueue {
         picked
     }
 
+    /// 计算队列中距下一条可消费入站请求的最小剩余等待时长（与 [`Self::pop_ready`] 判定口径 1:1 镜像）：
+    /// - 空队列经 `is_empty_fast()` 无锁返回 `None`；
+    /// - 已过期条目（`elapsed > ttl`）忽略；
+    /// - 凡立即可消费（`is_relay_alloc`、机主接管、`peer_lan_addrs.is_empty()` 或 `elapsed >= lan_grace`）
+    ///   立即返回 `Some(Duration::ZERO)`；
+    /// - 否则返回所有处于 `lan_grace` 延迟期条目中的最小剩余时长 `lan_grace - elapsed`。
+    pub(super) fn next_ready_delay(&self, ttl: Duration, lan_grace: Duration) -> Option<Duration> {
+        if self.is_empty_fast() {
+            return None;
+        }
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut min_delay: Option<Duration> = None;
+        for (enqueued_at, item) in &inner.queue {
+            let elapsed = enqueued_at.elapsed();
+            if elapsed > ttl {
+                continue;
+            }
+            let is_priority_takeover = item.takeover && item.is_owner_connection;
+            if item.is_relay_alloc
+                || is_priority_takeover
+                || item.peer_lan_addrs.is_empty()
+                || elapsed >= lan_grace
+            {
+                return Some(Duration::ZERO);
+            }
+            let rem = lan_grace.saturating_sub(elapsed);
+            min_delay = Some(match min_delay {
+                Some(cur) => cur.min(rem),
+                None => rem,
+            });
+        }
+        min_delay
+    }
+
     pub(super) fn purge_expired(&self, ttl: Duration) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner
