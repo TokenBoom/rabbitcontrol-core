@@ -1,4 +1,4 @@
-//! 跨平台结构化 UI 错误模型与错误归因层（基于 `TokenBoom/rabbitcontrol-spec` v1.0.3）。
+//! 跨平台结构化 UI 错误模型与错误归因层（基于 `TokenBoom/rabbitcontrol-spec` v1.0.4）。
 //!
 //! 统一封装 `generated::error_catalog` 的规范错误码、4 级 UI 展示元数据
 //!（`severity` / `presentation` / `action` / `retryable`）及本地化中文文案，
@@ -335,27 +335,165 @@ fn classify_http_status_code(status: u16) -> &'static str {
     }
 }
 
-pub(crate) fn classify_tls_code(msg: &str) -> &'static str {
-    classify_tls_message(msg)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TlsErrorScope {
+    /// 设备间双向 mTLS（LAN QUIC / UDP P2P / TCP P2P / 中继内层 E2EE / 主机入站）。
+    PeerMtls,
+    /// 与控制面服务器的单向 TLS（HTTPS API `:21118` / 信令 `:21116`）。
+    ServerTls,
 }
 
-fn classify_tls_message(msg: &str) -> &'static str {
+fn has_ascii_word(haystack: &str, token: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let tlen = token.len();
+    if tlen == 0 || tlen > bytes.len() {
+        return false;
+    }
+    let is_word_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(token) {
+        let idx = start + rel;
+        let left_ok = idx == 0 || !is_word_byte(bytes[idx - 1]);
+        let right_idx = idx + tlen;
+        let right_ok = right_idx == bytes.len() || !is_word_byte(bytes[right_idx]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn has_quic_crypto_error_45(lower: &str) -> bool {
+    has_ascii_word(lower, "error 45") || lower.contains("code::crypto(2d)")
+}
+
+fn has_specific_tls_cert_signal(raw: &str, lower: &str) -> bool {
+    let mentions_cert_context =
+        lower.contains("cert") || has_ascii_word(lower, "ca") || raw.contains("证书");
+    lower.contains("pki.peer_cert_expired")
+        || lower.contains("peer_cert_expired")
+        || lower.contains("pki.cert_expired")
+        || has_ascii_word(lower, "cert_expired")
+        || lower.contains("pki.cert_missing")
+        || lower.contains("cert_missing")
+        || lower.contains("fingerprint")
+        || lower.contains("ca_fingerprint_mismatch")
+        || lower.contains("pin mismatch")
+        || lower.contains("pinned")
+        || raw.contains("指纹")
+        || lower.contains("not anchored")
+        || raw.contains("尚未锚定")
+        || raw.contains("不包含任何证书")
+        || lower.contains("ca pem 为空")
+        || raw.contains("未提供对端证书")
+        || ((lower.contains("missing") || raw.contains("缺少")) && mentions_cert_context)
+        || lower.contains("revocation list")
+        || lower.contains("expiredrevocationlist")
+        || has_ascii_word(lower, "crl")
+        || lower.contains("revoked")
+        || raw.contains("吊销")
+        || lower.contains("certificateexpired")
+        || lower.contains("certificate_expired")
+        || lower.contains("expired")
+        || raw.contains("过期")
+        || (lower.contains("aborted by peer")
+            && (has_quic_crypto_error_45(lower)
+                || lower.contains("expired")
+                || raw.contains("过期")
+                || lower.contains("certificate")
+                || lower.contains("cert")))
+}
+
+pub(crate) fn classify_tls_code(msg: &str) -> &'static str {
+    classify_tls_message_scoped(msg, TlsErrorScope::PeerMtls)
+}
+
+fn classify_tls_message_scoped(msg: &str, scope: TlsErrorScope) -> &'static str {
     let lower = msg.to_ascii_lowercase();
+    // 1) 显式规范错误码与 wire alias 最高优先
+    if lower.contains("pki.peer_cert_expired") || lower.contains("peer_cert_expired") {
+        return codes::PKI_PEER_CERT_EXPIRED;
+    }
+    if lower.contains("pki.cert_expired") || has_ascii_word(&lower, "cert_expired") {
+        return codes::PKI_CERT_EXPIRED;
+    }
     if lower.contains("pki.cert_missing") || lower.contains("cert_missing") {
         return codes::PKI_CERT_MISSING;
     }
+
+    // 2) CA 指纹不匹配
     if lower.contains("fingerprint")
         || lower.contains("ca_fingerprint_mismatch")
         || lower.contains("pin mismatch")
         || lower.contains("pinned")
         || msg.contains("指纹")
     {
-        codes::PKI_CA_FINGERPRINT_MISMATCH
-    } else if lower.contains("revoked") || msg.contains("吊销") {
-        codes::PKI_CERT_REVOKED
-    } else if lower.contains("expired") || msg.contains("过期") {
-        codes::PKI_CERT_EXPIRED
-    } else if lower.contains("missing")
+        return codes::PKI_CA_FINGERPRINT_MISMATCH;
+    }
+
+    // 3) 显式排除 CRL 过期（如 rustls 0.23 ExpiredRevocationListContext），避免误报证书过期或吊销；
+    //    若错误同时显式指明证书已被吊销（如 "certificate revoked by CRL"），放行至步骤 4 返回 PKI_CERT_REVOKED。
+    let mentions_revoked = lower.contains("revoked") || msg.contains("吊销");
+    if (lower.contains("revocation list")
+        || lower.contains("expiredrevocationlist")
+        || has_ascii_word(&lower, "crl"))
+        && (!mentions_revoked || lower.contains("expiredrevocationlist"))
+    {
+        return match scope {
+            TlsErrorScope::ServerTls => codes::PKI_TLS_HANDSHAKE_FAILED,
+            TlsErrorScope::PeerMtls => codes::PKI_MTLS_VERIFY_FAILED,
+        };
+    }
+
+    // 4) 证书吊销
+    if mentions_revoked {
+        return codes::PKI_CERT_REVOKED;
+    }
+
+    let is_aborted_by_peer = lower.contains("aborted by peer");
+    let mentions_expired = lower.contains("expired") || msg.contains("过期");
+
+    // 5) 本机证书被对端/中继服务器拒收（TLS alert 45 / QUIC CONNECTION_CLOSE crypto(45)），
+    //    必须先于外层中继与对端证书过期判定，避免 QUIC `aborted by peer: ... error 45: invalid peer certificate: ...`
+    //    或外层中继 `relay outer mTLS handshake failed: received fatal alert: CertificateExpired` 反向误判。
+    if lower.contains("certificateexpired")
+        || lower.contains("certificate_expired")
+        || (is_aborted_by_peer && (has_quic_crypto_error_45(&lower) || mentions_expired))
+    {
+        return codes::PKI_CERT_EXPIRED;
+    }
+
+    // 6) 对端/服务端证书过期（排除 aborted by peer）
+    let mentions_peer_cert = lower.contains("invalid peer certificate")
+        || lower.contains("invalidcertificate")
+        || lower.contains("invalidpeercertificate")
+        || lower.contains("peer cert")
+        || lower.contains("peer_cert")
+        || lower.contains("remote cert")
+        || msg.contains("对端")
+        || msg.contains("远端")
+        || msg.contains("对方证书")
+        || msg.contains("被控端证书");
+    if !is_aborted_by_peer && mentions_expired && mentions_peer_cert {
+        let is_outer_relay_or_server = scope == TlsErrorScope::ServerTls
+            || ((lower.contains("outer mtls") || msg.contains("中继服务器"))
+                && !lower.contains("e2ee")
+                && !msg.contains("端到端"));
+        return if is_outer_relay_or_server {
+            codes::PKI_TLS_HANDSHAKE_FAILED
+        } else {
+            codes::PKI_PEER_CERT_EXPIRED
+        };
+    }
+
+    // 7) 其余本机/兜底过期语义
+    if mentions_expired {
+        return codes::PKI_CERT_EXPIRED;
+    }
+
+    // 8) 证书缺失 / 通用 mTLS 校验失败 / TLS 握手失败
+    if lower.contains("missing")
         || lower.contains("not anchored")
         || msg.contains("尚未锚定")
         || msg.contains("缺少")
@@ -494,7 +632,7 @@ impl IntoUiError for AuthClientError {
                 resolve_ui_error(code, platform, &[], None, Some(msg.clone()))
             }
             Self::Tls(msg) => {
-                let code = classify_tls_message(msg);
+                let code = classify_tls_message_scoped(msg, TlsErrorScope::ServerTls);
                 resolve_ui_error(code, platform, &[], None, Some(msg.clone()))
             }
             Self::Protocol(msg) => {
@@ -578,10 +716,12 @@ impl IntoUiError for rc_types::Error {
                     || lower.contains("cert")
                     || lower.contains("crypto")
                     || lower.contains("fingerprint")
+                    || lower.contains("the cryptographic handshake failed")
+                    || lower.contains("certificateexpired")
                     || msg.contains("证书")
                     || msg.contains("指纹")
                 {
-                    classify_tls_message(msg)
+                    classify_tls_message_scoped(msg, TlsErrorScope::PeerMtls)
                 } else if lower.contains("disconnect")
                     || lower.contains("closed")
                     || msg.contains("断开")
@@ -732,7 +872,7 @@ pub fn classify_signal_error(raw: &str, platform: ErrorPlatform) -> UiError {
         || trimmed.contains("证书")
         || trimmed.contains("指纹")
     {
-        classify_tls_message(trimmed)
+        classify_tls_message_scoped(trimmed, TlsErrorScope::ServerTls)
     } else if lower.contains("proxy_config_conflict")
         || lower.contains("proxy_auth_failed")
         || lower.contains("proxy")
@@ -831,14 +971,20 @@ pub fn classify_session_reason(reason: &str, platform: ErrorPlatform) -> UiError
         codes::SESSION_AUTH_REJECTED
     } else if trimmed.contains("端到端加密") || trimmed.contains("e2ee") || lower.contains("e2ee")
     {
-        codes::RELAY_E2EE_FAILED
+        if has_specific_tls_cert_signal(trimmed, &lower) {
+            classify_tls_message_scoped(trimmed, TlsErrorScope::PeerMtls)
+        } else {
+            codes::RELAY_E2EE_FAILED
+        }
     } else if trimmed.contains("证书")
         || trimmed.contains("指纹")
         || lower.contains("mtls")
         || lower.contains("tls")
         || lower.contains("cert")
+        || lower.contains("the cryptographic handshake failed")
+        || lower.contains("certificateexpired")
     {
-        classify_tls_message(trimmed)
+        classify_tls_message_scoped(trimmed, TlsErrorScope::PeerMtls)
     } else if trimmed.contains("无法解析")
         || lower.contains("resolve relay addr")
         || lower.contains("dns")
@@ -1016,8 +1162,10 @@ pub fn classify_host_error(message: &str, platform: ErrorPlatform) -> UiError {
         || lower.contains("mtls")
         || lower.contains("tls")
         || lower.contains("cert")
+        || lower.contains("the cryptographic handshake failed")
+        || lower.contains("certificateexpired")
     {
-        classify_tls_message(trimmed)
+        classify_tls_message_scoped(trimmed, TlsErrorScope::PeerMtls)
     } else if trimmed.contains("超时") || lower.contains("timeout") {
         codes::NETWORK_TIMEOUT
     } else {

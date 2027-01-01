@@ -159,6 +159,26 @@ fn complete_outer_tls_handshake(
     Ok(())
 }
 
+fn flush_e2ee_alert_best_effort(
+    stream: &mut TcpStream,
+    outer: Option<&mut ClientConnection>,
+    inner: &mut E2eeTlsConn,
+    deadline: Instant,
+) {
+    if !inner.wants_write() {
+        return;
+    }
+    let mut out_inner = Vec::new();
+    if TlsStack::drain_e2ee_out(inner, &mut out_inner).is_ok() && !out_inner.is_empty() {
+        let budget = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(250))
+            .max(Duration::from_millis(20));
+        let _ = stream.set_write_timeout(Some(budget));
+        let _ = outer_or_tcp_write_all(stream, outer, &out_inner, budget);
+    }
+}
+
 fn complete_e2ee_handshake(
     stream: &mut TcpStream,
     mut outer: Option<&mut ClientConnection>,
@@ -191,9 +211,10 @@ fn complete_e2ee_handshake(
                 let n = inner
                     .read_tls(&mut slice)
                     .map_err(|e| map_handshake_io(e, total_timeout))?;
-                inner
-                    .process_new_packets()
-                    .map_err(|e| Error::Network(format!("E2EE mTLS handshake failed: {e}")))?;
+                if let Err(e) = inner.process_new_packets() {
+                    flush_e2ee_alert_best_effort(stream, outer.as_deref_mut(), inner, deadline);
+                    return Err(Error::Network(format!("E2EE mTLS handshake failed: {e}")));
+                }
                 if n == 0 {
                     break;
                 }
@@ -221,9 +242,10 @@ fn complete_e2ee_handshake(
                 let consumed = inner
                     .read_tls(&mut slice)
                     .map_err(|e| map_handshake_io(e, total_timeout))?;
-                inner
-                    .process_new_packets()
-                    .map_err(|e| Error::Network(format!("E2EE mTLS handshake failed: {e}")))?;
+                if let Err(e) = inner.process_new_packets() {
+                    flush_e2ee_alert_best_effort(stream, outer.as_deref_mut(), inner, deadline);
+                    return Err(Error::Network(format!("E2EE mTLS handshake failed: {e}")));
+                }
                 if consumed == 0 {
                     break;
                 }

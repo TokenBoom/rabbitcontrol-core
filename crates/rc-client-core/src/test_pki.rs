@@ -86,14 +86,31 @@ fn sign_x509_v3(
     spki_der: &[u8],
     exts: &[u8],
 ) -> Vec<u8> {
+    sign_x509_v3_with_validity(
+        ca_kp,
+        serial,
+        issuer_dn,
+        subject_dn,
+        spki_der,
+        exts,
+        b"250101000000Z",
+        b"350101000000Z",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sign_x509_v3_with_validity(
+    ca_kp: &EcdsaKeyPair,
+    serial: u8,
+    issuer_dn: &[u8],
+    subject_dn: &[u8],
+    spki_der: &[u8],
+    exts: &[u8],
+    not_before: &[u8],
+    not_after: &[u8],
+) -> Vec<u8> {
     let sig_alg = der_sequence(&der_oid(OID_ECDSA_WITH_SHA256));
-    let validity = der_sequence(
-        &[
-            der_tlv(0x17, b"250101000000Z"),
-            der_tlv(0x17, b"350101000000Z"),
-        ]
-        .concat(),
-    );
+    let validity = der_sequence(&[der_tlv(0x17, not_before), der_tlv(0x17, not_after)].concat());
     let mut tbs_body = Vec::new();
     tbs_body.extend_from_slice(&der_tlv(0xA0, &der_tlv(0x02, &[0x02])));
     tbs_body.extend_from_slice(&der_tlv(0x02, &[serial]));
@@ -150,6 +167,16 @@ impl TestCa {
     }
 
     pub(crate) fn issue_leaf(&mut self, cn: &str, san_entries: &[Vec<u8>]) -> (String, String) {
+        self.issue_leaf_with_validity(cn, san_entries, b"250101000000Z", b"350101000000Z")
+    }
+
+    pub(crate) fn issue_leaf_with_validity(
+        &mut self,
+        cn: &str,
+        san_entries: &[Vec<u8>],
+        not_before: &[u8],
+        not_after: &[u8],
+    ) -> (String, String) {
         let rng = SystemRandom::new();
         let pk8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
         let kp =
@@ -196,7 +223,16 @@ impl TestCa {
         );
         let serial = self.next_serial;
         self.next_serial = self.next_serial.wrapping_add(1).max(2);
-        let cert_der = sign_x509_v3(&self.ca_kp, serial, &self.ca_dn, &dn, &spki, &exts);
+        let cert_der = sign_x509_v3_with_validity(
+            &self.ca_kp,
+            serial,
+            &self.ca_dn,
+            &dn,
+            &spki,
+            &exts,
+            not_before,
+            not_after,
+        );
         (
             encode_pem("CERTIFICATE", &cert_der),
             encode_pem("PRIVATE KEY", pk8.as_ref()),
@@ -213,6 +249,25 @@ impl TestCa {
                 der_tlv(0x82, san_dns.as_bytes()),
                 der_tlv(0x87, &[127, 0, 0, 1]),
             ],
+        )
+    }
+
+    pub(crate) fn issue_expired_device(
+        &mut self,
+        user_id: &str,
+        device_id: &str,
+    ) -> (String, String) {
+        let san_uri = format!("urn:rabbitcontrol:user:{user_id}:device:{device_id}");
+        let san_dns = format!("device-{device_id}.rc.internal");
+        self.issue_leaf_with_validity(
+            &format!("rc-device-{device_id}"),
+            &[
+                der_tlv(0x86, san_uri.as_bytes()),
+                der_tlv(0x82, san_dns.as_bytes()),
+                der_tlv(0x87, &[127, 0, 0, 1]),
+            ],
+            b"200101000000Z",
+            b"210101000000Z",
         )
     }
 

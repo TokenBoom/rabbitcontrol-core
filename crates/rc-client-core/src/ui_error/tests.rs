@@ -680,3 +680,442 @@ fn ui_error_sanitizes_ansi_osc_bidi_and_truncates_untrusted_text() {
     );
     assert!(err_empty_param.detail.is_none());
 }
+
+#[test]
+fn tls_cert_expiry_distinguishes_peer_local_server_outer_relay_quic_and_crl() {
+    // 1) Spec v1.0.4 新增的 pki.peer_cert_expired 规范码与 wire alias
+    let peer_entry = resolve_ui_error(
+        "peer_cert_expired",
+        ErrorPlatform::Macos,
+        &[],
+        None,
+        Some("invalid peer certificate: Expired".to_string()),
+    );
+    assert_eq!(peer_entry.code, codes::PKI_PEER_CERT_EXPIRED);
+    assert_eq!(peer_entry.title, "对端设备证书已过期");
+    assert_eq!(peer_entry.action, ErrorAction::Retry);
+    assert!(peer_entry.retryable);
+
+    // 2) 设备间 mTLS 对端证书过期（含 rustls 0.23 ExpiredContext Display）→ PKI_PEER_CERT_EXPIRED
+    let rustls_expired_ctx = "LAN mTLS 证书校验失败: invalid peer certificate: certificate expired: verification time 1798781714 (UNIX), but certificate is not valid after 1798600000 (UNIX)";
+    assert_eq!(
+        classify_tls_code(rustls_expired_ctx),
+        codes::PKI_PEER_CERT_EXPIRED
+    );
+    assert_eq!(
+        classify_session_reason(rustls_expired_ctx, ErrorPlatform::Macos).code,
+        codes::PKI_PEER_CERT_EXPIRED
+    );
+    assert_eq!(
+        classify_host_error(rustls_expired_ctx, ErrorPlatform::Macos).code,
+        codes::PKI_PEER_CERT_EXPIRED
+    );
+
+    // 3) 中继内层 E2EE 对端过期 & 本机过期不被吞进 RELAY_E2EE_FAILED
+    let e2ee_peer_expired = "端到端 mTLS 证书身份校验失败：e2ee mtls handshake failed: invalid peer certificate: certificate expired: verification time 1798781714 (UNIX)";
+    assert_eq!(
+        classify_session_reason(e2ee_peer_expired, ErrorPlatform::Macos).code,
+        codes::PKI_PEER_CERT_EXPIRED
+    );
+    let e2ee_local_expired = "端到端 mTLS 证书身份校验失败：e2ee mtls handshake failed: received fatal alert: CertificateExpired";
+    assert_eq!(
+        classify_session_reason(e2ee_local_expired, ErrorPlatform::Macos).code,
+        codes::PKI_CERT_EXPIRED
+    );
+
+    // 4) 外层中继 `:21117`：本机证书过期（CertificateExpired alert）必须优先归为 PKI_CERT_EXPIRED；
+    //    外层中继服务端证书过期则归为 PKI_TLS_HANDSHAKE_FAILED（绝不误指本机或被控端）
+    let outer_local_expired = "中继服务器 mTLS 证书校验失败：relay outer mTLS handshake failed: received fatal alert: CertificateExpired";
+    assert_eq!(
+        classify_tls_code(outer_local_expired),
+        codes::PKI_CERT_EXPIRED
+    );
+    assert_eq!(
+        classify_session_reason(outer_local_expired, ErrorPlatform::Macos).code,
+        codes::PKI_CERT_EXPIRED
+    );
+    let outer_server_expired = "中继服务器 mTLS 证书校验失败：relay outer mTLS handshake failed: invalid peer certificate: certificate expired: verification time 1798781714";
+    assert_eq!(
+        classify_tls_code(outer_server_expired),
+        codes::PKI_TLS_HANDSHAKE_FAILED
+    );
+    assert_eq!(
+        classify_session_reason(outer_server_expired, ErrorPlatform::Macos).code,
+        codes::PKI_TLS_HANDSHAKE_FAILED
+    );
+
+    // 5) 单向服务器 TLS（HTTPS API `:21118` / 信令 `:21116`）服务端证书过期 → PKI_TLS_HANDSHAKE_FAILED
+    let server_cert_expired =
+        "invalid peer certificate: certificate expired: verification time 1798781714";
+    assert_eq!(
+        AuthClientError::Tls(server_cert_expired.to_string())
+            .to_ui_error_generic()
+            .code,
+        codes::PKI_TLS_HANDSHAKE_FAILED
+    );
+    assert_eq!(
+        classify_signal_error(server_cert_expired, ErrorPlatform::Macos).code,
+        codes::PKI_TLS_HANDSHAKE_FAILED
+    );
+
+    // 6) QUIC 本机证书过期：对端发回 CONNECTION_CLOSE crypto(45)（含/不含 reason）必须归为 PKI_CERT_EXPIRED
+    let quic_local_with_reason = "P2P mTLS 证书校验失败: aborted by peer: the cryptographic handshake failed: error 45: invalid peer certificate: certificate expired: verification time 1798781714";
+    assert_eq!(
+        classify_tls_code(quic_local_with_reason),
+        codes::PKI_CERT_EXPIRED
+    );
+    assert_eq!(
+        classify_session_reason(quic_local_with_reason, ErrorPlatform::Macos).code,
+        codes::PKI_CERT_EXPIRED
+    );
+    let quic_local_no_reason =
+        "连接/握手失败: aborted by peer: the cryptographic handshake failed: error 45";
+    assert_eq!(
+        classify_tls_code(quic_local_no_reason),
+        codes::PKI_CERT_EXPIRED
+    );
+    assert_eq!(
+        classify_session_reason(quic_local_no_reason, ErrorPlatform::Macos).code,
+        codes::PKI_CERT_EXPIRED
+    );
+    assert_eq!(
+        classify_host_error(quic_local_no_reason, ErrorPlatform::Macos).code,
+        codes::PKI_CERT_EXPIRED
+    );
+
+    // 7) rustls 0.23 CRL 过期（ExpiredRevocationListContext）严禁误命中 PKI_PEER_CERT_EXPIRED 或 PKI_CERT_EXPIRED
+    let crl_expired = "invalid peer certificate: certificate revocation list expired: verification time 1798781714 (UNIX)";
+    assert_eq!(
+        classify_tls_code(crl_expired),
+        codes::PKI_MTLS_VERIFY_FAILED
+    );
+    assert_eq!(
+        classify_session_reason(crl_expired, ErrorPlatform::Macos).code,
+        codes::PKI_MTLS_VERIFY_FAILED
+    );
+    assert_eq!(
+        AuthClientError::Tls(crl_expired.to_string())
+            .to_ui_error_generic()
+            .code,
+        codes::PKI_TLS_HANDSHAKE_FAILED
+    );
+
+    // 8) 审查回归护栏：
+    //    - 显式吊销叠加 CRL 来源不得丢失 PKI_CERT_REVOKED
+    assert_eq!(
+        classify_tls_code("invalid peer certificate: certificate revoked by CRL"),
+        codes::PKI_CERT_REVOKED
+    );
+    //    - 本机证书过期文案即便顺带提及 peer 也不得误报为对端过期
+    assert_eq!(
+        classify_tls_code("local cert expired when connecting to peer"),
+        codes::PKI_CERT_EXPIRED
+    );
+    //    - E2EE 路径携带自然语言缺失证书 / pin 不匹配信号时透传至具体 PKI 码
+    assert_eq!(
+        classify_session_reason("端到端加密失败：缺少设备证书", ErrorPlatform::Macos).code,
+        codes::PKI_CERT_MISSING
+    );
+    assert_eq!(
+        classify_session_reason(
+            "E2EE mTLS handshake failed: missing client certificate",
+            ErrorPlatform::Macos,
+        )
+        .code,
+        codes::PKI_CERT_MISSING
+    );
+    assert_eq!(
+        classify_session_reason("E2EE handshake failed: pin mismatch", ErrorPlatform::Macos).code,
+        codes::PKI_CA_FINGERPRINT_MISMATCH
+    );
+    //    - 普通 E2EE 非证书类 aborted by peer / missing local 保持 RELAY_E2EE_FAILED
+    assert_eq!(
+        classify_session_reason(
+            "E2EE session failed: aborted by peer: application closed",
+            ErrorPlatform::Macos,
+        )
+        .code,
+        codes::RELAY_E2EE_FAILED
+    );
+    assert_eq!(
+        classify_session_reason(
+            "E2EE session failed: missing local session key",
+            ErrorPlatform::Macos,
+        )
+        .code,
+        codes::RELAY_E2EE_FAILED
+    );
+}
+
+#[test]
+fn real_e2ee_tcp_handshake_classifies_expired_peer_vs_expired_local_cert() {
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    use crate::bridge_shared::classify_relay_connect_error;
+    use crate::relay_transport::{E2eeRelayTransport, RelayRole, SessionMtlsBundle};
+    use crate::test_pki::{TestCa, TEST_CLIENT_DID, TEST_HOST_DID, TEST_USER_ID};
+
+    let mut ca = TestCa::new("RabbitControl Expired E2EE Test CA");
+    let (valid_host_cert, valid_host_key) = ca.issue_device(TEST_USER_ID, TEST_HOST_DID);
+    let (expired_host_cert, expired_host_key) =
+        ca.issue_expired_device(TEST_USER_ID, TEST_HOST_DID);
+    let (valid_client_cert, valid_client_key) = ca.issue_device(TEST_USER_ID, TEST_CLIENT_DID);
+    let (expired_client_cert, expired_client_key) =
+        ca.issue_expired_device(TEST_USER_ID, TEST_CLIENT_DID);
+
+    let run_pair =
+        |host_cert: String, host_key: String, client_cert: String, client_key: String| -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let addr = listener.local_addr().unwrap();
+            let host_bundle = SessionMtlsBundle {
+                ca_cert_pem: ca.ca_pem.clone(),
+                cert_pem: host_cert,
+                key_pem: host_key,
+                local_user_id: TEST_USER_ID.to_string(),
+                expected_peer_device_id: Some(TEST_CLIENT_DID.to_string()),
+                expected_peer_user_id: Some(TEST_USER_ID.to_string()),
+            };
+            let client_bundle = SessionMtlsBundle {
+                ca_cert_pem: ca.ca_pem.clone(),
+                cert_pem: client_cert,
+                key_pem: client_key,
+                local_user_id: TEST_USER_ID.to_string(),
+                expected_peer_device_id: Some(TEST_HOST_DID.to_string()),
+                expected_peer_user_id: Some(TEST_USER_ID.to_string()),
+            };
+            let host_thread = thread::spawn(move || {
+                let (sock, peer) = listener.accept().expect("accept");
+                let _ = E2eeRelayTransport::from_direct_tcp_stream(
+                    sock,
+                    peer,
+                    RelayRole::Host,
+                    1_000,
+                    Duration::from_secs(5),
+                    Arc::new(AtomicBool::new(false)),
+                    host_bundle,
+                );
+            });
+            let sock = TcpStream::connect(addr).expect("connect");
+            let client_msg = match E2eeRelayTransport::from_direct_tcp_stream(
+                sock,
+                addr,
+                RelayRole::Client,
+                1_000,
+                Duration::from_secs(5),
+                Arc::new(AtomicBool::new(false)),
+                client_bundle,
+            ) {
+                Err(e) => classify_relay_connect_error(&e, true, false),
+                Ok(mut transport) => {
+                    // TLS 1.3 客户端在发送自身 Finished 后即视为握手结束；
+                    // 当本机客户端证书过期时，服务端会在随后发回 Alert(CertificateExpired)，
+                    // 由首笔 poll（对应 ClientSession 握手读帧）收到 Disconnected / Err。
+                    use rc_net::{NetEvent, Transport as _};
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    loop {
+                        match transport.poll(Duration::from_millis(50)) {
+                            Err(e) => break classify_relay_connect_error(&e, true, false),
+                            Ok(events) => {
+                                if let Some(reason) = events.into_iter().find_map(|ev| match ev {
+                                    NetEvent::Disconnected { reason } => Some(reason),
+                                    _ => None,
+                                }) {
+                                    break reason;
+                                }
+                                if std::time::Instant::now() >= deadline {
+                                    panic!(
+                                    "expected post-handshake alert error for expired client cert"
+                                );
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            let _ = host_thread.join();
+            client_msg
+        };
+
+    // 用例 1：被控端证书过期 + 主控端有效 → PKI_PEER_CERT_EXPIRED
+    let peer_expired_msg = run_pair(
+        expired_host_cert,
+        expired_host_key,
+        valid_client_cert,
+        valid_client_key,
+    );
+    assert_eq!(
+        classify_tls_code(&peer_expired_msg),
+        codes::PKI_PEER_CERT_EXPIRED,
+        "unexpected e2ee peer expired msg: {peer_expired_msg}"
+    );
+    assert_eq!(
+        classify_session_reason(&peer_expired_msg, ErrorPlatform::Macos).code,
+        codes::PKI_PEER_CERT_EXPIRED,
+        "unexpected session reason for e2ee peer expired: {peer_expired_msg}"
+    );
+
+    // 用例 2：被控端有效 + 主控端本机证书过期 → PKI_CERT_EXPIRED
+    let local_expired_msg = run_pair(
+        valid_host_cert,
+        valid_host_key,
+        expired_client_cert,
+        expired_client_key,
+    );
+    assert_eq!(
+        classify_tls_code(&local_expired_msg),
+        codes::PKI_CERT_EXPIRED,
+        "unexpected e2ee local expired msg: {local_expired_msg}"
+    );
+    assert_eq!(
+        classify_session_reason(&local_expired_msg, ErrorPlatform::Macos).code,
+        codes::PKI_CERT_EXPIRED,
+        "unexpected session reason for e2ee local expired: {local_expired_msg}"
+    );
+}
+
+#[test]
+fn real_quic_mtls_handshake_classifies_expired_peer_vs_expired_local_cert() {
+    use std::net::SocketAddr;
+    use std::sync::atomic::AtomicBool;
+    use std::thread;
+    use std::time::Duration;
+
+    use rc_net::quic::QuicEndpoint;
+    use rc_net::{NetConfig, Role};
+
+    use crate::relay_transport::SessionMtlsBundle;
+    use crate::test_pki::{TestCa, TEST_CLIENT_DID, TEST_HOST_DID, TEST_USER_ID};
+
+    let mut ca = TestCa::new("RabbitControl Expired QUIC Test CA");
+    let (valid_host_cert, valid_host_key) = ca.issue_device(TEST_USER_ID, TEST_HOST_DID);
+    let (expired_host_cert, expired_host_key) =
+        ca.issue_expired_device(TEST_USER_ID, TEST_HOST_DID);
+    let (valid_client_cert, valid_client_key) = ca.issue_device(TEST_USER_ID, TEST_CLIENT_DID);
+    let (expired_client_cert, expired_client_key) =
+        ca.issue_expired_device(TEST_USER_ID, TEST_CLIENT_DID);
+
+    let run_quic_pair = |host_cert: String,
+                         host_key: String,
+                         client_cert: String,
+                         client_key: String|
+     -> String {
+        let host_mtls = SessionMtlsBundle {
+            ca_cert_pem: ca.ca_pem.clone(),
+            cert_pem: host_cert,
+            key_pem: host_key,
+            local_user_id: TEST_USER_ID.to_string(),
+            expected_peer_device_id: Some(TEST_CLIENT_DID.to_string()),
+            expected_peer_user_id: Some(TEST_USER_ID.to_string()),
+        }
+        .to_quic_mtls_config()
+        .expect("host quic mtls cfg");
+        let client_mtls = SessionMtlsBundle {
+            ca_cert_pem: ca.ca_pem.clone(),
+            cert_pem: client_cert,
+            key_pem: client_key,
+            local_user_id: TEST_USER_ID.to_string(),
+            expected_peer_device_id: Some(TEST_HOST_DID.to_string()),
+            expected_peer_user_id: Some(TEST_USER_ID.to_string()),
+        }
+        .to_quic_mtls_config()
+        .expect("client quic mtls cfg");
+
+        let host_net = NetConfig {
+            role: Role::Host,
+            local_addr: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+            peer_addr: None,
+            mtu: rc_session::DEFAULT_SESSION_MTU,
+        };
+        let host_ep = QuicEndpoint::new_mtls(&host_net, &host_mtls).expect("host quic ep");
+        let host_addr = host_ep.local_addr().expect("host addr");
+        let host_thread = thread::spawn(move || {
+            let _ = host_ep.accept_with_handshake_timeout(
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                None,
+            );
+        });
+
+        let client_net = NetConfig {
+            role: Role::Controller,
+            local_addr: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+            peer_addr: Some(host_addr),
+            mtu: rc_session::DEFAULT_SESSION_MTU,
+        };
+        let client_ep = QuicEndpoint::new_client(&client_net).expect("client quic ep");
+        let cancel = AtomicBool::new(false);
+        let client_msg = match client_ep.connect_mtls_cancelable(
+            host_addr,
+            &client_mtls,
+            "",
+            Duration::from_secs(5),
+            &cancel,
+        ) {
+            Err(e) => e.to_string(),
+            Ok(mut transport) => {
+                // TLS 1.3 over QUIC：本机客户端证书过期时，Host 在收到客户端 Finished 后回发
+                // CONNECTION_CLOSE (crypto(45))，由首笔 poll（ClientSession 握手读帧）收到 Disconnected / Err。
+                use rc_net::{NetEvent, Transport as _};
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                loop {
+                    match transport.poll(Duration::from_millis(50)) {
+                        Err(e) => break e.to_string(),
+                        Ok(events) => {
+                            if let Some(reason) = events.into_iter().find_map(|ev| match ev {
+                                NetEvent::Disconnected { reason } => Some(reason),
+                                _ => None,
+                            }) {
+                                break reason;
+                            }
+                            if std::time::Instant::now() >= deadline {
+                                panic!("expected post-handshake QUIC crypto(45) close for expired client cert");
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        let _ = host_thread.join();
+        client_msg
+    };
+
+    // 用例 3：QUIC 被控端证书过期 + 主控端有效 → PKI_PEER_CERT_EXPIRED
+    let quic_peer_msg = run_quic_pair(
+        expired_host_cert,
+        expired_host_key,
+        valid_client_cert,
+        valid_client_key,
+    );
+    assert_eq!(
+        classify_tls_code(&quic_peer_msg),
+        codes::PKI_PEER_CERT_EXPIRED,
+        "unexpected quic peer expired msg: {quic_peer_msg}"
+    );
+    assert_eq!(
+        classify_session_reason(&quic_peer_msg, ErrorPlatform::Macos).code,
+        codes::PKI_PEER_CERT_EXPIRED,
+        "unexpected session reason for quic peer expired: {quic_peer_msg}"
+    );
+
+    // 用例 4：QUIC 被控端有效 + 主控端本机证书过期 → PKI_CERT_EXPIRED
+    let quic_local_msg = run_quic_pair(
+        valid_host_cert,
+        valid_host_key,
+        expired_client_cert,
+        expired_client_key,
+    );
+    assert_eq!(
+        classify_tls_code(&quic_local_msg),
+        codes::PKI_CERT_EXPIRED,
+        "unexpected quic local expired msg: {quic_local_msg}"
+    );
+    assert_eq!(
+        classify_session_reason(&quic_local_msg, ErrorPlatform::Macos).code,
+        codes::PKI_CERT_EXPIRED,
+        "unexpected session reason for quic local expired: {quic_local_msg}"
+    );
+}
